@@ -84,3 +84,74 @@ fn tun_set_ipv4(t, addr, prefix) = if t.ok != 1 then "the interface is not open"
 fn tun_set_mtu(t, mtu) = if t.ok != 1 then "the interface is not open" else if mtu < 68 or mtu > 65535 then "MTU outside 68..65535: " + str(mtu) else if t.sess != 0 then "" else tun_linux_mtu(t.name, mtu)
 fn tun_set_up(t) = if t.ok != 1 then "the interface is not open" else if t.sess != 0 then "" else tun_linux_up(t.name)
 fn tun_close(t) = if t.ok != 1 then 0 else if t.sess != 0 then (let e = tun_wcall(t.lib, "WintunEndSession", Cons(t.sess, Nil)) in let c = tun_wcall(t.lib, "WintunCloseAdapter", Cons(t.fd, Nil)) in 1) else (if sys_call(3, t.fd, 0, 0, 0, 0) == 0 then 1 else 0)
+
+## --- IP routes (#7): add / delete / list host routing-table entries, IPv4 ------------------------------------------
+## route_add(dest_cidr, gateway, ifindex) -> 1/0, route_del(...) -> 1/0, route_list() -> list of
+##   {dest, mask, prefix, gateway, ifindex, metric}. dest_cidr is "a.b.c.d/n" (no "/n" means /32); a gateway of
+##   "0.0.0.0" is an on-link route. Needs admin: an elevated process on Windows, CAP_NET_ADMIN (root) on Linux.
+## Windows: the IP Helper API over the generic Win32 call (ws_call) -- MIB_IPFORWARDROW (56 bytes, all DWORDs:
+##   dest 0, mask 4, policy 8, nexthop 12, ifindex 16, type 20, proto 24, metric1 36) with CreateIpForwardEntry /
+##   DeleteIpForwardEntry, and GetIpForwardTable (sized NULL-first) for the list. IPv4 words are network-order bytes.
+## Linux: route_list parses /proc/net/route (hex, little-endian); route_add / route_del are a documented follow-up
+##   (SIOCADDRT / SIOCDELRT with struct rtentry on an AF_INET socket, via tun_sock_ioctl) and today return 0.
+fn route_bits(x, acc) = if x == 0 then acc else route_bits(bit_shr(x, 1), acc + bit_and(x, 1))
+fn route_ipstr(b, o) = str(buf_get(b, o)) + "." + str(buf_get(b, o + 1)) + "." + str(buf_get(b, o + 2)) + "." + str(buf_get(b, o + 3))
+fn route_popcount(b, o) = route_bits(buf_get(b, o), 0) + route_bits(buf_get(b, o + 1), 0) + route_bits(buf_get(b, o + 2), 0) + route_bits(buf_get(b, o + 3), 0)
+fn route_slash(s, i) = if i >= count(s) then 0 - 1 else if at(s, i) == "/" then i else route_slash(s, i + 1)
+fn route_parse_cidr(s) = let p = route_slash(s, 0) in let ipstr = if p < 0 then s else slice(s, 0, p) in let pfxstr = if p < 0 then "32" else slice(s, p + 1, count(s)) in let ip = tun_parse_ipv4(ipstr) in let pfx = toint(pfxstr) in {ip: ip, prefix: pfx, mask: tun_mask(pfx), ok: (if tun_isnil(ip) == 1 or pfx < 0 or pfx > 32 then 0 else 1)}
+fn route_allzero(xs) = match xs
+    Nil        => 1
+    Cons(h, t) => if h != 0 then 0 else route_allzero(t)
+fn route_type(gw) = if route_allzero(gw) == 1 then 3 else 4
+fn route_row_build(ip, mask, gw, ifindex, typ, metric) = let b = tun_put_bytes(buf_new(56), 0, ip) in let b2 = tun_put_bytes(b, 4, mask) in let b3 = tun_put_bytes(tun_put32(b2, 8, 0), 12, gw) in let b4 = tun_put32(tun_put32(b3, 16, ifindex), 20, typ) in tun_put32(tun_put32(b4, 24, 3), 36, metric)
+fn route_win_create(ip, mask, gw, ifindex, typ, metric) = let row = route_row_build(ip, mask, gw, ifindex, typ, metric) in if ws_call("iphlpapi.dll", "CreateIpForwardEntry", Cons(buf_addr(row), Nil)) == 0 then 1 else 0
+fn route_win_delete(ip, mask, gw, ifindex, typ) = let row = route_row_build(ip, mask, gw, ifindex, typ, 1) in if ws_call("iphlpapi.dll", "DeleteIpForwardEntry", Cons(buf_addr(row), Nil)) == 0 then 1 else 0
+## Linux route add/del: SIOCADDRT 0x890B / SIOCDELRT 0x890C with struct rtentry (x86_64, 120 bytes) on an AF_INET
+## socket. rt_dst sockaddr_in at 8 (family@8, addr@12), rt_gateway at 24 (family@24, addr@28), rt_genmask at 40
+## (family@40, addr@44), rt_flags@56, rt_metric@80 (the kernel's +1 convention), rt_dev@88 = 0 (NULL -> the kernel
+## picks the device from the gateway). RTF_UP 1, RTF_GATEWAY 2, RTF_HOST 4. A pure on-link route (no gateway) to a
+## subnet no device owns needs an explicit rt_dev and is a follow-up; a gateway route resolves its device here.
+fn route_rtentry(ip, mask, gw, metric, host) = let flags = bit_or(1, bit_or((if route_allzero(gw) == 1 then 0 else 2), (if host == 1 then 4 else 0))) in let a = tun_put_bytes(tun_put16(buf_new(120), 8, 2), 12, ip) in let b = tun_put_bytes(tun_put16(a, 24, 2), 28, gw) in let c = tun_put_bytes(tun_put16(b, 40, 2), 44, mask) in let d = tun_put16(c, 56, flags) in tun_put16(d, 80, metric + 1)
+fn route_lin_add(ip, mask, gw, metric, host) = if tun_sock_ioctl(35083, route_rtentry(ip, mask, gw, metric, host)) < 0 then 0 else 1
+fn route_lin_del(ip, mask, gw, host) = if tun_sock_ioctl(35084, route_rtentry(ip, mask, gw, 1, host)) < 0 then 0 else 1
+fn route_win_size() = let size = buf_new(4) in let r = ws_call("iphlpapi.dll", "GetIpForwardTable", Cons(0, Cons(buf_addr(size), Cons(0, Nil)))) in ws_u32(size, 0)
+fn route_rec(tbl, o) = {dest: route_ipstr(tbl, o), mask: route_ipstr(tbl, o + 4), prefix: route_popcount(tbl, o + 4), gateway: route_ipstr(tbl, o + 12), ifindex: ws_u32(tbl, o + 16), metric: ws_u32(tbl, o + 36)}
+fn route_win_rows(tbl, num, k, acc) = if k >= num then tun_rev(acc, Nil) else route_win_rows(tbl, num, k + 1, Cons(route_rec(tbl, 4 + 56 * k), acc))
+fn route_list_win() = let n = route_win_size() in if n == 0 then Nil else let tbl = buf_new(n) in let size = tun_put32(buf_new(4), 0, n) in if ws_call("iphlpapi.dll", "GetIpForwardTable", Cons(buf_addr(tbl), Cons(buf_addr(size), Cons(0, Nil)))) != 0 then Nil else route_win_rows(tbl, ws_u32(tbl, 0), 0, Nil)
+fn route_hexval(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 65 and c <= 70 then c - 55 else if c >= 97 and c <= 102 then c - 87 else 0
+fn route_hexbyte(s, o) = 16 * route_hexval(ord_at(s, o)) + route_hexval(ord_at(s, o + 1))
+fn route_hex_ip(s) = str(route_hexbyte(s, 6)) + "." + str(route_hexbyte(s, 4)) + "." + str(route_hexbyte(s, 2)) + "." + str(route_hexbyte(s, 0))
+fn route_hex_prefix(s) = route_bits(route_hexbyte(s, 0), 0) + route_bits(route_hexbyte(s, 2), 0) + route_bits(route_hexbyte(s, 4), 0) + route_bits(route_hexbyte(s, 6), 0)
+fn route_ws(c) = if c == 32 or c == 9 then 1 else 0
+fn route_fields(s, i, start, acc) = if i >= count(s) then (if i > start then tun_rev(Cons(slice(s, start, i), acc), Nil) else tun_rev(acc, Nil)) else if route_ws(ord_at(s, i)) == 1 then (if i > start then route_fields(s, i + 1, i + 1, Cons(slice(s, start, i), acc)) else route_fields(s, i + 1, i + 1, acc)) else route_fields(s, i + 1, start, acc)
+fn route_lines(s, i, start, acc) = if i >= count(s) then (if i > start then tun_rev(Cons(slice(s, start, i), acc), Nil) else tun_rev(acc, Nil)) else if at(s, i) == chr(10) then route_lines(s, i + 1, i + 1, Cons(slice(s, start, i), acc)) else route_lines(s, i + 1, start, acc)
+fn route_nth(xs, k) = match xs
+    Nil        => ""
+    Cons(h, t) => if k == 0 then h else route_nth(t, k - 1)
+fn route_proc_rec(f) = {dest: route_hex_ip(route_nth(f, 1)), mask: route_hex_ip(route_nth(f, 7)), prefix: route_hex_prefix(route_nth(f, 7)), gateway: route_hex_ip(route_nth(f, 2)), ifindex: 0, metric: toint(route_nth(f, 6))}
+fn route_proc_rows(lines, acc) = match lines
+    Nil        => tun_rev(acc, Nil)
+    Cons(h, t) => let f = route_fields(h, 0, 0, Nil) in if count(f) < 8 then route_proc_rows(t, acc) else route_proc_rows(t, Cons(route_proc_rec(f), acc))
+fn route_list_linux() = match route_lines(fs_read_file("/proc/net/route"), 0, 0, Nil)
+    Nil             => Nil
+    Cons(hdr, rows) => route_proc_rows(rows, Nil)
+## the public API
+fn route_add_ex(dest_cidr, gateway, ifindex, metric) = let d = route_parse_cidr(dest_cidr) in let gw = tun_parse_ipv4(gateway) in if d.ok != 1 or tun_isnil(gw) == 1 then 0 else if os_platform() == "windows" then route_win_create(d.ip, d.mask, gw, ifindex, route_type(gw), metric) else route_lin_add(d.ip, d.mask, gw, metric, (if d.prefix == 32 then 1 else 0))
+fn route_add(dest_cidr, gateway, ifindex) = route_add_ex(dest_cidr, gateway, ifindex, 1)
+fn route_del(dest_cidr, gateway, ifindex) = let d = route_parse_cidr(dest_cidr) in let gw = tun_parse_ipv4(gateway) in if d.ok != 1 or tun_isnil(gw) == 1 then 0 else if os_platform() == "windows" then route_win_delete(d.ip, d.mask, gw, ifindex, route_type(gw)) else route_lin_del(d.ip, d.mask, gw, (if d.prefix == 32 then 1 else 0))
+fn route_list() = if os_platform() == "windows" then route_list_win() else route_list_linux()
+
+## --- route tests (#7) ---------------------------------------------------------------------------------------------
+## headless-safe: route_list is read-only; packing / parse tests are deterministic on every OS; a real add+delete
+## runs only under LUME_TEST_NETADMIN == "1" (needs an elevated / root process), like winsys's admin-guarded tests.
+fn route_wellformed(xs) = match xs
+    Nil        => 1
+    Cons(h, t) => if count(h.dest) >= 7 and count(h.gateway) >= 7 and h.ifindex >= 0 and h.prefix >= 0 and h.prefix <= 32 then route_wellformed(t) else 0
+fn route_test_ifindex() = match route_list()
+    Nil        => 1
+    Cons(h, t) => h.ifindex
+fn test_route_cidr_parse() = let a = route_parse_cidr("10.0.0.0/24") in let b = route_parse_cidr("1.2.3.4") in let c = route_parse_cidr("nope") in a.ok == 1 and a.prefix == 24 and tun_isnil(a.ip) == 0 and b.ok == 1 and b.prefix == 32 and c.ok == 0
+fn test_route_hex_parse() = route_hex_ip("0100A8C0") == "192.168.0.1" and route_hex_ip("0000000A") == "10.0.0.0" and route_hex_prefix("00FFFFFF") == 24 and route_hex_prefix("00000000") == 0
+fn test_route_row_pack() = let row = route_row_build(Cons(10, Cons(0, Cons(0, Cons(0, Nil)))), Cons(255, Cons(255, Cons(255, Cons(0, Nil)))), Cons(192, Cons(168, Cons(1, Cons(1, Nil)))), 12, 4, 7) in route_ipstr(row, 0) == "10.0.0.0" and route_ipstr(row, 4) == "255.255.255.0" and route_popcount(row, 4) == 24 and route_ipstr(row, 12) == "192.168.1.1" and ws_u32(row, 16) == 12 and ws_u32(row, 20) == 4 and ws_u32(row, 24) == 3 and ws_u32(row, 36) == 7
+fn test_route_list_wellformed() = route_wellformed(route_list())
+fn test_route_mutate_when_netadmin() = if os_getenv("LUME_TEST_NETADMIN") != "1" then true else route_add("10.255.255.0/24", "0.0.0.0", route_test_ifindex()) == 1 and route_del("10.255.255.0/24", "0.0.0.0", route_test_ifindex()) == 1
