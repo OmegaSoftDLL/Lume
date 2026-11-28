@@ -2252,6 +2252,20 @@ EOF
         _mx_main=$(otool -l "$_mx_d/ok" 2>/dev/null | grep -A2 'cmd LC_MAIN' | grep -c 'entryoff 1024' || true)
         _mx_sys=$(otool -tv "$_mx_d/ok" 2>/dev/null | grep -c "\$0x200000[14], %eax" || true)
         if [ "$_mx_out" = "55,42," ] && [ "$_mx_rc" -eq 0 ] && [ "$_mx_trap_rc" -eq 3 ] && [ "$_mx_size" = "16432" ] && [ "$_mx_magic" = "cffaedfe" ] && [ "$_mx_main" = "1" ] && [ "$_mx_sys" -ge 2 ]; then ok "item C1: x86_64-macos-macho written by ltarget runs natively on an Intel Mac, unsigned and without a cc re-link (55,42, exit 0, contract trap exit 3, LC_MAIN, Darwin syscalls)"; else bad "item C1: x86_64-macos-macho native run (out='$_mx_out'/$_mx_rc trap=$_mx_trap_rc size=$_mx_size magic=$_mx_magic main=$_mx_main sys=$_mx_sys)"; cat "$_mx_d/err" 2>/dev/null; fi
+        # Item C1 phase 2 / C4: the seed bridge to the native macOS toolchain (compiler/stage1/darwin_seed_bridge.lume).
+        # A hosted program with the real runtime (GC, printval, argv, environment, os_platform) goes seed assembly ->
+        # the --darwin form + __darwin_fixups + rt_darwin_layer -> lume0 asm -> the lasm --macho header page, and runs.
+        cat > "$_mx_d/br.src" <<'EOF'
+print 6 * 7
+print os_arg_at(1)
+print os_getenv("LUME_C4_PROBE")
+print os_platform()
+EOF
+        _mx_br=../../compiler/stage1/darwin_seed_bridge.lume
+        (ulimit -s 65520; ./lume0 run ../../compiler/stage1/data_asm_cc.lume "$_mx_d/br.src" "$_mx_d/br.s" >/dev/null && ./lume0 run "$_mx_br" asm "$_mx_d/br.s" "$_mx_d/br.d.s" && ./lume0 asm "$_mx_d/br.d.s" "$_mx_d/br.elf" >/dev/null && ./lume0 run "$_mx_br" hdr "$(od -An -tx1 -N120 "$_mx_d/br.elf" | tr -d ' \n')" "$(wc -c < "$_mx_d/br.elf" | tr -d ' ')" | xxd -r -p > "$_mx_d/br" && cat "$_mx_d/br.elf" >> "$_mx_d/br" && chmod +x "$_mx_d/br") 2>"$_mx_d/err" || true
+        _mx_br_out=$(LUME_C4_PROBE=probe-ok "$_mx_d/br" argone 2>/dev/null | tr '\n' ',' || true)
+        _mx_br_magic=$(od -An -tx1 -N4 "$_mx_d/br" 2>/dev/null | tr -d ' \n')
+        if [ "$_mx_br_out" = "42,argone,probe-ok,macos," ] && [ "$_mx_br_magic" = "cffaedfe" ]; then ok "item C1 phase 2 / C4: a seed-built hosted program runs as a Mach-O through darwin_seed_bridge.lume and the Darwin layer (runtime, argv, environment, os_platform macos)"; else bad "item C1 phase 2 / C4: seed bridge (out='$_mx_br_out' magic=$_mx_br_magic)"; cat "$_mx_d/err" 2>/dev/null; fi
         rm -rf "$_mx_d"
     fi
 

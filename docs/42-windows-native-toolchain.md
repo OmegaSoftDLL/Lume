@@ -400,12 +400,34 @@ macOS `lume run`/`lume test` of a `.src` go through the Lume-in-seed interpreter
 for a builtin it does not implement (`emit`, `os_getenv`, `mmio_volatile_*`...), so a test file reports nothing and
 exits 0. It closes with C1 phase 2 (native Mach-O `lumec`/`lasm`, the real runtime): phase 2 is next.
 
+**C1 phase 2 + C4 v1 done (2026-11-28): the real compiler runs natively on macOS and rebuilds itself.**
+`lumec --darwin` keeps the Linux program and its hosted start-up, renames its `_start` to `__darwin_lume_start`, turns
+every `syscall` into `call __darwin_syscall` 128 bytes below `%rsp` (past the System V red zone, where the start-up keeps
+its `getrlimit` buffer: a plain `call` overwrote it and crashed at 0x3fff000), makes `os_platform()` say `macos` and
+appends the Darwin layer `rt_darwin_layer()` (`runtime_core.lume`; working source `build/macos-native/darwin_layer.s`,
+like `win64_layer.s`). `lasm --macho` writes a static Mach-O: one 4096-byte header page (`__PAGEZERO` over the low
+4 GiB, which XNU requires of a 64-bit image, one RWX `__TEXT` holding the header and the image, `LC_UNIXTHREAD` at
+`_start`; no dyld), the code at 0x100001000, rodata and bss as in the static ELF; `.need`/`.extern` are refused until C3.
+Layer v1: `_start` maps a 4 GiB main stack (XNU fixes the stack at exec; Linux grows it to the raised soft limit) and
+copies argc/argv/envp onto it; `__darwin_syscall` maps the ~40 Linux calls the runtime makes to BSD calls (class
+0x2000000) with flags, structs (`stat`, `dirent`, `stack_t`, `sigaction`, `rlimit`) and errno translated, and returns
+-ENOSYS for the rest; `__darwin_sigtramp` hands the Linux-shaped siginfo/ucontext to the runtime handler (arena faults,
+stack guard) and returns through `sigreturn`. Bootstrap without Linux: the seed compiles `lumec.src` (~40 s), the
+Lume tool `compiler/stage1/darwin_seed_bridge.lume` (run by `lume0`) gives that assembly the `--darwin` form plus
+`__darwin_fixups` (the 4463 `.quad label` words hold 0x400000 addresses in the seed ELF) and prints the Mach-O header
+page placed in front of the seed ELF; `lumec0`/`lasm0` built that way rebuild `lumec`/`lasm` with `--darwin`/`--macho`.
+Result on the Intel Mac: the native `lumec` compiles itself in 17 s and the self-build is a byte-identical fixpoint
+(assembly and Mach-O); the seed route lands on the same bytes. Linux output is unchanged (63 programs, `lumec`, `lasm`,
+`--win64`, compared old vs new compiler). Next: the legacy dispatcher uses this native toolchain on Darwin x86_64
+(it still interprets `.src` through `data_eval`, the cause of the 9 macOS-only battery failures), then the layer gaps
+(fork/exec/pipes, sockets, `fcntl`, nanosecond clocks).
+
 | # | Item | Where | Size | Status |
 | --- | --- | --- | --- | --- |
-| C1 | `lasm --macho`: Mach-O object/executable emission (mirror of `--pe`) | draft on Linux, validate on Mac | large | [~] phase 1 (ltarget writer on real hardware) done; phase 2 (`lasm --macho`, real runtime) next |
+| C1 | `lasm --macho`: Mach-O object/executable emission (mirror of `--pe`) | draft on Linux, validate on Mac | large | [~] phase 1 (ltarget writer) and phase 2 (`lasm --macho` static executable, native self-hosting fixpoint) done; dispatcher wiring next |
 | C2 | `cocoa.src`: the Apple surface over `objc_msg`/`objc_get_class`/`sel_register_name` (mirror of `winsys.src`/`ws_call`) | draft on Linux | medium | [ ] |
 | C3 | FFI marshaller for the Apple AArch64 ABI + `objc_msgSend` variants (`_stret`/`_fpret` on x86-64; single entry on arm64) | Mac-only to validate | large | [ ] |
-| C4 | `darwin_layer.s`: the irreducible Darwin ABI floor — Mach-O `_start`, BSD/Mach syscall boundary (class `0x2000000`), dyld symbol resolver (`dlopen`/`dlsym`) | Mac-only | large | [ ] |
+| C4 | `darwin_layer.s`: the irreducible Darwin ABI floor — Mach-O `_start`, BSD/Mach syscall boundary (class `0x2000000`), dyld symbol resolver (`dlopen`/`dlsym`) | Mac-only | large | [~] v1: `_start` + 4 GiB stack, ~40 syscalls, signals; dyld resolver with C3 |
 | C5 | Swift export (3a): emit C-ABI exports + `.h` + `module.modulemap` + optional generated `.swift` shim so `swiftc` compiles against a Lume library | draft on Linux, compile on Mac | large | [ ] |
 | C6 | Swift import (3b): generated `@_cdecl`/`@objc` shim `.dylib` for Swift-only APIs (SwiftUI) the chameleon calls as C | Mac-only to validate | medium | [ ] |
 | C7 | Code signing in `lume build`: ad-hoc `codesign -s -` (required to launch on Apple Silicon); optional `arm64`+`x86_64` universal binary | Mac-only | medium | [ ] |

@@ -263,6 +263,7 @@ pelo gate dos exemplos a cada versao.
 | `W0004` | f64 e int misturados numa expressao | compilador (aviso) | `W0004_f64_int_mix` |
 | `W0005` | chamada a funcao marcada `## Deprecated:` em outro modulo | compilador (aviso) | - |
 | `W0064` | programa sem a partida hospedada (imagem de kernel) para Windows | lumec --win64 | - |
+| `W0065` | programa sem a partida hospedada (imagem de kernel) para macOS | lumec --darwin | - |
 
 ## 4. Builtins basicos (estavel)
 

@@ -263,6 +263,7 @@ both checked by the examples gate on every release.
 | `W0004` | f64 and int mixed in one expression | compiler (warning) | `W0004_f64_int_mix` |
 | `W0005` | call to a function marked `## Deprecated:` in another module | compiler (warning) | - |
 | `W0064` | a program without the hosted start-up (a kernel image) for Windows | lumec --win64 | - |
+| `W0065` | a program without the hosted start-up (a kernel image) for macOS | lumec --darwin | - |
 
 ## 4. Core builtins (stable)
 
