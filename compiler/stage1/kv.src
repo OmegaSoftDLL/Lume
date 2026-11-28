@@ -1,0 +1,107 @@
+## kv.src -- a persistent key/value TEXT store (`use kv` or `use std/kv`), the same on Linux and Windows.
+##
+## A store is a value {pairs: [{key, value}]} held in insertion order; every operation returns a NEW store (Lume is
+## immutable), nothing is mutated in place. Keys and values are arbitrary strings: newlines, the '=' separator and the
+## '\' escape all round-trip. 100% Lume over the fs_* builtins (fs_read_file, fs_write_sync, fs_rename, fs_remove,
+## fs_path_exists) -- no FFI, no system call named by hand.
+##
+## kv_open(path) -> store            the store loaded from path, or the empty store when path does not exist
+## kv_load(path) -> store            like kv_open but reads path unconditionally ("" / unreadable -> empty store)
+## kv_get(store, key) -> string      the value for key, or "" when key is absent
+## kv_has(store, key) -> int         1 when key is present, else 0
+## kv_set(store, key, value) -> store a new store with key set to value (in place when key already exists, else appended)
+## kv_del(store, key) -> store       a new store without key (unchanged when key is absent)
+## kv_keys(store) -> [string]        the keys, in store order
+## kv_count(store) -> int            how many keys the store holds
+## kv_save(store, path) -> int       write the store to path atomically (path.tmp then rename over path); 1 ok, 0 fail
+## kv_empty() -> store               the empty store
+##
+## FILE FORMAT -- one entry per line, "<enc(key)>=<enc(value)>" ending in a newline (chr 10). enc() escapes with '\':
+##   '\' -> '\\', newline(10) -> '\n', carriage return(13) -> '\r', '=' -> '\='. The separator is the first RAW '='
+##   (one with an even count of backslashes before it; an escaped '\=' inside an encoded key never counts). An empty
+##   store is a zero-byte file. A line with no separator is skipped (tolerant of a truncated write).
+
+fn kv_bs() = chr(92)
+fn kv_empty() = {pairs: Nil}
+
+## --- list helpers -------------------------------------------------------------------------------------------------
+fn kv_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => kv_rev(t, Cons(h, acc))
+fn kv_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => kv_len(t, n + 1)
+fn kv_app(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => Cons(h, kv_app(t, ys))
+
+## --- escaping -----------------------------------------------------------------------------------------------------
+fn kv_enc_ch(c) = if c == kv_bs() then kv_bs() + kv_bs() else if c == chr(10) then kv_bs() + "n" else if c == chr(13) then kv_bs() + "r" else if c == "=" then kv_bs() + "=" else c
+fn kv_enc_go(s, i, n, acc) = if i >= n then acc else kv_enc_go(s, i + 1, n, acc + kv_enc_ch(at(s, i)))
+fn kv_enc(s) = kv_enc_go(s, 0, count(s), "")
+fn kv_dec_esc(d) = if d == "n" then chr(10) else if d == "r" then chr(13) else d
+fn kv_dec_go(s, i, n, acc) = if i >= n then acc else if at(s, i) == kv_bs() then kv_dec_go(s, i + 2, n, acc + kv_dec_esc(at(s, i + 1))) else kv_dec_go(s, i + 1, n, acc + at(s, i))
+fn kv_dec(s) = kv_dec_go(s, 0, count(s), "")
+
+## --- parse: split on newlines, find the separator, decode each side -----------------------------------------------
+fn kv_split(s, i, start, n, acc) = if i >= n then kv_rev(Cons(slice(s, start, n), acc), Nil) else if at(s, i) == chr(10) then kv_split(s, i + 1, i + 1, n, Cons(slice(s, start, i), acc)) else kv_split(s, i + 1, start, n, acc)
+fn kv_sep(line, i, n, bs) = if i >= n then 0 - 1 else let c = at(line, i) in if c == "=" and bs % 2 == 0 then i else if c == kv_bs() then kv_sep(line, i + 1, n, bs + 1) else kv_sep(line, i + 1, n, 0)
+fn kv_parse(lines, acc) = match lines
+    Nil        => acc
+    Cons(h, t) => if count(h) == 0 then kv_parse(t, acc) else let sp = kv_sep(h, 0, count(h), 0) in if sp < 0 then kv_parse(t, acc) else kv_parse(t, Cons({key: kv_dec(slice(h, 0, sp)), value: kv_dec(slice(h, sp + 1, count(h)))}, acc))
+
+## --- serialize ----------------------------------------------------------------------------------------------------
+fn kv_ser_go(pairs, acc) = match pairs
+    Nil        => acc
+    Cons(p, t) => kv_ser_go(t, acc + kv_enc(p.key) + "=" + kv_enc(p.value) + chr(10))
+fn kv_ser(pairs) = kv_ser_go(pairs, "")
+
+## --- load / open --------------------------------------------------------------------------------------------------
+fn kv_load(path) = let txt = fs_read_file(path) in if txt == "" then kv_empty() else {pairs: kv_rev(kv_parse(kv_split(txt, 0, 0, count(txt), Nil), Nil), Nil)}
+fn kv_open(path) = if fs_path_exists(path) == 1 then kv_load(path) else kv_empty()
+
+## --- queries ------------------------------------------------------------------------------------------------------
+fn kv_get_p(pairs, key) = match pairs
+    Nil        => ""
+    Cons(p, t) => if p.key == key then p.value else kv_get_p(t, key)
+fn kv_get(store, key) = kv_get_p(store.pairs, key)
+fn kv_has_p(pairs, key) = match pairs
+    Nil        => 0
+    Cons(p, t) => if p.key == key then 1 else kv_has_p(t, key)
+fn kv_has(store, key) = kv_has_p(store.pairs, key)
+fn kv_keys_p(pairs) = match pairs
+    Nil        => Nil
+    Cons(p, t) => Cons(p.key, kv_keys_p(t))
+fn kv_keys(store) = kv_keys_p(store.pairs)
+fn kv_count(store) = kv_len(store.pairs, 0)
+
+## --- immutable updates --------------------------------------------------------------------------------------------
+fn kv_map_set(pairs, key, value) = match pairs
+    Nil        => Nil
+    Cons(p, t) => if p.key == key then Cons({key: key, value: value}, t) else Cons(p, kv_map_set(t, key, value))
+fn kv_set(store, key, value) = if kv_has_p(store.pairs, key) == 1 then {pairs: kv_map_set(store.pairs, key, value)} else {pairs: kv_app(store.pairs, Cons({key: key, value: value}, Nil))}
+fn kv_filter(pairs, key) = match pairs
+    Nil        => Nil
+    Cons(p, t) => if p.key == key then kv_filter(t, key) else Cons(p, kv_filter(t, key))
+fn kv_del(store, key) = {pairs: kv_filter(store.pairs, key)}
+
+## --- save (atomic) ------------------------------------------------------------------------------------------------
+fn kv_save(store, path) = let tmp = path + ".tmp" in if fs_write_sync(tmp, kv_ser(store.pairs)) == 0 then 0 else fs_rename(tmp, path)
+
+## --- tests (headless: unique probe files in the current directory, removed afterwards) -----------------------------
+fn kv_probe(tag) = "_kv_test_" + tag + "_" + str(os_getpid()) + ".kv"
+fn kv_klist_has(xs, k) = match xs
+    Nil        => 0
+    Cons(h, t) => if h == k then 1 else kv_klist_has(t, k)
+
+fn test_kv_roundtrip() = let s = kv_set(kv_empty(), "a", "1") in kv_get(s, "a") == "1" and kv_get(s, "missing") == "" and kv_has(s, "a") == 1 and kv_has(s, "x") == 0
+fn test_kv_overwrite() = let s = kv_set(kv_set(kv_empty(), "a", "1"), "a", "2") in kv_get(s, "a") == "2" and kv_count(s) == 1
+fn test_kv_delete() = let s = kv_del(kv_set(kv_set(kv_empty(), "a", "1"), "b", "2"), "a") in kv_has(s, "a") == 0 and kv_get(s, "b") == "2" and kv_count(s) == 1
+fn test_kv_count_and_keys() = let s = kv_set(kv_set(kv_set(kv_empty(), "a", "1"), "b", "2"), "c", "3") in kv_count(s) == 3 and kv_klist_has(kv_keys(s), "b") == 1 and kv_klist_has(kv_keys(s), "z") == 0
+fn test_kv_del_absent_is_noop() = let s = kv_set(kv_empty(), "a", "1") in kv_count(kv_del(s, "nope")) == 1
+fn test_kv_encode_roundtrip() = let s = "x" + kv_bs() + "=" + chr(10) + chr(13) + "y" + kv_bs() + kv_bs() in kv_dec(kv_enc(s)) == s
+fn test_kv_persist() = let p = kv_probe("persist") in let s = kv_set(kv_set(kv_empty(), "x", "hello"), "y", "world") in let ok = kv_save(s, p) in let r = kv_open(p) in let z = fs_remove(p) in ok == 1 and kv_get(r, "x") == "hello" and kv_get(r, "y") == "world" and kv_count(r) == 2
+fn test_kv_escaping_roundtrips_through_file() = let p = kv_probe("esc") in let key = "a=b" + chr(10) + "c" in let val = "v" + chr(10) + "=" + kv_bs() + "w" in let s = kv_set(kv_empty(), key, val) in let ok = kv_save(s, p) in let r = kv_open(p) in let z = fs_remove(p) in ok == 1 and kv_get(r, key) == val and kv_count(r) == 1
+fn test_kv_empty_store_is_empty_file() = let p = kv_probe("empty") in let ok = kv_save(kv_empty(), p) in let r = kv_open(p) in let z = fs_remove(p) in ok == 1 and kv_count(r) == 0
+fn test_kv_open_missing_is_empty() = kv_count(kv_open(kv_probe("absent"))) == 0
+fn test_kv_overwrite_persists() = let p = kv_probe("ow") in let s = kv_set(kv_set(kv_empty(), "k", "one"), "k", "two") in let ok = kv_save(s, p) in let r = kv_open(p) in let z = fs_remove(p) in ok == 1 and kv_get(r, "k") == "two" and kv_count(r) == 1
