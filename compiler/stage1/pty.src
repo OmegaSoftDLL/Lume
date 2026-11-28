@@ -1,0 +1,182 @@
+## pty.src -- pseudo-terminal (PTY / ConPTY) support for agents and terminals (`use pty`).
+## Written in Lume, 100% module code: NO new builtin, NO asm. Windows uses the real Win32 ConPTY over the layer's
+## generic call (1010 finds dll!name, 1011 calls it) with real HANDLEs (ReadFile/WriteFile, NOT the fd table);
+## Linux opens /dev/ptmx and drives the master fd with raw syscalls (open 2, read 0, write 1, ioctl 16, dup2 33,
+## fork 57, setsid 112, wait4 61). On a platform that is neither, every call answers "absent": {ok:0}, "", 0 or -1.
+##
+## A pty handle is a record {ok, plat, hpc, win, rout, hproc, pid}. Open it, spawn a child attached to it, then
+## read and write the child's terminal:
+##   pty_open(cols, rows) -> handle            create a pty sized cols x rows; {ok:0,...} on failure or cols/rows <= 0
+##   pty_spawn(pty, cmdline) -> handle         start `cmdline` attached to the pty (Windows: CreateProcessW with the
+##                                             pseudoconsole attribute; Linux: fork + /bin/sh -c as the session leader).
+##                                             Returns the handle with pid/hproc set, or {ok:0} kept with its handles.
+##   pty_run(cmdline, cols, rows) -> handle     pty_open then pty_spawn in one step.
+##   pty_write(pty, s) -> int                  write s to the child's stdin; bytes written, or -1.
+##   pty_read(pty) -> str                      whatever the child has produced right now (short, non-blocking); "" if
+##                                             nothing is available yet.
+##   pty_read_max(pty, max) -> str             pty_read bounded to `max` bytes.
+##   pty_read_wait(pty, timeout_ms) -> str     poll pty_read until some bytes arrive or the deadline passes.
+##   pty_resize(pty, cols, rows) -> int        resize the terminal; 1 ok, 0 not.
+##   pty_close(pty) -> int                     end the pseudoconsole / close the master and reap; 1 ok, 0 absent.
+##
+## Semantics: cols is the terminal width in characters, rows the height. pty_read never blocks (Windows peeks the
+## pipe first; Linux sets O_NONBLOCK on the master). A terminal echoes and adds CR, so a line typed as "x\n" reads
+## back around "x\r\n" plus the program's own output.
+
+fn pty_win() = os_platform() == "windows"
+fn pty_plat() = os_platform()
+
+## --- generic Win32 marshalling (same scheme as winsys/process, kept local so this module imports nothing) ----------
+fn pty_cz(s) = buf_from_str(s + chr(0))
+fn pty_u32(b, o) = buf_get(b, o) + 256 * buf_get(b, o + 1) + 65536 * buf_get(b, o + 2) + 16777216 * buf_get(b, o + 3)
+fn pty_u64(b, o) = bit_or(pty_u32(b, o), bit_shl(pty_u32(b, o + 4), 32))
+fn pty_put64(b, o, v, k) = if k >= 8 then b else pty_put64(buf_set(b, o + k, bit_and(bit_shr(v, 8 * k), 255)), o, v, k + 1)
+fn pty_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => pty_len(t, n + 1)
+fn pty_args(b, xs, o) = match xs
+    Nil        => b
+    Cons(h, t) => pty_args(pty_put64(b, o, h, 0), t, o + 8)
+fn pty_fn(dll, name) = let d = pty_cz(dll) in let n = pty_cz(name) in sys_call(1010, buf_addr(d), buf_addr(n), 0, 0, 0)
+fn pty_callq(dll, name, xs) = let fp = pty_fn(dll, name) in if fp <= 0 then 0 - 1 else let n = pty_len(xs, 0) in let a = pty_args(buf_new(8 * n + 8), xs, 0) in sys_call(1011, fp, buf_addr(a), n, 0, 0)
+fn pty_call(dll, name, xs) = bit_and(pty_callq(dll, name, xs), 4294967295)
+fn pty_closeh(h) = pty_call("kernel32.dll", "CloseHandle", Cons(h, Nil))
+## argument-list constructors (CreateProcessW needs ten, UpdateProcThreadAttribute seven)
+fn pc1(a) = Cons(a, Nil)
+fn pc2(a, b) = Cons(a, Cons(b, Nil))
+fn pc4(a, b, c, d) = Cons(a, Cons(b, Cons(c, Cons(d, Nil))))
+fn pc5(a, b, c, d, e) = Cons(a, pc4(b, c, d, e))
+fn pc6(a, b, c, d, e, f) = Cons(a, pc5(b, c, d, e, f))
+fn pc7(a, b, c, d, e, f, g) = Cons(a, pc6(b, c, d, e, f, g))
+fn pc10(a, b, c, d, e, f, g, h, i, j) = Cons(a, Cons(b, Cons(c, pc7(d, e, f, g, h, i, j))))
+
+## --- UTF-8 -> UTF-16LE NUL-terminated (for a mutable LPWSTR command line) ------------------------------------------
+fn pty_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pty_rev(t, Cons(h, acc))
+fn pty_cp(s, i) = let c = ord_at(s, i) in if c < 128 then {cp: c, n: 1} else if c < 224 then {cp: (c - 192) * 64 + ord_at(s, i + 1) - 128, n: 2} else if c < 240 then {cp: ((c - 224) * 64 + ord_at(s, i + 1) - 128) * 64 + ord_at(s, i + 2) - 128, n: 3} else {cp: (((c - 240) * 64 + ord_at(s, i + 1) - 128) * 64 + ord_at(s, i + 2) - 128) * 64 + ord_at(s, i + 3) - 128, n: 4}
+fn pty_units(s, i, acc) = if i >= count(s) then pty_rev(acc, Nil) else let r = pty_cp(s, i) in if r.cp >= 65536 then pty_units(s, i + r.n, Cons(56320 + (r.cp - 65536) % 1024, Cons(55296 + (r.cp - 65536) / 1024, acc))) else pty_units(s, i + r.n, Cons(r.cp, acc))
+fn pty_wput(b, us, o) = match us
+    Nil        => b
+    Cons(u, t) => pty_wput(buf_set(buf_set(b, o, u % 256), o + 1, u / 256), t, o + 2)
+fn pty_wstr(s) = let us = pty_units(s, 0, Nil) in pty_wput(buf_new(2 * pty_len(us, 0) + 2), us, 0)
+
+## --- struct packers ------------------------------------------------------------------------------------------------
+## COORD is {SHORT X; SHORT Y}; a 4-byte struct passes by value in one 64-bit argument slot as (Y << 16) | X.
+fn pty_coord(cols, rows) = bit_or(bit_and(cols, 65535), bit_shl(bit_and(rows, 65535), 16))
+## winsize is {u16 ws_row; u16 ws_col; u16 ws_xpixel; u16 ws_ypixel}: rows at 0, cols at 2.
+fn pty_winsize(cols, rows) = let b = buf_set(buf_set(buf_new(8), 0, bit_and(rows, 255)), 1, bit_and(bit_shr(rows, 8), 255)) in buf_set(buf_set(b, 2, bit_and(cols, 255)), 3, bit_and(bit_shr(cols, 8), 255))
+## STARTUPINFOEXW (x64): STARTUPINFOW is 104 bytes, then LPPROC_THREAD_ATTRIBUTE_LIST at 104; total 112.
+## cb (DWORD at 0) must be sizeof = 112; lpAttributeList (pointer at 104) is the initialized attribute list.
+fn pty_si(al) = let b = pty_put64(buf_new(112), 0, 112, 0) in pty_put64(b, 104, buf_addr(al), 0)
+
+fn pty_none() = {ok: 0, plat: pty_plat(), hpc: 0, win: 0 - 1, rout: 0 - 1, hproc: 0, pid: 0}
+
+## --- Windows ConPTY ------------------------------------------------------------------------------------------------
+## CreatePipe(&hRead, &hWrite, lpSecAttr 0, nSize 0): both ends are HANDLEs (64-bit), kept with pty_u64.
+fn pty_pipe() = let r = buf_new(8) in let w = buf_new(8) in let ok = pty_call("kernel32.dll", "CreatePipe", pc4(buf_addr(r), buf_addr(w), 0, 0)) in if ok == 0 then {ok: 0, r: 0, w: 0} else {ok: 1, r: pty_u64(r, 0), w: pty_u64(w, 0)}
+## CreatePseudoConsole(COORD size, HANDLE hInput, HANDLE hOutput, DWORD flags, HPCON* phPC) -> HRESULT (0 = S_OK).
+## hInput is the read end of the pipe the parent writes to; hOutput the write end of the pipe the parent reads from.
+## After it succeeds the pseudoconsole owns those two ends, so the parent closes them and keeps in.w / out.r.
+fn pty_open_win(cols, rows) =
+  let ip = pty_pipe() in
+  let op = pty_pipe() in
+  if ip.ok == 0 or op.ok == 0 then (let z = pty_closeh(ip.r) + pty_closeh(ip.w) + pty_closeh(op.r) + pty_closeh(op.w) in pty_none())
+  else let phpc = buf_new(8) in
+  let hr = pty_call("kernel32.dll", "CreatePseudoConsole", pc5(pty_coord(cols, rows), ip.r, op.w, 0, buf_addr(phpc))) in
+  if hr != 0 then (let z = pty_closeh(ip.r) + pty_closeh(ip.w) + pty_closeh(op.r) + pty_closeh(op.w) in pty_none())
+  else let hpc = pty_u64(phpc, 0) in
+  let c1 = pty_closeh(ip.r) in
+  let c2 = pty_closeh(op.w) in
+  {ok: 1, plat: "windows", hpc: hpc, win: ip.w, rout: op.r, hproc: 0, pid: 0}
+
+## Build STARTUPINFOEXW + a one-entry attribute list carrying PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE (0x00020016),
+## then CreateProcessW(NULL, cmdline*, 0, 0, bInherit FALSE, EXTENDED_STARTUPINFO_PRESENT 0x00080000, 0, 0, &si, &pi).
+fn pty_spawn_win(p, cmdline) =
+  let cmd = pty_wstr(cmdline) in
+  let sz = buf_new(8) in
+  let i0 = pty_call("kernel32.dll", "InitializeProcThreadAttributeList", pc4(0, 1, 0, buf_addr(sz))) in
+  let need = pty_u64(sz, 0) in
+  if need <= 0 then {p with ok: 0} else
+  let al = buf_new(need) in
+  let i1 = pty_call("kernel32.dll", "InitializeProcThreadAttributeList", pc4(buf_addr(al), 1, 0, buf_addr(sz))) in
+  if i1 == 0 then {p with ok: 0} else
+  let up = pty_call("kernel32.dll", "UpdateProcThreadAttribute", pc7(buf_addr(al), 0, 131094, p.hpc, 8, 0, 0)) in
+  if up == 0 then {p with ok: 0} else
+  let si = pty_si(al) in
+  let pi = buf_new(24) in
+  let ok = pty_call("kernel32.dll", "CreateProcessW", pc10(0, buf_addr(cmd), 0, 0, 0, 524288, 0, 0, buf_addr(si), buf_addr(pi))) in
+  if ok == 0 then {p with ok: 0} else
+  let hproc = pty_u64(pi, 0) in
+  let ct = pty_closeh(pty_u64(pi, 8)) in
+  {p with hproc: hproc, pid: pty_u32(pi, 16)}
+
+fn pty_write_win(p, s) = let b = buf_from_str(s) in let wr = buf_new(8) in let ok = pty_call("kernel32.dll", "WriteFile", pc5(p.win, buf_addr(b), count(s), buf_addr(wr), 0)) in if ok == 0 then 0 - 1 else pty_u32(wr, 0)
+## PeekNamedPipe(h, 0, 0, 0, &avail, 0) first, so ReadFile only asks for bytes that are there and never blocks.
+fn pty_read_win(p, max) = let avb = buf_new(8) in let pk = pty_call("kernel32.dll", "PeekNamedPipe", pc6(p.rout, 0, 0, 0, buf_addr(avb), 0)) in if pk == 0 then "" else let av = pty_u32(avb, 0) in if av <= 0 then "" else let n = (if av < max then av else max) in let b = buf_new(n) in let rd = buf_new(8) in let ok = pty_call("kernel32.dll", "ReadFile", pc5(p.rout, buf_addr(b), n, buf_addr(rd), 0)) in if ok == 0 then "" else buf_to_str(b, 0, pty_u32(rd, 0))
+fn pty_resize_win(p, cols, rows) = let hr = pty_call("kernel32.dll", "ResizePseudoConsole", pc2(p.hpc, pty_coord(cols, rows))) in if hr == 0 then 1 else 0
+fn pty_close_win(p) = let a = pty_call("kernel32.dll", "ClosePseudoConsole", pc1(p.hpc)) in let b = pty_closeh(p.win) in let c = pty_closeh(p.rout) in let d = (if p.hproc != 0 then pty_closeh(p.hproc) else 0) in 1
+
+## --- Linux /dev/ptmx -----------------------------------------------------------------------------------------------
+## open /dev/ptmx (O_RDWR|O_NOCTTY = 258), unlock (TIOCSPTLCK 0x40045431 set to 0), read the slave number
+## (TIOCGPTN 0x80045430), set the window size (TIOCSWINSZ 0x5414) and make the master non-blocking (fcntl F_SETFL
+## O_NONBLOCK). The slave number is carried in the handle's `hpc` field for the child to open /dev/pts/N.
+fn pty_open_lin(cols, rows) =
+  let m = sys_call(2, buf_addr(pty_cz("/dev/ptmx")), 258, 0, 0, 0) in
+  if m < 0 then pty_none() else
+  let u = sys_call(16, m, 1074025521, buf_addr(buf_new(4)), 0, 0) in
+  let nbuf = buf_new(4) in
+  let g = sys_call(16, m, 2147767344, buf_addr(nbuf), 0, 0) in
+  if u < 0 or g < 0 then (let c = sys_call(3, m, 0, 0, 0, 0) in pty_none()) else
+  let sw = sys_call(16, m, 21524, buf_addr(pty_winsize(cols, rows)), 0, 0) in
+  let nb = sys_call(72, m, 4, 2048, 0, 0) in
+  {ok: 1, plat: "linux", hpc: pty_u32(nbuf, 0), win: m, rout: m, hproc: 0, pid: 0}
+
+## In the child: become a session leader (setsid 112), open the slave, make it the controlling tty (TIOCSCTTY
+## 0x540E), wire it to stdin/stdout/stderr, drop the master, then exec `/bin/sh -c cmdline`.
+fn pty_child_lin(p, cmdline) =
+  let sid = sys_call(112, 0, 0, 0, 0, 0) in
+  let s = sys_call(2, buf_addr(pty_cz("/dev/pts/" + str(p.hpc))), 2, 0, 0, 0) in
+  let ct = sys_call(16, s, 21518, 0, 0, 0) in
+  let d0 = sys_call(33, s, 0, 0, 0, 0) in
+  let d1 = sys_call(33, s, 1, 0, 0, 0) in
+  let d2 = sys_call(33, s, 2, 0, 0, 0) in
+  let cm = sys_call(3, p.win, 0, 0, 0, 0) in
+  let cs = (if s > 2 then sys_call(3, s, 0, 0, 0, 0) else 0) in
+  let e = os_exec("/bin/sh", pc2("-c", cmdline)) in
+  os_exit(127)
+
+fn pty_spawn_lin(p, cmdline) = let pid = sys_call(57, 0, 0, 0, 0, 0) in if pid == 0 then pty_child_lin(p, cmdline) else if pid < 0 then {p with ok: 0} else {p with pid: pid}
+fn pty_write_lin(p, s) = let b = buf_from_str(s) in let r = sys_call(1, p.win, buf_addr(b), count(s), 0, 0) in if r < 0 then 0 - 1 else r
+fn pty_read_lin(p, max) = let b = buf_new(max) in let r = sys_call(0, p.win, buf_addr(b), max, 0, 0) in if r > 0 then buf_to_str(b, 0, r) else ""
+fn pty_resize_lin(p, cols, rows) = let r = sys_call(16, p.win, 21524, buf_addr(pty_winsize(cols, rows)), 0, 0) in if r == 0 then 1 else 0
+fn pty_close_lin(p) = let c = sys_call(3, p.win, 0, 0, 0, 0) in let w = (if p.pid > 0 then sys_call(61, p.pid, buf_addr(buf_new(8)), 1, 0, 0) else 0) in 1
+
+## --- unified surface -----------------------------------------------------------------------------------------------
+fn pty_open(cols, rows) = if cols <= 0 or rows <= 0 then pty_none() else if pty_win() then pty_open_win(cols, rows) else pty_open_lin(cols, rows)
+fn pty_spawn(p, cmdline) = if p.ok == 0 then p else if pty_win() then pty_spawn_win(p, cmdline) else pty_spawn_lin(p, cmdline)
+fn pty_run(cmdline, cols, rows) = pty_spawn(pty_open(cols, rows), cmdline)
+fn pty_write(p, s) = if p.ok == 0 then 0 - 1 else if pty_win() then pty_write_win(p, s) else pty_write_lin(p, s)
+fn pty_read_max(p, max) = if p.ok == 0 or max <= 0 then "" else if pty_win() then pty_read_win(p, max) else pty_read_lin(p, max)
+fn pty_read(p) = pty_read_max(p, 65536)
+fn pty_rw(p, deadline) = let s = pty_read(p) in if count(s) > 0 then s else if os_monotonic_ns() >= deadline then "" else (let z = os_sleep_ms(5) in pty_rw(p, deadline))
+fn pty_read_wait(p, timeout_ms) = if p.ok == 0 or timeout_ms <= 0 then "" else pty_rw(p, os_monotonic_ns() + timeout_ms * 1000000)
+fn pty_resize(p, cols, rows) = if p.ok == 0 then 0 else if pty_win() then pty_resize_win(p, cols, rows) else pty_resize_lin(p, cols, rows)
+fn pty_close(p) = if p.ok == 0 then 0 else if pty_win() then pty_close_win(p) else pty_close_lin(p)
+
+## --- unit tests (`lume test compiler/stage1/pty.src`) --------------------------------------------------------------
+## The struct and fail-closed tests run on every platform. The real echo round-trip is spawn-based and timing
+## sensitive, so it is guarded by LUME_TEST_PTY == "1" (like winsys's LUME_TEST_GUI): the headless battery never
+## spawns, and the integrator sets the variable to confirm it on native Windows and on Linux.
+fn pty_contains(s, n) = pty_find(s, n, 0)
+fn pty_find(s, n, i) = if i + count(n) > count(s) then 0 else if slice(s, i, i + count(n)) == n then 1 else pty_find(s, n, i + 1)
+
+fn test_pty_coord_pack() = let c = pty_coord(80, 24) in bit_and(c, 65535) == 80 and bit_and(bit_shr(c, 16), 65535) == 24
+fn test_pty_winsize_pack() = let b = pty_winsize(132, 43) in buf_get(b, 0) + 256 * buf_get(b, 1) == 43 and buf_get(b, 2) + 256 * buf_get(b, 3) == 132
+fn test_pty_si_layout() = let al = buf_new(16) in let si = pty_si(al) in pty_u32(si, 0) == 112 and pty_u64(si, 104) == buf_addr(al)
+fn test_pty_coord_masks_high_bits() = pty_coord(65536 + 80, 24) == pty_coord(80, 24)
+fn test_pty_bad_size_fails_closed() = pty_open(0, 24).ok == 0 and pty_open(80, 0 - 1).ok == 0
+fn test_pty_write_closed_fails() = pty_write(pty_none(), "x") == 0 - 1
+fn test_pty_read_closed_empty() = pty_read(pty_none()) == "" and pty_read_wait(pty_none(), 0) == ""
+fn test_pty_contains_helper() = pty_contains("abc lume-pty-ok def", "lume-pty-ok") == 1 and pty_contains("nope", "lume-pty-ok") == 0
+fn test_pty_echo_roundtrip() = if os_getenv("LUME_TEST_PTY") != "1" then true else let p = pty_run("echo lume-pty-ok", 80, 24) in if p.ok == 0 or p.pid == 0 then false else let out = pty_read_wait(p, 3000) in let c = pty_close(p) in pty_contains(out, "lume-pty-ok") == 1
