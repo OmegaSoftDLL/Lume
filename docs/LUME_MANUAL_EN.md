@@ -352,7 +352,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             folder, user folders and relative names are refused), `tun_read(t, buf)` (one IP packet: its length,
             0 when none waits, -1), `tun_write(t, buf,
             n)`, `tun_wait(t, ms)`, `tun_set_nonblocking(t)`, `tun_set_ipv4(t, addr, prefix)`, `tun_set_mtu(t, mtu)`,
-            `tun_set_up(t)` ("" or the reason), `tun_close(t)`; on Linux the fd works with epoll
+            `tun_set_up(t)` ("" or the reason), `tun_close(t)`; on Linux the fd works with epoll. Host routes (IPv4,
+            needs admin): `route_add(dest_cidr, gateway, ifindex)` and `route_del(...)` -> 1/0 (a gateway of "0.0.0.0"
+            is on-link; Windows only today, Linux add/del is a follow-up), `route_list()` -> a list of
+            {dest, mask, prefix, gateway, ifindex, metric} (Windows IP Helper API, Linux /proc/net/route)
 - Network control: `use netctl` -> `net_tcp_connect_addr_timeout(ip, port, ms)` (the socket, or -1 when refused,
             unreachable or silent past ms), `net_tcp_nodelay(fd, on)` (1 when set); `use dns` ->
             `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.
@@ -378,12 +381,19 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `os_fd_close(fd)`, `os_run_capture_limit(prog, args, max_bytes, timeout_ms)` -> `{status, exit_code, out,}
             `{err, out_truncated, err_truncated, timed_out}` (at most max_bytes kept per stream, the rest
             drained; the tree killed at the deadline)
+- Pseudo-terminal: `use pty` -> `pty_open(cols, rows)`, `pty_spawn(pty, cmdline)` / `pty_run(cmdline, cols, rows)`,
+            `pty_write(pty, s)`, `pty_read(pty)` (short, non-blocking), `pty_read_wait(pty, timeout_ms)`,
+            `pty_resize(pty, cols, rows)`, `pty_close(pty)`: a real terminal (Windows ConPTY / Linux /dev/ptmx)
 - System inventory: `use sysinfo` -> `fs_statvfs(path)` -> `{ok, total_bytes, free_bytes, available_bytes, type}`,
             `net_interfaces()` -> a list of records (name, mac, up, addresses: ip, prefix, family; no loopback)
             `cpu_cores()` -> `{logical, performance, efficiency}` (hybrid CPUs: P / E cores; all alike: efficiency 0)
             `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (seconds since boot),
             `process_names()` -> a list of `{pid, name}`; `fs_size(path)` -> bytes (0 if missing),
             `fs_is_dir(path)` -> 1 / 0 (Linux and Windows)
+- Key/value store: `use kv` -> `kv_open(path)` (empty when the file is absent), `kv_get(s, key)` ("" when absent),
+            `kv_has(s, key)`, `kv_set(s, key, value)`, `kv_del(s, key)` (each returns a new store), `kv_keys(s)`,
+            `kv_count(s)`, `kv_save(s, path)` -> 1 / 0 (written atomically via path.tmp then rename); a line-based text
+            file that round-trips newlines, `=` and `\` in keys and values, the same on Linux and Windows
 - Windows system (`use winsys`; on Linux every answer is "absent"): registry `reg_get_string(root, key, name)`,
             `reg_get_dword`, `reg_key_exists(root, key)`, `reg_value_exists` (root "HKLM", "HKCU", "HKCR", "HKU");
             sessions `wts_active_console_session()`, `wts_sessions()` (id, state, name), `wts_session_user(id)` (user,

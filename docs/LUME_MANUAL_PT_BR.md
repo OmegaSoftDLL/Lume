@@ -338,7 +338,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    pasta atual, pastas de usuario e nome relativo sao recusados), `tun_read(t, buf)` (um pacote IP: o
                    tamanho, 0 sem pacote, -1), `tun_write(t, buf,
                    n)`, `tun_wait(t, ms)`, `tun_set_nonblocking(t)`, `tun_set_ipv4(t, end, prefixo)`, `tun_set_mtu(t, mtu)`,
-                   `tun_set_up(t)` ("" ou o motivo), `tun_close(t)`; no Linux o fd funciona com epoll
+                   `tun_set_up(t)` ("" ou o motivo), `tun_close(t)`; no Linux o fd funciona com epoll. Rotas do host
+                   (IPv4, exige admin): `route_add(dest_cidr, gateway, ifindex)` e `route_del(...)` -> 1/0 (gateway
+                   "0.0.0.0" e on-link; hoje so Windows, Linux add/del e follow-up), `route_list()` -> lista de
+                   {dest, mask, prefix, gateway, ifindex, metric} (Windows IP Helper API, Linux /proc/net/route)
 - Controle de rede: `use netctl` -> `net_tcp_connect_addr_timeout(ip, porta, ms)` (o socket, ou -1 se recusado,
                    inalcancavel ou calado alem de ms), `net_tcp_nodelay(fd, ligado)` (1 se aplicado); `use dns` ->
                    `dns_tcp_connect_timeout(host, porta, ms)`. Escritos em Lume sobre as duas primitivas abaixo.
@@ -364,12 +367,20 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `os_wait_child(pid)`, `os_kill_tree(pid)`, `os_fd_close(fd)`,
                   `os_run_capture_limit(prog, args, max_bytes, timeout_ms)` (no maximo max_bytes por stream, o resto
                   drenado; arvore morta no prazo; status, exit_code, out, err, out_truncated, err_truncated, timed_out)
+- Pseudo-terminal: `use pty` -> `pty_open(cols, rows)`, `pty_spawn(pty, cmdline)` / `pty_run(cmdline, cols, rows)`,
+                  `pty_write(pty, s)`, `pty_read(pty)` (curto, nao bloqueia), `pty_read_wait(pty, timeout_ms)`,
+                  `pty_resize(pty, cols, rows)`, `pty_close(pty)`: um terminal real (Windows ConPTY / Linux /dev/ptmx)
 - Inventario: `use sysinfo` -> `fs_statvfs(caminho)` (total, livre, disponivel, tipo), `net_interfaces()` (nome,
                   MAC, up, enderecos com prefixo; sem loopback; Linux e Windows), `cpu_cores()` -> `{logical,
                   performance, efficiency}` (CPUs hibridos: nucleos P / E; todos iguais: efficiency 0),
                   `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (segundos desde o
                   boot), `process_names()` -> lista de `{pid, name}`; `fs_size(caminho)` -> bytes (0 se ausente),
                   `fs_is_dir(caminho)` -> 1 / 0 (Linux e Windows)
+- Chave/valor: `use kv` -> `kv_open(caminho)` (vazio quando o arquivo nao existe), `kv_get(s, chave)` ("" se ausente),
+                  `kv_has(s, chave)`, `kv_set(s, chave, valor)`, `kv_del(s, chave)` (cada um retorna um novo store),
+                  `kv_keys(s)`, `kv_count(s)`, `kv_save(s, caminho)` -> 1 / 0 (gravado de forma atomica via caminho.tmp
+                  e rename); arquivo de texto por linhas que preserva quebras de linha, `=` e `\` em chaves e valores,
+                  igual no Linux e no Windows
 - Sistema Windows (`use winsys`; no Linux tudo responde "ausente"): registro `reg_get_string(raiz, chave, nome)`,
                   `reg_get_dword`, `reg_key_exists`, `reg_value_exists`; sessoes `wts_active_console_session()`,
                   `wts_sessions()`, `wts_session_user(id)`, `process_session_id(pid)`, `win_notify(titulo, texto)`,
