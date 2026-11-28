@@ -2225,6 +2225,36 @@ EOF
         if [ "$_mac_out" = "55,42," ] && [ "$_mac_trap_rc" -eq 3 ] && printf '%s' "$_mac_x64_file" | grep -q "Mach-O 64-bit executable x86_64" && [ "$_mac_wasm_out" = "55,42," ] && [ "$_mac_wasm_trap_rc" -eq 3 ]; then ok "phase-5 T2 (#206, #262): native Apple Silicon Mach-O 64 (aarch64-macos-macho), x86_64-macos-macho & wasm32-wasi execution on Darwin (55,42 & exit-3 trap)"; else bad "phase-5 T2 (#206, #262): Mach-O 64 execution (out='$_mac_out'/$_mac_trap_rc x64='$_mac_x64_file' wasm='$_mac_wasm_out'/$_mac_wasm_trap_rc)"; fi
     fi
 
+    # Item C1 (docs/42 section 10): on an Intel Mac the x86_64-macos-macho image that ltarget writes runs as is: no cc
+    # re-link (the 16432-byte Lume layout with the code at file offset 1024 and LC_MAIN, not a 4 KiB clang output),
+    # Darwin write/exit syscalls, 55,42 on stdout and the contract trap's exit 3.
+    if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "x86_64" ]; then
+        _mx_d=$(mktemp -d)
+        cat > "$_mx_d/ok.src" <<'EOF'
+fn fib(n: int) -> int = if n < 2 then n else fib(n - 1) + fib(n - 2)
+fn clamp_pos(x: int) -> int requires x >= 0 ensures result >= 5 = x + 5
+print fib(10)
+print clamp_pos(37)
+EOF
+        cat > "$_mx_d/trap.src" <<'EOF'
+fn sq_not49(x: int) -> int ensures result != 49 = x * x
+print sq_not49(7)
+EOF
+        ../../lume build --target x86_64-macos-macho "$_mx_d/ok.src" -o "$_mx_d/ok" 2>"$_mx_d/err" || true
+        ../../lume build --target x86_64-macos-macho "$_mx_d/trap.src" -o "$_mx_d/trap" 2>>"$_mx_d/err" || true
+        _mx_out=$("$_mx_d/ok" 2>/dev/null | tr '\n' ',' || true)
+        _mx_rc=0
+        "$_mx_d/ok" >/dev/null 2>&1 || _mx_rc=$?
+        _mx_trap_rc=0
+        "$_mx_d/trap" >/dev/null 2>&1 || _mx_trap_rc=$?
+        _mx_size=$(wc -c < "$_mx_d/ok" 2>/dev/null | tr -d ' ' || echo 0)
+        _mx_magic=$(od -An -tx1 -N4 "$_mx_d/ok" 2>/dev/null | tr -d ' \n')
+        _mx_main=$(otool -l "$_mx_d/ok" 2>/dev/null | grep -A2 'cmd LC_MAIN' | grep -c 'entryoff 1024' || true)
+        _mx_sys=$(otool -tv "$_mx_d/ok" 2>/dev/null | grep -c "\$0x200000[14], %eax" || true)
+        if [ "$_mx_out" = "55,42," ] && [ "$_mx_rc" -eq 0 ] && [ "$_mx_trap_rc" -eq 3 ] && [ "$_mx_size" = "16432" ] && [ "$_mx_magic" = "cffaedfe" ] && [ "$_mx_main" = "1" ] && [ "$_mx_sys" -ge 2 ]; then ok "item C1: x86_64-macos-macho written by ltarget runs natively on an Intel Mac, unsigned and without a cc re-link (55,42, exit 0, contract trap exit 3, LC_MAIN, Darwin syscalls)"; else bad "item C1: x86_64-macos-macho native run (out='$_mx_out'/$_mx_rc trap=$_mx_trap_rc size=$_mx_size magic=$_mx_magic main=$_mx_main sys=$_mx_sys)"; cat "$_mx_d/err" 2>/dev/null; fi
+        rm -rf "$_mx_d"
+    fi
+
     # Issue #262: Network installer (docs/install.src) clean-runner install, self-verify, and SHA-256 tamper rejection
     _ni_d=$(mktemp -d)
     _ni_os=$(uname -s)

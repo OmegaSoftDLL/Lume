@@ -388,9 +388,21 @@ HEAD, and the **Stage-0 seed builds natively and clean with clang** (`make` in `
 `ltarget.src` already ships an **x86_64-macos-macho** writer in its verified-core universal backend — the foothold to
 validate on real hardware and then wire into `lasm --macho`.
 
+**C1 phase 1 done (2026-11-28): first native Mach-O on real Apple hardware.** `lume build --target x86_64-macos-macho`
+runs ltarget (through the seed on the Mac) and the image it writes is the executable: a 16432-byte Mach-O 64 with
+`LC_MAIN` through dyld, `LC_LOAD_DYLIB libSystem`, the code at file offset 1024 and direct BSD syscalls (`write`
+0x2000004, `exit` 0x2000001). On this Intel Mac it runs unsigned and prints `55`, `42` with exit 0; the contract trap
+exits 3. Until now the legacy dispatcher threw the Lume image away on Darwin and re-linked its code through `cc`; it now
+does that only for the AArch64 image on Apple Silicon (signing, C7). Regression: `bootstrap/lume0/tests/run.sh`, block
+"item C1" (Darwin x86_64 only; it fails on the `cc` re-link: size 4272, no `LC_MAIN` at 1024). Also fixed on the way:
+`lume test` on macOS failed on its second run (BSD `mktemp` leaves `XXXXXX.src` unexpanded). Open, found here: on
+macOS `lume run`/`lume test` of a `.src` go through the Lume-in-seed interpreter (`data_eval.lume`), which answers 0
+for a builtin it does not implement (`emit`, `os_getenv`, `mmio_volatile_*`...), so a test file reports nothing and
+exits 0. It closes with C1 phase 2 (native Mach-O `lumec`/`lasm`, the real runtime): phase 2 is next.
+
 | # | Item | Where | Size | Status |
 | --- | --- | --- | --- | --- |
-| C1 | `lasm --macho`: Mach-O object/executable emission (mirror of `--pe`) | draft on Linux, validate on Mac | large | [ ] |
+| C1 | `lasm --macho`: Mach-O object/executable emission (mirror of `--pe`) | draft on Linux, validate on Mac | large | [~] phase 1 (ltarget writer on real hardware) done; phase 2 (`lasm --macho`, real runtime) next |
 | C2 | `cocoa.src`: the Apple surface over `objc_msg`/`objc_get_class`/`sel_register_name` (mirror of `winsys.src`/`ws_call`) | draft on Linux | medium | [ ] |
 | C3 | FFI marshaller for the Apple AArch64 ABI + `objc_msgSend` variants (`_stret`/`_fpret` on x86-64; single entry on arm64) | Mac-only to validate | large | [ ] |
 | C4 | `darwin_layer.s`: the irreducible Darwin ABI floor — Mach-O `_start`, BSD/Mach syscall boundary (class `0x2000000`), dyld symbol resolver (`dlopen`/`dlsym`) | Mac-only | large | [ ] |

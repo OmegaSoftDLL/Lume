@@ -528,13 +528,14 @@ cmd_build() {
                 _thex=${_tres#HEX:*:}
                 hex_to_bin_file "$_thex" "$_out"
                 chmod +x "$_out" 2>/dev/null || true
+                # x86_64-macos-macho: the Mach-O that ltarget wrote is the executable (LC_MAIN through dyld, BSD
+                # syscalls); it runs unsigned on an Intel Mac, so it is never re-linked. Only the AArch64 image is
+                # still re-linked through cc on Apple Silicon, which refuses an unsigned binary (docs/42 section 10, C7).
                 if [ "$(uname -s)" = "Darwin" ]; then
                     case "$_target" in
+                        *x86_64*) ;;
                         *macos*|*darwin*)
                             _march="arm64"
-                            case "$_target" in
-                                *x86_64*) _march="x86_64" ;;
-                            esac
                             if command -v perl >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
                                 _ms=$(mktemp).s
                                 perl -e '
@@ -1221,18 +1222,21 @@ cmd_test() {
         fi
         case "$_file" in
             *.src)
-                _bundled=$(mktemp "${TMPDIR:-/tmp}/lume_tb_XXXXXX.src")
+                # BSD mktemp (macOS) leaves a template with a suffix such as XXXXXX.src unexpanded, so the second
+                # run failed with "File exists": the .src files live in a private mktemp -d directory instead.
+                _tdir=$(mktemp -d "${TMPDIR:-/tmp}/lume_test.XXXXXX")
+                _bundled="$_tdir/bundle.src"
                 if ! bundle_src_if_needed "$_file" "$_bundled"; then
-                    rm -f "$_bundled"
+                    rm -rf "$_tdir"
                     _overall=1
                     continue
                 fi
-                _tmpsrc=$(mktemp "${TMPDIR:-/tmp}/lume_test_XXXXXX.src")
+                _tmpsrc="$_tdir/test.src"
                 run_core_tool ltest "$_bundled" > "$_tmpsrc"
                 if ! cmd_run "$_tmpsrc"; then
                     _overall=1
                 fi
-                rm -f "$_bundled" "$_tmpsrc"
+                rm -rf "$_tdir"
                 ;;
             *)
                 if ! run_surface_tests "$_file"; then
