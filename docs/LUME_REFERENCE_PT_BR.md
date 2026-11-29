@@ -1043,7 +1043,8 @@ de suporte longo: `docs/STABILITY.md`). `grad`,
   formato das chamadas no assembly).
 - O macOS em Intel (x86_64) roda o toolchain nativo: programas, dylibs e objetos Mach-O, FFI C pelo dyld, Swift por
   um `.modulemap` gerado; o Apple Silicon (AArch64) cobre so o nucleo verificado (write / exit); `winsys` existe so
-  no Windows.
+  no Windows. `lume build` assina o executavel macOS ad hoc (`codesign -s -`, identificador `lume`;
+  `LUME_CODESIGN=0` o deixa sem assinatura) e `lume build -g` guarda nele DWARF v4 para lldb, atos e dwarfdump.
 
 ## 11. Mudou nesta versao
 

@@ -1034,7 +1034,8 @@ line: `docs/STABILITY.md`). `grad`, `value_and_grad`, `jvp`,
   call shape in the assembly).
 - macOS on Intel (x86_64) runs the native toolchain: Mach-O programs, dylibs and objects, C FFI through dyld, Swift
   through a generated `.modulemap`; Apple Silicon (AArch64) covers the verified core only (write / exit); `winsys`
-  exists only on Windows.
+  exists only on Windows. `lume build` signs a macOS executable ad hoc (`codesign -s -`, identifier `lume`;
+  `LUME_CODESIGN=0` leaves it unsigned) and `lume build -g` keeps DWARF v4 in it for lldb, atos and dwarfdump.
 
 ## 11. Changed in this version
 

@@ -1562,6 +1562,13 @@ EOF
         (cd "$ntmp" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c2_cocoa.src -o c2_cocoa >c2.err 2>&1 && ./c2_cocoa >c2.out 2>>c2.err)
         if [ "$(tr '\n' ',' <"$ntmp/c2.out" 2>/dev/null)" = "1,lume,1," ]; then ok "C2: use cocoa reaches NSProcessInfo, NSString and AppKit through the Objective-C runtime (--link objc)"; else bad "C2: use cocoa (Objective-C runtime)"; head -5 "$ntmp/c2.out" "$ntmp/c2.err" 2>/dev/null; fi
     fi
+    # C7 (docs/42 section 10): lume build signs a macOS executable ad hoc; codesign --verify accepts it (static form,
+    # -g form with the __DWARF segment), it still runs, and LUME_CODESIGN=0 leaves the output unsigned
+    if [ "$_darwin" = 1 ] && [ -x /usr/bin/codesign ]; then
+        printf 'fn sq(x: int) -> int = x * x\nprint sq(7)\n' >"$ntmp/c7_sign.src"
+        (cd "$ntmp" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build c7_sign.src -o c7_sign >c7.err 2>&1 && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build -g c7_sign.src -o c7_sign_g >>c7.err 2>&1 && LUME_CODESIGN=0 LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build c7_sign.src -o c7_plain >>c7.err 2>&1)
+        if /usr/bin/codesign --verify "$ntmp/c7_sign" 2>>"$ntmp/c7.err" && /usr/bin/codesign --verify "$ntmp/c7_sign_g" 2>>"$ntmp/c7.err" && ! /usr/bin/codesign --verify "$ntmp/c7_plain" 2>/dev/null && [ "$("$ntmp/c7_sign")" = "49" ] && [ "$("$ntmp/c7_sign_g")" = "49" ]; then ok "C7: lume build signs macOS executables ad hoc (codesign --verify on the static and -g forms; LUME_CODESIGN=0 opts out)"; else bad "C7: ad-hoc codesign of lume build output"; head -5 "$ntmp/c7.err"; fi
+    fi
     # Negative #191 checks: (1) [ffi] libs without "ffi" in [capabilities] fails with [E0200]; (2) non-scalar WASM export fails with [I0002]
     printf '@manifest\n[package]\nname = "bad_ffi_man"\nversion = "0.1.0"\n[capabilities]\nallow = ["io"]\n[ffi]\nlibs = ["c"]\n' | "$ntmp/lmod" >"$ntmp/ffi_91/bad_man.out" 2>"$ntmp/ffi_91/bad_man.err"; ffi91_bman=$?
     printf '@export("C")\npub fn bad_wasm_str(x: int) -> str = "not-i64"\nprint 0\n' >"$ntmp/ffi_91/bad_wasm.src"

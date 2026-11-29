@@ -30,6 +30,26 @@ On every measured workload Windows is at or above Linux, and the identical check
 bytes. The 1080p colour convert is under the 16 ms per-frame budget on both. These are this machine's numbers;
 re-run the benchmark to refresh them on other hardware.
 
+## macOS (2026-11-29, Intel Mac)
+
+Same source, `lume run bench_parity.src` on the macOS build host (Core i7-6820HQ, Skylake 2015, macOS 26), three runs:
+
+| Workload | macOS (i7-6820HQ) | Linux / Windows table above (other, newer machine) |
+| --- | --- | --- |
+| X25519 scalar multiplication | 909 .. 935 µs / op | 733 / 593 µs / op |
+| `buf_set` + `buf_get` | 29 .. 30 ns / op | 10 / 8 ns / op |
+| BGRA→I420, 1920×1080 | 13.7 .. 14.3 ms / frame | 9.3 / 8.2 ms / frame |
+| checksum | 603444000 | 603444000 (identical) |
+
+The checksum is identical, so macOS did the same work. The times are not a same-hardware comparison: this Mac has no
+Linux to boot and no virtual machine, and the code is the one lumec emits on Linux (the Darwin form only changes the
+syscall boundary). The measured sections make no system call: `time -l` on a 40 M-iteration `buf_set`/`buf_get`
+loop gives 1.56 s user, 0.01 s sys and 0 page faults. The `buf` row is dominated by the three 64-bit `idivq` per
+iteration (`i % 4096`, `i % 256`), 40 to 90 cycles each on Skylake against about 15 on recent cores; a loop with
+one `idivq` alone takes 9 ns here. So macOS adds nothing to these workloads; a same-hardware Linux / macOS
+comparison needs a dual-boot or a Linux VM on this Mac. (A literal `%` / `/` by a power of two compiled as a shift and
+mask instead of `idivq` would speed this row up on every system.)
+
 ## Benchmark source
 
 ```lume
