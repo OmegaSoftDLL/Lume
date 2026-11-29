@@ -365,8 +365,14 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `os_run_capture_limit(prog, args, max_bytes, timeout_ms)` (no maximo max_bytes por stream, o resto
                   drenado; arvore morta no prazo; status, exit_code, out, err, out_truncated, err_truncated, timed_out)
 - Inventario: `use sysinfo` -> `fs_statvfs(caminho)` (total, livre, disponivel, tipo), `net_interfaces()` (nome,
-                  MAC, up, enderecos com prefixo; sem loopback; Linux e Windows), `cpu_cores()` -> `{logical,
+                  MAC, up, enderecos com prefixo; sem loopback; Linux, Windows e macOS), `cpu_cores()` -> `{logical,
                   performance, efficiency}` (CPUs hibridos: nucleos P / E; todos iguais: efficiency 0)
+- Sistema Apple (`use cocoa`; macOS, programa construido com `--link objc` ou `[ffi] libs = ["objc"]`; nos outros
+                  sistemas tudo responde "ausente"): `cocoa_open()`, `cocoa_class(c, nome)`, `cocoa_sel(c, nome)`,
+                  `cocoa_send(c, obj, sel, args)` / `cocoa_msg(c, obj, nome_sel, args)` (objc_msgSend com palavras),
+                  `cocoa_nsstring(c, s)`, `cocoa_str(c, ns)`, `cocoa_cstr(p)`, `cocoa_appkit(c)`, `cocoa_cpu_count(c)`,
+                  `cocoa_process_name(c)`, `cocoa_os_version(c)`; o resolvedor `sys_call(1010, lib, sym)` e a chamada
+                  generica `sys_call(1011, fp, args, n)` da camada, como no Windows
 - Sistema Windows (`use winsys`; no Linux tudo responde "ausente"): registro `reg_get_string(raiz, chave, nome)`,
                   `reg_get_dword`, `reg_key_exists`, `reg_value_exists`; sessoes `wts_active_console_session()`,
                   `wts_sessions()`, `wts_session_user(id)`, `process_session_id(pid)`; `services_running()`
@@ -1200,7 +1206,7 @@ print run_lumeputer_demo()
 | `[L0010]` | Ligacao              | Um simbolo definido duas vezes na mesma imagem, o que mandaria chamadas para a rotina errada. |
 | `[L0002]` | Escape de String     | Sequencia de escape desconhecida em string (validos: `\n`, `\r`, `\t`, `\b`, `\f`, `\0`, `\xHH`, `\'`, `\"`, `\\`, `\{`, `\}`, `\$`). |
 | `[W0002]` | Scanner de Segredos  | Chave privada ou token detectado no codigo-fonte durante `--protect`; remova o segredo literal. |
-| `[W0003]` | Nome Duplicado       | Um nome definido em dois modulos do mesmo programa e usado sem qualificar onde dois deles sao visiveis (aviso: cada modulo fica com o seu; usos totalmente qualificados nao avisam). Renomeie um, use `priv` em um, ou escreva `modulo.nome`. |
+| `[W0003]` | Nome Duplicado       | Um nome definido em dois modulos do mesmo programa e usado sem qualificar onde dois deles sao visiveis (erro de compilacao; usos totalmente qualificados nao avisam). Renomeie um, use `priv` em um, ou escreva `modulo.nome`. |
 | `[W0004]` | f64 com int          | Um operador aritmetico mistura f64 e int (aviso: o int e convertido em execucao). Escreva `f64(n)` para deixar explicito, ou `f64_int(x)` para um resultado int. |
 | `[W0005]` | Obsoleto             | A funcao esta marcada com `## Deprecated: <mensagem>` (comentario logo acima dela) e e chamada de outro modulo. Ela continua funcionando por pelo menos uma versao MINOR inteira (docs/STABILITY.md); passe para a substituta indicada. |
 

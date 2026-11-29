@@ -1032,7 +1032,9 @@ line: `docs/STABILITY.md`). `grad`, `value_and_grad`, `jvp`,
 - Constant list and record literals (nested ones too) are shared static data: they are never mutated (Lume values are immutable).
 - Record flattening inlines small functions; `LUME_FL=off` turns it off (for measuring allocation or reading the
   call shape in the assembly).
-- macOS targets cover the verified core only (write / exit); `winsys` exists only on Windows.
+- macOS on Intel (x86_64) runs the native toolchain: Mach-O programs, dylibs and objects, C FFI through dyld, Swift
+  through a generated `.modulemap`; Apple Silicon (AArch64) covers the verified core only (write / exit); `winsys`
+  exists only on Windows.
 
 ## 11. Changed in this version
 

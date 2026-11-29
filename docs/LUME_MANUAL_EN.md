@@ -381,6 +381,12 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - System inventory: `use sysinfo` -> `fs_statvfs(path)` -> `{ok, total_bytes, free_bytes, available_bytes, type}`,
             `net_interfaces()` -> a list of records (name, mac, up, addresses: ip, prefix, family; no loopback)
             `cpu_cores()` -> `{logical, performance, efficiency}` (hybrid CPUs: P / E cores; all alike: efficiency 0)
+- Apple system (`use cocoa`; macOS, a program built with `--link objc` or `[ffi] libs = ["objc"]`; elsewhere every
+            answer is "absent"): `cocoa_open()` -> `{ok, err, ms, gc, sr}`, `cocoa_class(c, name)`, `cocoa_sel(c, name)`,
+            `cocoa_send(c, obj, sel, args)` / `cocoa_msg(c, obj, selname, args)` (objc_msgSend with words),
+            `cocoa_nsstring(c, s)`, `cocoa_str(c, ns)`, `cocoa_cstr(p)`, `cocoa_appkit(c)`, `cocoa_cpu_count(c)`,
+            `cocoa_process_name(c)`, `cocoa_os_version(c)`; the layer's run-time resolver `sys_call(1010, lib, sym)` and
+            generic call `sys_call(1011, fp, args, n)` as on Windows
 - Windows system (`use winsys`; on Linux every answer is "absent"): registry `reg_get_string(root, key, name)`,
             `reg_get_dword`, `reg_key_exists(root, key)`, `reg_value_exists` (root "HKLM", "HKCU", "HKCR", "HKU");
             sessions `wts_active_console_session()`, `wts_sessions()` (id, state, name), `wts_session_user(id)` (user,
@@ -1242,7 +1248,7 @@ print run_lumeputer_demo()
 | `[L0010]` | Link                 | A symbol is defined twice in one image, which would otherwise send calls to the wrong routine. |
 | `[L0002]` | String Escape        | Unknown escape sequence in string literal (valid escapes: `\n`, `\r`, `\t`, `\b`, `\f`, `\0`, `\xHH`, `\'`, `\"`, `\\`, `\{`, `\}`, `\$`). |
 | `[W0002]` | P33 Secret Scanner   | Hardcoded private key/token detected before binary emission; move secrets out of source. |
-| `[W0003]` | Duplicate Name       | One name is defined in two modules of the same program, and it is actually used unqualified where two of them are visible (a warning: each module keeps its own; fully-qualified uses raise none). Rename one, make one `priv`, or write `module.name`. |
+| `[W0003]` | Duplicate Name       | One name is defined in two modules of the same program, and it is actually used unqualified where two of them are visible (a compile error; fully-qualified uses raise none). Rename one, make one `priv`, or write `module.name`. |
 | `[W0004]` | f64 Meets int        | An arithmetic operator mixes an f64 and an int (a warning: the int is converted at run time). Write `f64(n)` to say so, or `f64_int(x)` for an int result. |
 | `[W0005]` | Deprecated           | The function is marked `## Deprecated: <message>` (comment directly above it) and is called from another module. It keeps working for at least one whole MINOR release (docs/STABILITY.md); move to the replacement the message names. |
 

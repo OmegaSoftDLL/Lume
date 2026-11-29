@@ -1041,7 +1041,9 @@ de suporte longo: `docs/STABILITY.md`). `grad`,
   imutaveis).
 - O achatamento de registros inlineia funcoes pequenas; `LUME_FL=off` desliga (para medir alocacao ou ler o
   formato das chamadas no assembly).
-- Os alvos macOS cobrem so o nucleo verificado (write / exit); `winsys` existe so no Windows.
+- O macOS em Intel (x86_64) roda o toolchain nativo: programas, dylibs e objetos Mach-O, FFI C pelo dyld, Swift por
+  um `.modulemap` gerado; o Apple Silicon (AArch64) cobre so o nucleo verificado (write / exit); `winsys` existe so
+  no Windows.
 
 ## 11. Mudou nesta versao
 

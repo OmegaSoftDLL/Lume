@@ -24,9 +24,10 @@ fn ld_root() = let bin = ld_dir(os_arg_at(0)) in if bin != "" and ld_exists_bin(
 fn ld_root2(bin) = let parent = ld_dir(bin) in let r0 = if ld_base(parent) == "build" then let root = ld_dir(parent) in if root == "" then "." else root else parent in let r = if r0 != "" and r0 != "." then r0 else if ld_exists_bin("build/bin/lumec") == 1 or ld_exists_bin("bin/lumec") == 1 or fs_path_exists("compiler/stage1/lume_driver.src") == 1 then "." else if ld_exists_bin("../build/bin/lumec") == 1 or ld_exists_bin("../bin/lumec") == 1 then ".." else if ld_exists_bin("/usr/local/lib/lume/bin/lumec") == 1 then "/usr/local/lib/lume" else if ld_exists_bin(hio_lume_home() + "/bin/lumec") == 1 then hio_lume_home() else "." in let m = if fs_path_exists(r + "/build") == 0 then fs_mkdir(r + "/build") else 1 in let m2 = if fs_path_exists(r + "/build/native-test") == 0 then fs_mkdir(r + "/build/native-test") else 1 in r
 
 ## a tool exists as <path> (Linux) or <path>.exe (Windows); the process layer starts either from <path>
-## the host's native program format: Windows programs on Windows (lumec --win64 + lasm --pe), ELF elsewhere
-fn ld_host_cflags() = if os_platform() == "windows" then Cons("--win64", Nil) else Nil
-fn ld_host_aflags(assembly) = if os_platform() == "windows" then Cons("--strict", Cons("--pe", Cons(assembly, Nil))) else Cons("--strict", Cons(assembly, Nil))
+## the host's native program format: Windows programs on Windows (lumec --win64 + lasm --pe), Mach-O on macOS
+## (lumec --darwin + lasm --macho), ELF on Linux
+fn ld_host_cflags() = hio_cflags()
+fn ld_host_aflags(assembly) = hio_aflags(assembly)
 fn ld_exists_bin(p) = if fs_path_exists(p) == 1 then 1 else fs_path_exists(p + ".exe")
 fn ld_tool(root, name) = let b = root + "/build/bin/" + name in if ld_exists_bin(b) == 1 then b else root + "/bin/" + name
 
@@ -933,7 +934,7 @@ fn ld_is_kernel_build(out, text) = ld_suffix(out, ".kernel") or ld_is_freestandi
 fn ld_cflags_for(out, text) = if ld_is_kernel_build(out, text) then Nil else ld_host_cflags()
 ## a shared library (-o libNAME.so): lasm writes an ELF shared object whose DT_SONAME is the file name
 fn ld_so_base(p) = let k = ld_rfind_slash(p, count(p) - 1) in if k < 0 then p else slice(p, k + 1, count(p))
-fn ld_aflags_for(out, assembly) = if ld_suffix(out, ".dll") then Cons("--strict", Cons("--pe", Cons("--shared", Cons("--soname", Cons(ld_so_base(out), Cons(assembly, Nil)))))) else if ld_suffix(out, ".so") then Cons("--strict", Cons("--shared", Cons("--soname", Cons(ld_so_base(out), Cons(assembly, Nil))))) else if os_platform() == "windows" and ld_is_kernel_build(out, fs_read_file(assembly)) == 0 then ld_host_aflags(assembly) else Cons("--strict", Cons(assembly, Nil))
+fn ld_aflags_for(out, assembly) = if ld_suffix(out, ".dll") then Cons("--strict", Cons("--pe", Cons("--shared", Cons("--soname", Cons(ld_so_base(out), Cons(assembly, Nil)))))) else if ld_suffix(out, ".so") then Cons("--strict", Cons("--shared", Cons("--soname", Cons(ld_so_base(out), Cons(assembly, Nil))))) else if os_platform() != "linux" and ld_is_kernel_build(out, fs_read_file(assembly)) == 0 then ld_host_aflags(assembly) else Cons("--strict", Cons(assembly, Nil))
 
 ## a lexer error names its place in the bundle ("started at line N, col M" or "at line N, col M"): the real file, line
 ## and column for the message's prefix (lcaas has no span for an error the lexer stops on)
@@ -973,7 +974,10 @@ fn ld_maybe_header(root, bundled, chdr) = if chdr == "" then 0 else ld_write_jso
 
 fn ld_protect_assembly(root, assembly, out, protect, lsym) = if protect == "" or protect == "none" then assembly else let sidecar = if lsym == "" then out + ".lsym" else lsym in let symbols = ld_request(root, "lprotect", "@lsym " + protect + "\n" + fs_read_file(assembly)) in let saved = fs_write_sync(sidecar, symbols + "\n") in if saved != 1 then ctfail("native build cannot write protection sidecar " + sidecar + "\n") else let transformed = ld_request(root, "lprotect", "@asm " + protect + "\n" + fs_read_file(assembly)) in let protected_assembly = out + ".protected.s" in let written = fs_write_sync(protected_assembly, transformed + "\n") in if written != 1 then ctfail("native build cannot write protected assembly\n") else protected_assembly
 
-fn ld_need_library(lib) = if lib == "c" then "    .need \"libc.so.6\"\n" else if lib == "m" then "    .need \"libm.so.6\"\n" else if ld_contains_at(lib, ".so", 0) == 1 then "    .need \"" + ld_base(lib) + "\"\n" else "    .need \"lib" + lib + ".so\"\n"
+## macOS (docs/42 section 10, C2/C3): libc and libm are libSystem (lasm maps the Linux names), "objc" the Objective-C
+## runtime, "framework:NAME" an Apple framework, an absolute path stays as written, and a bare NAME is libNAME.dylib
+fn ld_need_mac(lib) = if lib == "c" then "    .need \"libc.so.6\"\n" else if lib == "m" then "    .need \"libm.so.6\"\n" else if lib == "objc" then "    .need \"/usr/lib/libobjc.A.dylib\"\n" else if ld_starts(lib, "framework:") == 1 then (let f = slice(lib, 10, count(lib)) in "    .need \"/System/Library/Frameworks/" + f + ".framework/" + f + "\"\n") else if ld_starts(lib, "/") == 1 and ld_suffix(lib, ".so") == false then "    .need \"" + lib + "\"\n" else if ld_contains_at(lib, ".so", 0) == 1 or ld_suffix(lib, ".dylib") then "    .need \"" + ld_base(lib) + "\"\n" else "    .need \"lib" + lib + ".dylib\"\n"
+fn ld_need_library(lib) = if os_platform() == "macos" then ld_need_mac(lib) else if lib == "c" then "    .need \"libc.so.6\"\n" else if lib == "m" then "    .need \"libm.so.6\"\n" else if ld_contains_at(lib, ".so", 0) == 1 then "    .need \"" + ld_base(lib) + "\"\n" else "    .need \"lib" + lib + ".so\"\n"
 
 fn ld_need_headers(links) = match links
     Nil        => ""

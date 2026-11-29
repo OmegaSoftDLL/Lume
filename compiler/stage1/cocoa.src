@@ -1,0 +1,66 @@
+## cocoa.src -- the Apple surface for macOS programs (`use cocoa`): the Objective-C runtime, Foundation and AppKit
+## reached from Lume (docs/44, docs/42 section 10 item C2). Written in Lume over the Darwin layer's run-time C
+## resolver and generic call, the macOS counterparts of the Windows layer's 1010 / 1011 that winsys.src uses:
+##   sys_call(1010, lib, sym)      the address of C symbol sym in library lib (dlopen + dlsym), 0 when absent
+##   sys_call(1011, fp, args, n)   calls fp with n words (x86-64 System V: six in registers, the rest on the stack)
+## Both need a dyld-loaded program: on macOS list the runtime in lume.toml (`[ffi] libs = ["objc"]`, with "ffi" in
+## [capabilities]) or build with `--link objc`. Elsewhere (Linux, Windows, a static macOS image) cocoa_open() answers
+## ok 0 with the reason, and every other function answers "absent": 0 or "".
+##
+##   cocoa_open() -> {ok, err, ms, gc, sr}      the runtime (objc_msgSend, objc_getClass, sel_registerName) and
+##                                              Foundation; AppKit is loaded by cocoa_appkit(c)
+##   cocoa_class(c, name) -> int                an Objective-C class (0 when it does not exist)
+##   cocoa_sel(c, name) -> int                  a selector ("processInfo", "stringWithUTF8String:")
+##   cocoa_send(c, obj, sel, args) -> int       [obj sel args...] for integer and pointer arguments and results
+##                                              (objc_msgSend; a struct of more than 16 bytes, such as an NSRect, is
+##                                              passed as its words: [x, y, w, h] as f64 bit patterns)
+##   cocoa_msg(c, obj, selname, args) -> int    cocoa_send with the selector named
+##   cocoa_nsstring(c, s) -> int                an autoreleased NSString holding s (UTF-8)
+##   cocoa_str(c, ns) -> str                    the UTF-8 text of an NSString (via UTF8String)
+##   cocoa_cstr(p) -> str                       the NUL-ended C string at address p ("" for 0)
+##   cocoa_appkit(c) -> int                     loads AppKit (1 / 0): NSApplication, NSWindow, NSAlert, ...
+##   cocoa_cpu_count(c) -> int                  [[NSProcessInfo processInfo] processorCount]
+##   cocoa_process_name(c) -> str               [[NSProcessInfo processInfo] processName]
+##   cocoa_os_version(c) -> str                 [[NSProcessInfo processInfo] operatingSystemVersionString]
+
+fn co_mac() = os_platform() == "macos"
+fn co_cz(s) = buf_from_str(s + chr(0))
+fn co_objc() = "/usr/lib/libobjc.A.dylib"
+fn co_foundation() = "/System/Library/Frameworks/Foundation.framework/Foundation"
+fn co_appkit_path() = "/System/Library/Frameworks/AppKit.framework/AppKit"
+fn co_sym(lib, name) = if co_mac() == false then 0 else let r = sys_call(1010, buf_addr(co_cz(lib)), buf_addr(co_cz(name)), 0, 0, 0) in if r < 0 then 0 else r
+fn co_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => co_len(t, n + 1)
+fn co_put(b, i, xs) = match xs
+    Nil        => b
+    Cons(h, t) => let w = mmio_volatile_write64(buf_addr(b) + 8 * i, h) in co_put(b, i + 1, t)
+## the generic call: the word array always has room for the six register words
+fn co_call(fp, args) = if fp == 0 then 0 else let n = co_len(args, 0) in let b = co_put(buf_new(8 * (if n < 6 then 6 else n) + 8), 0, args) in sys_call(1011, fp, buf_addr(b), n, 0, 0)
+
+fn co_absent(err) = {ok: 0, err: err, ms: 0, gc: 0, sr: 0}
+fn cocoa_open() = if co_mac() == false then co_absent("cocoa: the Objective-C runtime exists only on macOS") else let ms = co_sym(co_objc(), "objc_msgSend") in if ms == 0 then co_absent("cocoa: no dyld here: list the runtime in lume.toml ([ffi] libs = [\"objc\"]) or build with --link objc") else let f = co_sym(co_foundation(), "NSLog") in if f == 0 then co_absent("cocoa: Foundation did not load") else {ok: 1, err: "", ms: ms, gc: co_sym(co_objc(), "objc_getClass"), sr: co_sym(co_objc(), "sel_registerName")}
+fn cocoa_class(c, name) = if c.ok != 1 then 0 else co_call(c.gc, Cons(buf_addr(co_cz(name)), Nil))
+fn cocoa_sel(c, name) = if c.ok != 1 then 0 else co_call(c.sr, Cons(buf_addr(co_cz(name)), Nil))
+fn cocoa_send(c, obj, sel, args) = if c.ok != 1 or obj == 0 or sel == 0 then 0 else co_call(c.ms, Cons(obj, Cons(sel, args)))
+fn cocoa_msg(c, obj, selname, args) = cocoa_send(c, obj, cocoa_sel(c, selname), args)
+fn co_cstr_go(p, i, acc) = let b = mmio_volatile_read8(p + i) in if b == 0 then acc else co_cstr_go(p, i + 1, acc + chr(b))
+fn cocoa_cstr(p) = if p == 0 then "" else co_cstr_go(p, 0, "")
+fn cocoa_nsstring(c, s) = if c.ok != 1 then 0 else cocoa_msg(c, cocoa_class(c, "NSString"), "stringWithUTF8String:", Cons(buf_addr(co_cz(s)), Nil))
+fn cocoa_str(c, ns) = if c.ok != 1 or ns == 0 then "" else cocoa_cstr(cocoa_msg(c, ns, "UTF8String", Nil))
+fn cocoa_appkit(c) = if c.ok != 1 then 0 else if co_sym(co_appkit_path(), "NSApplicationMain") == 0 then 0 else 1
+fn co_pinfo(c) = cocoa_msg(c, cocoa_class(c, "NSProcessInfo"), "processInfo", Nil)
+fn cocoa_cpu_count(c) = if c.ok != 1 then 0 else cocoa_msg(c, co_pinfo(c), "processorCount", Nil)
+fn cocoa_process_name(c) = cocoa_str(c, cocoa_msg(c, co_pinfo(c), "processName", Nil))
+fn cocoa_os_version(c) = cocoa_str(c, cocoa_msg(c, co_pinfo(c), "operatingSystemVersionString", Nil))
+
+## --- tests: on macOS they need the dyld-loaded form (the driver gives `lume test` the manifest's [ffi] libs); a host
+## without the runtime checks the "absent" answers ---------------------------------------------------------------------
+fn test_absent_elsewhere() = let c = cocoa_open() in if c.ok == 1 then true else count(c.err) > 0 and cocoa_class(c, "NSObject") == 0 and cocoa_str(c, 0) == "" and cocoa_cpu_count(c) == 0
+fn test_cpu_count_matches_the_os() = let c = cocoa_open() in if c.ok != 1 then true else cocoa_cpu_count(c) == os_cpu_count()
+fn test_missing_class_is_zero() = let c = cocoa_open() in if c.ok != 1 then true else cocoa_class(c, "NoSuchLumeClass42") == 0 and cocoa_class(c, "NSObject") != 0
+fn test_nsstring_round_trip() = let c = cocoa_open() in if c.ok != 1 then true else let t = "Lume a" + chr(195) + chr(167) + chr(195) + chr(163) + "o" in cocoa_str(c, cocoa_nsstring(c, t)) == t
+fn test_nsstring_length() = let c = cocoa_open() in if c.ok != 1 then true else cocoa_msg(c, cocoa_nsstring(c, "hello"), "length", Nil) == 5
+fn test_process_info() = let c = cocoa_open() in if c.ok != 1 then true else count(cocoa_process_name(c)) > 0 and count(cocoa_os_version(c)) > 0
+fn test_appkit_loads() = let c = cocoa_open() in if c.ok != 1 then true else cocoa_appkit(c) == 1 and cocoa_class(c, "NSWindow") != 0
+fn test_cstr_of_null() = cocoa_cstr(0) == ""
