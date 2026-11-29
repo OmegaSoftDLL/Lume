@@ -916,6 +916,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 
 ### Comandos Industriais da Onda 12 (Dominios `#116..#121`) e Fechamento da Onda 13
   lume build --dwarf|-g <src.src> [-o <out>]             Tabela de linhas e simbolos DWARF v4 (`.debug_line`, `.debug_info`, `.debug_abbrev`, `.symtab`, `.strtab`)
+                                                         no macOS: o segmento `__DWARF` de um Mach-O estatico + LC_SYMTAB (lldb, atos, dwarfdump)
   lume build --keep-proven-checks|--critical <src.src>   Mantem o cheque em runtime de todo `ensures` provado (defesa em profundidade)
   lume build --target aarch64-linux-gnu|aarch64-elf|riscv64-linux-gnu|riscv64-none-elf|riscv64-none-bin|riscv32-none-elf|riscv32-none-bin <kernel.src> -o <out>
                                                          Back ends certificados de kernel inteiro (`larm64`, `lriscv`), com o front-end do `lumec` antes

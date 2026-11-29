@@ -496,16 +496,25 @@ nanoseconds since boot from the commpage time data, as mach_absolute_time; CPU-t
 `lume build --incremental` linked the Linux form (`lumec --link` now writes the Darwin form on macOS). The frozen-seed battery is 425 passed, 0 failed, 3 skipped (the GNU `as` backend and two
 QEMU boots; no QEMU on the Mac).
 
+**Debug info on macOS (2026-11-29).** `lume build -g` (`lumec --dwarf`) now gives a Mach-O on macOS too, ahead of the
+CodeView work of §9 item 9: lasm writes the static image at the same addresses with `__TEXT,__text` described, a
+never-mapped `__DWARF` segment holding the DWARF v4 `__debug_abbrev` / `__debug_info` / `__debug_line` of the ELF form,
+and an LC_SYMTAB (`_name` per function). No `.dSYM` and no linker: `dwarfdump --verify` is clean, `atos` maps each
+function to its `.src` line, and lldb stops at `dw_combine at dw_prog.src:8` with a source-level backtrace.
+`dwarf_cache_gate` checks it with `otool -l`, `dwarfdump`, `nm` and `atos` on macOS. Found on the way: the Darwin rename
+of the entry label missed it when a `.loc` stood between `.globl _start` and `_start:`, and a module that lmod rejects
+made `lume test` leave its bundle, map and request files behind (every platform; now removed on failure).
+
 | # | Item | Where | Size | Status |
 | --- | --- | --- | --- | --- |
 | C1 | `lasm --macho`: Mach-O object/executable emission (mirror of `--pe`) | draft on Linux, validate on Mac | large | [~] phase 1 (ltarget writer) and phase 2 (`lasm --macho` static executable, native self-hosting fixpoint) done; dispatcher wiring next |
 | C2 | `cocoa.src`: the Apple surface over `objc_msg`/`objc_get_class`/`sel_register_name` (mirror of `winsys.src`/`ws_call`) | draft on Linux | medium | [~] `use cocoa` over the layer's 1010 / 1011 (dlopen/dlsym slots, SysV generic call): classes, selectors, objc_msgSend with words, NSString, AppKit load; left: f64 results, `_stret`/`_fpret`, blocks, callbacks |
 | C3 | FFI marshaller for the Apple AArch64 ABI + `objc_msgSend` variants (`_stret`/`_fpret` on x86-64; single entry on arm64) | Mac-only to validate | large | [~] x86-64: dyld-loaded Mach-O (`.need`/`.extern`, flat binds), Lume dylibs (`MH_DYLIB`), Lume <-> C both ways; left: `objc_msgSend` variants (with C2), AArch64 |
-| C4 | `darwin_layer.s`: the irreducible Darwin ABI floor — Mach-O `_start`, BSD/Mach syscall boundary (class `0x2000000`), dyld symbol resolver (`dlopen`/`dlsym`) | Mac-only | large | [~] v2: `_start` + 4 GiB stack, `__darwin_dyld_start`, ~50 syscalls (poll, fcntl, sockets, kqueue epoll), XNU pass-through, signals; left: io_uring, nanosecond clocks, accept4 |
+| C4 | `darwin_layer.s`: the irreducible Darwin ABI floor — Mach-O `_start`, BSD/Mach syscall boundary (class `0x2000000`), dyld symbol resolver (`dlopen`/`dlsym`) | Mac-only | large | [~] v2: `_start` + 4 GiB stack, `__darwin_dyld_start`, ~50 syscalls (poll, fcntl, sockets, kqueue epoll), XNU pass-through, signals; nanosecond monotonic clock from the commpage; left: io_uring, accept4 |
 | C5 | Swift export (3a): emit C-ABI exports + `.h` + `module.modulemap` + optional generated `.swift` shim so `swiftc` compiles against a Lume library | draft on Linux, compile on Mac | large | [~] `lasm --macho-obj`, `.a` both ways, `<lib>.modulemap` + `.h` imported by `swiftc` (battery check); left: the optional generated `.swift` shim |
 | C6 | Swift import (3b): generated `@_cdecl`/`@objc` shim `.dylib` for Swift-only APIs (SwiftUI) the chameleon calls as C | Mac-only to validate | medium | [ ] |
 | C7 | Code signing in `lume build`: ad-hoc `codesign -s -` (required to launch on Apple Silicon); optional `arm64`+`x86_64` universal binary | Mac-only | medium | [ ] |
-| C8 | Validation: frozen-seed battery 438/0 on macOS, full test universe + programs byte-identical to Linux/Windows, measured perf not below Linux, `swiftc` bridge compiles and matches, `codesign --verify` + clean launch | Mac-only | — | [~] battery 425/0/3 (3 skips: GNU as, QEMU); universe 3611/0; programs, gates, CLI, perf and codesign pending |
+| C8 | Validation: frozen-seed battery 438/0 on macOS, full test universe + programs byte-identical to Linux/Windows, measured perf not below Linux, `swiftc` bridge compiles and matches, `codesign --verify` + clean launch | Mac-only | — | [~] battery 425/0/3 (3 skips: GNU as, QEMU); universe 3611/0; `-g` DWARF Mach-O + dwarf_cache_gate; programs, gates, CLI, perf and codesign pending |
 
 Order: start C2 and the C5 emitter + C1 scaffolding on Linux now (no Mac needed to write them); C3/C4/C6/C7 and all of
 C8 close on the Mac once it is on Tailscale. C4/C3 are the same irreducible-ABI category as the Windows

@@ -955,6 +955,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
 
 ### Wave 12 Industrial Commands (Domains `#116..#121`) and the Wave 13 Closure
   lume build --dwarf|-g <src.src> [-o <out>]             DWARF v4 line table and symbols (`.debug_line`, `.debug_info`, `.debug_abbrev`, `.symtab`, `.strtab`)
+                                                         on macOS: the `__DWARF` segment of a static Mach-O + LC_SYMTAB (lldb, atos, dwarfdump)
   lume build --keep-proven-checks|--critical <src.src>   Keep the run-time check of every proven `ensures` (defence in depth)
   lume build --target aarch64-linux-gnu|aarch64-elf|riscv64-linux-gnu|riscv64-none-elf|riscv64-none-bin|riscv32-none-elf|riscv32-none-bin <kernel.src> -o <out>
                                                          Certified integer-kernel back ends (`larm64`, `lriscv`), `lumec` front end first
