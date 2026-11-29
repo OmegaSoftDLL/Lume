@@ -347,6 +347,8 @@ swift_modulemap() {
     _smm_base=$(basename -- "$1")
     _smm_mod=${_smm_base#lib}
     printf 'module %s {\n    header "%s.h"\n    link "%s"\n    export *\n}\n' "$_smm_mod" "$_smm_base" "$_smm_mod" > "$1.modulemap"
+    # and <lib>.swift, the optional shim lcaas generates (enum Lume: one static func per export over Int / String)
+    jsonrpc_extract_str "$_ce_json" "swift_shim" | sed "s/__LUME_MODULE__/$_smm_mod/g" > "$1.swift"
 }
 
 cmd_build() {

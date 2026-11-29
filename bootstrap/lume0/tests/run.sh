@@ -1551,6 +1551,9 @@ EOF
             printf 'import lumecore\nprint("\\(lume_clamp_add(500, 255, 10)),\\(lume_clamp_add(40, 255, 2))")\n' >"$ntmp/ffi_91/swift_main.swift"
             (cd "$ntmp/ffi_91" && swiftc swift_main.swift -Xcc -fmodule-map-file=liblumecore.modulemap -L . -Xlinker -rpath -Xlinker "$ntmp/ffi_91" -o swift_main >swift.err 2>&1 && ./swift_main >swift.out 2>>swift.err)
             if [ "$(cat "$ntmp/ffi_91/swift.out" 2>/dev/null)" = "265,42" ]; then ok "C5: Swift imports a Lume library (generated modulemap + C header, swiftc) and calls it"; else bad "C5: Swift import of a Lume library"; head -5 "$ntmp/ffi_91/swift.err" 2>/dev/null; fi
+            printf 'print("\\(Lume.lume_clamp_add(500, 255, 10)),\\(Lume.lume_clamp_add(40, 255, 2))")\n' >"$ntmp/ffi_91/main.swift"
+            (cd "$ntmp/ffi_91" && swiftc main.swift liblumecore.swift -Xcc -fmodule-map-file=liblumecore.modulemap -L . -Xlinker -rpath -Xlinker "$ntmp/ffi_91" -o swift_shim_main >swift_shim.err 2>&1 && ./swift_shim_main >swift_shim.out 2>>swift_shim.err)
+            if [ "$(cat "$ntmp/ffi_91/swift_shim.out" 2>/dev/null)" = "265,42" ]; then ok "C5: the generated Swift shim (liblumecore.swift, enum Lume over Int) compiles with swiftc and calls the library"; else bad "C5: generated Swift shim"; head -5 "$ntmp/ffi_91/swift_shim.err" 2>/dev/null; fi
         else
             skip "C5: Swift import of a Lume library (no swiftc)"
         fi
