@@ -505,6 +505,19 @@ function to its `.src` line, and lldb stops at `dw_combine at dw_prog.src:8` wit
 of the entry label missed it when a `.loc` stood between `.globl _start` and `_start:`, and a module that lmod rejects
 made `lume test` leave its bundle, map and request files behind (every platform; now removed on failure).
 
+**Gates on macOS (2026-11-29).** 34 gates built and run as the battery does: 20 pass outright (soak_battle with the
+commpage clock, incremental, dwarf_cache, safetensors, gc, ownership, prover_fuzz, trust_root, make, registry, ...),
+the capstone gate passes with `@bin`, and lcaas_scale_gate measured no memory because it called GNU `time -f %M`
+(the BSD `time` of macOS takes `-l` and reports bytes; fixed). What is left fails the same way on every platform and
+is not a macOS item: the translation-validation cluster (ltv / ltv_rt / lstack / tv / tv_rt / smt_cert / crypto_tls /
+safety_envelope: they still expect the asm trap stubs `__rt_ovf` and `ctfail` that the runtime now compiles from Lume,
+and `.p2align 5` under `LUME_SRC_MAP`), the oversize certificate term (cert_source, lcaas_scale: lcaas now proves the
+fixture within the limit), a `V0001` counterexample in realtime_gate, self-prove in claude_audit_gate; and the host
+limits lasm_gate (GNU `as`), multi_arch and synergy (qemu-user, readelf). `driver_gate` with every tool built: 22
+checks run, the 7 failures are that cluster; its cli_parity section (114 commands, 229 names, 239 options) has 0
+mismatches and 2 smoke failures, both ltv. The 116 example programs: 112 exit 0, 2 exit 3 (negative cases), the
+ledger server runs until the timeout, and the sidecar host needs its `payment_core` library built first, as on Linux.
+
 | # | Item | Where | Size | Status |
 | --- | --- | --- | --- | --- |
 | C1 | `lasm --macho`: Mach-O object/executable emission (mirror of `--pe`) | draft on Linux, validate on Mac | large | [~] phase 1 (ltarget writer) and phase 2 (`lasm --macho` static executable, native self-hosting fixpoint) done; dispatcher wiring next |
@@ -514,7 +527,7 @@ made `lume test` leave its bundle, map and request files behind (every platform;
 | C5 | Swift export (3a): emit C-ABI exports + `.h` + `module.modulemap` + optional generated `.swift` shim so `swiftc` compiles against a Lume library | draft on Linux, compile on Mac | large | [~] `lasm --macho-obj`, `.a` both ways, `<lib>.modulemap` + `.h` imported by `swiftc` (battery check); left: the optional generated `.swift` shim |
 | C6 | Swift import (3b): generated `@_cdecl`/`@objc` shim `.dylib` for Swift-only APIs (SwiftUI) the chameleon calls as C | Mac-only to validate | medium | [ ] |
 | C7 | Code signing in `lume build`: ad-hoc `codesign -s -` (required to launch on Apple Silicon); optional `arm64`+`x86_64` universal binary | Mac-only | medium | [ ] |
-| C8 | Validation: frozen-seed battery 438/0 on macOS, full test universe + programs byte-identical to Linux/Windows, measured perf not below Linux, `swiftc` bridge compiles and matches, `codesign --verify` + clean launch | Mac-only | — | [~] battery 425/0/3 (3 skips: GNU as, QEMU); universe 3611/0; `-g` DWARF Mach-O + dwarf_cache_gate; programs, gates, CLI, perf and codesign pending |
+| C8 | Validation: frozen-seed battery 438/0 on macOS, full test universe + programs byte-identical to Linux/Windows, measured perf not below Linux, `swiftc` bridge compiles and matches, `codesign --verify` + clean launch | Mac-only | — | [~] battery 425/0/3 (3 skips: GNU as, QEMU); universe 3611/0; `-g` DWARF Mach-O + dwarf_cache_gate; programs and gates as on Linux, CLI parity 0 mismatches (left: the cross-platform ltv cluster); perf and codesign pending |
 
 Order: start C2 and the C5 emitter + C1 scaffolding on Linux now (no Mac needed to write them); C3/C4/C6/C7 and all of
 C8 close on the Mac once it is on Tailscale. C4/C3 are the same irreducible-ABI category as the Windows
