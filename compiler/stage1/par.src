@@ -18,7 +18,16 @@
 ## end) and its process id, 4 bytes each, little endian
 fn par_pool(n, work) = par_fork(buf_new(n * 12 + 12), n, 0, work)
 fn par_fork(b, n, k, work) = if k >= n then {n: n, fds: b} else par_fork2(b, n, k, work, os_pipe_new(), os_pipe_new())
-fn par_fork2(b, n, k, work, jobs, answers) = let pid = os_fork() in if pid == 0 then (let x = par_worker(k, jobs / 10000, answers % 10000, work) in {n: n, fds: b}) else (let s1 = par_put(b, k * 12, jobs % 10000) in let s2 = par_put(b, k * 12 + 4, answers / 10000) in let s3 = par_put(b, k * 12 + 8, pid) in par_fork(b, n, k + 1, work))
+## orphan safety (LumeDesk #23): a forked worker inherits a COPY of every pipe end, including the write end of its own
+## job pipe. While it holds that write end, its own os_pipe_read_int never sees EOF, so if the parent exits without
+## par_close the workers block forever (and, inheriting fd 1, keep a `lume run x | tail` pipe open). The child closes
+## every pipe end it does not use -- the write end of its job pipe (jobs % 10000), the read end of its answer pipe
+## (answers / 10000), and both parent-side ends of every earlier sibling (par_cl_priors) -- so that when the parent
+## dies every reader sees EOF and exits. On Linux it also arms PR_SET_PDEATHSIG (prctl 1) with SIGKILL (9) so a killed
+## parent takes the worker down at once. The parent, in turn, closes the child-side ends it does not use.
+fn par_cl_priors(b, k) = if k <= 0 then 0 else (let z1 = net_close(par_get(b, (k - 1) * 12)) in let z2 = net_close(par_get(b, (k - 1) * 12 + 4)) in par_cl_priors(b, k - 1))
+fn par_child_setup(b, k, jobs, answers) = let g = (if os_platform() == "windows" then 0 else sys_call(157, 1, 9, 0, 0, 0)) in let c1 = net_close(jobs % 10000) in let c2 = net_close(answers / 10000) in par_cl_priors(b, k)
+fn par_fork2(b, n, k, work, jobs, answers) = let pid = os_fork() in if pid == 0 then (let d = par_child_setup(b, k, jobs, answers) in let x = par_worker(k, jobs / 10000, answers % 10000, work) in {n: n, fds: b}) else (let c1 = net_close(jobs / 10000) in let c2 = net_close(answers % 10000) in let s1 = par_put(b, k * 12, jobs % 10000) in let s2 = par_put(b, k * 12 + 4, answers / 10000) in let s3 = par_put(b, k * 12 + 8, pid) in par_fork(b, n, k + 1, work))
 ## a worker: read a job, run it, answer; a negative job (or a closed pipe) ends the process
 fn par_worker(k, rfd, wfd, work) = let job = os_pipe_read_int(rfd) in if job < 0 then os_exit(0) else (let r = work(k, job) in let w = os_pipe_write_int(wfd, r) in par_worker(k, rfd, wfd, work))
 ## par_run(pool, job): every worker runs work(k, job) at once; the sum of their answers
