@@ -395,6 +395,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `win_shortcut_create(lnk, alvo, args, dir, icone, descricao)` / `win_shortcut_delete`; bandeja
                   `win_tray_add(hwnd, tooltip, hicon, msg)` / `win_tray_update` / `win_tray_remove`; firewall
                   `win_firewall_add(nome, exe, protocolo, perfis)` / `win_firewall_remove` (regra inbound, requer admin);
+                  `fs_mkdir_service(caminho)` / `fs_write_service(caminho, dados)` -- pasta/arquivo que um instalador admin
+                  cria e um servico SYSTEM ainda le (DACL para SYSTEM + Administradores; Linux 0700 / 0600);
                   `lume build --subsystem windows app.src` gera exe GUI sem janela de console; sessoes `wts_active_console_session()`,
                   `wts_sessions()`, `wts_session_user(id)`, `process_session_id(pid)`, `win_notify(titulo, texto)`,
                   `win_session_ask(sessao, titulo, texto, timeout_s)` -> `{answered, yes}` (sessao -1 = console;

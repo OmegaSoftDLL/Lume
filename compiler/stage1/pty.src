@@ -95,6 +95,12 @@ fn pty_open_win(cols, rows) =
   let c2 = pty_closeh(op.w) in
   {ok: 1, plat: "windows", hpc: hpc, win: ip.w, rout: op.r, hproc: 0, pid: 0}
 
+## NOTE (LumeDesk #31a): the child attaches to the pseudoconsole and its output flows through the pipe ONLY when the
+## parent has no console of its own -- a service, a --subsystem windows GUI, or any process not started from a console.
+## That is how the LumeDesk agent runs, so there it works (verified: cmd.exe's output arrives on the pipe). When the
+## parent itself owns a console (e.g. `lume run` on a terminal), Windows attaches the console child to the PARENT's
+## console instead, so its output appears there and only the pseudoconsole's init bytes reach the pipe. Run the host
+## without a console to capture a child's output.
 ## Build STARTUPINFOEXW + a one-entry attribute list carrying PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE (0x00020016),
 ## then CreateProcessW(NULL, cmdline*, 0, 0, bInherit FALSE, EXTENDED_STARTUPINFO_PRESENT 0x00080000, 0, 0, &si, &pi).
 fn pty_spawn_win(p, cmdline) =
@@ -155,6 +161,10 @@ fn pty_close_win(p) = let a = pty_call("kernel32.dll", "ClosePseudoConsole", pty
 fn pty_wait_win(p) = if p.hproc == 0 then {done: 1, code: 0} else let b = buf_new(8) in let ok = pty_call("kernel32.dll", "GetExitCodeProcess", pty_pc2(p.hproc, buf_addr(b))) in if ok == 0 then {done: 0, code: 0} else let c = pty_u32(b, 0) in if c == 259 then {done: 0, code: 0} else {done: 1, code: c}
 fn pty_wait_lin(p) = if p.pid <= 0 then {done: 1, code: 0} else let st = buf_new(8) in let r = sys_call(61, p.pid, buf_addr(st), 1, 0, 0) in if r == 0 then {done: 0, code: 0} else if r < 0 then {done: 1, code: 0} else {done: 1, code: bit_and(bit_shr(pty_u32(st, 0), 8), 255)}
 fn pty_wait(pty) = if pty.ok == 0 then {done: 1, code: 0} else if pty.plat == "windows" then pty_wait_win(pty) else if pty.plat == "linux" then pty_wait_lin(pty) else {done: 1, code: 0}
+## pty_alive(pty) -> 1 while the shell still runs, 0 once it ended; pty_exit_code(pty) -> the shell's exit code once it
+## ended, or -1 while it is still running (LumeDesk #31c). Both are a non-blocking poll (one wait4 / GetExitCodeProcess).
+fn pty_alive(pty) = if pty_wait(pty).done == 1 then 0 else 1
+fn pty_exit_code(pty) = let w = pty_wait(pty) in if w.done == 1 then w.code else 0 - 1
 
 ## --- Linux /dev/ptmx -----------------------------------------------------------------------------------------------
 ## open /dev/ptmx (O_RDWR|O_NOCTTY = 258), unlock (TIOCSPTLCK 0x40045431 set to 0), read the slave number
@@ -186,6 +196,28 @@ fn pty_child_lin(p, cmdline) =
   os_exit(127)
 
 fn pty_spawn_lin(p, cmdline) = let pid = sys_call(57, 0, 0, 0, 0, 0) in if pid == 0 then pty_child_lin(p, cmdline) else if pid < 0 then {p with ok: 0} else {p with pid: pid}
+## pty_spawn_as(pty, uid, gid, cmdline) runs the remote shell as a specific user, never as root (owner's rule, LumeDesk
+## #31b). Linux child: after setsid it opens the pts (as root, which can), makes it the controlling tty and wires it to
+## 0/1/2, then drops privileges -- setgroups(0) clears supplementary groups, setgid(gid) before setuid(uid) (once the
+## uid is dropped the gid can no longer change) -- and execs /bin/sh as the user. On Windows uid/gid do not apply; use
+## pty_spawn_as_session there, so this falls back to a normal spawn.
+fn pty_child_lin_as(p, cmdline, uid, gid) =
+  let sid = sys_call(112, 0, 0, 0, 0, 0) in
+  let s = sys_call(2, buf_addr(pty_cz("/dev/pts/" + str(p.hpc))), 2, 0, 0, 0) in
+  let ct = sys_call(16, s, 21518, 0, 0, 0) in
+  let d0 = sys_call(33, s, 0, 0, 0, 0) in
+  let d1 = sys_call(33, s, 1, 0, 0, 0) in
+  let d2 = sys_call(33, s, 2, 0, 0, 0) in
+  let cm = sys_call(3, p.win, 0, 0, 0, 0) in
+  let cs = (if s > 2 then sys_call(3, s, 0, 0, 0, 0) else 0) in
+  let sg = sys_call(116, 0, 0, 0, 0, 0) in
+  let dg = sys_call(106, gid, 0, 0, 0, 0) in
+  let du = sys_call(105, uid, 0, 0, 0, 0) in
+  let e = os_exec("/bin/sh", pty_pc2("-c", cmdline)) in
+  os_exit(127)
+fn pty_spawn_lin_as(p, cmdline, uid, gid) = let pid = sys_call(57, 0, 0, 0, 0, 0) in if pid == 0 then pty_child_lin_as(p, cmdline, uid, gid) else if pid < 0 then {p with ok: 0} else {p with pid: pid}
+fn pty_spawn_as(p, uid, gid, cmdline) = if p.ok == 0 then p else if pty_win() then pty_spawn_win(p, cmdline) else pty_spawn_lin_as(p, cmdline, uid, gid)
+fn pty_run_as(cmdline, cols, rows, uid, gid) = pty_spawn_as(pty_open(cols, rows), uid, gid, cmdline)
 fn pty_write_lin(p, s) = let b = buf_from_str(s) in let r = sys_call(1, p.win, buf_addr(b), count(s), 0, 0) in if r < 0 then 0 - 1 else r
 fn pty_read_lin(p, max) = let b = buf_new(max) in let r = sys_call(0, p.win, buf_addr(b), max, 0, 0) in if r > 0 then buf_to_str(b, 0, r) else ""
 fn pty_resize_lin(p, cols, rows) = let r = sys_call(16, p.win, 21524, buf_addr(pty_winsize(cols, rows)), 0, 0) in if r == 0 then 1 else 0
@@ -203,7 +235,12 @@ fn pty_run_as_session(cmdline, cols, rows, session) = pty_spawn_as_session(pty_o
 fn pty_write(p, s) = if p.ok == 0 then 0 - 1 else if pty_win() then pty_write_win(p, s) else pty_write_lin(p, s)
 fn pty_read_max(p, max) = if p.ok == 0 or max <= 0 then "" else if pty_win() then pty_read_win(p, max) else pty_read_lin(p, max)
 fn pty_read(p) = pty_read_max(p, 65536)
-fn pty_rw(p, deadline) = let s = pty_read(p) in if count(s) > 0 then s else if os_monotonic_ns() >= deadline then "" else (let z = os_sleep_ms(5) in pty_rw(p, deadline))
+## Accumulate a burst instead of returning the first chunk (LumeDesk #31a): the ConPTY writes its init sequences
+## (ESC[?9001h ESC[?1004h) the moment it is created, before the child has produced anything, so returning the first
+## non-empty read handed the caller only the init and dropped the child's output. Keep reading and appending; once some
+## data is in, return when no more arrives for ~120 ms (the burst is complete) or the overall deadline is reached.
+fn pty_rw(p, deadline) = pty_rw2(p, deadline, "", 0)
+fn pty_rw2(p, deadline, acc, idle) = let s = pty_read(p) in let now = os_monotonic_ns() in if count(s) > 0 then pty_rw2(p, deadline, acc + s, now + 120000000) else if count(acc) > 0 and (now >= idle or now >= deadline) then acc else if now >= deadline then acc else (let z = os_sleep_ms(5) in pty_rw2(p, deadline, acc, idle))
 fn pty_read_wait(p, timeout_ms) = if p.ok == 0 or timeout_ms <= 0 then "" else pty_rw(p, os_monotonic_ns() + timeout_ms * 1000000)
 fn pty_resize(p, cols, rows) = if p.ok == 0 then 0 else if pty_win() then pty_resize_win(p, cols, rows) else pty_resize_lin(p, cols, rows)
 fn pty_close(p) = if p.ok == 0 then 0 else if pty_win() then pty_close_win(p) else pty_close_lin(p)

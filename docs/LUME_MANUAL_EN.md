@@ -407,6 +407,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             shortcuts `win_shortcut_create(lnk, target, args, workdir, icon, description)`, `win_shortcut_delete`;
             tray `win_tray_add(hwnd, tooltip, hicon, msg)` / `win_tray_update` / `win_tray_remove`; firewall
             `win_firewall_add(name, exe, protocol, profiles)` / `win_firewall_remove` (inbound allow, needs admin);
+            `fs_mkdir_service(path)` / `fs_write_service(path, data)` -- a dir/file an admin installer makes that a
+            SYSTEM service can still read (DACL for SYSTEM + Administrators; Linux 0700 / 0600);
             `lume build --subsystem windows app.src` makes a GUI exe with no console window;
             sessions `wts_active_console_session()`, `wts_sessions()` (id, state, name), `wts_session_user(id)` (user,
             domain), `process_session_id(pid)`; `win_notify(title, text)` (1 shown),
