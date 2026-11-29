@@ -339,9 +339,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    tamanho, 0 sem pacote, -1), `tun_write(t, buf,
                    n)`, `tun_wait(t, ms)`, `tun_set_nonblocking(t)`, `tun_set_ipv4(t, end, prefixo)`, `tun_set_mtu(t, mtu)`,
                    `tun_set_up(t)` ("" ou o motivo), `tun_close(t)`; no Linux o fd funciona com epoll. Rotas do host
-                   (IPv4, exige admin): `route_add(dest_cidr, gateway, ifindex)` e `route_del(...)` -> 1/0 (gateway
-                   "0.0.0.0" e on-link; hoje so Windows, Linux add/del e follow-up), `route_list()` -> lista de
-                   {dest, mask, prefix, gateway, ifindex, metric} (Windows IP Helper API, Linux /proc/net/route)
+                   (exige admin): `route_add(dest_cidr, gateway, ifindex)` e `route_del(...)` -> 1/0 (IPv4, Linux e
+                   Windows; gateway "0.0.0.0" e rota on-link, resolvida ao device pelo ifindex), e tambem
+                   `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 no Linux; gateway "::"
+                   e on-link), `route_list()` -> {dest, mask, prefix, gateway, ifindex, metric}
 - Controle de rede: `use netctl` -> `net_tcp_connect_addr_timeout(ip, porta, ms)` (o socket, ou -1 se recusado,
                    inalcancavel ou calado alem de ms), `net_tcp_nodelay(fd, ligado)` (1 se aplicado); `use dns` ->
                    `dns_tcp_connect_timeout(host, porta, ms)`. Escritos em Lume sobre as duas primitivas abaixo.

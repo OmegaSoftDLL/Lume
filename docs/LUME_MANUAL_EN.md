@@ -353,9 +353,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             0 when none waits, -1), `tun_write(t, buf,
             n)`, `tun_wait(t, ms)`, `tun_set_nonblocking(t)`, `tun_set_ipv4(t, addr, prefix)`, `tun_set_mtu(t, mtu)`,
             `tun_set_up(t)` ("" or the reason), `tun_close(t)`; on Linux the fd works with epoll. Host routes (IPv4,
-            needs admin): `route_add(dest_cidr, gateway, ifindex)` and `route_del(...)` -> 1/0 (a gateway of "0.0.0.0"
-            is on-link; Windows only today, Linux add/del is a follow-up), `route_list()` -> a list of
-            {dest, mask, prefix, gateway, ifindex, metric} (Windows IP Helper API, Linux /proc/net/route)
+            needs admin): `route_add(dest_cidr, gateway, ifindex)` and `route_del(...)` -> 1/0 (IPv4, Linux and Windows;
+            a gateway of "0.0.0.0" is an on-link route, resolved to the device by its ifindex), plus
+            `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 on Linux; a gateway of "::" is
+            on-link), `route_list()` -> {dest, mask, prefix, gateway, ifindex, metric}
 - Network control: `use netctl` -> `net_tcp_connect_addr_timeout(ip, port, ms)` (the socket, or -1 when refused,
             unreachable or silent past ms), `net_tcp_nodelay(fd, on)` (1 when set); `use dns` ->
             `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.
