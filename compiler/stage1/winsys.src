@@ -14,8 +14,14 @@
 ##   process_session_id(pid) -> int              -1 when the process does not exist
 ##   win_notify(title, text) -> int              show a message to the interactive user (WTSSendMessageW, non-blocking);
 ##                                               1 shown, 0 when no interactive session / on Linux
-##   win_session_ask(title, text) -> int         ask the interactive user yes/no and wait (MB_YESNO); 6 = yes, 7 = no,
-##                                               0 when no interactive session / on Linux (BLOCKS until the user answers)
+##   win_session_ask(session, title, text, timeout_s) -> {answered, yes}
+##                                               pop a yes/no box (MB_YESNO) in session (-1 = the active console) and
+##                                               wait timeout_s seconds (0 = forever). answered is 1 only when the user
+##                                               chose; yes is 1 for Yes. BLOCKS until the user answers or the timeout.
+##                                               {answered: 0, yes: 0} when no interactive session / on Linux.
+##   clipboard_sequence() -> int                 GetClipboardSequenceNumber: a counter that increments on every
+##                                               clipboard change; poll it to detect a change without reading. 0 on
+##                                               Linux or when the station denies clipboard access.
 ## Services (inventory).
 ##   services_running() -> [str]                 short names of the Win32 services that are running
 ## Services (management, running as a service), processes in a user's session, local named pipes, desktops and the
@@ -86,9 +92,13 @@ fn process_session_id(pid) = if ws_win() == 0 then 0 - 1 else let out = buf_new(
 ## bWait 0 it returns at once (notify); with bWait 1 it blocks until the user answers and writes IDYES 6 / IDNO 7.
 ## &Response must be a valid pointer even when bWait is 0 -- a NULL there makes the call return FALSE (no dialog).
 fn ws_wbytes(s) = 2 * ws_len(ws_units(s, 0, Nil), 0)
-fn ws_msg_args(session, wt, tlen, wm, mlen, style, resp, wait) = Cons(0, Cons(session, Cons(buf_addr(wt), Cons(tlen, Cons(buf_addr(wm), Cons(mlen, Cons(style, Cons(0, Cons(resp, Cons(wait, Nil))))))))))
-fn win_notify(title, text) = if ws_win() == 0 then 0 else let s = wts_active_console_session() in if s < 0 then 0 else let wt = ws_wstr(title) in let wm = ws_wstr(text) in let resp = buf_new(8) in let r = ws_call("wtsapi32.dll", "WTSSendMessageW", ws_msg_args(s, wt, ws_wbytes(title), wm, ws_wbytes(text), 0, buf_addr(resp), 0)) in if r != 0 then 1 else 0
-fn win_session_ask(title, text) = if ws_win() == 0 then 0 else let s = wts_active_console_session() in if s < 0 then 0 else let wt = ws_wstr(title) in let wm = ws_wstr(text) in let resp = buf_new(8) in let r = ws_call("wtsapi32.dll", "WTSSendMessageW", ws_msg_args(s, wt, ws_wbytes(title), wm, ws_wbytes(text), 4, buf_addr(resp), 1)) in if r == 0 then 0 else ws_u32(resp, 0)
+fn ws_msg_args(session, wt, tlen, wm, mlen, style, resp, timeout, wait) = Cons(0, Cons(session, Cons(buf_addr(wt), Cons(tlen, Cons(buf_addr(wm), Cons(mlen, Cons(style, Cons(timeout, Cons(resp, Cons(wait, Nil))))))))))
+fn win_notify(title, text) = if ws_win() == 0 then 0 else let s = wts_active_console_session() in if s < 0 then 0 else let wt = ws_wstr(title) in let wm = ws_wstr(text) in let resp = buf_new(8) in let r = ws_call("wtsapi32.dll", "WTSSendMessageW", ws_msg_args(s, wt, ws_wbytes(title), wm, ws_wbytes(text), 0, buf_addr(resp), 0, 0)) in if r != 0 then 1 else 0
+## win_session_ask(session, title, text, timeout_s): pop a yes/no box in the target session and wait. session is a WTS
+## session id, or -1 for the active console session. timeout_s is the seconds to wait (0 = wait forever). WTSSendMessageW
+## writes IDYES 6, IDNO 7, or IDTIMEOUT 32000 into resp. The result is {answered, yes}: answered is 1 only when the user
+## actually chose (6 or 7), 0 on timeout / no interactive session / Linux; yes is 1 for IDYES, else 0.
+fn win_session_ask(session, title, text, timeout_s) = if ws_win() == 0 then {answered: 0, yes: 0} else let s = (if session < 0 then wts_active_console_session() else session) in if s < 0 then {answered: 0, yes: 0} else let wt = ws_wstr(title) in let wm = ws_wstr(text) in let resp = buf_new(8) in let r = ws_call("wtsapi32.dll", "WTSSendMessageW", ws_msg_args(s, wt, ws_wbytes(title), wm, ws_wbytes(text), 4, buf_addr(resp), timeout_s, 1)) in if r == 0 then {answered: 0, yes: 0} else let v = ws_u32(resp, 0) in {answered: (if v == 6 or v == 7 then 1 else 0), yes: (if v == 6 then 1 else 0)}
 
 ## --- services (inventory) --------------------------------------------------------------------------------------------
 ## OpenSCManagerW(0, 0, SC_MANAGER_ENUMERATE_SERVICE); EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32,
@@ -426,7 +436,7 @@ fn test_session_user() = if ws_win() == 0 then (wts_session_user(1)).user == "" 
 ## win_session_ask BLOCKS until the user answers, so it is NEVER called on Windows in a test -- only the Linux-absent
 ## path is asserted there, and it is validated by hand on Windows.
 fn test_win_notify_absent_and_guarded() = if ws_win() == 0 then win_notify("t", "m") == 0 else if os_getenv("LUME_TEST_GUI") != "1" then true else let r = win_notify("Lume", "winsys self-test " + str(os_getpid())) in r == 0 or r == 1
-fn test_win_session_ask_absent_on_linux() = if ws_win() == 0 then win_session_ask("t", "m") == 0 else true
+fn test_win_session_ask_absent_on_linux() = if ws_win() == 0 then (let r = win_session_ask(0 - 1, "t", "m", 5) in r.answered == 0 and r.yes == 0) else true
 fn test_services_running() = if ws_win() == 0 then ws_len(services_running(), 0) == 0 else let s = services_running() in ws_len(s, 0) > 5 and (ws_has(s, "EventLog") or ws_has(s, "RpcSs") or ws_has(s, "Dhcp"))
 fn test_utf16_round_trip() = let t = "ação " + chr(240) + chr(159) + chr(152) + chr(128) in ws_wtext(ws_wstr(t), 0, 64) == t
 fn ws_rd_until(h, n) = if n <= 0 then "" else let r = pipe_read_some(h, 256) in if r.n > 0 then r.data else let z = os_sleep_ms(20) in ws_rd_until(h, n - 1)
@@ -473,6 +483,9 @@ fn test_text_input_units() = ws_len(ws_units("a" + chr(240) + chr(159) + chr(152
 ## clipboard's text as UTF-8, "" when empty or not text. On non-Windows both are no-ops (0 / "").
 fn clipboard_set_text(s) = if ws_win() == 0 then 0 else let w = ws_wstr(s) in let nb = buf_len(w) in if ws_call("user32.dll", "OpenClipboard", ws_l1(0)) == 0 then 0 else let e = ws_call("user32.dll", "EmptyClipboard", Nil) in let h = ws_callq("kernel32.dll", "GlobalAlloc", ws_l2(2, nb)) in if h == 0 then (let c = ws_call("user32.dll", "CloseClipboard", Nil) in 0) else let p = ws_callq("kernel32.dll", "GlobalLock", ws_l1(h)) in let m = ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(p, buf_addr(w), nb)) in let u = ws_call("kernel32.dll", "GlobalUnlock", ws_l1(h)) in let r = ws_callq("user32.dll", "SetClipboardData", ws_l2(13, h)) in let c = ws_call("user32.dll", "CloseClipboard", Nil) in if r == 0 then 0 else 1
 fn clipboard_get_text() = if ws_win() == 0 then "" else if ws_call("user32.dll", "OpenClipboard", ws_l1(0)) == 0 then "" else let h = ws_callq("user32.dll", "GetClipboardData", ws_l1(13)) in if h == 0 then (let c = ws_call("user32.dll", "CloseClipboard", Nil) in "") else let p = ws_callq("kernel32.dll", "GlobalLock", ws_l1(h)) in let t = ws_wtext_at(p) in let u = ws_call("kernel32.dll", "GlobalUnlock", ws_l1(h)) in let c = ws_call("user32.dll", "CloseClipboard", Nil) in t
+## clipboard_sequence(): GetClipboardSequenceNumber, a DWORD that increments on every clipboard change. Poll it to
+## notice a change cheaply (no OpenClipboard). 0 on Linux or when the window station denies clipboard access.
+fn clipboard_sequence() = if ws_win() == 0 then 0 else ws_call("user32.dll", "GetClipboardSequenceNumber", Nil)
 ## win_get_foreground(): the foreground window handle (0 if none). win_set_foreground(hwnd): give it the foreground;
 ## 1 on success. win_show(hwnd, how): ShowWindow (9 = restore, 5 = show, 0 = hide). win_focus(hwnd): restore + raise +
 ## foreground, the reliable "bring to front".
@@ -488,5 +501,6 @@ fn win_drop_count(hdrop) = if ws_win() == 0 then 0 else ws_call("shell32.dll", "
 fn win_drop_path(hdrop, i) = if ws_win() == 0 then "" else let cap = 1040 in let b = buf_new(2 * cap + 2) in let n = ws_call("shell32.dll", "DragQueryFileW", ws_l4(hdrop, i, buf_addr(b), cap)) in if n <= 0 then "" else ws_wtext(b, 0, 2 * n + 2)
 fn win_drop_finish(hdrop) = if ws_win() == 0 then 0 else ws_call("shell32.dll", "DragFinish", ws_l1(hdrop))
 fn test_clipboard_roundtrip() = if ws_win() == 0 then clipboard_set_text("x") == 0 and clipboard_get_text() == "" else if os_getenv("LUME_TEST_GUI") != "1" then true else let s = clipboard_set_text("Lume clip " + str(os_getpid())) in s == 1 and clipboard_get_text() == "Lume clip " + str(os_getpid())
+fn test_clipboard_sequence_type() = if ws_win() == 0 then clipboard_sequence() == 0 else clipboard_sequence() >= 0
 fn test_window_focus() = if ws_win() == 0 then win_get_foreground() == 0 and win_set_foreground(0) == 0 and win_show(0, 5) == 0 and win_focus(0) == 0 else let f = win_get_foreground() in win_set_foreground(f) == 0 or win_set_foreground(f) == 1
 fn test_drag_drop_primitives() = if ws_win() == 0 then win_drag_accept(0, 1) == 0 and win_drop_count(0) == 0 and win_drop_path(0, 0) == "" and win_drop_finish(0) == 0 else win_drop_count(0) == 0

@@ -263,7 +263,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 
 ## 4.4 Autonomous Verification & Self-Healing Commands
 - `lume prove <file.src>`              Prove all contracts and laws (`QF_LIA` / `QF_ALIA`).
-- `lume verify [--jobs=N] <file.src>...`  check, test, prove, the format check and certify many files; per-file cache by bundle hash; each step timed.
+- `lume verify [--jobs=N] [--build-timeout-ms <ms>] <file.src>...`  check, test, prove, the format check and certify many files; per-file cache by bundle hash; each step timed. `--build-timeout-ms` raises the per-step tool budget (default 120 s, or 600 s for a large bundle) for a slow prove/certify.
 - `lume pkg publish|add|resolve|install [--store=DIR | --registry=URL|DIR|git+URL] [--cache=DIR] [--offline] [--allow-http] [--locked|--update] [--allow-failing]`, `lume pkg add NAME --git=URL [--rev=REV]` package versions: remote registries (HTTPS index, archives SHA-256-checked before extraction, git dependencies pinned in lume.lock, offline installs from the cache), store with tests and proofs, `^`/`~`/`>=`/`<` requirements, transitive resolution, lume_modules/, lume.lock honoured on later installs, refused when a package's own tests or proofs fail;
   `lume pkg audit [dir]` checks the lock file hashes and the package proof certificate.
 - `use std/hash|csv|utf8|datetime|regex|deflate|zstd|http|tls`  standard library: digests, CSV, UTF-8, dates and zones, regex, gzip / zlib, Zstandard, HTTP and HTTPS.
@@ -388,8 +388,9 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `net_interfaces()` -> a list of records (name, mac, up, addresses: ip, prefix, family; no loopback)
             `cpu_cores()` -> `{logical, performance, efficiency}` (hybrid CPUs: P / E cores; all alike: efficiency 0)
             `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (seconds since boot),
+            `cpu_times()` -> `{user, system, idle, total}` ms since boot over all CPUs (sample twice for a ratio),
             `process_names()` -> a list of `{pid, name}`; `fs_size(path)` -> bytes (0 if missing),
-            `fs_is_dir(path)` -> 1 / 0 (Linux and Windows)
+            `fs_is_dir(path)` -> 1 / 0 (Linux and Windows; a `/tmp` or `/c/...` path is accepted on Windows)
 - Key/value store: `use kv` -> `kv_open(path)` (empty when the file is absent), `kv_get(s, key)` ("" when absent),
             `kv_has(s, key)`, `kv_set(s, key, value)`, `kv_del(s, key)` (each returns a new store), `kv_keys(s)`,
             `kv_count(s)`, `kv_save(s, path)` -> 1 / 0 (written atomically via path.tmp then rename); a line-based text
@@ -397,8 +398,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - Windows system (`use winsys`; on Linux every answer is "absent"): registry `reg_get_string(root, key, name)`,
             `reg_get_dword`, `reg_key_exists(root, key)`, `reg_value_exists` (root "HKLM", "HKCU", "HKCR", "HKU");
             sessions `wts_active_console_session()`, `wts_sessions()` (id, state, name), `wts_session_user(id)` (user,
-            domain), `process_session_id(pid)`; `win_notify(title, text)` (1 shown), `win_session_ask(title, text)`
-            (6 yes / 7 no, blocks); `services_running()` (short names of the running services)
+            domain), `process_session_id(pid)`; `win_notify(title, text)` (1 shown),
+            `win_session_ask(session, title, text, timeout_s)` -> `{answered, yes}` (session -1 = console; blocks);
+            `clipboard_set_text(s)` / `clipboard_get_text()` / `clipboard_sequence()` (a counter bumped on every
+            clipboard change); `services_running()` (short names of the running services)
             services: `svc_install(name, display, description, exe, args, auto_start)`, `svc_start`, `svc_stop`,
             `svc_remove`, `svc_state(name)`; running as one: `svc_dispatch_start(name)` -> fd of events,
             `svc_next_event(fd)` (start, stop, shutdown, sessionchange with reason and session), `svc_set_status(state,
@@ -1283,7 +1286,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]
   lume prove [--json] [--diff] [--share] [--compositional] <source.src> [new.src]
   lume certify [--json] <source.src>
-  lume verify [--jobs <value>] [--json] <source.src>...
+  lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] <source.src>...
   lume verify-cert [--json] [--check-source] [source.src] <certificate.json>
   lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]
   lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [dir]

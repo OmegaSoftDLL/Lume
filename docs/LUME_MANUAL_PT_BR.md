@@ -250,7 +250,7 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
 
 ## 4.4 Comandos de Prova e Autocura
 - `lume prove <arquivo.src>`           Prova todos os contratos e leis.
-- `lume verify [--jobs=N] <arquivo.src>...`  check, test, prove, a checagem de formato e certify em muitos arquivos; cache por arquivo; cada etapa cronometrada.
+- `lume verify [--jobs=N] [--build-timeout-ms <ms>] <arquivo.src>...`  check, test, prove, a checagem de formato e certify em muitos arquivos; cache por arquivo; cada etapa cronometrada. `--build-timeout-ms` eleva o teto por etapa (padrao 120 s, ou 600 s para bundle grande) para um prove/certify lento.
 - `lume pkg publish|add|resolve|install [--store=DIR | --registry=URL|DIR|git+URL] [--cache=DIR] [--offline] [--allow-http] [--locked|--update] [--allow-failing]`, `lume pkg add NOME --git=URL [--rev=REV]` versoes de pacotes: registros remotos (indice HTTPS, arquivos conferidos por SHA-256 antes da extracao, dependencias git fixadas no lume.lock, instalacao offline pelo cache), store com testes e provas, requisitos `^`/`~`/`>=`/`<`, resolucao transitiva, lume_modules/, lume.lock respeitado nas instalacoes seguintes, recusa quando os testes ou provas do pacote falham;
   `lume pkg audit [dir]` confere os hashes do lock e o certificado de prova do pacote.
 - `use std/hash|csv|utf8|datetime|regex|deflate|zstd|http|tls`  biblioteca padrao: hashes, CSV, UTF-8, datas e fusos, regex, gzip / zlib, Zstandard, HTTP e HTTPS.
@@ -374,8 +374,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   MAC, up, enderecos com prefixo; sem loopback; Linux e Windows), `cpu_cores()` -> `{logical,
                   performance, efficiency}` (CPUs hibridos: nucleos P / E; todos iguais: efficiency 0),
                   `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (segundos desde o
-                  boot), `process_names()` -> lista de `{pid, name}`; `fs_size(caminho)` -> bytes (0 se ausente),
-                  `fs_is_dir(caminho)` -> 1 / 0 (Linux e Windows)
+                  boot), `cpu_times()` -> `{user, system, idle, total}` em ms desde o boot somando todas as CPUs
+                  (amostre duas vezes para uma taxa), `process_names()` -> lista de `{pid, name}`;
+                  `fs_size(caminho)` -> bytes (0 se ausente),
+                  `fs_is_dir(caminho)` -> 1 / 0 (Linux e Windows; no Windows aceita um caminho `/tmp` ou `/c/...`)
 - Chave/valor: `use kv` -> `kv_open(caminho)` (vazio quando o arquivo nao existe), `kv_get(s, chave)` ("" se ausente),
                   `kv_has(s, chave)`, `kv_set(s, chave, valor)`, `kv_del(s, chave)` (cada um retorna um novo store),
                   `kv_keys(s)`, `kv_count(s)`, `kv_save(s, caminho)` -> 1 / 0 (gravado de forma atomica via caminho.tmp
@@ -384,7 +386,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - Sistema Windows (`use winsys`; no Linux tudo responde "ausente"): registro `reg_get_string(raiz, chave, nome)`,
                   `reg_get_dword`, `reg_key_exists`, `reg_value_exists`; sessoes `wts_active_console_session()`,
                   `wts_sessions()`, `wts_session_user(id)`, `process_session_id(pid)`, `win_notify(titulo, texto)`,
-                  `win_session_ask(titulo, texto)` (6 sim / 7 nao, bloqueia); `services_running()`
+                  `win_session_ask(sessao, titulo, texto, timeout_s)` -> `{answered, yes}` (sessao -1 = console;
+                  bloqueia); `clipboard_set_text(s)` / `clipboard_get_text()` / `clipboard_sequence()` (contador que
+                  sobe a cada mudanca da area de transferencia); `services_running()`
                   servicos: `svc_install`, `svc_start`, `svc_stop`, `svc_remove`, `svc_state`; como servico:
                   `svc_dispatch_start`, `svc_next_event`, `svc_set_status`, `svc_finish`; sessao do usuario:
                   `win_find_session_process`, `win_spawn_as_session`, `win_proc_alive`, `win_proc_exit_code`,
@@ -1242,7 +1246,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]
   lume prove [--json] [--diff] [--share] [--compositional] <source.src> [new.src]
   lume certify [--json] <source.src>
-  lume verify [--jobs <value>] [--json] <source.src>...
+  lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] <source.src>...
   lume verify-cert [--json] [--check-source] [source.src] <certificate.json>
   lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]
   lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [dir]

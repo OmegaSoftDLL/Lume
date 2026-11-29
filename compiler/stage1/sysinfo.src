@@ -35,6 +35,13 @@
 ## process_names() -> [{pid, name}]
 ##     Every process the caller may see: its pid and its short image name ("lume", "explorer.exe"). Linux: the numeric
 ##     entries of /proc with /proc/<pid>/comm; Windows: CreateToolhelp32Snapshot + Process32FirstW/Process32NextW.
+## cpu_times() -> {user, system, idle, total}
+##     Cumulative CPU time since boot, summed over all logical processors, in milliseconds: the time spent in user
+##     code (user), in the kernel (system), and idle (idle); total is their sum. Sample it twice and divide the
+##     busy delta (user + system) by the total delta for a utilisation ratio over the interval. Linux: the aggregate
+##     "cpu" line of /proc/stat (USER_HZ jiffies, 100 Hz -> 10 ms; iowait folds into idle, irq/softirq/steal into
+##     system; guest/guest_nice are already inside user/nice). Windows: GetSystemTimes (FILETIME, 100 ns units;
+##     kernel time includes idle, so system is kernel minus idle).
 ## Written in Lume over sys_call; the programs that use them never name a system call.
 
 fn si_win() = os_platform() == "windows"
@@ -75,10 +82,16 @@ fn si_wtext(b, o, lim) = if o < 0 or o + 1 >= lim then "" else let u = buf_get(b
 ## --- fs_statvfs ------------------------------------------------------------------------------------------------------
 fn si_fstype(m) = if m == 61267 then "ext4" else if m == 1481003842 then "xfs" else if m == 2435016766 then "btrfs" else if m == 16914836 then "tmpfs" else if m == 16914839 then "9p" else if m == 26985 then "nfs" else if m == 19780 then "vfat" else if m == 1397118030 then "ntfs" else if m == 1936094318 then "ntfs3" else if m == 538032816 then "exfat" else if m == 1702057286 then "fuse" else if m == 2035054128 then "overlay" else if m == 4283649346 then "cifs" else if m == 4266872130 then "smb2" else if m == 1936814952 then "squashfs" else if m == 4076150800 then "f2fs" else if m == 801189825 then "zfs" else if m == 40864 then "proc" else if m == 1650812274 then "sysfs" else if m == 2240043254 then "ramfs" else "0x" + si_hexs(m)
 fn si_statfs_linux(path) = let b = buf_new(120) in let p = si_cz(path) in let r = sys_call(137, buf_addr(p), buf_addr(b), 0, 0, 0) in if r != 0 then {ok: 0, total_bytes: 0, free_bytes: 0, available_bytes: 0, type: ""} else let fr = si_u64(b, 72) in let bs = (if fr > 0 then fr else si_u64(b, 8)) in {ok: 1, total_bytes: si_u64(b, 16) * bs, free_bytes: si_u64(b, 24) * bs, available_bytes: si_u64(b, 32) * bs, type: si_fstype(si_u64(b, 0))}
-## "/c/dir" -> "C:\dir"; "C:/dir" -> "C:\dir"
+## "/c/dir" -> "C:\dir"; "C:/dir" -> "C:\dir"; "/tmp" and "/tmp/..." -> the Windows temp directory (GetTempPathW),
+## the same translation the Win64 syscall layer applies to open/stat, so fs_size / fs_is_dir / fs_statvfs reach a
+## /tmp path the same way fs_read_file / fs_path_exists do (the dev's #24-win: GetFileAttributesExW is called
+## directly, bypassing the layer, so the /tmp mapping must be done here in Lume).
 fn si_slashes(s, i, acc) = if i >= count(s) then acc else si_slashes(s, i + 1, acc + (if at(s, i) == "/" then chr(92) else at(s, i)))
 fn si_upper(c) = if ord_at(c, 0) >= 97 and ord_at(c, 0) <= 122 then chr(ord_at(c, 0) - 32) else c
-fn si_winpath(p) = if count(p) >= 2 and at(p, 0) == "/" and (count(p) == 2 or at(p, 2) == "/") then si_slashes(si_upper(at(p, 1)) + ":" + (if count(p) == 2 then "/" else slice(p, 2, count(p))), 0, "") else si_slashes(p, 0, "")
+## GetTempPathW(nBufferLength, lpBuffer) -> the per-user temp dir with a trailing backslash ("C:\...\Temp\"), "" on error
+fn si_tmpdir() = let b = buf_new(528) in let n = si_call("kernel32.dll", "GetTempPathW", Cons(260, Cons(buf_addr(b), Nil))) in if bit_and(n, 4294967295) == 0 then "" else si_wtext(b, 0, 528)
+fn si_is_tmp(p) = count(p) >= 4 and slice(p, 0, 4) == "/tmp" and (count(p) == 4 or at(p, 4) == "/")
+fn si_winpath(p) = if si_is_tmp(p) then (let td = si_tmpdir() in if td == "" then si_slashes(p, 0, "") else td + si_slashes((if count(p) == 4 then "" else slice(p, 5, count(p))), 0, "")) else if count(p) >= 2 and at(p, 0) == "/" and (count(p) == 2 or at(p, 2) == "/") then si_slashes(si_upper(at(p, 1)) + ":" + (if count(p) == 2 then "/" else slice(p, 2, count(p))), 0, "") else si_slashes(p, 0, "")
 fn si_statfs_win(path) = let wp = si_wstr(si_winpath(path)) in let root = buf_new(1040) in let v = si_call("kernel32.dll", "GetVolumePathNameW", Cons(buf_addr(wp), Cons(buf_addr(root), Cons(520, Nil)))) in let q = buf_new(24) in let d = si_call("kernel32.dll", "GetDiskFreeSpaceExW", Cons(buf_addr(wp), Cons(buf_addr(q), Cons(buf_addr(q) + 8, Cons(buf_addr(q) + 16, Nil))))) in if bit_and(d, 4294967295) == 0 then {ok: 0, total_bytes: 0, free_bytes: 0, available_bytes: 0, type: ""} else let fsn = buf_new(132) in let g = si_call("kernel32.dll", "GetVolumeInformationW", Cons(buf_addr(root), Cons(0, Cons(0, Cons(0, Cons(0, Cons(0, Cons(buf_addr(fsn), Cons(66, Nil))))))))) in {ok: 1, total_bytes: si_u64(q, 8), free_bytes: si_u64(q, 16), available_bytes: si_u64(q, 0), type: (if bit_and(g, 4294967295) == 0 then "" else si_wtext(fsn, 0, 132))}
 fn fs_statvfs(path) = if path == "" then {ok: 0, total_bytes: 0, free_bytes: 0, available_bytes: 0, type: ""} else if si_win() then si_statfs_win(path) else si_statfs_linux(path)
 
@@ -189,6 +202,28 @@ fn mem_info() = if si_win() then si_mem_win() else si_mem_linux()
 fn si_uptime_win() = si_call("kernel32.dll", "GetTickCount64", Nil) / 1000
 fn uptime_secs() = if si_win() then si_uptime_win() else si_numat(fs_read_file("/proc/uptime"), 0)
 
+## --- cpu_times -------------------------------------------------------------------------------------------------------
+## Linux: the aggregate "cpu" line of /proc/stat, fields in USER_HZ jiffies (100 Hz -> 10 ms each). guest and
+## guest_nice are already folded into user and nice by the kernel, so they are not added again.
+fn si_cpu_linux() =
+    let w = si_words(si_nth(si_lines(fs_read_file("/proc/stat"), 0, 0, Nil), 0), 0, 0, Nil) in
+    let user = (si_numat(si_nth(w, 1), 0) + si_numat(si_nth(w, 2), 0)) * 10 in
+    let system = (si_numat(si_nth(w, 3), 0) + si_numat(si_nth(w, 6), 0) + si_numat(si_nth(w, 7), 0) + si_numat(si_nth(w, 8), 0)) * 10 in
+    let idle = (si_numat(si_nth(w, 4), 0) + si_numat(si_nth(w, 5), 0)) * 10 in
+    {user: user, system: system, idle: idle, total: user + system + idle}
+## Windows: GetSystemTimes(&idle, &kernel, &user), each a FILETIME in 100 ns units; kernel time includes idle, so the
+## non-idle kernel time is the system time. 100 ns / 10000 = 1 ms.
+fn si_cpu_win() =
+    let b = buf_new(24) in
+    let ok = bit_and(si_call("kernel32.dll", "GetSystemTimes", Cons(buf_addr(b), Cons(buf_addr(b) + 8, Cons(buf_addr(b) + 16, Nil)))), 4294967295) in
+    if ok == 0 then {user: 0, system: 0, idle: 0, total: 0} else
+    let idle = si_u64(b, 0) / 10000 in
+    let kernel = si_u64(b, 8) / 10000 in
+    let user = si_u64(b, 16) / 10000 in
+    let system = kernel - idle in
+    {user: user, system: system, idle: idle, total: user + system + idle}
+fn cpu_times() = if si_win() then si_cpu_win() else si_cpu_linux()
+
 ## --- process_names ---------------------------------------------------------------------------------------------------
 fn si_procs_lin(names) = match names
     Nil        => Nil
@@ -243,6 +278,7 @@ fn test_cpu_cores_add_up() = let c = cpu_cores() in c.logical >= 1 and c.perform
 fn test_cpu_list_parse() = si_cpulist("0-3,8-11" + chr(10), 0, 0) == 8 and si_cpulist("0", 0, 0) == 1 and si_cpulist("0,2,4-5", 0, 0) == 4 and si_cpulist("", 0, 0) == 0
 fn test_mem_info_sane() = let m = mem_info() in m.total_bytes > 0 and m.available_bytes > 0 and m.available_bytes <= m.total_bytes and m.free_bytes <= m.total_bytes
 fn test_uptime_is_positive() = uptime_secs() > 0
+fn test_cpu_times_sum_and_sane() = let c = cpu_times() in c.total > 0 and c.idle >= 0 and c.user >= 0 and c.system >= 0 and c.user + c.system + c.idle == c.total
 fn test_process_names_list_self() = let ps = process_names() in si_len(ps, 0) > 0 and si_haspid(ps, os_getpid()) and count(si_procname(ps, os_getpid())) > 0
 fn test_allnum_helper() = si_allnum("1234") and si_allnum("0") and not si_allnum("12a") and not si_allnum("") and not si_allnum("self")
 fn test_fs_size_of_written_file() = let p = "fs_size_probe_sysinfo.tmp" in let w = fs_write_sync(p, "hello123") in let s = fs_size(p) in let r = fs_remove(p) in s == 8
