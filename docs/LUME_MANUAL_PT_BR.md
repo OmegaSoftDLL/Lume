@@ -385,7 +385,17 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   e rename); arquivo de texto por linhas que preserva quebras de linha, `=` e `\` em chaves e valores,
                   igual no Linux e no Windows
 - Sistema Windows (`use winsys`; no Linux tudo responde "ausente"): registro `reg_get_string(raiz, chave, nome)`,
-                  `reg_get_dword`, `reg_key_exists`, `reg_value_exists`; sessoes `wts_active_console_session()`,
+                  `reg_get_dword`, `reg_key_exists`, `reg_value_exists`, e escrita `reg_set_string` / `reg_set_dword`,
+                  `reg_delete_value`, `reg_delete_key`; GUI/instalador `win_message_box(hwnd, titulo, texto, kind)`,
+                  `win_is_elevated()`, `win_run_elevated(exe, args)` -> `{ok, pid, declined}`,
+                  `win_text_render(texto, fonte, size_pt, bgra)` -> `{w, h, bgra}`; controles nativos
+                  `win_control_create(pai, classe, texto, id, x, y, w, h, style)` (BUTTON/EDIT/STATIC/SysListView32/
+                  msctls_progress32) + `win_control_set_text/_text/_enable/_show/_move/_check/_set_check`,
+                  `win_progress_set/_range`, `win_default_font()`, `win_control_set_font`; atalhos
+                  `win_shortcut_create(lnk, alvo, args, dir, icone, descricao)` / `win_shortcut_delete`; bandeja
+                  `win_tray_add(hwnd, tooltip, hicon, msg)` / `win_tray_update` / `win_tray_remove`; firewall
+                  `win_firewall_add(nome, exe, protocolo, perfis)` / `win_firewall_remove` (regra inbound, requer admin);
+                  `lume build --subsystem windows app.src` gera exe GUI sem janela de console; sessoes `wts_active_console_session()`,
                   `wts_sessions()`, `wts_session_user(id)`, `process_session_id(pid)`, `win_notify(titulo, texto)`,
                   `win_session_ask(sessao, titulo, texto, timeout_s)` -> `{answered, yes}` (sessao -1 = console;
                   bloqueia); `clipboard_set_text(s)` / `clipboard_get_text()` / `clipboard_sequence()` (contador que

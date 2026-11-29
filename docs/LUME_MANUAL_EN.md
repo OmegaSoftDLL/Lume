@@ -397,7 +397,17 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `kv_count(s)`, `kv_save(s, path)` -> 1 / 0 (written atomically via path.tmp then rename); a line-based text
             file that round-trips newlines, `=` and `\` in keys and values, the same on Linux and Windows
 - Windows system (`use winsys`; on Linux every answer is "absent"): registry `reg_get_string(root, key, name)`,
-            `reg_get_dword`, `reg_key_exists(root, key)`, `reg_value_exists` (root "HKLM", "HKCU", "HKCR", "HKU");
+            `reg_get_dword`, `reg_key_exists(root, key)`, `reg_value_exists` (root "HKLM", "HKCU", "HKCR", "HKU"),
+            and writes `reg_set_string` / `reg_set_dword(root, key, name, value)`, `reg_delete_value`, `reg_delete_key`;
+            GUI/installer `win_message_box(hwnd, title, text, kind)`, `win_is_elevated()`, `win_run_elevated(exe, args)`
+            -> `{ok, pid, declined}`, `win_text_render(text, font, size_pt, bgra_color)` -> `{w, h, bgra}`;
+            native controls `win_control_create(parent, class, text, id, x, y, w, h, style)` (BUTTON/EDIT/STATIC/
+            SysListView32/msctls_progress32) + `win_control_set_text` / `_text` / `_enable` / `_show` / `_move` /
+            `_check` / `_set_check`, `win_progress_set` / `_range`, `win_default_font()`, `win_control_set_font`;
+            shortcuts `win_shortcut_create(lnk, target, args, workdir, icon, description)`, `win_shortcut_delete`;
+            tray `win_tray_add(hwnd, tooltip, hicon, msg)` / `win_tray_update` / `win_tray_remove`; firewall
+            `win_firewall_add(name, exe, protocol, profiles)` / `win_firewall_remove` (inbound allow, needs admin);
+            `lume build --subsystem windows app.src` makes a GUI exe with no console window;
             sessions `wts_active_console_session()`, `wts_sessions()` (id, state, name), `wts_session_user(id)` (user,
             domain), `process_session_id(pid)`; `win_notify(title, text)` (1 shown),
             `win_session_ask(session, title, text, timeout_s)` -> `{answered, yes}` (session -1 = console; blocks);

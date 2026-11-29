@@ -3,10 +3,25 @@
 ## allocates (session lists, query results) is copied out with RtlMoveMemory and freed with the matching call.
 ## On Linux every function answers "absent": "", -1, 0 or an empty list.
 ##
-## Registry (read only). root: "HKLM", "HKCU", "HKCR", "HKU" (or the HKEY_* names). key uses backslashes.
+## Registry. root: "HKLM", "HKCU", "HKCR", "HKU" (or the HKEY_* names). key uses backslashes.
 ##   reg_get_string(root, key, name) -> str      REG_SZ / REG_EXPAND_SZ (expanded); "" when absent
 ##   reg_get_dword(root, key, name) -> int       REG_DWORD; -1 when absent or of another type
 ##   reg_key_exists(root, key) -> 1 / 0          reg_value_exists(root, key, name) -> 1 / 0
+##   reg_set_string / reg_set_dword(root, key, name, value) -> 1 / 0   write (creates the key path); needs write rights
+##   reg_delete_value(root, key, name) -> 1 / 0  reg_delete_key(root, key) -> 1 / 0   (delete_key removes the subtree)
+## GUI / installer (LumeDesk #32; Windows, else absent).
+##   win_message_box(hwnd, title, text, kind) -> button   MessageBoxW; kind MB_* (0 OK, 1 OK/Cancel, 4 Yes/No, +16/48/64 icon)
+##   win_is_elevated() -> 1 / 0                  does this process carry an admin token (TokenElevation)
+##   win_run_elevated(exe, args) -> {ok, pid, declined}   relaunch with UAC (ShellExecuteExW runas); declined on cancel
+##   win_text_render(text, font, size_pt, bgra_color) -> {w, h, bgra}   render text (DrawTextW) onto a 32-bit top-down
+##                                               buffer at monitor DPI, text in bgra_color with alpha from the coverage
+##   win_controls_init(); win_control_create(parent, class, text, id, x, y, w, h, style) -> hwnd; win_control_set_text /
+##     win_control_text / win_control_enable / win_control_show / win_control_move / win_control_check /
+##     win_control_set_check / win_progress_set / win_progress_range / win_default_font() / win_control_set_font
+##     -- BUTTON / EDIT / STATIC / SysListView32 / msctls_progress32 child controls, read and changed
+##   win_shortcut_create(lnk, target, args, workdir, icon, description) -> 1/0; win_shortcut_delete(lnk)   .lnk files
+##   win_tray_add(hwnd, tooltip, hicon, msg) / win_tray_update(hwnd, tooltip, hicon) / win_tray_remove(hwnd)   tray icon
+##   win_firewall_add(name, exe, protocol, profiles) -> 1/0; win_firewall_remove(name)   inbound allow rule (needs admin)
 ## Sessions.
 ##   wts_active_console_session() -> int         the session of the physical console; -1 when there is none
 ##   wts_sessions() -> [{id, state, name}]       state: "active", "connected", "disconnected", "listen", ...
@@ -77,6 +92,51 @@ fn reg_get_dword(root, key, name) = let r = ws_regget(root, key, name, 16, 8) in
 fn reg_value_exists(root, key, name) = let h = ws_root(root) in if h == 0 or ws_win() == 0 then 0 else let k = ws_wstr(key) in let v = ws_wstr(name) in let rc = ws_call("advapi32.dll", "RegGetValueW", ws_l7(h, buf_addr(k), buf_addr(v), 65535 + 65536, 0, 0, 0)) in if rc == 0 then 1 else 0
 ## RegOpenKeyExW(hkey, subkey, 0, KEY_READ | KEY_WOW64_64KEY, &h)
 fn reg_key_exists(root, key) = let h = ws_root(root) in if h == 0 or ws_win() == 0 then 0 else let k = ws_wstr(key) in let out = buf_new(8) in let rc = ws_call("advapi32.dll", "RegOpenKeyExW", ws_l5(h, buf_addr(k), 0, 131353, buf_addr(out))) in if rc != 0 then 0 else let c = ws_call("advapi32.dll", "RegCloseKey", ws_l1(ws_u64(out, 0))) in 1
+## Registry writes (LumeDesk #32 installer). RegSetKeyValueW creates the key path as needed; RegDeleteKeyValueW removes
+## a value; RegDeleteTreeW removes a key and its whole subtree. REG_SZ type 1, REG_DWORD type 4. 1 on success, 0 on
+## Linux / failure. The caller needs write rights (HKLM wants an elevated token: see win_is_elevated).
+fn reg_set_string(root, key, name, value) = let h = ws_root(root) in if h == 0 or ws_win() == 0 then 0 else let k = ws_wstr(key) in let v = ws_wstr(name) in let d = ws_wstr(value) in if ws_call("advapi32.dll", "RegSetKeyValueW", ws_l6(h, buf_addr(k), buf_addr(v), 1, buf_addr(d), ws_wbytes(value) + 2)) == 0 then 1 else 0
+fn reg_set_dword(root, key, name, value) = let h = ws_root(root) in if h == 0 or ws_win() == 0 then 0 else let k = ws_wstr(key) in let v = ws_wstr(name) in let d = ws_put32(buf_new(4), 0, value) in if ws_call("advapi32.dll", "RegSetKeyValueW", ws_l6(h, buf_addr(k), buf_addr(v), 4, buf_addr(d), 4)) == 0 then 1 else 0
+fn reg_delete_value(root, key, name) = let h = ws_root(root) in if h == 0 or ws_win() == 0 then 0 else let k = ws_wstr(key) in let v = ws_wstr(name) in if ws_call("advapi32.dll", "RegDeleteKeyValueW", ws_l3(h, buf_addr(k), buf_addr(v))) == 0 then 1 else 0
+fn reg_delete_key(root, key) = let h = ws_root(root) in if h == 0 or ws_win() == 0 then 0 else let k = ws_wstr(key) in if ws_call("advapi32.dll", "RegDeleteTreeW", ws_l2(h, buf_addr(k))) == 0 then 1 else 0
+
+## --- GUI basics: message box + UAC (LumeDesk #32) --------------------------------------------------------------------
+## win_message_box(hwnd, title, text, kind) -> the pressed button (IDOK 1, IDCANCEL 2, IDYES 6, IDNO 7). kind is the
+## MB_* style: 0 = OK, 1 = OK/Cancel, 4 = Yes/No; add 16 for an error icon, 48 for a warning, 64 for info. 0 on Linux.
+fn win_message_box(hwnd, title, text, kind) = if ws_win() == 0 then 0 else let t = ws_wstr(text) in let c = ws_wstr(title) in ws_call("user32.dll", "MessageBoxW", ws_l4(hwnd, buf_addr(t), buf_addr(c), kind))
+## win_is_elevated() -> 1/0: does this process carry an elevated (Administrator) token? GetTokenInformation / TokenElevation.
+fn win_is_elevated() = if ws_win() == 0 then 0 else let pt = buf_new(8) in let op = ws_call("advapi32.dll", "OpenProcessToken", ws_l3(ws_callq("kernel32.dll", "GetCurrentProcess", Nil), 8, buf_addr(pt))) in if op == 0 then 0 else let tok = ws_u64(pt, 0) in let el = buf_new(8) in let rl = buf_new(8) in let gi = ws_call("advapi32.dll", "GetTokenInformation", ws_l5(tok, 20, buf_addr(el), 4, buf_addr(rl))) in let c = ws_call("kernel32.dll", "CloseHandle", ws_l1(tok)) in if gi != 0 and ws_u32(el, 0) != 0 then 1 else 0
+## win_run_elevated(exe, args) -> {ok, pid, declined}: relaunch exe with admin rights through the UAC prompt
+## (ShellExecuteExW, verb "runas"). declined is 1 when the user dismissed the prompt (ERROR_CANCELLED 1223).
+## SHELLEXECUTEINFOW (x64, 112 bytes): cbSize@0, fMask@4 (SEE_MASK_NOCLOSEPROCESS 0x40), lpVerb@16, lpFile@24,
+## lpParameters@32, nShow@48, hProcess@104.
+fn ws_sei(verb, file, params) = let b = ws_put32(ws_put32(buf_new(112), 0, 112), 4, 64) in ws_put32(ws_put64(ws_put64(ws_put64(b, 16, buf_addr(verb), 0), 24, buf_addr(file), 0), 32, buf_addr(params), 0), 48, 1)
+fn win_run_elevated(exe, args) = if ws_win() == 0 then {ok: 0, pid: 0, declined: 0} else let verb = ws_wstr("runas") in let f = ws_wstr(exe) in let p = ws_wstr(args) in let sei = ws_sei(verb, f, p) in let r = ws_call("shell32.dll", "ShellExecuteExW", ws_l1(buf_addr(sei))) in if r == 0 then {ok: 0, pid: 0, declined: (if ws_call("kernel32.dll", "GetLastError", Nil) == 1223 then 1 else 0)} else let hp = ws_u64(sei, 104) in let pid = (if hp == 0 then 0 else ws_call("kernel32.dll", "GetProcessId", ws_l1(hp))) in let cl = (if hp == 0 then 0 else ws_call("kernel32.dll", "CloseHandle", ws_l1(hp))) in {ok: 1, pid: pid, declined: 0}
+
+## --- .lnk shortcuts (LumeDesk #32.5): IShellLinkW + IPersistFile over COM. These three GUIDs share the
+## {...-0000-0000-C000-000000000046} tail, so ws_guid_c000 fills the first 4 Data1 bytes and that tail.
+fn ws_guid_c000(b0, b1, b2, b3) = let g = buf_set(buf_set(buf_set(buf_set(buf_new(16), 0, b0), 1, b1), 2, b2), 3, b3) in buf_set(buf_set(g, 8, 192), 15, 70)
+## win_shortcut_create(lnk, target, args, workdir, icon, description) -> 1 / 0: write a .lnk pointing at target. Empty
+## args / workdir / icon / description are skipped. IShellLinkW slots: SetDescription 7, SetWorkingDirectory 9,
+## SetArguments 11, SetIconLocation 17, SetPath 20; IPersistFile::Save 6.
+fn win_shortcut_create(lnk, target, args, workdir, icon, description) = if ws_win() == 0 then 0 else let ci = ws_call("ole32.dll", "CoInitializeEx", ws_l2(0, 2)) in let pp = buf_new(8) in let hr = bit_and(ws_call("ole32.dll", "CoCreateInstance", ws_l5(buf_addr(ws_guid_c000(1, 20, 2, 0)), 0, 1, buf_addr(ws_guid_c000(249, 20, 2, 0)), buf_addr(pp))), 4294967295) in if hr != 0 then (let u = ws_call("ole32.dll", "CoUninitialize", Nil) in 0) else let psl = ws_u64(pp, 0) in let st = ws_wstr(target) in let s1 = ws_vcall(psl, 20, ws_l1(buf_addr(st))) in let sa = ws_wstr(args) in let s2 = (if args == "" then 0 else ws_vcall(psl, 11, ws_l1(buf_addr(sa)))) in let sw = ws_wstr(workdir) in let s3 = (if workdir == "" then 0 else ws_vcall(psl, 9, ws_l1(buf_addr(sw)))) in let si = ws_wstr(icon) in let s4 = (if icon == "" then 0 else ws_vcall(psl, 17, ws_l2(buf_addr(si), 0))) in let sd = ws_wstr(description) in let s5 = (if description == "" then 0 else ws_vcall(psl, 7, ws_l1(buf_addr(sd)))) in let pf = buf_new(8) in let q = ws_vcall(psl, 0, ws_l2(buf_addr(ws_guid_c000(11, 1, 0, 0)), buf_addr(pf))) in if q != 0 then (let z = ws_release(psl) in let u = ws_call("ole32.dll", "CoUninitialize", Nil) in 0) else let ppf = ws_u64(pf, 0) in let lw = ws_wstr(lnk) in let sv = bit_and(ws_vcall(ppf, 6, ws_l2(buf_addr(lw), 1)), 4294967295) in let z = ws_release(ppf) + ws_release(psl) in let u = ws_call("ole32.dll", "CoUninitialize", Nil) in if sv == 0 then 1 else 0
+fn win_shortcut_delete(lnk) = if ws_win() == 0 then 0 else if fs_remove(lnk) == 1 then 1 else 0
+
+## --- system tray (LumeDesk #32.7): Shell_NotifyIconW. NOTIFYICONDATAW (x64, 976 bytes): cbSize@0, hWnd@8, uID@16,
+## uFlags@20 (NIF_MESSAGE|NIF_ICON|NIF_TIP = 7), uCallbackMessage@24, hIcon@32, szTip@40 (128 WCHARs). The window gets
+## `msg` on tray interaction (needs a window proc to read it). NIM_ADD 0, NIM_MODIFY 1, NIM_DELETE 2.
+fn ws_nid(hwnd, id, tooltip, hicon, msg) = let b = ws_put32(ws_put32(ws_put64(ws_put32(buf_new(976), 0, 976), 8, hwnd, 0), 16, id), 20, 7) in let b2 = ws_put32(ws_put64(b, 32, hicon, 0), 24, msg) in ws_wput(b2, ws_units(tooltip, 0, Nil), 40)
+fn win_tray_add(hwnd, tooltip, hicon, msg) = if ws_win() == 0 then 0 else if ws_call("shell32.dll", "Shell_NotifyIconW", ws_l2(0, buf_addr(ws_nid(hwnd, 1, tooltip, hicon, msg)))) != 0 then 1 else 0
+fn win_tray_update(hwnd, tooltip, hicon) = if ws_win() == 0 then 0 else if ws_call("shell32.dll", "Shell_NotifyIconW", ws_l2(1, buf_addr(ws_nid(hwnd, 1, tooltip, hicon, 0)))) != 0 then 1 else 0
+fn win_tray_remove(hwnd) = if ws_win() == 0 then 0 else let nid = ws_put32(ws_put64(ws_put32(buf_new(976), 0, 976), 8, hwnd, 0), 16, 1) in if ws_call("shell32.dll", "Shell_NotifyIconW", ws_l2(2, buf_addr(nid))) != 0 then 1 else 0
+
+## --- firewall (LumeDesk #32.6): an inbound allow rule for an executable, via `netsh advfirewall` (the supported,
+## scriptable path to the same Windows Filtering Platform store as INetFwPolicy2; both need elevation, so call these
+## from an elevated installer -- win_run_elevated). win_firewall_add(name, exe, protocol, profiles) -> 1/0:
+## protocol is "TCP" / "UDP" / "any"; profiles is "any" or a comma list of "domain,private,public".
+fn win_fw_netsh(args) = if ws_win() == 0 then 0 else if os_run(os_getenv("SystemRoot") + chr(92) + "System32" + chr(92) + "netsh.exe", args) == 0 then 1 else 0
+fn win_firewall_add(name, exe, protocol, profiles) = win_fw_netsh(Cons("advfirewall", Cons("firewall", Cons("add", Cons("rule", Cons("name=" + name, Cons("dir=in", Cons("action=allow", Cons("program=" + exe, Cons("protocol=" + protocol, Cons("profile=" + profiles, Cons("enable=yes", Nil))))))))))))
+fn win_firewall_remove(name) = win_fw_netsh(Cons("advfirewall", Cons("firewall", Cons("delete", Cons("rule", Cons("name=" + name, Nil))))))
 
 ## --- sessions --------------------------------------------------------------------------------------------------------
 fn wts_active_console_session() = if ws_win() == 0 then 0 - 1 else let s = ws_call("kernel32.dll", "WTSGetActiveConsoleSessionId", Nil) in if s == 4294967295 then 0 - 1 else s
@@ -406,6 +466,36 @@ fn win_window_set_title(hwnd, title) = if ws_win() == 0 or hwnd == 0 then 0 else
 fn win_window_draw(hwnd, data, w, h, stride) = let s = win_window_client_size(hwnd) in win_window_draw_rect(hwnd, data, w, h, stride, 0, 0, s.width, s.height)
 ## StretchDIBits(dc, dx, dy, dw, dh, 0, 0, w, h, bits, bmi, DIB_RGB_COLORS, SRCCOPY) after SetStretchBltMode(HALFTONE)
 fn win_window_draw_rect(hwnd, data, w, h, stride, dx, dy, dw, dh) = if ws_win() == 0 or hwnd == 0 or w <= 0 or h <= 0 or buf_len(data) < stride * h then 0 else let dc = ws_callq("user32.dll", "GetDC", ws_l1(hwnd)) in if dc == 0 then 0 else let m = ws_call("gdi32.dll", "SetStretchBltMode", ws_l2(dc, 4)) + ws_call("gdi32.dll", "SetBrushOrgEx", ws_l4(dc, 0, 0, 0)) in let bmi = ws_bmi(stride / 4, h) in let r = ws_call("gdi32.dll", "StretchDIBits", Cons(dc, Cons(dx, Cons(dy, Cons(dw, Cons(dh, Cons(0, Cons(0, Cons(w, Cons(h, Cons(buf_addr(data), Cons(buf_addr(bmi), Cons(0, Cons(13369376, Nil)))))))))))))) in let z = ws_call("user32.dll", "ReleaseDC", ws_l2(hwnd, dc)) in if r != 0 then 1 else 0
+## win_text_render(text, font, size_pt, bgra_color) -> {w, h, bgra} (LumeDesk #32.9): render `text` with the system
+## GDI (DrawTextW) at the monitor's DPI onto a top-down 32-bit buffer, so the agent can draw its own interface. The
+## text is drawn in bgra_color (B,G,R low 24 bits), with the alpha channel set from the glyph coverage (straight
+## alpha, transparent background), ready to composite. {w:0, h:0, bgra: buf_new(0)} on Linux or an empty render.
+fn win_tr_font(font, size_pt) = let sdc = ws_callq("user32.dll", "GetDC", ws_l1(0)) in let lpy = ws_call("gdi32.dll", "GetDeviceCaps", ws_l2(sdc, 90)) in let z = ws_call("user32.dll", "ReleaseDC", ws_l2(0, sdc)) in let nm = ws_wstr(font) in ws_callq("gdi32.dll", "CreateFontW", Cons(0 - (size_pt * lpy / 72), Cons(0, Cons(0, Cons(0, Cons(400, Cons(0, Cons(0, Cons(0, Cons(1, Cons(0, Cons(0, Cons(5, Cons(0, Cons(buf_addr(nm), Nil)))))))))))))))
+## copy w*h BGRA pixels at `bits` (white-on-black coverage from DrawTextW) into a buffer, recoloured to bgra_color with
+## alpha = coverage (the blue channel, since the text was drawn white)
+fn win_tr_px(src, dst, i, n, cr) = if i >= n then dst else let cov = buf_get(src, i * 4) in let o = i * 4 in let d = buf_set(buf_set(buf_set(buf_set(dst, o, bit_and(cr, 255)), o + 1, bit_and(bit_shr(cr, 8), 255)), o + 2, bit_and(bit_shr(cr, 16), 255)), o + 3, cov) in win_tr_px(src, dst, i + 1, n, cr)
+fn win_text_render(text, font, size_pt, bgra_color) = if ws_win() == 0 then {w: 0, h: 0, bgra: buf_new(0)} else let hf = win_tr_font(font, size_pt) in let dc = ws_callq("gdi32.dll", "CreateCompatibleDC", ws_l1(0)) in let of = ws_callq("gdi32.dll", "SelectObject", ws_l2(dc, hf)) in let t = ws_wstr(text) in let rc = buf_new(16) in let cal = ws_call("user32.dll", "DrawTextW", ws_l5(dc, buf_addr(t), 0 - 1, buf_addr(rc), 3072)) in let w = ws_s32(rc, 8) in let h = ws_s32(rc, 12) in if w <= 0 or h <= 0 then (let z1 = ws_call("gdi32.dll", "SelectObject", ws_l2(dc, of)) in let z2 = ws_call("gdi32.dll", "DeleteObject", ws_l1(hf)) in let z3 = ws_call("gdi32.dll", "DeleteDC", ws_l1(dc)) in {w: 0, h: 0, bgra: buf_new(0)}) else let bmi = ws_bmi(w, h) in let pb = buf_new(8) in let dib = ws_callq("gdi32.dll", "CreateDIBSection", Cons(dc, Cons(buf_addr(bmi), Cons(0, Cons(buf_addr(pb), Cons(0, Cons(0, Nil))))))) in let bits = ws_u64(pb, 0) in let od = ws_callq("gdi32.dll", "SelectObject", ws_l2(dc, dib)) in let tc = ws_call("gdi32.dll", "SetTextColor", ws_l2(dc, 16777215)) in let bk = ws_call("gdi32.dll", "SetBkMode", ws_l2(dc, 1)) in let r2 = ws_put32(ws_put32(buf_new(16), 8, w), 12, h) in let dr = ws_call("user32.dll", "DrawTextW", ws_l5(dc, buf_addr(t), 0 - 1, buf_addr(r2), 2048)) in let fl = ws_call("gdi32.dll", "GdiFlush", Nil) in let raw = ws_copy(bits, w * h * 4) in let out = win_tr_px(raw, buf_new(w * h * 4), 0, w * h, bit_and(bgra_color, 16777215)) in let z1 = ws_call("gdi32.dll", "SelectObject", ws_l2(dc, od)) in let z2 = ws_call("gdi32.dll", "DeleteObject", ws_l1(dib)) in let z3 = ws_call("gdi32.dll", "DeleteObject", ws_l1(hf)) in let z4 = ws_call("gdi32.dll", "DeleteDC", ws_l1(dc)) in {w: w, h: h, bgra: out}
+## --- native controls (LumeDesk #32.1): BUTTON / EDIT / STATIC / SysListView32 / msctls_progress32 as child windows.
+## win_controls_init() loads the common-control classes (call once). win_control_create(parent, class, text, id, x, y,
+## w, h, style) -> hwnd (0 on failure): class is the Win32 class name; WS_CHILD|WS_VISIBLE are added; `style` ORs the
+## class styles (BS_AUTOCHECKBOX 3, ES_PASSWORD 32, ES_AUTOHSCROLL 128, LVS_REPORT 1, PBS_SMOOTH 1, ...); id is the
+## control id that WM_COMMAND / WM_NOTIFY report (read them from win_window_events once a custom window proc forwards
+## them; meanwhile a checkbox is polled with win_control_check and an EDIT with win_control_text). The rest read and
+## change the control: text, enable/disable, show/hide, move/resize, the check state, the progress position, the font.
+fn win_controls_init() = if ws_win() == 0 then 0 else let b = ws_put32(ws_put32(buf_new(8), 0, 8), 4, 16895) in if ws_call("comctl32.dll", "InitCommonControlsEx", ws_l1(buf_addr(b))) != 0 then 1 else 0
+fn win_control_create(parent, class, text, id, x, y, w, h, style) = if ws_win() == 0 then 0 else let cn = ws_wstr(class) in let t = ws_wstr(text) in let hi = ws_callq("kernel32.dll", "GetModuleHandleW", ws_l1(0)) in ws_callq("user32.dll", "CreateWindowExW", Cons(0, Cons(buf_addr(cn), Cons(buf_addr(t), Cons(bit_or(1342177280, style), Cons(x, Cons(y, Cons(w, Cons(h, Cons(parent, Cons(id, Cons(hi, Cons(0, Nil)))))))))))))
+fn win_control_set_text(hwnd, text) = if ws_win() == 0 or hwnd == 0 then 0 else let t = ws_wstr(text) in if ws_call("user32.dll", "SetWindowTextW", ws_l2(hwnd, buf_addr(t))) != 0 then 1 else 0
+fn win_control_text(hwnd) = if ws_win() == 0 or hwnd == 0 then "" else let n = ws_call("user32.dll", "GetWindowTextLengthW", ws_l1(hwnd)) in if n <= 0 then "" else let b = buf_new(2 * n + 2) in let g = ws_call("user32.dll", "GetWindowTextW", ws_l3(hwnd, buf_addr(b), n + 1)) in ws_wtext(b, 0, 2 * n + 2)
+fn win_control_enable(hwnd, on) = if ws_win() == 0 or hwnd == 0 then 0 else let r = ws_call("user32.dll", "EnableWindow", ws_l2(hwnd, (if on != 0 then 1 else 0))) in 1
+fn win_control_show(hwnd, on) = if ws_win() == 0 or hwnd == 0 then 0 else let r = ws_call("user32.dll", "ShowWindow", ws_l2(hwnd, (if on != 0 then 5 else 0))) in 1
+fn win_control_move(hwnd, x, y, w, h) = if ws_win() == 0 or hwnd == 0 then 0 else if ws_call("user32.dll", "MoveWindow", ws_l6(hwnd, x, y, w, h, 1)) != 0 then 1 else 0
+fn win_control_check(hwnd) = if ws_win() == 0 or hwnd == 0 then 0 else ws_call("user32.dll", "SendMessageW", ws_l4(hwnd, 240, 0, 0))
+fn win_control_set_check(hwnd, on) = if ws_win() == 0 or hwnd == 0 then 0 else let r = ws_call("user32.dll", "SendMessageW", ws_l4(hwnd, 241, (if on != 0 then 1 else 0), 0)) in 1
+fn win_progress_set(hwnd, pos) = if ws_win() == 0 or hwnd == 0 then 0 else let r = ws_call("user32.dll", "SendMessageW", ws_l4(hwnd, 1026, pos, 0)) in 1
+fn win_progress_range(hwnd, lo, hi) = if ws_win() == 0 or hwnd == 0 then 0 else let r = ws_call("user32.dll", "SendMessageW", ws_l4(hwnd, 1025, 0, bit_or(bit_and(lo, 65535), bit_shl(bit_and(hi, 65535), 16)))) in 1
+## the system message font at the current DPI; NONCLIENTMETRICSW (504 bytes) lfMessageFont is at offset 408
+fn win_default_font() = if ws_win() == 0 then 0 else let ncm = ws_put32(buf_new(504), 0, 504) in let g = ws_call("user32.dll", "SystemParametersInfoW", ws_l4(41, 504, buf_addr(ncm), 0)) in if g == 0 then 0 else ws_callq("gdi32.dll", "CreateFontIndirectW", ws_l1(buf_addr(ncm) + 408))
+fn win_control_set_font(hwnd, font) = if ws_win() == 0 or hwnd == 0 then 0 else let r = ws_call("user32.dll", "SendMessageW", ws_l4(hwnd, 48, font, 1)) in 1
 ## MSG (48 bytes): message 8, wParam 16, lParam 24
 fn win_window_events(hwnd) = if ws_win() == 0 then Nil else ws_rev(ws_events(buf_new(48), 0, Nil), Nil)
 fn ws_events(m, n, acc) = if n > 4096 or ws_call("user32.dll", "PeekMessageW", ws_l5(buf_addr(m), 0, 0, 0, 1)) == 0 then acc else let e = ws_event(ws_u32(m, 8), ws_u64(m, 16), ws_u64(m, 24)) in let t = ws_call("user32.dll", "TranslateMessage", ws_l1(buf_addr(m))) in let d = ws_callq("user32.dll", "DispatchMessageW", ws_l1(buf_addr(m))) in ws_events(m, n + 1, Cons(e, acc))
