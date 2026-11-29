@@ -391,7 +391,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `win_text_render(texto, fonte, size_pt, bgra)` -> `{w, h, bgra}`; controles nativos
                   `win_control_create(pai, classe, texto, id, x, y, w, h, style)` (BUTTON/EDIT/STATIC/SysListView32/
                   msctls_progress32) + `win_control_set_text/_text/_enable/_show/_move/_check/_set_check`,
-                  `win_progress_set/_range`, `win_default_font()`, `win_control_set_font`; atalhos
+                  `win_progress_set/_range`, `win_default_font()`, `win_control_set_font`; eventos de clique dos
+                  controles e da bandeja vem de `win_window_events(hwnd)` (ou `win_control_events()`) como
+                  `{kind, id, code, hwnd}` (WM_COMMAND / WM_NOTIFY capturados pelo window proc da camada); atalhos
                   `win_shortcut_create(lnk, alvo, args, dir, icone, descricao)` / `win_shortcut_delete`; bandeja
                   `win_tray_add(hwnd, tooltip, hicon, msg)` / `win_tray_update` / `win_tray_remove`; firewall
                   `win_firewall_add(nome, exe, protocolo, perfis)` / `win_firewall_remove` (regra inbound, requer admin);

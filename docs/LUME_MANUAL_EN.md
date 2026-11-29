@@ -404,6 +404,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             native controls `win_control_create(parent, class, text, id, x, y, w, h, style)` (BUTTON/EDIT/STATIC/
             SysListView32/msctls_progress32) + `win_control_set_text` / `_text` / `_enable` / `_show` / `_move` /
             `_check` / `_set_check`, `win_progress_set` / `_range`, `win_default_font()`, `win_control_set_font`;
+            control + tray click events come back from `win_window_events(hwnd)` (or `win_control_events()`) as
+            `{kind, id, code, hwnd}` (WM_COMMAND / WM_NOTIFY captured by the layer window proc);
             shortcuts `win_shortcut_create(lnk, target, args, workdir, icon, description)`, `win_shortcut_delete`;
             tray `win_tray_add(hwnd, tooltip, hicon, msg)` / `win_tray_update` / `win_tray_remove`; firewall
             `win_firewall_add(name, exe, protocol, profiles)` / `win_firewall_remove` (inbound allow, needs admin);
