@@ -115,7 +115,8 @@ fn epoll_wait_ev(ep, ms) = let b = nc_put(buf_new(12), 0, nc_zeros(12)) in let r
 ##     {ip: "", port: -1} when fd is not a bound socket. IPv6 addresses are written in the short form (::1).
 ## net_local_port(fd) -> that port, or -1
 ## os_ipv4_interfaces() -> the IPv4 addresses, as text, of the interfaces that are up (the loopback included), in the
-##     system's order: SIOCGIFCONF / SIOCGIFFLAGS on Linux, the up adapters of GetAdaptersAddresses on Windows
+##     system's order: SIOCGIFCONF / SIOCGIFFLAGS on Linux, the up adapters of GetAdaptersAddresses on Windows, the
+##     routing table's interface list (sysctl NET_RT_IFLIST) on macOS
 fn nc_dotted(b, i) = str(buf_get(b, i)) + "." + str(buf_get(b, i + 1)) + "." + str(buf_get(b, i + 2)) + "." + str(buf_get(b, i + 3))
 fn nc_hd(d) = at("0123456789abcdef", d)
 fn nc_hexs(v) = if v < 16 then nc_hd(v) else nc_hexs(v / 16) + nc_hd(v % 16)
@@ -136,14 +137,27 @@ fn nc_if_up(s, data, i) = let q = nc_put(buf_new(40), 0, nc_app(nc_bytes(data, i
 fn nc_ifreqs(s, data, i, len) = if i + 40 > len then Nil else let rest = nc_ifreqs(s, data, i + 40, len) in if buf_get(data, i + 16) == 2 and nc_if_up(s, data, i) == 1 then Cons(nc_dotted(data, i + 20), rest) else rest
 ## Linux: SIOCGIFCONF (0x8912) on a UDP socket; struct ifconf = int length, padding, pointer to the entries
 fn nc_if_linux() = let s = sys_call(41, 2, 2, 0, 0, 0) in if s < 0 then Nil else let cap = 40 * 128 in let data = buf_new(cap) in let ifc = nc_put(buf_new(16), 0, nc_app(nc_le32(cap), nc_app(nc_zeros(4), nc_le64(buf_addr(data))))) in let r = sys_call(16, s, 35090, buf_addr(ifc), 0, 0) in let out = if r < 0 then Nil else nc_ifreqs(s, data, 0, nc_get32at(ifc, 0)) in let z = nc_close(s) in out
-fn os_ipv4_interfaces() = if os_platform() == "windows" then nc_if_win() else nc_if_linux()
+fn os_ipv4_interfaces() = if os_platform() == "windows" then nc_if_win() else if os_platform() == "macos" then nc_if_darwin(4) else nc_if_linux()
 
 ## os_ipv6_interfaces() -> the IPv6 addresses, as text in the short form ("2804:14c:1234::5"), of the interfaces that are
 ##     up, without the loopback (::1); a link-local address (fe80::/10) carries its scope, the interface index, after
 ##     "%" ("fe80::1%3"), without which it cannot be used to send. Linux: /proc/net/if_inet6 (tentative and failed
 ##     duplicate-detection addresses left out) and SIOCGIFFLAGS; Windows: GetAdaptersAddresses(AF_INET6) of the up
-##     adapters, called through the layer's generic Win32 call (1010 / 1011) and walked here, in Lume.
-fn os_ipv6_interfaces() = if os_platform() == "windows" then nc_v6_win() else nc_v6_linux()
+##     adapters, called through the layer's generic Win32 call (1010 / 1011) and walked here, in Lume. macOS: the routing
+##     table's interface list, as for os_ipv4_interfaces.
+## macOS: the routing table's interface list (sysctl CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST, 0), BSD records as the
+## kernel writes them: RTM_IFINFO (type 14: flags at 8, IFF_UP) precedes the RTM_NEWADDR records (type 12) of its
+## interface, whose sockaddrs (sa_len, family 2 / 30) start at 20 in the order of the address bitmask at 4; RTAX_IFA is
+## bit 32. A KAME link-local address carries its scope in bytes 2-3: cleared, the scope written after "%" is the
+## interface index (at 12), as on Linux.
+fn nc_u16(b, o) = buf_get(b, o) + 256 * buf_get(b, o + 1)
+fn nc_rt_dump() = let mib = nc_put(buf_new(24), 0, nc_app(nc_le32(4), nc_app(nc_le32(17), nc_app(nc_le32(0), nc_app(nc_le32(0), nc_app(nc_le32(3), nc_le32(0))))))) in let lb = nc_put(buf_new(8), 0, nc_le64(0)) in let r0 = sys_call(33554634, buf_addr(mib), 6, 0, buf_addr(lb), 0) in if r0 != 0 then {n: 0, b: buf_new(1)} else let cap = nc_get32at(lb, 0) + 8192 in let b = buf_new(cap) in let l2 = nc_put(lb, 0, nc_le64(cap)) in let r1 = sys_call(33554634, buf_addr(mib), 6, buf_addr(b), buf_addr(lb), 0) in if r1 != 0 then {n: 0, b: b} else {n: nc_get32at(lb, 0), b: b}
+fn nc_sa_adv(l) = if l == 0 then 4 else (l + 3) / 4 * 4
+fn nc_rt_sa(b, p, addrs, bit, want) = if bit > 128 then 0 - 1 else let has = bit_and(addrs, bit) != 0 in if has and bit == want then p else nc_rt_sa(b, if has then p + nc_sa_adv(buf_get(b, p)) else p, addrs, bit * 2, want)
+fn nc_v6_rt(b, a, idx) = let c = nc_copy16(buf_new(16), b, a, 0) in let c2 = if nc_is_ll6(c) then buf_set(buf_set(c, 2, 0), 3, 0) else c in if nc_is_loop6(c2) then "" else nc_v6entry(c2, idx)
+fn nc_rt_walk(b, o, n, up, fam) = if o + 4 > n then Nil else let len = nc_u16(b, o) in if len < 4 then Nil else let ty = buf_get(b, o + 3) in if ty == 14 then nc_rt_walk(b, o + len, n, bit_and(nc_get32at(b, o + 8), 1), fam) else if ty == 12 and up == 1 then (let ia = nc_rt_sa(b, o + 20, nc_get32at(b, o + 4), 1, 32) in let rest = nc_rt_walk(b, o + len, n, up, fam) in if ia < 0 then rest else if fam == 4 and buf_get(b, ia + 1) == 2 then Cons(nc_dotted(b, ia + 4), rest) else if fam == 6 and buf_get(b, ia + 1) == 30 then (let e = nc_v6_rt(b, ia + 8, nc_u16(b, o + 12)) in if e == "" then rest else Cons(e, rest)) else rest) else nc_rt_walk(b, o + len, n, up, fam)
+fn nc_if_darwin(fam) = let d = nc_rt_dump() in nc_rt_walk(d.b, 0, d.n, 0, fam)
+fn os_ipv6_interfaces() = if os_platform() == "windows" then nc_v6_win() else if os_platform() == "macos" then nc_if_darwin(6) else nc_v6_linux()
 fn nc6_hexv(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else c - 55
 fn nc_hexnum(s, i, n, acc) = if i >= n then acc else nc_hexnum(s, i + 1, n, acc * 16 + nc6_hexv(ord_at(s, i)))
 ## the whitespace-separated words of a line

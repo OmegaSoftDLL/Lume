@@ -364,7 +364,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             -1 on an immediate error), wait for `epoll_out()`, then `net_tcp_connect_result(fd)` -> 0 up, else
             the error number (111 refused, 110 timed out)
             Addresses: `net_local_addr(fd)`, `os_ipv4_interfaces()`, `os_ipv6_interfaces()` (short form, no ::1,
-            a link-local one with its scope: `fe80::1%3`), on Linux and on Windows
+            a link-local one with its scope: `fe80::1%3`), on Linux, Windows and macOS
 - System primitives (for runtime and library code, effects sys / io): `sys_call(nr, a1, a2, a3, a4, a5)` is the
             operating system call (Linux numbers, answered alike on Windows; small ints; -errno on failure);
             `buf_addr(b)` is the address of a buffer's bytes, to build the structures a call takes
@@ -1248,7 +1248,7 @@ print run_lumeputer_demo()
 | `[L0010]` | Link                 | A symbol is defined twice in one image, which would otherwise send calls to the wrong routine. |
 | `[L0002]` | String Escape        | Unknown escape sequence in string literal (valid escapes: `\n`, `\r`, `\t`, `\b`, `\f`, `\0`, `\xHH`, `\'`, `\"`, `\\`, `\{`, `\}`, `\$`). |
 | `[W0002]` | P33 Secret Scanner   | Hardcoded private key/token detected before binary emission; move secrets out of source. |
-| `[W0003]` | Duplicate Name       | One name is defined in two modules of the same program, and it is actually used unqualified where two of them are visible (a compile error; fully-qualified uses raise none). Rename one, make one `priv`, or write `module.name`. |
+| `[W0003]` | Duplicate Name       | One name is defined in two modules of the same program, and it is actually used unqualified where two of them are visible (a local `let`, parameter or match binding of that name is not such a use) (a compile error; fully-qualified uses raise none). Rename one, make one `priv`, or write `module.name`. |
 | `[W0004]` | f64 Meets int        | An arithmetic operator mixes an f64 and an int (a warning: the int is converted at run time). Write `f64(n)` to say so, or `f64_int(x)` for an int result. |
 | `[W0005]` | Deprecated           | The function is marked `## Deprecated: <message>` (comment directly above it) and is called from another module. It keeps working for at least one whole MINOR release (docs/STABILITY.md); move to the replacement the message names. |
 
