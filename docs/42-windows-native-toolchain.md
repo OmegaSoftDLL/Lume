@@ -484,6 +484,18 @@ return address and a `ret`, as the seed assembler that builds the layer once has
 ["objc"]`; the driver maps `objc`, `framework:NAME`, absolute paths and `NAME` -> libNAME.dylib on macOS); elsewhere
 every answer is "absent". Left: f64 results (xmm0) and the `_stret`/`_fpret` variants, blocks, delegates/callbacks.
 
+**C8 (2026-11-29): the full test universe on macOS.** The 271 files with `fn test_` run through the native driver on the
+Intel Mac (isolated HOME, each from the repository root, else from its own folder): 3611 tests passed, 0 failed. Two
+files give no summary, neither a macOS defect: `tests/registry/pkgver/app/app.src` needs its packages published and
+installed first (the battery's package check does that and passes), and `tests/namespaces/namespaces_ok.src` calls its
+own `ajuda` unqualified while two imports define it too, which rule #12 (W0003 as an error, required by the battery)
+refuses on every platform. The run found and fixed: Mach-O inspection in the reverse-engineering engine, IPv4 / IPv6
+interfaces from the routing table (sysctl NET_RT_IFLIST), DYLD_LIBRARY_PATH for `@library` tests, and W0003 firing on
+a local binding of the name. The gates found: the monotonic clock of the Darwin layer was the wall clock in microseconds (now
+nanoseconds since boot from the commpage time data, as mach_absolute_time; CPU-time clocks from getrusage), and
+`lume build --incremental` linked the Linux form (`lumec --link` now writes the Darwin form on macOS). The frozen-seed battery is 425 passed, 0 failed, 3 skipped (the GNU `as` backend and two
+QEMU boots; no QEMU on the Mac).
+
 | # | Item | Where | Size | Status |
 | --- | --- | --- | --- | --- |
 | C1 | `lasm --macho`: Mach-O object/executable emission (mirror of `--pe`) | draft on Linux, validate on Mac | large | [~] phase 1 (ltarget writer) and phase 2 (`lasm --macho` static executable, native self-hosting fixpoint) done; dispatcher wiring next |
@@ -493,7 +505,7 @@ every answer is "absent". Left: f64 results (xmm0) and the `_stret`/`_fpret` var
 | C5 | Swift export (3a): emit C-ABI exports + `.h` + `module.modulemap` + optional generated `.swift` shim so `swiftc` compiles against a Lume library | draft on Linux, compile on Mac | large | [~] `lasm --macho-obj`, `.a` both ways, `<lib>.modulemap` + `.h` imported by `swiftc` (battery check); left: the optional generated `.swift` shim |
 | C6 | Swift import (3b): generated `@_cdecl`/`@objc` shim `.dylib` for Swift-only APIs (SwiftUI) the chameleon calls as C | Mac-only to validate | medium | [ ] |
 | C7 | Code signing in `lume build`: ad-hoc `codesign -s -` (required to launch on Apple Silicon); optional `arm64`+`x86_64` universal binary | Mac-only | medium | [ ] |
-| C8 | Validation: frozen-seed battery 438/0 on macOS, full test universe + programs byte-identical to Linux/Windows, measured perf not below Linux, `swiftc` bridge compiles and matches, `codesign --verify` + clean launch | Mac-only | — | [ ] |
+| C8 | Validation: frozen-seed battery 438/0 on macOS, full test universe + programs byte-identical to Linux/Windows, measured perf not below Linux, `swiftc` bridge compiles and matches, `codesign --verify` + clean launch | Mac-only | — | [~] battery 425/0/3 (3 skips: GNU as, QEMU); universe 3611/0; programs, gates, CLI, perf and codesign pending |
 
 Order: start C2 and the C5 emitter + C1 scaffolding on Linux now (no Mac needed to write them); C3/C4/C6/C7 and all of
 C8 close on the Mac once it is on Tailscale. C4/C3 are the same irreducible-ABI category as the Windows
