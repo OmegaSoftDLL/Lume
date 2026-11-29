@@ -832,6 +832,7 @@ uma saida que nao e buffer (`buf_new`) ou um intervalo fora dos dados para o pro
 | `crypto_chacha20_xor(saida, dados, chave, nonce, contador)` | ChaCha20 da RFC 8439 (chave de 32 bytes, nonce de 12, contador de bloco de 32 bits): escreve dados XOR o fluxo de chave nos bytes 0..count(dados)-1 do buffer saida (os seguintes ficam como estavam) e responde saida; para quando saida e menor que dados |
 | `crypto_poly1305(chave, msg)` | a etiqueta Poly1305 de 16 bytes da RFC 8439 para a chave de uso unico de 32 bytes |
 | `crypto_sha256_blocks(estado, dados, de, ate)` | roda a compressao SHA-256 (FIPS 180-4) sobre os bytes de..ate-1 de dados, um numero inteiro de blocos de 64 bytes (de = ate nao faz nada), no buffer estado (pelo menos 32 bytes: as oito palavras H0..H7, cada uma um int de 32 bits little endian) no lugar, e responde estado; o preenchimento e o resumo final big endian ficam com quem chama (`lcrypto_tls` faz os dois) |
+| `crypto_argon2id(senha, sal, m_kib, t, tam_tag)` | o hash de senha Argon2id resistente a memoria (RFC 9106, paralelismo 1, versao 0x13, sem segredo nem dados associados): deriva uma etiqueta de tam_tag bytes (4..1024) a partir das strings senha e sal usando m_kib KiB de memoria (>= 8) e t passagens (>= 1), e a responde como string; identico ao KDF ARGON2ID do OpenSSL |
 
 ```lume
 fn hd(n) = slice("0123456789abcdef", n, n + 1)

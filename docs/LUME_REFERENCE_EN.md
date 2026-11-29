@@ -825,6 +825,7 @@ line; X25519 and Ed25519 fail closed instead.
 | `crypto_chacha20_xor(out, data, key, nonce, counter)` | ChaCha20 of RFC 8439 (32-byte key, 12-byte nonce, 32-bit block counter): writes data XOR the key stream into bytes 0..count(data)-1 of the buffer out (bytes after them unchanged) and answers out; stops when out is smaller than data |
 | `crypto_poly1305(key, msg)` | the 16-byte Poly1305 tag of RFC 8439 for the 32-byte one-time key |
 | `crypto_sha256_blocks(state, data, from, to)` | runs the SHA-256 compression (FIPS 180-4) over data bytes from..to-1, a whole number of 64-byte blocks (from = to does nothing), on the state buffer (at least 32 bytes: the eight words H0..H7, each a 32-bit little-endian int) in place, and answers state; padding and the final big-endian digest are the caller's (`lcrypto_tls` does both) |
+| `crypto_argon2id(pwd, salt, m_kib, t, tag_len)` | the Argon2id memory-hard password hash (RFC 9106, parallelism 1, version 0x13, no secret or associated data): derives a tag_len-byte tag (4..1024) from the pwd and salt strings using m_kib KiB of memory (>= 8) and t passes (>= 1), and answers it as a string; bit-exact with the OpenSSL ARGON2ID KDF |
 
 ```lume
 fn hd(n) = slice("0123456789abcdef", n, n + 1)

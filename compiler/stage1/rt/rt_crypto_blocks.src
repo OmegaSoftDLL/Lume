@@ -406,3 +406,319 @@ fn __rt_py_final() =
     let dd = dx + load32(py + 84) + bit_shr(cc, 32) in
     let w3 = store32(py + 156, bit_and(dd, 4294967295)) in
     __rt_mkstrn(py + 144, 16)
+
+## ======================= BLAKE2b + Argon2id (#28) =======================
+## crypto_argon2id(pwd, salt, m_kib, t, tag_len): the memory-hard password hash (RFC 9106), Argon2id, p=1, no
+## secret / associated data, version 0x13. Bit-exact with the OpenSSL ARGON2ID KDF (validated against its KATs for
+## m in {8, 256, 19456, 65536}). Scratch lives in .bss (__rt_b2*/__rt_ar_*/__rt_hp_*, single-threaded, reused each
+## call); the m'=4*floor(m/4) blocks of 1024 bytes are mmap'd (zeroed by the kernel) and unmapped before return. In
+## --raw a plain `+`/`*`/`-` wraps at 64 bits (no overflow trap), as Argon2's BlaMka mixing requires; bit_shr is an
+## arithmetic sarq, so __rt_shr64 masks it into a logical shift for the 64-bit rotations.
+fn __rt_shr64(v, n) = bit_and(bit_shr(v, n), bit_shl(1, 64 - n) - 1)
+fn __rt_rotr64(x, n) = bit_or(__rt_shr64(x, n), bit_shl(x, 64 - n))
+fn __rt_blo32(x) = bit_and(x, 4294967295)
+fn __rt_blamka(x, y) = x + y + __rt_blo32(x) * __rt_blo32(y) * 2
+
+## BLAKE2b IV words, assembled from 32-bit halves (a .quad above 2^63 is not portable through the assembler).
+fn __rt_b2iv(i) =
+    if i == 0 then bit_or(bit_shl(1779033703, 32), 4089235720)
+    else if i == 1 then bit_or(bit_shl(3144134277, 32), 2227873595)
+    else if i == 2 then bit_or(bit_shl(1013904242, 32), 4271175723)
+    else if i == 3 then bit_or(bit_shl(2773480762, 32), 1595750129)
+    else if i == 4 then bit_or(bit_shl(1359893119, 32), 2917565137)
+    else if i == 5 then bit_or(bit_shl(2600822924, 32), 725511199)
+    else if i == 6 then bit_or(bit_shl(528734635, 32), 4215389547)
+    else bit_or(bit_shl(1541459225, 32), 327033209)
+
+## SIGMA (12 rows of 16, rows 10/11 repeat 0/1) lives as .byte at .Lrt_b2sig in rt_crypto_rodata.
+fn __rt_b2sig(r, k) = load8(sym_addr(".Lrt_b2sig") + r * 16 + k)
+fn __rt_b2msg(mp, moff, r, k) = load64(mp + moff + __rt_b2sig(r, k) * 8)
+
+fn __rt_memzero(p, n, i) = if i >= n then 0 else let s = store8(p + i, 0) in __rt_memzero(p, n, i + 1)
+fn __rt_ar_cpy(dst, src, n, i) = if i >= n then 0 else let s = store8(dst + i, load8(src + i)) in __rt_ar_cpy(dst, src, n, i + 1)
+fn __rt_ar_put32(p, v) =
+    let a = store8(p, bit_and(v, 255)) in
+    let b = store8(p + 1, bit_and(bit_shr(v, 8), 255)) in
+    let c = store8(p + 2, bit_and(bit_shr(v, 16), 255)) in
+    let d = store8(p + 3, bit_and(bit_shr(v, 24), 255)) in 0
+
+## BLAKE2b mixing G on the working vector __rt_b2v[a,b,c,d] with message words x, y.
+fn __rt_b2g(a, b, c, d, x, y) =
+    let vb = sym_addr("__rt_b2v") in
+    let va0 = load64(vb + a * 8) in
+    let vb0 = load64(vb + b * 8) in
+    let vc0 = load64(vb + c * 8) in
+    let vd0 = load64(vb + d * 8) in
+    let va1 = va0 + vb0 + x in
+    let vd1 = __rt_rotr64(bit_xor(vd0, va1), 32) in
+    let vc1 = vc0 + vd1 in
+    let vb1 = __rt_rotr64(bit_xor(vb0, vc1), 24) in
+    let va2 = va1 + vb1 + y in
+    let vd2 = __rt_rotr64(bit_xor(vd1, va2), 16) in
+    let vc2 = vc1 + vd2 in
+    let vb2 = __rt_rotr64(bit_xor(vb1, vc2), 63) in
+    let s1 = store64(vb + a * 8, va2) in
+    let s2 = store64(vb + b * 8, vb2) in
+    let s3 = store64(vb + c * 8, vc2) in
+    let s4 = store64(vb + d * 8, vd2) in 0
+
+fn __rt_b2round(mp, moff, r) =
+    let g0 = __rt_b2g(0, 4, 8, 12, __rt_b2msg(mp, moff, r, 0), __rt_b2msg(mp, moff, r, 1)) in
+    let g1 = __rt_b2g(1, 5, 9, 13, __rt_b2msg(mp, moff, r, 2), __rt_b2msg(mp, moff, r, 3)) in
+    let g2 = __rt_b2g(2, 6, 10, 14, __rt_b2msg(mp, moff, r, 4), __rt_b2msg(mp, moff, r, 5)) in
+    let g3 = __rt_b2g(3, 7, 11, 15, __rt_b2msg(mp, moff, r, 6), __rt_b2msg(mp, moff, r, 7)) in
+    let g4 = __rt_b2g(0, 5, 10, 15, __rt_b2msg(mp, moff, r, 8), __rt_b2msg(mp, moff, r, 9)) in
+    let g5 = __rt_b2g(1, 6, 11, 12, __rt_b2msg(mp, moff, r, 10), __rt_b2msg(mp, moff, r, 11)) in
+    let g6 = __rt_b2g(2, 7, 8, 13, __rt_b2msg(mp, moff, r, 12), __rt_b2msg(mp, moff, r, 13)) in
+    let g7 = __rt_b2g(3, 4, 9, 14, __rt_b2msg(mp, moff, r, 14), __rt_b2msg(mp, moff, r, 15)) in 0
+
+fn __rt_b2setv(i) =
+    if i >= 8 then 0
+    else let v = sym_addr("__rt_b2v") in
+         let a = store64(v + i * 8, load64(sym_addr("__rt_b2h") + i * 8)) in
+         let b = store64(v + (i + 8) * 8, __rt_b2iv(i)) in __rt_b2setv(i + 1)
+
+fn __rt_b2rounds(mp, moff, r) = if r >= 12 then 0 else let x = __rt_b2round(mp, moff, r) in __rt_b2rounds(mp, moff, r + 1)
+
+fn __rt_b2mix(i) =
+    if i >= 8 then 0
+    else let h = sym_addr("__rt_b2h") in let v = sym_addr("__rt_b2v") in
+         let nv = bit_xor(bit_xor(load64(h + i * 8), load64(v + i * 8)), load64(v + (i + 8) * 8)) in
+         let s = store64(h + i * 8, nv) in __rt_b2mix(i + 1)
+
+fn __rt_b2compress(mp, moff, tlo, last) =
+    let v = sym_addr("__rt_b2v") in
+    let sv = __rt_b2setv(0) in
+    let x12 = store64(v + 96, bit_xor(load64(v + 96), tlo)) in
+    let x14 = if last == 1 then store64(v + 112, bit_xor(load64(v + 112), 0 - 1)) else 0 in
+    let r = __rt_b2rounds(mp, moff, 0) in
+    __rt_b2mix(0)
+
+fn __rt_b2run(inptr, inlen, off, tcount) =
+    let rem = inlen - off in
+    if rem <= 128 then
+        let blk = sym_addr("__rt_b2blk") in
+        let z = __rt_memzero(blk, 128, 0) in
+        let cp = if rem > 0 then __rt_ar_cpy(blk, inptr + off, rem, 0) else 0 in
+        __rt_b2compress(blk, 0, tcount + rem, 1)
+    else
+        let c = __rt_b2compress(inptr, off, tcount + 128, 0) in
+        __rt_b2run(inptr, inlen, off + 128, tcount + 128)
+
+fn __rt_b2out(outptr, outlen, i) =
+    if i >= outlen then 0
+    else let byte = bit_and(bit_shr(load64(sym_addr("__rt_b2h") + (i / 8) * 8), (i % 8) * 8), 255) in
+         let s = store8(outptr + i, byte) in __rt_b2out(outptr, outlen, i + 1)
+
+fn __rt_b2seth(i) = if i >= 8 then 0 else let s = store64(sym_addr("__rt_b2h") + i * 8, __rt_b2iv(i)) in __rt_b2seth(i + 1)
+
+## BLAKE2b (no key): hash inlen bytes at inptr into outlen (1..64) bytes at outptr. The parameter low word is
+## 0x01010000 (16842752): digest_length | (fanout<<16) | (depth<<24), key_length 0.
+fn __rt_b2b(inptr, inlen, outptr, outlen) =
+    let i0 = store64(sym_addr("__rt_b2h"), bit_xor(__rt_b2iv(0), bit_xor(16842752, outlen))) in
+    let ih = __rt_b2seth(1) in
+    let fin = __rt_b2run(inptr, inlen, 0, 0) in
+    __rt_b2out(outptr, outlen, 0)
+
+## H' (RFC 9106 3.3): variable-length hash of inlen bytes at inptr to outlen bytes at outptr.
+fn __rt_ar_hploop(outptr, vprev, vother, i, r) =
+    if i > r then vprev
+    else let hh = __rt_b2b(vprev, 64, vother, 64) in
+         let w = __rt_ar_cpy(outptr + (i - 1) * 32, vother, 32, 0) in
+         __rt_ar_hploop(outptr, vother, vprev, i + 1, r)
+
+fn __rt_ar_hprime(outlen, inptr, inlen, outptr) =
+    let tmp = sym_addr("__rt_hp_tmp") in
+    if outlen <= 64 then
+        let a = __rt_ar_put32(tmp, outlen) in
+        let c = __rt_ar_cpy(tmp + 4, inptr, inlen, 0) in
+        __rt_b2b(tmp, 4 + inlen, outptr, outlen)
+    else
+        let r = (outlen + 31) / 32 - 2 in
+        let a = __rt_ar_put32(tmp, outlen) in
+        let c = __rt_ar_cpy(tmp + 4, inptr, inlen, 0) in
+        let v1 = sym_addr("__rt_hp_v") in
+        let h1 = __rt_b2b(tmp, 4 + inlen, v1, 64) in
+        let w1 = __rt_ar_cpy(outptr, v1, 32, 0) in
+        let vr = __rt_ar_hploop(outptr, v1, sym_addr("__rt_hp_v2"), 2, r) in
+        __rt_b2b(vr, 64, outptr + 32 * r, outlen - 32 * r)
+
+## Argon2 compression G(prev, ref) -> next (BlaMka). __rt_ar_r keeps prev^ref, __rt_ar_z is permuted in place,
+## __rt_ar_p is the 16-word staging area for one P application.
+fn __rt_ar_rz(pp, rp, w) =
+    if w >= 128 then 0
+    else let x = bit_xor(load64(pp + w * 8), load64(rp + w * 8)) in
+         let s1 = store64(sym_addr("__rt_ar_r") + w * 8, x) in
+         let s2 = store64(sym_addr("__rt_ar_z") + w * 8, x) in __rt_ar_rz(pp, rp, w + 1)
+
+fn __rt_ar_gb(a, b, c, d) =
+    let p = sym_addr("__rt_ar_p") in
+    let a0 = load64(p + a * 8) in
+    let b0 = load64(p + b * 8) in
+    let c0 = load64(p + c * 8) in
+    let d0 = load64(p + d * 8) in
+    let a1 = __rt_blamka(a0, b0) in
+    let d1 = __rt_rotr64(bit_xor(d0, a1), 32) in
+    let c1 = __rt_blamka(c0, d1) in
+    let b1 = __rt_rotr64(bit_xor(b0, c1), 24) in
+    let a2 = __rt_blamka(a1, b1) in
+    let d2 = __rt_rotr64(bit_xor(d1, a2), 16) in
+    let c2 = __rt_blamka(c1, d2) in
+    let b2 = __rt_rotr64(bit_xor(b1, c2), 63) in
+    let s1 = store64(p + a * 8, a2) in
+    let s2 = store64(p + b * 8, b2) in
+    let s3 = store64(p + c * 8, c2) in
+    let s4 = store64(p + d * 8, d2) in 0
+
+fn __rt_ar_perm() =
+    let g0 = __rt_ar_gb(0, 4, 8, 12) in
+    let g1 = __rt_ar_gb(1, 5, 9, 13) in
+    let g2 = __rt_ar_gb(2, 6, 10, 14) in
+    let g3 = __rt_ar_gb(3, 7, 11, 15) in
+    let g4 = __rt_ar_gb(0, 5, 10, 15) in
+    let g5 = __rt_ar_gb(1, 6, 11, 12) in
+    let g6 = __rt_ar_gb(2, 7, 8, 13) in
+    let g7 = __rt_ar_gb(3, 4, 9, 14) in 0
+
+fn __rt_ar_grow(row, k) =
+    if k >= 16 then 0
+    else let v = load64(sym_addr("__rt_ar_z") + (16 * row + k) * 8) in
+         let s = store64(sym_addr("__rt_ar_p") + k * 8, v) in __rt_ar_grow(row, k + 1)
+fn __rt_ar_srow(row, k) =
+    if k >= 16 then 0
+    else let v = load64(sym_addr("__rt_ar_p") + k * 8) in
+         let s = store64(sym_addr("__rt_ar_z") + (16 * row + k) * 8, v) in __rt_ar_srow(row, k + 1)
+fn __rt_ar_rows(row) =
+    if row >= 8 then 0
+    else let g = __rt_ar_grow(row, 0) in let x = __rt_ar_perm() in let s = __rt_ar_srow(row, 0) in __rt_ar_rows(row + 1)
+
+fn __rt_ar_colidx(col, k) = 2 * col + 16 * (k / 2) + (k - 2 * (k / 2))
+fn __rt_ar_gcol(col, k) =
+    if k >= 16 then 0
+    else let v = load64(sym_addr("__rt_ar_z") + __rt_ar_colidx(col, k) * 8) in
+         let s = store64(sym_addr("__rt_ar_p") + k * 8, v) in __rt_ar_gcol(col, k + 1)
+fn __rt_ar_scol(col, k) =
+    if k >= 16 then 0
+    else let v = load64(sym_addr("__rt_ar_p") + k * 8) in
+         let s = store64(sym_addr("__rt_ar_z") + __rt_ar_colidx(col, k) * 8, v) in __rt_ar_scol(col, k + 1)
+fn __rt_ar_cols(col) =
+    if col >= 8 then 0
+    else let g = __rt_ar_gcol(col, 0) in let x = __rt_ar_perm() in let s = __rt_ar_scol(col, 0) in __rt_ar_cols(col + 1)
+
+fn __rt_ar_wb(np, withxor, w) =
+    if w >= 128 then 0
+    else let zr = bit_xor(load64(sym_addr("__rt_ar_z") + w * 8), load64(sym_addr("__rt_ar_r") + w * 8)) in
+         let val = if withxor == 1 then bit_xor(zr, load64(np + w * 8)) else zr in
+         let s = store64(np + w * 8, val) in __rt_ar_wb(np, withxor, w + 1)
+
+fn __rt_ar_fill(pp, rp, np, withxor) =
+    let a = __rt_ar_rz(pp, rp, 0) in
+    let b = __rt_ar_rows(0) in
+    let c = __rt_ar_cols(0) in
+    __rt_ar_wb(np, withxor, 0)
+
+## Argon2i data-independent address generation into __rt_ar_addr (input block at __rt_ar_inp, zero at __rt_ar_zero).
+fn __rt_ar_initinp(pass, slice, mp2, passes) =
+    let ip = sym_addr("__rt_ar_inp") in
+    let a = store64(ip, pass) in
+    let b = store64(ip + 8, 0) in
+    let c = store64(ip + 16, slice) in
+    let d = store64(ip + 24, mp2) in
+    let e = store64(ip + 32, passes) in
+    let f = store64(ip + 40, 2) in
+    let g = store64(ip + 48, 0) in 0
+
+fn __rt_ar_next() =
+    let ip = sym_addr("__rt_ar_inp") in
+    let c = store64(ip + 48, load64(ip + 48) + 1) in
+    let f1 = __rt_ar_fill(sym_addr("__rt_ar_zero"), ip, sym_addr("__rt_ar_addr"), 0) in
+    __rt_ar_fill(sym_addr("__rt_ar_zero"), sym_addr("__rt_ar_addr"), sym_addr("__rt_ar_addr"), 0)
+
+## reference-block column (p=1, same lane): RFC 9106 3.4.1.2.
+fn __rt_ar_refidx(pass, slice, idx, seglen, lanelen, jlo) =
+    let ras = if pass == 0 then (if slice == 0 then idx - 1 else slice * seglen + idx - 1) else (lanelen - seglen + idx - 1) in
+    let x = __rt_shr64(jlo * jlo, 32) in
+    let y = __rt_shr64(ras * x, 32) in
+    let rel = ras - 1 - y in
+    let startpos = if pass == 0 then 0 else (if slice == 3 then 0 else (slice + 1) * seglen) in
+    (startpos + rel) % lanelen
+
+fn __rt_ar_seg(mem, pass, slice, seglen, lanelen, startidx, idx) =
+    if idx >= seglen then 0
+    else
+        let col = slice * seglen + idx in
+        let prevcol = if col == 0 then lanelen - 1 else col - 1 in
+        let dataindep = if pass == 0 and slice < 2 then 1 else 0 in
+        let refreshed = if dataindep == 1 and (idx == startidx or idx % 128 == 0) then __rt_ar_next() else 0 in
+        let rand = if dataindep == 1 then load64(sym_addr("__rt_ar_addr") + (idx % 128) * 8) else load64(mem + prevcol * 1024) in
+        let jlo = bit_and(rand, 4294967295) in
+        let refcol = __rt_ar_refidx(pass, slice, idx, seglen, lanelen, jlo) in
+        let withxor = if pass == 0 then 0 else 1 in
+        let f = __rt_ar_fill(mem + prevcol * 1024, mem + refcol * 1024, mem + col * 1024, withxor) in
+        __rt_ar_seg(mem, pass, slice, seglen, lanelen, startidx, idx + 1)
+
+fn __rt_ar_slice(mem, pass, slice, seglen, lanelen, mp2, passes) =
+    let startidx = if pass == 0 and slice == 0 then 2 else 0 in
+    let dataindep = if pass == 0 and slice < 2 then 1 else 0 in
+    let ini = if dataindep == 1 then __rt_ar_initinp(pass, slice, mp2, passes) else 0 in
+    __rt_ar_seg(mem, pass, slice, seglen, lanelen, startidx, startidx)
+
+fn __rt_ar_slices(mem, pass, slice, seglen, lanelen, mp2, passes) =
+    if slice >= 4 then 0
+    else let x = __rt_ar_slice(mem, pass, slice, seglen, lanelen, mp2, passes) in __rt_ar_slices(mem, pass, slice + 1, seglen, lanelen, mp2, passes)
+
+fn __rt_ar_passes(mem, pass, passes, seglen, lanelen, mp2) =
+    if pass >= passes then 0
+    else let s = __rt_ar_slices(mem, pass, 0, seglen, lanelen, mp2, passes) in __rt_ar_passes(mem, pass + 1, passes, seglen, lanelen, mp2)
+
+fn __rt_ar_h0build(pre, pp, pl, sp, sl, m, passes, taglen) =
+    let a = __rt_ar_put32(pre, 1) in
+    let b = __rt_ar_put32(pre + 4, taglen) in
+    let c = __rt_ar_put32(pre + 8, m) in
+    let d = __rt_ar_put32(pre + 12, passes) in
+    let e = __rt_ar_put32(pre + 16, 19) in
+    let f = __rt_ar_put32(pre + 20, 2) in
+    let g = __rt_ar_put32(pre + 24, pl) in
+    let cp1 = __rt_ar_cpy(pre + 28, pp, pl, 0) in
+    let o1 = 28 + pl in
+    let h = __rt_ar_put32(pre + o1, sl) in
+    let cp2 = __rt_ar_cpy(pre + o1 + 4, sp, sl, 0) in
+    let o2 = o1 + 4 + sl in
+    let i = __rt_ar_put32(pre + o2, 0) in
+    let j = __rt_ar_put32(pre + o2 + 4, 0) in
+    __rt_b2b(pre, o2 + 8, sym_addr("__rt_ar_h0"), 64)
+
+fn crypto_argon2id(pwd, salt, m_v, t_v, taglen_v) =
+    let m = rt_int(m_v) in
+    let passes = rt_int(t_v) in
+    let taglen = rt_int(taglen_v) in
+    let pl = rt_slen(pwd) in
+    let pp = rt_sptr(pwd, sym_addr("__rt_sb0")) in
+    let sl = rt_slen(salt) in
+    let sp = rt_sptr(salt, sym_addr("__rt_sb1")) in
+    if m < 8 or passes < 1 or taglen < 4 or taglen > 1024 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_crsize_msg"))
+    else
+        let mp2 = 4 * (m / 4) in
+        let lanelen = mp2 in
+        let seglen = mp2 / 4 in
+        let prelen = 40 + pl + sl in
+        let pre = sys_call(9, 0, prelen, 3, 34, 0 - 1) in
+        if pre < 0 then __rt_die3(0, 0, 0, 0, sym_addr("__rt_crsize_msg"))
+        else
+            let hh = __rt_ar_h0build(pre, pp, pl, sp, sl, m, passes, taglen) in
+            let bm = sys_call(11, pre, prelen, 0, 0, 0) in
+            let mem = sys_call(9, 0, mp2 * 1024, 3, 34, 0 - 1) in
+            if mem < 0 then __rt_die3(0, 0, 0, 0, sym_addr("__rt_crsize_msg"))
+            else
+                let h0 = sym_addr("__rt_ar_h0") in
+                let p0a = __rt_ar_put32(h0 + 64, 0) in
+                let p0b = __rt_ar_put32(h0 + 68, 0) in
+                let b0 = __rt_ar_hprime(1024, h0, 72, mem) in
+                let p1a = __rt_ar_put32(h0 + 64, 1) in
+                let p1b = __rt_ar_put32(h0 + 68, 0) in
+                let b1 = __rt_ar_hprime(1024, h0, 72, mem + 1024) in
+                let fl = __rt_ar_passes(mem, 0, passes, seglen, lanelen, mp2) in
+                let tg = __rt_ar_hprime(taglen, mem + (lanelen - 1) * 1024, 1024, sym_addr("__rt_ar_tag")) in
+                let um = sys_call(11, mem, mp2 * 1024, 0, 0, 0) in
+                __rt_mkstrn(sym_addr("__rt_ar_tag"), taglen)
