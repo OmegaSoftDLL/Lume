@@ -49,7 +49,10 @@ Trap_Ecall_Mret.
 - [ ] **P2.1 Triage** all 49 into: (a) convert to real now, (b) convert later, (c) stays a labelled model. Record
   the bucket next to each index. (Labelling via P1.2 already removes the "lies by omission" half of the problem.)
 - [ ] **P2.2 Convert the claim-bearing few first**, against a reference oracle:
-  - [ ] 13 **IAPWS_IF97** — real steam/thermo from the IF97 regions, vs the published reference values.
+  - [~] 13 **IAPWS_IF97** — Region 1 DONE: real steam/thermo from the IF97 Region 1 basic equation (Gibbs gamma
+    + derivatives, 34 Table-2 coefficients) in `compiler/stage1/iapws_if97.src`, computing v/h/u/s/cp/w and checked
+    against the published verification values (Table 5) at the three standard points; `test_` fails on a stub.
+    Validated on the native Windows port (4/4). Remaining: Regions 2/3/4/5 (still the region-selector model).
   - [ ] 3 **Subsea_Catenary_B31G** — real ASME B31G remaining-strength, vs a worked example.
   - [ ] 6 **Omega_Mesh_Raft** — real Raft log/leader election, not a predicate (test: split-vote + recovery).
   - [ ] 34 **Bignum_BMAC** — real big-number MAC/modmul (ties into P3.1 #24 bn_modexp).
