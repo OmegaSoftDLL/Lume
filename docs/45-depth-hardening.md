@@ -59,6 +59,13 @@ Trap_Ecall_Mret.
     v=0.00542946619, h=2631.49474), so there is a residual-coefficient transcription error. NOT shipped: validating it
     needs the authoritative residual coefficients from the official IF97 release (Tables 34/35), not a from-memory or
     garbled-secondary table. Finish Region 2 only against that trusted source.
+  - [x] 102 **Horner_Bernstein** + 106 **AST_Horner_Quadratic** — DONE: real polynomial evaluation in
+    `compiler/stage1/horner_bernstein.src`. Both shared one model (`lsentience.src` lp_horner_quad = x*x+2x+1+c0, a
+    single hardcoded quadratic). The real module evaluates an ARBITRARY polynomial by Horner's method, by synthetic
+    division (remainder theorem), and in the Bernstein basis (de Casteljau). Three self-verifiable internal oracles,
+    no constant table: Horner == naive term sum; synthetic-division remainder == p(r) and (x-r)q(x)+rem reconstructs
+    p; de Casteljau == explicit Bernstein sum (exact, kept integer by scaling by q^d). `test_` fails on a stub.
+    Validated on the native Windows port (7/7).
   - [ ] 3 **Subsea_Catenary_B31G** — real ASME B31G remaining-strength, vs a worked example.
   - [ ] 6 **Omega_Mesh_Raft** — real Raft log/leader election, not a predicate (test: split-vote + recovery).
   - [ ] 34 **Bignum_BMAC** — real big-number MAC/modmul (ties into P3.1 #24 bn_modexp).
