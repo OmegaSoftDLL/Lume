@@ -62,7 +62,13 @@ Trap_Ecall_Mret.
   - [ ] 3 **Subsea_Catenary_B31G** — real ASME B31G remaining-strength, vs a worked example.
   - [ ] 6 **Omega_Mesh_Raft** — real Raft log/leader election, not a predicate (test: split-vote + recovery).
   - [ ] 34 **Bignum_BMAC** — real big-number MAC/modmul (ties into P3.1 #24 bn_modexp).
-  - [ ] 97 **Farkas_Dual** / 65 **Octagon_Prover** — real duals/octagon domain, vs a solver cross-check.
+  - [x] 97 **Farkas_Dual** — DONE: real Farkas infeasibility certificates in `compiler/stage1/farkas_dual.src`. The
+    model (`lsentience.src` lp_farkas_unsat_ok) was a predicate over an already-aggregated coeff diff + dual rhs;
+    the real module COMPUTES the certificate y (y>=0, y^T A = 0, y^T b < 0) for an infeasible linear system by
+    Fourier-Motzkin elimination with nonneg-multiplier tracking, and VERIFIES it independently of how it was found
+    (duality is its own oracle — no constant table). `test_` fails on a stub. Validated on the native Windows port
+    (5/5). This is the self-verifiable-oracle pattern chosen after IAPWS Region 2 blocked on untrusted coefficients.
+  - [ ] 65 **Octagon_Prover** — real octagon abstract domain (closure + emptiness), vs a solver cross-check.
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
