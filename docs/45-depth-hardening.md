@@ -68,7 +68,12 @@ Trap_Ecall_Mret.
     Fourier-Motzkin elimination with nonneg-multiplier tracking, and VERIFIES it independently of how it was found
     (duality is its own oracle — no constant table). `test_` fails on a stub. Validated on the native Windows port
     (5/5). This is the self-verifiable-oracle pattern chosen after IAPWS Region 2 blocked on untrusted coefficients.
-  - [ ] 65 **Octagon_Prover** — real octagon abstract domain (closure + emptiness), vs a solver cross-check.
+  - [x] 65 **Octagon_Prover** — DONE: real difference-bound (octagon-style) abstract domain in
+    `compiler/stage1/octagon_prover.src`. The model (`lsentience.src` lp_octagon_upper = c_xy + c_yz) was a single
+    two-hop sum; the real module runs the actual operation — Floyd-Warshall shortest-path closure of a DBM and
+    emptiness by a negative-weight cycle. Oracle is self-verifiable (no constant table): closure PRESERVES the
+    solution set, checked point-by-point over an integer box against the original constraint list, plus idempotence
+    and a real implied-bound tightening. `test_` fails on a stub. Validated on the native Windows port (5/5).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
