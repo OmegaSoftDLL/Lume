@@ -53,6 +53,12 @@ Trap_Ecall_Mret.
     + derivatives, 34 Table-2 coefficients) in `compiler/stage1/iapws_if97.src`, computing v/h/u/s/cp/w and checked
     against the published verification values (Table 5) at the three standard points; `test_` fails on a stub.
     Validated on the native Windows port (4/4). Remaining: Regions 2/3/4/5 (still the region-selector model).
+    Region 2 was drafted (ideal + 43-coefficient residual) and is self-consistent (finite-difference matches the
+    analytic tau-derivatives), and its ideal part matches the two low-pressure Table-15 points; but the 700 K/30 MPa
+    point (where the residual dominates) disagrees with the published v/h (confirmed by an independent implementation:
+    v=0.00542946619, h=2631.49474), so there is a residual-coefficient transcription error. NOT shipped: validating it
+    needs the authoritative residual coefficients from the official IF97 release (Tables 34/35), not a from-memory or
+    garbled-secondary table. Finish Region 2 only against that trusted source.
   - [ ] 3 **Subsea_Catenary_B31G** — real ASME B31G remaining-strength, vs a worked example.
   - [ ] 6 **Omega_Mesh_Raft** — real Raft log/leader election, not a predicate (test: split-vote + recovery).
   - [ ] 34 **Bignum_BMAC** — real big-number MAC/modmul (ties into P3.1 #24 bn_modexp).
