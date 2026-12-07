@@ -72,6 +72,12 @@ Trap_Ecall_Mret.
     the lowest colour free of coloured neighbours, spilling when k is too small). Self-verifiable oracle: the
     colouring is PROPER (no interference edge shares a colour) within k colours; a k-colourable graph needs no spill,
     an under-resourced one spills but stays proper. `test_` fails on a stub. Validated on the native Windows port (5/5).
+  - [x] 98 **BitShift_Bounds** — DONE: real exact-bound + monotonicity prover for bit shifts in
+    `compiler/stage1/bitshift_bounds.src`. The model (`lchameleon.src` prover_bitshift_shl_exact_bound) only handled
+    shift 0..3 via a hardcoded ladder. The real module proves, for an arbitrary shift and interval, that
+    { x<<s : x in [lo,hi] } has exact bounds [lo<<s, hi<<s] and is monotonic, using the real bit_shl/bit_shr
+    builtins. Self-verifiable oracle: brute force over the whole interval confirms containment, monotonicity, and
+    that the builtins equal x*2^s / floor(x/2^s) exactly. `test_` fails on a stub. Validated on the native port (6/6).
   - [ ] 3 **Subsea_Catenary_B31G** — real ASME B31G remaining-strength, vs a worked example.
   - [ ] 6 **Omega_Mesh_Raft** — real Raft log/leader election, not a predicate (test: split-vote + recovery).
   - [ ] 34 **Bignum_BMAC** — real big-number MAC/modmul (ties into P3.1 #24 bn_modexp).
