@@ -178,6 +178,14 @@ Trap_Ecall_Mret.
     with REM and a back-branch loop) equals gcd_ref, a sum-to-n loop equals n(n+1)/2, MUL/DIV/REM match native
     arithmetic, x0 stays 0 when written, DIV-by-zero returns −1 (RISC-V mandate), and the PC halts 4-byte aligned.
     `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 33 **DeltaNet_RAM** — DONE: real DeltaNet delta-rule associative memory in
+    `compiler/stage1/deltanet_ram.src`. The model (`lchameleon.src` lumeputer_deltanet_ram_step_exact) was a single
+    scalar cell (one-hot gated overwrite) — no matrix memory, no delta rule, no vector keys/values. The real module
+    is a state matrix S with read(k)=S·k and the delta-rule write S' = S + (v − S·k)kᵀ/(k·k), kept integer-exact by
+    using orthogonal Hadamard ±1 keys (norm²=d) and storing T=d·S. Self-verifiable oracle: read-after-write returns
+    the stored value; orthogonal keys don't interfere; an unwritten key reads zero; and re-writing an existing key
+    corrects the memory to the new value (the actual delta) while every other key stays intact. `test_` fails on a
+    stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
