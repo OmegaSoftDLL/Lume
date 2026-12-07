@@ -330,6 +330,14 @@ Trap_Ecall_Mret.
     dead code is computed (not supplied); a function reachable only through a dead one is dead; making a root call a
     dead function revives it and its whole subtree (reachability monotonicity); fan-out equals the distinct callee
     count and de-duplicates repeated edges. `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 4 **Singularity_OTE** — DONE: real 2nd-order dynamical transition engine in
+    `compiler/stage1/ote_dynamics.src`. The model (`lchameleon.src` ote_* — omega/Nyquist/damping-regime predicates)
+    was isolated thresholds that never simulated a system. The real module integrates a damped 2nd-order step
+    response (mass-spring-damper to a setpoint, x''=(S−x)/16−c·x') in integer fixed-point and reads overshoot,
+    settling and stability off the trajectory. Self-verifiable oracle: a lightly-damped system overshoots strongly,
+    a heavily-damped one barely (overshoot ordered by damping); both settle near the setpoint; the oscillation is
+    stable (amplitude decays — a later peak strictly below the first — and never diverges); the overshoot classifier
+    agrees. `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
