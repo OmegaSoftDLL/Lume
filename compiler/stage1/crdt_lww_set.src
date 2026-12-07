@@ -1,0 +1,91 @@
+## crdt_lww_set.src -- REAL LWW-Element-Set CRDT over many elements and replicas (depth-hardening docs/45 P2.2,
+## domain 63 Continuum_ACP_CRDT: M -> R). The sovereign model (lume_continuum_nexus_engine.src crdt_lww_merge_ts /
+## crdt_lww_merge_val) merges a SINGLE (timestamp, value) register against another and proves commutativity/idempotence
+## for that one register only. There is no actual CRDT set: no multiple elements, no add/remove clocks, no replicas, no
+## convergence of a whole replicated state under arbitrary operation and merge orderings.
+##
+## This module is the real LWW-Element-Set: a state is a canonical (sorted, unique-by-id) list of {id, add_ts, rem_ts};
+## add(id, ts) raises that id's add_ts, remove(id, ts) raises its rem_ts; an element is alive iff add_ts > rem_ts
+## (remove wins on a tie, matching the model's strict is_alive). Merging two states is the element-wise max of the add
+## and remove clocks. Applying an operation is merging a singleton state, so operations and merges are the same monoid.
+##
+## Oracle (self-verifiable, no constant table): the defining CRDT guarantees, checked exactly on canonical states via
+## structural ==. Merge is COMMUTATIVE, ASSOCIATIVE and IDEMPOTENT, and STRONG CONVERGENCE -- replicas that receive the
+## same multiset of operations in DIFFERENT orders reach the byte-identical state, with the alive/dead verdict matching
+## the intended LWW semantics. The single-register stub cannot express a set of independently-clocked elements.
+
+fn max2(a, b) = if a >= b then a else b
+
+## --- canonical state: list of {id, add_ts, rem_ts}, sorted ascending by id, one entry per id --------------------------
+## merge two canonical states by a sorted merge, combining a shared id by the max of each clock
+fn st_merge(a, b) = match a
+    Nil        => b
+    Cons(x, xs) => match b
+        Nil         => a
+        Cons(y, ys) =>
+            if x.id < y.id then Cons(x, st_merge(xs, b))
+            else if y.id < x.id then Cons(y, st_merge(a, ys))
+            else Cons({id: x.id, add_ts: max2(x.add_ts, y.add_ts), rem_ts: max2(x.rem_ts, y.rem_ts)}, st_merge(xs, ys))
+
+## an operation {id, kind, ts}: kind 0 = add, 1 = remove. Its singleton state.
+fn op_state(op) =
+    if op.kind == 0 then Cons({id: op.id, add_ts: op.ts, rem_ts: 0}, Nil)
+    else Cons({id: op.id, add_ts: 0, rem_ts: op.ts}, Nil)
+## apply a list of operations onto a state (order-independent, since merge is a commutative monoid)
+fn apply_ops(ops, st) = match ops
+    Nil        => st
+    Cons(o, t) => apply_ops(t, st_merge(st, op_state(o)))
+
+## lookup: an element is alive iff its add clock strictly exceeds its remove clock
+fn alive(st, id) = match st
+    Nil        => 0
+    Cons(x, xs) => if x.id == id then (if x.add_ts > x.rem_ts then 1 else 0) else alive(xs, id)
+
+## --- operation multiset (same for every replica), with a known intended outcome ---------------------------------------
+## 1: add@5 -> alive;  2: add@3 then rem@7 -> dead;  3: add@8 then rem@2 -> alive;  4: add@4 rem@4 (tie) -> dead
+fn op_a() = {id: 1, kind: 0, ts: 5}
+fn op_b() = {id: 2, kind: 0, ts: 3}
+fn op_c() = {id: 2, kind: 1, ts: 7}
+fn op_d() = {id: 3, kind: 0, ts: 8}
+fn op_e() = {id: 3, kind: 1, ts: 2}
+fn op_f() = {id: 4, kind: 0, ts: 4}
+fn op_g() = {id: 4, kind: 1, ts: 4}
+
+fn order1() = [op_a(), op_b(), op_c(), op_d(), op_e(), op_f(), op_g()]
+fn order2() = [op_g(), op_f(), op_e(), op_d(), op_c(), op_b(), op_a()]
+fn order3() = [op_c(), op_a(), op_f(), op_d(), op_b(), op_g(), op_e()]
+
+## --- oracle checks ----------------------------------------------------------------------------------------------------
+## STRONG CONVERGENCE: the same ops in three different orders reach the byte-identical canonical state
+fn test_crdt_convergence_order_independent() =
+    apply_ops(order1(), Nil) == apply_ops(order2(), Nil) and
+    apply_ops(order1(), Nil) == apply_ops(order3(), Nil)
+## the converged state gives the intended LWW alive/dead verdicts (a set of independently-clocked elements)
+fn test_crdt_semantics() =
+    let s = apply_ops(order1(), Nil) in
+    alive(s, 1) == 1 and alive(s, 2) == 0 and alive(s, 3) == 1 and alive(s, 4) == 0
+## merge is COMMUTATIVE on whole multi-element replica states
+fn test_crdt_merge_commutative() =
+    let ra = apply_ops([op_a(), op_b(), op_d()], Nil) in
+    let rb = apply_ops([op_c(), op_e(), op_f()], Nil) in
+    st_merge(ra, rb) == st_merge(rb, ra)
+## merge is ASSOCIATIVE across three replicas
+fn test_crdt_merge_associative() =
+    let ra = apply_ops([op_a(), op_b(), op_d()], Nil) in
+    let rb = apply_ops([op_c(), op_e(), op_f()], Nil) in
+    let rc = apply_ops([op_g()], Nil) in
+    st_merge(st_merge(ra, rb), rc) == st_merge(ra, st_merge(rb, rc)) and
+    st_merge(st_merge(ra, rb), rc) == apply_ops(order1(), Nil)
+## merge is IDEMPOTENT: re-merging a replica with itself changes nothing
+fn test_crdt_merge_idempotent() =
+    let ra = apply_ops([op_a(), op_b(), op_c(), op_d()], Nil) in
+    st_merge(ra, ra) == ra
+## partitioned replicas (disjoint subsets of the ops), once gossiped, all converge to the full state
+fn test_crdt_partition_heals() =
+    let ra = apply_ops([op_a(), op_d()], Nil) in
+    let rb = apply_ops([op_b(), op_c()], Nil) in
+    let rc = apply_ops([op_e(), op_f(), op_g()], Nil) in
+    let full = apply_ops(order1(), Nil) in
+    st_merge(st_merge(ra, rb), rc) == full and st_merge(st_merge(rc, ra), rb) == full
+
+print "crdt_lww_set ready"

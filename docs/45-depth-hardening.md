@@ -152,6 +152,15 @@ Trap_Ecall_Mret.
     streaming result is identical to a single naive pass for ANY block partition (one block, 2+3, all singletons),
     checked by cross-multiplication, plus block-size invariance and the real output value floor(243/31)=7. `test_`
     fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 63 **Continuum_ACP_CRDT** — DONE: real LWW-Element-Set CRDT in `compiler/stage1/crdt_lww_set.src`. The model
+    (`lume_continuum_nexus_engine.src` crdt_lww_merge_ts / crdt_lww_merge_val) merged a single (timestamp, value)
+    register and proved commutativity/idempotence for that one register — no set, no add/remove clocks, no replicas,
+    no convergence. The real module is the actual set: a canonical state of {id, add_ts, rem_ts} per element, add/
+    remove raise the respective clock, merge is the element-wise max, and an element is alive iff add_ts > rem_ts.
+    Self-verifiable oracle: the CRDT guarantees on canonical states (structural ==) — merge commutative, associative,
+    idempotent; STRONG CONVERGENCE (the same op multiset in three different orders reaches the byte-identical state);
+    partition healing; and the alive/dead verdicts match LWW semantics. `test_` fails on a stub. Validated on the
+    native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
