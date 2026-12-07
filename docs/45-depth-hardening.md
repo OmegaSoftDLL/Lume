@@ -100,7 +100,13 @@ Trap_Ecall_Mret.
     invariants (one leader per term / split vote elects none; follower driven to equal the leader; Log Matching holds
     and its violation is detected; commit index is the majority one). `test_` fails on a stub. Validated on the
     native Windows port (8/8).
-  - [ ] 34 **Bignum_BMAC** — real big-number MAC/modmul (ties into P3.1 #24 bn_modexp).
+  - [x] 34 **Bignum_BMAC** — DONE: real arbitrary-precision decimal bignum multiply-accumulate in
+    `compiler/stage1/bignum_bmac.src`. The model (`lchameleon.src` lumeputer_bmac_digit_file_step) was a single-digit
+    MAC step. The real module is schoolbook add/multiply on little-endian base-10 digit lists plus acc + a·b.
+    Self-verifiable oracle: small products decode to native int, and products exceeding 2^63 (where int cannot be the
+    oracle) satisfy a·b == b·a and (a+b)·c == a·c + b·c under the bignum ops, with (10^64)^2 == the 129-digit 10^128.
+    `test_` fails on a stub. Validated on the native Windows port (6/6). (Distinct from P3.1 #24 bn_modexp perf, which
+    still needs the battery host.)
   - [x] 97 **Farkas_Dual** — DONE: real Farkas infeasibility certificates in `compiler/stage1/farkas_dual.src`. The
     model (`lsentience.src` lp_farkas_unsat_ok) was a predicate over an already-aggregated coeff diff + dual rhs;
     the real module COMPUTES the certificate y (y>=0, y^T A = 0, y^T b < 0) for an infeasible linear system by
