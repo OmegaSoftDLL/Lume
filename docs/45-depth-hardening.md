@@ -289,6 +289,14 @@ Trap_Ecall_Mret.
     (−1); quota decreases exactly by the served amount; the MoE gate selects exactly the two highest-scoring experts
     (each selected score ≥ every non-selected one). `test_` fails on a stub. Validated on the native Windows port
     (7/7).
+  - [x] 35 **LumePU_VX_NPU** — DONE: real VX NPU vector/matrix engine in `compiler/stage1/npu_vx.src`. The model
+    (`lchameleon.src` lumepu_vdot_int8_int4_mac, lumepu_vx_vmat_row_mac_exact) was a 2-tap MAC and a scalar scale of
+    an already-computed dot — it never reduced a vector or multiplied a matrix. The real module does VDOT over
+    arbitrary-length vectors, a VMAT matrix-vector product (each row dotted then scaled by a per-row quantization
+    factor via a rounding right-shift), and INT8 quantize/dequantize. Self-verifiable oracle: VDOT equals the
+    explicit term sum and generalizes the 2-tap model on length-2; each VMAT row equals its row·x scaled; the
+    rounding shift returns nearest(v/2^shift) (round-up/down/half locked); INT8 quantize→dequantize stays within half
+    a scale; clamp into [−127,127]. `test_` fails on a stub. Validated on the native Windows port (7/7).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
