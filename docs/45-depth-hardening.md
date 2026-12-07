@@ -134,6 +134,15 @@ Trap_Ecall_Mret.
     moves only that node's keys (every other key keeps its owner), adding a node steals only the new node's keys —
     plus coverage (every node owns a key) and determinism (a rebuilt ring gives identical owners); the two-nearest
     stub cannot express any of these. `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 2 **Posit_Quire_Interval** — DONE: real posit quire + real interval arithmetic in
+    `compiler/stage1/posit_quire_interval.src`. The model (`lchameleon.src` fp_quire_exact_dot_accum,
+    fp_interval_add_lo/hi) was two one-liners: a single add, and a single interval add with a symmetric ulp widen —
+    no dot product, no multiply, no enclosure. The real module computes a whole dot product in a wide exact quire
+    (no rounding) and does interval add/sub/mul (mul over the four corners). Self-verifiable oracle: on a
+    cancellation vector the quire recovers the exact answer against an independent exact dot while a rounding
+    accumulator loses it (the quire's whole purpose); and the intervals are SOUND (every integer point of the box
+    maps inside the result, by enumeration) and TIGHT (mul endpoints equal the exact grid min/max — a loose
+    [-BIG,BIG] stub would fail). `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
