@@ -434,6 +434,19 @@ Trap_Ecall_Mret.
     by FourCC returns the right chunk and reports an absent one missing; an odd-sized chunk is word-aligned so the
     whole buffer is consumed (count exact); the declared RIFF size equals buffer length − 8; a non-RIFF buffer is
     rejected. `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 20 **Chameleon_Polyglot** — DONE: real C signature parser + SysV ABI classifier in
+    `compiler/stage1/polyglot_sig.src`. The chameleon already generates adapter text, but the polyglot FFI core was
+    predicates over supplied flags. The real work an adapter needs is parsing a foreign signature: the module parses
+    "ret name(params)" into {ret, name, arity} and classifies each argument's SysV placement (first six integer args
+    in registers, rest on the stack). Self-verifiable oracle: a plain function, a pointer-returning one and a
+    no-argument "(void)" recover exact name/arity; the extracted name occurs in the source; the SysV classifier puts
+    args 0–5 in registers and the 7th on the stack (a 7-arg function has exactly one stacked arg); a malformed
+    signature is rejected. `test_` fails on a stub. Validated on the native Windows port (6/6).
+
+  **P2.3 COMPLETE: all 10 mixed-core domains converted to real computation (7, 8, 11, 20, 25, 26, 73, 75, 88, 96).
+  Each toy core is now a standalone `compiler/stage1/*.src` module with a self-verifiable oracle and a `test_` that
+  fails on a stub, validated on the native Windows port. Together with P2.2 (39/39), ALL 49 model-only + mixed
+  sovereign domains now compute what their name claims.**
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
 
