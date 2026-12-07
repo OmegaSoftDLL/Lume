@@ -170,6 +170,14 @@ Trap_Ecall_Mret.
     unrelated vector; associative recall returns each stored value's exact codebook index by key (and survives 20
     flipped bits); permutation is an invertible cycle (rotate^dim == id) and a single rotate is not the identity.
     `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 32 **LumePuter_RV32IM** — DONE: real RV32IM integer core in `compiler/stage1/rv32im_core.src`. The model
+    (`lchameleon.src` lumeputer_rv32im_pc_step) only computed a program counter (rom_base + (anchor+commits)*4 or a
+    jump) — it never decoded or executed an instruction. The real module is a 32-register file (x0 hard-wired to 0),
+    a PC, and a fetch-decode-execute loop over RV32I + M instructions (ADD/SUB/MUL/DIV/REM/AND/OR/XOR/SLL/SRL/SLT/
+    ADDI/LI, branches BEQ/BNE/BLT/BGE, J), so it runs real programs. Self-verifiable oracle: a GCD program (Euclid
+    with REM and a back-branch loop) equals gcd_ref, a sum-to-n loop equals n(n+1)/2, MUL/DIV/REM match native
+    arithmetic, x0 stays 0 when written, DIV-by-zero returns −1 (RISC-V mandate), and the PC halts 4-byte aligned.
+    `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
