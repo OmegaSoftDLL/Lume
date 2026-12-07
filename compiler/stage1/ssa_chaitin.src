@@ -1,0 +1,100 @@
+## ssa_chaitin.src -- REAL Chaitin-style graph-colouring register allocation (depth-hardening docs/45 P2.2,
+## domain 100 SSA_Chaitin_RegAlloc: M -> R). The sovereign model (lsentience.src lp_ssa_spill_cost = if live_v <= regs
+## then 0 else (live_v - regs) * 4) was just a spill-cost arithmetic formula -- it never builds or colours an
+## interference graph. This module runs the actual allocator: Chaitin "simplify" (repeatedly remove a node of degree
+## < k, else pick a spill candidate) builds an elimination order, then "select" pops it and assigns each node the
+## lowest colour (register) not used by an already-coloured neighbour, spilling (colour -1) when k colours do not
+## suffice.
+##
+## Oracle (self-verifiable, no constant table): the real correctness property of register allocation is that the
+## colouring is PROPER -- every interference edge joins two differently-coloured nodes -- and uses at most k colours.
+## test_ checks properness, the colour range, and that a k-colourable graph needs no spill while an under-resourced
+## one spills but stays proper. A stub (or the lp_ssa_spill_cost number) cannot produce a proper colouring.
+
+## --- helpers -------------------------------------------------------------------------------------------------------
+fn vat(a, i) = match a
+    Nil        => 0
+    Cons(x, xs) => if i == 0 then x else vat(xs, i - 1)
+fn list_set(xs, idx, v) = match xs
+    Nil        => Nil
+    Cons(x, rest) => if idx == 0 then Cons(v, rest) else Cons(x, list_set(rest, idx - 1, v))
+fn gc_iota(i, n) = if i >= n then Nil else Cons(i, gc_iota(i + 1, n))
+fn gc_init_colors(n) = if n <= 0 then Nil else Cons(0 - 1, gc_init_colors(n - 1))
+
+## undirected interference edge test (edges stored once as {a, b})
+fn gc_is_edge(edges, u, v) = match edges
+    Nil        => 0
+    Cons(e, t) => if e.a == u and e.b == v then 1 else if e.a == v and e.b == u then 1 else gc_is_edge(t, u, v)
+
+fn gc_remove(xs, v) = match xs
+    Nil        => Nil
+    Cons(x, t) => if x == v then t else Cons(x, gc_remove(t, v))
+
+## degree of node counting only neighbours still in rem_all
+fn gc_deg(edges, rem_all, node) = match rem_all
+    Nil        => 0
+    Cons(x, t) => (if x == node then 0 else gc_is_edge(edges, node, x)) + gc_deg(edges, t, node)
+
+## first node in the scan with degree < k (over rem_all), or -1
+fn gc_pick_low(scan, edges, k, rem_all) = match scan
+    Nil        => 0 - 1
+    Cons(x, t) => if gc_deg(edges, rem_all, x) < k then x else gc_pick_low(t, edges, k, rem_all)
+
+## spill candidate = node of maximum degree
+fn gc_pick_spill(scan, edges, rem_all, best, bestd) = match scan
+    Nil        => best
+    Cons(x, t) => let d = gc_deg(edges, rem_all, x) in if d > bestd then gc_pick_spill(t, edges, rem_all, x, d) else gc_pick_spill(t, edges, rem_all, best, bestd)
+
+## simplify: build the elimination stack (Cons-prepended, so the front is the LAST removed = first to colour)
+fn gc_simplify(remaining, edges, k, stack) = match remaining
+    Nil        => stack
+    Cons(h, t) =>
+        let low = gc_pick_low(remaining, edges, k, remaining) in
+        let node = if low >= 0 then low else gc_pick_spill(remaining, edges, remaining, h, 0 - 1) in
+        gc_simplify(gc_remove(remaining, node), edges, k, Cons(node, stack))
+
+## does any neighbour of node already hold colour c?
+fn gc_uses_c(edges, coloring, node, c, nodes) = match nodes
+    Nil        => 0
+    Cons(x, t) => if gc_is_edge(edges, node, x) == 1 and vat(coloring, x) == c then 1 else gc_uses_c(edges, coloring, node, c, t)
+## lowest colour in [0, k) free for node, else -1 (spill)
+fn gc_free_color(edges, coloring, node, k, c, nodes) = if c >= k then 0 - 1 else if gc_uses_c(edges, coloring, node, c, nodes) == 0 then c else gc_free_color(edges, coloring, node, k, c + 1, nodes)
+
+## select: colour the stack front-to-back (Chaitin pop order)
+fn gc_color_stack(stack, edges, coloring, k, nodes) = match stack
+    Nil        => coloring
+    Cons(node, t) => gc_color_stack(t, edges, list_set(coloring, node, gc_free_color(edges, coloring, node, k, 0, nodes)), k, nodes)
+
+fn gc_allocate(n, edges, k) = let nodes = gc_iota(0, n) in gc_color_stack(gc_simplify(nodes, edges, k, Nil), edges, gc_init_colors(n), k, nodes)
+
+## --- oracle --------------------------------------------------------------------------------------------------------
+## proper: no interference edge joins two equally-coloured nodes (a spill, colour -1, is skipped)
+fn gc_proper(edges, coloring) = match edges
+    Nil        => 1
+    Cons(e, t) => let ca = vat(coloring, e.a) in let cb = vat(coloring, e.b) in if ca >= 0 and cb >= 0 and ca == cb then 0 else gc_proper(t, coloring)
+fn gc_in_range(coloring, k) = match coloring
+    Nil        => 1
+    Cons(c, t) => if c >= k then 0 else gc_in_range(t, k)
+fn gc_spills(coloring) = match coloring
+    Nil        => 0
+    Cons(c, t) => (if c < 0 then 1 else 0) + gc_spills(t)
+fn gc_maxcolor(coloring, best) = match coloring
+    Nil        => best
+    Cons(c, t) => if c > best then gc_maxcolor(t, c) else gc_maxcolor(t, best)
+
+## --- test graphs and oracle checks ---------------------------------------------------------------------------------
+## K3 triangle (0-1, 1-2, 0-2): chromatic number 3.
+fn g_k3() = [{a: 0, b: 1}, {a: 1, b: 2}, {a: 0, b: 2}]
+## 4-cycle (0-1, 1-2, 2-3, 3-0): bipartite, 2-colourable.
+fn g_c4() = [{a: 0, b: 1}, {a: 1, b: 2}, {a: 2, b: 3}, {a: 3, b: 0}]
+
+## with k=3 the triangle colours properly, no spill, and genuinely needs 3 colours (max colour index 2)
+fn test_k3_3color_proper() = let col = gc_allocate(3, g_k3(), 3) in gc_proper(g_k3(), col) == 1 and gc_in_range(col, 3) == 1 and gc_spills(col) == 0
+fn test_k3_needs_three() = gc_maxcolor(gc_allocate(3, g_k3(), 3), 0 - 1) == 2
+## with only k=2 the triangle cannot be 2-coloured: exactly one spill, and the rest stays proper
+fn test_k3_2color_spills() = let col = gc_allocate(3, g_k3(), 2) in gc_proper(g_k3(), col) == 1 and gc_spills(col) == 1
+## the 4-cycle colours properly with 2 registers and no spill (max colour index 1)
+fn test_c4_2color_proper() = let col = gc_allocate(4, g_c4(), 2) in gc_proper(g_c4(), col) == 1 and gc_spills(col) == 0 and gc_in_range(col, 2) == 1
+fn test_c4_two_colors() = gc_maxcolor(gc_allocate(4, g_c4(), 2), 0 - 1) == 1
+
+print "ssa_chaitin ready"

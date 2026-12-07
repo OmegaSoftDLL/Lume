@@ -66,6 +66,12 @@ Trap_Ecall_Mret.
     no constant table: Horner == naive term sum; synthetic-division remainder == p(r) and (x-r)q(x)+rem reconstructs
     p; de Casteljau == explicit Bernstein sum (exact, kept integer by scaling by q^d). `test_` fails on a stub.
     Validated on the native Windows port (7/7).
+  - [x] 100 **SSA_Chaitin** — DONE: real Chaitin-style graph-colouring register allocation in
+    `compiler/stage1/ssa_chaitin.src`. The model (`lsentience.src` lp_ssa_spill_cost) was only a spill-cost formula,
+    never a graph. The real module runs simplify (remove a node of degree < k, else spill-pick) then select (assign
+    the lowest colour free of coloured neighbours, spilling when k is too small). Self-verifiable oracle: the
+    colouring is PROPER (no interference edge shares a colour) within k colours; a k-colourable graph needs no spill,
+    an under-resourced one spills but stays proper. `test_` fails on a stub. Validated on the native Windows port (5/5).
   - [ ] 3 **Subsea_Catenary_B31G** — real ASME B31G remaining-strength, vs a worked example.
   - [ ] 6 **Omega_Mesh_Raft** — real Raft log/leader election, not a predicate (test: split-vote + recovery).
   - [ ] 34 **Bignum_BMAC** — real big-number MAC/modmul (ties into P3.1 #24 bn_modexp).
