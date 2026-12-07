@@ -372,7 +372,12 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `cocoa_send(c, obj, sel, args)` / `cocoa_msg(c, obj, nome_sel, args)` (objc_msgSend com palavras),
                   `cocoa_nsstring(c, s)`, `cocoa_str(c, ns)`, `cocoa_cstr(p)`, `cocoa_appkit(c)`, `cocoa_cpu_count(c)`,
                   `cocoa_process_name(c)`, `cocoa_os_version(c)`; o resolvedor `sys_call(1010, lib, sym)` e a chamada
-                  generica `sys_call(1011, fp, args, n)` da camada, como no Windows
+                  generica `sys_call(1011, fp, args, n)` da camada, como no Windows; ponto flutuante e structs (System V):
+                  `cocoa_fsend(c, obj, sel, args, fargs, stack)` (f64 em xmm0-7, palavras de pilha como um NSRect),
+                  `cocoa_word(b, i)`, `cocoa_send_f64`, `cocoa_send_pair` (NSPoint, NSSize), `cocoa_send_range` (NSRange),
+                  `cocoa_send_stret(..., tamanho)` e `cocoa_rect(b)`, `cocoa_send_fpret` (long double),
+                  `cocoa_rect_words`, `cocoa_symbol(lib, nome)`, `cocoa_ccall` / `cocoa_ccall_f64` / `cocoa_ccall_ld`,
+                  `cocoa_ld(x)` / `cocoa_ld_f64(lo, hi)` (long double de 80 bits); chamada completa `sys_call(1017, ...)`
 - Sistema Windows (`use winsys`; no Linux tudo responde "ausente"): registro `reg_get_string(raiz, chave, nome)`,
                   `reg_get_dword`, `reg_key_exists`, `reg_value_exists`; sessoes `wts_active_console_session()`,
                   `wts_sessions()`, `wts_session_user(id)`, `process_session_id(pid)`; `services_running()`

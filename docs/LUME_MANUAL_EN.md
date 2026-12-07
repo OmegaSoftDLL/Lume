@@ -382,11 +382,17 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `net_interfaces()` -> a list of records (name, mac, up, addresses: ip, prefix, family; no loopback)
             `cpu_cores()` -> `{logical, performance, efficiency}` (hybrid CPUs: P / E cores; all alike: efficiency 0)
 - Apple system (`use cocoa`; macOS, a program built with `--link objc` or `[ffi] libs = ["objc"]`; elsewhere every
-            answer is "absent"): `cocoa_open()` -> `{ok, err, ms, gc, sr}`, `cocoa_class(c, name)`, `cocoa_sel(c, name)`,
+            answer is "absent"): `cocoa_open()` -> `{ok, err, ms, gc, sr, st, fp}`, `cocoa_class(c, name)`, `cocoa_sel(c, name)`,
             `cocoa_send(c, obj, sel, args)` / `cocoa_msg(c, obj, selname, args)` (objc_msgSend with words),
             `cocoa_nsstring(c, s)`, `cocoa_str(c, ns)`, `cocoa_cstr(p)`, `cocoa_appkit(c)`, `cocoa_cpu_count(c)`,
             `cocoa_process_name(c)`, `cocoa_os_version(c)`; the layer's run-time resolver `sys_call(1010, lib, sym)` and
-            generic call `sys_call(1011, fp, args, n)` as on Windows
+            generic call `sys_call(1011, fp, args, n)` as on Windows; floating point and structs (x86-64 System V):
+            `cocoa_fsend(c, obj, sel, args, fargs, stack)` (f64 fargs in xmm0-7, stack words such as an NSRect) ->
+            result buffer read with `cocoa_word(b, i)`, `cocoa_send_f64`, `cocoa_send_pair` (NSPoint, NSSize),
+            `cocoa_send_range` (NSRange), `cocoa_send_stret(..., size)` and `cocoa_rect(b)` (objc_msgSend_stret),
+            `cocoa_send_fpret` (long double), `cocoa_rect_words(x, y, w, h)`, `cocoa_symbol(lib, name)` and
+            `cocoa_ccall` / `cocoa_ccall_f64` / `cocoa_ccall_ld` for C functions, `cocoa_ld(x)` / `cocoa_ld_f64(lo, hi)`
+            (80-bit long double); the layer's full call `sys_call(1017, fp, b, n, ld)`
 - Windows system (`use winsys`; on Linux every answer is "absent"): registry `reg_get_string(root, key, name)`,
             `reg_get_dword`, `reg_key_exists(root, key)`, `reg_value_exists` (root "HKLM", "HKCU", "HKCR", "HKU");
             sessions `wts_active_console_session()`, `wts_sessions()` (id, state, name), `wts_session_user(id)` (user,

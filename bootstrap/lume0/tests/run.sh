@@ -578,7 +578,10 @@ DEPMAIN
     # lume verify: a good file passes every step with each step's time in its line, a refuted contract fails at its
     # step, a file without contracts passes (nothing to certify), and the second run comes from the cache
     vw=$(mktemp -d)
-    printf 'fn sq(x: int) -> int = x * x\nfn test_sq() = sq(3) == 9\n' > "$vw/good.src"
+    # good.src carries the unique temp dir as a comment so its content never matches a verify-cache entry left by an
+    # earlier battery run on this machine: v1 is then deterministically a cold run (no "(cached)" suffix) and v2,
+    # re-verifying the identical file, is served from the cache.
+    printf '# %s\nfn sq(x: int) -> int = x * x\nfn test_sq() = sq(3) == 9\n' "$vw" > "$vw/good.src"
     printf 'fn bad(x: int) -> int ensures result > x = x\nfn test_bad() = bad(1) == 1\n' > "$vw/bad.src"
     (cd "$vw" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" verify good.src bad.src > v1.out 2>&1); (cd "$vw" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" verify good.src > v2.out 2>&1)
     if grep -q "^ok   good.src  (check [0-9]*\.[0-9]* s, test [0-9.]* s, prove [0-9.]* s, fmt [0-9.]* s, certify [0-9.]* s)$" "$vw/v1.out" && grep -q "^FAIL bad.src: check (exit" "$vw/v1.out" && grep -q "2 files: 1 passed" "$vw/v1.out" && grep -q "^ok   good.src  (check.*(cached)$" "$vw/v2.out"; then ok "lume verify: per-step times in each line, a failing step reported, a contract-free file passes, the cache answers the second run"; else bad "lume verify report"; cat "$vw/v1.out" "$vw/v2.out" | tail -n 8; fi
@@ -1564,6 +1567,10 @@ EOF
         printf 'use cocoa\nfn c() = cocoa_open()\nprint cocoa_cpu_count(c()) == os_cpu_count()\nprint cocoa_str(c(), cocoa_nsstring(c(), "lume"))\nprint cocoa_appkit(c())\n' >"$ntmp/c2_cocoa.src"
         (cd "$ntmp" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c2_cocoa.src -o c2_cocoa >c2.err 2>&1 && ./c2_cocoa >c2.out 2>>c2.err)
         if [ "$(tr '\n' ',' <"$ntmp/c2.out" 2>/dev/null)" = "1,lume,1," ]; then ok "C2: use cocoa reaches NSProcessInfo, NSString and AppKit through the Objective-C runtime (--link objc)"; else bad "C2: use cocoa (Objective-C runtime)"; head -5 "$ntmp/c2.out" "$ntmp/c2.err" 2>/dev/null; fi
+        # C2 (docs/42 section 10): f64 arguments and results, NSRect on the stack, objc_msgSend_stret and an x87 long double result (sys_call 1017)
+        printf 'use cocoa\nfn c() = cocoa_open()\nfn num() = cocoa_word(cocoa_fsend(c(), cocoa_class(c(), "NSNumber"), cocoa_sel(c(), "numberWithDouble:"), Nil, Cons(f64("2.5"), Nil), Nil), 0)\nfn val() = cocoa_word(cocoa_fsend(c(), cocoa_class(c(), "NSValue"), cocoa_sel(c(), "valueWithRect:"), Nil, Nil, cocoa_rect_words(1, 2, 3, 4)), 0)\nprint cocoa_send_f64(c(), num(), "doubleValue", Nil, Nil)\nprint cocoa_str(c(), cocoa_word(cocoa_ccall(cocoa_symbol("/System/Library/Frameworks/Foundation.framework/Foundation", "NSStringFromRect"), Nil, Nil, cocoa_rect_words(1, 2, 3, 4)), 0))\nprint cocoa_rect(cocoa_send_stret(c(), val(), "rectValue", Nil, Nil, Nil, 32)).w\nprint cocoa_ccall_ld(cocoa_symbol("/usr/lib/libSystem.B.dylib", "sqrtl"), Nil, Nil, let l = cocoa_ld(2) in Cons(l.lo, Cons(l.hi, Nil))) == f64_sqrt(f64(2))\n' >"$ntmp/c2_float.src"
+        (cd "$ntmp" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c2_float.src -o c2_float >c2f.err 2>&1 && ./c2_float >c2f.out 2>>c2f.err)
+        if [ "$(tr '\n' ',' <"$ntmp/c2f.out" 2>/dev/null)" = "2.5,{{1, 2}, {3, 4}},3.0,1," ]; then ok "C2: cocoa passes f64 in xmm, an NSRect on the stack, reads objc_msgSend_stret and an x87 long double (sys_call 1017)"; else bad "C2: cocoa floating point and struct calls"; head -5 "$ntmp/c2f.out" "$ntmp/c2f.err" 2>/dev/null; fi
     fi
     # C7 (docs/42 section 10): lume build signs a macOS executable ad hoc; codesign --verify accepts it (static form,
     # -g form with the __DWARF segment), it still runs, and LUME_CODESIGN=0 leaves the output unsigned
