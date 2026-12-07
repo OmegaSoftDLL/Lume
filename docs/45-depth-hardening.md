@@ -338,6 +338,14 @@ Trap_Ecall_Mret.
     a heavily-damped one barely (overshoot ordered by damping); both settle near the setpoint; the oscillation is
     stable (amplitude decays — a later peak strictly below the first — and never diverges); the overshoot classifier
     agrees. `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 12 **UFE_7DOF_DLS_SOR** — DONE: real Damped-Least-Squares + SOR iterative solver in
+    `compiler/stage1/dls_sor.src`. The model (gfx.src) was a toy predicate; the named core is the DLS step a 7-DOF IK
+    controller takes — solving (JJᵀ+λI)y=e — driven by Successive Over-Relaxation. The real module runs SOR
+    (over-relaxed Gauss-Seidel) on a linear system in integer fixed-point. Self-verifiable oracle: SOR drives the
+    residual to ~0, converging to the known exact solution of an SPD system; over-relaxation (ω=1.2) converges too;
+    and the DLS point — a singular inconsistent system with λ=0 stays stuck at a high residual (never converges),
+    while damping (λ>0) regularizes it so SOR converges to a small residual with a bounded solution. `test_` fails on
+    a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
