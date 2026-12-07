@@ -256,6 +256,14 @@ Trap_Ecall_Mret.
     detected and rejected; an unbounded pointer op is rejected; a tampered package (payload under a clean manifest's
     signature) fails the digest (supply-chain backdoor); an honestly-declared io fn is not flagged; repairing the
     impurity flips the verdict to admit. `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 103 **Pass_Self_Evolver** — DONE: real verified optimization pass in `compiler/stage1/pass_evolver.src`. The
+    model (`lchameleon.src` compiler_pass_evolve_verified_promote) took the equivalence verdict and the before/after
+    costs as pre-computed scalar inputs and AND-ed them — it ran no pass and proved nothing. The real module applies a
+    genuine pass (constant folding + algebraic identities x+0=x, x*1=x, x*0=0, x−0=x) to an expression IR, COMPUTES
+    equivalence by evaluating the original and rewritten IR under sample environments, and promotes only when
+    equivalent and not larger. Self-verifiable oracle: meaning preserved over several environments; a pure-constant
+    expression folds to one literal; identities collapse; node count never grows; the pass promotes exactly when
+    equivalent-and-not-larger. `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
