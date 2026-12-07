@@ -473,6 +473,16 @@ A library build on macOS also writes `<lib>.modulemap` next to its `.h` (module 
 it: `swiftc -Xcc -fmodule-map-file=libNAME.modulemap -L dir` and `import NAME`. Left of C5: the optional generated
 `.swift` shim.
 
+**C6 (2026-12-07): Lume reaches a Swift-only API through a generated `@_cdecl` shim dylib (docs/44 §3b).** The reverse
+of C5: where an Apple API has no C/Objective-C surface (pure SwiftUI), Lume calls it through a tiny Swift shim that
+`swiftc -emit-library` compiles into a `.dylib`. The shim's `@_cdecl("name")` entry points are ordinary C symbols, so
+the chameleon resolves and calls them exactly like any other C symbol over the C2 float/struct path -- no Swift-mangled
+linking, no new runtime code. Validated headless on the Intel Mac (frozen-seed battery, C6 block): a shim over
+SwiftUI's `Angle` value type (`Angle(degrees:).radians`), compiled to `liblumeui.dylib`, is called from a `use cocoa`
+program via `cocoa_ccall(cocoa_symbol(dylib, "lume_swiftui_deg2rad_milli"), ...)`: 180 deg -> 3142 milliradians
+(pi x 1000), 90 deg -> 1571. This closes the §3b path; a full SwiftUI view needs a run loop (AppKit host) and is
+C2-callback work (blocks/delegates), the remaining item below.
+
 **C2 (2026-11-28): `use cocoa`.** The Darwin layer gained the macOS counterparts of the Windows layer's 1010 / 1011:
 `sys_call(1010, lib, sym)` resolves a C symbol with dlopen (RTLD_NOW) + dlsym, whose addresses sit in the layer's
 `__darwin_dl_slots` (bound by lasm in every dyld-loaded image; 0 in a static one), and `sys_call(1011, fp, args, n)`

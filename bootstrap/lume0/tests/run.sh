@@ -1557,8 +1557,17 @@ EOF
             printf 'print("\\(Lume.lume_clamp_add(500, 255, 10)),\\(Lume.lume_clamp_add(40, 255, 2))")\n' >"$ntmp/ffi_91/main.swift"
             (cd "$ntmp/ffi_91" && swiftc main.swift liblumecore.swift -Xcc -fmodule-map-file=liblumecore.modulemap -L . -Xlinker -rpath -Xlinker "$ntmp/ffi_91" -o swift_shim_main >swift_shim.err 2>&1 && ./swift_shim_main >swift_shim.out 2>>swift_shim.err)
             if [ "$(cat "$ntmp/ffi_91/swift_shim.out" 2>/dev/null)" = "265,42" ]; then ok "C5: the generated Swift shim (liblumecore.swift, enum Lume over Int) compiles with swiftc and calls the library"; else bad "C5: generated Swift shim"; head -5 "$ntmp/ffi_91/swift_shim.err" 2>/dev/null; fi
+            # C6 (docs/42 section 10, docs/44 section 3b): the other direction -- Lume reaches a Swift-ONLY API (no C/ObjC
+            # surface) through a generated @_cdecl Swift shim that swiftc compiles into a .dylib; the chameleon resolves
+            # and calls its C entry point like any other C symbol (cocoa dlopen + System V call). SwiftUI's Angle is a
+            # pure Swift value type, exercised headless (no run loop): 180 deg -> pi rad, 90 deg -> pi/2, in milliradians.
+            printf 'import SwiftUI\n@_cdecl("lume_swiftui_deg2rad_milli")\npublic func lume_swiftui_deg2rad_milli(_ deg: Int) -> Int { return Int((Angle(degrees: Double(deg)).radians * 1000.0).rounded()) }\n' >"$ntmp/ffi_91/swiftui_shim.swift"
+            (cd "$ntmp/ffi_91" && swiftc -emit-library -o liblumeui.dylib swiftui_shim.swift >swiftui.err 2>&1)
+            printf 'use cocoa\nfn deg(d) = cocoa_word(cocoa_ccall(cocoa_symbol("%s/liblumeui.dylib", "lume_swiftui_deg2rad_milli"), Cons(d, Nil), Nil, Nil), 0)\nprint deg(180)\nprint deg(90)\n' "$ntmp/ffi_91" >"$ntmp/ffi_91/c6.src"
+            (cd "$ntmp/ffi_91" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c6.src -o c6 >c6.err 2>&1 && ./c6 >c6.out 2>>c6.err)
+            if [ "$(tr '\n' ',' <"$ntmp/ffi_91/c6.out" 2>/dev/null)" = "3142,1571," ]; then ok "C6: Lume reaches a Swift-only API (SwiftUI Angle) through a generated @_cdecl Swift shim dylib (swiftc), resolved like a C symbol"; else bad "C6: Swift shim dylib for a Swift-only API"; head -5 "$ntmp/ffi_91/c6.out" "$ntmp/ffi_91/swiftui.err" "$ntmp/ffi_91/c6.err" 2>/dev/null; fi
         else
-            skip "C5: Swift import of a Lume library (no swiftc)"
+            skip "C5/C6: Swift interop (no swiftc)"
         fi
     fi
     # C2 (docs/42 section 10): on macOS a Lume program reaches the Objective-C runtime, Foundation and AppKit (use cocoa,
