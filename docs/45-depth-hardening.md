@@ -143,6 +143,15 @@ Trap_Ecall_Mret.
     accumulator loses it (the quire's whole purpose); and the intervals are SOUND (every integer point of the box
     maps inside the result, by enumeration) and TIGHT (mul endpoints equal the exact grid min/max — a loose
     [-BIG,BIG] stub would fail). `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 78 **FlashAttention3** — DONE: real online (streaming) softmax in `compiler/stage1/flash_attention.src`. The
+    model (`lchameleon.src` fp_flash_attention_o1_sram_tiles) only computed ceil(seq_len/tile) — a tile count, never
+    an attention output. The real module runs FlashAttention's block-by-block online softmax: a running max `m`, a
+    running denominator `l` and weighted-value accumulator `acc`, rescaling the earlier partial result (the max
+    subtraction, done as an exact bit shift) when a new block raises the max. Softmax weights are 2^score so the whole
+    thing is integer-exact, no floating point. Self-verifiable oracle: FlashAttention's correctness claim — the
+    streaming result is identical to a single naive pass for ANY block partition (one block, 2+3, all singletons),
+    checked by cross-multiplication, plus block-size invariance and the real output value floor(243/31)=7. `test_`
+    fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
