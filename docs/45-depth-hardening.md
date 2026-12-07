@@ -204,6 +204,16 @@ Trap_Ecall_Mret.
     its request); real transform completion; backpressure (push to a full ring rejected, entries intact — the
     model's predicate, now over data); wraparound integrity over 20 push/pop on 4 slots; occupancy in [0,cap] draining
     to empty. `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 66 **Iface_Digest_Cache_v2** — DONE: real incremental interface digest cache in
+    `compiler/stage1/iface_digest_cache.src`. The model (`lchameleon.src` incremental_module_iface_digest) computed
+    the digest as a weighted sum of four counts — unsound as a cache key, since two different interfaces with equal
+    counts collide and a downstream module would be wrongly reused after a breaking change. The real module hashes the
+    actual interface content (each public entry's name, arity, effect mask, in order) with a rolling polynomial hash,
+    plus a cache that reuses iff the upstream digest is unchanged. Self-verifiable oracle: determinism; sensitivity
+    (added fn / changed arity / changed effect / rename all change the digest); the decisive collision-resistance
+    shown side by side (the count-sum model collides two equal-count interfaces, the real digest distinguishes them);
+    and cache correctness (unchanged → reuse, any change → recompile). `test_` fails on a stub. Validated on the
+    native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
