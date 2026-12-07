@@ -161,6 +161,15 @@ Trap_Ecall_Mret.
     idempotent; STRONG CONVERGENCE (the same op multiset in three different orders reaches the byte-identical state);
     partition healing; and the alive/dead verdicts match LWW semantics. `test_` fails on a stub. Validated on the
     native Windows port (6/6).
+  - [x] 74 **HDC_Chronos** — DONE: real hyperdimensional associative memory in
+    `compiler/stage1/hdc_assoc_memory.src`. The model (`lsentience.src` hdc_* + hdc_hologram_json) had bind/bundle/
+    match primitives but no key->value store, no cleanup codebook, no verified algebra — just one hardcoded recall
+    demo comparing a similarity % to >= 70. The real module: avalanche-hashed bit hypervectors, XOR binding, majority
+    bundling, cyclic-shift permutation, Hamming cleanup, and a 3-pair record bundling key⊗value bindings. Self-
+    verifiable oracle: binding is its own inverse bit-for-bit; a bundle is nearer to each constituent than to an
+    unrelated vector; associative recall returns each stored value's exact codebook index by key (and survives 20
+    flipped bits); permutation is an invertible cycle (rotate^dim == id) and a single rotate is not the identity.
+    `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
