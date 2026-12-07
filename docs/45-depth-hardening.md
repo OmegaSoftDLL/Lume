@@ -125,6 +125,15 @@ Trap_Ecall_Mret.
     emptiness by a negative-weight cycle. Oracle is self-verifiable (no constant table): closure PRESERVES the
     solution set, checked point-by-point over an integer box against the original constraint list, plus idempotence
     and a real implied-bound tightening. `test_` fails on a stub. Validated on the native Windows port (5/5).
+  - [x] 10 **Pingora_TinyUFO (Ketama)** — DONE: real Ketama consistent-hash ring in
+    `compiler/stage1/ketama_ring.src`. The model (`lume_pingora_proxy_engine.src` ketama_select_upstream /
+    ketama_best_two_lp) was a toy: one virtual point per upstream, a linear scan of the two nearest ring distances,
+    then P2C by load — no ring of virtual nodes, no sorted ring-walk, no consistent-hashing guarantee. The real
+    module places every node at many virtual points spread around a 2^31-1 ring and owns each key by the first point
+    at or after its hash (wrapping to the smallest). Self-verifiable oracle: MINIMAL DISRUPTION — removing a node
+    moves only that node's keys (every other key keeps its owner), adding a node steals only the new node's keys —
+    plus coverage (every node owns a key) and determinism (a rebuilt ring gives identical owners); the two-nearest
+    stub cannot express any of these. `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
