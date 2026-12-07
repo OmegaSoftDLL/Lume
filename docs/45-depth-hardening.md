@@ -97,7 +97,15 @@ Trap_Ecall_Mret.
     merge. Self-verifiable oracle (exact integer): the fitted block means are non-decreasing (cross-multiplied, no
     division) and the fit preserves the total sum and count; a 3-deep pool ([5,1,1]) exercises the cascade. `test_`
     fails on a stub. Validated on the native Windows port (6/6).
-  - [ ] 3 **Subsea_Catenary_B31G** — real ASME B31G remaining-strength, vs a worked example.
+  - [x] 3 **Subsea_Catenary_B31G** — DONE: real ASME B31G remaining-strength + catenary tension in
+    `compiler/stage1/b31g_catenary.src`. The model (gfx.src) was a toy predicate. The real module computes the B31G
+    RSF in integer fixed-point — the short-defect parabolic form (1−⅔d/t)/(1−(⅔d/t)/M) with the Folias factor
+    M=sqrt(1+0.8A²), A²=0.893²L²/(Dt), via an integer sqrt — plus the steel-catenary-riser top tension
+    T=sqrt(H²+V²). Oracle is structural (no memorized worked-example table — the post-IAPWS-Region-2 discipline): a
+    zero-depth defect leaves full strength (1.000); RSF is monotonically decreasing in both depth and length; RSF
+    stays in (0,1.000]; the safe/unsafe decision flips at the required factor; the catenary tension is exact on a
+    300/400/500 triple and never below the horizontal. `test_` fails on a stub. Validated on the native Windows port
+    (6/6).
   - [x] 6 **Omega_Mesh_Raft** — DONE: real Raft leader election + log replication in
     `compiler/stage1/raft_core.src`. The model (net.src mesh_raft_quorum_ok + mesh_raft_backtrack_index) was two
     isolated predicates. The real module runs the core state machine: election with one vote per term (disjoint
