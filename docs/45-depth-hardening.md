@@ -91,6 +91,12 @@ Trap_Ecall_Mret.
     stale handle to a live slot. Self-verifiable oracle: the safety properties themselves (freed handle invalid,
     reused slot differs by one generation, live handle survives an unrelated free, repair restores validity only when
     live). `test_` fails on a stub. Validated on the native Windows port (5/5).
+  - [x] 15 **Bayesian_SPC_PAVA** — DONE: real pool-adjacent-violators isotonic regression in
+    `compiler/stage1/pava_isotonic.src`. The model (`lchameleon.src` analytics_pava_monotonic_pair_hi) did one pair
+    step only. The real module runs full PAVA over a sequence with a stack of {sum, count} blocks and a cascading
+    merge. Self-verifiable oracle (exact integer): the fitted block means are non-decreasing (cross-multiplied, no
+    division) and the fit preserves the total sum and count; a 3-deep pool ([5,1,1]) exercises the cascade. `test_`
+    fails on a stub. Validated on the native Windows port (6/6).
   - [ ] 3 **Subsea_Catenary_B31G** — real ASME B31G remaining-strength, vs a worked example.
   - [x] 6 **Omega_Mesh_Raft** — DONE: real Raft leader election + log replication in
     `compiler/stage1/raft_core.src`. The model (net.src mesh_raft_quorum_ok + mesh_raft_backtrack_index) was two
