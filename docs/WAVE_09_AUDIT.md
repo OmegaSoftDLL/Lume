@@ -8,6 +8,15 @@
 
 ## 1. Scope of Wave 9 (`v0.3.0-rc.3` @ `288718a`)
 
+> **Honesty note (2026-12-07, docs/45 P1.1).** The `lume awaken` fields below — `sentient_state`,
+> `phi_integrated_information`, `metacognitive_self_model`, `variational_free_energy`, `epistemic_entropy` — are
+> grandiose NAMES for a STATIC CODE-COMPLEXITY ANALYZER (function/law/contract counts and coverage ratios). They do
+> NOT measure machine consciousness, awareness, or sentience, and no `lume certify` obligation claims they do. The
+> `"autonomous_domains_covered":"122/122"` string is a hand-assembled label, not a live measurement. The underlying
+> computations are real (and the 49 sovereign-domain cores were made real in docs/45 P2); only this vocabulary is
+> overclaimed, and it is scheduled to be relabelled to what it measures (see docs/45 P1.1). Read "sentience" here as
+> the module/CLI name, not a claim of a conscious machine.
+
 Wave 9 introduced 11 algorithmic capabilities and 3 orchestration leaps in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L55-L275) and [`compiler/stage1/ltarget.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/ltarget.src#L97-L1010):
 
 1. **`lume morph-ast <src>` (`morph_egraph_saturate`, `morph_ast_json` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L55-L64)):**

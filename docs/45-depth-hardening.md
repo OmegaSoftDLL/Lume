@@ -13,16 +13,31 @@ implementation), with a `test_` that FAILS if the function is reduced to a stub 
 
 ## P1 — Prune or substantiate the overclaim (cheap, highest credibility gain)
 
-- [ ] **P1.1** Sweep the docs and the language skill; downgrade every claim `lume certify` does not back. Named
-  offenders to resolve (each: either prove it, or relabel it "model/demo"): "sovereign sentience", "quantum"
-  (domain 8 Quantum_SurfaceCode is mixed/toy), "1-bit / ternary LLM core" (17 LLM_Router_Bonsai_MoE, 18
-  Liquid_Audio_LFM3, 88 LLM_Core_AdamW_BPE), "self-evolution / hot-evolve / swarm-evolve / evolve" (103
-  Pass_Self_Evolver, 79 Hive_Triad_SelfBuild, 85 LEvolve — 85 is real/CID, keep), "neural-kernel" (55 is real
-  autodiff, keep; check the claim), "reveng" (26 Binary_RevEng is mixed), "singularity" (4 Singularity_OTE).
-- [ ] **P1.2** Put a header on every model-only and mixed source file: `## MODEL — not the real <X>; see docs/45`.
-  Internal honesty first; it makes P2 auditable.
-- [ ] **P1.3** Add a gate that fails if a doc uses a strong verb ("proven", "verified", "self-evolving", "quantum")
-  for a domain whose Natureza is M and that has no backing `test_`/`certify`. This keeps the prune from regressing.
+**Status 2026-12-07: the P2 conversion resolved most of P1.1 by substantiation, and obsoleted P1.2.** Every named
+offender below now has a real, self-verifiable module behind the claim, so the claim is backed rather than pruned:
+"quantum" → `quantum_qec.src` (real stabilizer QEC, domain 8); "1-bit / ternary LLM core" → `llm_router.src`
+(17), `liquid_codec.src` (18), `bpe_adamw.src` (88); "self-evolution / superopt" → `pass_evolver.src` (103, verified
+equivalence), `superopt.src` (25), `krum_consensus.src` (79, real Byzantine aggregation — NOT autonomous AGI);
+"reveng" → `elf_parser.src` (26); "singularity" → `ote_dynamics.src` (4, a 2nd-order dynamical system, not a
+cosmological event). The honest accounting of all 49 is in the P2.2/P2.3 sections above.
+
+- [x] **P1.1 (substantiation)** — done for the technical claims: each links to its real module + stub-failing
+  `test_`. THE ONE REMAINING OVERCLAIM is the CONSCIOUSNESS framing: `lsentience.src` emits JSON fields
+  `sentient_state":"alive"`, `phi_integrated_information`, `metacognitive_self_model`, `variational_free_energy`,
+  `epistemic_entropy`, and a hand-assembled `"autonomous_domains_covered":"122/122"`. These are grandiose NAMES for
+  STATIC CODE-COMPLEXITY METRICS (fn/law/contract counts) and template codegen — no `certify` backs a claim of
+  machine consciousness, awareness, or autonomous self-evolution, and none can. ACTION (battery-gated, engine
+  source + its own `test_` substring checks → must rebuild and pass the frozen-seed battery on the Acer/Mac, so NOT
+  done on this machine): relabel the fields to what they measure (e.g. `phi_integrated_information` →
+  `contract_coverage_score`, `sentient_state` → `analysis_state`, drop `metacognitive_self_model`), and change the
+  CLI help/manual prose from "sentient / conscious / self-evolving" to "static analysis / template synthesis". Until
+  then, docs that present these fields carry an inline honesty note (added to `docs/WAVE_09_AUDIT.md`).
+- [~] **P1.2** — OBSOLETE. It asked for a `## MODEL — not the real X` header on every model-only/mixed file; P2
+  made all 49 real, so there is no model-only file left to label. The per-domain real module + oracle IS the label.
+- [ ] **P1.3** Honesty principle (keep, as a gate when the battery host is available): a doc must not use a strong
+  verb ("proven", "verified", "conscious", "sentient", "self-evolving") for something with no backing
+  `test_`/`certify`. The rule in one line: **a model labelled as a model is fine; a model dressed as the real thing
+  is the defect — and nothing inside Lume may stay a toy.**
 
 ## P2 — Model-only → real computation (the core of the debt)
 
