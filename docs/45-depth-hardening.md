@@ -272,6 +272,14 @@ Trap_Ecall_Mret.
     the slices recompose the VA; a mapped VA translates to its frame+offset; two VAs sharing a path but differing in
     the PT index map to independent frames; same-page addresses differ only by offset; and an unmapped VA or a
     non-present entry at ANY level faults (−1). `test_` fails on a stub. Validated on the native Windows port (7/7).
+  - [x] 18 **Liquid_Audio_LFM3** — DONE: real audio codec (DPCM + ADPCM) in `compiler/stage1/liquid_codec.src`.
+    media.src already had real PCM16/WAV, but the "LiquidCodec" name promised an actual codec (compression) that was
+    absent. The real module adds lossless DPCM (delta coding, exact round-trip, shrinks the value range) and a
+    quantized ADPCM that predicts each sample from the RECONSTRUCTED previous value so the decoder stays in lock-step
+    and the error cannot drift. Self-verifiable oracle: DPCM decode(encode(s))==s exactly; delta coding shrinks the
+    range; ADPCM error is bounded by the step at every sample and does NOT drift — contrasted against a naive
+    predict-from-original codec whose error grows past the bound on the same input; silence round-trips. `test_` fails
+    on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
