@@ -426,6 +426,14 @@ Trap_Ecall_Mret.
     pass never did) and never increases cost; x*8→x<<3 strictly cheaper; identities fold; a compound expression
     optimizes to x<<2 equivalent and cheaper; a non-power-of-two multiply is left intact (no unsound rewrite).
     `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 75 **Sensory_RIFF_Indexer** — DONE: real RIFF/WAVE container chunk indexer in
+    `compiler/stage1/riff_indexer.src`. The RIFF "indexer" never parsed a container. The real module checks the RIFF
+    magic and WAVE form over a byte buffer, walks the chunk list (FourCC id, little-endian u32 size, data, odd-size
+    pad byte), builds an index of {id, offset, size}, and can build a RIFF blob so the parse round-trips.
+    Self-verifiable oracle: a RIFF built from chunks parses back to exactly those chunks (ids/offsets/sizes); lookup
+    by FourCC returns the right chunk and reports an absent one missing; an odd-sized chunk is word-aligned so the
+    whole buffer is consumed (count exact); the declared RIFF size equals buffer length − 8; a non-RIFF buffer is
+    rejected. `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
 
