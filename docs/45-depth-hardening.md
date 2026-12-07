@@ -92,7 +92,14 @@ Trap_Ecall_Mret.
     reused slot differs by one generation, live handle survives an unrelated free, repair restores validity only when
     live). `test_` fails on a stub. Validated on the native Windows port (5/5).
   - [ ] 3 **Subsea_Catenary_B31G** — real ASME B31G remaining-strength, vs a worked example.
-  - [ ] 6 **Omega_Mesh_Raft** — real Raft log/leader election, not a predicate (test: split-vote + recovery).
+  - [x] 6 **Omega_Mesh_Raft** — DONE: real Raft leader election + log replication in
+    `compiler/stage1/raft_core.src`. The model (net.src mesh_raft_quorum_ok + mesh_raft_backtrack_index) was two
+    isolated predicates. The real module runs the core state machine: election with one vote per term (disjoint
+    votes), AppendEntries with nextIndex backtracking until a divergent follower is made consistent, Log Matching,
+    and commit advancement to the highest majority-replicated index. Self-verifiable oracle: Raft's own safety
+    invariants (one leader per term / split vote elects none; follower driven to equal the leader; Log Matching holds
+    and its violation is detected; commit index is the majority one). `test_` fails on a stub. Validated on the
+    native Windows port (8/8).
   - [ ] 34 **Bignum_BMAC** — real big-number MAC/modmul (ties into P3.1 #24 bn_modexp).
   - [x] 97 **Farkas_Dual** — DONE: real Farkas infeasibility certificates in `compiler/stage1/farkas_dual.src`. The
     model (`lsentience.src` lp_farkas_unsat_ok) was a predicate over an already-aggregated coeff diff + dual rhs;
