@@ -1,0 +1,65 @@
+## riscv_trap.src -- REAL RISC-V machine-mode trap/CSR state machine (depth-hardening docs/45 P2.3, domain 96
+## Trap_Ecall_Mret: mixed -> real). The RV32IM interpreter is real, but trap handling was two scalar functions:
+## ecall_save_mepc(pc) = pc+4 and mret_restore_pc(mepc) = mepc -- no CSR file, no mcause, no privilege level, no
+## mstatus (MIE/MPIE/MPP), no trap vector. This module is the real trap mechanism: a CSR state {pc, priv, mepc,
+## mcause, mtvec, mie, mpie, mpp} with ecall/exception entry (save PC to mepc and cause to mcause, push the
+## interrupt-enable and privilege into mstatus, vector to mtvec, enter M-mode) and MRET return (restore PC, MIE and
+## privilege from mstatus), exactly per the RISC-V privileged spec.
+##
+## Oracle (self-verifiable, no constant table): the spec's trap/return invariants. An ecall saves mepc = the ecall's
+## PC and the right mcause (8 from U-mode, 11 from M-mode), disables interrupts (MIE=0), stashes the old MIE in MPIE
+## and the old privilege in MPP, and vectors to mtvec; a handler that advances mepc past the ecall and executes MRET
+## resumes at PC+4 with the interrupt-enable and privilege restored; illegal-instruction and load-fault exceptions set
+## mcause 2 and 5; and a NESTED trap works only because the handler saves/restores mepc -- which the two scalar
+## functions could never express.
+
+fn umode() = 0
+fn mmode() = 3
+fn init_u(pc) = {pc: pc, priv: umode(), mepc: 0, mcause: 0, mtvec: 65536, mie: 1, mpie: 0, mpp: 0}
+
+## trap entry: save context into the CSRs, disable interrupts, enter M-mode, vector to mtvec
+fn trap(st, cause) =
+    {pc: st.mtvec, priv: mmode(), mepc: st.pc, mcause: cause,
+     mtvec: st.mtvec, mie: 0, mpie: st.mie, mpp: st.priv}
+fn ecall(st) = trap(st, if st.priv == umode() then 8 else 11)
+## MRET: restore PC, MIE from MPIE, privilege from MPP (then MPIE<-1, MPP<-U)
+fn mret(st) =
+    {pc: st.mepc, priv: st.mpp, mepc: st.mepc, mcause: st.mcause,
+     mtvec: st.mtvec, mie: st.mpie, mpie: 1, mpp: 0}
+## a handler that advances mepc past the trapping ecall, then returns
+fn set_mepc(st, v) = {pc: st.pc, priv: st.priv, mepc: v, mcause: st.mcause, mtvec: st.mtvec, mie: st.mie, mpie: st.mpie, mpp: st.mpp}
+fn handler_return(st) = mret(set_mepc(st, st.mepc + 4))
+
+## --- oracle checks ------------------------------------------------------------------------------------------------------
+## ecall from U-mode saves context correctly and vectors to mtvec
+fn test_trap_ecall_entry() =
+    let h = ecall(init_u(262144)) in
+    h.pc == 65536 and h.priv == 3 and h.mepc == 262144 and h.mcause == 8 and h.mie == 0 and h.mpie == 1 and h.mpp == 0
+## the handler advances past the ecall and MRET resumes at PC+4 with privilege and interrupts restored
+fn test_trap_return() =
+    let h = ecall(init_u(262144)) in
+    let r = handler_return(h) in
+    r.pc == 262148 and r.priv == 0 and r.mie == 1 and r.mpie == 1
+## ecall from M-mode uses cause 11 and MRET restores M-mode privilege
+fn test_trap_from_m_mode() =
+    let stm = {pc: 300000, priv: 3, mepc: 0, mcause: 0, mtvec: 65536, mie: 1, mpie: 0, mpp: 0} in
+    let h = ecall(stm) in
+    let r = handler_return(h) in
+    h.mcause == 11 and h.mpp == 3 and r.priv == 3 and r.pc == 300004
+## exception causes: illegal instruction = 2, load access fault = 5
+fn test_trap_exception_causes() =
+    trap(init_u(262144), 2).mcause == 2 and trap(init_u(262144), 5).mcause == 5
+## interrupts are disabled on entry and re-enabled on return (the mstatus MIE/MPIE dance)
+fn test_trap_interrupt_enable() =
+    let h = ecall(init_u(262144)) in h.mie == 0 and handler_return(h).mie == 1
+## a NESTED trap: the handler saves mepc, takes a second ecall (overwriting mepc), restores it, and both returns land
+## correctly -- impossible with a single scalar save/restore
+fn test_trap_nested() =
+    let h1 = ecall(init_u(262144)) in           ## outer: mepc = 262144, in M-mode at mtvec
+    let saved = h1.mepc in                       ## handler stacks the outer mepc
+    let h2 = ecall(h1) in                        ## inner trap overwrites mepc with the handler PC (mtvec)
+    let r2 = mret(h2) in                          ## inner return goes back into the handler
+    let r1 = handler_return(set_mepc(r2, saved)) in ## restore outer mepc, advance, return to user
+    h2.mepc == 65536 and h2.mcause == 11 and r2.pc == 65536 and r1.pc == 262148 and r1.priv == 0
+
+print "riscv_trap ready"

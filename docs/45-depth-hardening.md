@@ -387,6 +387,14 @@ Trap_Ecall_Mret.
     valid by distinctness; it respects the givens; an over-constrained puzzle returns no solution; the distinctness
     check rejects the sum-10 non-solution the old test accepted; and corrupting one cell breaks validity. `test_`
     fails on a stub. Validated on the native Windows port (5/5).
+  - [x] 96 **Trap_Ecall_Mret** — DONE: real RISC-V machine-mode trap/CSR state machine in
+    `compiler/stage1/riscv_trap.src`. The RV32IM interpreter was real, but trap handling was two scalar functions
+    (mepc=pc+4, mret=mepc) — no CSR file, mcause, privilege or mstatus. The real module models the CSR state {pc,
+    priv, mepc, mcause, mtvec, mie, mpie, mpp} with ecall/exception entry and MRET return per the privileged spec.
+    Self-verifiable oracle: ecall saves mepc and the right mcause (8 from U, 11 from M), disables interrupts, stashes
+    old MIE/privilege into MPIE/MPP and vectors to mtvec; a handler that advances mepc and MRETs resumes at PC+4 with
+    privilege and interrupts restored; illegal-instruction/load-fault set mcause 2/5; and a nested trap works only
+    because the handler saves/restores mepc. `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
 
