@@ -195,6 +195,15 @@ Trap_Ecall_Mret.
     output (absolute, no "//", "/./", "/../" by search); ".." inverse; root clamp (".." can't escape "/"); and resolve
     semantics (absolute overrides, relative joins, "." is a no-op). `test_` fails on a stub. Validated on the native
     Windows port (6/6).
+  - [x] 101 **OS_FFI_io_uring_Bridge** — DONE: real io_uring SQ/CQ ring buffers in
+    `compiler/stage1/io_uring_ring.src`. The model (`lchameleon.src` io_uring_zero_copy_ring_submit) was a single
+    backpressure predicate, (tail−head)+batch ≤ entries — it never stored or retrieved a ring entry. The real module
+    is a fixed-capacity ring with free-running head/tail counters and modular slot wraparound, a submission queue the
+    app fills, a kernel step that drains the SQ and pushes a completion per request into the completion queue, and
+    the app draining the CQ. Self-verifiable oracle: FIFO end-to-end (completions in submission order, each carrying
+    its request); real transform completion; backpressure (push to a full ring rejected, entries intact — the
+    model's predicate, now over data); wraparound integrity over 20 push/pop on 4 slots; occupancy in [0,cap] draining
+    to empty. `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.

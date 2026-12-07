@@ -1,0 +1,88 @@
+## io_uring_ring.src -- REAL io_uring SQ/CQ ring buffers (depth-hardening docs/45 P2.2, domain 101
+## OS_FFI_io_uring_Bridge: M -> R). The sovereign model (lchameleon.src io_uring_zero_copy_ring_submit) was a single
+## backpressure predicate, (sq_tail - sq_head) + batch <= ring_entries -- it never stored or retrieved a ring entry.
+## This module is the real bridge: a fixed-capacity ring buffer with free-running head/tail counters and modular slot
+## wraparound, a submission queue (SQ) the app fills, a kernel step that drains the SQ and pushes a completion per
+## request into the completion queue (CQ), and the app draining the CQ.
+##
+## Oracle (self-verifiable, no constant table): the ring-buffer invariants io_uring depends on, checked exactly.
+## FIFO end-to-end: requests come back out of the CQ in submission order, each completion carrying its request.
+## BACKPRESSURE: a push into a full ring is rejected and leaves every stored entry intact (the model's predicate, now
+## over a ring that actually holds data). WRAPAROUND: alternating push/pop far past the capacity preserves every value
+## via slot = counter mod cap. OCCUPANCY: tail - head stays in [0, cap] and drains to 0. A lone predicate holds no data.
+
+fn nth(xs, i) = match xs
+    Nil        => 0
+    Cons(x, t) => if i == 0 then x else nth(t, i - 1)
+fn setnth(xs, i, v, j) = match xs
+    Nil        => Nil
+    Cons(x, t) => Cons(if j == i then v else x, setnth(t, i, v, j + 1))
+fn zeros(n) = if n <= 0 then Nil else Cons(0, zeros(n - 1))
+fn reverse_acc(xs, acc) = match xs
+    Nil        => acc
+    Cons(x, t) => reverse_acc(t, Cons(x, acc))
+fn reverse(xs) = reverse_acc(xs, Nil)
+
+## --- ring buffer: {cap, head, tail, slots}; head/tail are free-running, slot index = counter mod cap ------------------
+fn rg_new(cap) = {cap: cap, head: 0, tail: 0, slots: zeros(cap)}
+fn rg_occ(r) = r.tail - r.head
+fn rg_full(r) = if rg_occ(r) >= r.cap then 1 else 0
+fn rg_empty(r) = if rg_occ(r) == 0 then 1 else 0
+fn imod(x, m) = x - x / m * m
+## push: rejected (ok 0, ring unchanged) when full; otherwise store at tail mod cap and advance tail
+fn rg_push(r, x) =
+    if rg_full(r) == 1 then {r: r, ok: 0}
+    else {r: {cap: r.cap, head: r.head, tail: r.tail + 1, slots: setnth(r.slots, imod(r.tail, r.cap), x, 0)}, ok: 1}
+## pop: rejected (ok 0, v -1) when empty; otherwise read at head mod cap and advance head
+fn rg_pop(r) =
+    if rg_empty(r) == 1 then {r: r, v: 0 - 1, ok: 0}
+    else {r: {cap: r.cap, head: r.head + 1, tail: r.tail, slots: r.slots}, v: nth(r.slots, imod(r.head, r.cap)), ok: 1}
+
+## --- SQ/CQ pipeline ---------------------------------------------------------------------------------------------------
+fn sq_submit_all(sq, reqs) = match reqs
+    Nil        => sq
+    Cons(x, t) => sq_submit_all(rg_push(sq, x).r, t)
+## kernel drains the SQ and pushes one completion per request into the CQ (completion = request, preserving order)
+fn krn_step(sq, cq) =
+    if rg_empty(sq) == 1 then {sq: sq, cq: cq}
+    else let p = rg_pop(sq) in krn_step(p.r, rg_push(cq, p.v).r)
+## kernel variant whose completion is a real transform of the request (the "syscall result")
+fn krn_step_tx(sq, cq) =
+    if rg_empty(sq) == 1 then {sq: sq, cq: cq}
+    else let p = rg_pop(sq) in krn_step_tx(p.r, rg_push(cq, p.v + 100).r)
+fn cq_drain(cq, acc) =
+    if rg_empty(cq) == 1 then reverse(acc)
+    else let p = rg_pop(cq) in cq_drain(p.r, Cons(p.v, acc))
+## end-to-end: submit reqs to a fresh SQ (cap), kernel into a fresh CQ, drain the CQ
+fn roundtrip(reqs, cap) = cq_drain(krn_step(sq_submit_all(rg_new(cap), reqs), rg_new(cap)).cq, Nil)
+fn roundtrip_tx(reqs, cap) = cq_drain(krn_step_tx(sq_submit_all(rg_new(cap), reqs), rg_new(cap)).cq, Nil)
+
+## alternating push/pop n times on a cap-sized ring: every value must survive the modular wraparound
+fn pingpong(r, i, n) =
+    if i >= n then 1
+    else let pr = rg_push(r, i * 7) in
+         let po = rg_pop(pr.r) in
+         if po.v == i * 7 then pingpong(po.r, i + 1, n) else 0
+
+## --- oracle checks ----------------------------------------------------------------------------------------------------
+## FIFO end-to-end: completions emerge in submission order, each carrying its request
+fn test_iou_fifo_order() = roundtrip([11, 22, 33, 44, 55], 8) == [11, 22, 33, 44, 55]
+## the kernel actually processed each request (completion = request + 100), still in order
+fn test_iou_transform() = roundtrip_tx([1, 2, 3], 8) == [101, 102, 103]
+## backpressure: a push into a full ring is rejected and leaves the stored entries intact
+fn test_iou_backpressure() =
+    let r0 = sq_submit_all(rg_new(4), [1, 2, 3, 4]) in
+    let pr = rg_push(r0, 99) in
+    pr.ok == 0 and rg_occ(pr.r) == 4 and nth(pr.r.slots, 0) == 1 and nth(pr.r.slots, 3) == 4
+## wraparound integrity: 20 alternating push/pop on a 4-slot ring (counters run far past cap)
+fn test_iou_wraparound() = pingpong(rg_new(4), 0, 20) == 1
+## occupancy stays in [0, cap] and the ring drains back to empty (head == tail)
+fn test_iou_occupancy_drains() =
+    let sq = sq_submit_all(rg_new(8), [5, 6, 7]) in
+    let after = krn_step(sq, rg_new(8)) in
+    rg_occ(after.sq) == 0 and after.sq.head == after.sq.tail and rg_occ(after.cq) == 3
+## a pop from an empty ring is rejected, not a phantom entry
+fn test_iou_empty_pop() =
+    let p = rg_pop(rg_new(4)) in p.ok == 0 and p.v == (0 - 1)
+
+print "io_uring_ring ready"
