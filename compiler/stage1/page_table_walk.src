@@ -1,0 +1,72 @@
+## page_table_walk.src -- REAL x86-64 4-level page-table walk (depth-hardening docs/45 P2.2, domain 1
+## Ring0_CR3_PageTable: M -> R). The sovereign model (lsentience.src ring0_cr3_pml4_index / ring0_align_page_4k) only
+## extracted ONE index slice of a virtual address ((va / 2^39) % 512) and did a 4K align -- no walk, no translation.
+## This module is the real Ring-0 MMU walk: a virtual address is split into its PML4/PDPT/PD/PT indices and page
+## offset, and the walk starts at CR3 and follows present entries through all four levels to the physical frame, giving
+## the physical address frame*4096 + offset; a non-present entry at any level faults.
+##
+## Oracle (self-verifiable, no constant table): the walk is correct iff it inverts the mapping that was installed. The
+## index/offset slices recompose the original virtual address exactly; a mapped VA translates to the frame it was
+## mapped to plus its offset; two VAs sharing a path but differing in the PT index translate to independent frames;
+## two addresses in the same page differ only by their offset; and an unmapped VA, or one whose entry at ANY level is
+## not present, faults (-1). Extracting a single index can do none of this.
+
+## --- virtual-address decomposition (48-bit canonical form) --------------------------------------------------------------
+fn p39() = 549755813888
+fn p30() = 1073741824
+fn p21() = 2097152
+fn p12() = 4096
+fn mk_va(i4, i3, i2, i1, off) = i4 * p39() + i3 * p30() + i2 * p21() + i1 * p12() + off
+fn va_split(va) = {i4: va / p39() % 512, i3: va / p30() % 512, i2: va / p21() % 512, i1: va / p12() % 512, off: va % 4096}
+
+## --- the page-table store: tables keyed by id, each a sparse list of {idx, present, tgt} entries ------------------------
+fn find_table(tables, tid) = match tables
+    Nil        => {tid: tid, slots: Nil}
+    Cons(t, r) => if t.tid == tid then t else find_table(r, tid)
+fn find_slot(slots, idx) = match slots
+    Nil        => {idx: idx, present: 0, tgt: 0}
+    Cons(e, r) => if e.idx == idx then e else find_slot(r, idx)
+fn step(tables, tid, idx) = find_slot(find_table(tables, tid).slots, idx)
+
+## --- the 4-level walk: CR3 -> PML4 -> PDPT -> PD -> PT -> frame; any non-present entry faults (-1) -----------------------
+fn translate(tables, cr3, va) =
+    let s = va_split(va) in
+    let e4 = step(tables, cr3, s.i4) in
+    if e4.present == 0 then 0 - 1
+    else let e3 = step(tables, e4.tgt, s.i3) in
+    if e3.present == 0 then 0 - 1
+    else let e2 = step(tables, e3.tgt, s.i2) in
+    if e2.present == 0 then 0 - 1
+    else let e1 = step(tables, e2.tgt, s.i1) in
+    if e1.present == 0 then 0 - 1
+    else e1.tgt * 4096 + s.off
+
+## --- fixture: PML4(0) -> PDPT(10) -> PD(20) -> PT(30) with two leaf frames -----------------------------------------------
+fn tables() = [
+    {tid: 0, slots: [{idx: 1, present: 1, tgt: 10}]},
+    {tid: 10, slots: [{idx: 2, present: 1, tgt: 20}]},
+    {tid: 20, slots: [{idx: 3, present: 1, tgt: 30}]},
+    {tid: 30, slots: [{idx: 4, present: 1, tgt: 1365}, {idx: 7, present: 1, tgt: 2457}]}]
+fn xlate(va) = translate(tables(), 0, va)
+
+## --- oracle checks ------------------------------------------------------------------------------------------------------
+## the index/offset slices recompose the original virtual address
+fn test_pt_split_recomposes() =
+    let s = va_split(mk_va(1, 2, 3, 4, 291)) in
+    s.i4 == 1 and s.i3 == 2 and s.i2 == 3 and s.i1 == 4 and s.off == 291
+## a mapped VA translates to its frame*4096 + offset
+fn test_pt_translate_mapped() = xlate(mk_va(1, 2, 3, 4, 291)) == 1365 * 4096 + 291
+## a second VA sharing the path but with a different PT index maps to an independent frame
+fn test_pt_independent_frames() =
+    xlate(mk_va(1, 2, 3, 7, 69)) == 2457 * 4096 + 69 and xlate(mk_va(1, 2, 3, 4, 0)) == 1365 * 4096
+## two addresses in the same page differ only by their offset (same frame)
+fn test_pt_same_page_offset() =
+    xlate(mk_va(1, 2, 3, 4, 391)) - xlate(mk_va(1, 2, 3, 4, 291)) == 100
+## an unmapped top-level index faults
+fn test_pt_unmapped_faults() = xlate(mk_va(5, 0, 0, 0, 0)) == (0 - 1)
+## a non-present entry at the leaf (PT) level faults
+fn test_pt_leaf_fault() = xlate(mk_va(1, 2, 3, 9, 0)) == (0 - 1)
+## a non-present entry at a middle level (PDPT) faults the whole subtree
+fn test_pt_mid_level_fault() = xlate(mk_va(1, 8, 0, 0, 0)) == (0 - 1)
+
+print "page_table_walk ready"

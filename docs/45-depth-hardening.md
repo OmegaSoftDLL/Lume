@@ -264,6 +264,14 @@ Trap_Ecall_Mret.
     equivalent and not larger. Self-verifiable oracle: meaning preserved over several environments; a pure-constant
     expression folds to one literal; identities collapse; node count never grows; the pass promotes exactly when
     equivalent-and-not-larger. `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 1 **Ring0_CR3_PageTable** — DONE: real x86-64 4-level page-table walk in
+    `compiler/stage1/page_table_walk.src`. The model (`lsentience.src` ring0_cr3_pml4_index / ring0_align_page_4k)
+    only extracted one index slice of a virtual address and did a 4K align — no walk, no translation. The real module
+    splits a VA into PML4/PDPT/PD/PT indices + offset and walks from CR3 through all four levels following present
+    entries to the physical frame (frame*4096 + offset), faulting on any non-present entry. Self-verifiable oracle:
+    the slices recompose the VA; a mapped VA translates to its frame+offset; two VAs sharing a path but differing in
+    the PT index map to independent frames; same-page addresses differ only by offset; and an unmapped VA or a
+    non-present entry at ANY level faults (−1). `test_` fails on a stub. Validated on the native Windows port (7/7).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
