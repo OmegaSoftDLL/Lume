@@ -280,6 +280,15 @@ Trap_Ecall_Mret.
     range; ADPCM error is bounded by the step at every sample and does NOT drift — contrasted against a naive
     predict-from-original codec whose error grows past the bound on the same input; silence round-trips. `test_` fails
     on a stub. Validated on the native Windows port (6/6).
+  - [x] 17 **LLM_Router_Bonsai_MoE** — DONE: real quota-aware multi-provider router + top-2 MoE gating in
+    `compiler/stage1/llm_router.src`. The model (`lume_llm_core.src` llm_select_tier) was a 3-way tier predicate —
+    no multi-provider cost/quota selection, no MoE top-k routing, no failover. The real module picks the cheapest
+    provider that is healthy AND has quota (skipping unhealthy or exhausted ones), deducts the served tokens, and a
+    MoE gate routes each token to its top-2 scoring experts. Self-verifiable oracle: the minimum-cost feasible
+    provider is chosen (an unhealthy cheaper one and a quota-short one are skipped); an over-quota request fails
+    (−1); quota decreases exactly by the served amount; the MoE gate selects exactly the two highest-scoring experts
+    (each selected score ≥ every non-selected one). `test_` fails on a stub. Validated on the native Windows port
+    (7/7).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
