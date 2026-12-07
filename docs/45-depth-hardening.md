@@ -78,6 +78,19 @@ Trap_Ecall_Mret.
     { x<<s : x in [lo,hi] } has exact bounds [lo<<s, hi<<s] and is monotonic, using the real bit_shl/bit_shr
     builtins. Self-verifiable oracle: brute force over the whole interval confirms containment, monotonicity, and
     that the builtins equal x*2^s / floor(x/2^s) exactly. `test_` fails on a stub. Validated on the native port (6/6).
+  - [x] 9 **OpenTPU_Systolic** — DONE: real systolic matrix-multiply unit in `compiler/stage1/opentpu_mxu.src`.
+    The model (`lume_opentpu_engine.src` otpu_exec_mm_systolic_4x4) computed a bogus "energy" scalar with w0+1/w0+2
+    offsets, never a matrix product. The real module computes C = A·B with a weight-stationary dataflow plus the
+    column replay tiling the engine only counted. Self-verifiable oracle: an independent naive triple-loop matmul;
+    systolic == naive on square and non-square products, each replay tile matches the full product, replay passes =
+    ceil(N/mcols). `test_` fails on a stub. Validated on the native Windows port (5/5).
+  - [x] 99 **FFI_Callback_Epoch** — DONE: real arena epoch guard in `compiler/stage1/ffi_epoch_guard.src`. The model
+    (`lsentience.src` lp_ffi_epoch_ok) only compared two epoch numbers. The real module is the generation-counter
+    mechanism: per-slot gen + live flag, allocation stamps {slot, gen}, free bumps gen and clears live, a handle is
+    valid only if live AND generation-matching — catching use-after-free and ABA — with fuzzy repair that re-syncs a
+    stale handle to a live slot. Self-verifiable oracle: the safety properties themselves (freed handle invalid,
+    reused slot differs by one generation, live handle survives an unrelated free, repair restores validity only when
+    live). `test_` fails on a stub. Validated on the native Windows port (5/5).
   - [ ] 3 **Subsea_Catenary_B31G** — real ASME B31G remaining-strength, vs a worked example.
   - [ ] 6 **Omega_Mesh_Raft** — real Raft log/leader election, not a predicate (test: split-vote + recovery).
   - [ ] 34 **Bignum_BMAC** — real big-number MAC/modmul (ties into P3.1 #24 bn_modexp).

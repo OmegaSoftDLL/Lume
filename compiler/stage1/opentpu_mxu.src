@@ -1,0 +1,55 @@
+## opentpu_mxu.src -- REAL systolic matrix-multiply unit for the OpenTPU engine (depth-hardening docs/45 P2.2,
+## domain 9 OpenTPU_Systolic: M -> R). The sovereign model (lume_opentpu_engine.src otpu_exec_mm_systolic_4x4)
+## computed a bogus "energy" scalar with w0+1 / w0+2 offsets -- it never formed a matrix product. This module computes
+## the actual product C = A . B with a weight-stationary dataflow (stationary weights W[k][n], streaming activations
+## A[i][k], a partial sum accumulated down each column), and supports the stationary-row/column replay tiling that the
+## engine only ever counted.
+##
+## Oracle (self-verifiable, no constant table): a second, independent naive triple-loop matmul. The systolic result
+## must equal it element-for-element on square and non-square matrices, each replay column-tile must match the
+## corresponding slice of the full product, and the replay-pass count must be ceil(N / mcols). A stub cannot produce
+## the full product matrix.
+
+fn vat(a, i) = match a
+    Nil        => 0
+    Cons(x, xs) => if i == 0 then x else vat(xs, i - 1)
+fn mat_get(m, ncols, i, j) = vat(m, i * ncols + j)
+
+## --- naive oracle: C[i][n] = sum_k A[i][k] B[k][n] (recursive sum) ------------------------------------------------
+fn mm_dot(a, b, k, nn, i, n, kk) = if kk >= k then 0 else mat_get(a, k, i, kk) * mat_get(b, nn, kk, n) + mm_dot(a, b, k, nn, i, n, kk + 1)
+fn mm_naive_build(a, b, k, nn, idx, total) = if idx >= total then Nil else Cons(mm_dot(a, b, k, nn, idx / nn, idx - idx / nn * nn, 0), mm_naive_build(a, b, k, nn, idx + 1, total))
+fn matmul_naive(a, b, m, k, nn) = mm_naive_build(a, b, k, nn, 0, m * nn)
+
+## --- weight-stationary systolic MXU (accumulate forward, independent evaluation order from the oracle) ------------
+fn pe_col(a, b, k, nn, i, n, kk, acc) = if kk >= k then acc else pe_col(a, b, k, nn, i, n, kk + 1, acc + mat_get(a, k, i, kk) * mat_get(b, nn, kk, n))
+fn systolic_build(a, b, k, nn, idx, total) = if idx >= total then Nil else Cons(pe_col(a, b, k, nn, idx / nn, idx - idx / nn * nn, 0, 0), systolic_build(a, b, k, nn, idx + 1, total))
+fn matmul_systolic(a, b, m, k, nn) = systolic_build(a, b, k, nn, 0, m * nn)
+
+## --- replay tiling: compute an m x w block that is columns [c0, c0+w) of the product ------------------------------
+fn tile_build(a, b, k, nn, c0, w, idx, total) = if idx >= total then Nil else Cons(pe_col(a, b, k, nn, idx / w, c0 + (idx - idx / w * w), 0, 0), tile_build(a, b, k, nn, c0, w, idx + 1, total))
+fn matmul_tile(a, b, m, k, nn, c0, w) = tile_build(a, b, k, nn, c0, w, 0, m * w)
+## number of stationary-column replay passes for N output columns on an mcols-wide array
+fn replay_passes(n, mcols) = (n + mcols - 1) / mcols
+
+## every entry of a replay tile matches the matching column of the full product
+fn tile_matches(tile, w, full, nn, c0, idx, total) =
+    if idx >= total then 1
+    else let r = idx / w in let j = idx - r * w in if vat(tile, idx) == vat(full, r * nn + c0 + j) then tile_matches(tile, w, full, nn, c0, idx + 1, total) else 0
+
+## --- test matrices and oracle checks -------------------------------------------------------------------------------
+fn ma() = [1, 2, 3, 4, 5, 6]            ## 2x3
+fn mb() = [7, 8, 9, 10, 11, 12]         ## 3x2
+fn m4a() = [1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4]                   ## diag(1,2,3,4)
+fn m4b() = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]           ## 4x4
+
+## systolic == naive on a non-square product, and the product is the arithmetically correct 2x2
+fn test_systolic_eq_naive_2x3() = matmul_systolic(ma(), mb(), 2, 3, 2) == matmul_naive(ma(), mb(), 2, 3, 2)
+fn test_systolic_values_2x3() = matmul_systolic(ma(), mb(), 2, 3, 2) == [58, 64, 139, 154]
+## systolic == naive on a 4x4 product (diag scaling of B's rows)
+fn test_systolic_eq_naive_4x4() = matmul_systolic(m4a(), m4b(), 4, 4, 4) == matmul_naive(m4a(), m4b(), 4, 4, 4)
+## a replay column-tile reproduces the matching slice of the full product
+fn test_replay_tile_matches() = let full = matmul_naive(ma(), mb(), 2, 3, 2) in let tile = matmul_tile(ma(), mb(), 2, 3, 2, 1, 1) in tile_matches(tile, 1, full, 2, 1, 0, 2) == 1
+## replay-pass count is ceil(N / mcols)
+fn test_replay_passes_count() = replay_passes(8, 4) == 2 and replay_passes(9, 4) == 3
+
+print "opentpu_mxu ready"
