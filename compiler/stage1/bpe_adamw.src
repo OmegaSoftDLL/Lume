@@ -1,0 +1,99 @@
+## bpe_adamw.src -- REAL byte-pair-encoding tokenizer + AdamW convergence (depth-hardening docs/45 P2.3, domain 88
+## LLM_Core_AdamW_BPE: mixed -> real). The AdamW loop is a real single-weight regression, but the BPE was fabricated:
+## llm_bpe_train_and_encode invented vocab_size = 256 + substring counts and token_count = raw - pairs, with no actual
+## merges, no encoding and no decode. This module is the real BPE: it trains merges by repeatedly finding the most
+## frequent adjacent pair and merging it into a new token id, encodes the sequence, and DECODES tokens back to the
+## original bytes; it also runs AdamW on a convex objective and checks it converges.
+##
+## Oracle (self-verifiable, no constant table): BPE is LOSSLESS -- decoding the encoded sequence reproduces the
+## original bytes exactly; it COMPRESSES a repetitive input (fewer tokens than bytes); and the first learned merge is
+## the genuinely most-frequent adjacent pair. AdamW DRIVES THE LOSS DOWN -- the final loss is far below the initial and
+## near zero, and the weight converges to the target. A fabricated token count can demonstrate none of this.
+
+fn nth(xs, i) = match xs
+    Nil        => 0
+    Cons(x, t) => if i == 0 then x else nth(t, i - 1)
+fn len(xs) = match xs
+    Nil        => 0
+    Cons(x, t) => 1 + len(t)
+fn rev_acc(xs, a) = match xs
+    Nil        => a
+    Cons(x, t) => rev_acc(t, Cons(x, a))
+fn reverse(xs) = rev_acc(xs, Nil)
+fn append(a, b) = match a
+    Nil        => b
+    Cons(x, t) => Cons(x, append(t, b))
+fn iabs(x) = if x < 0 then 0 - x else x
+
+## --- BPE: count adjacent pairs, find the most frequent, merge, repeat ---------------------------------------------------
+fn count_pair(seq, pa, pb) = match seq
+    Nil        => 0
+    Cons(x, t) => match t
+        Nil        => 0
+        Cons(y, r) => (if x == pa and y == pb then 1 else 0) + count_pair(t, pa, pb)
+fn best_pair_go(seq, orig, best) = match seq
+    Nil        => best
+    Cons(x, t) => match t
+        Nil        => best
+        Cons(y, r) =>
+            let c = count_pair(orig, x, y) in
+            best_pair_go(t, orig, if c > best.c then {a: x, b: y, c: c} else best)
+fn best_pair(seq) = best_pair_go(seq, seq, {a: 0 - 1, b: 0 - 1, c: 0})
+## replace every occurrence of the adjacent pair (pa,pb) with the new token id
+fn merge_seq(seq, pa, pb, nid) = match seq
+    Nil        => Nil
+    Cons(x, t) => match t
+        Nil        => Cons(x, Nil)
+        Cons(y, r) => if x == pa and y == pb then Cons(nid, merge_seq(r, pa, pb, nid)) else Cons(x, merge_seq(t, pa, pb, nid))
+## train up to k merges (stop when no pair repeats); returns the encoded seq and the merge table
+fn train(seq, nid, k, table) =
+    if k <= 0 then {seq: seq, table: reverse(table)}
+    else let bp = best_pair(seq) in
+        if bp.c < 2 then {seq: seq, table: reverse(table)}
+        else train(merge_seq(seq, bp.a, bp.b, nid), nid + 1, k - 1, Cons({a: bp.a, b: bp.b, id: nid}, table))
+## decode: expand each token back to the original bytes via the merge table
+fn find_merge(table, id) = match table
+    Nil        => {a: 0 - 1, b: 0 - 1, id: id}
+    Cons(m, t) => if m.id == id then m else find_merge(t, id)
+fn decode_tok(table, tok) =
+    if tok < 256 then Cons(tok, Nil)
+    else let m = find_merge(table, tok) in append(decode_tok(table, m.a), decode_tok(table, m.b))
+fn decode(table, seq) = match seq
+    Nil        => Nil
+    Cons(x, t) => append(decode_tok(table, x), decode(table, t))
+
+## --- AdamW on the convex objective f(w) = (w - target)^2 (gradient 2(w-target)), scaled ---------------------------------
+fn isqrt_bs(n, lo, hi) = if lo >= hi then lo else let mid = (lo + hi + 1) / 2 in if mid * mid <= n then isqrt_bs(n, mid, hi) else isqrt_bs(n, lo, mid - 1)
+fn isqrt(n) = if n <= 0 then 1 else isqrt_bs(n, 0, n)
+fn adamw_loop(w, m, v, target, lr, step, maxstep) =
+    if step >= maxstep then w
+    else let grad = 2 * (w - target) in
+        let m2 = (9 * m + grad) / 10 in
+        let v2 = (9 * v + grad * grad / 100) / 10 + 1 in
+        adamw_loop(w - lr * m2 / isqrt(v2), m2, v2, target, lr, step + 1, maxstep)
+fn adamw_final(target, steps) = adamw_loop(0, 0, 1, target, 60, 0, steps)
+
+## --- fixtures -----------------------------------------------------------------------------------------------------------
+## "abababab" as bytes: the pair (97,98) repeats; BPE should merge it (and the merged token) down
+fn corpus() = [97, 98, 97, 98, 97, 98, 97, 98]
+
+## --- oracle checks ------------------------------------------------------------------------------------------------------
+## BPE is lossless: decoding the trained encoding reproduces the original bytes
+fn test_bpe_lossless() =
+    let t = train(corpus(), 256, 5, Nil) in decode(t.table, t.seq) == corpus()
+## BPE compresses a repetitive input to fewer tokens than bytes
+fn test_bpe_compresses() =
+    let t = train(corpus(), 256, 5, Nil) in len(t.seq) < len(corpus())
+## the first learned merge is the genuinely most-frequent adjacent pair (97,98), seen 4 times
+fn test_bpe_best_pair() =
+    let bp = best_pair(corpus()) in bp.a == 97 and bp.b == 98 and bp.c == 4
+## AdamW drives the loss far down: the final loss is a small fraction of the initial
+fn test_adamw_converges() =
+    let target = 1000 in
+    let w = adamw_final(target, 60) in
+    iabs(w - target) < iabs(0 - target) / 10 and iabs(w - target) <= 60
+## AdamW converges to a different target too (not hardcoded to one point)
+fn test_adamw_other_target() =
+    let w = adamw_final(2500, 80) in iabs(w - 2500) <= 60
+
+print "bpe_adamw ready"

@@ -395,6 +395,13 @@ Trap_Ecall_Mret.
     old MIE/privilege into MPIE/MPP and vectors to mtvec; a handler that advances mepc and MRETs resumes at PC+4 with
     privilege and interrupts restored; illegal-instruction/load-fault set mcause 2/5; and a nested trap works only
     because the handler saves/restores mepc. `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 88 **LLM_Core_AdamW_BPE** — DONE: real BPE tokenizer + AdamW convergence in `compiler/stage1/bpe_adamw.src`.
+    The AdamW loop was a real regression, but the BPE was fabricated (invented vocab/token counts, no merges, no
+    encode, no decode). The real module trains merges by repeatedly merging the most frequent adjacent pair, encodes,
+    and decodes tokens back to the original bytes; AdamW runs on a convex objective. Self-verifiable oracle: BPE is
+    lossless (decode(encode)==original); it compresses a repetitive input; the first merge is the genuinely most
+    frequent pair; and AdamW drives the loss far below the initial toward zero and converges to the target (for more
+    than one target). `test_` fails on a stub. Validated on the native Windows port (5/5).
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
 
