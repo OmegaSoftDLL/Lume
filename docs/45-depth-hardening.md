@@ -186,6 +186,15 @@ Trap_Ecall_Mret.
     the stored value; orthogonal keys don't interfere; an unwritten key reads zero; and re-writing an existing key
     corrects the memory to the new value (the actual delta) while every other key stays intact. `test_` fails on a
     stub. Validated on the native Windows port (6/6).
+  - [x] 86 **LumeOS_VFS_Shell** — DONE: real VFS path resolver/canonicalizer in
+    `compiler/stage1/vfs_path_resolve.src`. The model (`los.src` vfs_find_dentry / vfs_fstype_for_path) matched paths
+    by exact string equality — no resolution of ".", "..", repeated/trailing slashes, or relative-against-base joins,
+    which is a dentry resolver's whole job. The real module splits on "/", folds components through a stack ("."
+    dropped, ".." pops but never past root, names pushed), renders a canonical absolute path, and resolves relative
+    vs absolute paths against a base. Self-verifiable oracle: idempotence canon(canon(p))==canon(p); well-formed
+    output (absolute, no "//", "/./", "/../" by search); ".." inverse; root clamp (".." can't escape "/"); and resolve
+    semantics (absolute overrides, relative joins, "." is a no-op). `test_` fails on a stub. Validated on the native
+    Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
