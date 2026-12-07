@@ -238,6 +238,15 @@ Trap_Ecall_Mret.
     normal trace is accepted in strictly increasing order; EVENT increases stNum and zeroes sqNum, RETRANSMIT keeps
     stNum and increments sqNum; replays, duplicates and out-of-order sqNum are rejected; and a frame past its TTL is
     flagged stale. `test_` fails on a stub. Validated on the native Windows port (7/7).
+  - [x] 27 **ZeroBreach_Forensics** — DONE: real forensic IOC scanner + STIX verifier in
+    `compiler/stage1/ioc_scanner.src`. The model (examples/apps/zero_breach_forensics/main.src) took IOC counts as
+    scalar inputs plus a verdict predicate and a validity-window check — it never scanned anything. The real module
+    searches a set of IOC patterns against a forensic corpus (counting every occurrence and its position), matches
+    STIX indicators only in-window and not withdrawn, and derives the verdict from the real scan. Self-verifiable
+    oracle: a compromised corpus yields exactly the planted distinct hits and a compromised verdict; clean and
+    near-miss (truncated) corpora yield zero (no false positives); repeated occurrences counted exactly; first
+    position correct; STIX active only in-window/present/not-withdrawn; evidence weight monotone. `test_` fails on a
+    stub. Validated on the native Windows port (7/7).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
