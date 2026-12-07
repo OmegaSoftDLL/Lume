@@ -418,6 +418,14 @@ Trap_Ecall_Mret.
     distinct flips give distinct syndromes (localization); a distance-5 code corrects any 2 errors while 3 errors are
     honestly uncorrectable; and the correctable count equals (d−1)/2. `test_` fails on a stub. Validated on the
     native Windows port (6/6).
+  - [x] 25 **WCET_Superopt_EGraph** — DONE: real WCET superoptimizer with verified equivalence in
+    `compiler/stage1/superopt.src`. The "e-graph" pass was raw text replacement on source (no IR, no equivalence
+    check, would corrupt string literals). The real module superoptimizes an expression IR over one variable:
+    strength-reduction rewrites (x*1→x, x+0→x, x+x→x<<1, x*2^k→x<<k) with a WCET cycle cost model (multiply dearer
+    than add/shift). Self-verifiable oracle: every rewrite PRESERVES VALUE over a set of inputs (the check the text
+    pass never did) and never increases cost; x*8→x<<3 strictly cheaper; identities fold; a compound expression
+    optimizes to x<<2 equivalent and cheaper; a non-power-of-two multiply is left intact (no unsound rewrite).
+    `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
 
