@@ -297,6 +297,14 @@ Trap_Ecall_Mret.
     explicit term sum and generalizes the 2-tap model on length-2; each VMAT row equals its row·x scaled; the
     rounding shift returns nearest(v/2^shift) (round-up/down/half locked); INT8 quantize→dequantize stays within half
     a scale; clamp into [−127,127]. `test_` fails on a stub. Validated on the native Windows port (7/7).
+  - [x] 0 **EGM_Elephant_Goldfish** — DONE: real two-tier memory in `compiler/stage1/egm_memory.src`. The model
+    (`lume_egm_engine.src` egm_context_isolation_guard / egm_comprehension_paraphrase_score) was review-methodology
+    predicates — nothing about the memory the name describes. The real module is the metaphor made real: a GOLDFISH
+    short-term store that is capacity-bounded and evicts its least-recently-used entry, and an ELEPHANT long-term
+    store that never forgets; an entry accessed enough times is promoted to long-term. Self-verifiable oracle: the
+    short-term store never exceeds capacity; the least-recently-used entry is evicted (a recently-accessed one
+    survives in its place); a promoted entry is recalled forever even after flooding; a non-promoted evicted entry is
+    genuinely forgotten. `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
