@@ -230,6 +230,14 @@ Trap_Ecall_Mret.
     OT internal connectivity; IT reaches OT only through the DMZ (removing the DMZ node makes enterprise reach no OT
     zone — a mandatory cut vertex, the actual 62443 requirement); reachability symmetric and transitive; a direct
     enterprise→operations jump denied. `test_` fails on a stub. Validated on the native Windows port (7/7).
+  - [x] 16 **NetSentinel_GOOSE** — DONE: real IEC 61850 GOOSE stNum/sqNum state machine in
+    `compiler/stage1/goose_stnum.src`. The model (`net.src` netsentinel_fw_policy_audit_ok / broadcast_storm_code) was
+    firewall and broadcast-storm predicates — nothing about GOOSE. The real module is the publisher/subscriber
+    protocol: a data-change EVENT bumps stNum and resets sqNum to 0, a RETRANSMIT keeps stNum and bumps sqNum, and a
+    subscriber accepts a frame only if strictly newer in (stNum,sqNum) lexicographic order. Self-verifiable oracle: a
+    normal trace is accepted in strictly increasing order; EVENT increases stNum and zeroes sqNum, RETRANSMIT keeps
+    stNum and increments sqNum; replays, duplicates and out-of-order sqNum are rejected; and a frame past its TTL is
+    flagged stale. `test_` fails on a stub. Validated on the native Windows port (7/7).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
