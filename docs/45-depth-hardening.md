@@ -305,6 +305,15 @@ Trap_Ecall_Mret.
     short-term store never exceeds capacity; the least-recently-used entry is evicted (a recently-accessed one
     survives in its place); a promoted entry is recalled forever even after flooding; a non-promoted evicted entry is
     genuinely forgotten. `test_` fails on a stub. Validated on the native Windows port (6/6).
+  - [x] 79 **Hive_Triad_SelfBuild** — DONE: real Krum Byzantine-resilient aggregation in
+    `compiler/stage1/krum_consensus.src`. The model (`lsentience.src` hive_krum_consensus) took three honest
+    gradients and one Byzantine, averaged the three and hand-flagged the outlier — a 4-input toy. The real module is
+    the Krum rule from Byzantine-resilient federated learning: over N gradient vectors with up to f adversarial,
+    each vector's score is the sum of squared distances to its N−f−2 nearest neighbours, and Krum selects the
+    smallest score. Self-verifiable oracle: a far Byzantine outlier is never selected and carries the largest score;
+    the selected index is honest; the choice is robust when the outlier moves farther; and where a naive mean is
+    poisoned (coord ~208) the Krum pick stays in the honest cluster (≤11). `test_` fails on a stub. Validated on the
+    native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
