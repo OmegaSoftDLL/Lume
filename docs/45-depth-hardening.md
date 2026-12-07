@@ -402,6 +402,14 @@ Trap_Ecall_Mret.
     lossless (decode(encode)==original); it compresses a repetitive input; the first merge is the genuinely most
     frequent pair; and AdamW drives the loss far below the initial toward zero and converges to the target (for more
     than one target). `test_` fails on a stub. Validated on the native Windows port (5/5).
+  - [x] 26 **Binary_RevEng_ELF_PE** — DONE: real ELF/PE header parser in `compiler/stage1/elf_parser.src`. The
+    reversa parser read bytes from a host FILE (not validatable offline) and the SSA/decompile claim was unbacked.
+    The real module decodes little-endian 16/32-bit fields from an in-memory byte buffer, detects the format from its
+    magic, parses the ELF64 and PE (MZ + e_lfanew) headers, and can build a header blob from fields and parse it
+    back. Self-verifiable oracle: little-endian decode is correct (read(write(v))==v, low byte first); an ELF header
+    built from fields parses back to exactly those fields; a PE header reached via e_lfanew recovers machine/entry;
+    the magic classifier distinguishes ELF/PE/WASM/unknown; a buffer with no magic is unknown. `test_` fails on a
+    stub. Validated on the native Windows port (6/6).
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
 
