@@ -370,6 +370,15 @@ Trap_Ecall_Mret.
     or a tampered sibling fails; changing or swapping any leaf changes the root; and the AMM constant-product
     invariant (k non-decreasing under a fee swap, reserves move correctly) holds. `test_` fails on a stub. Validated
     on the native Windows port (6/6).
+  - [x] 73 **DNA_ECC_Cosmic_TMR** — DONE: real single-error-correcting code (Hamming 7,4) + TMR in
+    `compiler/stage1/dna_ecc_tmr.src`. The DNA quaternary round-trip was already real, but the "ECC" was absent —
+    the only redundancy was a 3-way majority that works only for exactly-equal lanes; no code that repairs a
+    corrupted symbol. The real module encodes 4 data bits into a 7-bit Hamming codeword, and the syndrome names the
+    exact flipped bit to correct. Self-verifiable oracle (exhaustive): a clean codeword has syndrome 0 and decodes to
+    the original; flipping ANY of the 7 bits is corrected (syndrome = position, data recovered) for every position
+    and for multiple words; a double-bit error is honestly NOT corrected (the Hamming limit); and the TMR voter
+    recovers the nominal under any single faulty lane. `test_` fails on a stub. Validated on the native Windows port
+    (5/5).
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
 
