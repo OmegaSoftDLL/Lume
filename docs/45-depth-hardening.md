@@ -346,6 +346,21 @@ Trap_Ecall_Mret.
     and the DLS point — a singular inconsistent system with λ=0 stays stuck at a high residual (never converges),
     while damping (λ>0) regularizes it so SOR converges to a small residual with a bounded solution. `test_` fails on
     a stub. Validated on the native Windows port (6/6).
+  - [x] 14 **Marine_DNV_N001** — DONE: real DNV-N-001 marine heavy-lift feasibility in
+    `compiler/stage1/marine_lift.src`. The model (gfx.src marine_heavy_lift_feasible_ok) took the hook load, DAF and
+    SWL as scalar inputs and compared them. The real module COMPUTES the lift: static weight from mass (W=m·g), the
+    dynamic hook load by applying the DNV DAF ladder, the SWL utilisation, and feasibility including the CoG
+    envelope. Self-verifiable oracle: the DAF stays in [1.100,1.300] and is monotonically non-increasing with mass;
+    the dynamic hook load always exceeds the static weight and grows with mass; a light lift within SWL is feasible
+    while a heavy one overloads the crane and is rejected (a computed max liftable mass, not supplied); and a CoG
+    shift inside the envelope passes while the same lift outside is rejected. `test_` fails on a stub. Validated on
+    the native Windows port (6/6).
+
+  **P2.2 COMPLETE: all 39 model-only domains converted to real computation (0–4, 5, 6, 9, 10, 12, 13, 14, 15, 16, 17,
+  18, 27, 32, 33, 34, 35, 62, 63, 64, 65, 66, 74, 76, 78, 79, 86, 97, 98, 99, 100, 101, 102, 103, 106). Every one has
+  a standalone `compiler/stage1/*.src` module with a self-verifiable oracle (no memorized constant tables) and a
+  `test_` that fails on a stub, all validated on the native Windows port. IAPWS Regions 2–5 remain the one partial
+  (Region 1 done; the rest need the authoritative IF97 residual tables).**
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
