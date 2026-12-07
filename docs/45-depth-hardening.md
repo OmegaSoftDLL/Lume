@@ -361,7 +361,15 @@ Trap_Ecall_Mret.
   a standalone `compiler/stage1/*.src` module with a self-verifiable oracle (no memorized constant tables) and a
   `test_` that fails on a stub, all validated on the native Windows port. IAPWS Regions 2–5 remain the one partial
   (Region 1 done; the rest need the authoritative IF97 residual tables).**
-- [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
+- [~] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
+  - [x] 7 **DeFi_AMM_UTXO_Merkle** — DONE: real Merkle inclusion proofs in `compiler/stage1/merkle_proof.src`. The
+    AMM constant-product swap was already real, but the integer Merkle was a toy (merkle_leaf_tag = 257v+17,
+    merkle_node_combine linear — invertible, not collision-resistant, and no inclusion proof). The real module uses
+    an avalanche-mixed hash, builds a binary Merkle tree over N leaves, produces an authentication path for any leaf,
+    and verifies by folding the path back to the root. Self-verifiable oracle: a valid proof verifies; a wrong leaf
+    or a tampered sibling fails; changing or swapping any leaf changes the root; and the AMM constant-product
+    invariant (k non-decreasing under a fee swap, reserves move correctly) holds. `test_` fails on a stub. Validated
+    on the native Windows port (6/6).
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
 

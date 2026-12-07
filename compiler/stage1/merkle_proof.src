@@ -1,0 +1,97 @@
+## merkle_proof.src -- REAL Merkle inclusion proofs + constant-product AMM invariant (depth-hardening docs/45 P2.3,
+## domain 7 DeFi_AMM_UTXO_Merkle: mixed -> real). The AMM constant-product swap in the engine is already real, but the
+## integer Merkle was a toy: merkle_leaf_tag(v) = 257*v+17 and merkle_node_combine(l,r) = 3*l+5*r+256 -- a LINEAR map,
+## trivially invertible and not collision-resistant, and with NO inclusion proof (the whole point of a Merkle tree for
+## a light client). This module is the real thing: an avalanche-mixed hash, a binary Merkle tree over N leaves, an
+## authentication path (proof) for any leaf, and verification that folds the path back to the root. It also re-checks
+## the AMM constant-product invariant directly.
+##
+## Oracle (self-verifiable, no constant table): a proof for a present leaf verifies against the root; a tampered leaf
+## value or a tampered sibling in the path fails verification; changing any leaf (or swapping two) changes the root
+## (the linear toy could never be collision-resistant); and the AMM invariant holds -- a fee-charged swap keeps
+## x*y non-decreasing (k grows) while moving the reserves in the right directions.
+
+fn imod(x, m) = x - x / m * m
+fn nth(xs, i) = match xs
+    Nil        => 0
+    Cons(x, t) => if i == 0 then x else nth(t, i - 1)
+fn len(xs) = match xs
+    Nil        => 0
+    Cons(x, t) => 1 + len(t)
+fn rev_acc(xs, a) = match xs
+    Nil        => a
+    Cons(x, t) => rev_acc(t, Cons(x, a))
+fn reverse(xs) = rev_acc(xs, Nil)
+
+## --- avalanche hash (NOT the linear toy): all multipliers < 2^31 so products stay < 2^62 --------------------------------
+fn mix(x) =
+    let a = bit_xor(x, bit_shr(x, 15)) in
+    let a2 = a * 1812433253 % 2147483647 in
+    let b = bit_xor(a2, bit_shr(a2, 13)) in
+    b * 1566083941 % 2147483647
+fn hleaf(v) = mix(v * 2 + 1)
+## combine two child hashes: reduce mod P first (keeps mix's input < 2^31, no overflow), asymmetric so order matters
+fn hnode(l, r) = mix((l + 2 * r + 2654435) % 2147483647)
+
+## --- build the root (duplicate the last node on an odd level) -----------------------------------------------------------
+fn hash_leaves(vs) = match vs
+    Nil        => Nil
+    Cons(v, t) => Cons(hleaf(v), hash_leaves(t))
+fn next_level(hs) = match hs
+    Nil        => Nil
+    Cons(a, t) => match t
+        Nil         => Cons(hnode(a, a), Nil)
+        Cons(b, r)  => Cons(hnode(a, b), next_level(r))
+fn reduce(hs) = if len(hs) <= 1 then nth(hs, 0) else reduce(next_level(hs))
+fn merkle_root(vs) = reduce(hash_leaves(vs))
+
+## --- authentication path for leaf index i: the sibling hash and side at each level --------------------------------------
+fn level_sibling(hs, i) =
+    let j = if imod(i, 2) == 0 then i + 1 else i - 1 in
+    let sib = if j < len(hs) then nth(hs, j) else nth(hs, i) in
+    {h: sib, right: if imod(i, 2) == 0 then 1 else 0}
+fn build_proof(hs, i, acc) =
+    if len(hs) <= 1 then reverse(acc)
+    else build_proof(next_level(hs), i / 2, Cons(level_sibling(hs, i), acc))
+fn merkle_proof(vs, i) = build_proof(hash_leaves(vs), i, Nil)
+
+## --- verify: fold the leaf hash with the path siblings, respecting each side ---------------------------------------------
+fn verify_go(cur, proof) = match proof
+    Nil        => cur
+    Cons(s, t) => verify_go(if s.right == 1 then hnode(cur, s.h) else hnode(s.h, cur), t)
+fn merkle_verify(leaf_val, proof, root) = if verify_go(hleaf(leaf_val), proof) == root then 1 else 0
+## corrupt the first sibling of a proof (for the tamper test)
+fn tamper_proof(proof) = match proof
+    Nil        => Nil
+    Cons(s, t) => Cons({h: s.h + 1, right: s.right}, t)
+
+## --- constant-product AMM (0.3% fee) ------------------------------------------------------------------------------------
+fn amm_dy(rx, ry, dx) = let dxf = dx * 997 in ry * dxf / (rx * 1000 + dxf)
+
+## --- fixtures -----------------------------------------------------------------------------------------------------------
+fn leaves() = [11, 22, 33, 44]
+
+## --- oracle checks ------------------------------------------------------------------------------------------------------
+## a proof for a present leaf verifies against the root
+fn test_merkle_valid_proof() =
+    merkle_verify(22, merkle_proof(leaves(), 1), merkle_root(leaves())) == 1 and
+    merkle_verify(44, merkle_proof(leaves(), 3), merkle_root(leaves())) == 1
+## a wrong leaf value does not verify against the real root
+fn test_merkle_wrong_leaf() =
+    merkle_verify(99, merkle_proof(leaves(), 1), merkle_root(leaves())) == 0
+## a tampered sibling in the proof fails verification
+fn test_merkle_tampered_proof() =
+    merkle_verify(22, tamper_proof(merkle_proof(leaves(), 1)), merkle_root(leaves())) == 0
+## changing any leaf changes the root (collision resistance the linear toy lacked)
+fn test_merkle_root_sensitive() =
+    merkle_root([11, 22, 33, 44]) != merkle_root([11, 22, 33, 45])
+## the root depends on leaf order (swapping two distinct leaves changes it)
+fn test_merkle_order_matters() =
+    merkle_root([11, 22, 33, 44]) != merkle_root([22, 11, 33, 44])
+## AMM constant-product invariant: a fee-charged swap keeps x*y non-decreasing and moves reserves correctly
+fn test_amm_invariant() =
+    let rx = 100000 in let ry = 200000 in let dx = 10000 in
+    let dy = amm_dy(rx, ry, dx) in
+    dy > 0 and (rx + dx) * (ry - dy) >= rx * ry and ry - dy < ry
+
+print "merkle_proof ready"
