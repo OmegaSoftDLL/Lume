@@ -214,6 +214,14 @@ Trap_Ecall_Mret.
     shown side by side (the count-sum model collides two equal-count interfaces, the real digest distinguishes them);
     and cache correctness (unchanged → reuse, any change → recompile). `test_` fails on a stub. Validated on the
     native Windows port (6/6).
+  - [x] 64 **LumePuter_Stack_LWeights** — DONE: real stack-machine compiler + VM in `compiler/stage1/stack_vm.src`.
+    The model (`lchameleon.src` lumeputer_stack_push_frame_sp / pop_frame_sp + lumeputer_compile_src_bundle_lweights)
+    was stack-pointer arithmetic (sp −/+ frame*4) and a "compile" that returned a constant 11..16 — it never compiled
+    or executed anything. The real module compiles an expression AST (an `enum Expr` of Num/Bin) to RPN stack
+    bytecode (PUSH/ADD/SUB/MUL + DUP/SWAP/DROP) and executes it on an operand stack. Self-verifiable oracle: running
+    the compiled bytecode equals a direct recursive eval over several expressions; stack discipline (a well-formed
+    expression leaves exactly one value); DUP/SWAP semantics; and the frame push/pop identity. `test_` fails on a
+    stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
