@@ -379,6 +379,14 @@ Trap_Ecall_Mret.
     and for multiple words; a double-bit error is honestly NOT corrected (the Hamming limit); and the TMR voter
     recovers the nominal under any single faulty lane. `test_` fails on a stub. Validated on the native Windows port
     (5/5).
+  - [x] 11 **NCM_RVQ_Sudoku** — DONE: real 4x4 Shidoku backtracking solver in `compiler/stage1/sudoku_solver.src`.
+    The RVQ residual math was real, but the Sudoku was a toy: it filled the 4th cell as 10−c1−c2−c3 and checked
+    validity only by sum==10 (necessary but not sufficient — [1,1,4,4] sums to 10 yet is invalid), with no search.
+    The real module backtracks over empty cells, placing a value only when absent from its row, column and 2x2 box,
+    with validity by DISTINCTNESS (each unit a permutation of {1,2,3,4}). Self-verifiable oracle: the solved board is
+    valid by distinctness; it respects the givens; an over-constrained puzzle returns no solution; the distinctness
+    check rejects the sum-10 non-solution the old test accepted; and corrupting one cell breaks validity. `test_`
+    fails on a stub. Validated on the native Windows port (5/5).
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
 
