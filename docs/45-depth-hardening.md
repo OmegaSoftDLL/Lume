@@ -314,6 +314,14 @@ Trap_Ecall_Mret.
     the selected index is honest; the choice is robust when the outlier moves farther; and where a naive mean is
     poisoned (coord ~208) the Krum pick stays in the honest cluster (≤11). `test_` fails on a stub. Validated on the
     native Windows port (6/6).
+  - [x] 62 **Reversa_SDD_CodeCity** — DONE: real call-graph reverse-engineering analysis in
+    `compiler/stage1/reversa_callgraph.src`. The model (`lume_reversa_engine.src` reversa_dead_code_count = total −
+    reachable, reversa_excess_coupling) took the reachable count and fan-out as scalar inputs and just subtracted —
+    it analysed no graph. The real module takes a directed call graph and entry roots and COMPUTES the reachable set
+    by transitive closure, the dead-code set, and each function's fan-out (distinct callees). Self-verifiable oracle:
+    dead code is computed (not supplied); a function reachable only through a dead one is dead; making a root call a
+    dead function revives it and its whole subtree (reachability monotonicity); fan-out equals the distinct callee
+    count and de-duplicates repeated edges. `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
