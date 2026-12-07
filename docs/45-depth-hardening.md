@@ -410,6 +410,14 @@ Trap_Ecall_Mret.
     built from fields parses back to exactly those fields; a PE header reached via e_lfanew recovers machine/entry;
     the magic classifier distinguishes ELF/PE/WASM/unknown; a buffer with no magic is unknown. `test_` fails on a
     stub. Validated on the native Windows port (6/6).
+  - [x] 8 **Quantum_SurfaceCode** — DONE: real stabilizer QEC (distance-d repetition / bit-flip code, the surface
+    code's core) in `compiler/stage1/quantum_qec.src`. The model was formulas ((d−1)/2 capacity, even-overlap
+    commutation) with no decoder. The real module encodes a logical bit into d physical bits, measures the
+    adjacent-pair Z stabilizers (syndrome), and decodes by majority. Self-verifiable oracle (exhaustive): a clean
+    codeword has an all-zero syndrome; every single-qubit flip (each position, each logical value) is corrected;
+    distinct flips give distinct syndromes (localization); a distance-5 code corrects any 2 errors while 3 errors are
+    honestly uncorrectable; and the correctable count equals (d−1)/2. `test_` fails on a stub. Validated on the
+    native Windows port (6/6).
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
 
