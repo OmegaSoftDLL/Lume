@@ -247,6 +247,15 @@ Trap_Ecall_Mret.
     near-miss (truncated) corpora yield zero (no false positives); repeated occurrences counted exactly; first
     position correct; STIX active only in-window/present/not-withdrawn; evidence weight monotone. `test_` fails on a
     stub. Validated on the native Windows port (7/7).
+  - [x] 76 **Pkg_Assimilator_Purity** — DONE: real package purity/assimilation gate in
+    `compiler/stage1/pkg_purity_gate.src`. The model (`lchameleon.src` pkg_assimilate_purity_gate_ok) took the four
+    verdicts (hidden_io, unbounded_ptr, proven, signed) as pre-computed scalar flags and AND-ed them — it scanned no
+    package. The real module takes a package manifest (functions with the effect they perform vs declare, and
+    pointer-op/bound status), COMPUTES the verdicts from that content, and checks a rolling content signature.
+    Self-verifiable oracle: a clean/honest/signed package is admitted; hidden io (performs io, doesn't declare it) is
+    detected and rejected; an unbounded pointer op is rejected; a tampered package (payload under a clean manifest's
+    signature) fails the digest (supply-chain backdoor); an honestly-declared io fn is not flagged; repairing the
+    impurity flips the verdict to admit. `test_` fails on a stub. Validated on the native Windows port (6/6).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
