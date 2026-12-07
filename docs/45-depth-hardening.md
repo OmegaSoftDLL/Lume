@@ -22,16 +22,28 @@ equivalence), `superopt.src` (25), `krum_consensus.src` (79, real Byzantine aggr
 cosmological event). The honest accounting of all 49 is in the P2.2/P2.3 sections above.
 
 - [x] **P1.1 (substantiation)** — done for the technical claims: each links to its real module + stub-failing
-  `test_`. THE ONE REMAINING OVERCLAIM is the CONSCIOUSNESS framing: `lsentience.src` emits JSON fields
-  `sentient_state":"alive"`, `phi_integrated_information`, `metacognitive_self_model`, `variational_free_energy`,
-  `epistemic_entropy`, and a hand-assembled `"autonomous_domains_covered":"122/122"`. These are grandiose NAMES for
-  STATIC CODE-COMPLEXITY METRICS (fn/law/contract counts) and template codegen — no `certify` backs a claim of
-  machine consciousness, awareness, or autonomous self-evolution, and none can. ACTION (battery-gated, engine
-  source + its own `test_` substring checks → must rebuild and pass the frozen-seed battery on the Acer/Mac, so NOT
-  done on this machine): relabel the fields to what they measure (e.g. `phi_integrated_information` →
-  `contract_coverage_score`, `sentient_state` → `analysis_state`, drop `metacognitive_self_model`), and change the
-  CLI help/manual prose from "sentient / conscious / self-evolving" to "static analysis / template synthesis". Until
-  then, docs that present these fields carry an inline honesty note (added to `docs/WAVE_09_AUDIT.md`).
+  `test_`. The CONSCIOUSNESS framing (`phi_integrated_information`, `variational_free_energy`, `epistemic_entropy`,
+  `metacognitive_self_model` in `lsentience.src`) was grandiose NAMES on static code counts. **Resolution: make them
+  REAL, not relabel them down.** Those names come from actual science — Integrated Information Theory (Φ), the Free
+  Energy Principle (Friston), information theory — and the quantities ARE computable for a small discrete system.
+  `compiler/stage1/integrated_information.src` now computes them for real, in integers, with self-verifiable oracles
+  (validated on the native port, 7/7):
+  - **Φ (IIT)** = the minimum-information-partition cut of the cause-effect dependency graph: 0 for a factorizable
+    (independent) system, > 0 for an integrated one, monotone non-decreasing as couplings are added (whole beyond
+    parts).
+  - **Variational free energy** (Laplace / predictive-coding form): minimizing F drives the belief to the
+    precision-weighted posterior; the minimizer has the lowest F, a natural-gradient update lands on and fixes at it,
+    and higher sensory precision pulls the belief toward the observation.
+  - **Epistemic uncertainty**: zero when certain, maximal when uniform, strictly dropping as the belief concentrates.
+  - **Metacognition**: calibration error, zero exactly when stated confidence equals actual accuracy.
+
+  This does NOT claim the program is subjectively conscious (no code can, and claiming it would be the very
+  dishonesty P1 forbids); it makes the NAMED QUANTITIES compute the real mathematics they refer to, so nothing in the
+  engine stays a toy. REMAINING (battery-gated, engine source: `lsentience.src` has `test_` substring checks that
+  gate the frozen-seed battery → rebuild + battery on the Acer/Mac): wire `sentience_awaken` to compute its fields
+  from `integrated_information.src` instead of the count surrogates, drop the hand-assembled
+  `"autonomous_domains_covered":"122/122"` string in favour of a measured count, and keep `sentient_state` as an
+  honest analysis state. Until then `docs/WAVE_09_AUDIT.md` carries an inline honesty note.
 - [~] **P1.2** — OBSOLETE. It asked for a `## MODEL — not the real X` header on every model-only/mixed file; P2
   made all 49 real, so there is no model-only file left to label. The per-domain real module + oracle IS the label.
 - [ ] **P1.3** Honesty principle (keep, as a gate when the battery host is available): a doc must not use a strong

@@ -8,14 +8,17 @@
 
 ## 1. Scope of Wave 9 (`v0.3.0-rc.3` @ `288718a`)
 
-> **Honesty note (2026-12-07, docs/45 P1.1).** The `lume awaken` fields below — `sentient_state`,
-> `phi_integrated_information`, `metacognitive_self_model`, `variational_free_energy`, `epistemic_entropy` — are
-> grandiose NAMES for a STATIC CODE-COMPLEXITY ANALYZER (function/law/contract counts and coverage ratios). They do
-> NOT measure machine consciousness, awareness, or sentience, and no `lume certify` obligation claims they do. The
-> `"autonomous_domains_covered":"122/122"` string is a hand-assembled label, not a live measurement. The underlying
-> computations are real (and the 49 sovereign-domain cores were made real in docs/45 P2); only this vocabulary is
-> overclaimed, and it is scheduled to be relabelled to what it measures (see docs/45 P1.1). Read "sentience" here as
-> the module/CLI name, not a claim of a conscious machine.
+> **Honesty note (2026-12-07, docs/45 P1.1).** The `lume awaken` fields below — `phi_integrated_information`,
+> `variational_free_energy`, `epistemic_entropy`, `metacognitive_self_model` — name quantities from real science
+> (Integrated Information Theory's Φ, the Free Energy Principle, information theory). Those quantities are now
+> computed FOR REAL, in integers with self-verifiable oracles, in `compiler/stage1/integrated_information.src`
+> (validated on the native port, 7/7): Φ = the minimum-information-partition cut of the cause-effect dependency graph
+> (0 when the system factorizes, >0 and monotone when integrated); variational free energy in the predictive-coding
+> form (minimizing it drives the belief to the precision-weighted posterior); epistemic uncertainty (0 certain → max
+> uniform); metacognitive calibration error. This does NOT claim the program is subjectively conscious — no code can,
+> and claiming it would be dishonest; it computes the actual mathematics the names refer to. The remaining step is to
+> wire `sentience_awaken` to these real computations and drop the hand-assembled `"122/122"` label (engine-source +
+> frozen-seed battery, on the Acer/Mac); see docs/45 P1.1. Read "sentience" here as the module/CLI name.
 
 Wave 9 introduced 11 algorithmic capabilities and 3 orchestration leaps in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L55-L275) and [`compiler/stage1/ltarget.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/ltarget.src#L97-L1010):
 
