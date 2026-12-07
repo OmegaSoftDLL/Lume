@@ -222,6 +222,14 @@ Trap_Ecall_Mret.
     the compiled bytecode equals a direct recursive eval over several expressions; stack discipline (a well-formed
     expression leaves exactly one value); DUP/SWAP semantics; and the frame push/pop identity. `test_` fails on a
     stub. Validated on the native Windows port (6/6).
+  - [x] 5 **IEC62443_Purdue** — DONE: real Purdue zone/conduit reachability guard in
+    `compiler/stage1/purdue_conduit.src`. The model (`net.src` iec62443_purdue_conduit_ok) handled a single special
+    case (level 40 ↔ ≤20 requires a DMZ) — a two-level predicate, not a zone/conduit policy. The real module makes
+    Purdue zones graph nodes, conduits the only traversable edges, and permits a flow iff a conduit path exists
+    (reachability). The DMZ (L3.5) is the sole conduit between OT (L0..L3) and IT (L4..L5). Self-verifiable oracle:
+    OT internal connectivity; IT reaches OT only through the DMZ (removing the DMZ node makes enterprise reach no OT
+    zone — a mandatory cut vertex, the actual 62443 requirement); reachability symmetric and transitive; a direct
+    enterprise→operations jump denied. `test_` fails on a stub. Validated on the native Windows port (7/7).
 - [ ] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
 - [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
