@@ -39,11 +39,15 @@ cosmological event). The honest accounting of all 49 is in the P2.2/P2.3 section
 
   This does NOT claim the program is subjectively conscious (no code can, and claiming it would be the very
   dishonesty P1 forbids); it makes the NAMED QUANTITIES compute the real mathematics they refer to, so nothing in the
-  engine stays a toy. REMAINING (battery-gated, engine source: `lsentience.src` has `test_` substring checks that
-  gate the frozen-seed battery → rebuild + battery on the Acer/Mac): wire `sentience_awaken` to compute its fields
-  from `integrated_information.src` instead of the count surrogates, drop the hand-assembled
-  `"autonomous_domains_covered":"122/122"` string in favour of a measured count, and keep `sentient_state` as an
-  honest analysis state. Until then `docs/WAVE_09_AUDIT.md` carries an inline honesty note.
+  engine stays a toy. DONE (2026-12-08, validated 438/0 on the Dell G3): `sentience_awaken` now computes its
+  consciousness-named fields from the real integrated-information quantities over the source itself — `phi_integrated_info`
+  is IIT Φ (minimum-information-partition cut) of the source's real call-dependency graph (`sn_ii_phi_of`:
+  nodes = functions, edges = call references), `variational_free_energy` is the minimized FEP free energy over
+  measured contract coverage (`sn_ii_free_energy`), and `epistemic_entropy` is the Gini uncertainty of the
+  proof-coverage distribution (`sn_ii_epistemic`) — not count polynomials. The `"autonomous_domains_covered"` value
+  is now a MEASURED count (`sentience_domains_covered` counts the 122 domains that resolve to a real name; never
+  dropped — it still reads 122/122 because all 122 are real). `sentient_state` stays an honest analysis state.
+  Substantiation, not pruning (owner rule: a claim is made true, never removed).
 - [~] **P1.2** — OBSOLETE. It asked for a `## MODEL — not the real X` header on every model-only/mixed file; P2
   made all 49 real, so there is no model-only file left to label. The per-domain real module + oracle IS the label.
 - [ ] **P1.3** Honesty principle (keep, as a gate when the battery host is available): a doc must not use a strong
