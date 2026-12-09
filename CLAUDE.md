@@ -36,9 +36,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   AND the independent kernel re-binds every obligation to the embedded source. New fns in `lume_driver.src`
   (ld_emit_pcb / ld_verify_binary / ld_pcb_* / ld_strip_flag), command-table rows + build `--cert` flag, help in
   lcli.src + lmanual.src, design `docs/46-proof-carrying-binaries.md`, 100%-Lume self-test `scripts/pcb_selftest.src`
-  (3/3: verifies; tamper fails; no-cert refused). HONEST: "verified" = cert↔binary bytes + kernel re-derives source;
-  `--rebuild`/`source_binary_match` is experimental (needs the certify/build bundlers unified for a deterministic
-  byte-reproduction — the documented NEXT slice). NOT yet committed (holding for the 438 gate). See
+  (3/3: verifies; tamper fails; no-cert refused). "verified" = cert↔binary bytes + kernel re-derives source; and
+  `lume verify-binary --rebuild` now recompiles the embedded source to the EXACT shipped bytes
+  (`source_binary_match:true`) — the cert embeds the bundle source-map (`@@LUME-PCB-MAP@@`) which the rebuild restores
+  via `LUME_SRC_MAP`, so the binary provably implements the proven source (caveat: same toolchain version). Installed
+  on all targets (/root/.lume, C:\Users\Ricardo.Bueno\.lume, C:\Lume, win64 trees). See
   [[killer-feature-proof-carrying-binaries]].
 - GENERAL-ADT STRUCTURAL INDUCTION (docs/45 P1, #1 prover depth) — prove AND independent certify now discharge `law`s
   by induction over ANY user `enum` (not just the built-in list). `lcaas.src`: the real parser already keeps variant

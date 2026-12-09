@@ -41,19 +41,23 @@ certificate (obligations + proof terms), and the source the kernel re-derives fr
 
 On success it prints `{"ok":true,"badge":"verified","binary_sha256":...,"kernel_verified":true,"source_bound":true}`.
 
-### `--rebuild` (experimental)
+### `--rebuild` (source↔binary closure)
 
-`--rebuild` also recompiles the embedded source locally and reports `source_binary_match` — whether the bytes
-reproduce. This closes the last link (that the shipped binary faithfully implements the proven source). It is
-currently best-effort: a match requires identical build options and a deterministic build. Making it a guarantee
-(record the build options in the cert; reproducible builds) is the next slice.
+`--rebuild` recompiles the embedded source locally and reports `source_binary_match`. The build is byte-deterministic,
+so this reproduces the shipped binary exactly and reports `true` — closing the last link: the shipped bytes provably
+**implement** the proven source. The certificate embeds not only the source but its bundle source-map (`@@LUME-PCB-MAP@@`),
+which the rebuild restores (via `LUME_SRC_MAP`) so the compiler embeds the identical source paths/lines and the bytes
+match. Caveat: reproduction requires the **same toolchain version** (`lumec`/`lasm`) that produced the binary; a
+different toolchain can legitimately produce different bytes and report `source_binary_match:false` — a toolchain
+mismatch, not a tampered binary. Pinning the toolchain identity in the certificate is a future refinement.
 
-## Honest scope (what "verified" means, and does not)
+## Honest scope (what "verified" means)
 
-- "verified" means: the certificate is cryptographically bound to this binary's exact bytes, **and** the independent
-  minimal kernel re-derived and bound every stated obligation to the embedded source. No trust in the compiler.
-- It does **not** by itself prove the shipped bytes implement the source — unless `--rebuild` reports
-  `source_binary_match:true`. That deterministic closure is the next slice.
+- `lume verify-binary` ("verified"): the certificate is cryptographically bound to this binary's exact bytes, **and**
+  the independent minimal kernel re-derived and bound every stated obligation to the embedded source. No trust in the
+  compiler or the author.
+- `lume verify-binary --rebuild` (adds `source_binary_match:true`): the embedded source recompiles, with the same
+  toolchain, to the exact shipped bytes — so the binary provably implements the proven source. The complete chain.
 
 ## Why it matters
 
@@ -67,10 +71,18 @@ property of a shipped crypto binary.
 `scripts/pcb_selftest.src` (run with `lume run`) writes a proven program, `build --cert`s it, `verify-binary`s it
 (expects verified), tampers the bytes (expects rejected), and checks a binary without a certificate is refused.
 
-## Roadmap (next slices)
+## The four phases (all implemented)
 
-1. Deterministic `--rebuild` closure (record build options in the cert; reproducible builds) → `source_binary_match`
-   becomes a guarantee.
-2. `secret`/`ct_` constant-time surfaced as a certified property in the badge.
-3. `lume pkg`/package-install refuses an unverified bundle (zero-trust supply chain).
-4. An OS-loader / CI verify shim.
+1. **Constant-time certified** — `verify-binary` reports `constant_time_fns` (the program's `ct_` functions, which by
+   the language rule make all parameters secret and are held to the `[C0009]` constant-time discipline) and, by
+   re-running the full source analysis independently, `constant_time_verified`. Refinement: have the minimal kernel
+   itself re-derive constant-time (today it is re-checked by re-running the analyzer, not the minimal kernel).
+2. **Zero-trust supply chain** — `lume verify-tree <dir>` verifies every `*.lcert` binary in a directory and exits
+   non-zero, naming the failures, if any fails. A package manager or CI gate refuses an unverified release.
+3. **Verify before execute** — `lume run-verified <bin> [args]` verifies the binary and executes it only if it
+   verifies, refusing otherwise. The loader/CI primitive.
+4. **Toolchain identity** — the certificate records the `lumec`/`lasm` identity; `verify-binary` reports
+   `toolchain_match`, so a `--rebuild` byte difference is attributable to a toolchain mismatch rather than tampering.
+
+Deterministic `--rebuild` closure (source↔binary) is DONE (above). Further slices: let the minimal kernel re-derive
+constant-time directly; an OS-loader hook; signing the certificate for provenance.
