@@ -263,7 +263,9 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 
 ## 4.4 Autonomous Verification & Self-Healing Commands
 - `lume prove <file.src>`              Prove all contracts and laws (`QF_LIA` / `QF_ALIA`).
-- `lume verify [--jobs=N] [--build-timeout-ms <ms>] <file.src>...`  check, test, prove, the format check and certify many files; per-file cache by bundle hash; each step timed. `--build-timeout-ms` raises the per-step tool budget (default 120 s, or 600 s for a large bundle) for a slow prove/certify.
+- `lume verify [--jobs=N] [--build-timeout-ms <ms>] <file.src>...`  check, test, prove, the format check and certify
+            many files; per-file cache by bundle hash; each step timed. `--build-timeout-ms` raises the per-step tool
+            budget (default 120 s, or 600 s for a large bundle) for a slow prove/certify.
 - `lume pkg publish|add|resolve|install [--store=DIR | --registry=URL|DIR|git+URL] [--cache=DIR] [--offline] [--allow-http] [--locked|--update] [--allow-failing]`, `lume pkg add NAME --git=URL [--rev=REV]` package versions: remote registries (HTTPS index, archives SHA-256-checked before extraction, git dependencies pinned in lume.lock, offline installs from the cache), store with tests and proofs, `^`/`~`/`>=`/`<` requirements, transitive resolution, lume_modules/, lume.lock honoured on later installs, refused when a package's own tests or proofs fail;
   `lume pkg audit [dir]` checks the lock file hashes and the package proof certificate.
 - `use std/hash|csv|utf8|datetime|regex|deflate|zstd|http|tls`  standard library: digests, CSV, UTF-8, dates and zones, regex, gzip / zlib, Zstandard, HTTP and HTTPS.
@@ -274,6 +276,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - A run-time error (exit 3) prints the call stack after its message: `  at NAME (file.src:LINE)`, innermost first.
 - `lume certify <file.src> --json`     Emit standalone cryptographic proof certificate.
 - `lume verify-cert <file.src>`        Replay proof certificate in standalone `lcert` kernel.
+- `lume build --cert <file.src>`       Proof-carrying binary: write `<out>.lcert` beside the binary (binary sha256 + certificate + embedded self-contained source).
+- `lume verify-binary [--rebuild] <bin>` Verify a proof-carrying binary: kernel re-binds every obligation to the embedded source; cert bound to the exact bytes; reports toolchain_match, constant_time_verified (ct_ fns), and with --rebuild source_binary_match.
+- `lume run-verified <bin> [args]`     Verify before execute: run the binary only if its certificate verifies.
+- `lume verify-tree <dir>`             Zero-trust gate: verify every proof-carrying binary in a directory; fails if any fails.
 - `lume heal <file.src>`               Auto-repair refuted `ensures` contracts from counterexamples.
 - `lume equiv <spec.src> <fast.src>`   Formally prove two implementations equivalent + superoptimize.
 - `lume agent cegis <file.src>`        Synthesize missing `??` hole expressions via CEGIS.
@@ -345,6 +351,9 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             no logon session, no directory), `corrupt`, `not_private`, `locked` (reserved): a store that cannot
             answer is never reported as absent, so a caller may fail closed on it
 - Environment: `os_getenv(name)` ("" when absent), `os_env_has(name)` (1 when set, even to "")
+- Key/value store: `use kv` -> `kv_open(path)`, `kv_get(s, key)` ("" when absent), `kv_has`, `kv_set(s, key, value)`,
+            `kv_del(s, key)` (each returns a new store), `kv_keys(s)`, `kv_count(s)`, `kv_save(s, path)` -> 1 / 0
+            (atomic: path.tmp then rename); a line-based text file that round-trips newlines, `=` and `\`, both systems
 - Virtual interfaces (VPN): `use tun` -> `tun_open(name)` -> {ok, fd, sess, name, err} (Linux /dev/net/tun as
             root; Windows Wintun in an elevated process, loaded only through the chameleon (`chameleon_c_open`): an
             absolute path inside System32 or Program Files with a valid Authenticode signature (LUME_WINTUN_DLL, else
@@ -352,11 +361,11 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             folder, user folders and relative names are refused), `tun_read(t, buf)` (one IP packet: its length,
             0 when none waits, -1), `tun_write(t, buf,
             n)`, `tun_wait(t, ms)`, `tun_set_nonblocking(t)`, `tun_set_ipv4(t, addr, prefix)`, `tun_set_mtu(t, mtu)`,
-            `tun_set_up(t)` ("" or the reason), `tun_close(t)`; on Linux the fd works with epoll. Host routes (IPv4,
-            needs admin): `route_add(dest_cidr, gateway, ifindex)` and `route_del(...)` -> 1/0 (IPv4, Linux and Windows;
-            a gateway of "0.0.0.0" is an on-link route, resolved to the device by its ifindex), plus
-            `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 on Linux; a gateway of "::" is
-            on-link), `route_list()` -> {dest, mask, prefix, gateway, ifindex, metric}
+            `tun_set_up(t)` ("" or the reason), `tun_close(t)`; on Linux the fd works with epoll. Host routes
+            (needs admin): `route_add(dest_cidr, gateway, ifindex)` and `route_del(...)` -> 1/0 (IPv4, Linux and
+            Windows; a gateway of "0.0.0.0" is an on-link route, resolved to the device by its ifindex), plus
+            `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 on Linux; a gateway of
+            "::" is on-link), `route_list()` -> {dest, mask, prefix, gateway, ifindex, metric}
 - Network control: `use netctl` -> `net_tcp_connect_addr_timeout(ip, port, ms)` (the socket, or -1 when refused,
             unreachable or silent past ms), `net_tcp_nodelay(fd, on)` (1 when set); `use dns` ->
             `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.
@@ -384,18 +393,19 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             drained; the tree killed at the deadline)
 - Pseudo-terminal: `use pty` -> `pty_open(cols, rows)`, `pty_spawn(pty, cmdline)` / `pty_run(cmdline, cols, rows)`,
             `pty_write(pty, s)`, `pty_read(pty)` (short, non-blocking), `pty_read_wait(pty, timeout_ms)`,
-            `pty_resize(pty, cols, rows)`, `pty_close(pty)`: a real terminal (Windows ConPTY / Linux /dev/ptmx)
+            `pty_resize(pty, cols, rows)`, `pty_close(pty)`, `pty_wait(pty)` -> `{done, code}`, `pty_alive(pty)`,
+            `pty_exit_code(pty)`; run as a user (never root): `pty_spawn_as(pty, uid, gid, cmdline)` /
+            `pty_run_as(cmdline, cols, rows, uid, gid)` (Linux), `pty_spawn_as_session(pty, cmdline, session)`
+            (Windows): a real terminal (Windows ConPTY / Linux /dev/ptmx); the ConPTY captures the child only when
+            the host has no console of its own (service / GUI)
 - System inventory: `use sysinfo` -> `fs_statvfs(path)` -> `{ok, total_bytes, free_bytes, available_bytes, type}`,
-            `net_interfaces()` -> a list of records (name, mac, up, addresses: ip, prefix, family; no loopback)
+            `net_interfaces()` -> a list of records (name, index, mac, up, addresses: ip, prefix, family; no loopback;
+            index is the kernel interface index route_add / route6_add take)
             `cpu_cores()` -> `{logical, performance, efficiency}` (hybrid CPUs: P / E cores; all alike: efficiency 0)
             `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (seconds since boot),
             `cpu_times()` -> `{user, system, idle, total}` ms since boot over all CPUs (sample twice for a ratio),
             `process_names()` -> a list of `{pid, name}`; `fs_size(path)` -> bytes (0 if missing),
             `fs_is_dir(path)` -> 1 / 0 (Linux and Windows; a `/tmp` or `/c/...` path is accepted on Windows)
-- Key/value store: `use kv` -> `kv_open(path)` (empty when the file is absent), `kv_get(s, key)` ("" when absent),
-            `kv_has(s, key)`, `kv_set(s, key, value)`, `kv_del(s, key)` (each returns a new store), `kv_keys(s)`,
-            `kv_count(s)`, `kv_save(s, path)` -> 1 / 0 (written atomically via path.tmp then rename); a line-based text
-            file that round-trips newlines, `=` and `\` in keys and values, the same on Linux and Windows
 - Windows system (`use winsys`; on Linux every answer is "absent"): registry `reg_get_string(root, key, name)`,
             `reg_get_dword`, `reg_key_exists(root, key)`, `reg_value_exists` (root "HKLM", "HKCU", "HKCR", "HKU"),
             and writes `reg_set_string` / `reg_set_dword(root, key, name, value)`, `reg_delete_value`, `reg_delete_key`;
@@ -409,6 +419,11 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             shortcuts `win_shortcut_create(lnk, target, args, workdir, icon, description)`, `win_shortcut_delete`;
             tray `win_tray_add(hwnd, tooltip, hicon, msg)` / `win_tray_update` / `win_tray_remove`; firewall
             `win_firewall_add(name, exe, protocol, profiles)` / `win_firewall_remove` (inbound allow, needs admin);
+            tray parity (#36): `win_icon_load(path, size)` (the .exe's own embedded icon; path "" = this program,
+            size <= 32 = small), `win_tray_balloon(hwnd, title, text)` (a toast), `win_window_show(hwnd, on)` (hide /
+            show and foreground), `win_cursor_pos()` -> `{x, y}`, `win_menu_popup(items, x, y, hwnd)` (items a list
+            of `{id, text}`, text "" = a separator; returns the chosen id or 0), `win_window_hold_close(on)` (the
+            window's X then arrives through `win_window_events` as `{kind: close_request}` without destroying it);
             `fs_mkdir_service(path)` / `fs_write_service(path, data)` -- a dir/file an admin installer makes that a
             SYSTEM service can still read (DACL for SYSTEM + Administrators; Linux 0700 / 0600);
             `lume build --subsystem windows app.src` makes a GUI exe with no console window;
@@ -418,7 +433,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `clipboard_set_text(s)` / `clipboard_get_text()` / `clipboard_sequence()` (a counter bumped on every
             clipboard change); `services_running()` (short names of the running services)
             services: `svc_install(name, display, description, exe, args, auto_start)`, `svc_start`, `svc_stop`,
-            `svc_remove`, `svc_state(name)`; running as one: `svc_dispatch_start(name)` -> fd of events,
+            `svc_remove`, `svc_state(name)`, `svc_set_start(name, auto_start)` (change an installed service's start
+            type: 1 = automatic, else manual); running as one: `svc_dispatch_start(name)` -> fd of events,
             `svc_next_event(fd)` (start, stop, shutdown, sessionchange with reason and session), `svc_set_status(state,
             exit_code, wait_hint)`, `svc_finish()`; user session: `win_find_session_process(name, session)`,
             `win_spawn_as_session(model_pid, cmdline, desktop)` (as SYSTEM), `win_proc_alive(h)`, `win_proc_exit_code`,
@@ -888,6 +904,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   lume prove [--diff|--share] <src.src>  Run `QF_LIA` / Separation Logic theorem prover
   lume certify <src.src>                 Emit a standalone proof certificate (JSON on stdout)
   lume verify-cert <certificate.json>    Verify a certificate with the minimal proof kernel
+  lume build --cert <src.src>            Proof-carrying binary: also write <out>.lcert (binary sha256 + proof + source)
+  lume verify-binary [--rebuild] <bin>   Verify a proof-carrying binary (kernel re-binds obligations to the embedded source; cert bound to the exact bytes)
   lume agent <skeleton|cegis|prove> <f>  Compiler-as-Oracle AI synthesis
   lume patch-fn <src> <fn_name> <patch>  AST surgical single-function hot-patcher
   lume trace <src.src>                   Structured JSON execution trace
@@ -1274,7 +1292,7 @@ print run_lumeputer_demo()
 | `[L0010]` | Link                 | A symbol is defined twice in one image, which would otherwise send calls to the wrong routine. |
 | `[L0002]` | String Escape        | Unknown escape sequence in string literal (valid escapes: `\n`, `\r`, `\t`, `\b`, `\f`, `\0`, `\xHH`, `\'`, `\"`, `\\`, `\{`, `\}`, `\$`). |
 | `[W0002]` | P33 Secret Scanner   | Hardcoded private key/token detected before binary emission; move secrets out of source. |
-| `[W0003]` | Duplicate Name       | One name is defined in two modules of the same program, and it is actually used unqualified where two of them are visible (a warning: each module keeps its own; fully-qualified uses raise none). Rename one, make one `priv`, or write `module.name`. |
+| `[W0003]` | Duplicate Name       | One name is defined in two modules of the same program, and it is actually used unqualified where two of them are visible (a compile error; fully-qualified uses raise none). Rename one, make one `priv`, or write `module.name`. |
 | `[W0004]` | f64 Meets int        | An arithmetic operator mixes an f64 and an int (a warning: the int is converted at run time). Write `f64(n)` to say so, or `f64_int(x)` for an int result. |
 | `[W0005]` | Deprecated           | The function is marked `## Deprecated: <message>` (comment directly above it) and is called from another module. It keeps working for at least one whole MINOR release (docs/STABILITY.md); move to the replacement the message names. |
 
@@ -1290,7 +1308,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)
   lume describe|--describe [--json]
   lume targets|--targets [--json]
-  lume build [--json] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)
+  lume build [--json] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
   lume run [--json] [--memory] [--profile] <source.src> [program-arguments]
   lume test [--json] [--filter <value>] [--jobs <value>] <source.src>...
@@ -1303,6 +1321,10 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume certify [--json] <source.src>
   lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] <source.src>...
   lume verify-cert [--json] [--check-source] [source.src] <certificate.json>
+  lume verify-binary [--rebuild] [--rebuild] <binary>
+  lume run-verified <binary> [args]
+  lume verify-tree <dir>
+  lume cert-attach <binary> <source.src>
   lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]
   lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [dir]
   lume pkg <audit> (served by the POSIX shim, scripts/lume_legacy.sh)

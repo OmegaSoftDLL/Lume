@@ -250,7 +250,9 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
 
 ## 4.4 Comandos de Prova e Autocura
 - `lume prove <arquivo.src>`           Prova todos os contratos e leis.
-- `lume verify [--jobs=N] [--build-timeout-ms <ms>] <arquivo.src>...`  check, test, prove, a checagem de formato e certify em muitos arquivos; cache por arquivo; cada etapa cronometrada. `--build-timeout-ms` eleva o teto por etapa (padrao 120 s, ou 600 s para bundle grande) para um prove/certify lento.
+- `lume verify [--jobs=N] [--build-timeout-ms <ms>] <arquivo.src>...`  check, test, prove, a checagem de formato e
+                  certify em muitos arquivos; cache por arquivo; cada etapa cronometrada. `--build-timeout-ms` eleva
+                  o teto por etapa (padrao 120 s, ou 600 s para bundle grande) para um prove/certify lento.
 - `lume pkg publish|add|resolve|install [--store=DIR | --registry=URL|DIR|git+URL] [--cache=DIR] [--offline] [--allow-http] [--locked|--update] [--allow-failing]`, `lume pkg add NOME --git=URL [--rev=REV]` versoes de pacotes: registros remotos (indice HTTPS, arquivos conferidos por SHA-256 antes da extracao, dependencias git fixadas no lume.lock, instalacao offline pelo cache), store com testes e provas, requisitos `^`/`~`/`>=`/`<`, resolucao transitiva, lume_modules/, lume.lock respeitado nas instalacoes seguintes, recusa quando os testes ou provas do pacote falham;
   `lume pkg audit [dir]` confere os hashes do lock e o certificado de prova do pacote.
 - `use std/hash|csv|utf8|datetime|regex|deflate|zstd|http|tls`  biblioteca padrao: hashes, CSV, UTF-8, datas e fusos, regex, gzip / zlib, Zstandard, HTTP e HTTPS.
@@ -331,6 +333,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    cofre, sem sessao de logon, sem diretorio), `corrupt`, `not_private`, `locked` (reservado): um
                    cofre que nao responde nunca vira ausente, o chamador pode falhar fechado
 - Ambiente: `os_getenv(nome)` ("" se ausente), `os_env_has(nome)` (1 se existe, mesmo vazia)
+- Chave/valor: `use kv` -> `kv_open(caminho)`, `kv_get(s, chave)` ("" se ausente), `kv_has`, `kv_set(s, chave, valor)`,
+                   `kv_del(s, chave)` (cada um retorna novo store), `kv_keys(s)`, `kv_count(s)`, `kv_save(s, caminho)`
+                   -> 1 / 0 (atomico: caminho.tmp e rename); arquivo de texto por linhas que preserva quebras, `=` e `\`
 - Interfaces virtuais (VPN): `use tun` -> `tun_open(nome)` -> {ok, fd, sess, name, err} (Linux /dev/net/tun como
                    root; Windows Wintun em processo elevado, carregado so pelo camaleao (`chameleon_c_open`): caminho
                    absoluto dentro de System32 ou Program Files com assinatura Authenticode valida (LUME_WINTUN_DLL,
@@ -341,8 +346,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    `tun_set_up(t)` ("" ou o motivo), `tun_close(t)`; no Linux o fd funciona com epoll. Rotas do host
                    (exige admin): `route_add(dest_cidr, gateway, ifindex)` e `route_del(...)` -> 1/0 (IPv4, Linux e
                    Windows; gateway "0.0.0.0" e rota on-link, resolvida ao device pelo ifindex), e tambem
-                   `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 no Linux; gateway "::"
-                   e on-link), `route_list()` -> {dest, mask, prefix, gateway, ifindex, metric}
+                   `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 no Linux; gateway
+                   "::" e on-link), `route_list()` -> `{dest, mask, prefix, gateway, ifindex, metric}`
 - Controle de rede: `use netctl` -> `net_tcp_connect_addr_timeout(ip, porta, ms)` (o socket, ou -1 se recusado,
                    inalcancavel ou calado alem de ms), `net_tcp_nodelay(fd, ligado)` (1 se aplicado); `use dns` ->
                    `dns_tcp_connect_timeout(host, porta, ms)`. Escritos em Lume sobre as duas primitivas abaixo.
@@ -370,20 +375,20 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   drenado; arvore morta no prazo; status, exit_code, out, err, out_truncated, err_truncated, timed_out)
 - Pseudo-terminal: `use pty` -> `pty_open(cols, rows)`, `pty_spawn(pty, cmdline)` / `pty_run(cmdline, cols, rows)`,
                   `pty_write(pty, s)`, `pty_read(pty)` (curto, nao bloqueia), `pty_read_wait(pty, timeout_ms)`,
-                  `pty_resize(pty, cols, rows)`, `pty_close(pty)`: um terminal real (Windows ConPTY / Linux /dev/ptmx)
+                  `pty_resize(pty, cols, rows)`, `pty_close(pty)`, `pty_wait(pty)` -> `{done, code}`,
+                  `pty_alive(pty)`, `pty_exit_code(pty)`; rodar como usuario (nunca root):
+                  `pty_spawn_as(pty, uid, gid, cmdline)` / `pty_run_as(cmdline, cols, rows, uid, gid)` (Linux),
+                  `pty_spawn_as_session(pty, cmdline, session)` (Windows): um terminal real (Windows ConPTY / Linux
+                  /dev/ptmx); o ConPTY captura o filho so quando o host nao tem console proprio (servico / GUI)
 - Inventario: `use sysinfo` -> `fs_statvfs(caminho)` (total, livre, disponivel, tipo), `net_interfaces()` (nome,
-                  MAC, up, enderecos com prefixo; sem loopback; Linux e Windows), `cpu_cores()` -> `{logical,
+                  index, MAC, up, enderecos com prefixo; sem loopback; index e o indice de interface do kernel que
+                  o route_add / route6_add recebem; Linux e Windows), `cpu_cores()` -> `{logical,
                   performance, efficiency}` (CPUs hibridos: nucleos P / E; todos iguais: efficiency 0),
                   `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (segundos desde o
                   boot), `cpu_times()` -> `{user, system, idle, total}` em ms desde o boot somando todas as CPUs
                   (amostre duas vezes para uma taxa), `process_names()` -> lista de `{pid, name}`;
                   `fs_size(caminho)` -> bytes (0 se ausente),
                   `fs_is_dir(caminho)` -> 1 / 0 (Linux e Windows; no Windows aceita um caminho `/tmp` ou `/c/...`)
-- Chave/valor: `use kv` -> `kv_open(caminho)` (vazio quando o arquivo nao existe), `kv_get(s, chave)` ("" se ausente),
-                  `kv_has(s, chave)`, `kv_set(s, chave, valor)`, `kv_del(s, chave)` (cada um retorna um novo store),
-                  `kv_keys(s)`, `kv_count(s)`, `kv_save(s, caminho)` -> 1 / 0 (gravado de forma atomica via caminho.tmp
-                  e rename); arquivo de texto por linhas que preserva quebras de linha, `=` e `\` em chaves e valores,
-                  igual no Linux e no Windows
 - Sistema Windows (`use winsys`; no Linux tudo responde "ausente"): registro `reg_get_string(raiz, chave, nome)`,
                   `reg_get_dword`, `reg_key_exists`, `reg_value_exists`, e escrita `reg_set_string` / `reg_set_dword`,
                   `reg_delete_value`, `reg_delete_key`; GUI/instalador `win_message_box(hwnd, titulo, texto, kind)`,
@@ -397,6 +402,12 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `win_shortcut_create(lnk, alvo, args, dir, icone, descricao)` / `win_shortcut_delete`; bandeja
                   `win_tray_add(hwnd, tooltip, hicon, msg)` / `win_tray_update` / `win_tray_remove`; firewall
                   `win_firewall_add(nome, exe, protocolo, perfis)` / `win_firewall_remove` (regra inbound, requer admin);
+                  bandeja completa (#36): `win_icon_load(caminho, tam)` (o icone do proprio .exe; caminho "" = este
+                  programa, tam <= 32 = pequeno), `win_tray_balloon(hwnd, titulo, texto)` (balao), `win_window_show(hwnd,
+                  on)` (esconder / mostrar e trazer a frente), `win_cursor_pos()` -> `{x, y}`, `win_menu_popup(itens,
+                  x, y, hwnd)` (itens lista de `{id, text}`, text "" = separador; retorna o id escolhido ou 0),
+                  `win_window_hold_close(on)` (o X da janela chega por `win_window_events` como `{kind: close_request}`
+                  sem destruir a janela);
                   `fs_mkdir_service(caminho)` / `fs_write_service(caminho, dados)` -- pasta/arquivo que um instalador admin
                   cria e um servico SYSTEM ainda le (DACL para SYSTEM + Administradores; Linux 0700 / 0600);
                   `lume build --subsystem windows app.src` gera exe GUI sem janela de console; sessoes `wts_active_console_session()`,
@@ -1234,7 +1245,7 @@ print run_lumeputer_demo()
 | `[L0010]` | Ligacao              | Um simbolo definido duas vezes na mesma imagem, o que mandaria chamadas para a rotina errada. |
 | `[L0002]` | Escape de String     | Sequencia de escape desconhecida em string (validos: `\n`, `\r`, `\t`, `\b`, `\f`, `\0`, `\xHH`, `\'`, `\"`, `\\`, `\{`, `\}`, `\$`). |
 | `[W0002]` | Scanner de Segredos  | Chave privada ou token detectado no codigo-fonte durante `--protect`; remova o segredo literal. |
-| `[W0003]` | Nome Duplicado       | Um nome definido em dois modulos do mesmo programa e usado sem qualificar onde dois deles sao visiveis (aviso: cada modulo fica com o seu; usos totalmente qualificados nao avisam). Renomeie um, use `priv` em um, ou escreva `modulo.nome`. |
+| `[W0003]` | Nome Duplicado       | Um nome definido em dois modulos do mesmo programa e usado sem qualificar onde dois deles sao visiveis (erro de compilacao; usos totalmente qualificados nao avisam). Renomeie um, use `priv` em um, ou escreva `modulo.nome`. |
 | `[W0004]` | f64 com int          | Um operador aritmetico mistura f64 e int (aviso: o int e convertido em execucao). Escreva `f64(n)` para deixar explicito, ou `f64_int(x)` para um resultado int. |
 | `[W0005]` | Obsoleto             | A funcao esta marcada com `## Deprecated: <mensagem>` (comentario logo acima dela) e e chamada de outro modulo. Ela continua funcionando por pelo menos uma versao MINOR inteira (docs/STABILITY.md); passe para a substituta indicada. |
 
@@ -1250,7 +1261,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)
   lume describe|--describe [--json]
   lume targets|--targets [--json]
-  lume build [--json] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] <source.src> (values: none|standard|hardened|max|debug|release|ship)
+  lume build [--json] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
   lume run [--json] [--memory] [--profile] <source.src> [program-arguments]
   lume test [--json] [--filter <value>] [--jobs <value>] <source.src>...
@@ -1263,6 +1274,10 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume certify [--json] <source.src>
   lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] <source.src>...
   lume verify-cert [--json] [--check-source] [source.src] <certificate.json>
+  lume verify-binary [--rebuild] [--rebuild] <binary>
+  lume run-verified <binary> [args]
+  lume verify-tree <dir>
+  lume cert-attach <binary> <source.src>
   lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]
   lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [dir]
   lume pkg <audit> (served by the POSIX shim, scripts/lume_legacy.sh)
