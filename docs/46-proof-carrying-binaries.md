@@ -86,3 +86,12 @@ property of a shipped crypto binary.
 
 Deterministic `--rebuild` closure (source↔binary) is DONE (above). Further slices: let the minimal kernel re-derive
 constant-time directly; an OS-loader hook; signing the certificate for provenance.
+
+## Certified resource bounds (surfaced)
+
+A Lume function with `@bound(cycles: N)` gets a proven worst-case cycle budget (`cycles(fn) <= N`), and the minimal
+kernel already re-derives it independently (`wcet_budget(est <= bound)`); termination is likewise proven and
+re-derived. `verify-binary` now surfaces these as `wcet_bounds_proven` and `termination_proven` in the badge — so a
+proof-carrying binary carries kernel-verified worst-case cycle bounds: "provably bounded" execution (performance you
+prove, and immunity to resource-exhaustion / algorithmic-DoS). Next: a proven memory bound (`max_bytes`) and
+surfacing the per-function `cycles(fn) <= N` detail.
