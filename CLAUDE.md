@@ -27,6 +27,29 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-09 (newest first)
+
+- PROOF-CARRYING BINARIES (owner priority 0, "verify before execute") — slice 1 SHIPPED (driver-only; reuses the
+  lcert `@check-source` kernel). `lume build --cert <src> [-o <bin>]` writes a self-contained `<bin>.lcert` (format
+  `lume-pcb-v1`: binary sha256 + the certificate + the embedded bundled source, sentinel-delimited `@@LUME-PCB-CERT@@`
+  / `@@LUME-PCB-SRC@@`). `lume verify-binary [--rebuild] <bin>` confirms the cert is bound to the binary's exact bytes
+  AND the independent kernel re-binds every obligation to the embedded source. New fns in `lume_driver.src`
+  (ld_emit_pcb / ld_verify_binary / ld_pcb_* / ld_strip_flag), command-table rows + build `--cert` flag, help in
+  lcli.src + lmanual.src, design `docs/46-proof-carrying-binaries.md`, 100%-Lume self-test `scripts/pcb_selftest.src`
+  (3/3: verifies; tamper fails; no-cert refused). HONEST: "verified" = cert↔binary bytes + kernel re-derives source;
+  `--rebuild`/`source_binary_match` is experimental (needs the certify/build bundlers unified for a deterministic
+  byte-reproduction — the documented NEXT slice). NOT yet committed (holding for the 438 gate). See
+  [[killer-feature-proof-carrying-binaries]].
+- GENERAL-ADT STRUCTURAL INDUCTION (docs/45 P1, #1 prover depth) — prove AND independent certify now discharge `law`s
+  by induction over ANY user `enum` (not just the built-in list). `lcaas.src`: the real parser already keeps variant
+  field types as `ptys`; cs_townerize propagates them; cs_vind_adt builds one case per constructor with an IH per
+  recursive field, emits `(induction-adt <case>...)`. `lcert.src`: sb_read now captures `type X = enum ...`; lk_prove_sx
+  accepts `induction-adt`; sb_ind_adt re-derives it independently from the source enum decls → forgeries/false laws
+  rejected (lcert self-test test_lcert_adt_false_law_rejected). Validated: Tree/Expr proven+certified ok:true, false
+  laws runtime_checked+rejected, list induction intact, 32/0 lcert self-tests. Full 438 battery running as the gate;
+  then commit (`lcaas.src`+`lcert.src`) + install. TRAP: lcaas `use lcert`s the kernel, so REBUILD lcaas after any
+  lcert change or `certify` runs a stale embedded kernel. See [[general-adt-induction]].
+
 ## State on 2026-11-24 (newest first)
 
 - Depth-hardening checklist written: `docs/45-depth-hardening.md` — the debt between what Lume claims and what it
