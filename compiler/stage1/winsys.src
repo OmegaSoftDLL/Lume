@@ -446,6 +446,14 @@ fn ws_frame(ok, status, w, h, stride, data, dirty, acc, px, py, pv) = {ok: ok, s
 fn ws_frame_err(status) = ws_frame(0, status, 0, 0, 0, buf_new(0), Nil, 0, 0, 0, 0)
 fn win_capture_frame(cap, timeout_ms) = win_capture_frame_into(cap, timeout_ms, buf_new(0))
 fn win_capture_frame_into(cap, timeout_ms, buf) = if cap.ok == 0 then ws_frame_err("error") else if cap.mode == "gdi" then ws_frame_gdi(cap, buf) else ws_frame_dxgi(cap, timeout_ms, buf)
+## #57: the guaranteed first frame. DXGI Desktop Duplication only hands back a surface when the screen CHANGES, so on
+## a static desktop the first win_capture_frame returns "timeout"/"pointer" and a remote viewer stays black until
+## something moves. win_capture_first tries DXGI once (so it uses the real duplicated surface when one is already
+## pending) and, if that does not yield a full "frame", falls back to a GDI BitBlt of the whole display -- so the very
+## first image is ALWAYS the complete screen. Call it once right after win_capture_open, then win_capture_frame in the
+## loop (which keeps the efficient dirty-rect / "pointer" / "timeout" results for subsequent frames).
+fn win_capture_first(cap, timeout_ms) = win_capture_first_into(cap, timeout_ms, buf_new(0))
+fn win_capture_first_into(cap, timeout_ms, buf) = if cap.ok == 0 then ws_frame_err("error") else if cap.mode == "gdi" then ws_frame_gdi(cap, buf) else let f = ws_frame_dxgi(cap, timeout_ms, buf) in if f.status == "frame" then f else ws_frame_gdi(cap, buf)
 fn ws_need(buf, n) = if buf_len(buf) >= n then buf else buf_new(n)
 fn ws_frame_gdi(cap, buf) = let g = ws_gdi_into(cap.x, cap.y, cap.width, cap.height, ws_need(buf, cap.width * cap.height * 4)) in let c = win_cursor() in if g.ok == 0 then ws_frame_err("error") else ws_frame(1, "frame", g.width, g.height, g.stride, g.data, Cons({left: 0, top: 0, right: g.width, bottom: g.height}, Nil), 1, c.x - cap.x, c.y - cap.y, c.visible)
 ## DXGI_OUTDUPL_FRAME_INFO (48 bytes): AccumulatedFrames 16, PointerPosition {x 28, y 32, visible 36},
@@ -577,6 +585,17 @@ fn ws_self_exe() = if ws_win() == 0 then "" else let b = buf_new(1040) in let n 
 ## #50: the running executable's NATIVE path. On Windows os_arg_at(0) is the POSIX view (/c/Users/...), useless for
 ## ShellExecute or the registry; this returns the real C:\...\x.exe. On Linux it is argv[0].
 fn os_self_exe() = if ws_win() == 1 then ws_self_exe() else os_arg_at(0)
+
+## #58 os_local_offset() -> the machine's current UTC offset in MINUTES (local = UTC + offset; e.g. -180 for UTC-03).
+## Windows: GetTimeZoneInformation (TIME_ZONE_INFORMATION: Bias LONG @0, StandardBias LONG @84, DaylightBias LONG @168;
+## the return code is 2 in daylight, 1/0 otherwise). The offset is -(Bias + the active bias). Linux: the current ttinfo
+## gmtoff of /etc/localtime (TZif, RFC 8536) at os_unix_time(), using the 32-bit transition block (today is < 2038).
+fn ws_tz_offset_win() = let tzi = buf_new(176) in let r = ws_call("kernel32.dll", "GetTimeZoneInformation", Cons(buf_addr(tzi), Nil)) in if r == 4294967295 then 0 else let bias = ws_s32(tzi, 0) in let active = if r == 2 then ws_s32(tzi, 168) else ws_s32(tzi, 84) in 0 - (bias + active)
+fn ws_be32(s, o) = ord_at(s, o) * 16777216 + ord_at(s, o + 1) * 65536 + ord_at(s, o + 2) * 256 + ord_at(s, o + 3)
+fn ws_tzif_s32(s, o) = let v = ws_be32(s, o) in if v >= 2147483648 then v - 4294967296 else v
+fn ws_tzif_find(s, tbase, tc, now, best, i) = if i >= tc then best else if ws_tzif_s32(s, tbase + i * 4) <= now then ws_tzif_find(s, tbase, tc, now, i, i + 1) else best
+fn ws_tzif_off(s) = if count(s) < 44 or slice(s, 0, 4) != "TZif" then 0 else let tc = ws_be32(s, 32) in let ty = ws_be32(s, 36) in if ty == 0 then 0 else let tbase = 44 in let typbase = 44 + tc * 4 in let ttbase = typbase + tc in let now = os_unix_time() in let k = ws_tzif_find(s, tbase, tc, now, 0 - 1, 0) in let typi = if k < 0 then 0 else ord_at(s, typbase + k) in ws_tzif_s32(s, ttbase + typi * 6) / 60
+fn os_local_offset() = if ws_win() == 1 then ws_tz_offset_win() else ws_tzif_off(fs_read_file("/etc/localtime"))
 fn win_icon_load(path, size) = if ws_win() == 0 then 0 else let p = (if path == "" then ws_self_exe() else path) in if p == "" then 0 else let w = ws_wstr(p) in let large = buf_new(8) in let small = buf_new(8) in let n = ws_call("shell32.dll", "ExtractIconExW", ws_l5(buf_addr(w), 0, buf_addr(large), buf_addr(small), 1)) in if n == 0 or n == 4294967295 then 0 else if size != 0 and size <= 32 then (let h = ws_u64(small, 0) in if h != 0 then h else ws_u64(large, 0)) else (let h = ws_u64(large, 0) in if h != 0 then h else ws_u64(small, 0))
 fn win_window_show(hwnd, on) = if ws_win() == 0 or hwnd == 0 then 0 else if on != 0 then (let s = ws_call("user32.dll", "ShowWindow", ws_l2(hwnd, 5)) in let f = ws_call("user32.dll", "SetForegroundWindow", ws_l1(hwnd)) in 1) else (let s = ws_call("user32.dll", "ShowWindow", ws_l2(hwnd, 0)) in 1)
 fn win_window_hold_close(on) = if ws_win() == 0 then 0 else let r = sys_call(1017, 3, (if on != 0 then 1 else 0), 0, 0, 0) in 1
