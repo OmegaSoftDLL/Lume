@@ -99,7 +99,10 @@ fn tun_wait(t, ms) = if t.ok != 1 then 0 else if t.sess != 0 then (let e = tun_w
 fn tun_set_ipv4(t, addr, prefix) = if t.ok != 1 then "the interface is not open" else if t.sess != 0 then tun_win_ipv4(t, addr, prefix) else tun_linux_ipv4(t.name, addr, prefix)
 ## #51a: assign an IPv6 address + on-link prefix to the interface. Windows now works via CreateUnicastIpAddressEntry;
 ## Linux (in6_ifreq / SIOCSIFADDR on an AF_INET6 socket) is the next increment, reported rather than silently ignored.
-fn tun_set_ipv6(t, addr, prefix) = if t.ok != 1 then "the interface is not open" else if t.sess != 0 then tun_win_ipv6(t, addr, prefix) else "Linux IPv6 on a tun device is a follow-up (in6_ifreq / SIOCSIFADDR on an AF_INET6 socket)"
+## #51a Linux: in6_ifreq (addr 16, prefixlen u32 @16, ifindex u32 @20) with SIOCSIFADDR (0x8916 = 35094) on an
+## AF_INET6 socket. The device's ifindex comes from /sys/class/net/<name>/ifindex.
+fn tun_linux_ipv6(name, addr, prefix) = let a6 = t6_parse(addr) in if a6.ok == 0 or prefix < 0 or prefix > 128 then "not an IPv6 address / prefix: " + addr + "/" + str(prefix) else let ifidx = toint(fs_read_file("/sys/class/net/" + name + "/ifindex")) in if ifidx <= 0 then "cannot resolve the ifindex of " + name else let req = tun_put32(tun_put32(tun_cp16(buf_new(24), 0, a6.buf, 16, 0), 16, prefix), 20, ifidx) in if tun_sock6_ioctl(35094, req) < 0 then "SIOCSIFADDR (IPv6) failed for " + name else ""
+fn tun_set_ipv6(t, addr, prefix) = if t.ok != 1 then "the interface is not open" else if t.sess != 0 then tun_win_ipv6(t, addr, prefix) else tun_linux_ipv6(t.name, addr, prefix)
 ## #51b: the interface index, for on-link /32 and /128 routes. Windows: adapter LUID -> ConvertInterfaceLuidToIndex;
 ## Linux: /sys/class/net/<name>/ifindex.
 fn tun_ifindex(t) = if t.ok != 1 then 0 else if t.sess != 0 then (let luid = buf_new(8) in let l = tun_wcall(t.lib, "WintunGetAdapterLUID", Cons(t.fd, Cons(buf_addr(luid), Nil))) in let idx = buf_new(8) in let r = ws_callq("iphlpapi.dll", "ConvertInterfaceLuidToIndex", Cons(buf_addr(luid), Cons(buf_addr(idx), Nil))) in if r == 0 then ws_u32(idx, 0) else 0) else toint(fs_read_file("/sys/class/net/" + t.name + "/ifindex"))
@@ -212,9 +215,28 @@ fn route6_allzero(b, i) = if i >= 16 then 1 else if buf_get(b, i) != 0 then 0 el
 fn route6_copy(dst, src, o, k) = if k >= 16 then dst else route6_copy(buf_set(dst, o + k, buf_get(src, k)), src, o, k + 1)
 fn route6_rtmsg(dstb, gwb, prefix, metric, ifindex, has_gw) = let m = route6_copy(route6_copy(buf_new(80), dstb, 0, 0), gwb, 32, 0) in tun_put32(tun_put32(tun_put32(tun_put16(m, 52, prefix), 56, metric), 72, bit_or(1, (if has_gw == 1 then 2 else 0))), 76, ifindex)
 fn route6_cidr(s) = let p = route_slash(s, 0) in {addr: (if p < 0 then s else slice(s, 0, p)), prefix: (if p < 0 then 128 else toint(slice(s, p + 1, count(s))))}
-fn route6_mutate(req, dest_cidr, gateway, ifindex) = let c = route6_cidr(dest_cidr) in let d = t6_parse(c.addr) in let g = t6_parse(gateway) in if d.ok == 0 or g.ok == 0 or c.prefix < 0 or c.prefix > 128 then 0 else if os_platform() == "windows" then 0 else if tun_sock6_ioctl(req, route6_rtmsg(d.buf, g.buf, c.prefix, 1, ifindex, (if route6_allzero(g.buf, 0) == 1 then 0 else 1))) < 0 then 0 else 1
+## #51b Windows IPv6 route via CreateIpForwardEntry2 (the old CreateIpForwardEntry is IPv4-only and its fixed metric
+## 1 was refused). MIB_IPFORWARD_ROW2: InterfaceIndex u32 @8; DestinationPrefix.Prefix SOCKADDR_IN6 @12 (family @12,
+## addr @20); DestinationPrefix.PrefixLength @40; NextHop SOCKADDR_IN6 @44 (family @44, addr @52 = 0 for on-link).
+## InitializeIpForwardEntry2 fills the metric/protocol defaults (so the interface metric is used, not a forced 1).
+fn route6_win(add, dstb, gwb, prefix, ifindex) = let row = buf_new(112) in let z = ws_callq("iphlpapi.dll", "InitializeIpForwardEntry2", Cons(buf_addr(row), Nil)) in let r = route6_copy(tun_put16(tun_put32(row, 8, ifindex), 12, 23), dstb, 20, 0) in let r2 = route6_copy(tun_put16(buf_set(r, 40, prefix), 44, 23), gwb, 52, 0) in let f = if add == 1 then "CreateIpForwardEntry2" else "DeleteIpForwardEntry2" in if ws_callq("iphlpapi.dll", f, Cons(buf_addr(row), Nil)) == 0 then 1 else 0
+fn route6_mutate(req, dest_cidr, gateway, ifindex) = let c = route6_cidr(dest_cidr) in let d = t6_parse(c.addr) in let g = t6_parse(gateway) in if d.ok == 0 or g.ok == 0 or c.prefix < 0 or c.prefix > 128 then 0 else if os_platform() == "windows" then route6_win((if req == 35083 then 1 else 0), d.buf, g.buf, c.prefix, ifindex) else if tun_sock6_ioctl(req, route6_rtmsg(d.buf, g.buf, c.prefix, 1, ifindex, (if route6_allzero(g.buf, 0) == 1 then 0 else 1))) < 0 then 0 else 1
 fn route6_add(dest_cidr, gateway, ifindex) = route6_mutate(35083, dest_cidr, gateway, ifindex)
 fn route6_del(dest_cidr, gateway, ifindex) = route6_mutate(35084, dest_cidr, gateway, ifindex)
+
+## --- DNS on the interface (#51c) + split DNS via NRPT (#51d) ----------------------------------------------------------
+## tun_set_dns(t, suffix, servers): set this adapter's connection-specific DNS suffix and name servers. Windows:
+## SetInterfaceDnsSettings on the adapter's GUID (the same deterministic GUID WintunCreateAdapter used). DNS_INTERFACE_
+## SETTINGS v1: Version u32 @0 = 1; Flags u64 @8 (NAMESERVER 0x1 | DOMAIN 0x2); Domain PWSTR @16; NameServer PWSTR @24.
+## `servers` is a comma- or space-separated list. Linux is a follow-up (/etc/resolv.conf / systemd-resolved).
+fn tun_set_dns(t, suffix, servers) = if t.ok != 1 then "the interface is not open" else if t.sess == 0 then "Linux interface DNS is a follow-up (/etc/resolv.conf or systemd-resolved)" else let g = tun_guid(t.name) in let dom = ws_wstr(suffix) in let ns = ws_wstr(servers) in let st0 = tun_put32(tun_put32(buf_new(64), 0, 1), 8, 3) in let st1 = route_put64(st0, 16, buf_addr(dom), 0) in let st = route_put64(st1, 24, buf_addr(ns), 0) in let r = ws_callq("iphlpapi.dll", "SetInterfaceDnsSettings", Cons(buf_addr(g), Cons(buf_addr(st), Nil))) in if r == 0 then "" else "SetInterfaceDnsSettings failed (Win32 error " + str(r) + ")"
+## #51d split DNS via the Name Resolution Policy Table: resolve `suffix` (e.g. ".lume") through `server` (e.g.
+## "100.100.100.100") while the rest of DNS is unchanged. The NRPT rule is a registry key under DnsPolicyConfig:
+## Name (REG_MULTI_SZ = the namespace), GenericDNSServers (the server IPs), ConfigOptions = 8 (use GenericDNSServers),
+## Version = 2. Needs an elevated token. tun_nrpt_del removes the rule.
+fn tun_nrpt_key() = "SOFTWARE" + tun_bs() + "Policies" + tun_bs() + "Microsoft" + tun_bs() + "Windows NT" + tun_bs() + "DnsClient" + tun_bs() + "DnsPolicyConfig" + tun_bs() + "Lume-MagicDNS"
+fn tun_nrpt_add(suffix, server) = if os_platform() != "windows" then "NRPT is Windows-only (Linux uses systemd-resolved split DNS)" else let key = tun_nrpt_key() in if reg_set_multisz("HKLM", key, "Name", suffix) == 1 and reg_set_string("HKLM", key, "GenericDNSServers", server) == 1 and reg_set_dword("HKLM", key, "ConfigOptions", 8) == 1 and reg_set_dword("HKLM", key, "Version", 2) == 1 then "" else "NRPT rule write failed (an elevated token is needed)"
+fn tun_nrpt_del() = if os_platform() != "windows" then "NRPT is Windows-only" else if reg_delete_tree("HKLM", tun_nrpt_key()) == 1 then "" else "NRPT rule delete failed (an elevated token is needed)"
 
 ## --- route tests (#7) ---------------------------------------------------------------------------------------------
 ## headless-safe: route_list is read-only; packing / parse tests are deterministic on every OS; a real add+delete
