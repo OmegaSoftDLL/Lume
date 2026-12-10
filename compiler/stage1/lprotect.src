@@ -23,6 +23,12 @@
 ##     - Bricks W1–W5 provide "obfuscation-grade protection against casual static inspection / strings / symbol scraping"
 ##       (symbol stripping, XOR literal masking, MBA algebraic identities, and startup seal checks), distinct from
 ##       the cryptographic FIPS 180-4 SHA-256 integrity digests used for build/sidecar tamper evidence.
+##   - #54 performance: the symbol rewrite is NEAR-LINEAR in the assembly size. The user-function table is loaded
+##     once into a name->obf hash map (`use map`); every label, `call` and `jmp` is a single O(1) map_get, and a
+##     `.Ltail_<name>` label reads the name token after `.Ltail_` and looks it up -- no per-line scan of the whole
+##     function list (the old O(lines x functions) that timed out on a 15 MB program).
+
+use map
 
 fn lp_isws(c) = c == " " or c == "\t" or c == "\r"
 fn lp_isdigit(c) = c >= "0" and c <= "9"
@@ -193,22 +199,23 @@ fn lp_collect_ufns(lines, sec, idx) = match lines
     Nil        => Nil
     Cons(h, t) => let tr = lp_trim(h) in if tr == ".section .text" then lp_collect_ufns(t, 0, idx) else if tr == ".section .rodata" then lp_collect_ufns(t, 1, idx) else if sec == 0 and (tr == "## __lume_rt_boundary" or tr == "alloc:" or tr == "_start:") then Nil else if sec == 0 and lp_endswith(tr, ":") == 1 then let nm = slice(tr, 0, count(tr) - 1) in if lp_is_user_fn(nm) == 1 then Cons({nm: nm, obf: "_L_F" + str(idx)}, lp_collect_ufns(t, sec, idx + 1)) else lp_collect_ufns(t, sec, idx) else lp_collect_ufns(t, sec, idx)
 
-fn lp_lookup_ufn(fmap, nm) = match fmap
-    Nil        => ""
-    Cons(h, t) => if h.nm == nm then h.obf else lp_lookup_ufn(t, nm)
+## #54: the user-function table as a name->obf hash map, built once; map_get is "" when the name is not a user fn
+## (the obf names are "_L_F<idx>", never ""), so map_get matches the old lp_lookup_ufn semantics in O(1).
+fn lp_fmap_to_map(fmap, m) = match fmap
+    Nil        => m
+    Cons(h, t) => lp_fmap_to_map(t, map_put(m, h.nm, h.obf))
 
 ## a jmp to a renamed function (a tail call of a raw runtime routine: `jmp rt_fs_put`) takes the new name like a
 ## call does; any other jmp only has its `.Ltail_NAME` loop label renamed
 ## any jump (jmp, and the conditional ones the runtime uses to reach its stops: `js __rt_goob`, `jz __rt_not_str`)
 fn lp_isjump(tr) = if lp_startswith(tr, "j") == 0 then 0 else let sp = lp_find_sub(tr, " ", 0) in if sp < 2 or sp > 4 then 0 else if lp_find_sub(tr, ",", 0) >= 0 or lp_find_sub(tr, "*", 0) >= 0 then 0 else 1
-fn lp_rewrite_jmp(h, tr, fmap) = let sp = lp_find_sub(tr, " ", 0) in let obf = lp_lookup_ufn(fmap, lp_trim(slice(tr, sp + 1, count(tr)))) in if obf != "" then "    " + slice(tr, 0, sp) + " " + obf else lp_rewrite_tail_lbl(h, fmap)
-## #53b: a function label `.Ltail_<name>` must match on a WORD BOUNDARY, else `.Ltail_f` matches inside `.Ltail_f2`
-## and both rewrite to the same obfuscated symbol -> lasm [L0010] "defined twice". Accept the match only when the name
-## ends there (the next char is not a letter, digit or underscore); otherwise try the next (longer) function.
+fn lp_rewrite_jmp(h, tr, fmmap) = let sp = lp_find_sub(tr, " ", 0) in let obf = map_get(fmmap, lp_trim(slice(tr, sp + 1, count(tr)))) in if obf != "" then "    " + slice(tr, 0, sp) + " " + obf else lp_rewrite_tail_lbl(h, fmmap)
+## #53b + #54: a `.Ltail_<name>` label is rewritten by reading the name TOKEN right after `.Ltail_` (word chars up to
+## the first non-word char -- so `.Ltail_f` never swallows `.Ltail_f2`) and looking it up once; no scan of the table.
+## A line carries at most one `.Ltail_`; if the token is not a user function (map_get == "") the line is unchanged.
 fn lp_is_word_char(c) = (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
-fn lp_rewrite_tail_lbl(s, fmap) = match fmap
-    Nil        => s
-    Cons(h, t) => let pat = ".Ltail_" + h.nm in let pos = lp_find_sub(s, pat, 0) in let endp = pos + count(pat) in if pos >= 0 and (endp >= count(s) or lp_is_word_char(at(s, endp)) == 0) then slice(s, 0, pos) + ".Ltail_" + h.obf + slice(s, pos + count(pat), count(s)) else lp_rewrite_tail_lbl(s, t)
+fn lp_word_end(s, i) = if i >= count(s) or lp_is_word_char(at(s, i)) == 0 then i else lp_word_end(s, i + 1)
+fn lp_rewrite_tail_lbl(s, fmmap) = let pos = lp_find_sub(s, ".Ltail_", 0) in if pos < 0 then s else let ns = pos + 7 in let ne = lp_word_end(s, ns) in let obf = map_get(fmmap, slice(s, ns, ne)) in if obf == "" then s else slice(s, 0, pos) + ".Ltail_" + obf + slice(s, ne, count(s))
 
 fn lp_next_is_mkint(t) = match t
     Nil        => 0
@@ -238,7 +245,7 @@ fn lp_hd(t) = match t
 fn lp_cell_hdr(h, np, pidx) = if np != pidx then "    .quad " + str((count("E#" + str(pidx)) + 1) * 256 + 1) else h
 fn lp_xform_rodata_asciz(h, tr, cur_lab, cfg, pidx) = let raw = lp_asciz_raw(tr) in let is_panic = lp_startswith(raw, "lume: ") == 1 and lp_startswith(raw, "lume: out of memory") == 0 in let stripped = if is_panic == 1 then "    .asciz \"E#" + str(pidx) + "\\n\"" else h in let np = if is_panic == 1 then pidx + 1 else pidx in let enc = (cfg.level == "hardened" or cfg.level == "max") and lp_has(cfg.mlabs, cur_lab) == 1 in {line: if enc == 1 then lp_encrypt_asciz(lp_trim(stripped), cfg.k) else stripped, pidx: np}
 
-fn lp_xform_text_line(h, tr, t, cfg, fidx) = if tr == "_start:" and cfg.level == "max" then lp_seal_start_guard() else if lp_endswith(tr, ":") == 1 then let nm = slice(tr, 0, count(tr) - 1) in let obf = lp_lookup_ufn(cfg.fmap, nm) in if obf != "" then obf + ":" else lp_rewrite_tail_lbl(h, cfg.fmap) else if lp_startswith(tr, "call ") == 1 then let callee = lp_trim(slice(tr, 5, count(tr))) in let obf = lp_lookup_ufn(cfg.fmap, callee) in if obf != "" then "    call " + obf else h else if lp_isjump(tr) == 1 then lp_rewrite_jmp(h, tr, cfg.fmap) else if (cfg.level == "hardened" or cfg.level == "max") and lp_next_is_mkint(t) == 1 then let mba = lp_mba_imm_rdi(tr, cfg.k, fidx) in if mba != "" then mba else h else h
+fn lp_xform_text_line(h, tr, t, cfg, fidx) = if tr == "_start:" and cfg.level == "max" then lp_seal_start_guard() else if lp_endswith(tr, ":") == 1 then let nm = slice(tr, 0, count(tr) - 1) in let obf = map_get(cfg.fmmap, nm) in if obf != "" then obf + ":" else lp_rewrite_tail_lbl(h, cfg.fmmap) else if lp_startswith(tr, "call ") == 1 then let callee = lp_trim(slice(tr, 5, count(tr))) in let obf = map_get(cfg.fmmap, callee) in if obf != "" then "    call " + obf else h else if lp_isjump(tr) == 1 then lp_rewrite_jmp(h, tr, cfg.fmmap) else if (cfg.level == "hardened" or cfg.level == "max") and lp_next_is_mkint(t) == 1 then let mba = lp_mba_imm_rdi(tr, cfg.k, fidx) in if mba != "" then mba else h else h
 
 fn lp_xform_lines(lines, cfg, sec, cur_lab, pidx, fidx) = match lines
     Nil        => let kd = if cfg.level == "hardened" or cfg.level == "max" then Cons("    .section .rodata\n.Lprotect_key:\n    .byte " + lp_key_bytes_asm(cfg.k), Nil) else Nil in let sl = if cfg.level == "max" then Cons("    .section .rodata\n.Lprotect_seal:\n    .asciz \"LUME_SEAL:" + lp_key_hex(cfg.k) + "\"", Nil) else Nil in lp_app(kd, sl)
@@ -248,7 +255,7 @@ fn lp_parse_header(hdr) = let tr = lp_trim(hdr) in if lp_startswith(tr, "@lsym "
 
 fn lp_run(lines) = match lines
     Nil        => ""
-    Cons(h, t) => let hd = lp_parse_header(h) in if hd.mode == "symbolize" then lp_symbolize(hd.level, t) else if hd.mode == "scan-secrets" then lp_scan_secrets(t) else if hd.mode == "lsym" then lp_emit_lsym(hd.level, "deterministic-v1", t) else let k = lp_derive_key16(hd.level, lp_joinsep(t, "\n")) in let cfg = {level: hd.level, k: k, mlabs: lp_collect_mkstr_labs(t), fmap: lp_collect_ufns(t, 0, 1)} in lp_joinsep(lp_xform_lines(t, cfg, 0, "", 1, 1), "\n")
+    Cons(h, t) => let hd = lp_parse_header(h) in if hd.mode == "symbolize" then lp_symbolize(hd.level, t) else if hd.mode == "scan-secrets" then lp_scan_secrets(t) else if hd.mode == "lsym" then lp_emit_lsym(hd.level, "deterministic-v1", t) else let k = lp_derive_key16(hd.level, lp_joinsep(t, "\n")) in let ulist = lp_collect_ufns(t, 0, 1) in let cfg = {level: hd.level, k: k, mlabs: lp_collect_mkstr_labs(t), fmmap: lp_fmap_to_map(ulist, map_new())} in lp_joinsep(lp_xform_lines(t, cfg, 0, "", 1, 1), "\n")
 
 fn test_scan_secrets_w0002() = let bad = lp_run(Cons("@scan-secrets", Cons("fn key() = \"sk-live-secret123\"", Nil))) in let ok = lp_run(Cons("@scan-secrets", Cons("fn key() = secret_new(\"sk-live-secret123\")", Nil))) in if lp_find_sub(bad, "W0002", 0) >= 0 and lp_find_sub(ok, "\"ok\":true", 0) >= 0 then 1 else 0
 
