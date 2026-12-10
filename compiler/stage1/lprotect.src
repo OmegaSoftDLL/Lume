@@ -184,7 +184,10 @@ fn lp_mkstr_enc_stub(k) = "mkstr_enc:\n    pushq %rcx\n    pushq %rdx\n    pushq
 
 fn lp_mba_prologue(fn_idx) = let mask = (fn_idx * 73 + 19) % 120 + 1 in "    addq $" + str(mask) + ", %rax\n    xorq $0, %rax\n    subq $" + str(mask) + ", %rax"
 
-fn lp_seal_start_guard() = "_start:\n    leaq .Lprotect_seal(%rip), %rdi\n    xorq %rcx, %rcx\n    movb (%rdi,%rcx), %dl\n    cmpb $76, %dl\n    je .Lseal_ok\n    movq $60, %rax\n    movq $99, %rdi\n    syscall\n.Lseal_ok:"
+## #53c: on a seal mismatch (tampered binary) abort PORTABLY -- a null dereference crashes on both Linux (SIGSEGV)
+## and Windows (access violation -> the layer's exception handler terminates the process). The old Linux `syscall`
+## exit had no Windows form, so the max guard broke Windows binaries.
+fn lp_seal_start_guard() = "_start:\n    leaq .Lprotect_seal(%rip), %rdi\n    xorq %rcx, %rcx\n    movb (%rdi,%rcx), %dl\n    cmpb $76, %dl\n    je .Lseal_ok\n    xorq %r11, %r11\n    movq (%r11), %r11\n.Lseal_ok:"
 
 fn lp_collect_ufns(lines, sec, idx) = match lines
     Nil        => Nil
@@ -199,9 +202,13 @@ fn lp_lookup_ufn(fmap, nm) = match fmap
 ## any jump (jmp, and the conditional ones the runtime uses to reach its stops: `js __rt_goob`, `jz __rt_not_str`)
 fn lp_isjump(tr) = if lp_startswith(tr, "j") == 0 then 0 else let sp = lp_find_sub(tr, " ", 0) in if sp < 2 or sp > 4 then 0 else if lp_find_sub(tr, ",", 0) >= 0 or lp_find_sub(tr, "*", 0) >= 0 then 0 else 1
 fn lp_rewrite_jmp(h, tr, fmap) = let sp = lp_find_sub(tr, " ", 0) in let obf = lp_lookup_ufn(fmap, lp_trim(slice(tr, sp + 1, count(tr)))) in if obf != "" then "    " + slice(tr, 0, sp) + " " + obf else lp_rewrite_tail_lbl(h, fmap)
+## #53b: a function label `.Ltail_<name>` must match on a WORD BOUNDARY, else `.Ltail_f` matches inside `.Ltail_f2`
+## and both rewrite to the same obfuscated symbol -> lasm [L0010] "defined twice". Accept the match only when the name
+## ends there (the next char is not a letter, digit or underscore); otherwise try the next (longer) function.
+fn lp_is_word_char(c) = (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9") or c == "_"
 fn lp_rewrite_tail_lbl(s, fmap) = match fmap
     Nil        => s
-    Cons(h, t) => let pat = ".Ltail_" + h.nm in let pos = lp_find_sub(s, pat, 0) in if pos >= 0 then slice(s, 0, pos) + ".Ltail_" + h.obf + slice(s, pos + count(pat), count(s)) else lp_rewrite_tail_lbl(s, t)
+    Cons(h, t) => let pat = ".Ltail_" + h.nm in let pos = lp_find_sub(s, pat, 0) in let endp = pos + count(pat) in if pos >= 0 and (endp >= count(s) or lp_is_word_char(at(s, endp)) == 0) then slice(s, 0, pos) + ".Ltail_" + h.obf + slice(s, pos + count(pat), count(s)) else lp_rewrite_tail_lbl(s, t)
 
 fn lp_next_is_mkint(t) = match t
     Nil        => 0
@@ -217,7 +224,7 @@ fn lp_imm_parts(tr) = let c = lp_find_sub(tr, ", ", 0) in {num: slice(tr, 6, c),
 fn lp_imm_ok(nm) = let neg = count(nm) > 0 and at(nm, 0) == "-" in let d = if neg then slice(nm, 1, count(nm)) else nm in lp_all_digits(d, 0, count(d))
 fn lp_imm_val(nm) = if at(nm, 0) == "-" then 0 - toint(slice(nm, 1, count(nm))) else toint(nm)
 fn lp_mask_word(k) = bit_or(lp_kb(k, 0), bit_or(bit_shl(lp_kb(k, 1), 8), bit_or(bit_shl(lp_kb(k, 2), 16), bit_or(bit_shl(lp_kb(k, 3), 24), bit_or(bit_shl(lp_kb(k, 4), 32), bit_or(bit_shl(lp_kb(k, 5), 40), bit_or(bit_shl(lp_kb(k, 6), 48), bit_shl(lp_kb(k, 7) - lp_kb(k, 7) / 128 * 128, 56))))))))
-fn lp_mask_imm2(v, reg, k, fidx) = if v >= 0 - 2147483648 and v <= 2147483647 then lp_mask_small(v, reg, k, fidx) else let m = lp_mask_word(k) in "    movq $" + str(bit_xor(v, m)) + ", " + reg + "\n    movq $" + str(m) + ", %r11\n    xorq %r11, " + reg
+fn lp_mask_imm2(v, reg, k, fidx) = if v >= 0 - 2147483648 and v <= 2147483647 then lp_mask_small(v, reg, k, fidx) else let m = lp_mask_word(k) in "    pushq %r11\n    movq $" + str(bit_xor(v, m)) + ", " + reg + "\n    movq $" + str(m) + ", %r11\n    xorq %r11, " + reg + "\n    popq %r11"
 fn lp_mask_small(v, reg, k, fidx) = if reg != "%rax" or v < 0 or v > 9999999 then "" else let d = (lp_kb(k, 0) * 13 + fidx * 7) % 97 + 1 in "    movq $" + str(v + d) + ", %rax\n    subq $" + str(d) + ", %rax"
 fn lp_mask_imm(tr, k, fidx) = if lp_startswith(tr, "movq $") == 0 then "" else let p = lp_imm_parts(tr) in if lp_is_valreg(p.reg) == 0 or lp_imm_ok(p.num) == 0 then "" else lp_mask_imm2(lp_imm_val(p.num), p.reg, k, fidx)
 fn lp_is_cell_hdr(tr, cur_lab, t) = lp_startswith(tr, ".quad ") == 1 and lp_startswith(cur_lab, ".Ls_") == 1 and lp_next_asciz(t) == 1
