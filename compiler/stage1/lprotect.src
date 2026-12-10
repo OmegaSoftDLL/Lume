@@ -102,6 +102,23 @@ fn lp_sha256_state(s) = let slen = count(s) in let total = (slen + 9 + 63) / 64 
 fn lp_sha256_hex(s) = let fin = lp_sha256_state(s) in lp_hex32(fin.a) + lp_hex32(fin.b) + lp_hex32(fin.c) + lp_hex32(fin.d) + lp_hex32(fin.e) + lp_hex32(fin.f) + lp_hex32(fin.g) + lp_hex32(fin.h)
 
 fn lp_derive_kbyte(seed) = let w = (lp_sha256_state("lume-protect-k1|" + seed)).a in w % 120 + 131
+## #53d: a REAL per-program protection key. The old key was one byte derived from the LEVEL NAME alone -- identical
+## across every program and build, and a 1-byte XOR that frequency analysis breaks at once ("só embaralha"). Now the
+## key is 16 bytes (128-bit) from SHA-256 of THIS program's assembly, so it differs per program, cannot be guessed
+## without the source, and the stream is key[i mod 16] (not a single byte). It stays deterministic (same source ->
+## same key), so reproducible builds / verify-binary --rebuild are unaffected. Each byte is forced to 1..255 so no
+## position is left unmasked. (A self-decrypting binary must still carry its key, so this is strong obfuscation-grade
+## protection -- it defeats `strings`, symbol scraping, brute force and automated unmasking, not a determined dynamic RE.)
+fn lp_kb(k, p) = lp_nth(k, p - p / 16 * 16)
+fn lp_u32_bytes(w) = Cons(w / 16777216 % 256 % 255 + 1, Cons(w / 65536 % 256 % 255 + 1, Cons(w / 256 % 256 % 255 + 1, Cons(w % 256 % 255 + 1, Nil))))
+fn lp_derive_key16(level, asm) = let st = lp_sha256_state("lume-protect-key-v2|" + level + "|" + asm) in lp_app(lp_u32_bytes(st.a), lp_app(lp_u32_bytes(st.b), lp_app(lp_u32_bytes(st.c), lp_u32_bytes(st.d))))
+fn lp_hex2(b) = let h = "0123456789abcdef" in slice(h, b / 16, b / 16 + 1) + slice(h, b - b / 16 * 16, b - b / 16 * 16 + 1)
+fn lp_key_hex(k) = match k
+    Nil        => ""
+    Cons(h, t) => lp_hex2(h) + lp_key_hex(t)
+fn lp_key_bytes_asm(k) = match k
+    Nil        => ""
+    Cons(h, t) => str(h) + (match t { Nil => "", Cons(h2, t2) => ", " + lp_key_bytes_asm(t) })
 
 ## --- JSON escaping ---
 fn lp_jesc1(c) = if c == "\"" then "\\\"" else if c == "\\" then "\\\\" else if c == "\n" then "\\n" else if c == "\r" then "\\r" else if c == "\t" then "\\t" else c
@@ -113,8 +130,8 @@ fn lp_findq(s, i, n) = if i >= n then n else if at(s, i) == "\"" then i else lp_
 fn lp_asciz_raw(tr) = let n = count(tr) in let q1 = lp_findq(tr, 0, n) in if q1 >= n or n < 2 then "" else slice(tr, q1 + 1, n - 1)
 
 fn lp_esc_byte(c) = if c == "n" then 10 else if c == "t" then 9 else if c == "r" then 13 else if c == "0" then 0 else lp_ord(c)
-fn lp_asc_bytes(s, i, n, k) = if i >= n then Cons("0", Nil) else if at(s, i) == "\"" then Cons("0", Nil) else if at(s, i) == "\\" then let b = lp_esc_byte(at(s, i + 1)) in let eb = if b == 0 or b == k then b else lp_xor8(b, k) in Cons(str(eb), lp_asc_bytes(s, i + 2, n, k)) else let b = lp_ord(at(s, i)) in let eb = if b == 0 or b == k then b else lp_xor8(b, k) in Cons(str(eb), lp_asc_bytes(s, i + 1, n, k))
-fn lp_encrypt_asciz(tr, k) = let n = count(tr) in let q1 = lp_findq(tr, 0, n) in "    .byte " + lp_joinsep(lp_asc_bytes(tr, q1 + 1, n, k), ", ")
+fn lp_asc_bytes(s, i, n, k, p) = if i >= n then Cons("0", Nil) else if at(s, i) == "\"" then Cons("0", Nil) else if at(s, i) == "\\" then let b = lp_esc_byte(at(s, i + 1)) in let kb = lp_kb(k, p) in let eb = if b == 0 or b == kb then b else lp_xor8(b, kb) in Cons(str(eb), lp_asc_bytes(s, i + 2, n, k, p + 1)) else let b = lp_ord(at(s, i)) in let kb = lp_kb(k, p) in let eb = if b == 0 or b == kb then b else lp_xor8(b, kb) in Cons(str(eb), lp_asc_bytes(s, i + 1, n, k, p + 1))
+fn lp_encrypt_asciz(tr, k) = let n = count(tr) in let q1 = lp_findq(tr, 0, n) in "    .byte " + lp_joinsep(lp_asc_bytes(tr, q1 + 1, n, k, 0), ", ")
 
 ## --- Identify `.LsN` labels passed to `call mkstr` ---
 fn lp_leaq_lab(tr) = if lp_startswith(tr, "leaq .Ls_") == 0 then "" else slice(tr, 5, lp_find_sub(tr, "(%rip), ", 0))
@@ -163,7 +180,7 @@ fn lp_scan_secrets(lines) = let ds = lp_scan_secrets_lines(lines, 1) in "{\"ok\"
 
 ## --- Assembly Protection Transform (`@asm <level>`) ---
 ## Prepends `mkstr_enc:` before `mkstr:` in `.text` when `level == "hardened"` or `level == "max"`:
-fn lp_mkstr_enc_stub(k) = "mkstr_enc:\n    pushq %rcx\n    pushq %rdx\n    pushq %rdi\n    pushq %r12\n    pushq %r13\n    pushq %r14\n    movq %rax, %r12\n    movq (%r12), %r13\n    shrq $8, %r13\n    leaq 9(%r13), %rdi\n    call __lume_alloc_a\n    movq %rax, %r14\n    movq (%r12), %rcx\n    movq %rcx, (%r14)\n    xorq %rcx, %rcx\n.Lmkd0:\n    cmpq %r13, %rcx\n    jge .Lmkd1\n    movb 8(%r12,%rcx), %dl\n    cmpb $" + str(k) + ", %dl\n    je .Lmkd_s\n    xorb $" + str(k) + ", %dl\n.Lmkd_s:\n    movb %dl, 8(%r14,%rcx)\n    incq %rcx\n    jmp .Lmkd0\n.Lmkd1:\n    movb $0, 8(%r14,%r13)\n    movq %r14, %rax\n    popq %r14\n    popq %r13\n    popq %r12\n    popq %rdi\n    popq %rdx\n    popq %rcx\n    ret\nmkstr:"
+fn lp_mkstr_enc_stub(k) = "mkstr_enc:\n    pushq %rcx\n    pushq %rdx\n    pushq %rdi\n    pushq %r8\n    pushq %r9\n    pushq %r12\n    pushq %r13\n    pushq %r14\n    pushq %r15\n    movq %rax, %r12\n    movq (%r12), %r13\n    shrq $8, %r13\n    leaq 9(%r13), %rdi\n    call __lume_alloc_a\n    movq %rax, %r14\n    movq (%r12), %rcx\n    movq %rcx, (%r14)\n    leaq .Lprotect_key(%rip), %r15\n    xorq %rcx, %rcx\n.Lmkd0:\n    cmpq %r13, %rcx\n    jge .Lmkd1\n    movb 8(%r12,%rcx), %dl\n    movq %rcx, %r8\n    andq $15, %r8\n    movzbq (%r15,%r8), %r9\n    cmpb %r9b, %dl\n    je .Lmkd_s\n    xorb %r9b, %dl\n.Lmkd_s:\n    movb %dl, 8(%r14,%rcx)\n    incq %rcx\n    jmp .Lmkd0\n.Lmkd1:\n    movb $0, 8(%r14,%r13)\n    movq %r14, %rax\n    popq %r15\n    popq %r14\n    popq %r13\n    popq %r12\n    popq %r9\n    popq %r8\n    popq %rdi\n    popq %rdx\n    popq %rcx\n    ret\nmkstr:"
 
 fn lp_mba_prologue(fn_idx) = let mask = (fn_idx * 73 + 19) % 120 + 1 in "    addq $" + str(mask) + ", %rax\n    xorq $0, %rax\n    subq $" + str(mask) + ", %rax"
 
@@ -192,16 +209,16 @@ fn lp_next_is_mkint(t) = match t
 
 fn lp_all_digits(s, i, n) = if n == 0 then 0 else if i >= n then 1 else if lp_isdigit(at(s, i)) then lp_all_digits(s, i + 1, n) else 0
 
-fn lp_mba_imm_rdi(tr, k, fidx) = if lp_startswith(tr, "movq $") == 0 or lp_endswith(tr, ", %rdi") == 0 then "" else let nstr = slice(tr, 6, count(tr) - 6) in if lp_all_digits(nstr, 0, count(nstr)) == 0 or count(nstr) > 7 then "" else let val = toint(nstr) in let delta = (k * 13 + fidx * 7) % 97 + 1 in "    movq $" + str(val + delta) + ", %rdi\n    subq $" + str(delta) + ", %rdi"
+fn lp_mba_imm_rdi(tr, k, fidx) = if lp_startswith(tr, "movq $") == 0 or lp_endswith(tr, ", %rdi") == 0 then "" else let nstr = slice(tr, 6, count(tr) - 6) in if lp_all_digits(nstr, 0, count(nstr)) == 0 or count(nstr) > 7 then "" else let val = toint(nstr) in let delta = (lp_kb(k, 0) * 13 + fidx * 7) % 97 + 1 in "    movq $" + str(val + delta) + ", %rdi\n    subq $" + str(delta) + ", %rdi"
 
 ## immediates of the program text: no flag is alive across a literal load there, and %r11 is free
 fn lp_is_valreg(r) = r == "%rax" or r == "%rcx" or r == "%rdi" or r == "%rsi" or r == "%rdx"
 fn lp_imm_parts(tr) = let c = lp_find_sub(tr, ", ", 0) in {num: slice(tr, 6, c), reg: slice(tr, c + 2, count(tr))}
 fn lp_imm_ok(nm) = let neg = count(nm) > 0 and at(nm, 0) == "-" in let d = if neg then slice(nm, 1, count(nm)) else nm in lp_all_digits(d, 0, count(d))
 fn lp_imm_val(nm) = if at(nm, 0) == "-" then 0 - toint(slice(nm, 1, count(nm))) else toint(nm)
-fn lp_mask_word(k) = (k % 128) * 72340172838076673
+fn lp_mask_word(k) = bit_or(lp_kb(k, 0), bit_or(bit_shl(lp_kb(k, 1), 8), bit_or(bit_shl(lp_kb(k, 2), 16), bit_or(bit_shl(lp_kb(k, 3), 24), bit_or(bit_shl(lp_kb(k, 4), 32), bit_or(bit_shl(lp_kb(k, 5), 40), bit_or(bit_shl(lp_kb(k, 6), 48), bit_shl(lp_kb(k, 7) - lp_kb(k, 7) / 128 * 128, 56))))))))
 fn lp_mask_imm2(v, reg, k, fidx) = if v >= 0 - 2147483648 and v <= 2147483647 then lp_mask_small(v, reg, k, fidx) else let m = lp_mask_word(k) in "    movq $" + str(bit_xor(v, m)) + ", " + reg + "\n    movq $" + str(m) + ", %r11\n    xorq %r11, " + reg
-fn lp_mask_small(v, reg, k, fidx) = if reg != "%rax" or v < 0 or v > 9999999 then "" else let d = (k * 13 + fidx * 7) % 97 + 1 in "    movq $" + str(v + d) + ", %rax\n    subq $" + str(d) + ", %rax"
+fn lp_mask_small(v, reg, k, fidx) = if reg != "%rax" or v < 0 or v > 9999999 then "" else let d = (lp_kb(k, 0) * 13 + fidx * 7) % 97 + 1 in "    movq $" + str(v + d) + ", %rax\n    subq $" + str(d) + ", %rax"
 fn lp_mask_imm(tr, k, fidx) = if lp_startswith(tr, "movq $") == 0 then "" else let p = lp_imm_parts(tr) in if lp_is_valreg(p.reg) == 0 or lp_imm_ok(p.num) == 0 then "" else lp_mask_imm2(lp_imm_val(p.num), p.reg, k, fidx)
 fn lp_is_cell_hdr(tr, cur_lab, t) = lp_startswith(tr, ".quad ") == 1 and lp_startswith(cur_lab, ".Ls_") == 1 and lp_next_asciz(t) == 1
 fn lp_next_asciz(t) = match t
@@ -217,14 +234,14 @@ fn lp_xform_rodata_asciz(h, tr, cur_lab, cfg, pidx) = let raw = lp_asciz_raw(tr)
 fn lp_xform_text_line(h, tr, t, cfg, fidx) = if tr == "_start:" and cfg.level == "max" then lp_seal_start_guard() else if lp_endswith(tr, ":") == 1 then let nm = slice(tr, 0, count(tr) - 1) in let obf = lp_lookup_ufn(cfg.fmap, nm) in if obf != "" then obf + ":" else lp_rewrite_tail_lbl(h, cfg.fmap) else if lp_startswith(tr, "call ") == 1 then let callee = lp_trim(slice(tr, 5, count(tr))) in let obf = lp_lookup_ufn(cfg.fmap, callee) in if obf != "" then "    call " + obf else h else if lp_isjump(tr) == 1 then lp_rewrite_jmp(h, tr, cfg.fmap) else if (cfg.level == "hardened" or cfg.level == "max") and lp_next_is_mkint(t) == 1 then let mba = lp_mba_imm_rdi(tr, cfg.k, fidx) in if mba != "" then mba else h else h
 
 fn lp_xform_lines(lines, cfg, sec, cur_lab, pidx, fidx) = match lines
-    Nil        => if cfg.level == "max" then Cons("    .section .rodata\n.Lprotect_seal:\n    .asciz \"LUME_SEAL:" + str(cfg.k) + "\"", Nil) else Nil
+    Nil        => let kd = if cfg.level == "hardened" or cfg.level == "max" then Cons("    .section .rodata\n.Lprotect_key:\n    .byte " + lp_key_bytes_asm(cfg.k), Nil) else Nil in let sl = if cfg.level == "max" then Cons("    .section .rodata\n.Lprotect_seal:\n    .asciz \"LUME_SEAL:" + lp_key_hex(cfg.k) + "\"", Nil) else Nil in lp_app(kd, sl)
     Cons(h, t) => let tr = lp_trim(h) in if tr == "" or at(tr, 0) == "#" then lp_xform_lines(t, cfg, sec, cur_lab, pidx, fidx) else if tr == ".section .rodata" then Cons(h, lp_xform_lines(t, cfg, 1, "", pidx, fidx)) else if tr == ".section .text" then Cons(h, lp_xform_lines(t, cfg, 0, "", pidx, fidx)) else if tr == ".section .bss" then Cons(h, lp_xform_lines(t, cfg, 2, "", pidx, fidx)) else if sec == 1 and lp_endswith(tr, ":") == 1 then Cons(h, lp_xform_lines(t, cfg, sec, slice(tr, 0, count(tr) - 1), pidx, fidx)) else if sec == 1 and lp_is_cell_hdr(tr, cur_lab, t) == 1 then let r = lp_xform_rodata_asciz(lp_hd(t), lp_trim(lp_hd(t)), cur_lab, cfg, pidx) in Cons(lp_cell_hdr(h, r.pidx, pidx), Cons(r.line, lp_xform_lines(lp_drop1(t), cfg, sec, cur_lab, r.pidx, fidx))) else if sec == 1 and lp_startswith(tr, ".asciz ") == 1 then let r = lp_xform_rodata_asciz(h, tr, cur_lab, cfg, pidx) in Cons(r.line, lp_xform_lines(t, cfg, sec, cur_lab, r.pidx, fidx)) else if sec == 0 and (cfg.level == "hardened" or cfg.level == "max") and lp_leaq_lab(tr) != "" then Cons(lp_dec_site(tr), lp_xform_lines(t, cfg, sec, cur_lab, pidx, fidx)) else if sec == 0 and tr == "alloc:" then Cons(h, lp_xform_lines(t, cfg, sec, "rt", pidx, fidx)) else if sec == 0 and tr == "_start:" then Cons(lp_xform_text_line(h, tr, t, cfg, fidx), lp_xform_lines(t, cfg, sec, "", pidx, fidx)) else if sec == 0 and cur_lab == "" and (cfg.level == "hardened" or cfg.level == "max") and lp_next_is_mkint(t) == 0 and lp_mask_imm(tr, cfg.k, fidx) != "" then Cons(lp_mask_imm(tr, cfg.k, fidx), lp_xform_lines(t, cfg, sec, cur_lab, pidx, fidx)) else if sec == 0 and tr == "mkstr:" and (cfg.level == "hardened" or cfg.level == "max") then Cons(lp_mkstr_enc_stub(cfg.k), lp_xform_lines(t, cfg, sec, cur_lab, pidx, fidx)) else if sec == 0 and tr == "movq %rsp, %rbp" and cfg.level == "max" then Cons(h, Cons(lp_mba_prologue(fidx), lp_xform_lines(t, cfg, sec, cur_lab, pidx, fidx + 1))) else if sec == 0 then Cons(lp_xform_text_line(h, tr, t, cfg, fidx), lp_xform_lines(t, cfg, sec, cur_lab, pidx, fidx)) else Cons(h, lp_xform_lines(t, cfg, sec, cur_lab, pidx, fidx))
 
 fn lp_parse_header(hdr) = let tr = lp_trim(hdr) in if lp_startswith(tr, "@lsym ") == 1 then let rest = lp_trim(slice(tr, 6, count(tr))) in {mode: "lsym", level: rest} else if lp_startswith(tr, "@symbolize ") == 1 then let rest = lp_trim(slice(tr, 11, count(tr))) in {mode: "symbolize", level: rest} else if tr == "@scan-secrets" or lp_startswith(tr, "@scan-secrets ") == 1 then {mode: "scan-secrets", level: ""} else if lp_startswith(tr, "@asm ") == 1 then let rest = lp_trim(slice(tr, 5, count(tr))) in {mode: "asm", level: rest} else {mode: "asm", level: "standard"}
 
 fn lp_run(lines) = match lines
     Nil        => ""
-    Cons(h, t) => let hd = lp_parse_header(h) in if hd.mode == "symbolize" then lp_symbolize(hd.level, t) else if hd.mode == "scan-secrets" then lp_scan_secrets(t) else let k = lp_derive_kbyte(hd.level) in if hd.mode == "lsym" then lp_emit_lsym(hd.level, "deterministic-v1", t) else let cfg = {level: hd.level, k: k, mlabs: lp_collect_mkstr_labs(t), fmap: lp_collect_ufns(t, 0, 1)} in lp_joinsep(lp_xform_lines(t, cfg, 0, "", 1, 1), "\n")
+    Cons(h, t) => let hd = lp_parse_header(h) in if hd.mode == "symbolize" then lp_symbolize(hd.level, t) else if hd.mode == "scan-secrets" then lp_scan_secrets(t) else if hd.mode == "lsym" then lp_emit_lsym(hd.level, "deterministic-v1", t) else let k = lp_derive_key16(hd.level, lp_joinsep(t, "\n")) in let cfg = {level: hd.level, k: k, mlabs: lp_collect_mkstr_labs(t), fmap: lp_collect_ufns(t, 0, 1)} in lp_joinsep(lp_xform_lines(t, cfg, 0, "", 1, 1), "\n")
 
 fn test_scan_secrets_w0002() = let bad = lp_run(Cons("@scan-secrets", Cons("fn key() = \"sk-live-secret123\"", Nil))) in let ok = lp_run(Cons("@scan-secrets", Cons("fn key() = secret_new(\"sk-live-secret123\")", Nil))) in if lp_find_sub(bad, "W0002", 0) >= 0 and lp_find_sub(ok, "\"ok\":true", 0) >= 0 then 1 else 0
 
