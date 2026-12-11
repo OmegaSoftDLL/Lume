@@ -27,6 +27,27 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-10 (newest first)
+
+- LumeDesk scale report (226 files / 60k lines, 15.5 GB PC). Shipped two fixes (commits da7d2ec3 + 1c0aafbe, 438/0,
+  C:\Lume installed, WSL homes pending the owner's `!` run of mem/_reinstall_homes2.sh):
+  - `priv fn quote` gave P0002 alone but passed silently in the bundle — lmod renamed `priv fn <reserved>` and hid the
+    error; `pv_name`/`pv_reserved` now keep reserved names out of the rename set so the bundle rejects them at the
+    source file:line.
+  - `verify` certify FAIL cut off the failing obligation (lv_tail fell back to the JSON end) — new `lv_cert_bad`
+    (lume_driver.src) leads the FAIL line with the first non-proven obligation's name/status/term/counterexample.
+- DIAGNOSIS — the memory/speed wall is SCALE, not a GC bug: `verify`/`check` re-bundle + re-analyze ALL imports per
+  file; dozens of files importing session/mesh/QUIC repeat the work (~7 min/file, >20 GB; client_app blew a 4 GB cap
+  and FAILED = LIVE memory, not garbage; even lcaas's own full build times out >30 min on the same O(n²)). A GC tweak
+  does nothing. INTERIM delivered: `lume build --incremental` (per-module .frag + interface-sig cache v2, validated:
+  correct binaries, reuses frags, lower peak) + `LUME_HEAP_CAP=4-6GB`. REAL FIX (next, big, focused): a per-module
+  check/verify analysis cache by SHA-256, reused across files AND across check/test/prove/certify. See
+  [[open-language-fixes]] #15.
+- STILL OPEN from the same report: #4 col-0 line silently accepted (parser layout) — needs the dev's EXACT minimal
+  repro (my reduction behaves differently; the fix is a regression-prone column-sensitive parser change — do not do it
+  blind). UDP ::ffff Windows parity (win64_layer .Lws_sendto retry — intricate asm, dev has the ::ffff workaround).
+  See [[open-language-fixes]] #14.
+
 ## State on 2026-12-09 (newest first)
 
 - PROOF-CARRYING BINARIES (owner priority 0, "verify before execute") — slice 1 SHIPPED (driver-only; reuses the
