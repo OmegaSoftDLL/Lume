@@ -414,7 +414,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `wts_sessions()`, `wts_session_user(id)`, `process_session_id(pid)`, `win_notify(titulo, texto)`,
                   `win_session_ask(sessao, titulo, texto, timeout_s)` -> `{answered, yes}` (sessao -1 = console;
                   bloqueia); `clipboard_set_text(s)` / `clipboard_get_text()` / `clipboard_sequence()` (contador que
-                  sobe a cada mudanca da area de transferencia); `services_running()`
+                  sobe a cada mudanca da area de transferencia); `clipboard_get_files()` (caminhos UTF-8 dos arquivos
+                  copiados no Explorer, CF_HDROP; Nil se nao houver) / `clipboard_set_files(caminhos)` (publica arquivos
+                  para o Colar do Explorer, 1/0); `win_window_open` usa o icone do `--icon` e mantem o ultimo quadro
+                  ao arrastar; `services_running()`
                   servicos: `svc_install`, `svc_start`, `svc_stop`, `svc_remove`, `svc_state`; como servico:
                   `svc_dispatch_start`, `svc_next_event`, `svc_set_status`, `svc_finish`; sessao do usuario:
                   `win_find_session_process`, `win_spawn_as_session`, `win_proc_alive`, `win_proc_exit_code`,

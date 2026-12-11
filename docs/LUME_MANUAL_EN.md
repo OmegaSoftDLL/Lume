@@ -431,7 +431,9 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             domain), `process_session_id(pid)`; `win_notify(title, text)` (1 shown),
             `win_session_ask(session, title, text, timeout_s)` -> `{answered, yes}` (session -1 = console; blocks);
             `clipboard_set_text(s)` / `clipboard_get_text()` / `clipboard_sequence()` (a counter bumped on every
-            clipboard change); `services_running()` (short names of the running services)
+            clipboard change); `clipboard_get_files()` (full UTF-8 paths of the files Explorer copied, CF_HDROP; Nil
+            if none) / `clipboard_set_files(paths)` (publish files for Explorer's Paste, 1/0); `win_window_open`
+            carries the exe's `--icon` and keeps the last frame while dragged; `services_running()` (short names of the running services)
             services: `svc_install(name, display, description, exe, args, auto_start)`, `svc_start`, `svc_stop`,
             `svc_remove`, `svc_state(name)`, `svc_set_start(name, auto_start)` (change an installed service's start
             type: 1 = automatic, else manual); running as one: `svc_dispatch_start(name)` -> fd of events,

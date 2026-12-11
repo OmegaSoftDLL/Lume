@@ -27,6 +27,24 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-11 (newest first)
+
+- LumeDesk urgent winsys report (4 items), all in `winsys.src` (pure Lume over `ws_call`, no new asm):
+  - Black window: every `win_window_draw` keeps the frame in a memory DC owned by the window (props LumeBackDC/Bmp/W/H)
+    and registers it with the 1017 window procedure (new sub-op 4 in `win64_layer.s`), which stretches it over the
+    client area on WM_ERASEBKGND; the class brush is dropped at the first frame. Measured old vs new: after an
+    invalidation and after a resize the old window is 0,0,0, the new one keeps the frame (also in the new area).
+  - Icon: `win_window_open` puts the exe's `--icon` in hIcon/hIconSm and sends WM_SETICON.
+  - `clipboard_get_files()` / `clipboard_set_files(paths)` (CF_HDROP + Preferred DropEffect = copy), checked both ways
+    against .NET with an accented path.
+  - Wintun stall (LumeDesk): `buf_addr(<unnamed temporary>)` passed to `ws_callq` is collectable while ws_callq
+    allocates (measured: 7 of 300000 GetProcAddress lookups answered 0; let-bound: 0 of 2000000). chameleon_c_sym binds
+    the name; tun resolves the five packet functions once at open (`t.fns`); `tun_set_mtu` works on Windows
+    (MIB_IPINTERFACE_ROW, NlMtu at 152). RULE: never write `buf_addr(f(...))` inline in a ws_call argument list.
+    Not tested on a real adapter (no wintun.dll on this PC). Clipboard functions retry OpenClipboard for 0.5 s.
+  - Stale Windows package: `build/windows-native/lumec|lasm` (the cross compilers of the Windows tree) were frozen at
+    2026-12-09; `build_inst_win64.sh` now refreshes them from `build/bin`. Rebuild the WHOLE Windows tree after a gate.
+
 ## State on 2026-12-10 (newest first)
 
 - LumeDesk scale report (226 files / 60k lines, 15.5 GB PC). Shipped two fixes (commits da7d2ec3 + 1c0aafbe, 438/0,

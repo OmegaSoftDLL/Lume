@@ -25,7 +25,7 @@ fn tun_guid(name) = tun_guid_fill(buf_new(16), name, count(name), 0)
 fn tun_cstr(s) = tun_put(buf_new(count(s) + 1), 0, s, 0)
 fn tun_name_at(b, o, i, acc) = if i >= 16 or buf_get(b, o + i) == 0 then acc else tun_name_at(b, o, i + 1, acc + chr(buf_get(b, o + i)))
 fn tun_nolib() = {ok: 0, h: 0, err: ""}
-fn tun_fail(why) = {ok: 0, fd: 0 - 1, sess: 0, name: "", err: why, lib: tun_nolib()}
+fn tun_fail(why) = {ok: 0, fd: 0 - 1, sess: 0, name: "", err: why, lib: tun_nolib(), fns: buf_new(40)}
 
 ## "a.b.c.d" -> its four bytes as a list, or Nil when it is not a dotted IPv4 address
 fn tun_digits(s, i, n, v, k) = if i >= n then {v: v, i: i, k: k} else let c = ord_at(s, i) in if c < 48 or c > 57 then {v: v, i: i, k: k} else tun_digits(s, i + 1, n, v * 10 + c - 48, k + 1)
@@ -49,7 +49,7 @@ fn tun_put_bytes(b, o, xs) = match xs
 fn tun_ifreq(name) = tun_put(buf_new(40), 0, name, 0)
 fn tun_errno(r) = " (errno " + str(0 - r) + (if r == 0 - 1 or r == 0 - 13 then ": needs CAP_NET_ADMIN, run as root" else if r == 0 - 2 or r == 0 - 19 then ": no TUN driver (/dev/net/tun)" else "") + ")"
 fn tun_open_linux(name) = if count(name) > 15 then tun_fail("interface name longer than 15 bytes: " + name) else let fd = sys_call(2, buf_addr(tun_cstr("/dev/net/tun")), 524290, 0, 0, 0) in if fd < 0 then tun_fail("cannot open /dev/net/tun" + tun_errno(fd)) else tun_setiff(fd, tun_put16(tun_ifreq(name), 16, 4097))
-fn tun_setiff(fd, ifr) = let r = sys_call(16, fd, 1074025674, buf_addr(ifr), 0, 0) in if r < 0 then (let c = sys_call(3, fd, 0, 0, 0, 0) in tun_fail("TUNSETIFF failed" + tun_errno(r))) else {ok: 1, fd: fd, sess: 0, name: tun_name_at(ifr, 0, 0, ""), err: "", lib: tun_nolib()}
+fn tun_setiff(fd, ifr) = let r = sys_call(16, fd, 1074025674, buf_addr(ifr), 0, 0) in if r < 0 then (let c = sys_call(3, fd, 0, 0, 0, 0) in tun_fail("TUNSETIFF failed" + tun_errno(r))) else {ok: 1, fd: fd, sess: 0, name: tun_name_at(ifr, 0, 0, ""), err: "", lib: tun_nolib(), fns: buf_new(40)}
 ## one ioctl on a throwaway AF_INET datagram socket: 0, or the negative errno
 fn tun_sock_ioctl(req, ifr) = let s = sys_call(41, 2, 2, 0, 0, 0) in if s < 0 then s else let r = sys_call(16, s, req, buf_addr(ifr), 0, 0) in let c = sys_call(3, s, 0, 0, 0, 0) in r
 fn tun_sockaddr(name, octets) = tun_put_bytes(tun_put16(tun_ifreq(name), 16, 2), 20, octets)
@@ -66,16 +66,22 @@ fn tun_linux_up(name) = let ifr = tun_ifreq(name) in let r = tun_sock_ioctl(3509
 fn tun_bs() = chr(92)
 fn tun_dll_path() = let e = os_getenv("LUME_WINTUN_DLL") in if e != "" then e else let a = os_getenv("SystemRoot") + tun_bs() + "System32" + tun_bs() + "wintun.dll" in if fs_path_exists(a) == 1 then a else os_getenv("ProgramFiles") + tun_bs() + "WireGuard" + tun_bs() + "wintun.dll"
 fn tun_wcall(lib, name, xs) = chameleon_c_call(chameleon_c_sym(lib, name), xs)
+## The five functions of the packet path are resolved ONCE, when the adapter opens, and kept in t.fns (8 bytes each:
+## ReceivePacket 0, ReleaseReceivePacket 8, AllocateSendPacket 16, SendPacket 24, GetReadWaitEvent 32). A lookup per
+## packet could answer 0 and silently skip WintunSendPacket / WintunReleaseReceivePacket, which stalls the ring for good.
+fn tun_win_fns(lib) = ws_put64(ws_put64(ws_put64(ws_put64(ws_put64(buf_new(40), 0, chameleon_c_sym(lib, "WintunReceivePacket"), 0), 8, chameleon_c_sym(lib, "WintunReleaseReceivePacket"), 0), 16, chameleon_c_sym(lib, "WintunAllocateSendPacket"), 0), 24, chameleon_c_sym(lib, "WintunSendPacket"), 0), 32, chameleon_c_sym(lib, "WintunGetReadWaitEvent"), 0)
+fn tun_fns_ok(f) = if ws_u64(f, 0) != 0 and ws_u64(f, 8) != 0 and ws_u64(f, 16) != 0 and ws_u64(f, 24) != 0 and ws_u64(f, 32) != 0 then 1 else 0
+fn tun_fcall(t, slot, xs) = chameleon_c_call(ws_u64(t.fns, slot), xs)
 fn tun_nz(p) = if p != 0 then 1 else 0
 fn tun_lasterr() = str(ws_callq("kernel32.dll", "GetLastError", Nil))
 fn tun_open_win(name, typ) = let lib = chameleon_c_open(tun_dll_path()) in if lib.ok != 1 then tun_fail("Wintun: " + lib.err) else tun_win_adapter(lib, name, typ)
 ## #51e: the program chooses the tunnel type, and the adapter gets a deterministic GUID from its name (3rd arg of
 ## WintunCreateAdapter), so restarting the program reuses the SAME network device instead of making a fresh one.
 fn tun_win_adapter(lib, name, typ) = let w = ws_wstr(name) in let t = ws_wstr(typ) in let g = tun_guid(name) in let ad = tun_wcall(lib, "WintunCreateAdapter", Cons(buf_addr(w), Cons(buf_addr(t), Cons(buf_addr(g), Nil)))) in if chameleon_verify_boundary(tun_nz(ad), 1, 1, 0, 0) != 1 then tun_fail("WintunCreateAdapter failed (Win32 error " + tun_lasterr() + "; an elevated process is needed)") else tun_win_session(lib, ad, name)
-fn tun_win_session(lib, ad, name) = let s = tun_wcall(lib, "WintunStartSession", Cons(ad, Cons(4194304, Nil))) in if chameleon_verify_boundary(tun_nz(s), 1, 1, 0, 0) != 1 then (let c = tun_wcall(lib, "WintunCloseAdapter", Cons(ad, Nil)) in tun_fail("WintunStartSession failed (Win32 error " + tun_lasterr() + ")")) else {ok: 1, fd: ad, sess: s, name: name, err: "", lib: lib}
+fn tun_win_session(lib, ad, name) = let f = tun_win_fns(lib) in if tun_fns_ok(f) != 1 then (let c = tun_wcall(lib, "WintunCloseAdapter", Cons(ad, Nil)) in tun_fail("wintun.dll does not export the packet functions (Receive/ReleaseReceive/AllocateSend/Send/GetReadWaitEvent)")) else let s = tun_wcall(lib, "WintunStartSession", Cons(ad, Cons(4194304, Nil))) in if chameleon_verify_boundary(tun_nz(s), 1, 1, 0, 0) != 1 then (let c = tun_wcall(lib, "WintunCloseAdapter", Cons(ad, Nil)) in tun_fail("WintunStartSession failed (Win32 error " + tun_lasterr() + ")")) else {ok: 1, fd: ad, sess: s, name: name, err: "", lib: lib, fns: f}
 ## one packet into buf: its size, 0 when none is waiting, -1 when it does not fit (the packet is dropped)
-fn tun_win_read(t, buf) = let sz = buf_new(8) in let p = tun_wcall(t.lib, "WintunReceivePacket", Cons(t.sess, Cons(buf_addr(sz), Nil))) in if p == 0 then 0 else let n = ws_u32(sz, 0) in let ok = chameleon_verify_boundary(tun_nz(p), 1, 1, n, buf_len(buf)) in let c = (if ok == 1 then ws_callq("kernel32.dll", "RtlMoveMemory", Cons(buf_addr(buf), Cons(p, Cons(n, Nil)))) else 0) in let r = tun_wcall(t.lib, "WintunReleaseReceivePacket", Cons(t.sess, Cons(p, Nil))) in if ok == 1 then n else 0 - 1
-fn tun_win_write(t, buf, n) = let p = tun_wcall(t.lib, "WintunAllocateSendPacket", Cons(t.sess, Cons(n, Nil))) in if chameleon_verify_boundary(tun_nz(p), 1, 1, n, 65535) != 1 then 0 - 1 else let c = ws_callq("kernel32.dll", "RtlMoveMemory", Cons(p, Cons(buf_addr(buf), Cons(n, Nil)))) in let s = tun_wcall(t.lib, "WintunSendPacket", Cons(t.sess, Cons(p, Nil))) in n
+fn tun_win_read(t, buf) = let sz = buf_new(8) in let p = tun_fcall(t, 0, Cons(t.sess, Cons(buf_addr(sz), Nil))) in if p == 0 then 0 else let n = ws_u32(sz, 0) in let ok = chameleon_verify_boundary(tun_nz(p), 1, 1, n, buf_len(buf)) in let c = (if ok == 1 then ws_callq("kernel32.dll", "RtlMoveMemory", Cons(buf_addr(buf), Cons(p, Cons(n, Nil)))) else 0) in let r = tun_fcall(t, 8, Cons(t.sess, Cons(p, Nil))) in if ok == 1 then n else 0 - 1
+fn tun_win_write(t, buf, n) = let p = tun_fcall(t, 16, Cons(t.sess, Cons(n, Nil))) in if chameleon_verify_boundary(tun_nz(p), 1, 1, n, 65535) != 1 then 0 - 1 else let c = ws_callq("kernel32.dll", "RtlMoveMemory", Cons(p, Cons(buf_addr(buf), Cons(n, Nil)))) in let s = tun_fcall(t, 24, Cons(t.sess, Cons(p, Nil))) in n
 ## the address through the IP Helper API (MIB_UNICASTIPADDRESS_ROW: SOCKADDR_INET at 0, InterfaceLuid at 32,
 ## OnLinkPrefixLength at 60, DadState at 64)
 fn tun_win_ipv4(t, addr, prefix) = let ip = tun_parse_ipv4(addr) in if tun_isnil(ip) == 1 or prefix < 0 or prefix > 32 then "not an IPv4 address / prefix: " + addr + "/" + str(prefix) else let row = buf_new(80) in let i = ws_callq("iphlpapi.dll", "InitializeUnicastIpAddressEntry", Cons(buf_addr(row), Nil)) in let l = tun_wcall(t.lib, "WintunGetAdapterLUID", Cons(t.fd, Cons(buf_addr(row) + 32, Nil))) in let a = tun_put_bytes(tun_put16(row, 0, 2), 4, ip) in let p = buf_set(row, 60, prefix) in let d = tun_put32(row, 64, 4) in let r = ws_callq("iphlpapi.dll", "CreateUnicastIpAddressEntry", Cons(buf_addr(row), Nil)) in if r != 0 then "CreateUnicastIpAddressEntry failed (Win32 error " + str(r) + ")" else ""
@@ -94,7 +100,7 @@ fn tun_write(t, buf, n) = if t.ok != 1 or n < 0 or n > buf_len(buf) then 0 - 1 e
 ## reads return 0 instead of blocking (Linux O_NONBLOCK; a Wintun session never blocks)
 fn tun_set_nonblocking(t) = if t.ok != 1 then 0 else if t.sess != 0 then 1 else let fl = sys_call(72, t.fd, 3, 0, 0, 0) in if fl < 0 then 0 else if sys_call(72, t.fd, 4, bit_or(fl, 2048), 0, 0) < 0 then 0 else 1
 ## wait up to ms milliseconds for a packet: 1 when one is waiting, 0 on timeout
-fn tun_wait(t, ms) = if t.ok != 1 then 0 else if t.sess != 0 then (let e = tun_wcall(t.lib, "WintunGetReadWaitEvent", Cons(t.sess, Nil)) in if ws_callq("kernel32.dll", "WaitForSingleObject", Cons(e, Cons(ms, Nil))) == 0 then 1 else 0) else let pfd = tun_put16(tun_put32(buf_new(8), 0, t.fd), 4, 1) in let r = sys_call(7, buf_addr(pfd), 1, ms, 0, 0) in if r > 0 then 1 else 0
+fn tun_wait(t, ms) = if t.ok != 1 then 0 else if t.sess != 0 then (let e = tun_fcall(t, 32, Cons(t.sess, Nil)) in if ws_callq("kernel32.dll", "WaitForSingleObject", Cons(e, Cons(ms, Nil))) == 0 then 1 else 0) else let pfd = tun_put16(tun_put32(buf_new(8), 0, t.fd), 4, 1) in let r = sys_call(7, buf_addr(pfd), 1, ms, 0, 0) in if r > 0 then 1 else 0
 ## address, MTU, link up: "" on success, else the reason
 fn tun_set_ipv4(t, addr, prefix) = if t.ok != 1 then "the interface is not open" else if t.sess != 0 then tun_win_ipv4(t, addr, prefix) else tun_linux_ipv4(t.name, addr, prefix)
 ## #51a: assign an IPv6 address + on-link prefix to the interface. Windows now works via CreateUnicastIpAddressEntry;
@@ -106,7 +112,12 @@ fn tun_set_ipv6(t, addr, prefix) = if t.ok != 1 then "the interface is not open"
 ## #51b: the interface index, for on-link /32 and /128 routes. Windows: adapter LUID -> ConvertInterfaceLuidToIndex;
 ## Linux: /sys/class/net/<name>/ifindex.
 fn tun_ifindex(t) = if t.ok != 1 then 0 else if t.sess != 0 then (let luid = buf_new(8) in let l = tun_wcall(t.lib, "WintunGetAdapterLUID", Cons(t.fd, Cons(buf_addr(luid), Nil))) in let idx = buf_new(8) in let r = ws_callq("iphlpapi.dll", "ConvertInterfaceLuidToIndex", Cons(buf_addr(luid), Cons(buf_addr(idx), Nil))) in if r == 0 then ws_u32(idx, 0) else 0) else toint(fs_read_file("/sys/class/net/" + t.name + "/ifindex"))
-fn tun_set_mtu(t, mtu) = if t.ok != 1 then "the interface is not open" else if mtu < 68 or mtu > 65535 then "MTU outside 68..65535: " + str(mtu) else if t.sess != 0 then "" else tun_linux_mtu(t.name, mtu)
+## Windows MTU through the IP Helper API (MIB_IPINTERFACE_ROW, 168 bytes: Family at 0, InterfaceLuid at 8,
+## SitePrefixLength at 144, NlMtu at 152). SetIpInterfaceEntry refuses an IPv4 row whose SitePrefixLength is not 0.
+## IPv6 needs 1280 or more and is skipped below that; an adapter without IPv6 bound (error 1168) is not an error.
+fn tun_win_mtu_fam(t, fam, mtu) = let row = buf_new(168) in let i = ws_callq("iphlpapi.dll", "InitializeIpInterfaceEntry", Cons(buf_addr(row), Nil)) in let l = tun_wcall(t.lib, "WintunGetAdapterLUID", Cons(t.fd, Cons(buf_addr(row) + 8, Nil))) in let f = tun_put16(row, 0, fam) in let g = ws_call("iphlpapi.dll", "GetIpInterfaceEntry", Cons(buf_addr(row), Nil)) in if g != 0 then g else let m = tun_put32(row, 152, mtu) in let z = (if fam == 2 then buf_set(row, 144, 0) else row) in ws_call("iphlpapi.dll", "SetIpInterfaceEntry", Cons(buf_addr(row), Nil))
+fn tun_win_mtu(t, mtu) = let r4 = tun_win_mtu_fam(t, 2, mtu) in if r4 != 0 then "SetIpInterfaceEntry (IPv4 MTU) failed: Win32 error " + str(r4) + " (an elevated process is needed)" else if mtu < 1280 then "" else let r6 = tun_win_mtu_fam(t, 23, mtu) in if r6 == 0 or r6 == 1168 then "" else "SetIpInterfaceEntry (IPv6 MTU) failed: Win32 error " + str(r6)
+fn tun_set_mtu(t, mtu) = if t.ok != 1 then "the interface is not open" else if mtu < 68 or mtu > 65535 then "MTU outside 68..65535: " + str(mtu) else if t.sess != 0 then tun_win_mtu(t, mtu) else tun_linux_mtu(t.name, mtu)
 fn tun_set_up(t) = if t.ok != 1 then "the interface is not open" else if t.sess != 0 then "" else tun_linux_up(t.name)
 fn tun_close(t) = if t.ok != 1 then 0 else if t.sess != 0 then (let e = tun_wcall(t.lib, "WintunEndSession", Cons(t.sess, Nil)) in let c = tun_wcall(t.lib, "WintunCloseAdapter", Cons(t.fd, Nil)) in 1) else (if sys_call(3, t.fd, 0, 0, 0, 0) == 0 then 1 else 0)
 
@@ -249,6 +260,7 @@ fn route_wellformed(xs) = match xs
 fn route_test_ifindex() = match route_list()
     Nil        => 1
     Cons(h, t) => h.ifindex
+fn test_tun_fns_table() = let f = ws_put64(ws_put64(ws_put64(ws_put64(ws_put64(buf_new(40), 0, 1, 0), 8, 2, 0), 16, 3, 0), 24, 4, 0), 32, 5, 0) in tun_fns_ok(f) == 1 and tun_fns_ok(ws_put64(f, 24, 0, 0)) == 0 and tun_fns_ok(tun_fail("x").fns) == 0 and tun_set_mtu(tun_fail("x"), 1400) != ""
 fn test_route_cidr_parse() = let a = route_parse_cidr("10.0.0.0/24") in let b = route_parse_cidr("1.2.3.4") in let c = route_parse_cidr("nope") in a.ok == 1 and a.prefix == 24 and tun_isnil(a.ip) == 0 and b.ok == 1 and b.prefix == 32 and c.ok == 0
 fn test_route_hex_parse() = route_hex_ip("0100A8C0") == "192.168.0.1" and route_hex_ip("0000000A") == "10.0.0.0" and route_hex_prefix("00FFFFFF") == 24 and route_hex_prefix("00000000") == 0
 fn test_route_row_pack() = let row = route_row_build(Cons(10, Cons(0, Cons(0, Cons(0, Nil)))), Cons(255, Cons(255, Cons(255, Cons(0, Nil)))), Cons(192, Cons(168, Cons(1, Cons(1, Nil)))), 12, 4, 7) in route_ipstr(row, 0) == "10.0.0.0" and route_ipstr(row, 4) == "255.255.255.0" and route_popcount(row, 4) == 24 and route_ipstr(row, 12) == "192.168.1.1" and ws_u32(row, 16) == 12 and ws_u32(row, 20) == 4 and ws_u32(row, 24) == 3 and ws_u32(row, 36) == 7
