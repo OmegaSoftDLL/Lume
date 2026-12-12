@@ -760,6 +760,18 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     `use std/http` -> `ok, status, body, headers, err`; path and query values are percent-encoded; the client
     runs under `http_policy(30000, 67108864, "https+loopback")`: https on every hop, an answer of at most 64 MiB.
   `lume adapt <ecosystem>` without a file prints the boundary report of that ecosystem, as `lume chameleon` does.
+- **Translation: `lume morph <file> [-o out.src] [--json]`** rewrites the functions of a file in Python (.py),
+  JavaScript / TypeScript (.js .ts), C (.c .h), Rust (.rs), Go (.go), Java (.java) or C# (.cs) as Lume functions:
+  no foreign runtime is needed afterwards. Translated: functions over whole numbers, truth values and text --
+  arithmetic, comparisons, conditions, local variables, `while` / `for` loops (each becomes a tail-recursive Lume
+  function, so millions of rounds use no stack), recursion, calls between the functions of the file, `assert` /
+  `raise` / `throw` / `panic` (the program stops with the message). The meaning is kept: Python `//` and `%` round
+  down, C-family `/` and `%` round toward zero, a Java / C# `int` wraps at 32 bits, a Rust `i32` out of its range
+  stops the program, a 64-bit overflow stops the program instead of wrapping; true and false are 1 and 0; text +
+  number is not converted (it stops). What is outside (floating point, unsigned arithmetic, collections, objects,
+  input / output, calls to other libraries) is never guessed: the function is left out and the module names it
+  with the reason; every function written has passed the Lume type check. A `.sql` or OpenAPI file gives the
+  `lume adapt` module. For a library that must keep running in its own language, use `lume adapt` instead.
 - **Not yet:** the run-time C ABI door on macOS, struct-by-value arguments, variable argument lists, callbacks
   from C into Lume (other than the window procedure), call bridges of the isolated door for ruby, php, perl, lua,
   r and julia (they run whole programs) and persistent sessions of the isolated door (each call starts a process,
@@ -1023,7 +1035,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   lume heal <src.src>                    Counterexample-driven contract self-healer
   lume equiv <spec.src> <fast.src>       Formal algorithmic equivalence prover
   lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <file> [-o out.src] [--json] Write a Lume module with one function per foreign function (6.2.1); without a file: the ecosystem's boundary report
-  lume morph <file>                      Transmute legacy SQL/Python/C/OpenAPI to proven Lume (`lume morph <legacy_file>`)
+  lume morph <file> [-o out.src] [--json]  Translate the functions of a Python, JavaScript / TypeScript, C, Rust, Go, Java or C# file to Lume (6.2.1); a .sql or OpenAPI file gives its `lume adapt` module (`lume morph <legacy_file>`)
   lume neural-kernel <src.src>           GPU/NPU/FPGA RTL differentiable synthesizer
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|dir|bundle] Cryptographically governed self-evolution
 
@@ -1461,7 +1473,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume diff-semver <old.src> <new.src>
   lume heal <source.src>
   lume equiv <spec.src> <fast.src>
-  lume morph <legacy-file>
+  lume morph [--json] [-o <value>] [--output <value>] <legacy-file> [-o <out.src>]
   lume tv|translation-validate [--fn <value>] [--exec] [--json] <source.src>
   lume mcdc [--fn <value>] [--budget <value>] [--exec] [--json] <source.src>
   lume bundle <source.src>

@@ -1,0 +1,498 @@
+## lmorph.src -- `lume morph <file>`: the functions of a Python, JavaScript / TypeScript, C, Rust, Go, Java or C# file
+## become Lume functions that compute the same thing.
+##
+## What is translated: functions over whole numbers, truth values and text -- arithmetic, comparisons, conditions,
+## local variables, `while` / `for` loops (each becomes a tail-recursive Lume function), recursion and calls between the
+## functions of the file. What is not (floating point, unsigned arithmetic, collections, objects, input / output, ...)
+## is never guessed: the function is left out and named with the reason.
+##
+## The meaning is kept, not approximated:
+##   - Python `//` and `%` round toward minus infinity, C-family `/` and `%` toward zero: each keeps its rule;
+##   - a 32-bit Java / C# `int` wraps as it does there, a Rust `i32` overflow stops the program as it does there;
+##   - a 64-bit overflow stops the program (exit 3) where the source would wrap or grow: never a silent other value;
+##   - true and false are 1 and 0.
+##
+##   lmorph_lang(path)                        -> "python" | "javascript" | "typescript" | "c" | "rust" | "go" | "java" |
+##                                               "csharp" | "sql" | "openapi" | ""
+##   lmorph_functions(lang, path, text)       -> {ok, err, p, fns}   fns: [{name, src, text, bad}] (bad "" = translated)
+##   lmorph_closure(fns, name)                -> the translated functions `name` needs, itself included
+##   lmorph_drop(fns, names, why)             -> fns with those functions (and the ones that call them) left out
+##   lmorph_render(lang, path, p, fns)        -> {module, count, skipped}
+use lbind
+
+fn lm_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => lm_rev(t, Cons(h, acc))
+fn lm_has(xs, x) = match xs
+    Nil        => false
+    Cons(h, t) => if h == x then true else lm_has(t, x)
+fn lm_cat(xs, ys) = lm_rev(lm_rev(xs, Nil), ys)
+fn lm_add(xs, x) = if lm_has(xs, x) then xs else lm_cat(xs, [x])
+fn lm_join(xs, sep, acc, first) = match xs
+    Nil        => acc
+    Cons(h, t) => lm_join(t, sep, (if first then h else acc + sep + h), false)
+fn lm_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => lm_len(t, n + 1)
+fn lm_find(s, w, i) = if i + count(w) > count(s) then 0 - 1 else if slice(s, i, i + count(w)) == w then i else lm_find(s, w, i + 1)
+fn lm_al(c) = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 36 or c >= 128
+fn lm_dg(c) = c >= 48 and c <= 57
+## is the name w in the Lume text s as a whole word (not a field after a dot)?
+fn lm_word_at(s, w, i) = let j = lm_find(s, w, i) in if j < 0 then false else let before = (if j == 0 then 32 else ord_at(s, j - 1)) in let after = (if j + count(w) >= count(s) then 32 else ord_at(s, j + count(w))) in if lm_al(before) or lm_dg(before) or before == 46 or lm_al(after) or lm_dg(after) then lm_word_at(s, w, j + 1) else true
+fn lm_word(s, w) = lm_word_at(s, w, 0)
+fn lm_calls(s, name) = lm_word(s, name) and lm_find(s, name + "(", 0) >= 0
+fn lm_hash(s, i, h) = if i >= count(s) then str(h) else lm_hash(s, i + 1, (h * 131 + ord_at(s, i)) % 1000000007)
+
+## ---- the languages ---------------------------------------------------------------------------------------------------
+## nl: 0 line ends mean nothing, 1 a line end closes a statement (Go, JavaScript), 2 indentation makes the blocks
+## hash: `#` starts a comment or a preprocessor line; slash: `//` and `/* */` comments; chr: 'x' is a character code
+## fam: the operator precedence family ("c", "p" Python / Rust, "g" Go)
+fn lm_cfg(lang) = if lang == "python" then {lang: lang, nl: 2, hash: 1, slash: 0, chr: 0, fam: "p"} else if lang == "javascript" or lang == "typescript" then {lang: lang, nl: 1, hash: 0, slash: 1, chr: 0, fam: "c"} else if lang == "go" then {lang: lang, nl: 1, hash: 0, slash: 1, chr: 1, fam: "g"} else if lang == "rust" then {lang: lang, nl: 0, hash: 0, slash: 1, chr: 1, fam: "p"} else if lang == "c" or lang == "csharp" then {lang: lang, nl: 0, hash: 1, slash: 1, chr: 1, fam: "c"} else {lang: lang, nl: 0, hash: 0, slash: 1, chr: 1, fam: "c"}
+fn lm_ext(path, i) = if i < 0 then "" else if ord_at(path, i) == 46 then lb_lower(slice(path, i + 1, count(path)), 0, "") else if ord_at(path, i) == 47 or ord_at(path, i) == 92 then "" else lm_ext(path, i - 1)
+fn lmorph_lang(path) = let e = lm_ext(path, count(path) - 1) in if e == "py" then "python" else if e == "js" or e == "mjs" or e == "cjs" then "javascript" else if e == "ts" then "typescript" else if e == "c" or e == "h" then "c" else if e == "rs" then "rust" else if e == "go" then "go" else if e == "java" then "java" else if e == "cs" then "csharp" else if e == "sql" then "sql" else if e == "yaml" or e == "yml" or e == "json" then "openapi" else ""
+
+## ---- tokens: {k, v}, k = "id" | "num" | "str" | "op" | "nl" (Python: v is the indentation) | "bad" (v says why) | "eof"
+fn lm_t(k, v) = {k: k, v: v}
+fn lm_eol(s, i, n) = if i < n and ord_at(s, i) != 10 then lm_eol(s, i + 1, n) else i
+fn lm_cend(s, i, n) = if i + 1 >= n then n else if ord_at(s, i) == 42 and ord_at(s, i + 1) == 47 then i + 2 else lm_cend(s, i + 1, n)
+fn lm_idend(s, i, n) = if i < n and (lm_al(ord_at(s, i)) or lm_dg(ord_at(s, i))) then lm_idend(s, i + 1, n) else i
+fn lm_numend(s, i, n) = if i < n and (lm_al(ord_at(s, i)) or lm_dg(ord_at(s, i)) or (ord_at(s, i) == 46 and i + 1 < n and lm_dg(ord_at(s, i + 1)))) then lm_numend(s, i + 1, n) else i
+fn lm_tickend(s, i, n) = if i >= n then n else if ord_at(s, i) == 96 then i + 1 else lm_tickend(s, i + 1, n)
+fn lm_digits(s, i) = if i < count(s) and lm_dg(ord_at(s, i)) then lm_digits(s, i + 1) else i
+fn lm_hexok(s, i) = if i >= count(s) then true else let c = ord_at(s, i) in if lm_dg(c) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70) then lm_hexok(s, i + 1) else false
+fn lm_nous(s, i, acc) = if i >= count(s) then acc else lm_nous(s, i + 1, (if ord_at(s, i) == 95 then acc else acc + slice(s, i, i + 1)))
+fn lm_num(raw, cfg) = let v = lm_nous(raw, 0, "") in let d = lm_digits(v, 0) in let suf = slice(v, d, count(v)) in if count(v) > 2 and (slice(v, 0, 2) == "0x" or slice(v, 0, 2) == "0X") and lm_hexok(v, 2) then lm_t("num", "0x" + slice(v, 2, count(v))) else if d == 0 then lm_t("bad", "the number " + raw) else if d > 1 and ord_at(v, 0) == 48 and cfg.lang != "python" then lm_t("bad", "the octal number " + raw) else if suf == "" or suf == "L" or suf == "l" or suf == "LL" or suf == "ll" or suf == "i64" or suf == "i32" or suf == "isize" then lm_t("num", slice(v, 0, d)) else lm_t("bad", "the number " + raw + " (floating point or unsigned)")
+fn lm_esc(d) = if d == 110 then chr(10) else if d == 116 then chr(9) else if d == 114 then chr(13) else if d == 92 then chr(92) else if d == 39 then chr(39) else if d == 34 then chr(34) else ""
+fn lm_str(s, i, n, q, tri, raw, bad) =
+    if i >= n then {e: n, raw: raw, bad: "a text literal that does not end"}
+    else let c = ord_at(s, i) in
+    if c == q and tri == 0 then {e: i + 1, raw: raw, bad: bad}
+    else if c == q and tri == 1 and i + 2 < n and ord_at(s, i + 1) == q and ord_at(s, i + 2) == q then {e: i + 3, raw: raw, bad: bad}
+    else if c == 10 and tri == 0 then {e: i, raw: raw, bad: "a text literal that does not end"}
+    else if c == 92 and i + 1 < n then (let x = lm_esc(ord_at(s, i + 1)) in lm_str(s, i + 2, n, q, tri, raw + x, (if x == "" then "an escape in a text literal that Lume text does not have" else bad)))
+    else if c < 32 and c != 10 and c != 9 then lm_str(s, i + 1, n, q, tri, raw, "a control character in a text literal")
+    else lm_str(s, i + 1, n, q, tri, raw + slice(s, i, i + 1), bad)
+fn lm_op3(t) = t == "===" or t == "!==" or t == ">>>" or t == "<<=" or t == ">>=" or t == "**=" or t == "//=" or t == "..." or t == "..="
+fn lm_op2(t) = t == "==" or t == "!=" or t == "<=" or t == ">=" or t == "&&" or t == "||" or t == "+=" or t == "-=" or t == "*=" or t == "/=" or t == "%=" or t == "//" or t == "**" or t == "->" or t == "=>" or t == ":=" or t == "++" or t == "--" or t == "<<" or t == ">>" or t == "::" or t == "&=" or t == "|=" or t == "^=" or t == ".."
+fn lm_can_end(acc) = match acc
+    Nil        => false
+    Cons(h, t) => h.k == "id" or h.k == "num" or h.k == "str" or (h.k == "op" and (h.v == ")" or h.v == "]" or h.v == "}" or h.v == "++" or h.v == "--"))
+fn lm_indent(s, i, n, col) = if i < n and ord_at(s, i) == 32 then lm_indent(s, i + 1, n, col + 1) else if i < n and ord_at(s, i) == 9 then lm_indent(s, i + 1, n, col + 8) else {i: i, col: col}
+## Python: the start of a line; blank and comment lines make no token
+fn lm_line(s, i, n, cfg, acc) = let p = lm_indent(s, i, n, 0) in if p.i >= n then lm_tok(s, n, n, cfg, 0, acc) else let c = ord_at(s, p.i) in if c == 10 then lm_line(s, p.i + 1, n, cfg, acc) else if c == 13 then lm_line(s, p.i + 1, n, cfg, acc) else if c == 35 then lm_line(s, lm_eol(s, p.i, n), n, cfg, acc) else lm_tok(s, p.i, n, cfg, 0, Cons(lm_t("nl", str(p.col)), acc))
+fn lm_quote(s, i, n, cfg, depth, acc) = let q = ord_at(s, i) in let tri = (if cfg.lang == "python" and i + 2 < n and ord_at(s, i + 1) == q and ord_at(s, i + 2) == q then 1 else 0) in let r = lm_str(s, (if tri == 1 then i + 3 else i + 1), n, q, tri, "", "") in let tk = (if r.bad != "" then lm_t("bad", r.bad) else if q == 39 and cfg.chr == 1 then (if count(r.raw) == 1 then lm_t("num", str(ord_at(r.raw, 0))) else lm_t("bad", "a character literal")) else lm_t("str", r.raw)) in lm_tok(s, r.e, n, cfg, depth, Cons(tk, acc))
+fn lm_tok(s, i, n, cfg, depth, acc) =
+    if i >= n then lm_rev(Cons(lm_t("eof", ""), acc), Nil)
+    else let c = ord_at(s, i) in
+    if c == 10 then (if cfg.nl == 2 and depth == 0 then lm_line(s, i + 1, n, cfg, acc) else if cfg.nl == 1 and depth == 0 and lm_can_end(acc) then lm_tok(s, i + 1, n, cfg, depth, Cons(lm_t("op", ";"), acc)) else lm_tok(s, i + 1, n, cfg, depth, acc))
+    else if c == 32 or c == 9 or c == 13 then lm_tok(s, i + 1, n, cfg, depth, acc)
+    else if c == 92 and i + 1 < n and ord_at(s, i + 1) == 10 then lm_tok(s, i + 2, n, cfg, depth, acc)
+    else if c == 35 and cfg.hash == 1 then lm_tok(s, lm_eol(s, i, n), n, cfg, depth, acc)
+    else if c == 47 and cfg.slash == 1 and i + 1 < n and ord_at(s, i + 1) == 47 then lm_tok(s, lm_eol(s, i, n), n, cfg, depth, acc)
+    else if c == 47 and cfg.slash == 1 and i + 1 < n and ord_at(s, i + 1) == 42 then lm_tok(s, lm_cend(s, i + 2, n), n, cfg, depth, acc)
+    else if lm_al(c) then (let e = lm_idend(s, i, n) in if e < n and (ord_at(s, e) == 34 or (ord_at(s, e) == 39 and cfg.chr == 0)) then lm_tok(s, e, n, cfg, depth, Cons(lm_t("bad", "a prefixed text literal (" + slice(s, i, e) + ")"), acc)) else lm_tok(s, e, n, cfg, depth, Cons(lm_t("id", slice(s, i, e)), acc)))
+    else if lm_dg(c) then (let e = lm_numend(s, i, n) in lm_tok(s, e, n, cfg, depth, Cons(lm_num(slice(s, i, e), cfg), acc)))
+    else if c == 34 then lm_quote(s, i, n, cfg, depth, acc)
+    else if c == 39 and cfg.lang == "rust" and not (i + 2 < n and (ord_at(s, i + 2) == 39 or ord_at(s, i + 1) == 92)) then lm_tok(s, i + 1, n, cfg, depth, Cons(lm_t("bad", "a lifetime"), acc))
+    else if c == 39 then lm_quote(s, i, n, cfg, depth, acc)
+    else if c == 96 then lm_tok(s, lm_tickend(s, i + 1, n), n, cfg, depth, Cons(lm_t("bad", "a raw or template text literal"), acc))
+    else if i + 2 < n and lm_op3(slice(s, i, i + 3)) then lm_tok(s, i + 3, n, cfg, depth, Cons(lm_t("op", slice(s, i, i + 3)), acc))
+    else if i + 1 < n and lm_op2(slice(s, i, i + 2)) then lm_tok(s, i + 2, n, cfg, depth, Cons(lm_t("op", slice(s, i, i + 2)), acc))
+    else let open = (c == 40 or c == 91 or (c == 123 and cfg.nl == 2)) in let close = (c == 41 or c == 93 or (c == 125 and cfg.nl == 2)) in lm_tok(s, i + 1, n, cfg, (if open then depth + 1 else if close and depth > 0 then depth - 1 else depth), Cons(lm_t("op", slice(s, i, i + 1)), acc))
+fn lm_tokens(text, cfg) = if cfg.nl == 2 then lm_line(text, 0, count(text), cfg, Nil) else lm_tok(text, 0, count(text), cfg, 0, Nil)
+
+fn lm_hk(ts) = match ts
+    Nil        => "eof"
+    Cons(h, t) => h.k
+fn lm_hv(ts) = match ts
+    Nil        => ""
+    Cons(h, t) => h.v
+fn lm_tl(ts) = match ts
+    Nil        => Nil
+    Cons(h, t) => t
+fn lm_is(ts, v) = match ts
+    Nil        => false
+    Cons(h, t) => (h.k == "op" or h.k == "id") and h.v == v
+fn lm_end(ts) = lm_hk(ts) == "eof"
+## the tokens up to (not including) the closing bracket that matches the opening one already taken
+fn lm_group(ts, open, close, depth, acc) = match ts
+    Nil        => {a: lm_rev(acc, Nil), ts: Nil, ok: false}
+    Cons(h, t) => if h.k == "eof" then {a: lm_rev(acc, Nil), ts: ts, ok: false} else if h.k == "op" and h.v == close and depth == 0 then {a: lm_rev(acc, Nil), ts: t, ok: true} else lm_group(t, open, close, (if h.k == "op" and h.v == open then depth + 1 else if h.k == "op" and h.v == close then depth - 1 else depth), Cons(h, acc))
+## the tokens up to an operator `stop` outside every bracket (not taken); ok false when there is none
+fn lm_until(ts, stop, depth, acc) = match ts
+    Nil        => {a: lm_rev(acc, Nil), ts: Nil, ok: false}
+    Cons(h, t) => if h.k == "eof" then {a: lm_rev(acc, Nil), ts: ts, ok: false} else if h.k == "op" and depth == 0 and h.v == stop then {a: lm_rev(acc, Nil), ts: ts, ok: true} else let op = (h.k == "op" and (h.v == "(" or h.v == "[" or h.v == "{{")) in let cl = (h.k == "op" and (h.v == ")" or h.v == "]" or h.v == "}}")) in if cl and depth == 0 then {a: lm_rev(acc, Nil), ts: ts, ok: false} else lm_until(t, stop, (if op then depth + 1 else if cl then depth - 1 else depth), Cons(h, acc))
+## split at the operator `sep` outside every bracket
+fn lm_split(ts, sep, depth, cur, acc) = match ts
+    Nil        => lm_rev(Cons(lm_rev(cur, Nil), acc), Nil)
+    Cons(h, t) => if h.k == "eof" then lm_rev(Cons(lm_rev(cur, Nil), acc), Nil) else if h.k == "op" and depth == 0 and h.v == sep then lm_split(t, sep, depth, Nil, Cons(lm_rev(cur, Nil), acc)) else let op = (h.k == "op" and (h.v == "(" or h.v == "[" or h.v == "{{")) in let cl = (h.k == "op" and (h.v == ")" or h.v == "]" or h.v == "}}")) in lm_split(t, sep, (if op then depth + 1 else if cl and depth > 0 then depth - 1 else depth), Cons(h, cur), acc)
+fn lm_eofd(ts) = lm_cat(ts, [lm_t("eof", "")])
+fn lm_anyv(ts, words) = match ts
+    Nil        => false
+    Cons(h, t) => if h.k == "id" and lm_has(words, h.v) then true else lm_anyv(t, words)
+fn lm_firstbad(ts) = match ts
+    Nil        => ""
+    Cons(h, t) => if h.k == "bad" then h.v else lm_firstbad(t)
+
+## ---- names ---------------------------------------------------------------------------------------------------------------
+fn lm_var(n) = let s = lb_safe_chars(n, 0, "") in let c = (if count(s) > 0 then ord_at(s, 0) else 95) in let g = (if c >= 97 and c <= 122 then s else "v_" + s) in if lb_has(lb_reserved(), g) or lb_is_builtin(g) or (count(g) > 3 and slice(g, 0, 3) == "lm_") then g + "_v" else g
+fn lm_fname(n) = lb_fn_name("", n)
+
+## ---- expressions: the Lume text of one, {s, ts, bad, c} (c 1: a bare comparison) ---------------------------------------
+## env: {lang, fam, fns (the names of the file's functions), p (the module prefix), w ("" | "wrap" | "trap")}
+fn lm_x(s, ts) = {s: s, ts: ts, bad: "", c: 0}
+fn lm_xb(why, ts) = {s: "0", ts: ts, bad: why, c: 0}
+fn lm_w(env, s) = if env.w == "" then s else env.p + "_i32(" + s + ")"
+fn lm_cmp(v) = v == "==" or v == "!=" or v == "<" or v == ">" or v == "<=" or v == ">=" or v == "===" or v == "!=="
+fn lm_prec(ts, fam) = let k = lm_hk(ts) in let v = lm_hv(ts) in if k == "id" then (if v == "or" then 1 else if v == "and" then 2 else 0) else if k != "op" then 0 else if v == "||" then 1 else if v == "&&" then 2 else if fam == "c" then (if v == "|" then 3 else if v == "^" then 4 else if v == "&" then 5 else if v == "==" or v == "!=" or v == "===" or v == "!==" then 6 else if lm_cmp(v) then 7 else if v == "<<" or v == ">>" then 8 else if v == "+" or v == "-" then 9 else if v == "*" or v == "/" or v == "%" then 10 else 0) else if fam == "p" then (if lm_cmp(v) then 4 else if v == "|" then 5 else if v == "^" then 6 else if v == "&" then 7 else if v == "<<" or v == ">>" then 8 else if v == "+" or v == "-" then 9 else if v == "*" or v == "/" or v == "%" or v == "//" then 10 else 0) else (if lm_cmp(v) then 4 else if v == "+" or v == "-" or v == "|" or v == "^" then 9 else if v == "*" or v == "/" or v == "%" or v == "<<" or v == ">>" or v == "&" then 10 else 0)
+fn lm_js(env) = env.lang == "javascript" or env.lang == "typescript"
+fn lm_binop(v, a, b, env) = let x = a.s in let y = b.s in let bad = (if a.bad != "" then a.bad else b.bad) in
+    if bad != "" then lm_xb(bad, b.ts)
+    else if v == "||" or v == "or" then lm_x("(" + x + " or " + y + ")", b.ts)
+    else if v == "&&" or v == "and" then lm_x("(" + x + " and " + y + ")", b.ts)
+    else if lm_cmp(v) then (if env.lang == "python" and a.c == 1 then lm_xb("a chained comparison", b.ts) else {s: "(" + x + " " + (if v == "===" then "==" else if v == "!==" then "!=" else v) + " " + y + ")", ts: b.ts, bad: "", c: 1})
+    else if v == "+" and (slice(x, 0, 1) == chr(34) or slice(y, 0, 1) == chr(34)) then lm_x("(" + x + " + " + y + ")", b.ts)
+    else if v == "+" or v == "-" or v == "*" then lm_x(lm_w(env, "(" + x + " " + v + " " + y + ")"), b.ts)
+    else if v == "/" then (if env.lang == "python" then lm_xb("the division / of Python (floating point; // is the whole-number one)", b.ts) else if lm_js(env) then lm_xb("a JavaScript division outside Math.trunc(a / b) or Math.floor(a / b)", b.ts) else lm_x(lm_w(env, "(" + x + " / " + y + ")"), b.ts))
+    else if v == "//" then lm_x(env.p + "_floordiv(" + x + ", " + y + ")", b.ts)
+    else if v == "%" then (if env.lang == "python" then lm_x(env.p + "_floormod(" + x + ", " + y + ")", b.ts) else lm_x("(" + x + " % " + y + ")", b.ts))
+    else if lm_js(env) then lm_xb("a 32-bit JavaScript bit operator", b.ts)
+    else if v == "|" then lm_x("bit_or(" + x + ", " + y + ")", b.ts)
+    else if v == "^" then lm_x("bit_xor(" + x + ", " + y + ")", b.ts)
+    else if v == "&" then lm_x("bit_and(" + x + ", " + y + ")", b.ts)
+    else if v == "<<" then lm_x(lm_w(env, "bit_shl(" + x + ", " + y + ")"), b.ts)
+    else lm_x("bit_shr(" + x + ", " + y + ")", b.ts)
+fn lm_binloop(left, env, minp) = let p = lm_prec(left.ts, env.fam) in if p == 0 or p < minp then left else let v = lm_hv(left.ts) in let right = lm_bin(lm_tl(left.ts), env, p + 1) in lm_binloop(lm_binop(v, left, right, env), env, minp)
+fn lm_bin(ts, env, minp) = lm_binloop(lm_un(ts, env), env, minp)
+fn lm_un(ts, env) = let k = lm_hk(ts) in let v = lm_hv(ts) in
+    if k == "id" and v == "not" and env.lang == "python" then (let r = lm_bin(lm_tl(ts), env, 4) in if r.bad != "" then r else lm_x("(not " + r.s + ")", r.ts))
+    else if k == "op" and v == "!" then (let r = lm_un(lm_tl(ts), env) in if r.bad != "" then r else lm_x("(not " + r.s + ")", r.ts))
+    else if k == "op" and v == "-" then (let r = lm_un(lm_tl(ts), env) in if r.bad != "" then r else lm_x(lm_w(env, "(0 - " + r.s + ")"), r.ts))
+    else if k == "op" and v == "+" then lm_un(lm_tl(ts), env)
+    else if k == "op" and (v == "~" or v == "*" or v == "&" or v == "++" or v == "--") then lm_xb("the operator " + v + " before a value", ts)
+    else lm_prim(ts, env)
+fn lm_args(ts, env, acc) = if lm_is(ts, ")") then {a: lm_rev(acc, Nil), ts: lm_tl(ts), bad: ""} else let r = lm_expr(ts, env) in if r.bad != "" then {a: Nil, ts: r.ts, bad: r.bad} else if lm_is(r.ts, ",") then lm_args(lm_tl(r.ts), env, Cons(r.s, acc)) else if lm_is(r.ts, ")") then {a: lm_rev(Cons(r.s, acc), Nil), ts: lm_tl(r.ts), bad: ""} else {a: Nil, ts: r.ts, bad: "an argument list that cannot be read"}
+fn lm_nth(xs, i) = match xs
+    Nil        => ""
+    Cons(h, t) => if i == 0 then h else lm_nth(t, i - 1)
+## abs, min, max and the whole-number division idioms of JavaScript; "" when `n` is none of them
+fn lm_known(n, a, env) = let c = lm_len(a, 0) in let x = lm_nth(a, 0) in let y = lm_nth(a, 1) in if (n == "abs" or n == "Abs") and c == 1 then "(if " + x + " < 0 then " + lm_w(env, "(0 - " + x + ")") + " else " + x + ")" else if (n == "min" or n == "Min") and c == 2 then "(if " + x + " < " + y + " then " + x + " else " + y + ")" else if (n == "max" or n == "Max") and c == 2 then "(if " + x + " > " + y + " then " + x + " else " + y + ")" else ""
+fn lm_jsdiv(ts, env, floor) = let a = lm_un(ts, env) in if a.bad != "" then a else if not lm_is(a.ts, "/") then lm_xb("Math.floor / Math.trunc of something other than one division", a.ts) else let b = lm_un(lm_tl(a.ts), env) in if b.bad != "" then b else if not lm_is(b.ts, ")") then lm_xb("Math.floor / Math.trunc of something other than one division", b.ts) else lm_x((if floor then env.p + "_floordiv(" + a.s + ", " + b.s + ")" else "(" + a.s + " / " + b.s + ")"), lm_tl(b.ts))
+fn lm_call(n, ts, env) = let r = lm_args(ts, env, Nil) in if r.bad != "" then lm_xb(r.bad, r.ts) else let kn = (if env.lang == "python" or n == "Math" then lm_known(n, r.a, env) else "") in if kn != "" then lm_x(kn, r.ts) else if env.lang == "python" and n == "len" and lm_len(r.a, 0) == 1 then lm_x("count(" + lm_nth(r.a, 0) + ")", r.ts) else if env.lang == "python" and n == "str" and lm_len(r.a, 0) == 1 then lm_x("str(" + lm_nth(r.a, 0) + ")", r.ts) else if lm_has(env.fns, n) then lm_x(lm_fname(n) + "(" + lm_join(r.a, ", ", "", true) + ")", r.ts) else lm_xb("a call to " + n + ", which is not a function of this file", r.ts)
+fn lm_math(ts, env) = let m = lm_hv(ts) in let t2 = lm_tl(ts) in if not lm_is(t2, "(") then lm_xb("Math." + m, ts) else if m == "floor" then lm_jsdiv(lm_tl(t2), env, true) else if m == "trunc" then lm_jsdiv(lm_tl(t2), env, false) else let r = lm_args(lm_tl(t2), env, Nil) in if r.bad != "" then lm_xb(r.bad, r.ts) else let kn = lm_known(m, r.a, env) in if kn == "" then lm_xb("Math." + m, r.ts) else lm_x(kn, r.ts)
+## Rust: `if c {{ a }} else {{ b }}` as a value
+fn lm_rsif(ts, env) = let c = lm_expr(ts, env) in if c.bad != "" then c else if not lm_is(c.ts, "{{") then lm_xb("an if that cannot be read", c.ts) else let a = lm_expr(lm_tl(c.ts), env) in if a.bad != "" then a else if not (lm_is(a.ts, "}}") and lm_is(lm_tl(a.ts), "else")) then lm_xb("an if used as a value with more than one expression in a branch", a.ts) else let t3 = lm_tl(lm_tl(a.ts)) in let b = (if lm_is(t3, "if") then lm_rsif(lm_tl(t3), env) else if lm_is(t3, "{{") then (let e = lm_expr(lm_tl(t3), env) in if e.bad != "" then e else if lm_is(e.ts, "}}") then lm_x(e.s, lm_tl(e.ts)) else lm_xb("an if used as a value with more than one expression in a branch", e.ts)) else lm_xb("an if that cannot be read", t3)) in if b.bad != "" then b else lm_x("(if " + c.s + " then " + a.s + " else " + b.s + ")", b.ts)
+fn lm_prim(ts, env) = let k = lm_hk(ts) in let v = lm_hv(ts) in let t = lm_tl(ts) in
+    if k == "num" then lm_x(v, t)
+    else if k == "str" then lm_x(lb_lit(v), t)
+    else if k == "bad" then lm_xb(v, t)
+    else if k == "op" and v == "(" then (let r = lm_expr(t, env) in if r.bad != "" then r else if lm_is(r.ts, ")") then lm_x("(" + r.s + ")", lm_tl(r.ts)) else lm_xb("a bracket that does not close (or a cast)", r.ts))
+    else if k != "id" then lm_xb("the token " + v + " where a value is expected", ts)
+    else if v == "true" or v == "True" then lm_x("true", t)
+    else if v == "false" or v == "False" then lm_x("false", t)
+    else if v == "None" or v == "null" or v == "nil" or v == "undefined" or v == "nullptr" or v == "NULL" then lm_xb("an empty value (" + v + ")", t)
+    else if v == "if" and env.lang == "rust" then lm_rsif(t, env)
+    else if v == "Math" and lm_is(t, ".") and lm_hk(lm_tl(t)) == "id" then lm_math(lm_tl(t), env)
+    else if v == "lambda" or v == "new" or v == "await" or v == "yield" or v == "function" or v == "match" or v == "sizeof" then lm_xb("the word " + v + " in an expression", t)
+    else if lm_is(t, "(") then lm_call(v, lm_tl(t), env)
+    else if lm_is(t, ".") or lm_is(t, "[") or lm_is(t, "::") or lm_is(t, "->") or lm_is(t, "!") and env.lang == "rust" then lm_xb("a field, method, element or macro of " + v, t)
+    else lm_x(lm_var(v), t)
+fn lm_expr(ts, env) = let a = lm_bin(ts, env, 1) in
+    if a.bad != "" then a
+    else if lm_is(a.ts, "?") and env.fam == "c" then (let b = lm_expr(lm_tl(a.ts), env) in if b.bad != "" then b else if not lm_is(b.ts, ":") then lm_xb("a ? without its :", b.ts) else let c = lm_expr(lm_tl(b.ts), env) in if c.bad != "" then c else lm_x("(if " + a.s + " then " + b.s + " else " + c.s + ")", c.ts))
+    else if lm_is(a.ts, "if") and env.lang == "python" then (let c = lm_bin(lm_tl(a.ts), env, 1) in if c.bad != "" then c else if not lm_is(c.ts, "else") then lm_xb("a conditional expression without else", c.ts) else let b = lm_expr(lm_tl(c.ts), env) in if b.bad != "" then b else lm_x("(if " + c.s + " then " + a.s + " else " + b.s + ")", b.ts))
+    else a
+## a whole token list as one expression
+fn lm_whole(ts, env) = let r = lm_expr(lm_eofd(ts), env) in if r.bad != "" then r else if lm_end(r.ts) then r else lm_xb("the token " + lm_hv(r.ts) + " after an expression", r.ts)
+
+## ---- statements: {t, n, e, a, b} ------------------------------------------------------------------------------------------
+##   "ret" e | "let" n e | "if" e a b | "while" e a(body) b(step) | "break" | "cont" | "fail" e(message) | "bad" n(why)
+fn lm_s(t, n, e, a, b) = {t: t, n: n, e: e, a: a, b: b}
+fn lm_sbad(why) = [lm_s("bad", why, "", Nil, Nil)]
+fn lm_slet(n, r) = if r.bad != "" then lm_sbad(r.bad) else [lm_s("let", n, r.s, Nil, Nil)]
+fn lm_floaty() = ["float", "double", "f32", "f64", "float32", "float64", "decimal", "Decimal", "complex", "number_float"]
+fn lm_unsigned() = ["unsigned", "size_t", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "ulong", "ushort", "u8", "u16", "u32", "u64", "u128", "usize", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "byte", "rune", "i128"]
+fn lm_assign_ops() = ["=", ":=", "+=", "-=", "*=", "/=", "%=", "//=", "<<=", ">>=", "&=", "|=", "^="]
+## the first assignment operator outside every bracket: {l, op, r} (op "" when there is none)
+fn lm_asg(ts, depth, acc) = match ts
+    Nil        => {l: lm_rev(acc, Nil), op: "", r: Nil}
+    Cons(h, t) => if h.k == "op" and depth == 0 and lm_has(lm_assign_ops(), h.v) then {l: lm_rev(acc, Nil), op: h.v, r: t} else let op = (h.k == "op" and (h.v == "(" or h.v == "[")) in let cl = (h.k == "op" and (h.v == ")" or h.v == "]")) in lm_asg(t, (if op then depth + 1 else if cl then depth - 1 else depth), Cons(h, acc))
+fn lm_last_id(ts, cur) = match ts
+    Nil        => cur
+    Cons(h, t) => if h.k == "id" then lm_last_id(t, h.v) else if h.k == "op" and (h.v == ":" or h.v == "<" or h.v == ">" or h.v == "?") then lm_last_id(t, cur) else lm_last_id(t, "")
+## the name a declaration or assignment gives a value to: the word before a `:` type, else the last word; "" otherwise
+fn lm_first_id(ts) = match ts
+    Nil        => ""
+    Cons(h, t) => if h.k == "id" then h.v else ""
+fn lm_target(l, env) = let parts = lm_split(l, ":", 0, Nil, Nil) in let first = lm_nth_l(parts, 0) in if env.lang == "go" then lm_first_id(l) else if lm_len(parts, 0) > 1 then lm_last_id(first, "") else lm_last_id(l, "")
+fn lm_nth_l(xs, i) = match xs
+    Nil        => Nil
+    Cons(h, t) => if i == 0 then h else lm_nth_l(t, i - 1)
+fn lm_strip_decl(ts) = if lm_is(ts, "let") or lm_is(ts, "const") or lm_is(ts, "var") or lm_is(ts, "mut") or lm_is(ts, "final") or lm_is(ts, "static") then lm_strip_decl(lm_tl(ts)) else ts
+fn lm_first_str(ts) = match ts
+    Nil        => "error"
+    Cons(h, t) => if h.k == "str" then h.v else lm_first_str(t)
+fn lm_all_ids(ts) = match ts
+    Nil        => true
+    Cons(h, t) => if h.k == "id" or (h.k == "op" and (h.v == "*" or h.v == "<" or h.v == ">" or h.v == "?")) then lm_all_ids(t) else false
+## `a, b = b, a + b`: every right side is computed before any name changes
+fn lm_tuple_tmp(rs, i, env, acc) = match rs
+    Nil        => lm_rev(acc, Nil)
+    Cons(h, t) => let r = lm_whole(h, env) in lm_tuple_tmp(t, i + 1, env, lm_rev(lm_slet("lm_t" + str(i), r), acc))
+fn lm_tuple_set(ls, i, env, acc) = match ls
+    Nil        => lm_rev(acc, Nil)
+    Cons(h, t) => let n = lm_target(h, env) in lm_tuple_set(t, i + 1, env, (if n == "" then Cons(lm_s("bad", "an assignment to a field or element", "", Nil, Nil), acc) else Cons(lm_s("let", lm_var(n), "lm_t" + str(i), Nil, Nil), acc)))
+fn lm_incr(name, plus, env) = [lm_s("let", lm_var(name), lm_w(env, "(" + lm_var(name) + (if plus then " + 1)" else " - 1)")), Nil, Nil)]
+## `int a = 0, b = 1;`: the declarators after the first
+fn lm_decls(pieces, env, acc) = match pieces
+    Nil        => acc
+    Cons(h, t) => lm_decls(t, env, lm_cat(acc, lm_simple(h, env)))
+## one statement without blocks, from its tokens (no terminator)
+fn lm_simple(ts0, env) = let ts = lm_strip_decl(ts0) in let k = lm_hk(ts) in let v = lm_hv(ts) in let t = lm_tl(ts) in let fb = lm_firstbad(ts) in
+    if lm_len(ts, 0) == 0 then Nil
+    else if fb != "" then lm_sbad(fb)
+    else if lm_anyv(ts, lm_floaty()) then lm_sbad("floating point")
+    else if lm_anyv(ts, lm_unsigned()) then lm_sbad("unsigned or narrow arithmetic")
+    else if k == "id" and v == "return" then (if lm_len(t, 0) == 0 then lm_sbad("a return without a value") else let r = lm_whole(t, env) in if r.bad != "" then lm_sbad(r.bad) else [lm_s("ret", "", r.s, Nil, Nil)])
+    else if k == "id" and v == "break" then (if lm_len(t, 0) == 0 then [lm_s("break", "", "", Nil, Nil)] else lm_sbad("a break with a label"))
+    else if k == "id" and v == "continue" then (if lm_len(t, 0) == 0 then [lm_s("cont", "", "", Nil, Nil)] else lm_sbad("a continue with a label"))
+    else if k == "id" and v == "pass" then Nil
+    else if k == "id" and v == "assert" then (let c = lm_whole(lm_nth_l(lm_split(t, ",", 0, Nil, Nil), 0), env) in if c.bad != "" then lm_sbad(c.bad) else [lm_s("if", "", "(not " + c.s + ")", [lm_s("fail", "", "assertion failed", Nil, Nil)], Nil)])
+    else if k == "id" and (v == "raise" or v == "throw" or v == "panic") then [lm_s("fail", "", lm_first_str(t), Nil, Nil)]
+    else if k == "str" and lm_len(ts, 0) == 1 then Nil
+    else if k == "op" and (v == "++" or v == "--") and lm_hk(t) == "id" and lm_len(t, 0) == 1 then lm_incr(lm_hv(t), v == "++", env)
+    else if k == "id" and lm_len(ts, 0) == 2 and (lm_is(t, "++") or lm_is(t, "--")) then lm_incr(v, lm_is(t, "++"), env)
+    else let a = lm_asg(ts, 0, Nil) in
+    if a.op == "" then (if lm_all_ids(ts) and lm_len(ts, 0) >= 2 then Nil else lm_sbad("a statement that acts outside the function (" + v + " ...)"))
+    else let ls = lm_split(a.l, ",", 0, Nil, Nil) in let rs = lm_split(a.r, ",", 0, Nil, Nil) in
+    if lm_len(ls, 0) > 1 then (if (a.op == "=" or a.op == ":=") and lm_len(ls, 0) == lm_len(rs, 0) then lm_cat(lm_tuple_tmp(rs, 0, env, Nil), lm_tuple_set(ls, 0, env, Nil)) else lm_sbad("an assignment of several values that do not pair up"))
+    else if a.op == "=" and lm_len(rs, 0) > 1 and env.lang != "python" and env.lang != "go" then lm_cat(lm_simple(lm_cat(a.l, Cons(lm_t("op", "="), lm_nth_l(rs, 0))), env), lm_decls(lm_tl(rs), env, Nil))
+    else let n = lm_target(a.l, env) in
+    if n == "" then lm_sbad("an assignment to a field, element or pointer")
+    else if a.op == "=" or a.op == ":=" then lm_slet(lm_var(n), lm_whole(a.r, env))
+    else lm_slet(lm_var(n), lm_whole(lm_cat([lm_t("id", n), lm_t("op", slice(a.op, 0, count(a.op) - 1)), lm_t("op", "(")], lm_cat(a.r, [lm_t("op", ")")])), env))
+
+## ---- blocks: the C family ----------------------------------------------------------------------------------------------
+fn lm_r(st, ts) = {st: st, ts: ts}
+fn lm_kw_bad() = ["switch", "match", "try", "goto", "defer", "go", "unsafe", "class", "function", "fn", "func", "do", "select", "struct", "with", "using", "lock", "foreach", "synchronized", "impl", "type", "import", "export"]
+fn lm_skip_semi(ts) = if lm_is(ts, ";") then lm_skip_semi(lm_tl(ts)) else ts
+fn lm_cstmts(ts, env, acc) = if lm_is(ts, ";") then lm_cstmts(lm_tl(ts), env, acc) else if lm_end(ts) then lm_rev(acc, Nil) else let r = lm_cstmt(ts, env) in lm_cstmts(r.ts, env, lm_rev(r.st, acc))
+fn lm_cbody(ts, env) = if lm_is(ts, "{{") then (let g = lm_group(lm_tl(ts), "{{", "}}", 0, Nil) in if g.ok then lm_r(lm_cstmts(lm_eofd(g.a), env, Nil), g.ts) else lm_r(lm_sbad("a block that does not close"), Nil)) else lm_cstmt(ts, env)
+fn lm_celse(ts, env) = let t2 = lm_skip_semi(ts) in if lm_is(t2, "else") then lm_cbody(lm_tl(t2), env) else lm_r(Nil, ts)
+fn lm_cif(ts, env) = if lm_is(ts, "let") then lm_r(lm_sbad("an if let"), Nil) else let c = lm_expr(ts, env) in if c.bad != "" then lm_r(lm_sbad(c.bad), Nil) else let a = lm_cbody(c.ts, env) in let b = lm_celse(a.ts, env) in lm_r([lm_s("if", "", c.s, a.st, b.st)], b.ts)
+fn lm_cwhile(ts, env) = if lm_is(ts, "let") then lm_r(lm_sbad("a while let"), Nil) else let c = lm_expr(ts, env) in if c.bad != "" then lm_r(lm_sbad(c.bad), Nil) else let b = lm_cbody(c.ts, env) in lm_r([lm_s("while", "", c.s, b.st, Nil)], b.ts)
+fn lm_for3(parts, env, body) = let init = lm_simple(lm_nth_l(parts, 0), env) in let ctoks = lm_nth_l(parts, 1) in let c = (if lm_len(ctoks, 0) == 0 then lm_x("true", Nil) else lm_whole(ctoks, env)) in let step = lm_simple(lm_nth_l(parts, 2), env) in if c.bad != "" then lm_sbad(c.bad) else lm_cat(init, [lm_s("while", "", c.s, body, step)])
+## a counted loop over lo .. hi: the counter has its own name, the loop variable is set from it in each round
+fn lm_counted(v, lo, hi, cmp, step, body) = let i = "lm_i_" + v in let e = "lm_end_" + v in [lm_s("let", i, lo, Nil, Nil), lm_s("let", e, hi, Nil, Nil), lm_s("while", "", "(" + i + " " + cmp + " " + e + ")", Cons(lm_s("let", v, i, Nil, Nil), body), [lm_s("let", i, "(" + i + " + " + step + ")", Nil, Nil)])]
+fn lm_rsfor(hdr, env, body) = let incl = lm_split(hdr, "..=", 0, Nil, Nil) in let excl = lm_split(hdr, "..", 0, Nil, Nil) in let parts = (if lm_len(incl, 0) == 2 then incl else excl) in let l = lm_nth_l(parts, 0) in if lm_len(parts, 0) != 2 or lm_hk(l) != "id" or not lm_is(lm_tl(l), "in") then lm_sbad("a for over something other than a range a..b") else let lo = lm_whole(lm_tl(lm_tl(l)), env) in let hi = lm_whole(lm_nth_l(parts, 1), env) in if lo.bad != "" then lm_sbad(lo.bad) else if hi.bad != "" then lm_sbad(hi.bad) else lm_counted(lm_var(lm_hv(l)), lo.s, hi.s, (if lm_len(incl, 0) == 2 then "<=" else "<"), "1", body)
+fn lm_gofor(h, b, env) = let parts = lm_split(h, ";", 0, Nil, Nil) in if lm_anyv(h, ["range"]) then lm_sbad("a for over a range of something") else if lm_len(parts, 0) == 3 then lm_for3(parts, env, b) else if lm_len(parts, 0) != 1 then lm_sbad("a for that cannot be read") else if lm_len(h, 0) == 0 then [lm_s("while", "", "true", b, Nil)] else let c = lm_whole(h, env) in if c.bad != "" then lm_sbad(c.bad) else [lm_s("while", "", c.s, b, Nil)]
+fn lm_cfor(ts, env) =
+    if env.lang == "rust" or env.lang == "go" then (let h = lm_until(ts, "{{", 0, Nil) in if not h.ok then lm_r(lm_sbad("a for that cannot be read"), Nil) else let b = lm_cbody(h.ts, env) in lm_r((if env.lang == "rust" then lm_rsfor(h.a, env, b.st) else lm_gofor(h.a, b.st, env)), b.ts))
+    else if not lm_is(ts, "(") then lm_r(lm_sbad("a for that cannot be read"), Nil)
+    else let g = lm_group(lm_tl(ts), "(", ")", 0, Nil) in let parts = lm_split(g.a, ";", 0, Nil, Nil) in if not g.ok or lm_len(parts, 0) != 3 then lm_r(lm_sbad("a for over the items of something"), Nil) else let b = lm_cbody(g.ts, env) in lm_r(lm_for3(parts, env, b.st), b.ts)
+fn lm_tail(ts, env) = if env.lang == "rust" and lm_len(ts, 0) > 0 and not (lm_is(ts, "return") or lm_is(ts, "break") or lm_is(ts, "continue") or lm_is(ts, "let") or lm_is(ts, "panic")) and (lm_asg(ts, 0, Nil)).op == "" then (let r = lm_whole(ts, env) in if r.bad != "" then lm_sbad(r.bad) else [lm_s("ret", "", r.s, Nil, Nil)]) else lm_simple(ts, env)
+fn lm_cstmt(ts, env) = let k = lm_hk(ts) in let v = lm_hv(ts) in let t = lm_tl(ts) in
+    if k == "op" and v == "{{" then lm_cbody(ts, env)
+    else if k == "id" and v == "if" then lm_cif(t, env)
+    else if k == "id" and v == "while" then lm_cwhile(t, env)
+    else if k == "id" and v == "loop" and env.lang == "rust" then (let b = lm_cbody(t, env) in lm_r([lm_s("while", "", "true", b.st, Nil)], b.ts))
+    else if k == "id" and v == "for" then lm_cfor(t, env)
+    else if k == "id" and lm_has(lm_kw_bad(), v) then lm_r(lm_sbad("a " + v + " statement"), Nil)
+    else let u = lm_until(ts, ";", 0, Nil) in if u.ok then lm_r(lm_simple(u.a, env), lm_tl(u.ts)) else if lm_end(u.ts) then lm_r(lm_tail(u.a, env), Nil) else lm_r(lm_sbad("a statement that cannot be read (" + v + " ...)"), Nil)
+
+## ---- blocks: Python ---------------------------------------------------------------------------------------------------
+fn lm_ind(ts) = if lm_hk(ts) == "nl" then toint(lm_hv(ts)) else 0 - 1
+fn lm_pyline(ts, acc) = match ts
+    Nil        => {a: lm_rev(acc, Nil), ts: Nil}
+    Cons(h, t) => if h.k == "nl" or h.k == "eof" then {a: lm_rev(acc, Nil), ts: ts} else lm_pyline(t, Cons(h, acc))
+fn lm_pyblock(ts, ind, env, acc) = let i = lm_ind(ts) in if i < ind then lm_r(lm_rev(acc, Nil), ts) else if i > ind then lm_r(lm_sbad("an indentation that does not match"), Nil) else let ln = lm_pyline(lm_tl(ts), Nil) in let r = lm_pystmt(ln.a, ln.ts, ind, env) in lm_pyblock(r.ts, ind, env, lm_rev(r.st, acc))
+## what follows a `:` -- the rest of the line, or the deeper block under it
+fn lm_pysuite(after, rest, ind, env) = if lm_len(after, 0) > 0 then lm_r(lm_simple(after, env), rest) else let ci = lm_ind(rest) in if ci <= ind then lm_r(lm_sbad("a block without a body"), Nil) else lm_pyblock(rest, ci, env, Nil)
+fn lm_pyelse(ts, ind, env) = if lm_ind(ts) != ind then lm_r(Nil, ts) else let ln = lm_pyline(lm_tl(ts), Nil) in if lm_is(ln.a, "elif") then lm_pystmt(ln.a, ln.ts, ind, env) else if lm_is(ln.a, "else") and lm_is(lm_tl(ln.a), ":") then lm_pysuite(lm_tl(lm_tl(ln.a)), ln.ts, ind, env) else lm_r(Nil, ts)
+fn lm_pyif(ln, rest, ind, env) = let u = lm_until(lm_tl(ln), ":", 0, Nil) in if not u.ok then lm_r(lm_sbad("an if without its :"), Nil) else let c = lm_whole(u.a, env) in if c.bad != "" then lm_r(lm_sbad(c.bad), Nil) else let a = lm_pysuite(lm_tl(u.ts), rest, ind, env) in let b = lm_pyelse(a.ts, ind, env) in lm_r([lm_s("if", "", c.s, a.st, b.st)], b.ts)
+fn lm_pywhile(ln, rest, ind, env) = let u = lm_until(lm_tl(ln), ":", 0, Nil) in if not u.ok then lm_r(lm_sbad("a while without its :"), Nil) else let c = lm_whole(u.a, env) in if c.bad != "" then lm_r(lm_sbad(c.bad), Nil) else let a = lm_pysuite(lm_tl(u.ts), rest, ind, env) in if lm_ind(a.ts) == ind and lm_is(lm_tl(a.ts), "else") then lm_r(lm_sbad("a while with an else"), Nil) else lm_r([lm_s("while", "", c.s, a.st, Nil)], a.ts)
+## the step of range(a, b, step): a whole number, written out
+fn lm_pystep(ts) = if lm_hk(ts) == "num" and lm_len(ts, 0) == 1 then lm_hv(ts) else if lm_is(ts, "-") and lm_hk(lm_tl(ts)) == "num" and lm_len(ts, 0) == 2 then "(0 - " + lm_hv(lm_tl(ts)) + ")" else ""
+fn lm_pyfor(ln, rest, ind, env) = let u = lm_until(lm_tl(ln), ":", 0, Nil) in let h = u.a in let t3 = lm_tl(lm_tl(lm_tl(h))) in if not (u.ok and lm_hk(h) == "id" and lm_is(lm_tl(h), "in") and lm_is(lm_tl(lm_tl(h)), "range") and lm_is(t3, "(")) then lm_r(lm_sbad("a for over something other than range(...)"), Nil) else let g = lm_group(lm_tl(t3), "(", ")", 0, Nil) in let args = lm_split(g.a, ",", 0, Nil, Nil) in let n = lm_len(args, 0) in let lo = (if n == 1 then lm_x("0", Nil) else lm_whole(lm_nth_l(args, 0), env)) in let hi = lm_whole(lm_nth_l(args, (if n == 1 then 0 else 1)), env) in let step = (if n == 3 then lm_pystep(lm_nth_l(args, 2)) else "1") in let a = lm_pysuite(lm_tl(u.ts), rest, ind, env) in if not g.ok or n < 1 or n > 3 or lm_len(g.ts, 0) > 0 then lm_r(lm_sbad("a for over something other than range(...)"), Nil) else if lo.bad != "" then lm_r(lm_sbad(lo.bad), Nil) else if hi.bad != "" then lm_r(lm_sbad(hi.bad), Nil) else if step == "" or step == "0" then lm_r(lm_sbad("a range whose step is not a whole number written out"), Nil) else lm_r(lm_counted(lm_var(lm_hv(h)), lo.s, hi.s, (if slice(step, 0, 1) == "(" then ">" else "<"), step, a.st), a.ts)
+fn lm_py_bad() = ["def", "class", "try", "with", "import", "from", "global", "nonlocal", "yield", "async", "match", "del", "print", "except", "finally"]
+fn lm_pystmt(ln, rest, ind, env) = let v = lm_hv(ln) in if lm_hk(ln) != "id" then lm_r(lm_simple(ln, env), rest) else if v == "if" or v == "elif" then lm_pyif(ln, rest, ind, env) else if v == "while" then lm_pywhile(ln, rest, ind, env) else if v == "for" then lm_pyfor(ln, rest, ind, env) else if lm_has(lm_py_bad(), v) then lm_r(lm_sbad("a " + v + " statement"), Nil) else lm_r(lm_simple(ln, env), rest)
+
+## ---- the functions of a file: {name, ps, body, bad} --------------------------------------------------------------------
+## sure: the language refuses a function that can end without its result, so such an end is never reached
+fn lm_f(name, ps, body, bad) = {name: name, ps: ps, body: body, bad: bad, sure: false}
+fn lm_fs(name, ps, body) = {name: name, ps: ps, body: body, bad: "", sure: true}
+fn lm_pname(piece, lang) = let p = (if lm_is(piece, "mut") or lm_is(piece, "final") or lm_is(piece, "const") then lm_tl(piece) else piece) in if lang == "c" or lang == "java" or lang == "csharp" then lm_last_id(p, "") else lm_first_id(p)
+fn lm_pnames(pieces, lang, acc) = match pieces
+    Nil        => {ns: lm_rev(acc, Nil), bad: ""}
+    Cons(h, t) => if lm_len(h, 0) == 0 or (lm_len(h, 0) == 1 and lm_is(h, "void")) then lm_pnames(t, lang, acc) else let n = lm_pname(h, lang) in if n == "" or n == "self" or n == "this" or n == "cls" then {ns: Nil, bad: "a method, or a parameter that cannot be read"} else if (lm_asg(h, 0, Nil)).op != "" then {ns: Nil, bad: "a parameter with a default value"} else lm_pnames(t, lang, Cons(lm_var(n), acc))
+fn lm_anyop(ts, ops) = match ts
+    Nil        => false
+    Cons(h, t) => if h.k == "op" and lm_has(ops, h.v) then true else lm_anyop(t, ops)
+fn lm_params(toks, lang) = if lm_anyop(toks, ["<", "[", "...", "{{", "("]) then {ns: Nil, bad: "a parameter that is not a whole number, a truth value or text"} else lm_pnames(lm_split(toks, ",", 0, Nil, Nil), lang, Nil)
+## how wide the whole numbers of a function are: "" 64 bits, "wrap" 32 bits wrapping (Java, C#), "trap" 32 bits checked (Rust)
+fn lm_width(lang, toks) = if lang == "java" or lang == "csharp" then (if lm_anyv(toks, ["long", "short", "char", "Long", "BigInteger", "sbyte", "nint"]) then {w: "", bad: "whole numbers of several widths"} else {w: "wrap", bad: ""}) else if lang == "rust" then (let n = lm_anyv(toks, ["i32"]) in let wide = lm_anyv(toks, ["i64", "isize"]) in if lm_anyv(toks, ["i16", "i8"]) or (n and wide) then {w: "", bad: "whole numbers of several widths"} else {w: (if n then "trap" else ""), bad: ""}) else if lang == "go" and lm_anyv(toks, ["int32", "int16", "int8"]) then {w: "", bad: "narrow whole numbers"} else {w: "", bad: ""}
+fn lm_first(a, b) = if a != "" then a else b
+fn lm_envw(env, w) = {lang: env.lang, fam: env.fam, fns: env.fns, p: env.p, w: w}
+
+fn lm_until_nl0(ts, acc) = match ts
+    Nil        => {a: lm_rev(acc, Nil), ts: Nil}
+    Cons(h, t) => if h.k == "eof" or (h.k == "nl" and h.v == "0") then {a: lm_rev(acc, Nil), ts: ts} else lm_until_nl0(t, Cons(h, acc))
+fn lm_pyfn(name, toks, env, deco) = if not lm_is(toks, "(") then lm_f(name, Nil, Nil, "a header that cannot be read") else let g = lm_group(lm_tl(toks), "(", ")", 0, Nil) in let u = lm_until(g.ts, ":", 0, Nil) in let ps = lm_params(g.a, "python") in let bad = lm_first((if deco == 1 then "a decorated function" else ""), lm_first((if lm_anyv(lm_cat(g.a, u.a), lm_floaty()) then "floating point" else ""), lm_first((if u.ok then "" else "a header that cannot be read"), ps.bad))) in if bad != "" then lm_f(name, Nil, Nil, bad) else let after = lm_tl(u.ts) in lm_f(name, ps.ns, (if lm_hk(after) == "nl" then (lm_pyblock(lm_eofd(after), lm_ind(after), env, Nil)).st else lm_simple(after, env)), "")
+fn lm_pyfns(ts, env, deco, acc) = if lm_end(ts) then lm_rev(acc, Nil) else if lm_hk(ts) == "nl" and lm_is(lm_tl(ts), "def") then (let t2 = lm_tl(lm_tl(ts)) in let name = lm_hv(t2) in if lm_hv(ts) != "0" then lm_pyfns(t2, env, 0, Cons(lm_f(name, Nil, Nil, "a method, or a function inside another"), acc)) else let b = lm_until_nl0(t2, Nil) in lm_pyfns(b.ts, env, 0, Cons(lm_pyfn(name, lm_tl(b.a), env, deco), acc))) else if lm_hk(ts) == "nl" and lm_hv(ts) == "0" and lm_is(lm_tl(ts), "@") then lm_pyfns(lm_tl(lm_tl(ts)), env, 1, acc) else lm_pyfns(lm_tl(ts), env, deco, acc)
+
+fn lm_hd(ts) = match ts
+    Nil        => lm_t("eof", "")
+    Cons(h, t) => h
+## from after the `)` of a header: the tokens up to the opening of the body; ok false at a `;` (a declaration only)
+fn lm_to_body(ts, acc) = match ts
+    Nil        => {a: lm_rev(acc, Nil), ts: Nil, ok: false}
+    Cons(h, t) => if h.k == "eof" or (h.k == "op" and h.v == ";") then {a: lm_rev(acc, Nil), ts: ts, ok: false} else if h.k == "op" and h.v == "{{" then {a: lm_rev(acc, Nil), ts: ts, ok: true} else lm_to_body(t, Cons(h, acc))
+fn lm_ckw() = ["if", "while", "for", "switch", "catch", "return", "sizeof", "else", "do", "new", "throw", "using", "lock", "foreach", "synchronized", "defined", "typeof", "nameof"]
+fn lm_hdr_ok(hdr) = match hdr
+    Nil        => false
+    Cons(h, t) => h.k == "id" or (h.k == "op" and (h.v == "*" or h.v == ">" or h.v == "]"))
+fn lm_cfn_bad(env, hdr, sig, u, wd, b, ps) = lm_first((if lm_anyv(hdr, ["lm_method"]) or ((env.lang == "java" or env.lang == "csharp") and not lm_anyv(hdr, ["static"])) then "a method of an object" else ""), lm_first((if lm_anyv(sig, lm_floaty()) then "floating point" else ""), lm_first((if lm_anyv(sig, lm_unsigned()) then "unsigned or narrow arithmetic" else ""), lm_first(wd.bad, lm_first((if lm_anyv(u.a, ["async"]) or lm_anyop(u.a, [","]) then "several results" else ""), lm_first((if lm_anyv(hdr, ["void"]) or ((env.lang == "go" or env.lang == "rust") and lm_len(u.a, 0) == 0) then "a function without a result" else ""), lm_first((if b.ok then "" else "a body that does not close"), ps.bad)))))))
+## a function whose header starts at `name(`: ts is just after that bracket
+fn lm_sure(env) = env.lang == "rust" or env.lang == "go" or env.lang == "java" or env.lang == "csharp"
+fn lm_mkf(env, name, ps, body) = if lm_sure(env) then lm_fs(name, ps, body) else lm_f(name, ps, body, "")
+## C#: `static int F(int a) => expression;`
+fn lm_csexpr(name, g, u, env, hdr, acc) = let wd = lm_width(env.lang, lm_cat(hdr, lm_cat(g.a, u.a))) in let ps = lm_params(g.a, env.lang) in let r = lm_whole(lm_tl(u.a), lm_envw(env, wd.w)) in let bad = lm_first((if lm_anyv(hdr, ["static"]) then "" else "a method of an object"), lm_first((if lm_anyv(lm_cat(hdr, g.a), lm_floaty()) then "floating point" else ""), lm_first((if lm_anyv(lm_cat(hdr, g.a), lm_unsigned()) then "unsigned or narrow arithmetic" else ""), lm_first(wd.bad, lm_first(ps.bad, r.bad))))) in lm_cfns(u.ts, env, Nil, Cons((if bad != "" then lm_f(name, Nil, Nil, bad) else lm_fs(name, ps.ns, [lm_s("ret", "", r.s, Nil, Nil)])), acc))
+fn lm_cfn_at(name, ts, env, hdr, acc) = let g = lm_group(ts, "(", ")", 0, Nil) in let u = lm_to_body(g.ts, Nil) in if g.ok and not u.ok and env.lang == "csharp" and lm_is(u.a, "=>") then lm_csexpr(name, g, u, env, hdr, acc) else if not (g.ok and u.ok) then lm_cfns(u.ts, env, Nil, acc) else let b = lm_group(lm_tl(u.ts), "{{", "}}", 0, Nil) in let sig = lm_cat(hdr, lm_cat(g.a, u.a)) in let wd = lm_width(env.lang, lm_cat(sig, b.a)) in let ps = lm_params(g.a, env.lang) in let bad = lm_cfn_bad(env, hdr, sig, u, wd, b, ps) in lm_cfns(b.ts, env, Nil, Cons((if bad != "" then lm_f(name, Nil, Nil, bad) else lm_mkf(env, name, ps.ns, lm_cstmts(lm_eofd(b.a), lm_envw(env, wd.w), Nil))), acc))
+## JavaScript: const name = (a, b) => expression, or => a block
+fn lm_arrow(name, ts, env, acc) = let g = lm_group(ts, "(", ")", 0, Nil) in let u = lm_until(g.ts, "=>", 0, Nil) in if not (g.ok and u.ok) then lm_cfns(ts, env, Nil, acc) else let after = lm_tl(u.ts) in let ps = lm_params(g.a, env.lang) in if lm_is(after, "{{") then (let b = lm_group(lm_tl(after), "{{", "}}", 0, Nil) in lm_cfns(b.ts, env, Nil, Cons((if ps.bad != "" then lm_f(name, Nil, Nil, ps.bad) else lm_f(name, ps.ns, lm_cstmts(lm_eofd(b.a), env, Nil), "")), acc))) else let e = lm_until(after, ";", 0, Nil) in let r = lm_whole(e.a, env) in lm_cfns(e.ts, env, Nil, Cons((if ps.bad != "" then lm_f(name, Nil, Nil, ps.bad) else lm_f(name, ps.ns, (if r.bad != "" then lm_sbad(r.bad) else [lm_s("ret", "", r.s, Nil, Nil)]), "")), acc))
+fn lm_cfns(ts, env, hdr, acc) = if lm_end(ts) then lm_rev(acc, Nil) else let k = lm_hk(ts) in let v = lm_hv(ts) in let t = lm_tl(ts) in let t2 = lm_tl(t) in
+    if lm_js(env) and k == "id" and v == "function" and lm_hk(t) == "id" and lm_is(t2, "(") then lm_cfn_at(lm_hv(t), lm_tl(t2), env, Nil, acc)
+    else if lm_js(env) and k == "id" and (v == "const" or v == "let" or v == "var") and lm_hk(t) == "id" and lm_is(t2, "=") and lm_is(lm_tl(t2), "(") then lm_arrow(lm_hv(t), lm_tl(lm_tl(t2)), env, acc)
+    else if env.lang == "go" and k == "id" and v == "func" and lm_hk(t) == "id" and lm_is(t2, "(") then lm_cfn_at(lm_hv(t), lm_tl(t2), env, Nil, acc)
+    else if env.lang == "go" and k == "id" and v == "func" and lm_is(t, "(") then (let g = lm_group(t2, "(", ")", 0, Nil) in if lm_hk(g.ts) == "id" and lm_is(lm_tl(g.ts), "(") then lm_cfn_at(lm_hv(g.ts), lm_tl(lm_tl(g.ts)), env, [lm_t("id", "lm_method")], acc) else lm_cfns(t, env, Nil, acc))
+    else if env.lang == "rust" and k == "id" and v == "fn" and lm_hk(t) == "id" then (if lm_is(t2, "(") then lm_cfn_at(lm_hv(t), lm_tl(t2), env, Nil, acc) else lm_cfns(t2, env, Nil, Cons(lm_f(lm_hv(t), Nil, Nil, "a generic function"), acc)))
+    else if (env.lang == "c" or env.lang == "java" or env.lang == "csharp") and k == "id" and lm_is(t, "(") and lm_hdr_ok(hdr) and not lm_has(lm_ckw(), v) then lm_cfn_at(v, t2, env, hdr, acc)
+    else lm_cfns(t, env, (if k == "op" and (v == ";" or v == "{{" or v == "}}") then Nil else Cons(lm_hd(ts), hdr)), acc)
+
+## ---- from statements to one Lume expression ------------------------------------------------------------------------------
+## k: what happens when a statement list ends -- a list of frames {t, st, s}: "rest" (go on with st) or the text s
+## lp: inside a loop -- what `break` and `continue` are, and how a `return` leaves the loop function
+fn lm_cv(s, bad, defs) = {s: s, bad: bad, defs: defs}
+fn lm_k(t, st, s) = {t: t, st: st, s: s}
+fn lm_lp0() = {brk: "", cnt: "", ret: false, mod: Nil}
+fn lm_hasdef(ds, n) = match ds
+    Nil        => false
+    Cons(h, t) => if h.n == n then true else lm_hasdef(t, n)
+fn lm_defs(a, b) = match b
+    Nil        => a
+    Cons(h, t) => lm_defs((if lm_hasdef(a, h.n) then a else lm_cat(a, [h])), t)
+fn lm_assigned(sts, acc) = match sts
+    Nil        => acc
+    Cons(h, t) => lm_assigned(t, (if h.t == "let" then lm_add(acc, h.n) else if h.t == "if" or h.t == "while" then lm_assigned(h.b, lm_assigned(h.a, acc)) else acc))
+fn lm_hasret(sts) = match sts
+    Nil        => false
+    Cons(h, t) => if h.t == "ret" then true else if (h.t == "if" or h.t == "while") and (lm_hasret(h.a) or lm_hasret(h.b)) then true else lm_hasret(t)
+fn lm_exits(sts) = match sts
+    Nil        => false
+    Cons(h, t) => if h.t == "ret" or h.t == "fail" or h.t == "break" or h.t == "cont" or h.t == "bad" then true else if h.t == "if" and (lm_exits(h.a) or lm_exits(h.b)) then true else if h.t == "while" and lm_hasret(h.a) then true else lm_exits(t)
+fn lm_inter(xs, sc, acc) = match xs
+    Nil        => lm_rev(acc, Nil)
+    Cons(h, t) => lm_inter(t, sc, (if lm_has(sc, h) then Cons(h, acc) else acc))
+fn lm_minus(xs, sc, acc) = match xs
+    Nil        => lm_rev(acc, Nil)
+    Cons(h, t) => lm_minus(t, sc, (if lm_has(sc, h) then acc else Cons(h, acc)))
+fn lm_fields(mod, acc) = match mod
+    Nil        => acc
+    Cons(h, t) => lm_fields(t, acc + ", " + h + ": " + h)
+fn lm_pack(mod) = if lm_len(mod, 0) == 0 then "0" else if lm_len(mod, 0) == 1 then lm_nth(mod, 0) else "{{" + slice(lm_fields(mod, ""), 2, count(lm_fields(mod, ""))) + "}}"
+fn lm_unpack(mod, acc) = match mod
+    Nil        => acc
+    Cons(h, t) => lm_unpack(t, acc + "let " + h + " = lm_st." + h + " in ")
+fn lm_zero(new, acc) = match new
+    Nil        => acc
+    Cons(h, t) => lm_zero(t, acc + "let " + h + " = 0 in ")
+fn lm_retx(lp, e) = if lp.ret then "{{lm_r: 1, lm_v: " + e + lm_fields(lp.mod, "") + "}}" else e
+fn lm_fall(sc, k, lp, env) = match k
+    Nil         => if env.sure then lm_cv("ctfail(" + lb_lit("a path the source never takes" + chr(10)) + ")", "", Nil) else lm_cv("0", "a path that ends without returning a value", Nil)
+    Cons(f, kt) => if f.t == "rest" then lm_conv(f.st, sc, kt, lp, env) else lm_cv(f.s, "", Nil)
+fn lm_conv_if(h, rest, sc, k, lp, env) =
+    if lm_exits(h.a) or lm_exits(h.b) then (let k2 = Cons(lm_k("rest", rest, ""), k) in let a = lm_conv(h.a, sc, k2, lp, env) in let b = lm_conv(h.b, sc, k2, lp, env) in lm_cv("(if " + h.e + " then " + a.s + " else " + b.s + ")", lm_first(a.bad, b.bad), lm_defs(a.defs, b.defs)))
+    else let mod = lm_inter(lm_assigned(h.b, lm_assigned(h.a, Nil)), sc, Nil) in let pk = lm_pack(mod) in let a = lm_conv(h.a, sc, [lm_k("", Nil, pk)], lp, env) in let b = lm_conv(h.b, sc, [lm_k("", Nil, pk)], lp, env) in let r = lm_conv(rest, sc, k, lp, env) in let cond = "(if " + h.e + " then " + a.s + " else " + b.s + ")" in let head = (if lm_len(mod, 0) == 0 then "" else if lm_len(mod, 0) == 1 then "let " + lm_nth(mod, 0) + " = " + cond + " in " else "let lm_st = " + cond + " in " + lm_unpack(mod, "")) in lm_cv(head + r.s, lm_first(a.bad, lm_first(b.bad, r.bad)), lm_defs(lm_defs(a.defs, b.defs), r.defs))
+fn lm_conv_loop(h, rest, sc, k, lp, env) =
+    let mod = lm_inter(lm_assigned(h.b, lm_assigned(h.a, Nil)), sc, Nil) in let hasret = lm_hasret(h.a) in let args = lm_join(sc, ", ", "", true) in
+    let x0 = (if hasret then "{{lm_r: 0, lm_v: 0" + lm_fields(mod, "") + "}}" else lm_pack(mod)) in
+    let cnt = lm_conv(h.b, sc, [lm_k("", Nil, "@L@(" + args + ")")], lm_lp0(), env) in
+    let b = lm_conv(h.a, sc, [lm_k("", Nil, cnt.s)], {brk: x0, cnt: cnt.s, ret: hasret, mod: mod}, env) in
+    let raw = "fn @L@(" + args + ") = if " + h.e + " then " + b.s + " else " + x0 in
+    let name = env.f + "_loop" + lm_hash(raw, 0, 7) in let site = name + "(" + args + ")" in
+    let r = lm_conv(rest, sc, k, lp, env) in
+    let s = (if hasret then "let lm_st = " + site + " in if lm_st.lm_r == 1 then " + lm_retx(lp, "lm_st.lm_v") + " else " + lm_unpack(mod, "") + r.s else if lm_len(mod, 0) == 1 then "let " + lm_nth(mod, 0) + " = " + site + " in " + r.s else "let lm_st = " + site + " in " + lm_unpack(mod, "") + r.s) in
+    lm_cv(s, lm_first(cnt.bad, lm_first(b.bad, r.bad)), lm_defs(lm_defs([{n: name, s: lb_subst(raw, "@L@", name, 0, 0, "")}], b.defs), r.defs))
+fn lm_conv(sts, sc, k, lp, env) = match sts
+    Nil        => lm_fall(sc, k, lp, env)
+    Cons(h, t) =>
+        if h.t == "bad" then lm_cv("0", h.n, Nil)
+        else if h.t == "ret" then lm_cv(lm_retx(lp, h.e), "", Nil)
+        else if h.t == "fail" then lm_cv("ctfail(" + lb_lit(h.e + chr(10)) + ")", "", Nil)
+        else if h.t == "break" then lm_cv(lp.brk, (if lp.brk == "" then "a break outside a loop" else ""), Nil)
+        else if h.t == "cont" then lm_cv(lp.cnt, (if lp.cnt == "" then "a continue outside a loop" else ""), Nil)
+        else if h.t == "let" then (let r = lm_conv(t, lm_add(sc, h.n), k, lp, env) in lm_cv("let " + h.n + " = " + h.e + " in " + r.s, r.bad, r.defs))
+        else let new = lm_minus(lm_assigned(h.b, lm_assigned(h.a, Nil)), sc, Nil) in
+        if lm_len(new, 0) > 0 then (let r = lm_conv(sts, lm_cat(sc, new), k, lp, env) in lm_cv(lm_zero(new, "") + r.s, r.bad, r.defs))
+        else if h.t == "if" then lm_conv_if(h, t, sc, k, lp, env)
+        else lm_conv_loop(h, t, sc, k, lp, env)
+
+## ---- the translated functions ----------------------------------------------------------------------------------------------
+fn lm_deftext(ds, acc) = match ds
+    Nil        => acc
+    Cons(h, t) => lm_deftext(t, acc + h.s + chr(10))
+fn lm_dup(xs, x, n) = match xs
+    Nil        => n
+    Cons(h, t) => lm_dup(t, x, (if h == x then n + 1 else n))
+fn lm_emit(f, seen) = let name = lm_fname(f.name) in if f.bad != "" then {name: name, src: f.name, text: "", bad: f.bad} else if lm_has(seen, name) then {name: name, src: f.name, text: "", bad: "a second function of this name"} else let r = lm_conv(f.body, f.ps, Nil, lm_lp0(), {f: name, sure: f.sure}) in if r.bad != "" then {name: name, src: f.name, text: "", bad: r.bad} else {name: name, src: f.name, text: "fn " + name + "(" + lm_join(f.ps, ", ", "", true) + ") = " + r.s + chr(10) + lm_deftext(r.defs, ""), bad: ""}
+fn lm_emit_all(fs, seen, acc) = match fs
+    Nil        => lm_rev(acc, Nil)
+    Cons(h, t) => let e = lm_emit(h, seen) in lm_emit_all(t, (if e.bad == "" then Cons(e.name, seen) else seen), Cons(e, acc))
+fn lm_names(fs, acc) = match fs
+    Nil        => acc
+    Cons(h, t) => lm_names(t, Cons(h.name, acc))
+fn lm_badnames(fns, acc) = match fns
+    Nil        => acc
+    Cons(h, t) => lm_badnames(t, (if h.bad != "" then Cons(h.name, acc) else acc))
+fn lm_goodnames(fns, acc) = match fns
+    Nil        => acc
+    Cons(h, t) => lm_goodnames(t, (if h.bad == "" then Cons(h.name, acc) else acc))
+fn lm_calls_any(text, names) = match names
+    Nil        => ""
+    Cons(h, t) => if lm_calls(text, h) then h else lm_calls_any(text, t)
+## a function that calls one that is not translated is not translated either
+fn lm_prune_round(fns, gone, acc, changed) = match fns
+    Nil        => {fns: lm_rev(acc, Nil), changed: changed}
+    Cons(h, t) => let c = (if h.bad == "" then lm_calls_any(h.text, gone) else "") in if c != "" then lm_prune_round(t, gone, Cons({name: h.name, src: h.src, text: "", bad: "it calls " + c + ", which is not translated"}, acc), true) else lm_prune_round(t, gone, Cons(h, acc), changed)
+fn lm_prune(fns) = let r = lm_prune_round(fns, lm_minus(lm_badnames(fns, Nil), lm_goodnames(fns, Nil), Nil), Nil, false) in if r.changed then lm_prune(r.fns) else r.fns
+fn lmorph_functions(lang, path, text) = let cfg = lm_cfg(lang) in let p = lb_prefix(path) in let ts = lm_tokens(text, cfg) in let env0 = {lang: lang, fam: cfg.fam, fns: Nil, p: p, w: ""} in let first = (if lang == "python" then lm_pyfns(ts, env0, 0, Nil) else lm_cfns(ts, env0, Nil, Nil)) in let env = {lang: lang, fam: cfg.fam, fns: lm_names(first, Nil), p: p, w: ""} in let fs = (if lang == "python" then lm_pyfns(ts, env, 0, Nil) else lm_cfns(ts, env, Nil, Nil)) in if lm_len(fs, 0) == 0 then {ok: 0, err: "no function found in " + path, p: p, fns: Nil} else {ok: 1, err: "", p: p, fns: lm_prune(lm_emit_all(fs, Nil, Nil))}
+fn lm_get(fns, name) = match fns
+    Nil        => {name: "", src: "", text: "", bad: "x"}
+    Cons(h, t) => if h.name == name and h.bad == "" then h else lm_get(t, name)
+fn lm_callees(text, fns, self, acc) = match fns
+    Nil        => acc
+    Cons(h, t) => lm_callees(text, t, self, (if h.bad == "" and h.name != self and lm_calls(text, h.name) then Cons(h.name, acc) else acc))
+fn lm_reach(fns, todo, got) = match todo
+    Nil        => got
+    Cons(n, t) => if lm_has(got, n) then lm_reach(fns, t, got) else let f = lm_get(fns, n) in if f.name == "" then lm_reach(fns, t, got) else lm_reach(fns, lm_cat(t, lm_callees(f.text, fns, n, Nil)), Cons(n, got))
+fn lm_only(fns, names, acc) = match fns
+    Nil        => lm_rev(acc, Nil)
+    Cons(h, t) => lm_only(t, names, (if h.bad == "" and lm_has(names, h.name) then Cons(h, acc) else acc))
+fn lmorph_closure(fns, name) = lm_only(fns, lm_reach(fns, [name], Nil), Nil)
+fn lm_mark(fns, names, why, acc) = match fns
+    Nil        => lm_rev(acc, Nil)
+    Cons(h, t) => lm_mark(t, names, why, Cons((if h.bad == "" and lm_has(names, h.name) then {name: h.name, src: h.src, text: "", bad: why} else h), acc))
+fn lmorph_drop(fns, names, why) = lm_prune(lm_mark(fns, names, why, Nil))
+
+## ---- the module ------------------------------------------------------------------------------------------------------------
+fn lm_body(fns, acc) = match fns
+    Nil        => acc
+    Cons(h, t) => lm_body(t, (if h.bad == "" then acc + "## " + h.src + chr(10) + h.text else acc))
+fn lm_notes(fns, acc) = match fns
+    Nil        => acc
+    Cons(h, t) => lm_notes(t, (if h.bad != "" then acc + "##   " + h.src + ": " + h.bad + chr(10) else acc))
+fn lm_count(fns, good, n) = match fns
+    Nil        => n
+    Cons(h, t) => lm_count(t, good, (if (h.bad == "") == good then n + 1 else n))
+fn lm_helpers(lang, p, body) = (if lm_word(body, p + "_floordiv") then "fn " + p + "_floordiv(a, b) = let q = a / b in if a % b != 0 and ((a < 0) != (b < 0)) then q - 1 else q" + chr(10) else "") + (if lm_word(body, p + "_floormod") then "fn " + p + "_floormod(a, b) = let r = a % b in if r != 0 and ((r < 0) != (b < 0)) then r + b else r" + chr(10) else "") + (if not lm_word(body, p + "_i32") then "" else if lang == "rust" then "fn " + p + "_i32(x) = if x < 0 - 2147483648 or x > 2147483647 then ctfail(" + lb_lit("whole number out of the 32 bits of the source" + chr(10)) + ") else x" + chr(10) else "fn " + p + "_i32(x) = let m = x % 4294967296 in let u = (if m < 0 then m + 4294967296 else m) in if u >= 2147483648 then u - 4294967296 else u" + chr(10))
+fn lmorph_render(lang, path, p, fns) = let body = lm_body(fns, "") in let good = lm_count(fns, true, 0) in let skipped = lm_count(fns, false, 0) in {module: "## " + p + ".src -- written by `lume morph` from " + lb_base(path, count(path) - 1) + " (" + lang + "): " + str(good) + " function" + (if good == 1 then "" else "s") + " in Lume." + chr(10) + "## Whole numbers have 64 bits and an overflow stops the program; true and false are 1 and 0; a variable first set" + chr(10) + "## inside a block starts as 0." + chr(10) + (if skipped > 0 then "## Not translated (" + str(skipped) + "):" + chr(10) + lm_notes(fns, "") else "") + lm_helpers(lang, p, body) + body, count: good, skipped: skipped}

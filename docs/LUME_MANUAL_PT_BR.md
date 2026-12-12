@@ -731,6 +731,18 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     `use std/http` -> `ok, status, body, headers, err`; valores de caminho e de consulta sao codificados; o cliente
     roda sob `http_policy(30000, 67108864, "https+loopback")`: https em todo salto, resposta de ate 64 MiB.
   `lume adapt <ecossistema>` sem arquivo imprime o relatorio de fronteira do ecossistema, como `lume chameleon`.
+- **Traducao: `lume morph <arquivo> [-o saida.src] [--json]`** reescreve como funcoes Lume as funcoes de um arquivo
+  Python (.py), JavaScript / TypeScript (.js .ts), C (.c .h), Rust (.rs), Go (.go), Java (.java) ou C# (.cs):
+  depois disso nenhum runtime de fora e necessario. Traduz: funcoes sobre inteiros, valores verdade e texto --
+  aritmetica, comparacoes, condicoes, variaveis locais, lacos `while` / `for` (cada um vira uma funcao Lume de
+  recursao de cauda, entao milhoes de voltas nao usam pilha), recursao, chamadas entre as funcoes do arquivo,
+  `assert` / `raise` / `throw` / `panic` (o programa para com a mensagem). O significado e mantido: `//` e `%` do
+  Python arredondam para baixo, `/` e `%` da familia C para zero, um `int` de Java / C# da a volta em 32 bits, um
+  `i32` de Rust fora da faixa para o programa, um estouro de 64 bits para o programa em vez de dar a volta;
+  true e false sao 1 e 0; texto + numero nao e convertido (para). O que fica de fora (ponto flutuante, aritmetica
+  sem sinal, colecoes, objetos, entrada / saida, chamadas a outras bibliotecas) nunca e adivinhado: a funcao e
+  deixada de fora e o modulo a cita com o motivo; toda funcao escrita passou pela checagem de tipos de Lume. Um
+  `.sql` ou OpenAPI da o modulo do `lume adapt`. Para biblioteca que deve continuar na linguagem dela, use `lume adapt`.
 - **Ainda nao:** a porta ABI C em execucao no macOS, struct por valor, lista variavel de argumentos, callbacks
   de C para Lume (alem do procedimento de janela), pontes de chamada da porta isolada para ruby, php, perl, lua,
   r e julia (rodam programas inteiros) e sessoes persistentes da porta isolada (cada chamada inicia um processo,
@@ -996,7 +1008,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   lume heal <src.src>                    Autocura contratos violados usando contraexemplos
   lume equiv <spec.src> <fast.src>       Prova equivalencia algoritmica e superotimiza
   lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <arquivo> [-o saida.src] [--json] Escreve um modulo Lume com uma funcao por funcao de fora (6.2.1); sem arquivo: o relatorio de fronteira do ecossistema
-  lume morph <file>                      Transmuta SQL, Python, C ou OpenAPI para Lume (`lume morph <arquivo_legado>`)
+  lume morph <file> [-o saida.src] [--json]  Traduz para Lume as funcoes de um arquivo Python, JavaScript / TypeScript, C, Rust, Go, Java ou C# (6.2.1); um .sql ou OpenAPI da o modulo do `lume adapt` (`lume morph <arquivo_legado>`)
   lume neural-kernel <src.src>           Sintetiza kernels GPU/FPGA diferenciaveis
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|pasta|bundle] Auto-evolucao governada por assinatura Ed25519
 
@@ -1420,7 +1432,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume diff-semver <old.src> <new.src>
   lume heal <source.src>
   lume equiv <spec.src> <fast.src>
-  lume morph <legacy-file>
+  lume morph [--json] [-o <value>] [--output <value>] <legacy-file> [-o <out.src>]
   lume tv|translation-validate [--fn <value>] [--exec] [--json] <source.src>
   lume mcdc [--fn <value>] [--budget <value>] [--exec] [--json] <source.src>
   lume bundle <source.src>
