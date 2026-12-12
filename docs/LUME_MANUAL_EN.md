@@ -739,8 +739,9 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   one-line JSON summary (`functions`, `skipped`). The same generators are `lbind_generate(eco, path, text)` of
   `use lbind`.
   - `c` (a header; the types of the headers it includes beside it are read): `fn NAME(door, lib, ...)` over the C
-    ABI door value, `#define` and `enum` constants as `const`. `lume adapt c <h>` tries the strict build-time
-    `extern "c"` fragment first; `--door` asks for the door module at once.
+    ABI door value, `#define` and `enum` constants as `const`, with `lume adapt c --door <h>`. Without `--door`,
+    `lume adapt c <h>` writes the strict build-time `extern "c"` fragment and fails closed: a header it cannot
+    bind exactly (arrays, callbacks, variadics, preprocessor lines) is refused with the reason, nothing is written.
   - `rust` (every `extern "C" fn` with a body) and `go` (every function under `//export`): the same door
     functions. Build the library with `chameleon_build("rust", "lib.rs", "lib.dll", 300000)` -> `ok, out,
     sha256, log, err` (also `c`, `cpp`, `go`; `java` compiles classes) and open it with
@@ -760,6 +761,20 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     `use std/http` -> `ok, status, body, headers, err`; path and query values are percent-encoded; the client
     runs under `http_policy(30000, 67108864, "https+loopback")`: https on every hop, an answer of at most 64 MiB.
   `lume adapt <ecosystem>` without a file prints the boundary report of that ecosystem, as `lume chameleon` does.
+- **Pascal and Clipper in `lume morph`**: Free Pascal / Delphi (.pas .pp .dpr .lpr) and Clipper / Harbour / xBase
+  (.prg) files are translated the same way. Pascal: `LongInt` is checked at 32 bits (a value out of them stops the
+  program), `Int64` has 64 bits, `Integer` needs `{$mode objfpc}` or `{$mode delphi}` in the file (it has 16 or
+  32 bits by the compiler mode, so it is not guessed); `div` / `mod` round toward zero; `and` / `or` / `xor` / `not`
+  are logical on Booleans and bitwise on numbers; `for ... to / downto` computes its bound once; `repeat ... until`,
+  `Inc` / `Dec`, `Exit(v)`, `Result` and the function's own name as the result, constants of the function. Named and
+  left out: `/`, `shr`, `case`, `var` parameters, nested functions, arrays, records, global variables. Clipper:
+  `LOCAL`, `IF / ELSEIF / ELSE / ENDIF`, `DO CASE`, `DO WHILE`, `FOR ... TO ... STEP` (the limit is computed in
+  every round, as Clipper does), `EXIT` / `LOOP`, `IIF`, `Int(a / b)`, `%`, `.AND. / .OR. / .NOT.`, `==`. On text
+  `=`, `<`, `>` follow SET EXACT and are refused (`==` is the exact one); between two values whose kind is not known
+  they are made on numbers and stop the program on a text instead of answering differently. Named and left out:
+  `/` outside `Int(a / b)`, fields, PRIVATE / PUBLIC variables, arrays, code blocks and database commands (for the
+  tables themselves use `std/dbf`). COBOL is not translated: it enters through the doors (`chameleon_run`,
+  `chameleon_build`).
 - **Translation: `lume morph <file> [-o out.src] [--json]`** rewrites the functions of a file in Python (.py),
   JavaScript / TypeScript (.js .ts), C (.c .h), Rust (.rs), Go (.go), Java (.java) or C# (.cs) as Lume functions:
   no foreign runtime is needed afterwards. Translated: functions over whole numbers, truth values and text --
@@ -1035,7 +1050,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   lume heal <src.src>                    Counterexample-driven contract self-healer
   lume equiv <spec.src> <fast.src>       Formal algorithmic equivalence prover
   lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <file> [-o out.src] [--json] Write a Lume module with one function per foreign function (6.2.1); without a file: the ecosystem's boundary report
-  lume morph <file> [-o out.src] [--json]  Translate the functions of a Python, JavaScript / TypeScript, C, Rust, Go, Java or C# file to Lume (6.2.1); a .sql or OpenAPI file gives its `lume adapt` module (`lume morph <legacy_file>`)
+  lume morph <file> [-o out.src] [--json]  Translate the functions of a Python, JavaScript / TypeScript, C, Rust, Go, Java, C#, Pascal or Clipper file to Lume (6.2.1); a .sql or OpenAPI file gives its `lume adapt` module (`lume morph <legacy_file>`)
   lume neural-kernel <src.src>           GPU/NPU/FPGA RTL differentiable synthesizer
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|dir|bundle] Cryptographically governed self-evolution
 
