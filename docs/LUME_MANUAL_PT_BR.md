@@ -687,7 +687,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      limite de tempo obrigatorio; uma queda ou travamento la nunca derruba o programa Lume.
      `chameleon_call(ling, alvo, funcao, args_json, limite_ms)` -> `ok, result, err` (result e texto JSON) para
      `python` (qualquer modulo: `chameleon_call("python", "math", "sqrt", "[16]", 20000)`), `node` / `javascript` /
-     `typescript` (qualquer pacote npm ou arquivo), `dotnet` (qualquer metodo estatico de um tipo .NET), `java`
+     `typescript` (qualquer pacote npm ou arquivo de modulo), `dotnet` (qualquer metodo estatico de um tipo .NET; o
+     alvo `ARQUIVO::Namespace.Tipo` carrega antes um fonte C# ou um assembly), `java`
      (qualquer metodo publico estatico no class path, JDK 11+). `chameleon_run(ling, fonte, entrada, limite_ms)` ->
      `ok, status, out, err, timed_out` roda um programa inteiro em `python node javascript typescript dotnet java
      ruby php perl lua r julia go rust c cpp` (os tres ultimos sao compilados antes). `chameleon_runtime(ling)` e o
@@ -703,10 +704,37 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   escrevem, arquivo alterado sao recusados com o motivo em `err`. Todo resultado de fora e `unverified` ate ser conferido.
 - **`## @link NOME`** (linha inteira no programa ou num modulo usado) liga o programa a uma biblioteca, como
   `--link NOME`; `lume build`, `lume run` e `lume test` respeitam.
-- **Ainda nao:** a porta ABI C em execucao no macOS, struct por valor, callbacks de C para Lume (alem do
-  procedimento de janela), gerador de binding a partir de cabecalhos C e sessoes
-  persistentes da porta isolada (cada chamada inicia um processo, 50-300 ms). Os itens abaixo descrevem as leis
-  de fronteira e o texto de adaptador que `lume chameleon` / `lume adapt` imprimem; sozinhos nao carregam biblioteca.
+- **Geradores de binding: `lume adapt <ecossistema> <arquivo> [-o saida.src] [--json]`** le uma interface de fora
+  e escreve um modulo Lume com uma funcao por funcao de fora, sobre a porta que chega nela (`use` o modulo e
+  chame). O que nao atravessa fica de fora e e citado num comentario do modulo com o motivo; `-o` imprime um
+  resumo JSON de uma linha (`functions`, `skipped`). Os mesmos geradores sao `lbind_generate(eco, caminho, texto)`
+  de `use lbind`.
+  - `c` (um cabecalho; os tipos dos cabecalhos que ele inclui, ao lado dele, sao lidos): `fn NOME(door, lib, ...)`
+    sobre o valor de porta ABI C, constantes `#define` e `enum` como `const`. `lume adapt c <h>` tenta primeiro o
+    fragmento estrito `extern "c"` de build; `--door` pede direto o modulo de porta.
+  - `rust` (todo `extern "C" fn` com corpo) e `go` (toda funcao sob `//export`): as mesmas funcoes de porta.
+    Compile a biblioteca com `chameleon_build("rust", "lib.rs", "lib.dll", 300000)` -> `ok, out, sha256, log,
+    err` (tambem `c`, `cpp`, `go`; `java` compila classes) e abra com `(door.open_pinned)(r.out, r.sha256)`;
+    escreva o hash no programa quando a biblioteca for a que sera entregue. O compilador passa pela regra das
+    portas (`chameleon_build_pinned(lang, chameleon_pin(caminho, sha256_hex), ...)` para um que o sistema nao garante).
+  - `python` (todo `def` de topo): `fn MOD_NOME(py, m, ...)` sobre `use std/cpython`; `MOD_load(py, pasta)` importa
+    o arquivo; anotacoes `int float str bytes bool` convertem nos dois sentidos, o resto e um handle.
+  - `java` (metodos e construtores publicos de uma classe, por descritor JNI): `fn CLASSE_NOME(vm, cls, ...)` sobre
+    `use std/jvm`; `String` e `byte[]` sao texto e buffer Lume nos dois sentidos.
+  - `js` / `ts` (funcoes exportadas) e `dotnet` (metodos estaticos publicos de uma classe C#):
+    `fn MOD_NOME(target, ...)` sobre a porta isolada; `MOD_target(arquivo)` nomeia um fonte C# ou assembly como
+    `ARQUIVO::Namespace.Tipo`.
+  - `sql` (todo `create table`): `TABELA_create insert all where get update delete count` sobre `use std/sqlite`,
+    todo valor ligado, todo nome entre aspas; um valor `decimal(p, s)` com mais de s casas (ou mais que os 15
+    digitos que o SQLite guarda exatos) e recusado, nunca arredondado.
+  - `openapi` (OpenAPI 3 ou Swagger 2, JSON ou YAML): `fn API_OPERACAO(base, headers, parametros..., body)` sobre
+    `use std/http` -> `ok, status, body, headers, err`; valores de caminho e de consulta sao codificados; o cliente
+    roda sob `http_policy(30000, 67108864, "https+loopback")`: https em todo salto, resposta de ate 64 MiB.
+  `lume adapt <ecossistema>` sem arquivo imprime o relatorio de fronteira do ecossistema, como `lume chameleon`.
+- **Ainda nao:** a porta ABI C em execucao no macOS, struct por valor, lista variavel de argumentos, callbacks
+  de C para Lume (alem do procedimento de janela), pontes de chamada da porta isolada para ruby, php, perl, lua,
+  r e julia (rodam programas inteiros) e sessoes persistentes da porta isolada (cada chamada inicia um processo,
+  50-300 ms). Os itens abaixo descrevem as leis de fronteira que `lume chameleon` relata.
 - **9 Ecossistemas Estrangeiros Verificados:** `c_abi` (C/C++ `.h`/`.dll`/`.so` Win64 shadow space de 32 bytes e SysV ABI),
   `rust_cdylib` (Rust `cdylib` transferencia linear Perceus e guarda de unwind), `python_capi` (CPython
   `PyObject*` conservacao de refcount e tensores DLPack zero-copy), `node_napi_wasm` (Node-API e limites
@@ -718,7 +746,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   capacidade `/ {ffi}` e so sao promovidas a `verified[T]` apos `chameleon_verify_boundary` provar
   ponteiros nao-nulos, alinhamento e limites `QF_LIA` (`28/28` obrigacoes formais provadas).
 - **Integracao CLI, REPL e LSP:** Execute `lume chameleon [eco]`, `lume camaleao [eco]`, `lume polyglot`,
-  `lume ffi-bridge`, `lume adapt <c|rust|python|js|go|java|dotnet|sql|openapi> [file]` ou
+  `lume ffi-bridge`, `lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <arquivo> [-o saida.src]` ou
   `lume morph <legacy_file>`; dentro do `lume repl`, use `:chameleon [eco]` ou `:camaleao [eco]`.
 - **Mascote Oficial (Lumi — O Camaleao Bioluminescente de Cristal):** Embutido nativamente como icone
   `16x16` 32-bit BGRA `RT_ICON` (`Type=3, ID=1`) + `RT_GROUP_ICON` (`Type=14, ID=1`) em `--target x86_64-windows-gui`.
@@ -967,7 +995,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   lume genesis <nome_app> [dominio]      Sintetiza sistema full-stack para 8 alvos
   lume heal <src.src>                    Autocura contratos violados usando contraexemplos
   lume equiv <spec.src> <fast.src>       Prova equivalencia algoritmica e superotimiza
-  lume adapt <c|rust|python|js|go|java|dotnet|sql|openapi> [file] Gera adaptadores poliglotas FFI fail-closed `[I0003]`
+  lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <arquivo> [-o saida.src] [--json] Escreve um modulo Lume com uma funcao por funcao de fora (6.2.1); sem arquivo: o relatorio de fronteira do ecossistema
   lume morph <file>                      Transmuta SQL, Python, C ou OpenAPI para Lume (`lume morph <arquivo_legado>`)
   lume neural-kernel <src.src>           Sintetiza kernels GPU/FPGA diferenciaveis
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|pasta|bundle] Auto-evolucao governada por assinatura Ed25519

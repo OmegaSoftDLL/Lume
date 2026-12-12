@@ -716,7 +716,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      with a mandatory time limit; a crash or a hang there never takes the Lume program down.
      `chameleon_call(lang, target, function, args_json, timeout_ms)` -> `ok, result, err` (result is JSON text) for
      `python` (any module: `chameleon_call("python", "math", "sqrt", "[16]", 20000)`), `node` / `javascript` /
-     `typescript` (any npm package or file), `dotnet` (any static method of a .NET type), `java` (any public static
+     `typescript` (any npm package or a module file), `dotnet` (any static method of a .NET type; the target
+     `FILE::Namespace.Type` loads a C# source or an assembly first), `java` (any public static
      method on the class path, JDK 11+). `chameleon_run(lang, source, stdin_text, timeout_ms)` -> `ok, status, out,
      err, timed_out` runs a whole program in `python node javascript typescript dotnet java ruby php perl lua r
      julia go rust c cpp` (the last three are compiled first). `chameleon_runtime(lang)` is the runtime's path or
@@ -732,10 +733,37 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   write, a changed file are refused with the reason in `err`. Every foreign result is `unverified` until checked.
 - **`## @link NAME`** (a whole line in a program or in a module it uses) links the program against a library, as
   `--link NAME` does; `lume build`, `lume run` and `lume test` honour it.
-- **Not yet:** the run-time C ABI door on macOS, struct-by-value arguments, callbacks from C into Lume (other
-  than the window procedure), a binding generator from C headers, and persistent sessions of
-  the isolated door (each call starts a process, 50-300 ms). The items below describe the boundary laws and the
-  adapter text that `lume chameleon` / `lume adapt` print; they do not load a library by themselves.
+- **Binding generators: `lume adapt <ecosystem> <file> [-o out.src] [--json]`** reads a foreign interface and
+  writes a Lume module with one function per foreign function, over the door that reaches it (`use` the module
+  and call). What cannot cross is left out and named in a comment of the module with the reason; `-o` prints a
+  one-line JSON summary (`functions`, `skipped`). The same generators are `lbind_generate(eco, path, text)` of
+  `use lbind`.
+  - `c` (a header; the types of the headers it includes beside it are read): `fn NAME(door, lib, ...)` over the C
+    ABI door value, `#define` and `enum` constants as `const`. `lume adapt c <h>` tries the strict build-time
+    `extern "c"` fragment first; `--door` asks for the door module at once.
+  - `rust` (every `extern "C" fn` with a body) and `go` (every function under `//export`): the same door
+    functions. Build the library with `chameleon_build("rust", "lib.rs", "lib.dll", 300000)` -> `ok, out,
+    sha256, log, err` (also `c`, `cpp`, `go`; `java` compiles classes) and open it with
+    `(door.open_pinned)(r.out, r.sha256)`; write the hash in the program once the library is the one that ships.
+    The compiler passes the rule of the doors (`chameleon_build_pinned(lang, chameleon_pin(path, sha256_hex), ...)`
+    for one the system does not vouch for).
+  - `python` (every top-level `def`): `fn MOD_NAME(py, m, ...)` over `use std/cpython`; `MOD_load(py, folder)`
+    imports the file; `int float str bytes bool` annotations convert both ways, anything else is a handle.
+  - `java` (the public methods and constructors of a class, by JNI descriptor): `fn CLASS_NAME(vm, cls, ...)` over
+    `use std/jvm`; `String` and `byte[]` are a Lume text and buffer both ways.
+  - `js` / `ts` (exported functions) and `dotnet` (public static methods of a C# class): `fn MOD_NAME(target, ...)`
+    over the isolated door; `MOD_target(file)` names a C# source or assembly as `FILE::Namespace.Type`.
+  - `sql` (every `create table`): `TABLE_create insert all where get update delete count` over `use std/sqlite`,
+    every value bound, every name quoted; a `decimal(p, s)` value with more than s decimal places (or more than
+    the 15 digits SQLite keeps exactly) is refused, never rounded.
+  - `openapi` (OpenAPI 3 or Swagger 2, JSON or YAML): `fn API_OPERATION(base, headers, params..., body)` over
+    `use std/http` -> `ok, status, body, headers, err`; path and query values are percent-encoded; the client
+    runs under `http_policy(30000, 67108864, "https+loopback")`: https on every hop, an answer of at most 64 MiB.
+  `lume adapt <ecosystem>` without a file prints the boundary report of that ecosystem, as `lume chameleon` does.
+- **Not yet:** the run-time C ABI door on macOS, struct-by-value arguments, variable argument lists, callbacks
+  from C into Lume (other than the window procedure), call bridges of the isolated door for ruby, php, perl, lua,
+  r and julia (they run whole programs) and persistent sessions of the isolated door (each call starts a process,
+  50-300 ms). The items below describe the boundary laws that `lume chameleon` reports.
 - **9 Verified Foreign Ecosystems:** `c_abi` (C/C++ `.h`/`.dll`/`.so` Win64 32-byte shadow space & SysV ABI),
   `rust_cdylib` (Rust `cdylib` Perceus ownership transfer & unwind guard), `python_capi` (CPython
   `PyObject*` refcount conservation & zero-copy DLPack tensors), `node_napi_wasm` (Node-API & WASM
@@ -747,7 +775,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   `/ {ffi}` capability and are promoted to `verified[T]` only after `chameleon_verify_boundary`
   proves non-null pointers, alignment, and `QF_LIA` range bounds (`28/28` proven obligations).
 - **CLI, REPL & LSP Integration:** Run `lume chameleon [eco]`, `lume camaleao [eco]`, `lume polyglot`,
-  `lume ffi-bridge`, `lume adapt <c|rust|python|js|go|java|dotnet|sql|openapi> [file]`, or
+  `lume ffi-bridge`, `lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <file> [-o out.src]`, or
   `lume morph <legacy_file>`; inside `lume repl`, use `:chameleon [eco]` or `:camaleao [eco]`.
 - **Official Mascot (Lumi — The Bioluminescent Crystal Chameleon):** Embedded natively as `16x16` 32-bit
   BGRA `RT_ICON` (`Type=3, ID=1`) + `RT_GROUP_ICON` (`Type=14, ID=1`) in `--target x86_64-windows-gui`.
@@ -994,7 +1022,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   lume genesis <app_name> [domain]       Full-stack + 8-target autonomous app synthesizer
   lume heal <src.src>                    Counterexample-driven contract self-healer
   lume equiv <spec.src> <fast.src>       Formal algorithmic equivalence prover
-  lume adapt <c|rust|python|js|go|java|dotnet|sql|openapi> [file] Generate `[I0003]` fail-closed polyglot FFI adapters
+  lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <file> [-o out.src] [--json] Write a Lume module with one function per foreign function (6.2.1); without a file: the ecosystem's boundary report
   lume morph <file>                      Transmute legacy SQL/Python/C/OpenAPI to proven Lume (`lume morph <legacy_file>`)
   lume neural-kernel <src.src>           GPU/NPU/FPGA RTL differentiable synthesizer
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|dir|bundle] Cryptographically governed self-evolution

@@ -4,6 +4,11 @@
 ##   http_request(method, url, headers, body, ms)   headers: a list of {k, v}; ms: the deadline for each step
 ##   http_header(resp, name)               a response header, case-insensitive ("" when absent)
 ##   http_parse_url(url)                   {ok, scheme, host, port, path}
+##   http_request_policy(method, url, headers, body, policy)     the same under a policy:
+##   http_policy(ms, max_bytes, transport) max_bytes: the largest answer accepted, on the wire and after gzip (0: no
+##                                         limit); transport: "https" (every hop, redirects included, must be https),
+##                                         "https+loopback" (plain http only to 127.0.0.1, ::1 or localhost) or "any"
+## A method, an address or a header that carries a line end is refused before anything is sent.
 ## The client sends Connection: close and Accept-Encoding: gzip, reads until the server closes, decodes chunked
 ## bodies and gzip content (std/deflate) and follows up to 5 redirects (301, 302, 303, 307, 308). https:// goes through
 ## the TLS 1.3 client of std/tls, which checks the server certificate against the system roots and the host name.
@@ -80,18 +85,21 @@ fn ht_sendall(fd, data, ms, tries) =
         else
             ht_sendall(fd, slice(data, n, count(data)), ms, tries + 1)
 ## read until the peer closes: "" plus ok 0 on a deadline
-fn ht_readall(fd, ep, ms, acc) =
+## max: stop past this many bytes (0: no limit) with over 1
+fn ht_readall(fd, ep, ms, acc, max) =
     let e = epoll_wait_ev(ep, ms) in
-    if e.tag < 0 then
-        {ok: 0, data: acc}
+    if max > 0 and count(acc) > max then
+        {ok: 0, data: "", over: 1}
+    else if e.tag < 0 then
+        {ok: 0, data: acc, over: 0}
     else
         let r = net_recv_some(fd, 65536) in
         if r.n > 0 then
-            ht_readall(fd, ep, ms, acc + r.data)
+            ht_readall(fd, ep, ms, acc + r.data, max)
         else if r.n == 0 then
-            {ok: 1, data: acc}
+            {ok: 1, data: acc, over: 0}
         else
-            ht_readall(fd, ep, ms, acc)
+            ht_readall(fd, ep, ms, acc, max)
 
 ## --- the response ----------------------------------------------------------------------------------------------------
 fn ht_lines(s, i) =
@@ -145,7 +153,7 @@ fn ht_unchunk(s, i, acc) =
             {ok: 0, body: acc}
         else
             ht_unchunk(s, e + 2 + n + 2, acc + slice(s, e + 2, e + 2 + n))
-fn ht_response(raw) =
+fn ht_response(raw, max) =
     let sep = ht_find(raw, chr(13) + chr(10) + chr(13) + chr(10), 0) in
     if sep < 0 then
         ht_fail("no response header")
@@ -156,11 +164,11 @@ fn ht_response(raw) =
         if count(status_line) < 12 or slice(status_line, 0, 5) != "HTTP/" or st < 100 then
             ht_fail("bad status line")
         else
-            ht_body(st, ht_hparse(ls), slice(raw, sep + 4, count(raw)))
+            ht_body(st, ht_hparse(ls), slice(raw, sep + 4, count(raw)), max)
 fn ht_first(ls) = match ls
     Nil        => ""
     Cons(h, t) => h
-fn ht_body(st, hs, rest) =
+fn ht_body(st, hs, rest, max) =
     let ch = if ht_lower(ht_hget(hs, "transfer-encoding")) == "chunked" then ht_unchunk(rest, 0, "") else {ok: 1, body: rest} in
     if ch.ok == 0 then
         ht_fail("bad chunked body")
@@ -168,23 +176,28 @@ fn ht_body(st, hs, rest) =
         let cl = ht_num(ht_hget(hs, "content-length"), 0, 0, 0) in
         let b1 = if cl >= 0 and cl < count(ch.body) then slice(ch.body, 0, cl) else ch.body in
         if ht_lower(ht_hget(hs, "content-encoding")) == "gzip" then
-            ht_gz(st, hs, b1)
+            ht_gz(st, hs, b1, max)
+        else if max > 0 and count(b1) > max then
+            ht_fail("the answer is larger than the limit")
         else
             {ok: 1, status: st, headers: hs, body: b1, err: ""}
 ## a gzip body is decompressed up to 512 MiB: a small malicious response cannot make the client allocate without bound
 fn ht_gz_max() = 536870912
-fn ht_gz(st, hs, b1) =
+fn ht_gz(st, hs, b1, max) =
     let b = buf_from_str(b1) in
-    let r = gunzip_max(b, buf_len(b), ht_gz_max()) in
+    let r = gunzip_max(b, buf_len(b), if max > 0 and max < ht_gz_max() then max else ht_gz_max()) in
     if r.ok == 0 then
         ht_fail("gzip body: " + r.err)
     else
         {ok: 1, status: st, headers: hs, body: buf_to_str(r.buf, 0, r.n), err: ""}
 
 ## --- the exchange ------------------------------------------------------------------------------------------------------
-fn ht_once(method, u, hs, body, ms) =
+## the bytes read from the wire: the body limit plus room for the response header
+fn ht_wire_max(pol) = if pol.max > 0 then pol.max + 65536 else 0
+fn ht_once(method, u, hs, body, pol) =
+    let ms = pol.ms in
     if u.scheme == "https" then
-        ht_tls(method, u, hs, body, ms)
+        ht_tls(method, u, hs, body, pol)
     else
         let fd = dns_tcp_connect_timeout(u.host, u.port, ms) in
         if fd < 0 then
@@ -193,40 +206,60 @@ fn ht_once(method, u, hs, body, ms) =
             let ep = epoll_create_fd() in
             let a = epoll_add(ep, fd, 1, 1) in
             let s = ht_sendall(fd, ht_wire(method, u, hs, body), ms, 0) in
-            let r = if s == 1 then ht_readall(fd, ep, ms, "") else {ok: 0, data: ""} in
+            let r = if s == 1 then ht_readall(fd, ep, ms, "", ht_wire_max(pol)) else {ok: 0, data: "", over: 0} in
             let c = net_close(fd) in
             let c2 = net_close(ep) in
             if s != 1 then
                 ht_fail("send failed")
+            else if r.over == 1 then
+                ht_fail("the answer is larger than the limit")
             else if r.ok == 0 and r.data == "" then
                 ht_fail("no answer before the deadline")
             else
-                ht_response(r.data)
+                ht_response(r.data, pol.max)
 ## https: the same request through the TLS 1.3 client (std/tls), certificates checked against the system roots
-fn ht_tls(method, u, hs, body, ms) =
-    let r = tls_request(u.host, u.port, ht_wire(method, {scheme: u.scheme, host: u.host, port: if u.port == 443 then 80 else u.port, path: u.path}, hs, body), ms) in
+fn ht_tls(method, u, hs, body, pol) =
+    let r = tls_request_max(u.host, u.port, ht_wire(method, {scheme: u.scheme, host: u.host, port: if u.port == 443 then 80 else u.port, path: u.path}, hs, body), pol.ms, ht_wire_max(pol)) in
     if r.ok == 0 then
         ht_fail("https: " + r.err)
     else if r.data == "" then
         ht_fail("https: no answer")
     else
-        ht_response(r.data)
+        ht_response(r.data, pol.max)
 fn ht_redirect(st) = st == 301 or st == 302 or st == 303 or st == 307 or st == 308
 fn ht_resolve(u, loc) =
     if ht_find(loc, "://", 0) >= 0 then
         loc
     else
         u.scheme + "://" + u.host + (if u.scheme == "http" and u.port == 80 or u.scheme == "https" and u.port == 443 then "" else ":" + str(u.port)) + (if count(loc) > 0 and at(loc, 0) == "/" then loc else "/" + loc)
-fn ht_go(method, url, hs, body, ms, hops) =
+## what goes on the request line and in the header must not be able to end a line: a CR, LF or NUL in a method, an
+## address or a header would let a value write header lines of its own
+fn ht_ctl(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in if c == 13 or c == 10 or c == 0 then true else ht_ctl(s, i + 1)
+fn ht_blank(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in if c <= 32 or c == 127 then true else ht_blank(s, i + 1)
+fn ht_bad_headers(hs) = match hs
+    Nil        => false
+    Cons(h, t) => if h.k == "" or ht_blank(h.k, 0) or ht_find(h.k, ":", 0) >= 0 or ht_ctl(h.v, 0) then true else ht_bad_headers(t)
+fn ht_loopback(h) = h == "127.0.0.1" or h == "localhost" or h == "[::1]"
+## the transport rule, asked for every hop: a redirect to a plain-http address does not pass an https policy
+fn ht_allowed(u, pol) = u.scheme == "https" or pol.transport == "any" or (pol.transport == "https+loopback" and ht_loopback(u.host))
+fn ht_go(method, url, hs, body, pol, hops) =
     let u = http_parse_url(url) in
     if u.ok == 0 then
         ht_fail("bad URL: " + url)
+    else if method == "" or ht_blank(method, 0) or ht_blank(url, 0) then
+        ht_fail("a blank or control character in the method or the address")
+    else if ht_bad_headers(hs) then
+        ht_fail("a header name or value that cannot be sent (a line end, or a blank or colon in the name)")
+    else if not ht_allowed(u, pol) then
+        ht_fail("the policy admits https only: " + u.scheme + "://" + u.host)
     else
-        let r = ht_once(method, u, hs, body, ms) in
+        let r = ht_once(method, u, hs, body, pol) in
         if r.ok == 1 and ht_redirect(r.status) and hops < 5 and ht_hget(r.headers, "location") != "" then
-            ht_go(if r.status == 303 then "GET" else method, ht_resolve(u, ht_hget(r.headers, "location")), hs, if r.status == 303 then "" else body, ms, hops + 1)
+            ht_go(if r.status == 303 then "GET" else method, ht_resolve(u, ht_hget(r.headers, "location")), hs, if r.status == 303 then "" else body, pol, hops + 1)
         else
             r
-fn http_request(method, url, hs, body, ms) = ht_go(method, url, hs, body, ms, 0)
+fn http_policy(ms, max_bytes, transport) = {ms: ms, max: max_bytes, transport: transport}
+fn http_request_policy(method, url, hs, body, policy) = if policy.transport != "https" and policy.transport != "https+loopback" and policy.transport != "any" then ht_fail("unknown transport in the policy: " + policy.transport) else ht_go(method, url, hs, body, policy, 0)
+fn http_request(method, url, hs, body, ms) = ht_go(method, url, hs, body, http_policy(ms, 0, "any"), 0)
 fn http_get(url) = http_request("GET", url, Nil, "", 10000)
 fn http_post(url, content_type, body) = http_request("POST", url, Cons({k: "Content-Type", v: content_type}, Nil), body, 10000)

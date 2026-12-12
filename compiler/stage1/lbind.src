@@ -1,0 +1,852 @@
+## lbind.src -- the binding generators of the chameleon: `lume adapt <ecosystem> <file> [-o out.src]`.
+## Each generator reads a foreign interface (a C header, a Rust / Go source, a Python module, a Java class, a
+## TypeScript declaration, a C# class, an SQL schema, an OpenAPI document) and writes a Lume module with one function
+## per foreign function, over the door that reaches it:
+##   c, rust, go    the C ABI door value (cabi_door() on Linux, chameleon_door() on Windows): fn NAME(door, lib, ...)
+##   python         CPython inside the process (use std/cpython):                        fn MOD_NAME(py, m, ...)
+##   java           the JVM inside the process (use std/jvm):                            fn CLASS_NAME(vm, cls, ...)
+##   js, ts, dotnet the isolated door (use lchameleon):                                  fn MOD_NAME(target, ...)
+##   sql            the system's SQLite (use std/sqlite):                                fn TABLE_insert(db, ...)
+##   openapi        the HTTP client with TLS 1.3 (use std/http):                         fn API_OPERATION(base, headers, ...)
+##   lbind_generate(eco, path, text) -> {ok, module, count, skipped, err}
+##       eco: "c" "rust" "go" "python" "java" "js" "ts" "dotnet" "sql" "openapi"; path: the file's name (it gives the
+##       module prefix); text: its contents. module: the Lume source; count: functions written; skipped: how many
+##       declarations were left out (each is named in a comment of the module with the reason).
+use json
+use yaml
+
+## ---------------------------------------------------------------------------------------------------------- text
+fn lb_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => lb_rev(t, Cons(h, acc))
+fn lb_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => lb_len(t, n + 1)
+fn lb_nth(xs, i) = match xs
+    Nil        => ""
+    Cons(h, t) => if i == 0 then h else lb_nth(t, i - 1)
+fn lb_drop(xs, n) = match xs
+    Nil        => Nil
+    Cons(h, t) => if n <= 0 then xs else lb_drop(t, n - 1)
+fn lb_has(xs, w) = match xs
+    Nil        => false
+    Cons(h, t) => if h == w then true else lb_has(t, w)
+## join a list of texts: pairs first, so a long module costs n log n and not n * n
+fn lb_pairs(xs, acc) = match xs
+    Nil        => lb_rev(acc, Nil)
+    Cons(a, t) => match t
+        Nil        => lb_rev(Cons(a, acc), Nil)
+        Cons(b, u) => lb_pairs(u, Cons(a + b, acc))
+fn lb_join(xs) = match xs
+    Nil        => ""
+    Cons(a, t) => match t
+        Nil        => a
+        Cons(b, u) => lb_join(lb_pairs(xs, Nil))
+fn lb_sep_add(acc, sep) = match acc
+    Nil        => Nil
+    Cons(a, b) => Cons(sep, acc)
+fn lb_sep(xs, sep, acc) = match xs
+    Nil        => lb_join(lb_rev(acc, Nil))
+    Cons(h, t) => lb_sep(t, sep, Cons(h, lb_sep_add(acc, sep)))
+fn lb_is_id(c) = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+fn lb_is_space(c) = c == 32 or c == 9 or c == 10 or c == 13
+fn lb_is_name(s) = count(s) > 0 and lb_is_id(ord_at(s, 0)) and not (ord_at(s, 0) >= 48 and ord_at(s, 0) <= 57)
+fn lb_id_end(s, i) = if i < count(s) and lb_is_id(ord_at(s, i)) then lb_id_end(s, i + 1) else i
+fn lb_line_end(s, i) = if i >= count(s) or ord_at(s, i) == 10 then i else lb_line_end(s, i + 1)
+fn lb_block_end(s, i) = if i + 1 >= count(s) then count(s) else if ord_at(s, i) == 42 and ord_at(s, i + 1) == 47 then i + 2 else lb_block_end(s, i + 1)
+fn lb_str_end(s, i, q) = if i >= count(s) then i else let c = ord_at(s, i) in if c == 92 then lb_str_end(s, i + 2, q) else if c == q then i + 1 else if c == 10 then i else lb_str_end(s, i + 1, q)
+## a preprocessor line with its continuation lines
+fn lb_pp_end(s, i) = let e = lb_line_end(s, i) in if e < count(s) and e > 0 and (ord_at(s, e - 1) == 92 or (e > 1 and ord_at(s, e - 1) == 13 and ord_at(s, e - 2) == 92)) then lb_pp_end(s, e + 1) else e
+fn lb_ltrim(s, i) = if i < count(s) and lb_is_space(ord_at(s, i)) then lb_ltrim(s, i + 1) else i
+fn lb_rtrim(s, i) = if i > 0 and lb_is_space(ord_at(s, i - 1)) then lb_rtrim(s, i - 1) else i
+fn lb_trim(s) = let a = lb_ltrim(s, 0) in let b = lb_rtrim(s, count(s)) in if b <= a then "" else slice(s, a, b)
+fn lb_lower(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in lb_lower(s, i + 1, acc + (if c >= 65 and c <= 90 then chr(c + 32) else chr(c)))
+fn lb_find(s, w, i) = if i + count(w) > count(s) then 0 - 1 else if slice(s, i, i + count(w)) == w then i else lb_find(s, w, i + 1)
+fn lb_ends(s, w) = count(s) >= count(w) and slice(s, count(s) - count(w), count(s)) == w
+## tokens of a C-family text: names and numbers, quoted texts (with their quotes), one-character marks; comments are
+## dropped. mode "c": each preprocessor line is one token "#..."; "go": `//export NAME` gives "//export" and NAME;
+## "rs": a single quote is a mark (lifetimes); "sql": `--` starts a comment
+fn lb_tok(s, i, mode, acc) =
+    if i >= count(s) then
+        lb_rev(acc, Nil)
+    else
+        let c = ord_at(s, i) in
+        let d = (if i + 1 < count(s) then ord_at(s, i + 1) else 0) in
+        if lb_is_space(c) then
+            lb_tok(s, i + 1, mode, acc)
+        else if c == 47 and d == 47 and mode != "sql" then
+            (let e = lb_line_end(s, i) in if mode == "go" and slice(s, i, i + 9) == "//export " then lb_tok(s, e, mode, Cons(lb_trim(slice(s, i + 9, e)), Cons("//export", acc))) else lb_tok(s, e, mode, acc))
+        else if c == 45 and d == 45 and mode == "sql" then
+            lb_tok(s, lb_line_end(s, i), mode, acc)
+        else if c == 47 and d == 42 then
+            lb_tok(s, lb_block_end(s, i + 2), mode, acc)
+        else if c == 35 and mode == "c" then
+            (let e = lb_pp_end(s, i) in lb_tok(s, e, mode, Cons(slice(s, i, e), acc)))
+        else if c == 34 or (c == 39 and mode != "rs") then
+            (let e = lb_str_end(s, i + 1, c) in lb_tok(s, e, mode, Cons(slice(s, i, e), acc)))
+        else if lb_is_id(c) then
+            (let e = lb_id_end(s, i) in lb_tok(s, e, mode, Cons(slice(s, i, e), acc)))
+        else
+            lb_tok(s, i + 1, mode, Cons(chr(c), acc))
+## the tokens up to the mark that closes the one already open (depth 1 on entry): {inner, rest}
+fn lb_until_close(ts, open, close, depth, acc) = match ts
+    Nil        => {inner: lb_rev(acc, Nil), rest: Nil}
+    Cons(h, t) => if h == close and depth == 1 then {inner: lb_rev(acc, Nil), rest: t} else lb_until_close(t, open, close, if h == open then depth + 1 else if h == close then depth - 1 else depth, Cons(h, acc))
+## split at a mark that is not inside ( ), [ ], < > or { }
+fn lb_flush(cur, acc) = match cur
+    Nil        => acc
+    Cons(a, b) => Cons(lb_rev(cur, Nil), acc)
+fn lb_depth(h, depth) = if h == "(" or h == "[" or h == "<" or h == "{{" then depth + 1 else if (h == ")" or h == "]" or h == ">" or h == "}}") and depth > 0 then depth - 1 else depth
+fn lb_split(ts, mark, depth, cur, acc) = match ts
+    Nil        => lb_rev(lb_flush(cur, acc), Nil)
+    Cons(h, t) => if h == mark and depth == 0 then lb_split(t, mark, 0, Nil, Cons(lb_rev(cur, Nil), acc)) else lb_split(t, mark, lb_depth(h, depth), Cons(h, cur), acc)
+## --- names: a Lume name for a foreign one
+fn lb_reserved() = ["if", "then", "else", "elif", "let", "in", "var", "mut", "match", "not", "and", "or", "own", "with", "spawn", "do", "defer", "errdefer", "comptime", "quote", "splice", "scope", "shard", "fn", "pub", "priv", "use", "as", "type", "const", "law", "print", "requires", "ensures", "true", "false", "grad", "jvp", "vjp", "count", "at", "slice", "slicen", "ord", "ord_at", "chr", "str", "toint", "read", "readall", "emit", "flush", "result", "door", "lib", "py", "vm", "cls", "db", "target", "base", "token", "body", "secret", "f64", "main", "test"]
+fn lb_lower_first(s) = if count(s) == 0 then "x" else let c = ord_at(s, 0) in if c >= 65 and c <= 90 then chr(c + 32) + slice(s, 1, count(s)) else s
+fn lb_safe_chars(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in lb_safe_chars(s, i + 1, acc + (if lb_is_id(c) then chr(c) else "_"))
+## every builtin of the language (compiler/stage1/builtins_table.src): a generated function never takes one of these names
+fn lb_builtins() = " addv addvs alloc alloc_heap arc_new arena_alloc arena_destroy arena_freeze arena_new arena_reset async_await at atomic_xadd64 bit_and bit_not bit_or bit_shl bit_shr bit_xor box_new buf_addr buf_bgra_to_i420 buf_bgra_to_i420_rows buf_bits_read buf_bits_se buf_bits_ue buf_bits_write buf_copy buf_from_str buf_get buf_get_u64le buf_h264_cavlc6 buf_h264_cavlc_chroma buf_h264_cavlc_luma buf_h264_cmc6 buf_h264_dbk5 buf_h264_deblock_mb buf_h264_dequant4x4 buf_h264_fdct4x4 buf_h264_idct4x4 buf_h264_intra16x16 buf_h264_intra4x4 buf_h264_lmc6 buf_h264_mb_i16 buf_h264_mb_i4 buf_h264_mb_ic buf_h264_mb_p buf_h264_mb_pc buf_h264_me16 buf_h264_quant4x4 buf_h264_recon4x4 buf_h264_sub4x4 buf_i420_to_bgra buf_len buf_new buf_shared buf_sad16x16 buf_sad4x4 buf_sad8x8 buf_satd16x16 buf_satd4x4 buf_set buf_set_u64le buf_slice buf_to_str bv_add_u8 bv_and bv_mul_u8 bv_not_u8 bv_or bv_shl bv_shr bv_sub_u8 bv_u8 bv_xor chr clock_now cmpv cmpvi count cpu_cli cpu_hlt cpu_idt_init cpu_invlpg cpu_irq32_count cpu_mfence cpu_pause cpu_pf14_addr cpu_pf14_count cpu_rdmsr cpu_rdtsc cpu_read_cr3 cpu_run_2tasks cpu_smp_boot_ap cpu_sti cpu_trigger_irq32 cpu_wait_timer_irq cpu_write_cr3 cpu_wrmsr crypto_argon2id crypto_chacha20_xor crypto_ed25519_base crypto_ed25519_vpt crypto_poly1305 crypto_sha256_blocks crypto_x25519 ct_eq ct_select ctfail db_exec emit epoll_add_in epoll_create_fd epoll_wait_one eqv eqv0 f64 f64_abs f64_atan2 f64_bits f64_ceil f64_cos f64_exp f64_floor f64_from_bits f64_int f64_is_nan f64_log f64_log10 f64_pow f64_round f64_sin f64_sqrt f64_str f64_tan fail_err ffi_call flush fs_append_sync fs_chdir fs_chmod fs_copy fs_create_private fs_current_dir fs_files_equal fs_is_private fs_list_dir fs_make_executable fs_mkdir fs_mkdir_p fs_mkdir_private fs_mode fs_open fs_path_exists fs_read fs_read_byte fs_read_dir fs_read_file fs_read_range fs_remove fs_rename fs_rename_noreplace fs_rmdir fs_sha256_file fs_stat_mtime fs_truncate fs_write fs_write_file fs_write_hex_file fs_write_private fs_write_sync gc_collect hw_scratch_addr io_read io_read_byte io_write krn_slot_read krn_slot_write lidx llm_complete llm_prompt mem_copy mem_crc64 mem_pack mem_set mem_unpack mkint mklist mkstr mmio_volatile_read16 mmio_volatile_read32 mmio_volatile_read64 mmio_volatile_read8 mmio_volatile_write16 mmio_volatile_write32 mmio_volatile_write64 mmio_volatile_write8 net_accept net_close net_connect net_last_peer_ip net_last_peer_port net_listen net_recv net_recv_str net_send net_send_str net_shutdown_write net_tcp_accept net_tcp_connect net_tcp_connect_addr net_tcp_listen net_tcp_listen_addr net_udp_bind net_udp_bind_addr net_udp_recv_from net_udp_send_to net_udp_sendto observe_lik ord ord_at os_arg_at os_arg_count os_dns_servers os_cpu_count os_env_has os_exec os_exit os_fd_write os_fork os_getenv os_getpid os_io_uring_enter os_io_uring_register os_io_uring_setup os_keychain_available os_keychain_delete os_keychain_get os_keychain_put os_kill os_last_child_maxrss_kb os_last_timed_out os_monotonic_ns os_pipe_new os_pipe_read_int os_pipe_write_int os_platform os_run os_run_capture os_run_capture_timeout os_run_input_capture os_run_input_capture_timeout os_self_maxrss_kb os_setenv os_shm_map os_sleep_ms os_spawn_capture os_uname_field os_unix_time os_unsetenv os_waitpid os_waitpid_status panic_msg port_in16 port_in32 port_in8 port_out16 port_out32 port_out8 print print_int println printval prob_sample raise_err rand_int rc_new read readall recget sample_dist showval simd_add4_i64 simd_sub4_i64 simd_xor4_i64 sleep_ms slice slicen spawn_task spinlock_acquire spinlock_release static_arena_addr static_arena_cap str streq strlen strni sys_call table_new time_now toint utf8_chr vga_fill_row vga_puts vga_scroll_up vga_set_cursor wasm_call_add wasm_call_host_fs wasm_load32 wasm_module_new wasm_store32 wch wint wstr "
+fn lb_is_builtin(n) = lb_find(lb_builtins(), " " + n + " ", 0) >= 0
+## a function name: the foreign name when it already starts with the module prefix, else PREFIX_name; a name Lume
+## reserves (a keyword, a builtin, `ct_...`, `secret...`, `test_...`) gets "_f" behind
+fn lb_fn_name(p, n) = let s = lb_safe_chars(n, 0, "") in let full = (if p == "" or (count(s) > count(p) and slice(s, 0, count(p)) == p) then s else p + "_" + s) in let c = (if count(full) > 0 then ord_at(full, 0) else 95) in let g = (if (c >= 97 and c <= 122) then full else "c_" + full) in if lb_has(lb_reserved(), g) or lb_is_builtin(g) or slice(g, 0, 3) == "ct_" or slice(g, 0, 6) == "secret" or slice(g, 0, 5) == "test_" then g + "_f" else g
+fn lb_arg_name(n, i) = let s = lb_safe_chars(n, 0, "") in let c = (if count(s) > 0 then ord_at(s, 0) else 95) in if count(s) == 0 or not (c >= 97 and c <= 122) or lb_has(lb_reserved(), s) or lb_is_builtin(s) or slice(s, 0, 6) == "secret" or slice(s, 0, 3) == "ct_" then "a" + str(i) else s
+## the module prefix: the file's name without folders and extensions, lower case
+fn lb_base(path, i) = if i < 0 then path else if at(path, i) == "/" or at(path, i) == chr(92) then slice(path, i + 1, count(path)) else lb_base(path, i - 1)
+fn lb_stem(name, i) = if i >= count(name) then name else if at(name, i) == "." then slice(name, 0, i) else lb_stem(name, i + 1)
+fn lb_prefix(path) = let s = lb_lower(lb_safe_chars(lb_stem(lb_base(path, count(path) - 1), 0), 0, ""), 0, "") in let c = (if count(s) > 0 then ord_at(s, 0) else 95) in if c >= 97 and c <= 122 then s else "m_" + s
+## a Lume text literal for any text: quotes and backslashes escaped, braces doubled, control characters as chr()
+fn lb_lit_go(s, i, acc) = if i >= count(s) then acc + chr(34) else let c = ord_at(s, i) in lb_lit_go(s, i + 1, acc + (if c == 34 then chr(92) + chr(34) else if c == 92 then chr(92) + chr(92) else if c == 123 then chr(123) + chr(123) else if c == 125 then chr(125) + chr(125) else if c == 10 then chr(92) + "n" else if c == 13 then chr(92) + "r" else if c == 9 then chr(92) + "t" else chr(c)))
+fn lb_lit(s) = lb_lit_go(s, 0, chr(34))
+fn lb_out(parts, count_n, skipped) = {ok: 1, module: lb_join(lb_rev(parts, Nil)), count: count_n, skipped: skipped, err: ""}
+fn lb_bad(err) = {ok: 0, module: "", count: 0, skipped: 0, err: err}
+fn lb_nl() = chr(10)
+
+## ---------------------------------------------------------------------------------------------------------- C
+## A type is one letter: v nothing, w signed 32-bit, u unsigned 32-bit, i 64-bit integer, f float, d double, l `long`
+## (32-bit on Windows, 64-bit elsewhere), L `unsigned long`, p a pointer, z a `const char *`, ? not passable by value.
+fn lb_c_stmts(ts, depth, cur, acc) = match ts
+    Nil        => lb_rev(lb_flush(cur, acc), Nil)
+    Cons(h, t) => if depth == 0 and ord_at(h, 0) == 35 and count(h) > 1 then lb_c_stmts(t, depth, cur, Cons(Cons(h, Nil), acc)) else if depth == 0 and h == "extern" and lb_nth(t, 0) == chr(34) + "C" + chr(34) then lb_c_stmts(if lb_nth(t, 1) == "{{" then lb_drop(t, 2) else lb_drop(t, 1), depth, cur, acc) else if h == "{{" then lb_c_stmts(t, depth + 1, Cons(h, cur), acc) else if h == "}}" and depth == 0 then lb_c_stmts(t, 0, cur, acc) else if h == "}}" and depth == 1 then (if lb_has(lb_before(lb_rev(cur, Nil), "{{", Nil), "(") then lb_c_stmts(t, 0, Nil, Cons(lb_rev(Cons(h, cur), Nil), acc)) else lb_c_stmts(t, 0, Cons(h, cur), acc)) else if h == "}}" then lb_c_stmts(t, depth - 1, Cons(h, cur), acc) else if h == ";" and depth == 0 then lb_c_stmts(t, 0, Nil, lb_flush(cur, acc)) else lb_c_stmts(t, depth, Cons(h, cur), acc)
+## drop what is not part of a type or a name: export macros with their ( ) group and calling-convention words
+fn lb_c_noise1(w) = w == "__declspec" or w == "__attribute__" or w == "__asm__" or w == "__asm" or w == "_Alignas" or w == "__pragma"
+fn lb_c_noise0(w) = w == "__cdecl" or w == "__stdcall" or w == "__fastcall" or w == "__vectorcall" or w == "WINAPI" or w == "WINAPIV" or w == "APIENTRY" or w == "CALLBACK" or w == "__extension__" or w == "_Noreturn" or w == "__inline" or w == "__inline__" or w == "inline" or w == "__forceinline"
+fn lb_c_clean(ts, acc) = match ts
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => if lb_c_noise1(h) and lb_nth(t, 0) == "(" then lb_c_clean((lb_until_close(lb_drop(t, 1), "(", ")", 1, Nil)).rest, acc) else if lb_c_noise0(h) then lb_c_clean(t, acc) else lb_c_clean(t, Cons(h, acc))
+fn lb_c_qual(w) = w == "const" or w == "volatile" or w == "restrict" or w == "__restrict" or w == "__restrict__" or w == "extern" or w == "static" or w == "register" or w == "signed" or w == "__signed__"
+fn lb_c_strip(ts, acc) = match ts
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => lb_c_strip(t, if lb_c_qual(h) then acc else Cons(h, acc))
+fn lb_cnt(ts, w, n) = match ts
+    Nil        => n
+    Cons(h, t) => lb_cnt(t, w, if h == w then n + 1 else n)
+fn lb_last(ts, prev) = match ts
+    Nil        => prev
+    Cons(h, t) => lb_last(t, h)
+fn lb_init(ts, acc) = match ts
+    Nil        => Nil
+    Cons(h, t) => match t
+        Nil        => lb_rev(acc, Nil)
+        Cons(a, b) => lb_init(t, Cons(h, acc))
+fn lb_c_known(n) = if lb_has(["int8_t", "int16_t", "int32_t", "BOOL", "INT", "LONG", "SHORT", "CHAR", "HRESULT", "NTSTATUS", "INT32", "INT16", "INT8", "LONG32", "wchar_t", "errno_t", "boolean", "pid_t", "mode_t"], n) then "w" else if lb_has(["uint8_t", "uint16_t", "uint32_t", "DWORD", "UINT", "ULONG", "WORD", "BYTE", "UCHAR", "USHORT", "UINT32", "UINT16", "UINT8", "ULONG32", "DWORD32", "WCHAR", "BOOLEAN", "uid_t", "gid_t", "char16_t", "char32_t"], n) then "u" else if lb_has(["int64_t", "uint64_t", "size_t", "ssize_t", "intptr_t", "uintptr_t", "ptrdiff_t", "off_t", "off64_t", "time_t", "intmax_t", "uintmax_t", "HANDLE", "HWND", "HMODULE", "HINSTANCE", "LPVOID", "PVOID", "LPCVOID", "LPCSTR", "LPSTR", "LPCWSTR", "LPWSTR", "SIZE_T", "SSIZE_T", "ULONG_PTR", "DWORD_PTR", "LONG_PTR", "UINT_PTR", "INT_PTR", "WPARAM", "LPARAM", "LRESULT", "HDC", "HKEY", "ULONGLONG", "LONGLONG", "DWORD64", "INT64", "UINT64", "ULONG64", "LONG64", "va_list"], n) then "i" else ""
+fn lb_td_find(tds, n) = match tds
+    Nil        => ""
+    Cons(h, t) => if h.n == n then h.k else lb_td_find(t, n)
+fn lb_c_named_in(ws, tds) = match ws
+    Nil        => "?"
+    Cons(n, t) => let a = lb_c_known(n) in if a != "" then a else let b = lb_td_find(tds, n) in if b != "" then b else lb_c_named_in(t, tds)
+fn lb_c_named(ws, tds) = lb_c_named_in(lb_rev(ws, Nil), tds)
+fn lb_c_type(ts, tds) =
+    let ws = lb_c_strip(ts, Nil) in
+    if lb_has(ts, "*") or lb_has(ts, "[") or lb_has(ts, "(") then
+        (if lb_cnt(ts, "*", 0) == 1 and lb_has(ts, "char") and lb_has(ts, "const") and not lb_has(ts, "[") and not lb_has(ts, "(") and not lb_has(ts, "unsigned") then "z" else "p")
+    else if lb_len(ws, 0) == 0 then
+        "?"
+    else if lb_has(ws, "struct") or lb_has(ws, "union") then
+        "?"
+    else if lb_has(ws, "enum") then
+        "w"
+    else if lb_has(ws, "double") then
+        (if lb_has(ws, "long") then "?" else "d")
+    else if lb_has(ws, "float") then
+        "f"
+    else if lb_has(ws, "void") then
+        "v"
+    else if lb_has(ws, "unsigned") then
+        (if lb_cnt(ws, "long", 0) >= 2 or lb_has(ws, "__int64") then "i" else if lb_has(ws, "long") then "L" else "u")
+    else if lb_cnt(ws, "long", 0) >= 2 or lb_has(ws, "__int64") then
+        "i"
+    else if lb_has(ws, "long") then
+        "l"
+    else if lb_has(ws, "int") or lb_has(ws, "short") or lb_has(ws, "char") or lb_has(ws, "bool") or lb_has(ws, "_Bool") then
+        "w"
+    else
+        lb_c_named(ws, tds)
+## numbers of a header: decimal or 0x, with the u / l suffixes; {ok, v}
+fn lb_hexv(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else if c >= 65 and c <= 70 then c - 55 else 0 - 1
+fn lb_unsuffix(s, e) = if e > 0 and (at(s, e - 1) == "u" or at(s, e - 1) == "U" or at(s, e - 1) == "l" or at(s, e - 1) == "L") then lb_unsuffix(s, e - 1) else slice(s, 0, e)
+fn lb_hex_go(s, i, v) = if i >= count(s) then {ok: 1, v: v} else let d = lb_hexv(ord_at(s, i)) in if d < 0 then {ok: 0, v: 0} else lb_hex_go(s, i + 1, v * 16 + d)
+fn lb_dec_go(s, i, v) = if i >= count(s) then {ok: 1, v: v} else let c = ord_at(s, i) in if c < 48 or c > 57 then {ok: 0, v: 0} else lb_dec_go(s, i + 1, v * 10 + (c - 48))
+fn lb_num(text) = let s = lb_unsuffix(text, count(text)) in if count(s) == 0 then {ok: 0, v: 0} else if count(s) > 2 and (slice(s, 0, 2) == "0x" or slice(s, 0, 2) == "0X") then (if count(s) > 18 or (count(s) == 18 and lb_hexv(ord_at(s, 2)) > 7) then {ok: 0, v: 0} else lb_hex_go(s, 2, 0)) else if count(s) > 18 then {ok: 0, v: 0} else lb_dec_go(s, 0, 0)
+## the value of a constant expression of a header: a number, -number, ( ... ), a << b, a | b of numbers, a name
+## already defined; {ok, v}
+fn lb_val_find(vals, n) = match vals
+    Nil        => {ok: 0, v: 0}
+    Cons(h, t) => if h.n == n then {ok: 1, v: h.v} else lb_val_find(t, n)
+fn lb_val1(ts, vals) = match ts
+    Nil        => {ok: 0, v: 0, rest: Nil}
+    Cons(h, t) => if h == "(" then (let r = lb_until_close(t, "(", ")", 1, Nil) in let v = lb_val(r.inner, vals) in {ok: v.ok, v: v.v, rest: r.rest}) else if h == "-" then (let v = lb_val1(t, vals) in {ok: v.ok, v: 0 - v.v, rest: v.rest}) else if h == "+" then lb_val1(t, vals) else if ord_at(h, 0) >= 48 and ord_at(h, 0) <= 57 then (let n = lb_num(h) in {ok: n.ok, v: n.v, rest: t}) else if lb_is_name(h) then (let f = lb_val_find(vals, h) in {ok: f.ok, v: f.v, rest: t}) else {ok: 0, v: 0, rest: Nil}
+fn lb_shl(a, b) = if b <= 0 then a else if a > 2305843009213693951 or a < 0 - 2305843009213693951 then 0 else lb_shl(a * 2, b - 1)
+fn lb_val_more(a, ts, vals) = match ts
+    Nil        => {ok: 1, v: a}
+    Cons(h, t) => if h == "<" and lb_nth(t, 0) == "<" then (let b = lb_val1(lb_drop(t, 1), vals) in if b.ok != 1 or b.v < 0 or b.v > 62 then {ok: 0, v: 0} else lb_val_more(lb_shl(a, b.v), b.rest, vals)) else if h == "|" then (let b = lb_val1(t, vals) in if b.ok != 1 then {ok: 0, v: 0} else lb_val_more(bit_or(a, b.v), b.rest, vals)) else if h == "+" then (let b = lb_val1(t, vals) in if b.ok != 1 or a > 1000000000000 or b.v > 1000000000000 then {ok: 0, v: 0} else lb_val_more(a + b.v, b.rest, vals)) else {ok: 0, v: 0}
+fn lb_val(ts, vals) = let a = lb_val1(ts, vals) in if a.ok != 1 then {ok: 0, v: 0} else lb_val_more(a.v, a.rest, vals)
+fn lb_const_line(n, v) = "const " + n + ": int = " + (if v < 0 then "0 - " + str(0 - v) else str(v)) + lb_nl()
+fn lb_const_ok(n, vals) = lb_is_name(n) and ord_at(n, 0) != 95 and not lb_has(lb_reserved(), n) and (lb_val_find(vals, n)).ok == 0
+## `#define NAME value`: st is {vals, out}; a text value becomes a text constant, a number an int constant
+fn lb_c_define(line, st) =
+    let a = lb_ltrim(line, 1) in
+    if slice(line, a, a + 6) != "define" then
+        st
+    else
+        let b = lb_ltrim(line, a + 6) in
+        let e = lb_id_end(line, b) in
+        let n = slice(line, b, e) in
+        let cut = lb_find(line, "/*", e) in
+        let cut2 = lb_find(line, "//", e) in
+        let stop = (if cut >= 0 and (cut2 < 0 or cut < cut2) then cut else if cut2 >= 0 then cut2 else count(line)) in
+        let val = lb_trim(slice(line, e, stop)) in
+        if e == b or at(line, e) == "(" or val == "" or not lb_const_ok(n, st.vals) then
+            st
+        else if at(val, 0) == chr(34) and count(val) >= 2 and at(val, count(val) - 1) == chr(34) and lb_find(val, chr(92), 0) < 0 and lb_find(slice(val, 1, count(val) - 1), chr(34), 0) < 0 then
+            {vals: Cons({n: n, v: 0}, st.vals), out: Cons("const " + n + ": str = " + lb_lit(slice(val, 1, count(val) - 1)) + lb_nl(), st.out)}
+        else
+            let v = lb_val(lb_tok(val, 0, "x", Nil), st.vals) in
+            if v.ok != 1 then st else {vals: Cons({n: n, v: v.v}, st.vals), out: Cons(lb_const_line(n, v.v), st.out)}
+## the members of an enum body: NAME, NAME = value; the counter goes on from the last value
+fn lb_c_enum(items, next, st) = match items
+    Nil        => st
+    Cons(it, t) => let n = lb_nth(it, 0) in let v = (if lb_nth(it, 1) == "=" then lb_val(lb_drop(it, 2), st.vals) else {ok: 1, v: next}) in if n == "" then lb_c_enum(t, next, st) else if v.ok != 1 then st else if not lb_const_ok(n, st.vals) then lb_c_enum(t, v.v + 1, st) else lb_c_enum(t, v.v + 1, {vals: Cons({n: n, v: v.v}, st.vals), out: Cons(lb_const_line(n, v.v), st.out)})
+fn lb_after(ts, w) = match ts
+    Nil        => Nil
+    Cons(h, t) => if h == w then t else lb_after(t, w)
+fn lb_before(ts, w, acc) = match ts
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => if h == w then lb_rev(acc, Nil) else lb_before(t, w, Cons(h, acc))
+## the typedefs of the header: {n, k}
+fn lb_c_fnptr_name(ts, prev) = match ts
+    Nil        => prev
+    Cons(h, t) => if h == ")" then prev else lb_c_fnptr_name(t, if lb_is_name(h) then h else prev)
+fn lb_c_typedef(st, tds) =
+    let r = lb_c_clean(lb_drop(st, 1), Nil) in
+    let first = lb_nth(r, 0) in
+    if lb_has(r, "(") and not lb_has(lb_before(r, "(", Nil), "{{") then
+        Cons({n: lb_c_fnptr_name(lb_after(r, "("), ""), k: "p"}, tds)
+    else if lb_last(r, "") == "]" then
+        Cons({n: lb_last(lb_before(r, "[", Nil), ""), k: "p"}, tds)
+    else if first == "struct" or first == "union" then
+        Cons({n: lb_last(r, ""), k: (if lb_has(lb_after(lb_rev(r, Nil), lb_last(r, "")), "*") and lb_nth(lb_rev(r, Nil), 1) == "*" then "p" else "?")}, tds)
+    else if first == "enum" then
+        Cons({n: lb_last(r, ""), k: "w"}, tds)
+    else
+        Cons({n: lb_last(r, ""), k: lb_c_type(lb_init(r, Nil), tds)}, tds)
+## `#define NAME type words` names a type too (zconf.h: `#define z_off_t long`)
+fn lb_c_define_type(line, tds) = let a = lb_ltrim(line, 1) in if slice(line, a, a + 6) != "define" then tds else let b = lb_ltrim(line, a + 6) in let e = lb_id_end(line, b) in let v = lb_tok(slice(line, e, count(line)), 0, "x", Nil) in if e == b or at(line, e) == "(" or lb_len(v, 0) == 0 or not lb_is_name(lb_nth(v, 0)) then tds else let k = lb_c_type(v, tds) in if k == "?" or k == "v" then tds else Cons({n: slice(line, b, e), k: k}, tds)
+fn lb_c_typedefs(stmts, tds) = match stmts
+    Nil        => tds
+    Cons(st, t) => lb_c_typedefs(t, if lb_nth(st, 0) == "typedef" then lb_c_typedef(st, tds) else if ord_at(lb_nth(st, 0), 0) == 35 and count(lb_nth(st, 0)) > 1 then lb_c_define_type(lb_nth(st, 0), tds) else tds)
+## the signature text of a call: literal runs joined with the `long` choices
+fn lb_sig_lit(k) = if k == "p" or k == "z" then "i" else k
+fn lb_sig_flush(lit, acc) = if lit == "" then acc else Cons(lb_lit(lit), acc)
+fn lb_sig_parts(ks, lit, acc) = match ks
+    Nil        => lb_rev(lb_sig_flush(lit, acc), Nil)
+    Cons(k, t) => if k == "l" or k == "L" then lb_sig_parts(t, "", Cons("(if door.os == " + lb_lit("windows") + " then " + lb_lit(if k == "l" then "w" else "u") + " else " + lb_lit("i") + ")", lb_sig_flush(lit, acc))) else lb_sig_parts(t, lit + lb_sig_lit(k), acc)
+fn lb_sig(ks) = lb_sep(lb_sig_parts(ks, "", Nil), " + ", Nil)
+## one function over the door. ps: the parameters {n, k}; ret: the result's letter; sym: the exported name
+fn lb_ps_names(ps, acc) = match ps
+    Nil        => lb_rev(acc, Nil)
+    Cons(p, t) => lb_ps_names(t, Cons(p.n, acc))
+fn lb_ps_kinds(ps, acc) = match ps
+    Nil        => lb_rev(acc, Nil)
+    Cons(p, t) => lb_ps_kinds(t, Cons(p.k, acc))
+fn lb_ps_args(ps, acc) = match ps
+    Nil        => lb_rev(acc, Nil)
+    Cons(p, t) => lb_ps_args(t, Cons(if p.k == "z" then "buf_addr(c_" + p.n + ")" else p.n, acc))
+fn lb_ps_lets(ps, acc) = match ps
+    Nil        => lb_join(lb_rev(acc, Nil))
+    Cons(p, t) => lb_ps_lets(t, if p.k == "z" then Cons("let c_" + p.n + " = (door.cstr)(" + p.n + ") in ", acc) else acc)
+fn lb_ps_keep(ps, acc) = match ps
+    Nil        => lb_sep(lb_rev(acc, Nil), " + ", Nil)
+    Cons(p, t) => lb_ps_keep(t, if p.k == "z" then Cons("buf_len(c_" + p.n + ")", acc) else acc)
+fn lb_door_fn(name, sym, ret, ps) =
+    let args = lb_ps_args(ps, Nil) in
+    let call = "(door.call)((door.sym)(lib, " + lb_lit(sym) + "), " + lb_sig(Cons(ret, lb_ps_kinds(ps, Nil))) + ", " + (if lb_len(args, 0) == 0 then "Nil" else "[" + lb_sep(args, ", ", Nil) + "]") + ")" in
+    let keep = lb_ps_keep(ps, Nil) in
+    let res = (if ret == "z" then "(door.str_at)(r, 1048576)" else "r") in
+    "fn " + name + "(" + lb_sep(Cons("door", Cons("lib", lb_ps_names(ps, Nil))), ", ", Nil) + ") = " + (if keep == "" and ret != "z" then call else lb_ps_lets(ps, Nil) + "let r = " + call + " in " + (if keep == "" then res else "if " + keep + " > 0 then " + res + " else " + res)) + lb_nl()
+## the parameters of a prototype: {ok, ps, why}
+fn lb_c_ctype_word(w) = w == "int" or w == "char" or w == "short" or w == "long" or w == "float" or w == "double" or w == "void" or w == "unsigned" or w == "signed" or w == "const" or w == "*" or w == "]" or w == ")"
+fn lb_names_has(ps, n) = match ps
+    Nil        => false
+    Cons(p, t) => if p.n == n then true else lb_names_has(t, n)
+fn lb_c_param(ts, i, tds, done) =
+    let last = lb_last(ts, "") in
+    let named = (lb_len(ts, 0) >= 2 and lb_is_name(last) and not lb_c_ctype_word(last)) in
+    let ty0 = (if named then lb_init(ts, Nil) else ts) in
+    let bare = lb_c_strip(ty0, Nil) in
+    let whole = (named and (lb_len(bare, 0) == 0 or (lb_len(bare, 0) == 1 and (lb_nth(bare, 0) == "struct" or lb_nth(bare, 0) == "union" or lb_nth(bare, 0) == "enum")))) in
+    let ty = (if whole then ts else ty0) in
+    let raw = (if lb_has(ts, "[") then lb_last(lb_before(ts, "[", Nil), "") else if named and not whole then last else "") in
+    let n0 = lb_arg_name(raw, i) in
+    {n: (if lb_names_has(done, n0) then "a" + str(i) else n0), k: lb_c_type(ty, tds)}
+fn lb_c_params(items, i, tds, acc) = match items
+    Nil        => {ok: 1, ps: lb_rev(acc, Nil), why: ""}
+    Cons(it, t) => if lb_nth(it, 0) == "." then {ok: 0, ps: Nil, why: "a variable argument list (...)"} else let p = lb_c_param(it, i, tds, acc) in if p.k == "?" or p.k == "v" then {ok: 0, ps: Nil, why: "the type of parameter " + str(i + 1) + " (" + lb_sep(it, " ", Nil) + ") is passed by value and is not a scalar"} else lb_c_params(t, i + 1, tds, Cons(p, acc))
+## st: {vals, out, names, n, skipped}. A statement with ( and no body is a prototype.
+fn lb_c_proto(st0, tds, st, p) =
+    let ts = lb_c_clean(st0, Nil) in
+    let pre = lb_before(ts, "(", Nil) in
+    let name = lb_last(pre, "") in
+    let rty = lb_init(pre, Nil) in
+    let ret = lb_c_type(rty, tds) in
+    let inner = (lb_until_close(lb_after(ts, "("), "(", ")", 1, Nil)).inner in
+    let items = (if lb_len(inner, 0) == 0 or (lb_len(inner, 0) == 1 and lb_nth(inner, 0) == "void") then Nil else lb_split(inner, ",", 0, Nil, Nil)) in
+    let ps = lb_c_params(items, 0, tds, Nil) in
+    let shown = "## " + lb_sep(ts, " ", Nil) + lb_nl() in
+    if not lb_is_name(name) or lb_c_ctype_word(name) or lb_len(lb_c_strip(rty, Nil), 0) == 0 or lb_nth(lb_after(ts, "("), 0) == "*" or lb_has(pre, "=") or lb_has(st.names, name) then
+        st
+    else if ret == "?" then
+        {vals: st.vals, out: Cons("## skipped: " + name + " -- its result (" + lb_sep(rty, " ", Nil) + ") is returned by value and is not a scalar" + lb_nl(), st.out), names: Cons(name, st.names), n: st.n, skipped: st.skipped + 1}
+    else if ps.ok != 1 then
+        {vals: st.vals, out: Cons("## skipped: " + name + " -- " + ps.why + lb_nl(), st.out), names: Cons(name, st.names), n: st.n, skipped: st.skipped + 1}
+    else
+        {vals: st.vals, out: Cons(shown + lb_door_fn(lb_fn_name(p, name), name, ret, ps.ps), st.out), names: Cons(name, st.names), n: st.n + 1, skipped: st.skipped}
+fn lb_c_consts(d, st) = {vals: d.vals, out: d.out, names: st.names, n: st.n, skipped: st.skipped}
+fn lb_c_enum_of(s, st) = let body = (lb_until_close(lb_after(s, "{{"), "{{", "}}", 1, Nil)).inner in lb_c_consts(lb_c_enum(lb_split(body, ",", 0, Nil, Nil), 0, {vals: st.vals, out: st.out}), st)
+fn lb_c_walk(stmts, tds, st, p) = match stmts
+    Nil        => st
+    Cons(s, t) => let h = lb_nth(s, 0) in lb_c_walk(t, tds, (if ord_at(h, 0) == 35 and count(h) > 1 then lb_c_consts(lb_c_define(h, {vals: st.vals, out: st.out}), st) else if lb_has(s, "enum") and lb_has(s, "{{") and not lb_has(lb_before(s, "{{", Nil), "(") then lb_c_enum_of(s, st) else if h == "typedef" or lb_has(s, "{{") or not lb_has(s, "(") then st else lb_c_proto(s, tds, st, p)), p)
+fn lb_door_head(p, eco, path, extra) = "## " + p + " -- generated by `lume adapt " + eco + " " + lb_base(path, count(path) - 1) + "`: its functions over a chameleon door." + lb_nl() + "##     Linux:    use std/cabi     let door = cabi_door()       let lib = cabi_open(name) or cabi_open_pinned(path, sha256)" + lb_nl() + "##     Windows:  use lchameleon   let door = chameleon_door()  let lib = chameleon_c_open(path) or chameleon_c_open_pinned(path, sha256)" + lb_nl() + "## Every function takes the door and the library first. An integer or a pointer is an int; a C text argument is a" + lb_nl() + "## Lume text; a double or float argument is the bits of the double (`f64_bits(x)`), and so is a double or float" + lb_nl() + "## result (`f64_from_bits(r)`); a `const char *` result is a Lume text." + lb_nl() + extra
+## the headers a header includes, found beside it (their types are needed, their functions are not written): the
+## texts joined, at most 4 levels deep
+fn lb_inc_name(line) = let a = lb_ltrim(line, 1) in if slice(line, a, a + 7) != "include" then "" else let b = lb_ltrim(line, a + 7) in let q = at(line, b) in if q != chr(34) and q != "<" then "" else let e = lb_find(line, if q == "<" then ">" else chr(34), b + 1) in if e < 0 then "" else slice(line, b + 1, e)
+fn lb_inc_names(ts, acc) = match ts
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => lb_inc_names(t, if ord_at(h, 0) == 35 and count(h) > 8 and lb_inc_name(h) != "" then Cons(lb_inc_name(h), acc) else acc)
+fn lb_dir(path, i) = if i < 0 then "" else if at(path, i) == "/" or at(path, i) == chr(92) then slice(path, 0, i + 1) else lb_dir(path, i - 1)
+fn lb_inc_read(dir, names, depth, seen, acc) = match names
+    Nil        => {seen: seen, text: acc}
+    Cons(n, t) => let p = dir + n in if lb_has(seen, p) or fs_path_exists(p) != 1 then lb_inc_read(dir, t, depth, seen, acc) else let text = fs_read_file(p) in let sub = (if depth >= 4 then {seen: Cons(p, seen), text: ""} else lb_inc_read(lb_dir(p, count(p) - 1), lb_inc_names(lb_tok(text, 0, "c", Nil), Nil), depth + 1, Cons(p, seen), "")) in lb_inc_read(dir, t, depth, sub.seen, acc + sub.text + lb_nl() + text + lb_nl())
+fn lbind_c_context(path, text) = (lb_inc_read(lb_dir(path, count(path) - 1), lb_inc_names(lb_tok(text, 0, "c", Nil), Nil), 1, Cons(path, Nil), "")).text
+## ctx: the text of the included headers (types only); p: the module prefix
+fn lbind_c_as(p, path, text, ctx) =
+    let stmts = lb_c_stmts(lb_tok(text, 0, "c", Nil), 0, Nil, Nil) in
+    let tds = lb_c_typedefs(stmts, lb_c_typedefs(lb_c_stmts(lb_tok(ctx, 0, "c", Nil), 0, Nil, Nil), Nil)) in
+    let st = lb_c_walk(stmts, tds, {vals: Nil, out: Cons(lb_door_head(p, "c", path, ""), Nil), names: Nil, n: 0, skipped: 0}, p) in
+    lb_out(st.out, st.n, st.skipped)
+fn lbind_c(path, text) = lbind_c_as(lb_prefix(path), path, text, "")
+
+## ---------------------------------------------------------------------------------------------------------- tests
+fn lb_t_has(r, w) = r.ok == 1 and lb_find(r.module, w, 0) >= 0
+fn lb_t_c() = lbind_c("include/api.h", "#ifndef API_H\n#define API_H\n#define MAXN 64\n#define FLAGS (1 << 4)\n#define NAME \"api\"\n#define SQUARE(x) ((x) * (x))\ntypedef long long i64;\ntypedef struct ctx ctx;\ntypedef void (*callback)(int code);\nenum mode {{ MODE_A, MODE_B = 5, MODE_C }};\n#ifdef __cplusplus\nextern \"C\" {{\n#endif\n/* adds */\nint add_i32(int a, int b);\nAPI_EXPORT i64 mul64(i64 a, i64 b);\ndouble scale(double x, int k);\nconst char* version(void);\nsize_t fill(unsigned char* buf, size_t cap);\nint open_it(const char *path, unsigned flags, callback cb);\nlong tick(unsigned long n);\nctx *ctx_new(void);\nvoid ctx_free(ctx *c);\nint log_it(const char *fmt, ...);\nstruct pair get_pair(void);\nint Upper(float f);\nstatic inline int twice(int x) {{ return x * 2; }}\nint after_inline(int count);\n#ifdef __cplusplus\n}}\n#endif\n#endif\n")
+fn test_c_constants_and_enums() = let r = lb_t_c() in lb_t_has(r, "const MAXN: int = 64\n") and lb_t_has(r, "const FLAGS: int = 16\n") and lb_t_has(r, "const NAME: str = \"api\"\n") and lb_t_has(r, "const MODE_A: int = 0\n") and lb_t_has(r, "const MODE_B: int = 5\n") and lb_t_has(r, "const MODE_C: int = 6\n") and not lb_t_has(r, "SQUARE") and not lb_t_has(r, "API_H")
+fn test_c_scalar_functions() = let r = lb_t_c() in lb_t_has(r, "fn api_add_i32(door, lib, a, b) = (door.call)((door.sym)(lib, \"add_i32\"), \"www\", [a, b])\n") and lb_t_has(r, "fn api_mul64(door, lib, a, b) = (door.call)((door.sym)(lib, \"mul64\"), \"iii\", [a, b])\n") and lb_t_has(r, "fn api_scale(door, lib, x, k) = (door.call)((door.sym)(lib, \"scale\"), \"ddw\", [x, k])\n") and lb_t_has(r, "fn api_Upper(door, lib, f) = (door.call)((door.sym)(lib, \"Upper\"), \"wf\", [f])\n")
+fn test_c_texts_pointers_and_long() = let r = lb_t_c() in lb_t_has(r, "fn api_version(door, lib) = let r = (door.call)((door.sym)(lib, \"version\"), \"i\", Nil) in (door.str_at)(r, 1048576)\n") and lb_t_has(r, "fn api_fill(door, lib, buf, cap) = (door.call)((door.sym)(lib, \"fill\"), \"iii\", [buf, cap])\n") and lb_t_has(r, "fn api_open_it(door, lib, path, flags, cb) = let c_path = (door.cstr)(path) in let r = (door.call)((door.sym)(lib, \"open_it\"), \"wiui\", [buf_addr(c_path), flags, cb]) in if buf_len(c_path) > 0 then r else r\n") and lb_t_has(r, "fn api_tick(door, lib, n) = (door.call)((door.sym)(lib, \"tick\"), (if door.os == \"windows\" then \"w\" else \"i\") + (if door.os == \"windows\" then \"u\" else \"i\"), [n])\n") and lb_t_has(r, "fn api_ctx_new(door, lib) = (door.call)((door.sym)(lib, \"ctx_new\"), \"i\", Nil)\n") and lb_t_has(r, "fn api_ctx_free(door, lib, c) = (door.call)((door.sym)(lib, \"ctx_free\"), \"vi\", [c])\n")
+fn test_c_skips_are_named() = let r = lb_t_c() in r.count == 11 and r.skipped == 2 and lb_t_has(r, "## skipped: log_it -- a variable argument list (...)") and lb_t_has(r, "## skipped: get_pair -- its result (struct pair) is returned by value") and not lb_t_has(r, "twice") and lb_t_has(r, "fn api_after_inline(door, lib, a0) =")
+fn test_c_types_from_context_and_defines() = let r = lbind_c_as("z", "zlib.h", "ZEXTERN uLong ZEXPORT crc32(uLong crc, const Bytef *buf, uInt len);\nZEXTERN int ZEXPORT gzclose(gzFile file);\nz_off_t tell(voidp p);\nint strlen(const char *s);\n", "#define ZEXTERN extern\n#define ZEXPORT\n#define FAR\n#define z_off_t long\ntypedef unsigned char Byte;\ntypedef unsigned int uInt;\ntypedef unsigned long uLong;\ntypedef Byte FAR Bytef;\ntypedef void *voidp;\ntypedef struct gzFile_s *gzFile;\nint not_written(int x);\n") in r.count == 4 and r.skipped == 0 and lb_t_has(r, "fn z_crc32(door, lib, crc, buf, len) = (door.call)((door.sym)(lib, \"crc32\"), (if door.os == \"windows\" then \"u\" else \"i\") + (if door.os == \"windows\" then \"u\" else \"i\") + \"iu\", [crc, buf, len])\n") and lb_t_has(r, "fn z_gzclose(door, lib, file) = (door.call)((door.sym)(lib, \"gzclose\"), \"wi\", [file])\n") and lb_t_has(r, "fn z_tell(door, lib, p) = (door.call)((door.sym)(lib, \"tell\"), (if door.os == \"windows\" then \"w\" else \"i\") + \"i\", [p])\n") and lb_t_has(r, "fn z_strlen(door, lib, s) =") and not lb_t_has(r, "not_written")
+fn test_names_never_take_a_builtin() = lb_fn_name("", "strlen") == "strlen_f" and lb_fn_name("os", "os_exit") == "os_exit_f" and lb_fn_name("api", "Upper") == "api_Upper" and lb_fn_name("zlib", "zlibVersion") == "zlibVersion" and lb_fn_name("m", "test_x") == "m_test_x" and lb_arg_name("count", 2) == "a2" and lb_arg_name("Path", 0) == "a0" and lb_arg_name("path", 0) == "path" and lb_is_builtin("fs_read_file") and not lb_is_builtin("fs_read_fil")
+## the embedded list is the builtin table itself (checked where the repository is at hand)
+fn lb_t_rows(text, i, bad) = if i >= count(text) then bad else let e = lb_line_end(text, i) in let c = ord_at(text, i) in let n = slice(text, i, lb_id_end(text, i)) in lb_t_rows(text, e + 1, if c >= 97 and c <= 122 and lb_find(slice(text, i, e), "  ", 0) > 0 and not lb_is_builtin(n) then bad + 1 else bad)
+fn test_builtin_list_is_the_table() = let p = "compiler/stage1/builtins_table.src" in if fs_path_exists(p) != 1 then true else let t = fs_read_file(p) in let a = lb_find(t, "fn builtins_table()", 0) in a > 0 and lb_t_rows(t, lb_line_end(t, a) + 1, 0) == 0
+
+## ------------------------------------------------------------------------------------------------------- Rust
+## every `extern "C" fn` with a body (the functions a cdylib exports); the type of a parameter follows its `:`
+fn lb_rs_word(n) = if lb_has(["i8", "i16", "i32", "c_int", "c_short", "c_schar", "c_char"], n) then "w" else if lb_has(["u8", "u16", "u32", "c_uint", "c_uchar", "c_ushort", "bool", "char"], n) then "u" else if lb_has(["i64", "u64", "isize", "usize", "c_longlong", "c_ulonglong", "size_t", "ssize_t", "intptr_t", "uintptr_t"], n) then "i" else if n == "c_long" then "l" else if n == "c_ulong" then "L" else if n == "f32" or n == "c_float" then "f" else if n == "f64" or n == "c_double" then "d" else "?"
+fn lb_rs_type(ts) = let first = lb_nth(ts, 0) in let last = lb_last(ts, "") in if lb_len(ts, 0) == 0 or (first == "(" and last == ")" and lb_len(ts, 0) == 2) or first == "!" then "v" else if first == "*" then (if last == "c_char" and lb_has(ts, "const") then "z" else "p") else if first == "&" or first == "Option" or first == "extern" or first == "unsafe" or first == "fn" or first == "Box" or first == "NonNull" then "p" else lb_rs_word(last)
+fn lb_rs_params(items, i, acc) = match items
+    Nil        => {ok: 1, ps: lb_rev(acc, Nil), why: ""}
+    Cons(it, t) => let nm = (if lb_nth(it, 0) == "mut" then lb_nth(it, 1) else lb_nth(it, 0)) in let k = lb_rs_type(lb_after(it, ":")) in let n0 = lb_arg_name(nm, i) in if lb_len(it, 0) == 0 then lb_rs_params(t, i, acc) else if k == "?" or k == "v" then {ok: 0, ps: Nil, why: "the type of parameter " + str(i + 1) + " (" + lb_sep(lb_after(it, ":"), " ", Nil) + ") is not a C scalar or pointer"} else lb_rs_params(t, i + 1, Cons({n: (if lb_names_has(acc, n0) then "a" + str(i) else n0), k: k}, acc))
+## the result type: the tokens after `->` up to the body, a `where` or `;`
+fn lb_rs_ret(ts, acc) = match ts
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => if h == "{{" or h == ";" or h == "where" then lb_rev(acc, Nil) else lb_rs_ret(t, Cons(h, acc))
+fn lb_rs_fn(name, after, st, p) =
+    let r = lb_until_close(after, "(", ")", 1, Nil) in
+    let ps = lb_rs_params(lb_split(r.inner, ",", 0, Nil, Nil), 0, Nil) in
+    let rt = (if lb_nth(r.rest, 0) == "-" and lb_nth(r.rest, 1) == ">" then lb_rs_ret(lb_drop(r.rest, 2), Nil) else Nil) in
+    let ret = lb_rs_type(rt) in
+    if lb_has(st.names, name) then
+        st
+    else if ret == "?" then
+        {out: Cons("## skipped: " + name + " -- its result (" + lb_sep(rt, " ", Nil) + ") is not a C scalar or pointer" + lb_nl(), st.out), names: Cons(name, st.names), n: st.n, skipped: st.skipped + 1}
+    else if ps.ok != 1 then
+        {out: Cons("## skipped: " + name + " -- " + ps.why + lb_nl(), st.out), names: Cons(name, st.names), n: st.n, skipped: st.skipped + 1}
+    else
+        {out: Cons("## extern \"C\" fn " + name + "(" + lb_sep(r.inner, " ", Nil) + ")" + (if lb_len(rt, 0) == 0 then "" else " -> " + lb_sep(rt, " ", Nil)) + lb_nl() + lb_door_fn(lb_fn_name(p, name), name, ret, ps.ps), st.out), names: Cons(name, st.names), n: st.n + 1, skipped: st.skipped}
+fn lb_rs_walk(ts, st, p) = match ts
+    Nil        => st
+    Cons(h, t) => if h == "extern" and lb_nth(t, 0) == chr(34) + "C" + chr(34) and lb_nth(t, 1) == "fn" and lb_nth(t, 3) == "(" then lb_rs_walk(lb_drop(t, 4), lb_rs_fn(lb_nth(t, 2), lb_drop(t, 4), st, p), p) else lb_rs_walk(t, st, p)
+fn lbind_rust_as(p, path, text) = let st = lb_rs_walk(lb_tok(text, 0, "rs", Nil), {out: Cons(lb_door_head(p, "rust", path, "## Build the library:  rustc --crate-type cdylib -C panic=abort " + lb_base(path, count(path) - 1) + "   and open it pinned by its SHA-256." + lb_nl()), Nil), names: Nil, n: 0, skipped: 0}, p) in lb_out(st.out, st.n, st.skipped)
+
+## ---------------------------------------------------------------------------------------------------------- Go
+## every function under an `//export NAME` comment (the functions a c-shared library exports)
+fn lb_go_cword(n) = if lb_has(["int", "short", "schar", "char", "int32_t", "int16_t", "int8_t"], n) then "w" else if lb_has(["uint", "ushort", "uchar", "uint32_t", "uint16_t", "uint8_t"], n) then "u" else if n == "long" then "l" else if n == "ulong" then "L" else if lb_has(["longlong", "ulonglong", "size_t", "ssize_t", "int64_t", "uint64_t", "uintptr_t", "intptr_t"], n) then "i" else if n == "double" then "d" else if n == "float" then "f" else "?"
+fn lb_go_word(n) = if lb_has(["int", "int64", "uint", "uint64", "uintptr"], n) then "i" else if lb_has(["int32", "int16", "int8", "rune"], n) then "w" else if lb_has(["uint32", "uint16", "uint8", "byte", "bool"], n) then "u" else if n == "float64" then "d" else if n == "float32" then "f" else "?"
+fn lb_go_type(ts) = let n = lb_len(ts, 0) in let first = lb_nth(ts, 0) in if n == 0 then "v" else if first == "*" then (if n == 4 and lb_nth(ts, 1) == "C" and lb_nth(ts, 3) == "char" then "z" else "p") else if first == "(" then "?" else if n == 3 and first == "C" and lb_nth(ts, 1) == "." then lb_go_cword(lb_nth(ts, 2)) else if n == 3 and first == "unsafe" and lb_nth(ts, 2) == "Pointer" then "p" else if n == 1 then lb_go_word(first) else "?"
+## `a, b C.int`: a name without a type takes the type of the next one; the pieces are walked from the last
+fn lb_go_params(rev_items, cur, i, acc) = match rev_items
+    Nil        => {ok: 1, ps: acc, why: ""}
+    Cons(it, t) => let ty = (if lb_len(it, 0) >= 2 then lb_drop(it, 1) else cur) in let k = lb_go_type(ty) in if lb_len(it, 0) == 0 then lb_go_params(t, cur, i, acc) else if k == "?" or k == "v" then {ok: 0, ps: Nil, why: "the type of parameter " + lb_nth(it, 0) + " (" + lb_sep(ty, " ", Nil) + ") is not a C scalar or pointer"} else lb_go_params(t, ty, i - 1, Cons({n: lb_arg_name(lb_nth(it, 0), i), k: k}, acc))
+fn lb_go_fn(name, after, st, p) =
+    let r = lb_until_close(after, "(", ")", 1, Nil) in
+    let items = lb_split(r.inner, ",", 0, Nil, Nil) in
+    let ps = lb_go_params(lb_rev(items, Nil), Nil, lb_len(items, 0) - 1, Nil) in
+    let rt = lb_before(r.rest, "{{", Nil) in
+    let ret = lb_go_type(rt) in
+    if lb_has(st.names, name) then
+        st
+    else if ret == "?" then
+        {out: Cons("## skipped: " + name + " -- its result (" + lb_sep(rt, " ", Nil) + ") is not a C scalar or pointer" + lb_nl(), st.out), names: Cons(name, st.names), n: st.n, skipped: st.skipped + 1}
+    else if ps.ok != 1 then
+        {out: Cons("## skipped: " + name + " -- " + ps.why + lb_nl(), st.out), names: Cons(name, st.names), n: st.n, skipped: st.skipped + 1}
+    else
+        {out: Cons("## func " + name + "(" + lb_sep(r.inner, " ", Nil) + ") " + lb_sep(rt, " ", Nil) + lb_nl() + lb_door_fn(lb_fn_name(p, name), name, ret, ps.ps), st.out), names: Cons(name, st.names), n: st.n + 1, skipped: st.skipped}
+fn lb_go_walk(ts, want, st, p) = match ts
+    Nil        => st
+    Cons(h, t) => if h == "//export" then lb_go_walk(lb_drop(t, 1), lb_nth(t, 0), st, p) else if want != "" and h == "func" and lb_nth(t, 0) == want and lb_nth(t, 1) == "(" then lb_go_walk(lb_drop(t, 2), "", lb_go_fn(want, lb_drop(t, 2), st, p), p) else lb_go_walk(t, want, st, p)
+fn lbind_go_as(p, path, text) = let st = lb_go_walk(lb_tok(text, 0, "go", Nil), "", {out: Cons(lb_door_head(p, "go", path, "## Build the library:  go build -buildmode=c-shared -o lib" + p + ".so " + lb_base(path, count(path) - 1) + "   and open it pinned by its SHA-256." + lb_nl()), Nil), names: Nil, n: 0, skipped: 0}, p) in lb_out(st.out, st.n, st.skipped)
+fn test_rust_exports() = let r = lbind_rust_as("mylib", "src/lib.rs", "use std::os::raw::{{c_char, c_int}};\n#[no_mangle]\npub extern \"C\" fn rs_add(a: i64, b: i64) -> i64 {{ a + b }}\n#[no_mangle]\npub unsafe extern \"C\" fn rs_len(s: *const c_char) -> usize {{ 0 }}\n#[no_mangle]\npub extern \"C\" fn rs_scale(x: f64, k: c_int) -> f64 {{ x }}\n#[no_mangle]\npub extern \"C\" fn rs_fill(buf: *mut u8, cap: usize) {{ }}\n#[no_mangle]\npub extern \"C\" fn rs_pair(p: Pair) -> i32 {{ 0 }}\nextern \"C\" {{ fn imported(x: i32) -> i32; }}\nfn private(x: i32) -> i32 {{ x }}\n") in r.count == 4 and r.skipped == 1 and lb_t_has(r, "fn mylib_rs_add(door, lib, a, b) = (door.call)((door.sym)(lib, \"rs_add\"), \"iii\", [a, b])\n") and lb_t_has(r, "fn mylib_rs_len(door, lib, s) = let c_s = (door.cstr)(s) in let r = (door.call)((door.sym)(lib, \"rs_len\"), \"ii\", [buf_addr(c_s)]) in if buf_len(c_s) > 0 then r else r\n") and lb_t_has(r, "fn mylib_rs_scale(door, lib, x, k) = (door.call)((door.sym)(lib, \"rs_scale\"), \"ddw\", [x, k])\n") and lb_t_has(r, "fn mylib_rs_fill(door, lib, buf, cap) = (door.call)((door.sym)(lib, \"rs_fill\"), \"vii\", [buf, cap])\n") and lb_t_has(r, "## skipped: rs_pair -- the type of parameter 1 (Pair)") and not lb_t_has(r, "imported") and not lb_t_has(r, "private")
+fn test_go_exports() = let r = lbind_go_as("calc", "calc.go", "package main\n\n/*\n#include <stdlib.h>\n*/\nimport \"C\"\nimport \"unsafe\"\n\n//export GoAdd\nfunc GoAdd(a, b C.int) C.int {{ return a + b }}\n\n//export GoLen\nfunc GoLen(s *C.char) C.size_t {{ return 0 }}\n\n//export GoScale\nfunc GoScale(x C.double, n int32) float64 {{ return 0 }}\n\n//export GoFree\nfunc GoFree(p unsafe.Pointer) {{ }}\n\n//export GoName\nfunc GoName(s string) int {{ return 0 }}\n\nfunc helper(a int) int {{ return a }}\nfunc main() {{}}\n") in r.count == 4 and r.skipped == 1 and lb_t_has(r, "fn calc_GoAdd(door, lib, a, b) = (door.call)((door.sym)(lib, \"GoAdd\"), \"www\", [a, b])\n") and lb_t_has(r, "fn calc_GoLen(door, lib, s) = let c_s = (door.cstr)(s) in let r = (door.call)((door.sym)(lib, \"GoLen\"), \"ii\", [buf_addr(c_s)]) in if buf_len(c_s) > 0 then r else r\n") and lb_t_has(r, "fn calc_GoScale(door, lib, x, n) = (door.call)((door.sym)(lib, \"GoScale\"), \"ddw\", [x, n])\n") and lb_t_has(r, "fn calc_GoFree(door, lib, p) = (door.call)((door.sym)(lib, \"GoFree\"), \"vi\", [p])\n") and lb_t_has(r, "## skipped: GoName -- the type of parameter s (string)") and not lb_t_has(r, "helper")
+
+## ----------------------------------------------------------------------------------------------------- Python
+## every top-level `def NAME(params) -> hint:` whose name does not start with `_`
+## the end of a bracketed run that opens at i (after the opening mark): the index of its closing mark
+fn lb_py_close(s, i, depth) = if i >= count(s) then i else let c = ord_at(s, i) in if c == 34 or c == 39 then lb_py_close(s, lb_str_end(s, i + 1, c), depth) else if c == 40 or c == 91 or c == 123 then lb_py_close(s, i + 1, depth + 1) else if c == 41 or c == 93 or c == 125 then (if depth == 0 then i else lb_py_close(s, i + 1, depth - 1)) else lb_py_close(s, i + 1, depth)
+## split a text at the commas outside brackets and quotes
+fn lb_py_split(s, i, start, depth, acc) = if i >= count(s) then lb_rev(if lb_trim(slice(s, start, i)) == "" then acc else Cons(lb_trim(slice(s, start, i)), acc), Nil) else let c = ord_at(s, i) in if c == 34 or c == 39 then lb_py_split(s, lb_str_end(s, i + 1, c), start, depth, acc) else if c == 40 or c == 91 or c == 123 then lb_py_split(s, i + 1, start, depth + 1, acc) else if c == 41 or c == 93 or c == 125 then lb_py_split(s, i + 1, start, depth - 1, acc) else if c == 44 and depth == 0 then lb_py_split(s, i + 1, i + 1, 0, Cons(lb_trim(slice(s, start, i)), acc)) else lb_py_split(s, i + 1, start, depth, acc)
+## the index of a mark outside brackets, -1 when absent
+fn lb_py_mark(s, i, c0, depth) = if i >= count(s) then 0 - 1 else let c = ord_at(s, i) in if c == 34 or c == 39 then lb_py_mark(s, lb_str_end(s, i + 1, c), c0, depth) else if c == c0 and depth == 0 then i else if c == 40 or c == 91 or c == 123 then lb_py_mark(s, i + 1, c0, depth + 1) else if c == 41 or c == 93 or c == 125 then lb_py_mark(s, i + 1, c0, depth - 1) else lb_py_mark(s, i + 1, c0, depth)
+## one line: every run of blanks and line ends becomes one space
+fn lb_flat(s, i, gap, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in if lb_is_space(c) then lb_flat(s, i + 1, 1, acc) else lb_flat(s, i + 1, 0, acc + (if gap == 1 and acc != "" then " " else "") + chr(c))
+fn lb_py_kind(h) = let t = lb_trim(h) in if t == "int" then "i" else if t == "float" then "f" else if t == "str" then "s" else if t == "bytes" or t == "bytearray" then "b" else if t == "bool" then "t" else if t == "None" then "n" else "o"
+## one parameter text -> {n, k}; k "!" marks one the call cannot pass by position
+fn lb_py_param(t, i) = let colon = lb_py_mark(t, 0, 58, 0) in let eq = lb_py_mark(t, 0, 61, 0) in let name_end = (if colon >= 0 then colon else if eq >= 0 then eq else count(t)) in let hint = (if colon < 0 then "" else slice(t, colon + 1, if eq > colon then eq else count(t))) in let nm = lb_trim(slice(t, 0, name_end)) in if at(nm, 0) == "*" then {n: nm, k: "!"} else {n: lb_arg_name(nm, i), k: lb_py_kind(hint)}
+fn lb_py_params(items, i, acc) = match items
+    Nil        => {ok: 1, ps: lb_rev(acc, Nil)}
+    Cons(it, t) => if it == "/" then lb_py_params(t, i, acc) else let p = lb_py_param(it, i) in if p.k == "!" then {ok: 0, ps: Nil} else lb_py_params(t, i + 1, Cons({n: (if lb_names_has(acc, p.n) then "a" + str(i) else p.n), k: p.k}, acc))
+fn lb_py_in(k, n) = if k == "i" then "python_int(py, " + n + ")" else if k == "f" then "python_float(py, " + n + ")" else if k == "s" then "python_str(py, " + n + ")" else if k == "b" then "python_bytes(py, " + n + ")" else if k == "t" then "python_bool(py, " + n + ")" else n
+fn lb_py_lets(ps, acc) = match ps
+    Nil        => lb_join(lb_rev(acc, Nil))
+    Cons(p, t) => lb_py_lets(t, if p.k == "o" or p.k == "n" then acc else Cons("let v_" + p.n + " = " + lb_py_in(p.k, p.n) + " in ", acc))
+fn lb_py_args(ps, acc) = match ps
+    Nil        => lb_rev(acc, Nil)
+    Cons(p, t) => lb_py_args(t, Cons(if p.k == "o" or p.k == "n" then p.n else "v_" + p.n, acc))
+fn lb_py_frees(ps, acc) = match ps
+    Nil        => lb_join(lb_rev(acc, Nil))
+    Cons(p, t) => lb_py_frees(t, if p.k == "o" or p.k == "n" then acc else Cons(" + python_free(py, v_" + p.n + ")", acc))
+fn lb_py_out(k) = if k == "i" then "python_to_int(py, r)" else if k == "f" then "python_to_float(py, r)" else if k == "s" then "python_to_str(py, r)" else if k == "b" then "python_to_bytes(py, r)" else if k == "t" then "python_is_true(py, r)" else if k == "n" then "(if r != 0 then 1 else 0)" else "r"
+fn lb_py_fn(p, name, ps, ret) = let args = lb_py_args(ps, Nil) in "fn " + lb_fn_name(p, name) + "(" + lb_sep(Cons("py", Cons("m", lb_ps_names(ps, Nil))), ", ", Nil) + ") = let f = python_attr(py, m, " + lb_lit(name) + ") in " + lb_py_lets(ps, Nil) + "let r = python_call(py, f, " + (if lb_len(args, 0) == 0 then "Nil" else "[" + lb_sep(args, ", ", Nil) + "]") + ") in let out = " + lb_py_out(ret) + " in let z = python_free(py, f)" + (if ret == "o" then "" else " + python_free(py, r)") + lb_py_frees(ps, Nil) + " in out" + lb_nl()
+fn lb_py_def(text, i, st, p) =
+    let e = lb_id_end(text, i + 4) in
+    let name = slice(text, i + 4, e) in
+    let open = lb_ltrim(text, e) in
+    let close = lb_py_close(text, open + 1, 0) in
+    let colon = lb_py_mark(text, close + 1, 58, 0) in
+    let arrow = lb_find(slice(text, close + 1, if colon < 0 then close + 1 else colon), "->", 0) in
+    let ret = (if arrow < 0 then "o" else lb_py_kind(slice(text, close + 1 + arrow + 2, colon))) in
+    let ps = lb_py_params(lb_py_split(slice(text, open + 1, close), 0, 0, 0, Nil), 0, Nil) in
+    if name == "" or at(text, open) != "(" or at(name, 0) == "_" or lb_has(st.names, name) then
+        st
+    else if ps.ok != 1 then
+        {out: Cons("## skipped: " + name + " -- it takes *args, **kwargs or keyword-only parameters (call it with python_call_method)" + lb_nl(), st.out), names: Cons(name, st.names), n: st.n, skipped: st.skipped + 1}
+    else
+        {out: Cons("## def " + name + "(" + lb_flat(slice(text, open + 1, close), 0, 0, "") + ")" + (if arrow < 0 then "" else " -> " + lb_flat(slice(text, close + 1 + arrow + 2, colon), 0, 0, "")) + lb_nl() + lb_py_fn(p, name, ps.ps, ret), st.out), names: Cons(name, st.names), n: st.n + 1, skipped: st.skipped}
+fn lb_py_walk(text, i, st, p) = if i >= count(text) then st else let e = lb_line_end(text, i) in lb_py_walk(text, e + 1, if slice(text, i, i + 4) == "def " then lb_py_def(text, i, st, p) else st, p)
+fn lb_py_head(p, path, modname) = "## " + p + " -- generated by `lume adapt python " + lb_base(path, count(path) - 1) + "`: its functions, called inside the process (use std/cpython)." + lb_nl() + "##     let o = python_open(door)             door: cabi_door() (use std/cabi) or chameleon_door() (use lchameleon)" + lb_nl() + "##     let m = " + p + "_load(o.py, folder)     the module handle every function takes; folder: where " + lb_base(path, count(path) - 1) + " is" + lb_nl() + "## An int, float (f64), str, bytes (a buffer) or bool parameter is the Lume value; any other is a Python handle. The" + lb_nl() + "## result follows the return annotation the same way; without one it is a handle to release with python_free." + lb_nl() + "## When Python raises, the result is 0 or an empty text and python_error(py) gives the message." + lb_nl() + "use cpython" + lb_nl() + "fn " + p + "_load(py, folder) = let sm = python_import(py, " + lb_lit("sys") + ") in let sp = python_attr(py, sm, " + lb_lit("path") + ") in let v0 = python_int(py, 0) in let vd = python_str(py, folder) in let r = python_call_method(py, sp, " + lb_lit("insert") + ", [v0, vd]) in let z = python_free(py, r) + python_free(py, vd) + python_free(py, v0) + python_free(py, sp) + python_free(py, sm) in python_import(py, " + lb_lit(modname) + ")" + lb_nl()
+fn lbind_python_as(p, path, text) = let st = lb_py_walk(text, 0, {out: Cons(lb_py_head(p, path, lb_stem(lb_base(path, count(path) - 1), 0)), Nil), names: Nil, n: 0, skipped: 0}, p) in lb_out(st.out, st.n, st.skipped)
+
+## ------------------------------------------------------------------------------------------------------- Java
+## the public methods and constructors of the first class of a .java file, by JNI descriptor
+fn lb_j_dotted(ts, acc) = match ts
+    Nil        => lb_sep(lb_rev(acc, Nil), "/", Nil)
+    Cons(h, t) => if h == ";" then lb_sep(lb_rev(acc, Nil), "/", Nil) else lb_j_dotted(t, if h == "." or h == "static" then acc else Cons(h, acc))
+## imports: {n: simple name, k: slashed name}
+fn lb_j_imports(ts, acc) = match ts
+    Nil        => acc
+    Cons(h, t) => if h == "import" then (let full = lb_j_dotted(t, Nil) in lb_j_imports(t, Cons({n: lb_base(full, count(full) - 1), k: full}, acc))) else if h == "class" or h == "interface" or h == "enum" or h == "record" then acc else lb_j_imports(t, acc)
+fn lb_j_package(ts) = match ts
+    Nil        => ""
+    Cons(h, t) => if h == "package" then lb_j_dotted(t, Nil) else if h == "class" or h == "import" then "" else lb_j_package(t)
+fn lb_j_class(n, imps, pkg) = let found = lb_td_find(imps, n) in if found != "" then found else if lb_has(["String", "Object", "Integer", "Long", "Double", "Float", "Boolean", "Byte", "Character", "Short", "Number", "CharSequence", "Math", "StringBuilder", "Throwable", "Exception", "RuntimeException", "Runnable", "Iterable", "Comparable", "Class", "Thread", "System", "Void", "Enum", "Record"], n) then "java/lang/" + n else if lb_has(["List", "Map", "Set", "Collection", "ArrayList", "HashMap", "HashSet", "LinkedList", "TreeMap", "Optional", "Iterator", "UUID", "Date", "Locale", "Queue", "Deque", "Properties", "Random", "Arrays", "Collections", "Objects"], n) then "java/util/" + n else if pkg == "" then n else pkg + "/" + n
+fn lb_j_prim(n) = if n == "int" then "I" else if n == "long" then "J" else if n == "double" then "D" else if n == "float" then "F" else if n == "boolean" then "Z" else if n == "byte" then "B" else if n == "char" then "C" else if n == "short" then "S" else if n == "void" then "V" else ""
+## the dotted name at the head of a type, and what follows it
+fn lb_j_head(ts, acc) = match ts
+    Nil        => {name: acc, rest: Nil}
+    Cons(h, t) => if acc == "" then lb_j_head(t, h) else if h == "." and lb_is_name(lb_nth(t, 0)) then lb_j_head(lb_drop(t, 1), acc + "/" + lb_nth(t, 0)) else {name: acc, rest: ts}
+fn lb_j_arr(n, acc) = if n <= 0 then acc else lb_j_arr(n - 1, "[" + acc)
+## a type's tokens -> its descriptor; generic arguments are erased; `T...` is an array
+fn lb_j_desc(ts, imps, pkg) = let h = lb_j_head(ts, "") in let depth = lb_cnt(h.rest, "[", 0) + (if lb_cnt(h.rest, ".", 0) >= 3 then 1 else 0) in let prim = lb_j_prim(h.name) in lb_j_arr(depth, if prim != "" then prim else "L" + (if lb_find(h.name, "/", 0) >= 0 then h.name else lb_j_class(h.name, imps, pkg)) + ";")
+## drop annotations (`@Name` and `@Name(...)`) and `final`
+fn lb_j_clean(ts, acc) = match ts
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => if h == "@" then lb_j_clean(if lb_nth(t, 1) == "(" then (lb_until_close(lb_drop(t, 2), "(", ")", 1, Nil)).rest else lb_drop(t, 1), acc) else if h == "final" then lb_j_clean(t, acc) else lb_j_clean(t, Cons(h, acc))
+fn lb_j_params(items, i, imps, pkg, acc) = match items
+    Nil        => lb_rev(acc, Nil)
+    Cons(it0, t) => let it = lb_j_clean(it0, Nil) in let d = lb_j_desc(lb_init(it, Nil), imps, pkg) in let n0 = lb_arg_name(lb_last(it, ""), i) in if lb_len(it, 0) < 2 then lb_j_params(t, i, imps, pkg, acc) else lb_j_params(t, i + 1, imps, pkg, Cons({n: (if lb_names_has(acc, n0) then "a" + str(i) else n0), k: d}, acc))
+fn lb_j_descs(ps, acc) = match ps
+    Nil        => acc
+    Cons(p, t) => lb_j_descs(t, acc + p.k)
+fn lb_j_is_text(k) = k == "Ljava/lang/String;"
+fn lb_j_lets(ps, acc) = match ps
+    Nil        => lb_join(lb_rev(acc, Nil))
+    Cons(p, t) => lb_j_lets(t, if lb_j_is_text(p.k) then Cons("let j_" + p.n + " = jvm_string(vm, " + p.n + ") in ", acc) else if p.k == "[B" then Cons("let j_" + p.n + " = jvm_bytes(vm, " + p.n + ") in ", acc) else acc)
+fn lb_j_args(ps, acc) = match ps
+    Nil        => lb_rev(acc, Nil)
+    Cons(p, t) => lb_j_args(t, Cons(if lb_j_is_text(p.k) or p.k == "[B" then "j_" + p.n else p.n, acc))
+fn lb_j_frees(ps, acc) = match ps
+    Nil        => lb_join(lb_rev(acc, Nil))
+    Cons(p, t) => lb_j_frees(t, if lb_j_is_text(p.k) or p.k == "[B" then Cons(" + jvm_free(vm, j_" + p.n + ")", acc) else acc)
+## kind: "static", "instance" or "new"; ret: the result's descriptor
+fn lb_j_fn(lname, kind, jname, ps, ret) =
+    let args = lb_j_args(ps, Nil) in
+    let list = (if lb_len(args, 0) == 0 then "Nil" else "[" + lb_sep(args, ", ", Nil) + "]") in
+    let desc = lb_lit("(" + lb_j_descs(ps, "") + ")" + ret) in
+    let call = (if kind == "new" then "jvm_new(vm, cls, " + desc + ", " + list + ")" else if kind == "static" then "jvm_call_static(vm, cls, " + lb_lit(jname) + ", " + desc + ", " + list + ")" else "jvm_call(vm, obj, " + lb_lit(jname) + ", " + desc + ", " + list + ")") in
+    let frees = lb_j_frees(ps, Nil) in
+    let out = (if kind != "new" and lb_j_is_text(ret) then "jvm_to_string(vm, r)" else if kind != "new" and ret == "[B" then "jvm_to_bytes(vm, r)" else "r") in
+    let drop = (if out == "r" then "" else " + jvm_free(vm, r)") in
+    "fn " + lname + "(" + lb_sep(Cons("vm", Cons(if kind == "instance" then "obj" else "cls", lb_ps_names(ps, Nil))), ", ", Nil) + ") = " + (if frees == "" and out == "r" then call else lb_j_lets(ps, Nil) + "let r = " + call + " in let out = " + out + " in let z = 0" + drop + frees + " in out") + lb_nl()
+fn lb_j_mod(w) = w == "public" or w == "static" or w == "final" or w == "synchronized" or w == "native" or w == "strictfp" or w == "abstract" or w == "default"
+fn lb_j_skip_mods(ts) = match ts
+    Nil        => Nil
+    Cons(h, t) => if lb_j_mod(h) then lb_j_skip_mods(t) else ts
+## a unique Lume name: NAME, then NAME_<arity>, then NAME_<arity>_<n>
+fn lb_uniq(names, base, arity, k) = let cand = (if k == 0 then base else if k == 1 then base + "_" + str(arity) else base + "_" + str(arity) + "_" + str(k)) in if lb_has(names, cand) then lb_uniq(names, base, arity, k + 1) else cand
+## ts starts after `public` inside the class body; cname: the class's simple name
+fn lb_j_member(ts, st, p, cname, imps, pkg) =
+    let is_static = lb_has(lb_before(ts, "(", Nil), "static") in
+    let sig = lb_j_clean(lb_j_skip_mods(lb_before(ts, "(", Nil)), Nil) in
+    let stop = lb_nth(lb_drop(ts, lb_len(lb_before(ts, "(", Nil), 0)), 0) in
+    let name = lb_last(sig, "") in
+    let rty = lb_init(sig, Nil) in
+    let ps = lb_j_params(lb_split((lb_until_close(lb_after(ts, "("), "(", ")", 1, Nil)).inner, ",", 0, Nil, Nil), 0, imps, pkg, Nil) in
+    let is_new = (lb_len(sig, 0) == 1 and name == cname) in
+    let base = lb_fn_name(p, if is_new then "new" else name) in
+    let lname = lb_uniq(st.names, base, lb_len(ps, 0), 0) in
+    if stop != "(" or lb_has(sig, "=") or lb_has(sig, "{{") or lb_has(sig, ";") or lb_has(sig, "class") or lb_has(sig, "interface") or lb_has(sig, "enum") or lb_nth(sig, 0) == "<" or not lb_is_name(name) or (lb_len(sig, 0) < 2 and not is_new) then
+        st
+    else
+        {out: Cons("## " + (if is_static then "static " else "") + lb_sep(sig, " ", Nil) + "(" + lb_sep((lb_until_close(lb_after(ts, "("), "(", ")", 1, Nil)).inner, " ", Nil) + ")" + lb_nl() + lb_j_fn(lname, if is_new then "new" else if is_static then "static" else "instance", name, ps, if is_new then "V" else lb_j_desc(rty, imps, pkg)), st.out), names: Cons(lname, st.names), n: st.n + 1, skipped: st.skipped}
+fn lb_j_walk(ts, depth, st, p, cname, imps, pkg) = match ts
+    Nil        => st
+    Cons(h, t) => if h == "{{" then lb_j_walk(t, depth + 1, st, p, cname, imps, pkg) else if h == "}}" then lb_j_walk(t, depth - 1, st, p, cname, imps, pkg) else if h == "public" and depth == 1 then lb_j_walk(t, depth, lb_j_member(t, st, p, cname, imps, pkg), p, cname, imps, pkg) else lb_j_walk(t, depth, st, p, cname, imps, pkg)
+fn lb_j_cname(ts) = match ts
+    Nil        => ""
+    Cons(h, t) => if h == "class" then lb_nth(t, 0) else lb_j_cname(t)
+fn lb_j_from_class(ts) = match ts
+    Nil        => Nil
+    Cons(h, t) => if h == "class" then t else lb_j_from_class(t)
+fn lbind_java_as(p, path, text) =
+    let ts = lb_tok(text, 0, "java", Nil) in
+    let pkg = lb_j_package(ts) in
+    let cname = lb_j_cname(ts) in
+    let full = (if pkg == "" then cname else pkg + "/" + cname) in
+    let head = "## " + p + " -- generated by `lume adapt java " + lb_base(path, count(path) - 1) + "`: the public methods of " + full + ", called inside the process (use std/jvm)." + lb_nl() + "##     javac -d classes " + lb_base(path, count(path) - 1) + lb_nl() + "##     let o = jvm_open(door, [" + lb_lit("-Djava.class.path=classes") + "])    door: cabi_door() or chameleon_door()" + lb_nl() + "##     let cls = " + p + "_class(o.vm)                           the class handle every static function takes" + lb_nl() + "## An int, long, short, byte, char or boolean is an int; a double or float is the bits of the double; a String is a" + lb_nl() + "## Lume text and a byte[] a buffer, in both directions; any other object is a handle to release with jvm_free." + lb_nl() + "## When Java throws, the result is 0 or an empty text and jvm_error(vm) gives the exception." + lb_nl() + "use jvm" + lb_nl() + "fn " + p + "_class(vm) = jvm_class(vm, " + lb_lit(full) + ")" + lb_nl() in
+    if cname == "" then lb_bad("no class found in " + path) else let st = lb_j_walk(lb_j_from_class(ts), 0, {out: Cons(head, Nil), names: Cons(p + "_class", Nil), n: 0, skipped: 0}, p, cname, lb_j_imports(ts, Nil), pkg) in lb_out(st.out, st.n, st.skipped)
+fn test_python_functions() = let r = lbind_python_as("geo", "pkg/geo.py", "import math\n\ndef area(w: int, h: int) -> int:\n    return w * h\n\ndef greet(name: str, loud: bool = False) -> str:\n    return name\n\ndef norm(x: float,\n         y: float) -> float:\n    return math.hypot(x, y)\n\ndef pack(data: bytes) -> bytes:\n    return data\n\ndef anything(obj, items: list[int] = [1, 2]):\n    return obj\n\ndef _private(x):\n    return x\n\ndef varargs(*args, **kw):\n    return 0\n\nclass K:\n    def method(self):\n        return 1\n") in r.count == 5 and r.skipped == 1 and lb_t_has(r, "fn geo_load(py, folder) =") and lb_t_has(r, "python_import(py, \"geo\")\n") and lb_t_has(r, "fn geo_area(py, m, w, h) = let f = python_attr(py, m, \"area\") in let v_w = python_int(py, w) in let v_h = python_int(py, h) in let r = python_call(py, f, [v_w, v_h]) in let out = python_to_int(py, r) in let z = python_free(py, f) + python_free(py, r) + python_free(py, v_w) + python_free(py, v_h) in out\n") and lb_t_has(r, "fn geo_greet(py, m, name, loud) = let f = python_attr(py, m, \"greet\") in let v_name = python_str(py, name) in let v_loud = python_bool(py, loud) in") and lb_t_has(r, "let out = python_to_float(py, r)") and lb_t_has(r, "let v_data = python_bytes(py, data) in") and lb_t_has(r, "fn geo_anything(py, m, obj, items) = let f = python_attr(py, m, \"anything\") in let r = python_call(py, f, [obj, items]) in let out = r in let z = python_free(py, f) in out\n") and lb_t_has(r, "## skipped: varargs") and not lb_t_has(r, "_private") and not lb_t_has(r, "def method")
+fn test_java_methods() = let r = lbind_java_as("api", "src/Api.java", "package com.acme.tools;\n\nimport java.util.List;\nimport java.math.BigInteger;\n\n/** doc */\npublic final class Api {{\n    public static final int LIMIT = 10;\n    private int state;\n    public Api(String name) {{ }}\n    public static int add(int a, int b) {{ return a + b; }}\n    public static String greet(final String name, boolean loud) {{ return name; }}\n    public static double scale(double x, float f, long n) {{ return x; }}\n    public static byte[] pack(byte[] data, String... more) {{ return data; }}\n    @Deprecated\n    public static List<String> names(BigInteger big, Other o) {{ return null; }}\n    public int size() {{ return state; }}\n    public static int add(int a) {{ return a; }}\n    private static int hidden(int a) {{ return a; }}\n    public void setState(int s) {{ state = s; }}\n}}\n") in r.count == 9 and lb_t_has(r, "fn api_class(vm) = jvm_class(vm, \"com/acme/tools/Api\")\n") and lb_t_has(r, "fn api_new(vm, cls, name) = let j_name = jvm_string(vm, name) in let r = jvm_new(vm, cls, \"(Ljava/lang/String;)V\", [j_name]) in let out = r in let z = 0 + jvm_free(vm, j_name) in out\n") and lb_t_has(r, "fn api_add(vm, cls, a, b) = jvm_call_static(vm, cls, \"add\", \"(II)I\", [a, b])\n") and lb_t_has(r, "fn api_greet(vm, cls, name, loud) = let j_name = jvm_string(vm, name) in let r = jvm_call_static(vm, cls, \"greet\", \"(Ljava/lang/String;Z)Ljava/lang/String;\", [j_name, loud]) in let out = jvm_to_string(vm, r) in let z = 0 + jvm_free(vm, r) + jvm_free(vm, j_name) in out\n") and lb_t_has(r, "fn api_scale(vm, cls, x, f, n) = jvm_call_static(vm, cls, \"scale\", \"(DFJ)D\", [x, f, n])\n") and lb_t_has(r, "\"([B[Ljava/lang/String;)[B\"") and lb_t_has(r, "\"(Ljava/math/BigInteger;Lcom/acme/tools/Other;)Ljava/util/List;\"") and lb_t_has(r, "fn api_size(vm, obj) = jvm_call(vm, obj, \"size\", \"()I\", Nil)\n") and lb_t_has(r, "fn api_add_1(vm, cls, a) = jvm_call_static(vm, cls, \"add\", \"(I)I\", [a])\n") and lb_t_has(r, "fn api_setState(vm, obj, s) = jvm_call(vm, obj, \"setState\", \"(I)V\", [s])\n") and not lb_t_has(r, "hidden") and not lb_t_has(r, "LIMIT")
+
+## ------------------------------------------------------------------ the isolated door: JavaScript / TypeScript, .NET
+## A value crosses as JSON. kinds: n a number, s a text, t a boolean, j JSON text the caller writes.
+fn lb_iso_helpers(p) = "fn " + p + "_js_go(s, i, acc) = if i >= count(s) then acc + chr(34) else let c = ord_at(s, i) in " + p + "_js_go(s, i + 1, acc + (if c == 34 then chr(92) + chr(34) else if c == 92 then chr(92) + chr(92) else if c == 10 then chr(92) + " + lb_lit("n") + " else if c == 13 then chr(92) + " + lb_lit("r") + " else if c == 9 then chr(92) + " + lb_lit("t") + " else if c < 32 then " + lb_lit(" ") + " else chr(c)))" + lb_nl() + "## a Lume text as a JSON text" + lb_nl() + "fn " + p + "_json_text(s) = " + p + "_js_go(s, 0, chr(34))" + lb_nl()
+fn lb_iso_arg(p, k, n) = if k == "n" then "str(" + n + ")" else if k == "s" then p + "_json_text(" + n + ")" else if k == "t" then "(if " + n + " then " + lb_lit("true") + " else " + lb_lit("false") + ")" else n
+fn lb_iso_args(p, ps, acc) = match ps
+    Nil        => lb_rev(acc, Nil)
+    Cons(q, t) => lb_iso_args(p, t, Cons(lb_iso_arg(p, q.k, q.n), acc))
+fn lb_iso_fn(p, lname, lang, fname, ps) = let args = lb_iso_args(p, ps, Nil) in "fn " + lname + "(" + lb_sep(Cons("target", lb_ps_names(ps, Nil)), ", ", Nil) + ") = chameleon_call(" + lb_lit(lang) + ", target, " + lb_lit(fname) + ", " + (if lb_len(args, 0) == 0 then lb_lit("[]") else lb_lit("[") + " + " + lb_sep(args, " + " + lb_lit(", ") + " + ", Nil) + " + " + lb_lit("]")) + ", 60000)" + lb_nl()
+fn lb_ts_kind(ts) = if lb_len(ts, 0) != 1 then "j" else let w = lb_nth(ts, 0) in if w == "number" or w == "bigint" then "n" else if w == "string" then "s" else if w == "boolean" then "t" else "j"
+## a parameter: NAME, NAME?, NAME: type, NAME = default; `...rest` and a destructured one cannot be bound by name
+fn lb_ts_ptype(ts, depth, acc) = match ts
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => if h == "=" and depth == 0 then lb_rev(acc, Nil) else lb_ts_ptype(t, lb_depth(h, depth), Cons(h, acc))
+fn lb_ts_params(items, i, acc) = match items
+    Nil        => {ok: 1, ps: lb_rev(acc, Nil)}
+    Cons(it, t) => let first = lb_nth(it, 0) in let n0 = lb_arg_name(first, i) in if lb_len(it, 0) == 0 then lb_ts_params(t, i, acc) else if first == "." then {ok: 0, ps: Nil} else if first == "this" then lb_ts_params(t, i, acc) else lb_ts_params(t, i + 1, Cons({n: (if lb_names_has(acc, n0) or not lb_is_name(first) then "a" + str(i) else n0), k: (if lb_has(it, ":") and lb_is_name(first) then lb_ts_kind(lb_ts_ptype(lb_after(it, ":"), 0, Nil)) else "j")}, acc))
+## skip a `<...>` type parameter list
+fn lb_ts_generics(ts) = if lb_nth(ts, 0) == "<" then (lb_until_close(lb_drop(ts, 1), "<", ">", 1, Nil)).rest else ts
+fn lb_ts_fn(name, after, st, p, lang) =
+    let a = lb_ts_generics(after) in
+    let ps = (if lb_nth(a, 0) == "(" then lb_ts_params(lb_split((lb_until_close(lb_drop(a, 1), "(", ")", 1, Nil)).inner, ",", 0, Nil, Nil), 0, Nil) else {ok: 0, ps: Nil}) in
+    if not lb_is_name(name) or lb_has(st.names, name) or lb_nth(a, 0) != "(" then
+        st
+    else if ps.ok != 1 then
+        {out: Cons("## skipped: " + name + " -- it takes a rest parameter (...): call it with chameleon_call and a JSON array" + lb_nl(), st.out), names: Cons(name, st.names), n: st.n, skipped: st.skipped + 1}
+    else
+        {out: Cons("## function " + name + "(" + lb_sep((lb_until_close(lb_drop(a, 1), "(", ")", 1, Nil)).inner, " ", Nil) + ")" + lb_nl() + lb_iso_fn(p, lb_fn_name(p, name), lang, name, ps.ps), st.out), names: Cons(name, st.names), n: st.n + 1, skipped: st.skipped}
+## after `=`: `function (`, `async function (`, `function name (`, or an arrow function's `(`
+fn lb_js_rhs(ts) = match ts
+    Nil        => Nil
+    Cons(h, t) => if h == "async" then lb_js_rhs(t) else if h == "function" then (if lb_nth(t, 0) == "(" then t else lb_drop(t, 1)) else if h == "(" then ts else Nil
+## prev: the token before h (an `export` or `declare` makes a `function` public)
+fn lb_ts_walk(ts, prev, st, p, lang) = match ts
+    Nil        => st
+    Cons(h, t) => if h == "function" and (prev == "export" or prev == "declare" or prev == "async" or prev == "default") and lb_is_name(lb_nth(t, 0)) then lb_ts_walk(lb_drop(t, 1), "", lb_ts_fn(lb_nth(t, 0), lb_drop(t, 1), st, p, lang), p, lang) else if h == "exports" and lb_nth(t, 0) == "." and lb_nth(t, 2) == "=" and lb_len(lb_js_rhs(lb_drop(t, 3)), 0) > 0 then lb_ts_walk(lb_drop(t, 3), "", lb_ts_fn(lb_nth(t, 1), lb_js_rhs(lb_drop(t, 3)), st, p, lang), p, lang) else lb_ts_walk(t, (if h == "async" and (prev == "export" or prev == "declare") then prev else h), st, p, lang)
+fn lbind_js_as(p, path, text) =
+    let lang = (if lb_ends(path, ".ts") and not lb_ends(path, ".d.ts") then "typescript" else "node") in
+    let head = "## " + p + " -- generated by `lume adapt js " + lb_base(path, count(path) - 1) + "`: its exported functions, called in Node through the isolated door." + lb_nl() + "## Every function takes the target first: the package name, or the path of the module file. A number, a text or a" + lb_nl() + "## boolean parameter is the Lume value; any other is JSON text. The answer is the record of chameleon_call:" + lb_nl() + "## ok, result (the returned value as JSON text), err." + lb_nl() + "use lchameleon" + lb_nl() + lb_iso_helpers(p) in
+    let st = lb_ts_walk(lb_tok(text, 0, "ts", Nil), "", {out: Cons(head, Nil), names: Nil, n: 0, skipped: 0}, p, lang) in
+    lb_out(st.out, st.n, st.skipped)
+## --- C#: the public static methods of the first class
+fn lb_cs_kind(ts) = if lb_len(ts, 0) != 1 then "j" else let w = lb_nth(ts, 0) in if lb_has(["int", "long", "short", "byte", "uint", "ulong", "sbyte", "ushort", "double", "float", "decimal", "Int32", "Int64", "Double", "Single", "Decimal"], w) then "n" else if w == "string" or w == "String" then "s" else if w == "bool" or w == "Boolean" then "t" else "j"
+fn lb_cs_params(items, i, acc) = match items
+    Nil        => {ok: 1, ps: lb_rev(acc, Nil)}
+    Cons(it0, t) => let it = lb_ts_ptype(it0, 0, Nil) in let first = lb_nth(it, 0) in let n0 = lb_arg_name(lb_last(it, ""), i) in if lb_len(it, 0) == 0 then lb_cs_params(t, i, acc) else if first == "ref" or first == "out" or first == "params" or first == "this" or first == "in" then {ok: 0, ps: Nil} else lb_cs_params(t, i + 1, Cons({n: (if lb_names_has(acc, n0) then "a" + str(i) else n0), k: lb_cs_kind(lb_init(it, Nil))}, acc))
+fn lb_cs_mod(w) = w == "public" or w == "static" or w == "async" or w == "unsafe" or w == "extern" or w == "new" or w == "sealed" or w == "override" or w == "virtual" or w == "partial" or w == "readonly"
+fn lb_cs_skip_mods(ts) = match ts
+    Nil        => Nil
+    Cons(h, t) => if lb_cs_mod(h) then lb_cs_skip_mods(t) else ts
+fn lb_cs_member(ts, st, p) =
+    let before = lb_before(ts, "(", Nil) in
+    let sig = lb_cs_skip_mods(before) in
+    let name = lb_last(sig, "") in
+    let stop = lb_nth(lb_drop(ts, lb_len(before, 0)), 0) in
+    let inner = (lb_until_close(lb_after(ts, "("), "(", ")", 1, Nil)).inner in
+    let ps = lb_cs_params(lb_split(inner, ",", 0, Nil, Nil), 0, Nil) in
+    let lname = lb_uniq(st.names, lb_fn_name(p, name), lb_len(ps.ps, 0), 0) in
+    if stop != "(" or not lb_has(before, "static") or lb_len(sig, 0) < 2 or lb_has(sig, "=") or lb_has(sig, "{{") or lb_has(sig, ";") or lb_has(sig, "class") or not lb_is_name(name) or lb_has(sig, "operator") then
+        st
+    else if ps.ok != 1 then
+        {out: Cons("## skipped: " + name + " -- it takes a ref, out, in or params parameter" + lb_nl(), st.out), names: st.names, n: st.n, skipped: st.skipped + 1}
+    else
+        {out: Cons("## static " + lb_sep(sig, " ", Nil) + "(" + lb_sep(inner, " ", Nil) + ")" + lb_nl() + lb_iso_fn(p, lname, "dotnet", name, ps.ps), st.out), names: Cons(lname, st.names), n: st.n + 1, skipped: st.skipped}
+fn lb_cs_walk(ts, depth, cdepth, st, p) = match ts
+    Nil        => st
+    Cons(h, t) => if h == "{{" then lb_cs_walk(t, depth + 1, cdepth, st, p) else if h == "}}" then lb_cs_walk(t, depth - 1, cdepth, st, p) else if h == "public" and depth == cdepth then lb_cs_walk(t, depth, cdepth, lb_cs_member(t, st, p), p) else lb_cs_walk(t, depth, cdepth, st, p)
+fn lb_cs_dotted(ts, acc) = match ts
+    Nil        => acc
+    Cons(h, t) => if h == ";" or h == "{{" then acc else lb_cs_dotted(t, acc + h)
+fn lb_cs_namespace(ts) = match ts
+    Nil        => ""
+    Cons(h, t) => if h == "namespace" then lb_cs_dotted(t, "") else if h == "class" then "" else lb_cs_namespace(t)
+## the brace depth at which the class's members sit
+fn lb_cs_depth(ts, depth) = match ts
+    Nil        => depth + 1
+    Cons(h, t) => if h == "class" then depth + 1 else lb_cs_depth(t, if h == "{{" then depth + 1 else if h == "}}" then depth - 1 else depth)
+fn lbind_dotnet_as(p, path, text) =
+    let ts = lb_tok(text, 0, "cs", Nil) in
+    let ns = lb_cs_namespace(ts) in
+    let cname = lb_j_cname(ts) in
+    let full = (if ns == "" then cname else ns + "." + cname) in
+    let head = "## " + p + " -- generated by `lume adapt dotnet " + lb_base(path, count(path) - 1) + "`: the public static methods of " + full + ", called in .NET through the isolated door." + lb_nl() + "## Every function takes the target first: " + p + "_target(file) for this source file or its compiled .dll, or the" + lb_nl() + "## type's name alone when its assembly is already loaded. A number, a text or a boolean parameter is the Lume" + lb_nl() + "## value; any other is JSON text. The answer is the record of chameleon_call: ok, result (JSON text), err." + lb_nl() + "use lchameleon" + lb_nl() + "fn " + p + "_target(file) = file + " + lb_lit("::" + full) + lb_nl() + lb_iso_helpers(p) in
+    if cname == "" then lb_bad("no class found in " + path) else let st = lb_cs_walk(ts, 0, lb_cs_depth(ts, 0), {out: Cons(head, Nil), names: Cons(p + "_target", Cons(p + "_json_text", Nil)), n: 0, skipped: 0}, p) in lb_out(st.out, st.n, st.skipped)
+
+## -------------------------------------------------------------------------------------------------------- SQL
+## every `create table`: its DDL, insert, all, get, update, delete and count over the system's SQLite
+fn lb_sql_unq(w) = if count(w) >= 2 and (at(w, 0) == chr(34) or at(w, 0) == chr(39)) then slice(w, 1, count(w) - 1) else w
+fn lb_sql_names(ts, acc) = match ts
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => lb_sql_names(t, if h == "`" or h == "[" or h == "]" then acc else Cons(h, acc))
+fn lb_sql_scale(ts) = match ts
+    Nil        => 0 - 1
+    Cons(h, t) => if h == "(" then (let inner = (lb_until_close(t, "(", ")", 1, Nil)).inner in if lb_nth(inner, 1) == "," then (lb_num(lb_nth(inner, 2))).v else 0) else 0 - 1
+## the precision of decimal(p, s) / numeric(p): -1 when none is written
+fn lb_sql_prec(ts) = match ts
+    Nil        => 0 - 1
+    Cons(h, t) => if h == "(" then (lb_num(lb_nth((lb_until_close(t, "(", ")", 1, Nil)).inner, 0))).v else lb_sql_prec(t)
+## a name as SQL takes it whatever it is (a reserved word, a blank inside): between double quotes
+fn lb_sql_q(n) = chr(34) + lb_subst(n, chr(34), chr(34) + chr(34), 0, 0, "") + chr(34)
+fn lb_sql_qs(names, acc) = match names
+    Nil        => lb_rev(acc, Nil)
+    Cons(n, t) => lb_sql_qs(t, Cons(lb_sql_q(n), acc))
+fn lb_sql_kind(ty) = if lb_find(ty, "int", 0) >= 0 or ty == "serial" or ty == "bigserial" or lb_find(ty, "bool", 0) >= 0 then "i" else if ty == "decimal" or ty == "numeric" or ty == "money" then "d" else if ty == "real" or ty == "float" or ty == "double" then "r" else "t"
+## the columns of the body: {n, k, scale, pk}; a table constraint `primary key (col)` names the key afterwards
+fn lb_sql_is_constraint(w) = w == "primary" or w == "foreign" or w == "unique" or w == "check" or w == "constraint" or w == "key" or w == "index"
+fn lb_sql_cols(items, acc) = match items
+    Nil        => lb_rev(acc, Nil)
+    Cons(it0, t) => let it = lb_sql_names(it0, Nil) in let low = lb_lower(lb_nth(it, 0), 0, "") in let ty = lb_lower(lb_nth(it, 1), 0, "") in if lb_len(it, 0) == 0 or lb_sql_is_constraint(low) then lb_sql_cols(t, acc) else lb_sql_cols(t, Cons({n: lb_sql_unq(lb_nth(it, 0)), k: lb_sql_kind(ty), scale: (if lb_sql_kind(ty) == "d" then lb_sql_scale(lb_drop(it, 2)) else 0 - 1), prec: (if lb_sql_kind(ty) == "d" then lb_sql_prec(lb_drop(it, 2)) else 0 - 1), pk: (if lb_has(lb_sql_lower_all(it, Nil), "primary") then 1 else 0)}, acc))
+fn lb_sql_lower_all(ts, acc) = match ts
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => lb_sql_lower_all(t, Cons(lb_lower(h, 0, ""), acc))
+fn lb_sql_table_pk(items) = match items
+    Nil        => ""
+    Cons(it0, t) => let it = lb_sql_lower_all(lb_sql_names(it0, Nil), Nil) in if lb_nth(it, 0) == "primary" and lb_nth(it, 1) == "key" and lb_nth(it, 2) == "(" then lb_sql_unq(lb_nth(lb_sql_names(it0, Nil), 3)) else if lb_nth(it, 0) == "constraint" and lb_has(it, "primary") then lb_sql_unq(lb_nth(lb_after(lb_sql_names(it0, Nil), "("), 0)) else lb_sql_table_pk(t)
+fn lb_sql_pk(cols, named) = match cols
+    Nil        => {n: "", k: ""}
+    Cons(c, t) => if c.pk == 1 or (named != "" and lb_lower(c.n, 0, "") == lb_lower(named, 0, "")) then {n: c.n, k: c.k} else lb_sql_pk(t, named)
+fn lb_sql_sel(cols, acc) = match cols
+    Nil        => lb_sep(lb_rev(acc, Nil), ", ", Nil)
+    Cons(c, t) => lb_sql_sel(t, Cons(if c.k == "d" and c.scale >= 0 then "case typeof(" + lb_sql_q(c.n) + ") when 'text' then " + lb_sql_q(c.n) + " else printf('%." + str(c.scale) + "f', " + lb_sql_q(c.n) + ") end" else lb_sql_q(c.n), acc))
+## the columns a caller supplies: all but an integer primary key (SQLite numbers the row)
+fn lb_sql_given(cols, pk, acc) = match cols
+    Nil        => lb_rev(acc, Nil)
+    Cons(c, t) => lb_sql_given(t, pk, if c.n == pk.n and pk.k == "i" then acc else Cons(c, acc))
+fn lb_sql_col_names(cols, acc) = match cols
+    Nil        => lb_rev(acc, Nil)
+    Cons(c, t) => lb_sql_col_names(t, Cons(c.n, acc))
+fn lb_sql_args(cols, i, acc) = match cols
+    Nil        => lb_rev(acc, Nil)
+    Cons(c, t) => lb_sql_args(t, i + 1, Cons(lb_arg_name(lb_lower(c.n, 0, ""), i), acc))
+fn lb_sql_vals(cols, names, acc) = match cols
+    Nil        => lb_rev(acc, Nil)
+    Cons(c, t) => lb_sql_vals(t, lb_drop(names, 1), Cons(if c.k == "i" or c.k == "r" or c.k == "d" then "str(" + lb_nth(names, 0) + ")" else lb_nth(names, 0), acc))
+## a decimal(p, s) argument is checked, never rounded: `if not P_dec_ok(x, p, s) then <fail> else `
+fn lb_sql_guards(cols, names, mp, fail, acc) = match cols
+    Nil        => lb_join(lb_rev(acc, Nil))
+    Cons(c, t) => lb_sql_guards(t, lb_drop(names, 1), mp, fail, if c.k == "d" and c.scale >= 0 then Cons("if not " + mp + "_dec_ok(" + lb_nth(names, 0) + ", " + str(c.prec) + ", " + str(c.scale) + ") then " + lb_subst(fail, "@C@", c.n + " is not a decimal(" + str(c.prec) + ", " + str(c.scale) + ")" + (if c.prec > 15 then " of at most 15 digits" else ""), 0, 0, "") + " else ", acc) else acc)
+fn lb_sql_marks(n, i, acc) = if i > n then lb_sep(lb_rev(acc, Nil), ", ", Nil) else lb_sql_marks(n, i + 1, Cons("?" + str(i), acc))
+fn lb_sql_sets(names, i, acc) = match names
+    Nil        => lb_sep(lb_rev(acc, Nil), ", ", Nil)
+    Cons(n, t) => lb_sql_sets(t, i + 1, Cons(n + " = ?" + str(i), acc))
+fn lb_sql_table(stmt, st, mp) =
+    let s = lb_sql_names(stmt, Nil) in
+    let low = lb_sql_lower_all(s, Nil) in
+    let after = (if lb_nth(low, 2) == "if" then lb_drop(s, 5) else lb_drop(s, 2)) in
+    let tname = lb_sql_unq(lb_last(lb_before(after, "(", Nil), "")) in
+    let items = lb_split((lb_until_close(lb_after(after, "("), "(", ")", 1, Nil)).inner, ",", 0, Nil, Nil) in
+    let cols = lb_sql_cols(items, Nil) in
+    let pk = lb_sql_pk(cols, lb_sql_table_pk(items)) in
+    let given = lb_sql_given(cols, pk, Nil) in
+    let args = lb_sql_args(given, 0, Nil) in
+    let gn = lb_sql_qs(lb_sql_col_names(given, Nil), Nil) in
+    let qt = lb_sql_q(tname) in
+    let qk = lb_sql_q(pk.n) in
+    let p = lb_fn_name("", lb_lower(tname, 0, "")) in
+    let sel = lb_sql_sel(cols, Nil) in
+    let key = (if pk.k == "i" or pk.k == "r" then "str(key)" else "key") in
+    if lb_nth(low, 0) != "create" or lb_nth(low, 1) != "table" or tname == "" or lb_len(cols, 0) == 0 or lb_has(st.names, p) then
+        st
+    else
+        {out: Cons("## table " + tname + " (" + lb_sep(lb_sql_col_names(cols, Nil), ", ", Nil) + ")" + (if pk.n == "" then "" else ", key " + pk.n) + lb_nl() + "fn " + p + "_ddl() = " + lb_lit(lb_sep(s, " ", Nil)) + lb_nl() + "fn " + p + "_columns() = [" + lb_sep(lb_sql_quoted(lb_sql_col_names(cols, Nil), Nil), ", ", Nil) + "]" + lb_nl() + "fn " + p + "_create(db) = sqlite_exec(db, " + p + "_ddl())" + lb_nl() + "fn " + p + "_insert(" + lb_sep(Cons("db", args), ", ", Nil) + ") = " + lb_sql_guards(given, args, mp, "{{ok: 0, id: 0, err: \"@C@\"}}", Nil) + "let q = sqlite_query(db, " + lb_lit("insert into " + qt + "(" + lb_sep(gn, ", ", Nil) + ") values(" + lb_sql_marks(lb_len(gn, 0), 1, Nil) + ")") + ", [" + lb_sep(lb_sql_vals(given, args, Nil), ", ", Nil) + "]) in {{ok: q.ok, id: (if q.ok == 1 then sqlite_last_id(db) else 0), err: q.err}}" + lb_nl() + "fn " + p + "_all(db) = sqlite_query(db, " + lb_lit("select " + sel + " from " + qt) + ", Nil)" + lb_nl() + "fn " + p + "_where(db, condition, params) = sqlite_query(db, " + lb_lit("select " + sel + " from " + qt + " where ") + " + condition, params)" + lb_nl() + "fn " + p + "_count(db) = toint(" + mp + "_first(" + mp + "_first_row((sqlite_query(db, " + lb_lit("select count(*) from " + qt) + ", Nil)).rows)))" + lb_nl() + (if pk.n == "" then "" else "fn " + p + "_get(db, key) = sqlite_query(db, " + lb_lit("select " + sel + " from " + qt + " where " + qk + " = ?1") + ", [" + key + "])" + lb_nl() + "fn " + p + "_update(" + lb_sep(Cons("db", Cons("key", args)), ", ", Nil) + ") = " + lb_sql_guards(given, args, mp, "{{ok: 0, cols: Nil, rows: Nil, err: \"@C@\"}}", Nil) + "sqlite_query(db, " + lb_lit("update " + qt + " set " + lb_sql_sets(gn, 2, Nil) + " where " + qk + " = ?1") + ", [" + lb_sep(Cons(key, lb_sql_vals(given, args, Nil)), ", ", Nil) + "])" + lb_nl() + "fn " + p + "_delete(db, key) = sqlite_query(db, " + lb_lit("delete from " + qt + " where " + qk + " = ?1") + ", [" + key + "])" + lb_nl()), st.out), names: Cons(p, st.names), n: st.n + 1, skipped: st.skipped}
+fn lb_sql_quoted(names, acc) = match names
+    Nil        => lb_rev(acc, Nil)
+    Cons(n, t) => lb_sql_quoted(t, Cons(lb_lit(n), acc))
+fn lb_sql_walk(stmts, st, mp) = match stmts
+    Nil        => st
+    Cons(s, t) => lb_sql_walk(t, lb_sql_table(s, st, mp), mp)
+fn lbind_sql_as(p, path, text) =
+    let head = "## " + p + " -- generated by `lume adapt sql " + lb_base(path, count(path) - 1) + "`: one group of functions per table, over the system's SQLite (use std/sqlite)." + lb_nl() + "##     let o = sqlite_open(door, path)      door: cabi_door() (use std/cabi) or chameleon_door() (use lchameleon)" + lb_nl() + "## TABLE_create(db), TABLE_insert(db, columns...) -> ok, id, err; TABLE_all(db), TABLE_where(db, condition, params)," + lb_nl() + "## TABLE_get(db, key) -> ok, cols, rows, err; TABLE_update(db, key, columns...), TABLE_delete(db, key), TABLE_count(db)." + lb_nl() + "## An integer or real column takes a number, any other a text. A decimal(p, s) column takes a number written in full" + lb_nl() + "## (\"12.50\", 12): one with more than s decimal places, more than p digits or more than 15 digits in all (what SQLite" + lb_nl() + "## keeps exactly) is refused, never rounded, and the column is read back with exactly s decimal places. Every value is bound (?1 ?2 ...), never pasted into the" + lb_nl() + "## statement." + lb_nl() + "use sqlite" + lb_nl() + "fn " + p + "_digits(s, i) = if i < count(s) and ord_at(s, i) >= 48 and ord_at(s, i) <= 57 then " + p + "_digits(s, i + 1) else i" + lb_nl() + "## a decimal(p, s) written in full: an optional -, at most p - s digits, at most s digits after the point, at most" + lb_nl() + "## 15 digits in all (what an SQLite numeric column keeps exactly)" + lb_nl() + "fn " + p + "_dec_ok(v, p, s) = let t = str(v) in let a = (if count(t) > 0 and ord_at(t, 0) == 45 then 1 else 0) in let b = " + p + "_digits(t, a) in let c = (if b < count(t) and ord_at(t, b) == 46 then " + p + "_digits(t, b + 1) else b) in b > a and c == count(t) and b - a <= p - s and (c == b or (c > b + 1 and c - b - 1 <= s)) and (b - a) + (if c > b then c - b - 1 else 0) <= 15" + lb_nl() + "fn " + p + "_first(xs) = match xs" + lb_nl() + "    Nil        => " + lb_lit("0") + lb_nl() + "    Cons(h, t) => h" + lb_nl() + "fn " + p + "_first_row(xs) = match xs" + lb_nl() + "    Nil        => Nil" + lb_nl() + "    Cons(h, t) => h" + lb_nl() in
+    let st = lb_sql_walk(lb_split(lb_tok(text, 0, "sql", Nil), ";", 0, Nil, Nil), {out: Cons(head, Nil), names: Nil, n: 0, skipped: 0}, p) in
+    lb_out(st.out, st.n, st.skipped)
+fn test_typescript_and_javascript() = let r = lbind_js_as("tool", "lib/tool.d.ts", "export declare function add(a: number, b: number): number;\nexport function greet(name: string, loud?: boolean): string;\nexport declare function send<T>(items: T[], opts: {{ retries: number }}): Promise<void>;\nexport function all(...xs: number[]): number;\nexport async function load(path: string): Promise<string>;\nfunction hidden(a: number): number;\n") in let j = lbind_js_as("old", "old.js", "exports.sum = function (a, b) {{ return a + b; }};\nmodule.exports.twice = (x) => x * 2;\nfunction local(a) {{ return a; }}\n") in r.count == 4 and r.skipped == 1 and lb_t_has(r, "use lchameleon\n") and lb_t_has(r, "fn tool_add(target, a, b) = chameleon_call(\"node\", target, \"add\", \"[\" + str(a) + \", \" + str(b) + \"]\", 60000)\n") and lb_t_has(r, "fn tool_greet(target, name, loud) = chameleon_call(\"node\", target, \"greet\", \"[\" + tool_json_text(name) + \", \" + (if loud then \"true\" else \"false\") + \"]\", 60000)\n") and lb_t_has(r, "fn tool_send(target, items, opts) = chameleon_call(\"node\", target, \"send\", \"[\" + items + \", \" + opts + \"]\", 60000)\n") and lb_t_has(r, "fn tool_load(target, path) =") and lb_t_has(r, "## skipped: all") and not lb_t_has(r, "hidden") and j.count == 2 and lb_t_has(j, "fn old_sum(target, a, b) = chameleon_call(\"node\", target, \"sum\", \"[\" + a + \", \" + b + \"]\", 60000)\n") and lb_t_has(j, "fn old_twice(target, x) =") and not lb_t_has(j, "local") and (lbind_js_as("m", "m.ts", "export function f(): void {{}}\n")).count == 1 and lb_t_has(lbind_js_as("m", "m.ts", "export function f(): void {{}}\n"), "chameleon_call(\"typescript\", target, \"f\", \"[]\", 60000)")
+fn test_dotnet_static_methods() = let r = lbind_dotnet_as("calc", "Calc.cs", "using System;\nnamespace Acme.Tools\n{{\n    public static class Calc\n    {{\n        public const int Limit = 3;\n        public static int Add(int a, int b) {{ return a + b; }}\n        public static string Greet(string name, bool loud = false) => name;\n        public static double Mean(double[] xs) {{ return 0; }}\n        public static bool TryParse(string s, out int v) {{ v = 0; return true; }}\n        public int Instance() {{ return 1; }}\n        private static int Hidden(int a) {{ return a; }}\n        public static int Add(int a) {{ return a; }}\n    }}\n}}\n") in r.count == 4 and r.skipped == 1 and lb_t_has(r, "fn calc_target(file) = file + \"::Acme.Tools.Calc\"\n") and lb_t_has(r, "fn calc_Add(target, a, b) = chameleon_call(\"dotnet\", target, \"Add\", \"[\" + str(a) + \", \" + str(b) + \"]\", 60000)\n") and lb_t_has(r, "fn calc_Greet(target, name, loud) = chameleon_call(\"dotnet\", target, \"Greet\", \"[\" + calc_json_text(name) + \", \" + (if loud then \"true\" else \"false\") + \"]\", 60000)\n") and lb_t_has(r, "fn calc_Mean(target, xs) = chameleon_call(\"dotnet\", target, \"Mean\", \"[\" + xs + \"]\", 60000)\n") and lb_t_has(r, "fn calc_Add_1(target, a) =") and lb_t_has(r, "## skipped: TryParse") and not lb_t_has(r, "Instance") and not lb_t_has(r, "Hidden") and not lb_t_has(r, "Limit")
+fn test_sql_tables() = let r = lbind_sql_as("shop", "db/shop.sql", "-- the shop\ncreate table person(\n  id integer primary key,\n  name text not null,\n  balance decimal(12, 2) default 0,\n  score real\n);\nCREATE TABLE IF NOT EXISTS \"order\" (code varchar(20), person_id int references person(id), total numeric(10,3), primary key (code));\ncreate index ix on person(name);\ncreate table log(line text);\n") in r.count == 3 and lb_t_has(r, "use sqlite\n") and lb_t_has(r, "fn person_ddl() = \"create table person ( id integer primary key , name text not null , balance decimal ( 12 , 2 ) default 0 , score real )\"\n") and lb_t_has(r, "fn person_columns() = [\"id\", \"name\", \"balance\", \"score\"]\n") and lb_t_has(r, "fn person_insert(db, name, balance, score) = if not shop_dec_ok(balance, 12, 2) then {{ok: 0, id: 0, err: \"balance is not a decimal(12, 2)\"}} else let q = sqlite_query(db, \"insert into \\\"person\\\"(\\\"name\\\", \\\"balance\\\", \\\"score\\\") values(?1, ?2, ?3)\", [name, str(balance), str(score)]) in {{ok: q.ok, id: (if q.ok == 1 then sqlite_last_id(db) else 0), err: q.err}}\n") and lb_t_has(r, "fn person_all(db) = sqlite_query(db, \"select \\\"id\\\", \\\"name\\\", case typeof(\\\"balance\\\") when 'text' then \\\"balance\\\" else printf('%.2f', \\\"balance\\\") end, \\\"score\\\" from \\\"person\\\"\", Nil)\n") and lb_t_has(r, "fn person_get(db, key) = sqlite_query(db, \"select \\\"id\\\", \\\"name\\\", case typeof(\\\"balance\\\") when 'text' then \\\"balance\\\" else printf('%.2f', \\\"balance\\\") end, \\\"score\\\" from \\\"person\\\" where \\\"id\\\" = ?1\", [str(key)])\n") and lb_t_has(r, "fn person_update(db, key, name, balance, score) = if not shop_dec_ok(balance, 12, 2) then {{ok: 0, cols: Nil, rows: Nil, err: \"balance is not a decimal(12, 2)\"}} else sqlite_query(db, \"update \\\"person\\\" set \\\"name\\\" = ?2, \\\"balance\\\" = ?3, \\\"score\\\" = ?4 where \\\"id\\\" = ?1\", [str(key), name, str(balance), str(score)])\n") and lb_t_has(r, "fn person_delete(db, key) =") and lb_t_has(r, "fn order_insert(db, code, person_id, total) = if not shop_dec_ok(total, 10, 3) then {{ok: 0, id: 0, err: \"total is not a decimal(10, 3)\"}} else let q = sqlite_query(db, \"insert into \\\"order\\\"(\\\"code\\\", \\\"person_id\\\", \\\"total\\\") values(?1, ?2, ?3)\", [code, str(person_id), str(total)])") and lb_t_has(r, "fn shop_dec_ok(v, p, s) =") and lb_t_has(r, "fn order_get(db, key) = sqlite_query(db, \"select \\\"code\\\", \\\"person_id\\\", case typeof(\\\"total\\\") when 'text' then \\\"total\\\" else printf('%.3f', \\\"total\\\") end from \\\"order\\\" where \\\"code\\\" = ?1\", [key])\n") and lb_t_has(r, "fn log_insert(db, line) =") and not lb_t_has(r, "fn log_get") and not lb_t_has(r, "fn ix_")
+
+## ---------------------------------------------------------------------------------------------------- OpenAPI
+## the helpers every generated client carries (@P@ is the module prefix)
+fn lb_subst(s, w, to, i, start, acc) = if i + count(w) > count(s) then acc + slice(s, start, count(s)) else if slice(s, i, i + count(w)) == w then lb_subst(s, w, to, i + count(w), i + count(w), acc + slice(s, start, i) + to) else lb_subst(s, w, to, i + 1, start, acc)
+fn lb_oa_helpers(p) = lb_subst("## the policy of every call: 30 s for each step, an answer of at most 64 MiB, https on every hop (plain http only to" + lb_nl() + "## this machine: 127.0.0.1, ::1, localhost)" + lb_nl() + "fn @P@_policy() = http_policy(30000, 67108864, \"https+loopback\")" + lb_nl() + "fn @P@_hex(n) = at(\"0123456789ABCDEF\", n)" + lb_nl() + "fn @P@_enc_go(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in @P@_enc_go(s, i + 1, acc + (if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or c == 95 or c == 126 then chr(c) else \"%\" + @P@_hex(c / 16) + @P@_hex(c % 16)))" + lb_nl() + "## a value as it goes in an address: every byte but letters, digits, - . _ ~ is percent-encoded" + lb_nl() + "fn @P@_enc(v) = @P@_enc_go(str(v), 0, \"\")" + lb_nl() + "fn @P@_pairs(ps, acc) = match ps" + lb_nl() + "    Nil        => acc" + lb_nl() + "    Cons(h, t) => @P@_pairs(t, if h.v == \"\" then acc else acc + (if acc == \"\" then \"\" else \"&\") + @P@_enc(h.k) + \"=\" + @P@_enc(h.v))" + lb_nl() + "## ?a=1&b=2 from the pairs whose value is not empty" + lb_nl() + "fn @P@_query(ps) = let q = @P@_pairs(ps, \"\") in if q == \"\" then \"\" else \"?\" + q" + lb_nl() + "fn @P@_heads(hs, acc) = match hs" + lb_nl() + "    Nil        => acc" + lb_nl() + "    Cons(h, t) => @P@_heads(t, if h.v == \"\" then acc else Cons(h, acc))" + lb_nl() + "fn @P@_send(method, url, headers, content_type, body) = let r = http_request_policy(method, url, @P@_heads(if content_type == \"\" then headers else Cons({{k: \"Content-Type\", v: content_type}}, headers), Nil), body, @P@_policy()) in {{ok: (if r.ok == 1 and r.status >= 200 and r.status < 300 then 1 else 0), status: r.status, body: r.body, headers: r.headers, err: (if r.ok != 1 then r.err else if r.status >= 200 and r.status < 300 then \"\" else \"HTTP \" + str(r.status))}}" + lb_nl(), "@P@", p, 0, 0, "")
+## the description: JSON when it starts with a brace, else YAML
+fn lb_oa_read(text) = let st = (if count(text) >= 3 and ord_at(text, 0) == 239 and ord_at(text, 1) == 187 and ord_at(text, 2) == 191 then 3 else 0) in let i = lb_ltrim(text, st) in if i < count(text) and ord_at(text, i) == 123 then (let r = json_parse(text) in {ok: r.ok, value: r.value, err: r.err}) else yaml_parse(text)
+## a `$ref` to a place in the same document is followed
+fn lb_oa_deref(doc, v) = let ref = json_str(json_get(v, "$ref")) in if count(ref) > 1 and ord_at(ref, 0) == 35 then json_pointer(doc, slice(ref, 1, count(ref))) else v
+fn lb_oa_text(v) = if json_kind(v) == "str" then json_str(v) else if json_kind(v) == "num" or json_kind(v) == "bool" then json_write(v) else ""
+## the variables of a server address take their defaults
+fn lb_oa_vars(url, vars, i, start, acc) = if i >= count(url) then acc + slice(url, start, count(url)) else if ord_at(url, i) != 123 then lb_oa_vars(url, vars, i + 1, start, acc) else let e = lb_find(url, chr(125), i) in if e < 0 then acc + slice(url, start, count(url)) else lb_oa_vars(url, vars, e + 1, e + 1, acc + slice(url, start, i) + lb_oa_text(json_get(json_get(vars, slice(url, i + 1, e)), "default")))
+fn lb_oa_has_str(arr, w, i) = if i >= json_len(arr) then false else if json_str(json_at(arr, i)) == w then true else lb_oa_has_str(arr, w, i + 1)
+## OpenAPI 3: the first server; Swagger 2: scheme (https when offered), host and basePath
+fn lb_oa_server(doc) = let raw = (if json_has(doc, "swagger") then (let host = json_str(json_get(doc, "host")) in let sch = json_get(doc, "schemes") in if host == "" then "" else (if json_len(sch) == 0 or lb_oa_has_str(sch, "https", 0) then "https" else json_str(json_at(sch, 0))) + "://" + host + json_str(json_get(doc, "basePath"))) else (let s0 = json_at(json_get(doc, "servers"), 0) in lb_oa_vars(json_str(json_get(s0, "url")), json_get(s0, "variables"), 0, 0, ""))) in if lb_ends(raw, "/") then slice(raw, 0, count(raw) - 1) else raw
+## the parameters of a list: {n: "", name, w: where it goes}
+fn lb_oa_plist(doc, arr, i, acc) = if i >= json_len(arr) then lb_rev(acc, Nil) else let q = lb_oa_deref(doc, json_at(arr, i)) in lb_oa_plist(doc, arr, i + 1, Cons({n: "", name: json_str(json_get(q, "name")), w: json_str(json_get(q, "in"))}, acc))
+fn lb_oa_pfind(ps, name, w) = match ps
+    Nil        => false
+    Cons(h, t) => if h.name == name and h.w == w then true else lb_oa_pfind(t, name, w)
+## the operation's parameters, then those of the path it does not replace
+fn lb_oa_merge(path_ps, op_ps, acc) = match path_ps
+    Nil        => lb_oa_cat(op_ps, lb_rev(acc, Nil))
+    Cons(h, t) => lb_oa_merge(t, op_ps, if lb_oa_pfind(op_ps, h.name, h.w) then acc else Cons(h, acc))
+fn lb_oa_cat(xs, ys) = lb_rev(lb_rev(xs, Nil), ys)
+fn lb_oa_of(ps, w, acc) = match ps
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => lb_oa_of(t, w, if h.w == w then Cons(h, acc) else acc)
+## the {names} of a path template, in order
+fn lb_oa_tvars(path, i, acc) = if i >= count(path) then lb_rev(acc, Nil) else if ord_at(path, i) != 123 then lb_oa_tvars(path, i + 1, acc) else let e = lb_find(path, chr(125), i) in if e < 0 then lb_rev(acc, Nil) else lb_oa_tvars(path, e + 1, Cons({n: "", name: slice(path, i + 1, e), w: "path"}, acc))
+## a Lume name for each: the wire name when it can be one, never one already taken
+fn lb_oa_args(items, i, acc) = match items
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => let n0 = lb_arg_name(lb_lower_first(h.name), i) in lb_oa_args(t, i + 1, Cons({n: (if lb_names_has(acc, n0) then "a" + str(i) else n0), name: h.name, w: h.w}, acc))
+fn lb_oa_named(args, acc) = match args
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => lb_oa_named(t, if h.name == "" then acc else Cons(h, acc))
+fn lb_oa_arg_of(args, name, w) = match args
+    Nil        => "\"\""
+    Cons(h, t) => if h.name == name and h.w == w then h.n else lb_oa_arg_of(t, name, w)
+## base + "/pets/" + P_enc(petId) + "/photos"
+fn lb_oa_pexpr(p, path, i, start, args, acc) = if i >= count(path) then lb_sep(lb_rev(if start < count(path) then Cons(lb_lit(slice(path, start, count(path))), acc) else acc, Nil), " + ", Nil) else if ord_at(path, i) != 123 then lb_oa_pexpr(p, path, i + 1, start, args, acc) else let e = lb_find(path, chr(125), i) in if e < 0 then lb_oa_pexpr(p, path, count(path), start, args, acc) else lb_oa_pexpr(p, path, e + 1, e + 1, args, Cons(p + "_enc(" + lb_oa_arg_of(args, slice(path, i + 1, e), "path") + ")", if i > start then Cons(lb_lit(slice(path, start, i)), acc) else acc))
+fn lb_oa_kv(args, w, acc) = match args
+    Nil        => lb_rev(acc, Nil)
+    Cons(h, t) => lb_oa_kv(t, w, if h.w == w then Cons("{{k: " + lb_lit(h.name) + ", v: str(" + h.n + ")}}", acc) else acc)
+fn lb_oa_hexpr(kvs, inner) = match kvs
+    Nil        => inner
+    Cons(h, t) => lb_oa_hexpr(t, "Cons(" + h + ", " + inner + ")")
+fn lb_oa_first_key(v) = match json_keys(v)
+    Nil        => ""
+    Cons(h, t) => h
+fn lb_oa_any(ps, w) = match ps
+    Nil        => false
+    Cons(h, t) => if h.w == w then true else lb_oa_any(t, w)
+fn lb_oa_path_name(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in lb_oa_path_name(s, i + 1, if lb_is_id(c) then acc + chr(c) else if acc == "" or lb_ends(acc, "_") then acc else acc + "_")
+fn lb_oa_pname(s) = let r = lb_oa_path_name(s, 0, "") in if lb_ends(r, "_") then slice(r, 0, count(r) - 1) else r
+fn lb_oa_consumes(doc, op) = let a = json_get(op, "consumes") in let b = json_get(doc, "consumes") in if json_len(a) > 0 then json_str(json_at(a, 0)) else if json_len(b) > 0 then json_str(json_at(b, 0)) else "application/json"
+fn lb_oa_op(doc, p, path, method, item, st) =
+    let op = json_get(item, method) in
+    let ps = lb_oa_merge(lb_oa_plist(doc, json_get(item, "parameters"), 0, Nil), lb_oa_plist(doc, json_get(op, "parameters"), 0, Nil), Nil) in
+    let order = lb_oa_cat(lb_oa_tvars(path, 0, Nil), lb_oa_cat(lb_oa_of(ps, "query", Nil), lb_oa_cat(lb_oa_of(ps, "header", Nil), lb_oa_of(ps, "formData", Nil)))) in
+    let args = lb_oa_named(lb_oa_args(order, 0, [{n: "body", name: "", w: ""}, {n: "headers", name: "", w: ""}, {n: "base", name: "", w: ""}]), Nil) in
+    let rb = lb_oa_deref(doc, json_get(op, "requestBody")) in
+    let form = lb_oa_any(ps, "formData") in
+    let has_body = json_kind(rb) == "obj" or lb_oa_any(ps, "body") in
+    let ct = (if json_kind(rb) == "obj" then lb_oa_first_key(json_get(rb, "content")) else if form then (if lb_oa_has_str(json_get(op, "consumes"), "multipart/form-data", 0) then "multipart/form-data" else "application/x-www-form-urlencoded") else if has_body then lb_oa_consumes(doc, op) else "") in
+    let oid = json_str(json_get(op, "operationId")) in
+    let base_name = lb_fn_name(p, if oid != "" then oid else lb_oa_pname(method + "_" + path)) in
+    let lname = lb_uniq(st.names, base_name, lb_len(args, 0), 0) in
+    let query = lb_oa_kv(args, "query", Nil) in
+    let url = "base + " + lb_oa_pexpr(p, path, 0, 0, args, Nil) + (if lb_len(query, 0) == 0 then "" else " + " + p + "_query([" + lb_sep(query, ", ", Nil) + "])") in
+    let body = (if form then p + "_pairs([" + lb_sep(lb_oa_kv(args, "formData", Nil), ", ", Nil) + "], \"\")" else if has_body then "body" else "\"\"") in
+    let sum = lb_flat(json_str(json_get(op, "summary")), 0, 0, "") in
+    if lb_find(ct, "multipart/", 0) == 0 then
+        {out: Cons("## skipped: " + lb_upper(method, 0, "") + " " + path + " -- a multipart body: build it and call " + p + "_send" + lb_nl(), st.out), names: st.names, n: st.n, skipped: st.skipped + 1}
+    else
+        {out: Cons("## " + lb_upper(method, 0, "") + " " + path + (if sum == "" then "" else " -- " + sum) + (if lb_oa_any(ps, "cookie") then " (its cookie parameters go in headers)" else "") + lb_nl() + "fn " + lname + "(" + lb_sep(Cons("base", Cons("headers", lb_oa_cat(lb_ps_names(args, Nil), if has_body and not form then Cons("body", Nil) else Nil))), ", ", Nil) + ") = " + p + "_send(" + lb_lit(lb_upper(method, 0, "")) + ", " + url + ", " + lb_oa_hexpr(lb_oa_kv(args, "header", Nil), "headers") + ", " + lb_lit(ct) + ", " + body + ")" + lb_nl(), st.out), names: Cons(lname, st.names), n: st.n + 1, skipped: st.skipped}
+fn lb_upper(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in lb_upper(s, i + 1, acc + (if c >= 97 and c <= 122 then chr(c - 32) else chr(c)))
+fn lb_oa_methods(doc, p, path, item, ms, st) = match ms
+    Nil        => st
+    Cons(m, t) => lb_oa_methods(doc, p, path, item, t, if json_kind(json_get(item, m)) == "obj" then lb_oa_op(doc, p, path, m, item, st) else st)
+fn lb_oa_paths(doc, p, paths, keys, st) = match keys
+    Nil        => st
+    Cons(k, t) => lb_oa_paths(doc, p, paths, t, lb_oa_methods(doc, p, k, lb_oa_deref(doc, json_get(paths, k)), ["get", "put", "post", "delete", "options", "head", "patch", "trace"], st))
+fn lbind_openapi_as(p, path, text) =
+    let d = lb_oa_read(text) in
+    let doc = d.value in
+    let paths = json_get(doc, "paths") in
+    let title = lb_flat(json_str(json_get(json_get(doc, "info"), "title")), 0, 0, "") in
+    let head = "## " + p + " -- generated by `lume adapt openapi " + lb_base(path, count(path) - 1) + "`: a client of " + (if title == "" then "the API" else title) + " (use std/http)." + lb_nl() + "## Every function takes base (the server address: " + p + "_server(), or your own) and headers (a list of {{k, v}}:" + lb_nl() + "## the credentials, Nil for none), then its path, query, header and form parameters (a text or a number; an empty" + lb_nl() + "## text leaves a query, header or form parameter out) and body when the operation has one (the text to send)." + lb_nl() + "## The answer: ok (1 for a 2xx status), status, body (the text; read JSON with json_parse of std/json), headers, err." + lb_nl() + "## Path and query values are percent-encoded; nothing is sent in clear outside this machine." + lb_nl() + "use http" + lb_nl() + "fn " + p + "_server() = " + lb_lit(lb_oa_server(doc)) + lb_nl() + lb_oa_helpers(p) in
+    if not d.ok then
+        lb_bad(path + ": " + d.err)
+    else if json_kind(paths) != "obj" then
+        lb_bad(path + ": no `paths` object: not an OpenAPI or Swagger description")
+    else
+        let st = lb_oa_paths(doc, p, paths, json_keys(paths), {out: Cons(head, Nil), names: [p + "_server", p + "_policy", p + "_hex", p + "_enc_go", p + "_enc", p + "_pairs", p + "_query", p + "_heads", p + "_send"], n: 0, skipped: 0}) in
+        lb_out(st.out, st.n, st.skipped)
+
+## ----------------------------------------------------------------------------------------------- one entry for all
+fn lbind_ecosystems() = ["c", "rust", "go", "python", "java", "js", "ts", "dotnet", "sql", "openapi"]
+## eco: one of lbind_ecosystems() (also cpp, javascript, typescript, node, csharp, cs, swagger); path: the file the
+## text came from (its name gives the module prefix; for C its folder gives the included headers)
+fn lbind_generate(eco, path, text) =
+    let p = lb_prefix(path) in
+    if eco == "c" or eco == "cpp" then lbind_c_as(p, path, text, lbind_c_context(path, text))
+    else if eco == "rust" then lbind_rust_as(p, path, text)
+    else if eco == "go" then lbind_go_as(p, path, text)
+    else if eco == "python" then lbind_python_as(p, path, text)
+    else if eco == "java" then lbind_java_as(p, path, text)
+    else if eco == "js" or eco == "ts" or eco == "javascript" or eco == "typescript" or eco == "node" then lbind_js_as(p, path, text)
+    else if eco == "dotnet" or eco == "csharp" or eco == "cs" then lbind_dotnet_as(p, path, text)
+    else if eco == "sql" then lbind_sql_as(p, path, text)
+    else if eco == "openapi" or eco == "swagger" then lbind_openapi_as(p, path, text)
+    else lb_bad("unknown ecosystem '" + eco + "' (one of: " + lb_sep(lbind_ecosystems(), ", ", Nil) + ")")
+fn lb_t_oa_yaml() = "openapi: 3.0.3\ninfo:\n  title: Pet Store\nservers:\n  - url: https://{{region}}.pets.example/v1/\n    variables:\n      region:\n        default: eu\npaths:\n  /pets:\n    get:\n      operationId: listPets\n      summary: List all pets\n      parameters:\n        - name: limit\n          in: query\n        - $ref: '#/components/parameters/Trace'\n    post:\n      operationId: createPet\n      requestBody:\n        content:\n          application/json: {{}}\n  /pets/{{petId}}/photos/{{n}}:\n    parameters:\n      - name: petId\n        in: path\n        required: true\n    get:\n      summary: One photo\n      parameters:\n        - name: n\n          in: path\n        - name: base\n          in: query\n    put:\n      operationId: upload\n      requestBody:\n        content:\n          multipart/form-data: {{}}\ncomponents:\n  parameters:\n    Trace:\n      name: X-Trace-Id\n      in: header\n"
+fn lb_t_oa_json() = "{{\"openapi\":\"3.0.3\",\"info\":{{\"title\":\"Pet Store\"}},\"servers\":[{{\"url\":\"https://{{region}}.pets.example/v1/\",\"variables\":{{\"region\":{{\"default\":\"eu\"}}}}}}],\"paths\":{{\"/pets\":{{\"get\":{{\"operationId\":\"listPets\",\"summary\":\"List all pets\",\"parameters\":[{{\"name\":\"limit\",\"in\":\"query\"}},{{\"$ref\":\"#/components/parameters/Trace\"}}]}},\"post\":{{\"operationId\":\"createPet\",\"requestBody\":{{\"content\":{{\"application/json\":{{}}}}}}}}}},\"/pets/{{petId}}/photos/{{n}}\":{{\"parameters\":[{{\"name\":\"petId\",\"in\":\"path\",\"required\":true}}],\"get\":{{\"summary\":\"One photo\",\"parameters\":[{{\"name\":\"n\",\"in\":\"path\"}},{{\"name\":\"base\",\"in\":\"query\"}}]}},\"put\":{{\"operationId\":\"upload\",\"requestBody\":{{\"content\":{{\"multipart/form-data\":{{}}}}}}}}}}}},\"components\":{{\"parameters\":{{\"Trace\":{{\"name\":\"X-Trace-Id\",\"in\":\"header\"}}}}}}}}"
+fn test_openapi_client() = let r = lbind_openapi_as("pets", "api/pets.yaml", lb_t_oa_yaml()) in let j = lbind_openapi_as("pets", "api/pets.yaml", lb_t_oa_json()) in r.count == 3 and r.skipped == 1 and r.module == j.module and lb_t_has(r, "use http\n") and lb_t_has(r, "fn pets_server() = \"https://eu.pets.example/v1\"\n") and lb_t_has(r, "fn pets_policy() = http_policy(30000, 67108864, \"https+loopback\")\n") and lb_t_has(r, "## GET /pets -- List all pets\nfn pets_listPets(base, headers, limit, x_Trace_Id) = pets_send(\"GET\", base + \"/pets\" + pets_query([{{k: \"limit\", v: str(limit)}}]), Cons({{k: \"X-Trace-Id\", v: str(x_Trace_Id)}}, headers), \"\", \"\")\n") and lb_t_has(r, "fn pets_createPet(base, headers, body) = pets_send(\"POST\", base + \"/pets\", headers, \"application/json\", body)\n") and lb_t_has(r, "## GET /pets/{{petId}}/photos/{{n}} -- One photo\nfn pets_get_pets_petId_photos_n(base, headers, petId, n, a2) = pets_send(\"GET\", base + \"/pets/\" + pets_enc(petId) + \"/photos/\" + pets_enc(n) + pets_query([{{k: \"base\", v: str(a2)}}]), headers, \"\", \"\")\n") and lb_t_has(r, "## skipped: PUT /pets/{{petId}}/photos/{{n}} -- a multipart body")
+fn test_swagger2_client() = let r = lbind_openapi_as("old", "old.json", "{{\"swagger\":\"2.0\",\"host\":\"api.old.example\",\"basePath\":\"/v2\",\"schemes\":[\"http\",\"https\"],\"paths\":{{\"/login\":{{\"post\":{{\"operationId\":\"login\",\"parameters\":[{{\"name\":\"user\",\"in\":\"formData\"}},{{\"name\":\"pass\",\"in\":\"formData\"}}]}}}},\"/items\":{{\"put\":{{\"operationId\":\"os_exit\",\"consumes\":[\"application/xml\"],\"parameters\":[{{\"name\":\"payload\",\"in\":\"body\"}}]}}}}}}}}") in r.count == 2 and lb_t_has(r, "fn old_server() = \"https://api.old.example/v2\"\n") and lb_t_has(r, "fn old_login(base, headers, user, pass) = old_send(\"POST\", base + \"/login\", headers, \"application/x-www-form-urlencoded\", old_pairs([{{k: \"user\", v: str(user)}}, {{k: \"pass\", v: str(pass)}}], \"\"))\n") and lb_t_has(r, "fn old_os_exit(base, headers, body) = old_send(\"PUT\", base + \"/items\", headers, \"application/xml\", body)\n") and (lbind_openapi_as("x", "x.yaml", "a: 1\n")).ok == 0 and (lbind_openapi_as("x", "x.yaml", "a: [1\n")).err == "x.yaml: line 1: a [ list does not end"
+fn test_one_entry_for_all() = (lbind_generate("rust", "m.rs", "pub extern \"C\" fn f(a: i32) -> i32 {{ a }}")).count == 1 and (lbind_generate("go", "m.go", "//export F\nfunc F(a C.int) C.int {{ return a }}")).count == 1 and (lbind_generate("python", "m.py", "def f(a: int) -> int:\n    return a\n")).count == 1 and (lbind_generate("java", "M.java", "public class M {{ public static int f(int a) {{ return a; }} }}")).count == 1 and (lbind_generate("ts", "m.ts", "export function f(a: number): number {{ return a }}")).count == 1 and (lbind_generate("dotnet", "M.cs", "public static class M {{ public static int F(int a) {{ return a; }} }}")).count == 1 and (lbind_generate("sql", "m.sql", "create table t(id integer primary key, v text);")).count == 1 and (lbind_generate("openapi", "m.json", "{{\"paths\":{{\"/a\":{{\"get\":{{}}}}}}}}")).count == 1 and (lbind_generate("c", "nowhere/m.h", "int f(int a);")).count == 1 and (lbind_generate("cobol", "m.cob", "")).ok == 0

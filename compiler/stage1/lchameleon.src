@@ -175,7 +175,9 @@ fn chameleon_c_open_pinned(path, sha256_hex) =
 ## at an address (at most max bytes), and a result as a signed 32-bit int
 fn chameleon_c_cstr(s) = ws_cz(s)
 fn cham_cstr_len(b, i, n) = if i >= n or buf_get(b, i) == 0 then i else cham_cstr_len(b, i + 1, n)
-fn chameleon_c_str_at(addr, max) = if addr == 0 or max <= 0 or os_platform() != "windows" then "" else let b = ws_copyx(addr, max) in buf_to_str(b, 0, cham_cstr_len(b, 0, max))
+## the text is measured first (lstrlenA stops at the NUL and answers 0 for memory that cannot be read), then only its
+## bytes are copied: nothing past the text is touched, however large max is
+fn chameleon_c_str_at(addr, max) = if addr == 0 or max <= 0 or os_platform() != "windows" then "" else let len = ws_call("kernel32.dll", "lstrlenA", ws_l1(addr)) in let n = (if len > max then max else len) in if n <= 0 then "" else let b = ws_copyx(addr, n) in buf_to_str(b, 0, cham_cstr_len(b, 0, n))
 fn chameleon_c_int32(v) = let u = bit_and(v, 4294967295) in if u >= 2147483648 then u - 4294967296 else u
 ## the name buffer is bound and read again after the call: an unnamed temporary was collectable while ws_callq
 ## allocated its argument block, and GetProcAddress then saw an empty name and answered 0 (7 in 300000 lookups, 2026-12-11)
@@ -508,7 +510,9 @@ law pkg_mvcc_uncommitted_invisible_law(snap_ts: int, future_commit: int) =
 ##   chameleon_languages() -> str                the names below, separated by spaces
 ##   chameleon_runtime(lang) -> str              the runtime's or compiler's path, "" when it is not installed.
 ##                                               Run and call: "python", "node" / "javascript", "typescript" (Node 22.6+),
-##                                               "dotnet" (any .NET type, hosted by PowerShell), "java" (JDK 11+).
+##                                               "dotnet" (any .NET type, hosted by PowerShell; FILE::Type loads a C# source
+##                                               or an assembly first), "java" (JDK 11+). A Node module file may be named
+##                                               relative to the current folder.
 ##                                               Run only: "ruby", "php", "perl", "lua", "r", "julia", "go", and the
 ##                                               compiled "rust", "c", "cpp" (compiled, then run).
 ##                                               A native library of Rust, C, C++, Go or Zig (cdylib / DLL with a C ABI)
@@ -646,13 +650,70 @@ fn chameleon_run_pinned(lang, pin, source, stdin_text, timeout_ms) =
             let r = cham_run_in(sp, rt.path, source, stdin_text, timeout_ms) in
             let c = cham_unhold(rt.hold) in
             r
+## --- building a foreign library ------------------------------------------------------------------------------------------
+## chameleon_build(lang, source_file, out_file, timeout_ms) -> {ok, out, sha256, log, err}
+##   "rust"       rustc --crate-type cdylib -C panic=abort -O SOURCE -o OUT      a library with a C ABI (.dll / .so)
+##   "c", "cpp"   cc -shared -fPIC -O2 SOURCE -o OUT
+##   "go"         go build -buildmode=c-shared -o OUT SOURCE
+##   "java"       javac -d OUT SOURCE                                            OUT is the folder of the classes (made when its parent exists)
+## The compiler passes the rule of the isolated door: the system vouches for it, or it runs under contract with
+## chameleon_build_pinned(lang, chameleon_pin(path, sha256_hex), source_file, out_file, timeout_ms). sha256 is the hash
+## of the library that was built: open it with the door's open_pinned(out, sha256), and write that hash in the program
+## once the library is the one that ships. log: what the compiler printed.
+fn cham_javac() = let j = cham_java() in let c = cham_dir_of(j, count(j) - 1) + cham_sep() + "javac" + cham_exe() in if j != "" and fs_path_exists(c) == 1 then c else cham_which("javac")
+fn cham_build_lang(lang) = lang == "rust" or lang == "c" or lang == "cpp" or lang == "c++" or lang == "go" or lang == "java"
+## the compiler's path, "" when it is not installed or the language has no library build
+fn chameleon_compiler(lang) = if lang == "java" then cham_javac() else if cham_build_lang(lang) then chameleon_runtime(lang) else ""
+fn cham_build_args(lang, src, out) = if lang == "rust" then ["--crate-type", "cdylib", "-C", "panic=abort", "-O", src, "-o", out] else if lang == "go" then ["build", "-buildmode=c-shared", "-o", out, src] else if lang == "java" then ["-d", out, src] else ["-shared", "-fPIC", "-O2", src, "-o", out]
+fn cham_build_fail(err) = {ok: 0, out: "", sha256: "", log: "", err: err}
+fn cham_build_with(lang, compiler, source_file, out_file, timeout_ms) =
+    let d = cham_work() in
+    if d == "" then
+        cham_build_fail("cannot make a private working folder in " + cham_tmp_dir())
+    else
+        let inp = d + cham_sep() + "in.txt" in
+        let outp = d + cham_sep() + "out.txt" in
+        let errp = d + cham_sep() + "err.txt" in
+        let made = (if lang == "java" and fs_path_exists(out_file) != 1 then fs_mkdir(out_file) else 1) in
+        let r = (if fs_write_sync(inp, "") != 1 then cham_run_fail("cannot write the temporary files in " + d) else cham_exec(compiler, cham_build_args(lang, source_file, out_file), inp, outp, errp, timeout_ms)) in
+        let z = fs_remove(inp) + fs_remove(outp) + fs_remove(errp) + fs_rmdir(d) in
+        if r.ok != 1 then
+            {ok: 0, out: "", sha256: "", log: r.out + r.err, err: (if r.timed_out != 0 then r.err else "the " + lang + " compiler refused the source (see log)")}
+        else if fs_path_exists(out_file) != 1 then
+            {ok: 0, out: "", sha256: "", log: r.out + r.err, err: "the compiler made no " + out_file}
+        else
+            {ok: 1, out: out_file, sha256: (if lang == "java" then "" else fs_sha256_file(out_file)), log: r.out + r.err, err: ""}
+fn cham_build_check(lang, source_file, out_file, timeout_ms) = if not cham_build_lang(lang) then "no library build for " + lang + " (rust, c, cpp, go, java)" else if fs_path_exists(source_file) != 1 then "not found: " + source_file else if out_file == "" then "an output file is required" else if timeout_ms <= 0 or timeout_ms > 3600000 then "a time limit from 1 ms to 1 hour is required" else ""
+fn chameleon_build(lang, source_file, out_file, timeout_ms) =
+    let e = cham_build_check(lang, source_file, out_file, timeout_ms) in
+    let c = chameleon_compiler(lang) in
+    if e != "" then
+        cham_build_fail(e)
+    else if c == "" then
+        cham_build_fail("the " + lang + " compiler is not installed (not found on PATH)")
+    else if not chameleon_runtime_trusted(c) then
+        cham_build_fail("refused: " + c + (if os_platform() == "windows" then " has no valid Authenticode signature" else " is not a root-owned program in root-owned folders") + "; name it under contract: chameleon_build_pinned(lang, chameleon_pin(path, sha256_hex), source_file, out_file, timeout_ms)")
+    else
+        cham_build_with(lang, c, source_file, out_file, timeout_ms)
+fn chameleon_build_pinned(lang, pin, source_file, out_file, timeout_ms) =
+    let e = cham_build_check(lang, source_file, out_file, timeout_ms) in
+    if e != "" then
+        cham_build_fail(e)
+    else
+        let rt = cham_rt_pinned(pin) in
+        if rt.ok != 1 then
+            cham_build_fail(rt.err)
+        else
+            let r = cham_build_with(lang, rt.path, source_file, out_file, timeout_ms) in
+            let c = cham_unhold(rt.hold) in
+            r
 ## The bridges: read `target`, `function` and the JSON argument array from standard input (one per line, the array last),
 ## call, and answer "ok" + newline + the result as JSON, or "error" + newline + the message. Written with single quotes
 ## only, so they are plain Lume strings.
 fn cham_nl() = chr(10)
 fn cham_bridge_python() = "import sys, json, importlib" + cham_nl() + "try:" + cham_nl() + "    t, f, a = sys.stdin.read().split(chr(10), 2)" + cham_nl() + "    o = importlib.import_module(t.strip())" + cham_nl() + "    for p in f.strip().split('.'):" + cham_nl() + "        o = getattr(o, p)" + cham_nl() + "    v = o(*json.loads(a))" + cham_nl() + "    sys.stdout.write('ok' + chr(10) + json.dumps(v, default=str))" + cham_nl() + "except BaseException as e:" + cham_nl() + "    sys.stdout.write('error' + chr(10) + type(e).__name__ + ': ' + str(e))" + cham_nl()
 fn cham_bridge_node() = "let d = '';" + cham_nl() + "const fail = e => process.stdout.write('error' + String.fromCharCode(10) + String(e && e.message ? e.message : e));" + cham_nl() + "process.stdin.on('data', c => d += c).on('end', () => {{" + cham_nl() + "  try {{" + cham_nl() + "    const i = d.indexOf(String.fromCharCode(10)), j = d.indexOf(String.fromCharCode(10), i + 1);" + cham_nl() + "    const t = d.slice(0, i).trim(), f = d.slice(i + 1, j).trim(), a = JSON.parse(d.slice(j + 1));" + cham_nl() + "    let o = require(t.startsWith('.') ? require('path').resolve(t) : t), self = o;" + cham_nl() + "    for (const p of f.split('.')) {{ self = o; o = o[p]; }}" + cham_nl() + "    Promise.resolve(o.apply(self, a)).then(v => process.stdout.write('ok' + String.fromCharCode(10) + JSON.stringify(v === undefined ? null : v)), fail);" + cham_nl() + "  }} catch (e) {{ fail(e); }}" + cham_nl() + "}});" + cham_nl()
-fn cham_bridge_dotnet() = "$ErrorActionPreference = 'Stop'" + cham_nl() + "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false" + cham_nl() + "try {{" + cham_nl() + "  $d = [Console]::In.ReadToEnd()" + cham_nl() + "  $i = $d.IndexOf([char]10); $j = $d.IndexOf([char]10, $i + 1)" + cham_nl() + "  $t = [Type]($d.Substring(0, $i).Trim()); $f = $d.Substring($i + 1, $j - $i - 1).Trim()" + cham_nl() + "  $r = ConvertFrom-Json $d.Substring($j + 1); $a = @($r)" + cham_nl() + "  $v = $t::$f.Invoke($a)" + cham_nl() + "  [Console]::Out.Write('ok' + [char]10 + (ConvertTo-Json -InputObject $v -Compress -Depth 8))" + cham_nl() + "}} catch {{" + cham_nl() + "  [Console]::Out.Write('error' + [char]10 + $_.Exception.Message)" + cham_nl() + "}}" + cham_nl()
+fn cham_bridge_dotnet() = "$ErrorActionPreference = 'Stop'" + cham_nl() + "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false" + cham_nl() + "try {{" + cham_nl() + "  $d = [Console]::In.ReadToEnd()" + cham_nl() + "  $i = $d.IndexOf([char]10); $j = $d.IndexOf([char]10, $i + 1)" + cham_nl() + "  $n = $d.Substring(0, $i).Trim(); $k = $n.IndexOf('::')" + cham_nl() + "  if ($k -ge 0) {{ Add-Type -Path $n.Substring(0, $k); $n = $n.Substring($k + 2) }}" + cham_nl() + "  $t = [Type]$n; $f = $d.Substring($i + 1, $j - $i - 1).Trim()" + cham_nl() + "  $r = ConvertFrom-Json $d.Substring($j + 1); $a = @($r)" + cham_nl() + "  $v = $t::$f.Invoke($a)" + cham_nl() + "  [Console]::Out.Write('ok' + [char]10 + (ConvertTo-Json -InputObject $v -Compress -Depth 8))" + cham_nl() + "}} catch {{" + cham_nl() + "  [Console]::Out.Write('error' + [char]10 + $_.Exception.Message)" + cham_nl() + "}}" + cham_nl()
 fn cham_bt(s, i, acc) = if i >= count(s) then acc else cham_bt(s, i + 1, acc + (if ord_at(s, i) == 96 then chr(34) else at(s, i)))
 ## the Java bridge: a public static method of a class on the class path (CLASSPATH is honoured), chosen by name, argument
 ## count and argument types; arguments are numbers, strings, booleans and lists. A backquote stands for a double quote.
@@ -660,8 +721,9 @@ fn cham_bridge_java() = cham_bt("import java.lang.reflect.*;" + cham_nl() + "imp
 fn cham_bridge(lang) = if lang == "python" then cham_bridge_python() else if lang == "node" or lang == "javascript" or lang == "typescript" then cham_bridge_node() else if lang == "dotnet" then cham_bridge_dotnet() else if lang == "java" then cham_bridge_java() else ""
 ## TypeScript targets are loaded by the Node bridge with type stripping on
 fn cham_bridge_lang(lang) = if lang == "typescript" then "node_ts" else lang
-## names that may reach the foreign runtime: letters, digits, _ . and, for a package or file target, / @ - : and \
-fn cham_name_ok(s, i, path) = if i >= count(s) then count(s) > 0 and count(s) <= 512 else let c = ord_at(s, i) in if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 46 or (path and (c == 47 or c == 64 or c == 45 or c == 58 or c == 92)) then cham_name_ok(s, i + 1, path) else false
+## names that may reach the foreign runtime: letters, digits, _ . and, for a package or file target, / @ - : \ ~ ( ) +, a
+## space and the bytes of a non-ASCII name (the target travels on a line of its own, never on a command line)
+fn cham_name_ok(s, i, path) = if i >= count(s) then count(s) > 0 and count(s) <= 512 else let c = ord_at(s, i) in if (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 46 or (path and (c == 47 or c == 64 or c == 45 or c == 58 or c == 92 or c == 32 or c == 126 or c == 40 or c == 41 or c == 43 or c >= 128)) then cham_name_ok(s, i + 1, path) else false
 fn cham_call_fail(err) = {ok: 0, result: "", err: err}
 fn cham_line_end(s, i) = if i >= count(s) then i else if ord_at(s, i) == 10 then i else cham_line_end(s, i + 1)
 fn cham_strip_cr(s) = if count(s) > 0 and ord_at(s, count(s) - 1) == 13 then slice(s, 0, count(s) - 1) else s
@@ -678,8 +740,13 @@ fn cham_call_answer(lang, r) =
         cham_call_fail(body)
     else
         cham_call_fail(if r.err != "" then r.err else "the " + lang + " runtime answered nothing (status " + str(r.status) + ")")
-fn chameleon_call(lang, target, function, args_json, timeout_ms) = let e = cham_call_check(lang, target, function, args_json) in if e != "" then cham_call_fail(e) else cham_call_answer(lang, chameleon_run(cham_bridge_lang(lang), cham_bridge(lang), target + cham_nl() + function + cham_nl() + args_json, timeout_ms))
-fn chameleon_call_pinned(lang, pin, target, function, args_json, timeout_ms) = let e = cham_call_check(lang, target, function, args_json) in if e != "" then cham_call_fail(e) else cham_call_answer(lang, chameleon_run_pinned(cham_bridge_lang(lang), pin, cham_bridge(lang), target + cham_nl() + function + cham_nl() + args_json, timeout_ms))
+## A file target (Node: the module file; .NET: FILE::Type, a C# source or an assembly) written relative to the current
+## folder is made absolute: the foreign process runs in a private folder of its own.
+fn cham_sep2(s, i) = if i + 2 > count(s) then 0 - 1 else if ord_at(s, i) == 58 and ord_at(s, i + 1) == 58 then i else cham_sep2(s, i + 1)
+fn cham_is_abs(p) = count(p) > 0 and (ord_at(p, 0) == 47 or ord_at(p, 0) == 92 or (count(p) > 2 and ord_at(p, 1) == 58))
+fn cham_target(lang, target) = let k = cham_sep2(target, 0) in let file = (if k < 0 then target else slice(target, 0, k)) in if lang == "python" or lang == "java" or (lang == "dotnet" and k < 0) or cham_is_abs(file) or fs_path_exists(file) != 1 then target else fs_native_path(fs_current_dir() + "/" + file) + (if k < 0 then "" else slice(target, k, count(target)))
+fn chameleon_call(lang, target, function, args_json, timeout_ms) = let e = cham_call_check(lang, target, function, args_json) in if e != "" then cham_call_fail(e) else cham_call_answer(lang, chameleon_run(cham_bridge_lang(lang), cham_bridge(lang), cham_target(lang, target) + cham_nl() + function + cham_nl() + args_json, timeout_ms))
+fn chameleon_call_pinned(lang, pin, target, function, args_json, timeout_ms) = let e = cham_call_check(lang, target, function, args_json) in if e != "" then cham_call_fail(e) else cham_call_answer(lang, chameleon_run_pinned(cham_bridge_lang(lang), pin, cham_bridge(lang), cham_target(lang, target) + cham_nl() + function + cham_nl() + args_json, timeout_ms))
 
 ## ============================================================================
 ## 1m. WAVE 5: SOVEREIGN LUMEPUTER & LUMEPU WEIGHT-COMPILED RV32IM_ZBA + BIGNUM
@@ -1421,3 +1488,10 @@ fn test_wave11_translation_validation_soak_qualification_and_lockstep() = if ltv
 fn test_wave12_no_alloc_multiarch_concurrency_ct_cache_and_safetensors() = if ltv_ast_x86_bisimulation_verified(1, 1, 1, 1) == 1 and ltv_ast_x86_bisimulation_verified(1, 1, 0, 1) == 0 and soak_telemetry_hash_chain_intact(1, 1, 128) == 1 and soak_telemetry_hash_chain_intact(0, 1, 128) == 0 and do330_rtm_mcdc_qualification_ok(1, 0, 0) == 1 and do330_rtm_mcdc_qualification_ok(1, 1, 0) == 0 and lumeputer_2oo2d_lockstep_voter_commit(1, 1, 1, 777, 777) == 1 and lumeputer_2oo2d_lockstep_voter_commit(1, 1, 1, 777, 778) == 0 and no_alloc_zero_heap_wcet_ok(0, 256, 1024, 24, 64) == 1 and no_alloc_zero_heap_wcet_ok(1, 256, 1024, 24, 64) == 0 and multiarch_isa_word_encoding_ok(1, 7, 3) == 1 and multiarch_isa_word_encoding_ok(2, 4, 0) == 1 and multiarch_isa_word_encoding_ok(3, 4, 2) == 0 and linear_channel_zero_race_dag_ok(1, 0, 2, 5) == 1 and linear_channel_zero_race_dag_ok(1, 0, 5, 2) == 0 and constant_time_aead_tag_verify_ok(0, 0, 0) == 1 and constant_time_aead_tag_verify_ok(1, 0, 0) == 0 and incremental_proof_cache_hit_sound_ok(1, 1, 1, 1) == 1 and incremental_proof_cache_hit_sound_ok(1, 0, 1, 1) == 0 and safetensors_lumeputer_weight_equiv_ok(1, 1, 42, 42) == 1 and safetensors_lumeputer_weight_equiv_ok(1, 1, 42, 99) == 0 then 1 else 0
 
 print test_chameleon_c_cpp_abi_and_fail_closed_guard() + test_wave11_translation_validation_soak_qualification_and_lockstep() + test_wave12_no_alloc_multiarch_concurrency_ct_cache_and_safetensors() + test_chameleon_rust_ownership_and_unwind_guard() + test_chameleon_python_refcount_and_dlpack_tensor() + test_chameleon_js_wasm_go_java_dotnet_guards() + test_chameleon_sql_and_openapi_guards() + test_chameleon_ecosystem_detection_and_synthesis() + test_ote_singularity_boundary_omega_and_nyquist() + test_ote_dual_regime_and_9_normative_prescriptions() + test_ote_wave2_power_triangle_margin_cascade_zeta_and_retune() + test_ote_wave3_bayes_spc_cusum_cpm_and_kanon_pava() + test_wave4_tensor_fp_quire_interval_and_pkg_assimilator() + test_wave5_lumeputer_rv32im_and_lumepu_npu_in_weights_vm() + test_wave6_lumeputer_stack_octagon_prover_and_incremental_iface() + test_wave7_lumeputer_ecall_farkas_prover_and_ffi_callback_repair() + test_wave8_ssa_avx512_ffi_uring_nonlinear_prover_and_structural_evolver() + test_wave9_real_vex_simd_kernel_io_uring_ast_horner_and_c_header_parser() + test_wave10_differential_lasm_prover_fuzzer_mutation_and_ddc()
+## a C text that ends on the last byte of a page whose neighbour is not mapped: reading it must not touch the neighbour
+fn test_c_text_at_the_end_of_a_page() = if os_platform() != "windows" then true else let base = ws_callq("kernel32.dll", "VirtualAlloc", ws_l4(0, 8192, 12288, 4)) in let dec = ws_call("kernel32.dll", "VirtualFree", ws_l3(base + 4096, 4096, 16384)) in let src = buf_from_str("abc") in let cp = ws_callq("kernel32.dll", "RtlMoveMemory", ws_l3(base + 4092, buf_addr(src), 3)) in let s = chameleon_c_str_at(base + 4092, 1048576) in let short = chameleon_c_str_at(base + 4092, 2) in let gone = chameleon_c_str_at(base + 4096, 16) in let fr = ws_call("kernel32.dll", "VirtualFree", ws_l3(base, 0, 32768)) in base > 0 and dec != 0 and s == "abc" and short == "ab" and gone == "" and buf_len(src) == 3
+fn test_build_refusals() = (chameleon_build("cobol", "x.cob", "x.so", 1000)).ok == 0 and (chameleon_build("c", "no/such/file.c", "x.so", 1000)).err == "not found: no/such/file.c" and (chameleon_build("c", "compiler/stage1/lchameleon.src", "", 1000)).ok == 0 and (chameleon_build("c", "compiler/stage1/lchameleon.src", "x.so", 0)).ok == 0 and (chameleon_build_pinned("rust", chameleon_pin("relative/rustc", "00"), "compiler/stage1/lchameleon.src", "x.so", 1000)).ok == 0 and chameleon_compiler("python") == ""
+## a C library is built by the system's compiler: the answer carries the hash of what was built, a source that does not
+## compile answers the compiler's words
+fn cham_t_build_dir() = cham_tmp_dir() + cham_sep() + "lume_build_test_" + str(os_getpid())
+fn test_build_c_library_when_installed() = if chameleon_compiler("c") == "" or not chameleon_runtime_trusted(chameleon_compiler("c")) then true else let d = cham_t_build_dir() in let m = fs_mkdir(d) in let src = d + cham_sep() + "t.c" in let out = d + cham_sep() + "t" + (if os_platform() == "windows" then ".dll" else ".so") in let w = fs_write_sync(src, "int lume_t_add(int a, int b) {{ return a + b; }}" + cham_nl()) in let r = chameleon_build("c", src, out, 120000) in let w2 = fs_write_sync(src, "int broken(" + cham_nl()) in let bad = chameleon_build("c", src, d + cham_sep() + "bad.so", 120000) in let z = fs_remove(src) + fs_remove(out) + fs_rmdir(d) in w == 1 and r.ok == 1 and count(r.sha256) == 64 and r.out == out and bad.ok == 0 and count(bad.log) > 0
