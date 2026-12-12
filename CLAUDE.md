@@ -254,6 +254,10 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 Everything lives in `build/windows-native/` (git-ignored; the sources there were added with `git add -f`).
 
+- **NEVER run the battery on this PC** (owner, repeated 2026-11-22, 2026-11-28, 2026-12-12): the LumeDesk developer works
+  here. The 438 battery runs on the Acer (`ssh notacer`, `/root/acer_battery_to.sh`; see the memory notes
+  use-acer-not-this-pc and acer-build-helper). Commit and install what is ready without waiting for it; if the Acer is
+  offline, say so and leave the battery pending. The script below is for the Acer, or for its build steps only.
 - **One entry point for a validated change:** `wsl ... bash build/windows-native/mem/dev_rebuild_validate.sh`
   regenerates the runtime, bootstraps to the fixpoint, rebuilds lcaas/lcert/lume_driver, and runs the frozen-seed
   battery in an isolated clone; it prints `ok=438 fail=0` when the change is validated. Use it instead of
