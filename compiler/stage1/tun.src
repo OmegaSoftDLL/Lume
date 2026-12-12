@@ -241,13 +241,61 @@ fn route6_del(dest_cidr, gateway, ifindex) = route6_mutate(35084, dest_cidr, gat
 ## SETTINGS v1: Version u32 @0 = 1; Flags u64 @8 (NAMESERVER 0x1 | DOMAIN 0x2); Domain PWSTR @16; NameServer PWSTR @24.
 ## `servers` is a comma- or space-separated list. Linux is a follow-up (/etc/resolv.conf / systemd-resolved).
 fn tun_set_dns(t, suffix, servers) = if t.ok != 1 then "the interface is not open" else if t.sess == 0 then "Linux interface DNS is a follow-up (/etc/resolv.conf or systemd-resolved)" else let g = tun_guid(t.name) in let dom = ws_wstr(suffix) in let ns = ws_wstr(servers) in let st0 = tun_put32(tun_put32(buf_new(64), 0, 1), 8, 3) in let st1 = route_put64(st0, 16, buf_addr(dom), 0) in let st = route_put64(st1, 24, buf_addr(ns), 0) in let r = ws_callq("iphlpapi.dll", "SetInterfaceDnsSettings", Cons(buf_addr(g), Cons(buf_addr(st), Nil))) in if r == 0 then "" else "SetInterfaceDnsSettings failed (Win32 error " + str(r) + ")"
-## #51d split DNS via the Name Resolution Policy Table: resolve `suffix` (e.g. ".lume") through `server` (e.g.
-## "100.100.100.100") while the rest of DNS is unchanged. The NRPT rule is a registry key under DnsPolicyConfig:
-## Name (REG_MULTI_SZ = the namespace), GenericDNSServers (the server IPs), ConfigOptions = 8 (use GenericDNSServers),
-## Version = 2. Needs an elevated token. tun_nrpt_del removes the rule.
-fn tun_nrpt_key() = "SOFTWARE" + tun_bs() + "Policies" + tun_bs() + "Microsoft" + tun_bs() + "Windows NT" + tun_bs() + "DnsClient" + tun_bs() + "DnsPolicyConfig" + tun_bs() + "Lume-MagicDNS"
-fn tun_nrpt_add(suffix, server) = if os_platform() != "windows" then "NRPT is Windows-only (Linux uses systemd-resolved split DNS)" else let key = tun_nrpt_key() in if reg_set_multisz("HKLM", key, "Name", suffix) == 1 and reg_set_string("HKLM", key, "GenericDNSServers", server) == 1 and reg_set_dword("HKLM", key, "ConfigOptions", 8) == 1 and reg_set_dword("HKLM", key, "Version", 2) == 1 then "" else "NRPT rule write failed (an elevated token is needed)"
-fn tun_nrpt_del() = if os_platform() != "windows" then "NRPT is Windows-only" else if reg_delete_tree("HKLM", tun_nrpt_key()) == 1 then "" else "NRPT rule delete failed (an elevated token is needed)"
+## #51d split DNS via the Name Resolution Policy Table: resolve `suffix` (e.g. ".lume") through DNS servers of its own
+## (e.g. "100.100.100.100") while the rest of DNS is unchanged. Each rule is a registry key of its own under
+## DnsPolicyConfig, `Lume-<rule>`, so several domains can be split at once: Name (REG_MULTI_SZ = the namespace),
+## GenericDNSServers (the server addresses, separated by `;`), ConfigOptions = 8 (use GenericDNSServers), Version = 2.
+## Needs an elevated token. Every function answers "" on success, else the reason.
+##   tun_nrpt_add_named(rule, suffix, servers)   write (or replace) the rule; `rule` is 1-64 letters, digits, `-` or `_`;
+##                                               `servers` is a list separated by commas, spaces or semicolons
+##   tun_nrpt_del_named(rule)                    remove the rule ("" also when it does not exist)
+##   tun_nrpt_add(suffix, server) / tun_nrpt_del()   the rule named "MagicDNS"
+fn tun_nrpt_root() = "SOFTWARE" + tun_bs() + "Policies" + tun_bs() + "Microsoft" + tun_bs() + "Windows NT" + tun_bs() + "DnsClient" + tun_bs() + "DnsPolicyConfig"
+fn tun_nrpt_key_of(rule) = tun_nrpt_root() + tun_bs() + "Lume-" + rule
+fn tun_nrpt_key() = tun_nrpt_key_of("MagicDNS")
+fn tun_nrpt_name_char(c) = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 95
+fn tun_nrpt_name_go(s, i) = if i >= count(s) then true else if tun_nrpt_name_char(ord_at(s, i)) then tun_nrpt_name_go(s, i + 1) else false
+fn tun_nrpt_rule_ok(rule) = count(rule) >= 1 and count(rule) <= 64 and tun_nrpt_name_go(rule, 0)
+## "a, b c;d" -> "a;b;c;d" (the registry form); "" when the list names no server
+fn tun_nrpt_sep(c) = c == 44 or c == 59 or c == 32 or c == 9
+fn tun_nrpt_servers(s) = tun_nrpt_srv(s, 0, 0, "")
+fn tun_nrpt_srv(s, start, i, out) =
+    if i >= count(s) or tun_nrpt_sep(ord_at(s, i)) then
+        let item = slice(s, start, i) in
+        let o2 = if item == "" then out else if out == "" then item else out + ";" + item in
+        if i >= count(s) then o2 else tun_nrpt_srv(s, i + 1, i + 1, o2)
+    else
+        tun_nrpt_srv(s, start, i + 1, out)
+fn tun_nrpt_write(key, suffix, srv) = if reg_set_multisz("HKLM", key, "Name", suffix) == 1 and reg_set_string("HKLM", key, "GenericDNSServers", srv) == 1 and reg_set_dword("HKLM", key, "ConfigOptions", 8) == 1 and reg_set_dword("HKLM", key, "Version", 2) == 1 then "" else "NRPT rule write failed (an elevated token is needed)"
+fn tun_nrpt_add_named(rule, suffix, servers) =
+    if os_platform() != "windows" then
+        "NRPT is Windows-only (Linux uses systemd-resolved split DNS)"
+    else if not tun_nrpt_rule_ok(rule) then
+        "NRPT rule name must be 1 to 64 letters, digits, '-' or '_'"
+    else if suffix == "" then
+        "NRPT rule needs a DNS suffix"
+    else
+        let srv = tun_nrpt_servers(servers) in
+        if srv == "" then "NRPT rule needs at least one DNS server" else tun_nrpt_write(tun_nrpt_key_of(rule), suffix, srv)
+fn tun_nrpt_del_named(rule) =
+    if os_platform() != "windows" then
+        "NRPT is Windows-only"
+    else if not tun_nrpt_rule_ok(rule) then
+        "NRPT rule name must be 1 to 64 letters, digits, '-' or '_'"
+    else if reg_key_exists("HKLM", tun_nrpt_key_of(rule)) == 0 then
+        ""
+    else if reg_delete_tree("HKLM", tun_nrpt_key_of(rule)) == 1 then
+        ""
+    else
+        "NRPT rule delete failed (an elevated token is needed)"
+fn tun_nrpt_add(suffix, server) = tun_nrpt_add_named("MagicDNS", suffix, server)
+fn tun_nrpt_del() = tun_nrpt_del_named("MagicDNS")
+## the rule as stored: {ok, suffix, servers} (ok 0 when there is no such rule)
+fn tun_nrpt_get_named(rule) =
+    if os_platform() != "windows" or not tun_nrpt_rule_ok(rule) or reg_key_exists("HKLM", tun_nrpt_key_of(rule)) == 0 then
+        {ok: 0, suffix: "", servers: ""}
+    else
+        {ok: 1, suffix: reg_get_string("HKLM", tun_nrpt_key_of(rule), "Name"), servers: reg_get_string("HKLM", tun_nrpt_key_of(rule), "GenericDNSServers")}
 
 ## --- route tests (#7) ---------------------------------------------------------------------------------------------
 ## headless-safe: route_list is read-only; packing / parse tests are deterministic on every OS; a real add+delete
@@ -260,6 +308,23 @@ fn route_wellformed(xs) = match xs
 fn route_test_ifindex() = match route_list()
     Nil        => 1
     Cons(h, t) => h.ifindex
+fn test_nrpt_rule_names() = tun_nrpt_rule_ok("corp") and tun_nrpt_rule_ok("Magic-DNS_2") and not tun_nrpt_rule_ok("") and not tun_nrpt_rule_ok("a" + tun_bs() + "b") and not tun_nrpt_rule_ok("a b") and not tun_nrpt_rule_ok("a/b") and not tun_nrpt_rule_ok("0123456789012345678901234567890123456789012345678901234567890123x")
+fn test_nrpt_keys_differ() = tun_nrpt_key_of("lume") != tun_nrpt_key_of("corp") and tun_nrpt_key() == tun_nrpt_key_of("MagicDNS") and tun_nrpt_key_of("corp") == tun_nrpt_root() + tun_bs() + "Lume-corp"
+fn test_nrpt_server_list() = tun_nrpt_servers("10.0.0.1") == "10.0.0.1" and tun_nrpt_servers("10.0.0.1, 10.0.0.2 fd00::1;10.0.0.3") == "10.0.0.1;10.0.0.2;fd00::1;10.0.0.3" and tun_nrpt_servers(" , ;") == "" and tun_nrpt_servers("") == ""
+fn test_nrpt_refuses_bad_input() = if os_platform() != "windows" then tun_nrpt_add_named("corp", ".corp", "10.0.0.1") != "" else tun_nrpt_add_named("a b", ".corp", "10.0.0.1") != "" and tun_nrpt_add_named("corp", "", "10.0.0.1") != "" and tun_nrpt_add_named("corp", ".corp", " , ") != "" and tun_nrpt_del_named("..") != ""
+## writes HKLM: runs only with LUME_TEST_NRPT=1 in an elevated session
+fn test_nrpt_two_rules_live() =
+    if os_platform() != "windows" or os_getenv("LUME_TEST_NRPT") != "1" then
+        true
+    else
+        let a = tun_nrpt_add_named("LumeTestA", ".lume-test-a", "100.100.100.100") in
+        let b = tun_nrpt_add_named("LumeTestB", ".lume-test-b", "10.0.0.1, 10.0.0.2") in
+        let ga = tun_nrpt_get_named("LumeTestA") in
+        let gb = tun_nrpt_get_named("LumeTestB") in
+        let da = tun_nrpt_del_named("LumeTestA") in
+        let gb2 = tun_nrpt_get_named("LumeTestB") in
+        let db = tun_nrpt_del_named("LumeTestB") in
+        a == "" and b == "" and ga.ok == 1 and ga.suffix == ".lume-test-a" and ga.servers == "100.100.100.100" and gb.ok == 1 and gb.servers == "10.0.0.1;10.0.0.2" and da == "" and gb2.ok == 1 and db == "" and (tun_nrpt_get_named("LumeTestA")).ok == 0 and (tun_nrpt_get_named("LumeTestB")).ok == 0 and tun_nrpt_del_named("LumeTestB") == ""
 fn test_tun_fns_table() = let f = ws_put64(ws_put64(ws_put64(ws_put64(ws_put64(buf_new(40), 0, 1, 0), 8, 2, 0), 16, 3, 0), 24, 4, 0), 32, 5, 0) in tun_fns_ok(f) == 1 and tun_fns_ok(ws_put64(f, 24, 0, 0)) == 0 and tun_fns_ok(tun_fail("x").fns) == 0 and tun_set_mtu(tun_fail("x"), 1400) != ""
 fn test_route_cidr_parse() = let a = route_parse_cidr("10.0.0.0/24") in let b = route_parse_cidr("1.2.3.4") in let c = route_parse_cidr("nope") in a.ok == 1 and a.prefix == 24 and tun_isnil(a.ip) == 0 and b.ok == 1 and b.prefix == 32 and c.ok == 0
 fn test_route_hex_parse() = route_hex_ip("0100A8C0") == "192.168.0.1" and route_hex_ip("0000000A") == "10.0.0.0" and route_hex_prefix("00FFFFFF") == 24 and route_hex_prefix("00000000") == 0

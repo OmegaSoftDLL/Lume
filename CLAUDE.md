@@ -27,6 +27,25 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-12 (newest first)
+
+- LumeDesk requests 64 and 65 (both pure Lume, no runtime change):
+  - 64: `tun_nrpt_add_named(rule, suffix, servers)` / `tun_nrpt_del_named(rule)` / `tun_nrpt_get_named(rule)` in
+    `tun.src`: one registry key `Lume-<rule>` per rule (rule = 1-64 letters, digits, `-`, `_`), servers separated by
+    commas, spaces or semicolons and stored with `;`. `tun_nrpt_add` / `tun_nrpt_del` are the rule "MagicDNS"; deleting
+    a rule that does not exist answers "". The live HKLM round trip (test_nrpt_two_rules_live) runs only with
+    LUME_TEST_NRPT=1 in an elevated session: NOT run here (this session is not elevated).
+  - 65: `inflate_buf_max` / `zlib_decompress_max` / `gunzip_max` / `gunzip_str_max` in `deflate.src`: the decoder stops
+    with err "output larger than the limit" and its output buffer never passes max_out + 259 bytes. The limit rides in
+    the literal/length table record (`ib_lim`) and is read only when the buffer has to grow, so the symbol loop is
+    unchanged (4 MiB: 196 ms before, 190 ms after). `http.src` caps a gzip body at 512 MiB and `lpkgreg.src` a package
+    at 256 MiB.
+- Installer (commits ab4b0fb1, 85777f9f): a tool in use is renamed aside (`<name>.old-<pid>`), every install path fails
+  closed, native_installer and amalgamate are in the installed set. `mem/update_install.ps1` checks every .exe by hash.
+- Installs must equal the repository (owner: "não podemos ter diferenças"): `mem/_parity_check.sh` (read-only) compares
+  the sources and tools of C:\Lume and the two WSL homes by content; `mem/_clean_homes.sh` removes leftovers and
+  reinstalls (the owner runs the home scripts with `!`). 2026-12-11: 449 sources 0 differ, tools 46/46 and 45/45.
+
 ## State on 2026-12-11 (newest first)
 
 - LumeDesk urgent winsys report (4 items), all in `winsys.src` (pure Lume over `ws_call`, no new asm):
