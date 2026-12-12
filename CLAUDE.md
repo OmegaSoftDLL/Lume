@@ -29,6 +29,28 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-12 (newest first)
 
+- LumeDesk requests 66-70 (all pure Lume over `ws_call` / COM vtables, no new asm, no runtime change):
+  - 66 `win_window_list()` / `win_window_rect(hwnd)` (winsys.src): GetTopWindow/GetWindow walk (no callback), DWM
+    extended frame bounds, cloaked windows count as not visible. Checked live (290 windows, own window found).
+  - 67 new module `audio.src` (`use std/audio`): WASAPI shared mode with AUTOCONVERTPCM, 16-bit interleaved PCM;
+    `audio_capture_open("loopback"|"mic", rate, ch)`, `audio_capture_read` (non-blocking, a carry area in the handle
+    buffer), `audio_capture_read_wait`, `audio_play_open/write/queued/close`, `audio_set_mute` / `audio_get_mute`.
+    Checked live: a tone played by Lume is heard back by the loopback stream (LUME_TEST_AUDIO=1), 6 channels, mic, mute
+    flip. Loopback delivers nothing while nothing plays and is independent of the device mute. Linux: absent.
+  - 68 `xinput_get_state(i)` / `xinput_set_vibration` (winsys.src). No controller on this PC: only the "not
+    connected" path ran. A VIRTUAL controller needs a third-party bus driver (ViGEmBus) = a chameleon exception the
+    OWNER must approve; not done.
+  - 69 `win_overlay_open/draw/draw_premultiplied/move/close` (winsys.src): WS_EX_LAYERED|TRANSPARENT|TOPMOST|NOACTIVATE
+    + UpdateLayeredWindow; straight alpha is premultiplied in Lume (a transparent pixel costs one read). Checked live:
+    opaque and half-alpha pixels read back from the screen, WindowFromPoint is not the overlay, focus kept.
+  - 70 `win_hello_status/available/verify` (winsys.src; WinRT UserConsentVerifier via RoGetActivationFactory, the
+    interop interface and IAsyncInfo polling) and new module `webauthn.src` (`use std/webauthn`): client over
+    webauthn.dll (`webauthn_make_credential`, `webauthn_get_assertion`) + the relying-party side in Lume on any system
+    (`webauthn_verify_registration`, `webauthn_verify_assertion`, ES256 through lcs_p256_verify), tested with an
+    authenticator simulated in Lume. NOT tested with a real prompt: this PC has no Hello device (status "no_device")
+    and no security key; the struct offsets of WEBAUTHN_CREDENTIAL_ATTESTATION / WEBAUTHN_ASSERTION are from the SDK
+    header, unconfirmed by a real result.
+  - Still open from the hazard sweep: ~19 sites with `buf_addr(<call>(...))` inline (pty.src 7, winsys.src 6, ...).
 - LumeDesk requests 64 and 65 (both pure Lume, no runtime change):
   - 64: `tun_nrpt_add_named(rule, suffix, servers)` / `tun_nrpt_del_named(rule)` / `tun_nrpt_get_named(rule)` in
     `tun.src`: one registry key `Lume-<rule>` per rule (rule = 1-64 letters, digits, `-`, `_`), servers separated by
