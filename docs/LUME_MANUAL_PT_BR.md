@@ -342,11 +342,17 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    senao System32\wintun.dll, depois Program Files\WireGuard\wintun.dll); a pasta do programa, a
                    pasta atual, pastas de usuario e nome relativo sao recusados), `tun_read(t, buf)` (um pacote IP: o
                    tamanho, 0 sem pacote, -1), `tun_write(t, buf,
-                   n)`, `tun_wait(t, ms)`, `tun_set_nonblocking(t)`, `tun_set_ipv4(t, end, prefixo)`, `tun_set_mtu(t, mtu)`,
-                   `tun_set_up(t)` ("" ou o motivo), `tun_close(t)`; no Linux o fd funciona com epoll. Rotas do host
+                   n)`, `tun_wait(t, ms)`, `tun_set_nonblocking(t)`, `tun_set_ipv4(t, end, prefixo)`,
+                   `tun_set_ipv6(t, end, prefixo)` ("" ou o motivo; Windows e Linux), `tun_set_mtu(t, mtu)`,
+                   `tun_set_up(t)` ("" ou o motivo), `tun_ifindex(t)` (indice da interface), `tun_set_dns(t, sufixo,
+                   servidores)` (Windows SetInterfaceDnsSettings) e DNS dividido `tun_nrpt_add(sufixo, servidor)` /
+                   `tun_nrpt_del()` (regra NRPT do Windows), varias regras ao mesmo tempo com
+                   `tun_nrpt_add_named(regra, sufixo, servidores)` / `tun_nrpt_del_named(regra)` (uma chave do registro
+                   `Lume-<regra>` para cada; servidores separados por virgula), `tun_nrpt_get_named(regra)` ->
+                   {ok, suffix, servers}, `tun_close(t)`; no Linux o fd funciona com epoll. Rotas do host
                    (exige admin): `route_add(dest_cidr, gateway, ifindex)` e `route_del(...)` -> 1/0 (IPv4, Linux e
                    Windows; gateway "0.0.0.0" e rota on-link, resolvida ao device pelo ifindex), e tambem
-                   `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 no Linux; gateway
+                   `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 no Linux e Windows; gateway
                    "::" e on-link), `route_list()` -> `{dest, mask, prefix, gateway, ifindex, metric}`
 - Controle de rede: `use netctl` -> `net_tcp_connect_addr_timeout(ip, porta, ms)` (o socket, ou -1 se recusado,
                    inalcancavel ou calado alem de ms), `net_tcp_nodelay(fd, ligado)` (1 se aplicado); `use dns` ->
@@ -410,14 +416,26 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   sem destruir a janela);
                   `fs_mkdir_service(caminho)` / `fs_write_service(caminho, dados)` -- pasta/arquivo que um instalador admin
                   cria e um servico SYSTEM ainda le (DACL para SYSTEM + Administradores; Linux 0700 / 0600);
-                  `lume build --subsystem windows app.src` gera exe GUI sem janela de console; sessoes `wts_active_console_session()`,
+                  `lume build --subsystem windows app.src` gera exe GUI sem janela de console; `--icon <f.ico>`, `--manifest <f.xml>` e
+                  `--version-info "file=a.b.c.d,product=...,name=...,company=...,description=..."` embutem recursos PE (icone, manifesto
+                  e a versao da aba Detalhes: FileVersion, ProductVersion, ProductName, CompanyName, FileDescription); sessoes `wts_active_console_session()`,
                   `wts_sessions()`, `wts_session_user(id)`, `process_session_id(pid)`, `win_notify(titulo, texto)`,
                   `win_session_ask(sessao, titulo, texto, timeout_s)` -> `{answered, yes}` (sessao -1 = console;
                   bloqueia); `clipboard_set_text(s)` / `clipboard_get_text()` / `clipboard_sequence()` (contador que
                   sobe a cada mudanca da area de transferencia); `clipboard_get_files()` (caminhos UTF-8 dos arquivos
                   copiados no Explorer, CF_HDROP; Nil se nao houver) / `clipboard_set_files(caminhos)` (publica arquivos
                   para o Colar do Explorer, 1/0); `win_window_open` usa o icone do `--icon` e mantem o ultimo quadro
-                  ao arrastar; `services_running()`
+                  ao arrastar;
+                  janelas de outros programas: `win_window_list()` -> `[{hwnd, pid, title, visible, minimized}]` (da frente
+                  para tras), `win_window_rect(hwnd)` -> `{ok, x, y, w, h}` (a moldura visivel; ok 0 se fechou, esta oculta ou
+                  minimizada); janela por cima de toda a area de trabalho, sempre no topo, que deixa o clique passar:
+                  `win_overlay_open()` -> `{ok, hwnd, x, y, w, h}`, `win_overlay_draw(hwnd, bgra, w, h, stride)` (alfa direto,
+                  0 = invisivel; a janela assume o tamanho da imagem), `win_overlay_draw_premultiplied`,
+                  `win_overlay_move(hwnd, x, y)`, `win_overlay_close(hwnd)`; controle de jogo: `xinput_get_state(i)` ->
+                  `{ok, packet, buttons, lt, rt, lx, ly, rx, ry}`, `xinput_set_vibration(i, esq, dir)`; Windows Hello:
+                  `win_hello_status()`, `win_hello_available()`, `win_hello_verify(texto)` -> `{ok, verified, result}`
+                  (bloqueia enquanto o aviso esta aberto);
+                  `services_running()`
                   servicos: `svc_install`, `svc_start`, `svc_stop`, `svc_remove`, `svc_state`; como servico:
                   `svc_dispatch_start`, `svc_next_event`, `svc_set_status`, `svc_finish`; sessao do usuario:
                   `win_find_session_process`, `win_spawn_as_session`, `win_proc_alive`, `win_proc_exit_code`,
@@ -433,7 +451,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   GDI BitBlt quando nao houver: modo "dxgi" / "gdi"), `win_capture_frame(cap, timeout_ms)` e
                   `win_capture_frame_into(cap, timeout_ms, buf)` -> status "frame" (BGRA, stride, retangulos sujos),
                   "pointer", "timeout", "lost" (reabrir: troca de desktop, UAC, tela de bloqueio) ou "error", com a
-                  posicao do ponteiro; `win_capture_close`, `win_capture_gdi(x, y, w, h)`; `win_cursor()`,
+                  posicao do ponteiro; `win_capture_first(cap, timeout_ms)` garante o primeiro "frame" cheio (recorre
+                  ao GDI quando a Duplication ainda nao tem nada, para a tela parada nao ficar preta); `win_capture_close`,
+                  `win_capture_gdi(x, y, w, h)`; `win_cursor()`,
                   `win_cursor_shape(handle)` (largura, altura, hot_x, hot_y, cor e mascara BGRA, mono)
                   entrada: `win_send_key(scancode, estendida, desce)` (Set 1), `win_send_vk(vk, desce)`,
                   `win_send_text(s)` (Unicode), `win_send_mouse_move(x, y)` (absoluto no desktop virtual),
@@ -631,6 +651,62 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                        `openapi_rpc` (HTTP/1.1, TLS 1.3 e gRPC com payload limitado)
 
 ## 6.2.1 Motor Universal Camaleao de Interoperabilidade Poliglota (`use lchameleon` — 9 Ecossistemas)
+- **O que funciona hoje: tres portas para codigo de fora.** Use-as em vez de escrever a biblioteca de novo.
+  1. *ABI C na compilacao* (Linux, Windows): `extern "c" fn nome(...)` com `[ffi] libs` no `lume.toml` ou
+     `lume build --link <lib>`; qualquer biblioteca com ABI C (C, C++ `extern "C"`, Rust `cdylib`, Go `c-shared`, Zig).
+  2. *Porta ABI C em execucao no Linux* (`use std/cabi`): `cabi_open(caminho)` / `cabi_open_pinned(caminho, sha256_hex)`
+     carregam QUALQUER biblioteca (.so) com o programa rodando; `cabi_sym(lib, nome)`; `cabi_call(fp, sig, args)` chama
+     pela libffi do sistema. `sig` e o tipo do retorno e uma letra por argumento: `i` inteiro de 64 bits ou ponteiro,
+     `w` int do C, `u` 32 bits sem sinal, `d` double, `f` float, `v` sem resultado; ex.: `f64_from_bits(cabi_call(
+     cabi_sym(m, "pow"), "ddd", [f64_bits(f64("2.0")), f64_bits(f64("10.0"))]))`. Auxiliares `cabi_cstr`, `cabi_str_at`,
+     `cabi_bytes_at`, `cabi_prepare` / `cabi_invoke` para laco quente. Sem opcao de build: o modulo leva linhas `## @link`.
+     `cabi_open` so admite biblioteca do SISTEMA (um nome simples e procurado nas pastas de biblioteca do sistema,
+     nunca pelo LD_LIBRARY_PATH; o arquivo e cada pasta ate / sao do root e ninguem mais escreve neles); qualquer
+     outro arquivo entra por `cabi_open_pinned`, e os bytes conferidos sao os bytes carregados (copia privada em
+     memoria). `cabi_open_global(nome)` deixa os simbolos visiveis para as bibliotecas seguintes (um interpretador
+     e seus modulos de extensao). Um argumento `d` / `f` sao os bits do double (`f64_bits(x)`).
+     *Porta ABI C em execucao no Windows*: `chameleon_c_open(caminho)` carrega uma DLL assinada de System32 ou
+     Program Files; `chameleon_c_open_pinned(caminho, sha256_hex)` carrega QUALQUER DLL cujo SHA-256 seja o escrito
+     no programa. Depois `chameleon_c_sym(lib, nome)` e `chameleon_c_call(fp, args)`: inteiros e ponteiros como
+     estao, um double como `f64_bits(x)`, um float como `ws_f32_of(f64_bits(x))`, em qualquer posicao;
+     `chameleon_c_call_fp` (e `ws_callx` / `ws_vcallx` no winsys) devolvem o resultado de ponto flutuante em bits
+     (`f64_from_bits(r)`). Passe um buffer como `buf_addr(b)` de um buffer preso por `let`. Auxiliares: `chameleon_c_cstr(s)`,
+     `chameleon_c_str_at(end, max)`, `chameleon_c_int32(v)`. Exemplo pronto: `use std/opus` (libopus), 60 linhas.
+     `chameleon_c_call_sig(fp, sig, args)` e a mesma chamada descrita pelas letras do `cabi_call`. Assinatura e
+     a Authenticode do proprio arquivo ou a de um catalogo de seguranca do Windows. Uma DLL fixada e carregada pelo
+     caminho final do mesmo handle que foi conferido, e suas dependencias vem so de System32 (abra antes, com o
+     hash dela, a dependencia que fica ao lado).
+     *Um valor de porta para todo sistema*: `cabi_door()` (Linux) e `chameleon_door()` (Windows) devolvem o mesmo
+     registro (`open`, `open_global`, `open_pinned`, `sym`, `call`, `cstr`, `str_at`, `bytes_at`); um binding
+     escrito sobre ele roda nos dois. Dois vem com a Lume: `use std/sqlite` (o SQLite do sistema:
+     `sqlite_open(porta, caminho)`, `sqlite_exec`, `sqlite_query(db, sql, params)` -> `cols`, `rows`) e
+     `use std/cpython` (CPython dentro do processo: `python_open(porta)`, `python_import`, `python_call`,
+     `python_eval`, valores nos dois sentidos; `python_memoryview` e `python_dlpack` entregam um buffer Lume ao
+     Python sem copia).
+  3. *Porta isolada* (todo sistema com processos): a outra linguagem roda no PROPRIO runtime, em processo filho com
+     limite de tempo obrigatorio; uma queda ou travamento la nunca derruba o programa Lume.
+     `chameleon_call(ling, alvo, funcao, args_json, limite_ms)` -> `ok, result, err` (result e texto JSON) para
+     `python` (qualquer modulo: `chameleon_call("python", "math", "sqrt", "[16]", 20000)`), `node` / `javascript` /
+     `typescript` (qualquer pacote npm ou arquivo), `dotnet` (qualquer metodo estatico de um tipo .NET), `java`
+     (qualquer metodo publico estatico no class path, JDK 11+). `chameleon_run(ling, fonte, entrada, limite_ms)` ->
+     `ok, status, out, err, timed_out` roda um programa inteiro em `python node javascript typescript dotnet java
+     ruby php perl lua r julia go rust c cpp` (os tres ultimos sao compilados antes). `chameleon_runtime(ling)` e o
+     caminho do runtime ou texto vazio quando nao esta instalado; `chameleon_languages()` lista os nomes.
+     Nada roda so pela palavra do PATH: o runtime achado la precisa ser garantido pelo sistema (Windows: assinatura
+     Authenticode ou de catalogo valida; Linux: arquivo do root em pastas do root), senao a chamada e recusada. Um
+     runtime instalado em outro lugar roda sob contrato: `chameleon_run_pinned(ling, chameleon_pin(caminho,
+     sha256_hex), fonte, entrada, limite_ms)` e `chameleon_call_pinned(ling, pin, alvo, funcao, args_json,
+     limite_ms)`. `chameleon_runtime_trusted(caminho)` diz qual caso vale. Cada execucao guarda seus arquivos em
+     uma pasta propria onde so este usuario entra.
+- **A regra das portas: nada entra sem assinatura ou sem contrato.** Uma biblioteca ou um runtime e admitido
+  quando o sistema o garante, ou quando o programa escreve o SHA-256 dele; nome relativo, pasta onde outros
+  escrevem, arquivo alterado sao recusados com o motivo em `err`. Todo resultado de fora e `unverified` ate ser conferido.
+- **`## @link NOME`** (linha inteira no programa ou num modulo usado) liga o programa a uma biblioteca, como
+  `--link NOME`; `lume build`, `lume run` e `lume test` respeitam.
+- **Ainda nao:** a porta ABI C em execucao no macOS, struct por valor, callbacks de C para Lume (alem do
+  procedimento de janela), gerador de binding a partir de cabecalhos C e sessoes
+  persistentes da porta isolada (cada chamada inicia um processo, 50-300 ms). Os itens abaixo descrevem as leis
+  de fronteira e o texto de adaptador que `lume chameleon` / `lume adapt` imprimem; sozinhos nao carregam biblioteca.
 - **9 Ecossistemas Estrangeiros Verificados:** `c_abi` (C/C++ `.h`/`.dll`/`.so` Win64 shadow space de 32 bytes e SysV ABI),
   `rust_cdylib` (Rust `cdylib` transferencia linear Perceus e guarda de unwind), `python_capi` (CPython
   `PyObject*` conservacao de refcount e tensores DLPack zero-copy), `node_napi_wasm` (Node-API e limites
@@ -877,6 +953,12 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   lume prove <src.src>                   Prover matematico `QF_LIA` / Logica de Separacao
   lume certify <src.src>                 Emite um certificado de prova formal (JSON na saida padrao)
   lume verify-cert <certificate.json>    Audita um certificado com o nucleo minimo de provas
+  lume build --cert <src.src>            Binario que carrega prova: grava tambem <out>.lcert (sha256 do binario + prova + fonte) para verificar-antes-de-executar
+  lume build --cert-thin <src.src>       Certificado fino: embute o HASH da fonte, nao a fonte (fonte fica privada; verify-binary reporta source_bound:false)
+  lume verify-binary [--rebuild] <bin>   Verifica um binario que carrega prova: o kernel religa cada obrigacao a fonte embutida e confirma que o certificado pertence aos bytes exatos; --rebuild recompila e confirma que os bytes reproduzem
+  lume run-verified <bin> [args]         Verificar-antes-de-executar: so roda o binario se o certificado passar; senao recusa
+  lume verify-tree <dir>                 Portao zero-trust: verifica todo binario (*.lcert) de um diretorio; falha se algum falhar
+  lume cert-attach [--thin] <bin> <src.src>  (Re)gera o <bin>.lcert de um binario JA pronto (ex.: assinado com Authenticode DEPOIS do build), ligando o certificado aos bytes finais
   lume patch-fn <src> <fn_name> <patch>  Substitui uma unica funcao na AST cirurgicamente
   lume trace <src.src>                   Rastreamento estruturado de execucao em JSON
   lume diff-semver <antigo> <novo>       Calcula impacto SemVer (MAJOR/MINOR/PATCH)
@@ -1264,7 +1346,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)
   lume describe|--describe [--json]
   lume targets|--targets [--json]
-  lume build [--json] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
+  lume build [--json] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
   lume run [--json] [--memory] [--profile] <source.src> [program-arguments]
   lume test [--json] [--filter <value>] [--jobs <value>] <source.src>...

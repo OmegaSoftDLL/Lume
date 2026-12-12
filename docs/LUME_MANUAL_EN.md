@@ -280,6 +280,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - `lume verify-binary [--rebuild] <bin>` Verify a proof-carrying binary: kernel re-binds every obligation to the embedded source; cert bound to the exact bytes; reports toolchain_match, constant_time_verified (ct_ fns), and with --rebuild source_binary_match.
 - `lume run-verified <bin> [args]`     Verify before execute: run the binary only if its certificate verifies.
 - `lume verify-tree <dir>`             Zero-trust gate: verify every proof-carrying binary in a directory; fails if any fails.
+- `lume cert-attach [--thin] <bin> <src.src>`  (Re)generate <bin>.lcert for an ALREADY-built binary (e.g. one signed with Authenticode AFTER the build) so the certificate binds to the final bytes.
+- `lume build --cert-thin <src.src>`   Thin certificate: embeds the source HASH instead of the source (source stays private; verify-binary reports source_bound:false).
 - `lume heal <file.src>`               Auto-repair refuted `ensures` contracts from counterexamples.
 - `lume equiv <spec.src> <fast.src>`   Formally prove two implementations equivalent + superoptimize.
 - `lume agent cegis <file.src>`        Synthesize missing `??` hole expressions via CEGIS.
@@ -360,12 +362,17 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             System32\wintun.dll, then Program Files\WireGuard\wintun.dll); the program's folder, the current
             folder, user folders and relative names are refused), `tun_read(t, buf)` (one IP packet: its length,
             0 when none waits, -1), `tun_write(t, buf,
-            n)`, `tun_wait(t, ms)`, `tun_set_nonblocking(t)`, `tun_set_ipv4(t, addr, prefix)`, `tun_set_mtu(t, mtu)`,
-            `tun_set_up(t)` ("" or the reason), `tun_close(t)`; on Linux the fd works with epoll. Host routes
+            n)`, `tun_wait(t, ms)`, `tun_set_nonblocking(t)`, `tun_set_ipv4(t, addr, prefix)`,
+            `tun_set_ipv6(t, addr, prefix)` ("" or the reason; Windows and Linux), `tun_set_mtu(t, mtu)`,
+            `tun_set_up(t)` ("" or the reason), `tun_ifindex(t)` (the kernel interface index), `tun_set_dns(t, suffix,
+            servers)` (Windows SetInterfaceDnsSettings on the adapter) and split DNS `tun_nrpt_add(suffix, server)` /
+            `tun_nrpt_del()` (Windows NRPT rule), several rules at once with `tun_nrpt_add_named(rule, suffix,
+            servers)` / `tun_nrpt_del_named(rule)` (one registry key `Lume-<rule>` each; servers separated by commas),
+            `tun_nrpt_get_named(rule)` -> {ok, suffix, servers}, `tun_close(t)`; on Linux the fd works with epoll. Host routes
             (needs admin): `route_add(dest_cidr, gateway, ifindex)` and `route_del(...)` -> 1/0 (IPv4, Linux and
             Windows; a gateway of "0.0.0.0" is an on-link route, resolved to the device by its ifindex), plus
-            `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 on Linux; a gateway of
-            "::" is on-link), `route_list()` -> {dest, mask, prefix, gateway, ifindex, metric}
+            `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 on Linux and Windows; a
+            gateway of "::" is on-link), `route_list()` -> {dest, mask, prefix, gateway, ifindex, metric}
 - Network control: `use netctl` -> `net_tcp_connect_addr_timeout(ip, port, ms)` (the socket, or -1 when refused,
             unreachable or silent past ms), `net_tcp_nodelay(fd, on)` (1 when set); `use dns` ->
             `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.
@@ -426,14 +433,26 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             window's X then arrives through `win_window_events` as `{kind: close_request}` without destroying it);
             `fs_mkdir_service(path)` / `fs_write_service(path, data)` -- a dir/file an admin installer makes that a
             SYSTEM service can still read (DACL for SYSTEM + Administrators; Linux 0700 / 0600);
-            `lume build --subsystem windows app.src` makes a GUI exe with no console window;
+            `lume build --subsystem windows app.src` makes a GUI exe with no console window; `--icon <file.ico>`,
+            `--manifest <file.xml>` and `--version-info "file=a.b.c.d,product=...,name=...,company=...,description=..."`
+            embed PE resources (the icon, the application manifest, and the Details-tab version info: FileVersion,
+            ProductVersion, ProductName, CompanyName, FileDescription);
             sessions `wts_active_console_session()`, `wts_sessions()` (id, state, name), `wts_session_user(id)` (user,
             domain), `process_session_id(pid)`; `win_notify(title, text)` (1 shown),
             `win_session_ask(session, title, text, timeout_s)` -> `{answered, yes}` (session -1 = console; blocks);
             `clipboard_set_text(s)` / `clipboard_get_text()` / `clipboard_sequence()` (a counter bumped on every
             clipboard change); `clipboard_get_files()` (full UTF-8 paths of the files Explorer copied, CF_HDROP; Nil
             if none) / `clipboard_set_files(paths)` (publish files for Explorer's Paste, 1/0); `win_window_open`
-            carries the exe's `--icon` and keeps the last frame while dragged; `services_running()` (short names of the running services)
+            carries the exe's `--icon` and keeps the last frame while dragged;
+            other programs' windows: `win_window_list()` -> `[{hwnd, pid, title, visible, minimized}]` (front to back),
+            `win_window_rect(hwnd)` -> `{ok, x, y, w, h}` (the visible frame; ok 0 when gone, hidden or minimized);
+            overlay over the whole desktop, always on top, click-through: `win_overlay_open()` -> `{ok, hwnd, x, y, w, h}`,
+            `win_overlay_draw(hwnd, bgra, w, h, stride)` (straight alpha, 0 = invisible; the overlay takes the image's size),
+            `win_overlay_draw_premultiplied`, `win_overlay_move(hwnd, x, y)`, `win_overlay_close(hwnd)`;
+            game controller: `xinput_get_state(i)` -> `{ok, packet, buttons, lt, rt, lx, ly, rx, ry}`,
+            `xinput_set_vibration(i, left, right)`; Windows Hello: `win_hello_status()`, `win_hello_available()`,
+            `win_hello_verify(text)` -> `{ok, verified, result}` (blocks while the prompt is open);
+            `services_running()` (short names of the running services)
             services: `svc_install(name, display, description, exe, args, auto_start)`, `svc_start`, `svc_stop`,
             `svc_remove`, `svc_state(name)`, `svc_set_start(name, auto_start)` (change an installed service's start
             type: 1 = automatic, else manual); running as one: `svc_dispatch_start(name)` -> fd of events,
@@ -453,7 +472,9 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             GDI BitBlt when it is not available: mode "dxgi" / "gdi"), `win_capture_frame(cap, timeout_ms)` and
             `win_capture_frame_into(cap, timeout_ms, buf)` -> status "frame" (BGRA data, stride, dirty rectangles),
             "pointer", "timeout", "lost" (reopen: desktop switch, UAC, lock screen) or "error", with the pointer
-            position; `win_capture_close(cap)`, `win_capture_gdi(x, y, w, h)`; `win_cursor()` (visible, x, y, handle),
+            position; `win_capture_first(cap, timeout_ms)` returns a guaranteed first full "frame" (GDI fallback when
+            Desktop Duplication has nothing yet, so a static screen is not black); `win_capture_close(cap)`,
+            `win_capture_gdi(x, y, w, h)`; `win_cursor()` (visible, x, y, handle),
             `win_cursor_shape(handle)` (width, height, hot_x, hot_y, color and mask BGRA, mono)
             input: `win_send_key(scancode, extended, down)` (scancode Set 1), `win_send_vk(vk, down)`,
             `win_send_text(s)` (Unicode), `win_send_mouse_move(x, y)` (absolute, virtual desktop),
@@ -660,6 +681,61 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                        TLS 1.3 & gRPC bounded payloads)
 
 ## 6.2.1 Universal Chameleon Polyglot Interop Engine (`use lchameleon` — 9 Ecosystems)
+- **What works today: three doors to foreign code.** Use them instead of writing a library again.
+  1. *Build-time C ABI* (Linux, Windows): `extern "c" fn name(...)` with `[ffi] libs` in `lume.toml` or
+     `lume build --link <lib>`; any library with a C ABI (C, C++ `extern "C"`, Rust `cdylib`, Go `c-shared`, Zig).
+  2. *Run-time C ABI door on Linux* (`use std/cabi`): `cabi_open(path)` / `cabi_open_pinned(path, sha256_hex)` load ANY
+     shared library (.so) while the program runs; `cabi_sym(lib, name)`; `cabi_call(fp, sig, args)` calls it through
+     the system's libffi. `sig` is the return type then one letter per argument: `i` 64-bit integer or pointer, `w`
+     C int, `u` unsigned 32-bit, `d` double, `f` float, `v` no result; e.g. `f64_from_bits(cabi_call(cabi_sym(m,
+     "pow"), "ddd", [f64_bits(f64("2.0")), f64_bits(f64("10.0"))]))`. Helpers `cabi_cstr`, `cabi_str_at`, `cabi_bytes_at`,
+     `cabi_prepare` / `cabi_invoke` for a hot loop. No build option: the module carries `## @link` lines.
+     `cabi_open` admits a SYSTEM library only (a bare name is looked up in the system library folders, never
+     through LD_LIBRARY_PATH; the file and every folder up to / are root's and nobody else can write them);
+     any other file enters by `cabi_open_pinned`, and the bytes hashed are the bytes loaded (a private in-memory
+     copy). `cabi_open_global(name)` makes the symbols visible to later libraries (an interpreter and its
+     extension modules). A `d` / `f` argument is the bits of the double (`f64_bits(x)`).
+     *Run-time C ABI door on Windows*: `chameleon_c_open(path)` loads a signed DLL from System32 or Program Files;
+     `chameleon_c_open_pinned(path, sha256_hex)` loads ANY DLL whose SHA-256 is the one written in the program.
+     Then `chameleon_c_sym(lib, name)` and `chameleon_c_call(fp, args)`: integers and pointers as they are, a
+     double as `f64_bits(x)`, a float as `ws_f32_of(f64_bits(x))`, in any position; `chameleon_c_call_fp` (and
+     `ws_callx` / `ws_vcallx` in winsys) answer a floating-point result as bits (`f64_from_bits(r)`). Pass a
+     buffer as `buf_addr(b)` of a let-bound buffer. Helpers: `chameleon_c_cstr(s)`, `chameleon_c_str_at(addr, max)`,
+     `chameleon_c_int32(v)`. Worked example: `use std/opus` (libopus) is 60 lines over this door.
+     `chameleon_c_call_sig(fp, sig, args)` is the same call described by the letters of `cabi_call`. A signature
+     is the file's own Authenticode signature or a Windows security catalog's. A pinned DLL is loaded through the
+     final path of the very handle that was hashed, and its dependencies come from System32 alone (open a
+     dependency that sits beside it first, under its own pin).
+     *One door value for every system*: `cabi_door()` (Linux) and `chameleon_door()` (Windows) answer the same
+     record (`open`, `open_global`, `open_pinned`, `sym`, `call`, `cstr`, `str_at`, `bytes_at`); a binding written
+     against it runs on both. Two ship with Lume: `use std/sqlite` (the system's SQLite: `sqlite_open(door,
+     path)`, `sqlite_exec`, `sqlite_query(db, sql, params)` -> `cols`, `rows`) and `use std/cpython` (CPython
+     inside the process: `python_open(door)`, `python_import`, `python_call`, `python_eval`, values both ways;
+     `python_memoryview` and `python_dlpack` hand a Lume buffer to Python without a copy).
+  3. *Isolated door* (every system with processes): the other language runs in ITS OWN runtime, in a child process
+     with a mandatory time limit; a crash or a hang there never takes the Lume program down.
+     `chameleon_call(lang, target, function, args_json, timeout_ms)` -> `ok, result, err` (result is JSON text) for
+     `python` (any module: `chameleon_call("python", "math", "sqrt", "[16]", 20000)`), `node` / `javascript` /
+     `typescript` (any npm package or file), `dotnet` (any static method of a .NET type), `java` (any public static
+     method on the class path, JDK 11+). `chameleon_run(lang, source, stdin_text, timeout_ms)` -> `ok, status, out,
+     err, timed_out` runs a whole program in `python node javascript typescript dotnet java ruby php perl lua r
+     julia go rust c cpp` (the last three are compiled first). `chameleon_runtime(lang)` is the runtime's path or
+     an empty string when it is not installed; `chameleon_languages()` lists the names.
+     Nothing runs on the word of PATH alone: the runtime found there must be vouched for by the system (Windows:
+     a valid Authenticode or catalog signature; Linux: a root-owned file in root-owned folders), else the call is
+     refused. A runtime installed elsewhere runs under contract: `chameleon_run_pinned(lang, chameleon_pin(path,
+     sha256_hex), source, stdin_text, timeout_ms)` and `chameleon_call_pinned(lang, pin, target, function,
+     args_json, timeout_ms)`. `chameleon_runtime_trusted(path)` tells which case applies. Each run keeps its
+     files in a folder of its own that only this user can enter.
+- **The rule of the doors: nothing enters unsigned or without a contract.** A library or a runtime is admitted
+  when the system vouches for it, or when the program names its SHA-256; a relative name, a folder others can
+  write, a changed file are refused with the reason in `err`. Every foreign result is `unverified` until checked.
+- **`## @link NAME`** (a whole line in a program or in a module it uses) links the program against a library, as
+  `--link NAME` does; `lume build`, `lume run` and `lume test` honour it.
+- **Not yet:** the run-time C ABI door on macOS, struct-by-value arguments, callbacks from C into Lume (other
+  than the window procedure), a binding generator from C headers, and persistent sessions of
+  the isolated door (each call starts a process, 50-300 ms). The items below describe the boundary laws and the
+  adapter text that `lume chameleon` / `lume adapt` print; they do not load a library by themselves.
 - **9 Verified Foreign Ecosystems:** `c_abi` (C/C++ `.h`/`.dll`/`.so` Win64 32-byte shadow space & SysV ABI),
   `rust_cdylib` (Rust `cdylib` Perceus ownership transfer & unwind guard), `python_capi` (CPython
   `PyObject*` refcount conservation & zero-copy DLPack tensors), `node_napi_wasm` (Node-API & WASM
@@ -1000,6 +1076,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   `lume soak`; each entry carries the hash of the previous one and the gate re-verifies the chain before appending.
 
 ### Wave 12 Industrial Commands (Domains `#116..#121`) and the Wave 13 Closure
+  lume build [--subsystem windows] [--icon <f.ico>] [--manifest <f.xml>] [--version-info <k=v,...>] <src.src> [-o <out>]   Windows PE resources (GUI subsystem, icon, manifest, VERSIONINFO Details tab)
   lume build --dwarf|-g <src.src> [-o <out>]             DWARF v4 line table and symbols (`.debug_line`, `.debug_info`, `.debug_abbrev`, `.symtab`, `.strtab`)
   lume build --keep-proven-checks|--critical <src.src>   Keep the run-time check of every proven `ensures` (defence in depth)
   lume build --target aarch64-linux-gnu|aarch64-elf|riscv64-linux-gnu|riscv64-none-elf|riscv64-none-bin|riscv32-none-elf|riscv32-none-bin <kernel.src> -o <out>
@@ -1310,7 +1387,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)
   lume describe|--describe [--json]
   lume targets|--targets [--json]
-  lume build [--json] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
+  lume build [--json] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
   lume run [--json] [--memory] [--profile] <source.src> [program-arguments]
   lume test [--json] [--filter <value>] [--jobs <value>] <source.src>...

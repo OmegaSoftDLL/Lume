@@ -7,22 +7,28 @@
 ## request, so `lume build`, `lume run` and `lume test` need no option. On Windows the same door is `chameleon_c_open` /
 ## `chameleon_c_open_pinned` of `use lchameleon`.
 ##
-##   cabi_open(path) -> {ok, h, err}            path: a library name the loader resolves ("libz.so.1") or a full path
-##   cabi_open_pinned(path, sha256_hex)         a full path, loaded only when the file has exactly that SHA-256
+##   cabi_open(name) -> {ok, h, err}            a SYSTEM library: a bare name ("libz.so.1", found in the system library
+##                                              directories) or a full path; root-owned, writable by nobody else
+##   cabi_open_global(name)                     the same, its symbols visible to libraries loaded later (interpreters)
+##   cabi_open_pinned(path, sha256_hex)         ANY file, under contract: loaded only when it has exactly that SHA-256
+##                                              (the bytes hashed are the bytes loaded: a private in-memory copy)
 ##   cabi_sym(lib, name) -> int                 the address of a function or a variable, 0 when it is not exported
 ##   cabi_call(fp, sig, args) -> int            call fp. sig is the return type then one letter per argument:
 ##                                                i  64-bit integer or pointer      w  signed 32-bit int (C `int`)
 ##                                                u  unsigned 32-bit int            d  double        f  float
 ##                                                v  no result (return type only)
-##                                              args is a list with one value per argument: an int for i / w / u, an
-##                                              f64 for d / f. The result is an int; for a d or f result it is the
-##                                              IEEE-754 bits of the double (`f64_from_bits(r)`). A buffer is passed as
+##                                              args is a list with one int per argument; a d or f argument is the
+##                                              IEEE-754 bits of the double (`f64_bits(x)`). The result is an int; for
+##                                              a d or f result it is the bits of the double (`f64_from_bits(r)`), the
+##                                              same convention as `chameleon_c_call_sig` on Windows. A buffer is passed as
 ##                                              `buf_addr(b)` of a let-bound buffer that is used again after the call.
 ##   cabi_prepare(sig) -> {ok, ...} / cabi_invoke(cif, fp, args) -> int     the same in two steps, for a hot loop
 ##   cabi_cstr(s) -> buf                        a NUL-terminated copy of s to pass as `buf_addr`
 ##   cabi_str_at(addr, max) -> str              the C string at an address (at most max bytes)
 ##   cabi_bytes_at(addr, n) -> buf              n bytes copied from an address
 ##   cabi_last_error() -> str                   the loader's last message
+##   cabi_door() -> door                        this door as a value, for the modules written once for every system
+##                                              (`use std/sqlite`, ...): {ok, os, open, sym, call, cstr, str_at, bytes_at}
 ## @link libc.so.6
 ## @link libffi.so.8
 use fs_sha256_file
@@ -40,13 +46,58 @@ fn cabi_bytes_at(addr, n) = if addr == 0 or n <= 0 then buf_new(0) else let b = 
 fn cabi_str_at(addr, max) = if addr == 0 or max <= 0 then "" else let n = strnlen(addr, max) in buf_to_str(cabi_bytes_at(addr, n), 0, n)
 fn cabi_last_error() = cabi_str_at(dlerror(), 1024)
 fn cabi_cstr(s) = let n = count(s) in buf_copy(buf_new(n + 1), 0, buf_from_str(s), 0, n)
-fn cabi_open(path) = if path == "" then cabi_fail("no library name") else let h = dlopen(path, 2) in if h == 0 then cabi_fail("cannot load " + path + ": " + cabi_last_error()) else {ok: 1, h: h, err: ""}
+## --- what may enter -------------------------------------------------------------------------------------------------
+## Nothing is loaded on the program's word alone. cabi_open admits a SYSTEM library: a file owned by root that nobody
+## else can write, every directory up to / the same (a bare name is looked up only in the system library
+## directories, never through LD_LIBRARY_PATH or the current directory). Any other file enters only under contract:
+## cabi_open_pinned loads it when its SHA-256 is the one written in the program, and what is hashed is what is
+## loaded -- the file is first copied into an anonymous memory file (memfd) that no other process can change.
+fn cabi_sys_dirs() = ["/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/lib64", "/lib64", "/usr/lib", "/lib", "/usr/local/lib"]
+## stat (system call 4): st_mode at 24, st_uid at 28 (x86-64)
+fn cabi_stat(path) = let st = buf_new(160) in let p = cabi_cstr(path) in let rc = sys_call(4, buf_addr(p), buf_addr(st), 0, 0, 0) in if rc != 0 or buf_len(p) == 0 then {ok: 0, mode: 0, uid: 0 - 1} else {ok: 1, mode: bit_and(buf_get_u64le(st, 24), 4294967295), uid: bit_and(buf_get_u64le(st, 28), 4294967295)}
+fn cabi_root_only(path) = let s = cabi_stat(path) in s.ok == 1 and s.uid == 0 and bit_and(s.mode, 18) == 0
+fn cabi_dir_of(p, i) = if i <= 0 then "/" else if at(p, i) == "/" then slice(p, 0, i) else cabi_dir_of(p, i - 1)
+fn cabi_has_dotdot(p, i) = if i + 2 > count(p) then false else if slice(p, i, i + 2) == ".." then true else cabi_has_dotdot(p, i + 1)
+fn cabi_has_slash(p, i) = if i >= count(p) then false else if at(p, i) == "/" then true else cabi_has_slash(p, i + 1)
+fn cabi_chain(p) = if p == "" or not cabi_root_only(p) then false else if p == "/" then true else cabi_chain(cabi_dir_of(p, count(p) - 1))
+fn cabi_is_system(path) = count(path) > 1 and at(path, 0) == "/" and not cabi_has_dotdot(path, 0) and fs_path_exists(path) == 1 and cabi_chain(path)
+fn cabi_find(dirs, name) = match dirs
+    Nil        => ""
+    Cons(d, t) => let p = d + "/" + name in if cabi_is_system(p) then p else cabi_find(t, name)
+## the full path of a system library, "" when the name is not one
+fn cabi_resolve(name) = if name == "" then "" else if cabi_has_slash(name, 0) then (if cabi_is_system(name) then name else "") else cabi_find(cabi_sys_dirs(), name)
+fn cabi_load(path, flags, shown) = let h = dlopen(path, flags) in if h == 0 then cabi_fail("cannot load " + shown + ": " + cabi_last_error()) else {ok: 1, h: h, err: ""}
+fn cabi_open_flags(name, flags) = if name == "" then cabi_fail("no library name") else let p = cabi_resolve(name) in if p == "" then cabi_fail("refused: " + name + " is not a system library (a root-owned file nobody else can write, in the system library directories); load it with cabi_open_pinned and its SHA-256") else cabi_load(p, flags, name)
+fn cabi_open(name) = cabi_open_flags(name, 2)
+## the same, with the library's symbols visible to the libraries loaded after it (RTLD_GLOBAL): what an interpreter
+## needs so that its own extension modules resolve against it
+fn cabi_open_global(name) = cabi_open_flags(name, 258)
 fn cabi_hex_low(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in cabi_hex_low(s, i + 1, acc + (if c >= 65 and c <= 70 then chr(c + 32) else chr(c)))
-fn cabi_open_pinned(path, sha256_hex) = if count(sha256_hex) != 64 then cabi_fail("refused: the pin must be the 64 hexadecimal digits of the file's SHA-256") else if count(path) < 2 or at(path, 0) != "/" then cabi_fail("refused: " + path + " is not a full path") else if fs_path_exists(path) == 0 then cabi_fail("not found: " + path) else let got = fs_sha256_file(path) in if got != cabi_hex_low(sha256_hex, 0, "") then cabi_fail("refused: " + path + " has SHA-256 " + got + ", not the pinned one") else cabi_open(path)
+## copy the file into a memfd (memfd_create 319, open 2, sendfile 40, close 3): the descriptor of the private copy, < 0 on error
+fn cabi_pump(m, fd, total) = let n = sys_call(40, m, fd, 0, 1048576, 0) in if n > 0 then cabi_pump(m, fd, total + n) else if n == 0 then total else 0 - 1
+fn cabi_private_copy(path) = let p = cabi_cstr(path) in let fd = sys_call(2, buf_addr(p), 0, 0, 0, 0) in if fd < 0 or buf_len(p) == 0 then 0 - 1 else let nm = cabi_cstr("lume-chameleon") in let m = sys_call(319, buf_addr(nm), 0, 0, 0, 0) in if m < 0 or buf_len(nm) == 0 then (let c = sys_call(3, fd, 0, 0, 0, 0) in 0 - 1) else let n = cabi_pump(m, fd, 0) in let c = sys_call(3, fd, 0, 0, 0, 0) in if n <= 0 then (let c2 = sys_call(3, m, 0, 0, 0, 0) in 0 - 1) else m
+fn cabi_open_pinned(path, sha256_hex) =
+    if count(sha256_hex) != 64 then
+        cabi_fail("refused: the pin must be the 64 hexadecimal digits of the file's SHA-256")
+    else if count(path) < 2 or at(path, 0) != "/" then
+        cabi_fail("refused: " + path + " is not a full path")
+    else if fs_path_exists(path) == 0 then
+        cabi_fail("not found: " + path)
+    else
+        let m = cabi_private_copy(path) in
+        if m < 0 then
+            cabi_fail("refused: " + path + " cannot be read")
+        else
+            let mp = "/proc/self/fd/" + str(m) in
+            let got = fs_sha256_file(mp) in
+            if got != cabi_hex_low(sha256_hex, 0, "") then
+                (let c = sys_call(3, m, 0, 0, 0, 0) in cabi_fail("refused: " + path + " has SHA-256 " + got + ", not the pinned one"))
+            else
+                cabi_load(mp, 2, path)
 fn cabi_sym(lib, name) = if lib.ok != 1 or name == "" then 0 else dlsym(lib.h, name)
 
 ## --- the call: libffi -------------------------------------------------------------------------------------------------
-fn cabi_ffi() = dlopen("libffi.so.8", 2)
+fn cabi_ffi() = let p = cabi_resolve("libffi.so.8") in if p == "" then 0 else dlopen(p, 2)
 fn cabi_type_name(c) = if c == "i" then "ffi_type_sint64" else if c == "w" then "ffi_type_sint32" else if c == "u" then "ffi_type_uint32" else if c == "d" then "ffi_type_double" else if c == "f" then "ffi_type_float" else if c == "v" then "ffi_type_void" else ""
 fn cabi_sig_ok(sig, i) = if i >= count(sig) then count(sig) >= 1 and count(sig) <= 33 else if cabi_type_name(at(sig, i)) == "" or (i > 0 and at(sig, i) == "v") then false else cabi_sig_ok(sig, i + 1)
 fn cabi_types(ffi, sig, i, b) = if i >= count(sig) then b else cabi_types(ffi, sig, i + 1, buf_set_u64le(b, 8 * (i - 1), dlsym(ffi, cabi_type_name(at(sig, i)))))
@@ -83,7 +134,7 @@ fn cabi_f64_bits(f) =
     if e == 0 then bit_shl(hi, 52)
     else if e == 255 then bit_shl(hi + 2047, 52) + bit_shl(m, 29)
     else bit_shl(hi + e + 896, 52) + bit_shl(m, 29)
-fn cabi_arg_bits(c, v) = if c == "d" then f64_bits(v) else if c == "f" then cabi_f32_bits(f64_bits(v)) else if c == "w" or c == "u" then bit_and(v, 4294967295) else v
+fn cabi_arg_bits(c, v) = if c == "d" then v else if c == "f" then cabi_f32_bits(v) else if c == "w" or c == "u" then bit_and(v, 4294967295) else v
 fn cabi_fill(sig, args, i, vals, ptrs) = match args
     Nil        => i
     Cons(v, t) => if i >= count(sig) - 1 then i + 1 else let a = buf_set_u64le(vals, 8 * i, cabi_arg_bits(at(sig, i + 1), v)) in let p = buf_set_u64le(ptrs, 8 * i, buf_addr(vals) + 8 * i) in cabi_fill(sig, t, i + 1, vals, ptrs)
@@ -103,15 +154,18 @@ fn cabi_invoke(cif, fp, args) =
             if buf_len(vals) + buf_len(ptrs) + buf_len(cif.types) > 0 then cabi_result(at(cif.sig, 0), buf_get_u64le(rv, 0)) else 0
 fn cabi_call(fp, sig, args) = cabi_invoke(cabi_prepare(sig), fp, args)
 
+fn cabi_door() = {ok: 1, os: "linux", open: cabi_open, open_global: cabi_open_global, open_pinned: cabi_open_pinned, sym: cabi_sym, call: cabi_call, cstr: cabi_cstr, str_at: cabi_str_at, bytes_at: cabi_bytes_at}
+
 ## --- tests: the system's own libraries ---------------------------------------------------------------------------------
-fn test_loads_and_refuses() = let z = cabi_open("libz.so.1") in let no = cabi_open("libno-such-lume-probe.so.9") in z.ok == 1 and cabi_sym(z, "crc32") != 0 and cabi_sym(z, "no_such_function_lume") == 0 and no.ok == 0 and count(no.err) > 20 and (cabi_open("")).ok == 0 and cabi_sym(no, "crc32") == 0
+fn test_loads_and_refuses() = let z = cabi_open("libz.so.1") in let no = cabi_open("libno-such-lume-probe.so.9") in z.ok == 1 and cabi_sym(z, "crc32") != 0 and cabi_sym(z, "no_such_function_lume") == 0 and no.ok == 0 and count(no.err) > 20 and (cabi_open("")).ok == 0 and cabi_sym(no, "crc32") == 0 and (cabi_open("/tmp/libz.so.1")).ok == 0 and (cabi_open("../lib/libz.so.1")).ok == 0
 fn test_integers_and_pointers() = let z = cabi_open("libz.so.1") in let data = buf_from_str("123456789") in let crc = cabi_call(cabi_sym(z, "crc32"), "iiiu", [0, buf_addr(data), 9]) in let ver = cabi_str_at(cabi_call(cabi_sym(z, "zlibVersion"), "i", Nil), 32) in buf_len(data) == 9 and crc == 3421780262 and count(ver) >= 3 and at(ver, 0) == "1"
-fn test_doubles() = let m = cabi_open("libm.so.6") in f64_from_bits(cabi_call(cabi_sym(m, "pow"), "ddd", [f64("2.0"), f64("10.0")])) == f64("1024.0") and f64_from_bits(cabi_call(cabi_sym(m, "sqrt"), "dd", [f64("2.25")])) == f64("1.5") and f64_from_bits(cabi_call(cabi_sym(m, "ldexp"), "ddw", [f64("0.75"), 4])) == f64("12.0")
-fn test_floats() = let m = cabi_open("libm.so.6") in f64_from_bits(cabi_call(cabi_sym(m, "sqrtf"), "ff", [f64("6.25")])) == f64("2.5") and f64_from_bits(cabi_call(cabi_sym(m, "powf"), "fff", [f64("2.0"), f64("0.5")])) == f64_from_bits(cabi_f64_bits(1068827891)) and cabi_f32_bits(f64_bits(f64("1.0"))) == 1065353216 and cabi_f32_bits(f64_bits(f64("-0.1"))) == 3184315597 and cabi_f64_bits(1065353216) == f64_bits(f64("1.0"))
+fn test_doubles() = let m = cabi_open("libm.so.6") in f64_from_bits(cabi_call(cabi_sym(m, "pow"), "ddd", [f64_bits(f64("2.0")), f64_bits(f64("10.0"))])) == f64("1024.0") and f64_from_bits(cabi_call(cabi_sym(m, "sqrt"), "dd", [f64_bits(f64("2.25"))])) == f64("1.5") and f64_from_bits(cabi_call(cabi_sym(m, "ldexp"), "ddw", [f64_bits(f64("0.75")), 4])) == f64("12.0")
+fn test_floats() = let m = cabi_open("libm.so.6") in f64_from_bits(cabi_call(cabi_sym(m, "sqrtf"), "ff", [f64_bits(f64("6.25"))])) == f64("2.5") and f64_from_bits(cabi_call(cabi_sym(m, "powf"), "fff", [f64_bits(f64("2.0")), f64_bits(f64("0.5"))])) == f64_from_bits(cabi_f64_bits(1068827891)) and cabi_f32_bits(f64_bits(f64("1.0"))) == 1065353216 and cabi_f32_bits(f64_bits(f64("-0.1"))) == 3184315597 and cabi_f64_bits(1065353216) == f64_bits(f64("1.0"))
 fn test_signed_32_bit_results() = let c = cabi_open("libc.so.6") in cabi_call(cabi_sym(c, "abs"), "ww", [0 - 7]) == 7 and cabi_call(cabi_sym(c, "atoi"), "wi", [buf_addr(cabi_cstr("-42"))]) == 0 - 42 and cabi_call(cabi_sym(c, "toupper"), "ww", [97]) == 65
 fn test_many_arguments() = let c = cabi_open("libc.so.6") in let out = buf_new(64) in let fmt = cabi_cstr("%d-%d-%d-%d-%d-%d-%d-%d") in let cif = cabi_prepare("wiiiwwwwwwww") in cif.ok == 1 and count(cif.sig) == 12
 fn test_bad_signatures() = (cabi_prepare("")).ok == 0 and (cabi_prepare("ix")).ok == 0 and (cabi_prepare("iv")).ok == 0 and cabi_call(0, "i", Nil) == 0 and cabi_call(1, "q", Nil) == 0 and (let c = cabi_open("libc.so.6") in cabi_call(cabi_sym(c, "abs"), "ww", Nil) == 0)
-fn test_pinned() = let p = "/usr/lib/x86_64-linux-gnu/libz.so.1" in if fs_path_exists(p) == 0 then true else let good = fs_sha256_file(p) in (cabi_open_pinned(p, good)).ok == 1 and (cabi_open_pinned(p, "0000000000000000000000000000000000000000000000000000000000000000")).ok == 0 and (cabi_open_pinned("libz.so.1", good)).ok == 0 and (cabi_open_pinned(p, "abc")).ok == 0
+fn test_pinned() = let src = cabi_resolve("libz.so.1") in let p = "/tmp/lume_cabi_pin_" + str(os_getpid()) + ".so" in if src == "" or fs_copy(src, p) != 1 then false else let good = fs_sha256_file(p) in let plain = cabi_open(p) in let ok = cabi_open_pinned(p, good) in let crc = cabi_call(cabi_sym(ok, "crc32"), "iiiu", [0, buf_addr(cabi_cstr("123456789")), 9]) in let bad = cabi_open_pinned(p, "0000000000000000000000000000000000000000000000000000000000000000") in let ap = fs_append_sync(p, "x") in let changed = cabi_open_pinned(p, good) in let rm = fs_remove(p) in plain.ok == 0 and ok.ok == 1 and crc == 3421780262 and bad.ok == 0 and changed.ok == 0 and (cabi_open_pinned("libz.so.1", good)).ok == 0 and (cabi_open_pinned(p, "abc")).ok == 0
+fn test_system_rule() = cabi_resolve("libz.so.1") != "" and cabi_is_system(cabi_resolve("libc.so.6")) and not cabi_is_system("/tmp") and not cabi_root_only("/tmp") and cabi_resolve("no-such-lume.so") == ""
 ## a real codec through the door: libopus, when it is installed
 fn cabi_t_tone(b, i, n) = if i >= n then b else let v = (if (i / 54) % 2 == 0 then 8000 else 57536) in let a = buf_set(buf_set(b, 4 * i, v % 256), 4 * i + 1, v / 256) in let c = buf_set(buf_set(b, 4 * i + 2, v % 256), 4 * i + 3, v / 256) in cabi_t_tone(b, i + 1, n)
 fn test_libopus_round_trip() = let o = cabi_open("libopus.so.0") in if o.ok != 1 then true else let err = buf_new(8) in let enc = cabi_call(cabi_sym(o, "opus_encoder_create"), "iwwwi", [48000, 2, 2049, buf_addr(err)]) in let dec = cabi_call(cabi_sym(o, "opus_decoder_create"), "iwwi", [48000, 2, buf_addr(err)]) in let pcm = cabi_t_tone(buf_new(3840), 0, 960) in let pkt = buf_new(4000) in let n = cabi_call(cabi_sym(o, "opus_encode"), "wiiwiw", [enc, buf_addr(pcm), 960, buf_addr(pkt), 4000]) in let out = buf_new(3840) in let m = cabi_call(cabi_sym(o, "opus_decode"), "wiiwiww", [dec, buf_addr(pkt), n, buf_addr(out), 960, 0]) in enc != 0 and dec != 0 and n > 20 and n < 1500 and m == 960 and buf_len(pcm) + buf_len(out) + buf_len(err) == 7688 and slice(cabi_str_at(cabi_call(cabi_sym(o, "opus_get_version_string"), "i", Nil), 40), 0, 7) == "libopus"

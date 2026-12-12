@@ -1,0 +1,84 @@
+## sqlite.src -- SQLite through the chameleon (`use std/sqlite`): the real SQLite library of the system, not a
+## reimplementation. One module for every system: it is written against a chameleon door value.
+##     Linux:    use std/cabi      ... sqlite_open(cabi_door(), "app.db")          (libsqlite3.so.0)
+##     Windows:  use lchameleon    ... sqlite_open(chameleon_door(), "app.db")     (System32\winsqlite3.dll)
+##
+##   sqlite_open(door, path) -> {ok, db, err}            path of the database file (created when absent), ":memory:"
+##   sqlite_open_lib(door, lib, path)                    the same over a library the program opened itself (a pinned one)
+##   sqlite_exec(db, sql) -> {ok, err}                   statements without results (several, separated by ;)
+##   sqlite_query(db, sql, params) -> {ok, cols, rows, err}   one statement; params is a list of strings bound to ?1 ?2 ...
+##                                                       cols: list of column names; rows: list of rows, a row is a
+##                                                       list of strings (NULL is "")
+##   sqlite_query_typed(db, sql, params)                 the same, a cell is {t, v}: t "null" "int" "float" "text" "blob"
+##   sqlite_changes(db) -> int                           rows changed by the last statement
+##   sqlite_last_id(db) -> int                           rowid of the last insert
+##   sqlite_version(db) -> str
+##   sqlite_close(db) -> 1/0
+fn sq_fail(err) = {ok: 0, db: {ok: 0, h: 0, door: {ok: 0}, lib: {ok: 0, h: 0, err: ""}}, err: err}
+fn sq_lib_path(door) = if door.os == "windows" then os_getenv("SystemRoot") + chr(92) + "System32" + chr(92) + "winsqlite3.dll" else "libsqlite3.so.0"
+fn sq_f(db, name) = (db.door.sym)(db.lib, name)
+fn sq_call(db, name, sig, args) = (db.door.call)(sq_f(db, name), sig, args)
+fn sq_errmsg(db) = (db.door.str_at)(sq_call(db, "sqlite3_errmsg", "ii", [db.h]), 2048)
+fn sqlite_open_lib(door, lib, path) =
+    if door.ok != 1 or lib.ok != 1 then
+        sq_fail(if lib.ok != 1 then lib.err else "no chameleon door")
+    else if (door.sym)(lib, "sqlite3_open_v2") == 0 then
+        sq_fail("the library does not export sqlite3_open_v2")
+    else
+        let pp = buf_new(8) in
+        let name = (door.cstr)(path) in
+        let rc = (door.call)((door.sym)(lib, "sqlite3_open_v2"), "wiiwi", [buf_addr(name), buf_addr(pp), 6, 0]) in
+        let h = buf_get_u64le(pp, 0) in
+        let db = {ok: 1, h: h, door: door, lib: lib} in
+        if buf_len(name) == 0 or h == 0 then
+            sq_fail("sqlite3_open_v2 failed (" + str(rc) + ")")
+        else if rc != 0 then
+            (let e = sq_errmsg(db) in let c = sq_call(db, "sqlite3_close", "wi", [h]) in sq_fail("cannot open " + path + ": " + e))
+        else
+            {ok: 1, db: db, err: ""}
+fn sqlite_open(door, path) = if door.ok != 1 then sq_fail("no chameleon door") else sqlite_open_lib(door, (door.open)(sq_lib_path(door)), path)
+fn sqlite_close(db) = if db.ok != 1 or db.h == 0 then 0 else if sq_call(db, "sqlite3_close", "wi", [db.h]) == 0 then 1 else 0
+fn sqlite_changes(db) = if db.ok != 1 then 0 else sq_call(db, "sqlite3_changes", "wi", [db.h])
+fn sqlite_last_id(db) = if db.ok != 1 then 0 else sq_call(db, "sqlite3_last_insert_rowid", "ii", [db.h])
+fn sqlite_version(db) = if db.ok != 1 then "" else (db.door.str_at)(sq_call(db, "sqlite3_libversion", "i", Nil), 64)
+fn sq_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => sq_rev(t, Cons(h, acc))
+## bind every parameter as text (SQLITE_TRANSIENT = -1: SQLite copies it before the call returns)
+fn sq_bind(db, st, params, i) = match params
+    Nil        => 0
+    Cons(p, t) => let b = (db.door.cstr)(p) in let rc = sq_call(db, "sqlite3_bind_text", "wiwiwi", [st, i, buf_addr(b), count(p), 0 - 1]) in if rc != 0 or buf_len(b) == 0 then rc + 1000 else sq_bind(db, st, t, i + 1)
+fn sq_cols(db, st, i, n, acc) = if i >= n then sq_rev(acc, Nil) else sq_cols(db, st, i + 1, n, Cons((db.door.str_at)(sq_call(db, "sqlite3_column_name", "iiw", [st, i]), 1024), acc))
+fn sq_type_name(t) = if t == 1 then "int" else if t == 2 then "float" else if t == 3 then "text" else if t == 4 then "blob" else "null"
+fn sq_cell_text(db, st, i) = let p = sq_call(db, "sqlite3_column_text", "iiw", [st, i]) in let n = sq_call(db, "sqlite3_column_bytes", "wiw", [st, i]) in if p == 0 or n <= 0 then "" else let b = (db.door.bytes_at)(p, n) in buf_to_str(b, 0, n)
+fn sq_row(db, st, i, n, typed, acc) = if i >= n then sq_rev(acc, Nil) else let t = sq_call(db, "sqlite3_column_type", "wiw", [st, i]) in let v = (if t == 5 then "" else sq_cell_text(db, st, i)) in sq_row(db, st, i + 1, n, typed, Cons(if typed == 1 then {t: sq_type_name(t), v: v} else v, acc))
+fn sq_rows(db, st, n, typed, acc) = let rc = sq_call(db, "sqlite3_step", "wi", [st]) in if rc == 100 then sq_rows(db, st, n, typed, Cons(sq_row(db, st, 0, n, typed, Nil), acc)) else {rc: rc, rows: sq_rev(acc, Nil)}
+fn sq_qfail(err) = {ok: 0, cols: Nil, rows: Nil, err: err}
+fn sq_query(db, sql, params, typed) =
+    if db.ok != 1 or db.h == 0 then
+        sq_qfail("the database is not open")
+    else
+        let ps = buf_new(8) in
+        let text = (db.door.cstr)(sql) in
+        let rc = sq_call(db, "sqlite3_prepare_v2", "wiiwii", [db.h, buf_addr(text), 0 - 1, buf_addr(ps), 0]) in
+        let st = buf_get_u64le(ps, 0) in
+        if rc != 0 or st == 0 or buf_len(text) == 0 then
+            sq_qfail(sq_errmsg(db))
+        else if sq_bind(db, st, params, 1) != 0 then
+            (let e = sq_errmsg(db) in let f = sq_call(db, "sqlite3_finalize", "wi", [st]) in sq_qfail("bind: " + e))
+        else
+            let n = sq_call(db, "sqlite3_column_count", "wi", [st]) in
+            let cols = sq_cols(db, st, 0, n, Nil) in
+            let r = sq_rows(db, st, n, typed, Nil) in
+            let e = (if r.rc == 101 then "" else sq_errmsg(db)) in
+            let f = sq_call(db, "sqlite3_finalize", "wi", [st]) in
+            if r.rc == 101 then {ok: 1, cols: cols, rows: r.rows, err: ""} else sq_qfail(e)
+fn sqlite_query(db, sql, params) = sq_query(db, sql, params, 0)
+fn sqlite_query_typed(db, sql, params) = sq_query(db, sql, params, 1)
+fn sqlite_exec(db, sql) =
+    if db.ok != 1 or db.h == 0 then
+        {ok: 0, err: "the database is not open"}
+    else
+        let text = (db.door.cstr)(sql) in
+        let rc = sq_call(db, "sqlite3_exec", "wiiiii", [db.h, buf_addr(text), 0, 0, 0]) in
+        if rc == 0 and buf_len(text) > 0 then {ok: 1, err: ""} else {ok: 0, err: sq_errmsg(db)}
