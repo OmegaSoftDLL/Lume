@@ -715,8 +715,13 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      "strrev", ...)`) e `Modulo.funcao` nomeia uma funcao de um pacote Perl, modulo Ruby, classe PHP ou tabela Lua.
      `go`: o alvo e um caminho de import e a chamada compila um pequeno programa que pega a funcao por reflexao
      (`chameleon_call("go", "strings", "ToUpper", ...)`; um ultimo resultado do tipo `error` nao nulo e a
-     falha; de um limite de tempo que cubra a compilacao).
-     SESSOES, um runtime mantido vivo para varias chamadas (`python node javascript typescript dotnet java perl ruby php lua r`):
+     falha; de um limite de tempo que cubra a compilacao). `wasm`: o alvo e um arquivo `.wasm` e a funcao um dos
+     exports dele, executado pelo Node (`chameleon_call("wasm", "calc.wasm", "add", "[40, 2]", 20000)`); um
+     modulo que importa WASI o recebe sem argumentos, sem ambiente e sem pasta, qualquer outro import e recusado;
+     um resultado `i64` alem de 2^53 vem como texto JSON. A funcao `_start` roda um programa WASI (por exemplo um
+     feito por `lume build --target wasm32-wasi`): o array JSON sao os argumentos dele e a resposta e
+     `{"exit": codigo, "out": texto}`.
+     SESSOES, um runtime mantido vivo para varias chamadas (`python node javascript typescript dotnet java perl ruby php lua r wasm`):
      `let s = chameleon_session_open(ling)` -> `ok, err`; `chameleon_session_call(s, alvo, funcao, args_json,
      limite_ms)` -> `ok, result, err` como `chameleon_call`; `chameleon_session_close(s)` (uma vez). O que um modulo
      guarda em memoria fica entre as chamadas e uma chamada custa uma linha num pipe, nao a partida de um processo;

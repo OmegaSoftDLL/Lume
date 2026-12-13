@@ -743,8 +743,13 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      `Module.function` names a function of a Perl package, a Ruby module, a PHP class or a Lua table. `go`: the
      target is an import path and the call compiles a small program that takes the function by reflection
      (`chameleon_call("go", "strings", "ToUpper", ...)`; a last result of type `error` that is not nil is
-     the failure; give it a time limit that covers the compilation).
-     SESSIONS, one runtime kept alive for many calls (`python node javascript typescript dotnet java perl ruby php lua r`):
+     the failure; give it a time limit that covers the compilation). `wasm`: the target is a `.wasm` file and
+     the function one of its exports, run by Node (`chameleon_call("wasm", "calc.wasm", "add", "[40, 2]",
+     20000)`); a module that imports WASI gets it with no arguments, no environment and no folder, any other
+     import is refused; an `i64` result beyond 2^53 comes as a JSON string. The function `_start` runs a WASI
+     program (one built by `lume build --target wasm32-wasi`, for example): the JSON array is its arguments and
+     the answer is `{"exit": code, "out": text}`.
+     SESSIONS, one runtime kept alive for many calls (`python node javascript typescript dotnet java perl ruby php lua r wasm`):
      `let s = chameleon_session_open(lang)` -> `ok, err`; `chameleon_session_call(s, target, function, args_json,
      timeout_ms)` -> `ok, result, err` as `chameleon_call`; `chameleon_session_close(s)` (once). What a module
      keeps in memory stays between calls and a call costs a line on a pipe, not a process start; what the foreign
