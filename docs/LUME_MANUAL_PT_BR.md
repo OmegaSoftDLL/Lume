@@ -675,7 +675,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      `cmem_put_u8/u32/u64(end, v)`, `cmem_read(end, n)` -> buffer, `cmem_write(end, buf)`, `cmem_str(end, max)`,
      `cmem_put_str(end, s)`; um endereco ilegivel e uma resposta (0, vazio), nao uma queda. A biblioteca tem o
      proprio heap Lume: divide com o programa a memoria atras dos enderecos. O C deve chama-la na thread da
-     chamada, enquanto a chamada roda (`qsort`, `bsearch`, `EnumWindows`, `sqlite3_exec`).
+     chamada, enquanto a chamada roda (`qsort`, `bsearch`, `EnumWindows`, `sqlite3_exec`). O driver Lume e um
+     compilador sob a mesma regra das portas: onde o sistema nao o garante (instalacao sem assinatura no Windows)
+     compile a biblioteca antes com `lume build` e escreva o hash dela no programa, ou use
+     `chameleon_build_pinned("lume", chameleon_pin(caminho, sha256_hex), ...)`.
      `cabi_open` so admite biblioteca do SISTEMA (um nome simples e procurado nas pastas de biblioteca do sistema,
      nunca pelo LD_LIBRARY_PATH; o arquivo e cada pasta ate / sao do root e ninguem mais escreve neles); qualquer
      outro arquivo entra por `cabi_open_pinned`, e os bytes conferidos sao os bytes carregados (copia privada em
@@ -706,10 +709,14 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      `typescript` (qualquer pacote npm ou arquivo de modulo), `dotnet` (qualquer metodo estatico de um tipo .NET; o
      alvo `ARQUIVO::Namespace.Tipo` carrega antes um fonte C# ou um assembly), `java`
      (qualquer metodo publico estatico no class path, JDK 11+), `perl` (um modulo como `List::Util` ou um arquivo
-     `.pl` / `.pm`), `ruby` (uma biblioteca ou um arquivo `.rb`), `php` (um arquivo `.php`) e `lua` (um modulo ou um
-     arquivo `.lua`): nessas o alvo `-` significa as funcoes da propria linguagem (`chameleon_call("php", "-",
+     `.pl` / `.pm`), `ruby` (uma biblioteca ou um arquivo `.rb`), `php` (um arquivo `.php`), `lua` (um modulo ou um
+     arquivo `.lua`) e `r` (um pacote como `stats` ou um arquivo `.R`; um array JSON de numeros ou de textos chega
+     como vetor R): nessas o alvo `-` significa as funcoes da propria linguagem (`chameleon_call("php", "-",
      "strrev", ...)`) e `Modulo.funcao` nomeia uma funcao de um pacote Perl, modulo Ruby, classe PHP ou tabela Lua.
-     SESSOES, um runtime mantido vivo para varias chamadas (`python node javascript typescript perl ruby php lua`):
+     `go`: o alvo e um caminho de import e a chamada compila um pequeno programa que pega a funcao por reflexao
+     (`chameleon_call("go", "strings", "ToUpper", ...)`; um ultimo resultado do tipo `error` nao nulo e a
+     falha; de um limite de tempo que cubra a compilacao).
+     SESSOES, um runtime mantido vivo para varias chamadas (`python node javascript typescript dotnet java perl ruby php lua r`):
      `let s = chameleon_session_open(ling)` -> `ok, err`; `chameleon_session_call(s, alvo, funcao, args_json,
      limite_ms)` -> `ok, result, err` como `chameleon_call`; `chameleon_session_close(s)` (uma vez). O que um modulo
      guarda em memoria fica entre as chamadas e uma chamada custa uma linha num pipe, nao a partida de um processo;
@@ -786,8 +793,11 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   deixada de fora e o modulo a cita com o motivo; toda funcao escrita passou pela checagem de tipos de Lume. Um
   `.sql` ou OpenAPI da o modulo do `lume adapt`. Para biblioteca que deve continuar na linguagem dela, use `lume adapt`.
 - **Ainda nao:** a porta ABI C em execucao no macOS, callbacks que o C guarda e chama depois de outra thread,
-  parametros de ponto flutuante em callback, pontes de chamada e sessoes da porta isolada para r, julia e go
-  (rodam programas inteiros), sessoes para dotnet e java (cada chamada inicia um processo). Os itens abaixo descrevem as leis de fronteira que `lume chameleon` relata.
+  parametros de ponto flutuante em callback, ponte de chamada da porta isolada para julia (roda programas
+  inteiros), sessao para go (cada chamada compila e inicia um programa). `lume chameleon` relata, em
+  `doors`, o que as portas encontram nesta maquina (`chameleon_doors_json()`): para cada linguagem o runtime ou
+  compilador no PATH, se o sistema o garante, se tem ponte de chamada e sessao. Os itens abaixo descrevem as leis
+  de fronteira que o mesmo relatorio leva.
 - **9 Ecossistemas Estrangeiros Verificados:** `c_abi` (C/C++ `.h`/`.dll`/`.so` Win64 shadow space de 32 bytes e SysV ABI),
   `rust_cdylib` (Rust `cdylib` transferencia linear Perceus e guarda de unwind), `python_capi` (CPython
   `PyObject*` conservacao de refcount e tensores DLPack zero-copy), `node_napi_wasm` (Node-API e limites

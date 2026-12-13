@@ -704,7 +704,10 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      `cmem_put_u8/u32/u64(addr, v)`, `cmem_read(addr, n)` -> buffer, `cmem_write(addr, buf)`, `cmem_str(addr,
      max)`, `cmem_put_str(addr, s)`; an address that cannot be read is an answer (0, empty), not a crash. The
      library has its own Lume heap: it shares with the program the memory behind the addresses. C must call it
-     on the calling thread while the call runs (`qsort`, `bsearch`, `EnumWindows`, `sqlite3_exec`).
+     on the calling thread while the call runs (`qsort`, `bsearch`, `EnumWindows`, `sqlite3_exec`). The Lume
+     driver is a compiler under the same rule of the doors: where the system does not vouch for it (an unsigned
+     install on Windows) build the library ahead with `lume build` and write its hash in the program, or use
+     `chameleon_build_pinned("lume", chameleon_pin(path, sha256_hex), ...)`.
      `cabi_open` admits a SYSTEM library only (a bare name is looked up in the system library folders, never
      through LD_LIBRARY_PATH; the file and every folder up to / are root's and nobody else can write them);
      any other file enters by `cabi_open_pinned`, and the bytes hashed are the bytes loaded (a private in-memory
@@ -734,10 +737,14 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      `typescript` (any npm package or a module file), `dotnet` (any static method of a .NET type; the target
      `FILE::Namespace.Type` loads a C# source or an assembly first), `java` (any public static
      method on the class path, JDK 11+), `perl` (a module such as `List::Util` or a `.pl` / `.pm` file), `ruby` (a
-     library or a `.rb` file), `php` (a `.php` file) and `lua` (a module or a `.lua` file): there the target `-`
+     library or a `.rb` file), `php` (a `.php` file), `lua` (a module or a `.lua` file) and `r` (a package such
+     as `stats` or an `.R` file; a JSON array of numbers or of texts arrives as an R vector): there the target `-`
      means the functions of the language itself (`chameleon_call("php", "-", "strrev", ...)`) and
-     `Module.function` names a function of a Perl package, a Ruby module, a PHP class or a Lua table.
-     SESSIONS, one runtime kept alive for many calls (`python node javascript typescript perl ruby php lua`):
+     `Module.function` names a function of a Perl package, a Ruby module, a PHP class or a Lua table. `go`: the
+     target is an import path and the call compiles a small program that takes the function by reflection
+     (`chameleon_call("go", "strings", "ToUpper", ...)`; a last result of type `error` that is not nil is
+     the failure; give it a time limit that covers the compilation).
+     SESSIONS, one runtime kept alive for many calls (`python node javascript typescript dotnet java perl ruby php lua r`):
      `let s = chameleon_session_open(lang)` -> `ok, err`; `chameleon_session_call(s, target, function, args_json,
      timeout_ms)` -> `ok, result, err` as `chameleon_call`; `chameleon_session_close(s)` (once). What a module
      keeps in memory stays between calls and a call costs a line on a pipe, not a process start; what the foreign
@@ -813,8 +820,11 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   with the reason; every function written has passed the Lume type check. A `.sql` or OpenAPI file gives the
   `lume adapt` module. For a library that must keep running in its own language, use `lume adapt` instead.
 - **Not yet:** the run-time C ABI door on macOS, callbacks C keeps and calls later from another thread, floating
-  point parameters in a callback, call bridges and sessions of the isolated door for r, julia and go (they run
-  whole programs), sessions for dotnet and java (each call starts a process). The items below describe the boundary laws that `lume chameleon` reports.
+  point parameters in a callback, a call bridge of the isolated door for julia (it runs whole programs),
+  a session for go (each call compiles and starts a program). `lume chameleon` reports, under `doors`, what
+  the doors find on this machine (`chameleon_doors_json()`): for each language the runtime or compiler on PATH,
+  whether the system vouches for it, whether it has a call bridge and a session. The items below describe the
+  boundary laws the same report carries.
 - **9 Verified Foreign Ecosystems:** `c_abi` (C/C++ `.h`/`.dll`/`.so` Win64 32-byte shadow space & SysV ABI),
   `rust_cdylib` (Rust `cdylib` Perceus ownership transfer & unwind guard), `python_capi` (CPython
   `PyObject*` refcount conservation & zero-copy DLPack tensors), `node_napi_wasm` (Node-API & WASM
