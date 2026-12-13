@@ -728,8 +728,17 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      o que o codigo estrangeiro imprime nao atrapalha as respostas; uma chamada que passa do limite encerra o
      runtime e a sessao fica fechada (a chamada seguinte avisa). Sob contrato: `chameleon_session_open_pinned(ling,
      pin)`. `chameleon_run(ling, fonte, entrada, limite_ms)` ->
-     `ok, status, out, err, timed_out` roda um programa inteiro em `python node javascript typescript dotnet java
-     ruby php perl lua r julia go rust c cpp` (os tres ultimos sao compilados antes). `chameleon_runtime(ling)` e o
+     `ok, status, out, err, timed_out` roda um programa inteiro. Os 50 nomes de `chameleon_languages()` e o
+     programa que cada um precisa no PATH: `python` (python3, python), `node` = `javascript`, `typescript` (node
+     22.6 ou mais novo, senao deno ou bun), `deno`, `bun`, `dotnet` (C# pelo pwsh / powershell), `fsharp`
+     (dotnet), `java`, `kotlin` (kotlinc, kotlin), `scala` (scala, scala-cli), `groovy`, `clojure` (clojure,
+     clj), `ruby`, `php`, `perl`, `lua` (lua, lua5.4, luajit), `r` (Rscript), `julia`, `go`, `dart`, `swift`,
+     `zig`, `nim`, `d` (ldc2, dmd), `elixir`, `erlang` (escript), `haskell` (runghc, runhaskell), `ocaml`, `lisp`
+     (sbcl), `scheme` (guile), `racket`, `tcl` (tclsh), `awk` (gawk, awk, mawk), `octave` = `matlab`
+     (octave-cli, octave), `bash`, `powershell` (pwsh, powershell), `harbour` = `clipper` = `xbase` (hbrun),
+     `wasm` (node); compilados antes e depois executados: `c` (cc, gcc, clang), `cpp` (c++, g++, clang++),
+     `rust` (rustc), `cobol` (cobc), `fortran` (gfortran), `pascal` (fpc), `ada` (gnatmake), `objc` (clang,
+     gcc). `chameleon_runtime(ling)` e o
      caminho do runtime ou texto vazio quando nao esta instalado; `chameleon_languages()` lista os nomes.
      Nada roda so pela palavra do PATH: o runtime achado la precisa ser garantido pelo sistema (Windows: assinatura
      Authenticode ou de catalogo valida; Linux: arquivo do root em pastas do root), senao a chamada e recusada. Um

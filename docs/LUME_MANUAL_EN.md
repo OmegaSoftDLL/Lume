@@ -756,8 +756,16 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      code prints does not disturb the answers; a call past its time limit ends the runtime and the session is
      closed (the next call says so). Under contract: `chameleon_session_open_pinned(lang, pin)`.
      `chameleon_run(lang, source, stdin_text, timeout_ms)` -> `ok, status, out,
-     err, timed_out` runs a whole program in `python node javascript typescript dotnet java ruby php perl lua r
-     julia go rust c cpp` (the last three are compiled first). `chameleon_runtime(lang)` is the runtime's path or
+     err, timed_out` runs a whole program. The 50 names of `chameleon_languages()` and the program each needs
+     on PATH: `python` (python3, python), `node` = `javascript`, `typescript` (node 22.6 or newer, else deno or
+     bun), `deno`, `bun`, `dotnet` (C# through pwsh / powershell), `fsharp` (dotnet), `java`, `kotlin` (kotlinc,
+     kotlin), `scala` (scala, scala-cli), `groovy`, `clojure` (clojure, clj), `ruby`, `php`, `perl`, `lua` (lua,
+     lua5.4, luajit), `r` (Rscript), `julia`, `go`, `dart`, `swift`, `zig`, `nim`, `d` (ldc2, dmd), `elixir`,
+     `erlang` (escript), `haskell` (runghc, runhaskell), `ocaml`, `lisp` (sbcl), `scheme` (guile), `racket`,
+     `tcl` (tclsh), `awk` (gawk, awk, mawk), `octave` = `matlab` (octave-cli, octave), `bash`, `powershell`
+     (pwsh, powershell), `harbour` = `clipper` = `xbase` (hbrun), `wasm` (node); compiled first, then run: `c`
+     (cc, gcc, clang), `cpp` (c++, g++, clang++), `rust` (rustc), `cobol` (cobc), `fortran` (gfortran),
+     `pascal` (fpc), `ada` (gnatmake), `objc` (clang, gcc). `chameleon_runtime(lang)` is the runtime's path or
      an empty string when it is not installed; `chameleon_languages()` lists the names.
      Nothing runs on the word of PATH alone: the runtime found there must be vouched for by the system (Windows:
      a valid Authenticode or catalog signature; Linux: a root-owned file in root-owned folders), else the call is
