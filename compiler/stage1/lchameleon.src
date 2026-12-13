@@ -189,21 +189,70 @@ fn chameleon_c_call_fp(fp, args) -> unverified[int] = if fp == 0 then 0 else let
 ## chameleon_c_call_sig(fp, sig, args): the call described by letters, the same convention as cabi_call on Linux.
 ## sig: the result's letter, then one per argument -- i (64-bit integer or pointer), w (signed 32-bit), u (unsigned
 ## 32-bit), d (double), f (float), v (no result). args: one int per argument; a d or f argument is the IEEE-754 bits
-## of the double (`f64_bits(x)`). A d or f result is the bits of the double (`f64_from_bits(r)`).
-fn cham_sig_args(sig, i, args) = match args
+## of the double (`f64_bits(x)`). A d or f result is the bits of the double (`f64_from_bits(r)`). A dot goes before
+## the variable arguments of a variadic function ("wii.wd" is _snprintf(buf, n, fmt, int, double)); an f after it is
+## passed as a double, as C does. A struct BY VALUE is its fields in braces -- i w u d f, h (16-bit int), b (byte):
+## "{{ww}}ww" is div_t div(int, int), "wi{{ww}}" is PtInRect(const RECT *, POINT). The argument is the ADDRESS of the
+## struct bytes (`buf_addr`); a struct result is a new buffer. (Win64 rule, applied here: a struct of 1, 2, 4 or 8
+## bytes travels in a register, any other one as the address of a private copy; a result of another size is written
+## through a hidden first argument.)
+fn cham_sig_dot(sig, i) = if i >= count(sig) then 0 - 1 else if at(sig, i) == "." then i else cham_sig_dot(sig, i + 1)
+fn cham_sig_undot(sig, i, dot, acc) = if i >= count(sig) then acc else let c = at(sig, i) in cham_sig_undot(sig, i + 1, dot, (if i == dot then acc else if dot >= 0 and i > dot and c == "f" then acc + "d" else acc + c))
+fn cham_sig_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cham_sig_rev(t, Cons(h, acc))
+fn cham_sig_close(sig, i) = if i >= count(sig) then 0 - 1 else if at(sig, i) == "}}" then i else cham_sig_close(sig, i + 1)
+## the items of a signature: a letter, or a struct by value with its braces; Nil when a brace does not close
+fn cham_sig_items(sig, i, acc) = if i >= count(sig) then cham_sig_rev(acc, Nil) else if at(sig, i) == "{{" then (let j = cham_sig_close(sig, i) in if j < 0 then Nil else cham_sig_items(sig, j + 1, Cons(slice(sig, i, j + 1), acc))) else cham_sig_items(sig, i + 1, Cons(at(sig, i), acc))
+fn cham_sig_is_struct(item) = count(item) > 1
+fn cham_sig_letter(c) = c == "i" or c == "w" or c == "u" or c == "d" or c == "f"
+fn cham_sig_field_size(c) = if c == "i" or c == "d" then 8 else if c == "w" or c == "u" or c == "f" then 4 else if c == "h" then 2 else 1
+fn cham_sig_fields_ok(item, i) = if i >= count(item) - 1 then count(item) >= 3 else let c = at(item, i) in if cham_sig_letter(c) or c == "h" or c == "b" then cham_sig_fields_ok(item, i + 1) else false
+fn cham_sig_items_ok(items, i) = match items
+    Nil        => i >= 1 and i <= 33
+    Cons(h, t) => if cham_sig_is_struct(h) then (if cham_sig_fields_ok(h, 1) then cham_sig_items_ok(t, i + 1) else false) else if cham_sig_letter(h) or (h == "v" and i == 0) then cham_sig_items_ok(t, i + 1) else false
+fn cham_sig_struct_size(item, i, off, widest) = if i >= count(item) - 1 then ((off + widest - 1) / widest) * widest else let s = cham_sig_field_size(at(item, i)) in let o = ((off + s - 1) / s) * s in cham_sig_struct_size(item, i + 1, o + s, (if s > widest then s else widest))
+fn cham_sig_size(item) = if cham_sig_is_struct(item) then cham_sig_struct_size(item, 1, 0, 1) else 8
+fn cham_sig_in_reg(size) = size == 1 or size == 2 or size == 4 or size == 8
+fn cham_sig_first(items) = match items
+    Nil        => "v"
+    Cons(h, t) => h
+fn cham_sig_rest(items) = match items
     Nil        => Nil
-    Cons(a, t) => Cons(if at(sig, i) == "f" then ws_f32_of(a) else if at(sig, i) == "u" then bit_and(a, 4294967295) else a, cham_sig_args(sig, i + 1, t))
-fn cham_sig_ok_text(sig, i) = if i >= count(sig) then count(sig) >= 1 else let c = at(sig, i) in if c == "i" or c == "w" or c == "u" or c == "d" or c == "f" or (c == "v" and i == 0) then cham_sig_ok_text(sig, i + 1) else false
-fn chameleon_c_call_sig(fp, sig, args) =
-    if fp == 0 or not cham_sig_ok_text(sig, 0) or ws_len(args, 0) != count(sig) - 1 then
+    Cons(h, t) => t
+## a struct argument without an address is refused
+fn cham_sig_null(items, args) = match args
+    Nil        => false
+    Cons(a, t) => if cham_sig_is_struct(cham_sig_first(items)) and a == 0 then true else cham_sig_null(cham_sig_rest(items), t)
+## a private copy of every struct argument (an empty buffer for the others)
+fn cham_sig_copies(items, args) = match args
+    Nil        => Nil
+    Cons(a, t) => let it = cham_sig_first(items) in Cons((if cham_sig_is_struct(it) then ws_copyx(a, cham_sig_size(it)) else buf_new(0)), cham_sig_copies(cham_sig_rest(items), t))
+fn cham_sig_copies_len(copies, n) = match copies
+    Nil        => n
+    Cons(c, t) => cham_sig_copies_len(t, n + buf_len(c))
+fn cham_sig_vals(items, args, copies) = match args
+    Nil        => Nil
+    Cons(a, t) => (match copies
+        Nil         => Nil
+        Cons(c, ct) => let it = cham_sig_first(items) in let size = cham_sig_size(it) in Cons((if cham_sig_is_struct(it) then (if cham_sig_in_reg(size) then buf_get_u64le(buf_copy(buf_new(8), 0, c, 0, size), 0) else buf_addr(c)) else if it == "f" then ws_f32_of(a) else if it == "u" then bit_and(a, 4294967295) else a), cham_sig_vals(cham_sig_rest(items), t, ct)))
+fn chameleon_c_call_sig(fp, sig0, args) =
+    let dot = cham_sig_dot(sig0, 0) in
+    let items = cham_sig_items(cham_sig_undot(sig0, 0, dot, ""), 0, Nil) in
+    if fp == 0 or dot == 0 or not cham_sig_items_ok(items, 0) or ws_len(args, 0) != ws_len(items, 0) - 1 or cham_sig_null(cham_sig_rest(items), args) then
         0
     else
-        let xs = cham_sig_args(sig, 1, args) in
+        let k = cham_sig_first(items) in
+        let rsize = cham_sig_size(k) in
+        let hidden = cham_sig_is_struct(k) and not cham_sig_in_reg(rsize) in
+        let out = buf_new(rsize + 8) in
+        let copies = cham_sig_copies(cham_sig_rest(items), args) in
+        let xs0 = cham_sig_vals(cham_sig_rest(items), args, copies) in
+        let xs = (if hidden then Cons(buf_addr(out), xs0) else xs0) in
         let n = ws_len(xs, 0) in
         let a = ws_args(buf_new(8 * n + 8), xs, 0) in
-        let k = at(sig, 0) in
         let r = sys_call(if k == "d" or k == "f" then 1018 else 1011, fp, buf_addr(a), n, 0, 0) in
-        if buf_len(a) < 8 then 0 else if k == "v" then 0 else if k == "w" then chameleon_c_int32(r) else if k == "u" then bit_and(r, 4294967295) else if k == "f" then ws_f64_of(bit_and(r, 4294967295)) else r
+        if buf_len(a) < 8 or buf_len(out) + cham_sig_copies_len(copies, 0) < 8 then 0 else if cham_sig_is_struct(k) then (if hidden then buf_copy(buf_new(rsize), 0, out, 0, rsize) else buf_copy(buf_new(rsize), 0, buf_set_u64le(buf_new(8), 0, r), 0, rsize)) else if k == "v" then 0 else if k == "w" then chameleon_c_int32(r) else if k == "u" then bit_and(r, 4294967295) else if k == "f" then ws_f64_of(bit_and(r, 4294967295)) else r
 ## the n bytes at an address, as a new buffer
 fn chameleon_c_bytes_at(addr, n) = if addr == 0 or n <= 0 or os_platform() != "windows" then buf_new(0) else ws_copyx(addr, n)
 fn cham_door_sym(lib, name) = if lib.ok != 1 then 0 else let nb = ws_cz(name) in let fp = ws_callq("kernel32.dll", "GetProcAddress", Cons(lib.h, Cons(buf_addr(nb), Nil))) in if buf_len(nb) > 0 then fp else 0
@@ -707,10 +756,15 @@ fn chameleon_run_pinned(lang, pin, source, stdin_text, timeout_ms) =
 ## of the library that was built: open it with the door's open_pinned(out, sha256), and write that hash in the program
 ## once the library is the one that ships. log: what the compiler printed.
 fn cham_javac() = let j = cham_java() in let c = cham_dir_of(j, count(j) - 1) + cham_sep() + "javac" + cham_exe() in if j != "" and fs_path_exists(c) == 1 then c else cham_which("javac")
-fn cham_build_lang(lang) = lang == "rust" or lang == "c" or lang == "cpp" or lang == "c++" or lang == "go" or lang == "java" or lang == "cobol" or lang == "fortran" or lang == "pascal" or lang == "zig" or lang == "nim" or lang == "d"
+fn cham_build_lang(lang) = lang == "rust" or lang == "c" or lang == "cpp" or lang == "c++" or lang == "go" or lang == "java" or lang == "cobol" or lang == "fortran" or lang == "pascal" or lang == "zig" or lang == "nim" or lang == "d" or lang == "lume"
 ## the compiler's path, "" when it is not installed or the language has no library build
-fn chameleon_compiler(lang) = if lang == "java" then cham_javac() else if cham_build_lang(lang) then chameleon_runtime(lang) else ""
-fn cham_build_args(lang, src, out) = if lang == "rust" then ["--crate-type", "cdylib", "-C", "panic=abort", "-O", src, "-o", out] else if lang == "go" then ["build", "-buildmode=c-shared", "-o", out, src] else if lang == "java" then ["-d", out, src] else if lang == "cobol" then ["-m", "-o", out, src] else if lang == "pascal" then ["-O2", "-FU" + cham_dir_of(out, count(out) - 1), "-o" + out, src] else if lang == "zig" then ["build-lib", "-dynamic", "-O", "ReleaseSafe", "-femit-bin=" + out, src] else if lang == "nim" then ["c", "--app:lib", "-d:release", "--hints:off", "--out:" + out, src] else if lang == "d" then ["-shared", "-O", "-od=" + cham_dir_of(out, count(out) - 1), "-of=" + out, src] else ["-shared", "-fPIC", "-O2", src, "-o", out]
+## Lume itself: the driver that built this program (LUME_DRIVER, set by `lume run` / `lume test`), else `lume` on PATH
+## on Windows the driver may name itself the POSIX way (/l/dir/lume.exe): the door wants L:\dir\lume.exe
+fn cham_win_slashes(p, i, acc) = if i >= count(p) then acc else cham_win_slashes(p, i + 1, acc + (if at(p, i) == "/" then chr(92) else at(p, i)))
+fn cham_win_path(p) = if count(p) > 3 and at(p, 0) == "/" and at(p, 2) == "/" then at(p, 1) + ":" + cham_win_slashes(p, 2, "") else cham_win_slashes(p, 0, "")
+fn cham_lume_driver() = let d0 = os_getenv("LUME_DRIVER") in let d = (if os_platform() == "windows" then cham_win_path(d0) else d0) in if d != "" and fs_path_exists(d) == 1 then d else cham_which("lume")
+fn chameleon_compiler(lang) = if lang == "lume" then cham_lume_driver() else if lang == "java" then cham_javac() else if cham_build_lang(lang) then chameleon_runtime(lang) else ""
+fn cham_build_args(lang, src, out) = if lang == "lume" then ["build", src, "-o", out] else if lang == "rust" then ["--crate-type", "cdylib", "-C", "panic=abort", "-O", src, "-o", out] else if lang == "go" then ["build", "-buildmode=c-shared", "-o", out, src] else if lang == "java" then ["-d", out, src] else if lang == "cobol" then ["-m", "-o", out, src] else if lang == "pascal" then ["-O2", "-FU" + cham_dir_of(out, count(out) - 1), "-o" + out, src] else if lang == "zig" then ["build-lib", "-dynamic", "-O", "ReleaseSafe", "-femit-bin=" + out, src] else if lang == "nim" then ["c", "--app:lib", "-d:release", "--hints:off", "--out:" + out, src] else if lang == "d" then ["-shared", "-O", "-od=" + cham_dir_of(out, count(out) - 1), "-of=" + out, src] else ["-shared", "-fPIC", "-O2", src, "-o", out]
 fn cham_build_fail(err) = {ok: 0, out: "", sha256: "", log: "", err: err}
 fn cham_build_with(lang, compiler, source_file, out_file, timeout_ms) =
     let d = cham_work() in
@@ -729,7 +783,7 @@ fn cham_build_with(lang, compiler, source_file, out_file, timeout_ms) =
             {ok: 0, out: "", sha256: "", log: r.out + r.err, err: "the compiler made no " + out_file}
         else
             {ok: 1, out: out_file, sha256: (if lang == "java" then "" else fs_sha256_file(out_file)), log: r.out + r.err, err: ""}
-fn cham_build_check(lang, source_file, out_file, timeout_ms) = if not cham_build_lang(lang) then "no library build for " + lang + " (rust, c, cpp, go, java, cobol, fortran, pascal, zig, nim, d)" else if fs_path_exists(source_file) != 1 then "not found: " + source_file else if out_file == "" then "an output file is required" else if timeout_ms <= 0 or timeout_ms > 3600000 then "a time limit from 1 ms to 1 hour is required" else ""
+fn cham_build_check(lang, source_file, out_file, timeout_ms) = if not cham_build_lang(lang) then "no library build for " + lang + " (rust, c, cpp, go, java, cobol, fortran, pascal, zig, nim, d, lume)" else if fs_path_exists(source_file) != 1 then "not found: " + source_file else if out_file == "" then "an output file is required" else if timeout_ms <= 0 or timeout_ms > 3600000 then "a time limit from 1 ms to 1 hour is required" else ""
 fn chameleon_build(lang, source_file, out_file, timeout_ms) =
     let e = cham_build_check(lang, source_file, out_file, timeout_ms) in
     let c = chameleon_compiler(lang) in
@@ -764,7 +818,13 @@ fn cham_bt(s, i, acc) = if i >= count(s) then acc else cham_bt(s, i + 1, acc + (
 ## the Java bridge: a public static method of a class on the class path (CLASSPATH is honoured), chosen by name, argument
 ## count and argument types; arguments are numbers, strings, booleans and lists. A backquote stands for a double quote.
 fn cham_bridge_java() = cham_bt("import java.lang.reflect.*;" + cham_nl() + "import java.util.*;" + cham_nl() + "public class LumeBridge {{" + cham_nl() + "  static String s; static int p;" + cham_nl() + "  static void ws() {{ while (p < s.length() && s.charAt(p) <= 32) p++; }}" + cham_nl() + "  static Object val() {{" + cham_nl() + "    ws(); char c = s.charAt(p);" + cham_nl() + "    if (c == 91) {{ p++; List<Object> l = new ArrayList<>(); ws(); if (s.charAt(p) == 93) {{ p++; return l; }} while (true) {{ l.add(val()); ws(); if (s.charAt(p++) == 93) return l; }} }}" + cham_nl() + "    if (c == 34) {{ p++; StringBuilder b = new StringBuilder(); while (s.charAt(p) != 34) {{ char d = s.charAt(p++); if (d == 92) {{ char e = s.charAt(p++); if (e == 110) b.append((char) 10); else if (e == 116) b.append((char) 9); else if (e == 117) {{ b.append((char) Integer.parseInt(s.substring(p, p + 4), 16)); p += 4; }} else b.append(e); }} else b.append(d); }} p++; return b.toString(); }}" + cham_nl() + "    int q = p; while (p < s.length() && s.charAt(p) != 44 && s.charAt(p) != 93 && s.charAt(p) > 32) p++;" + cham_nl() + "    String t = s.substring(q, p);" + cham_nl() + "    if (t.equals(`true`)) return Boolean.TRUE; if (t.equals(`false`)) return Boolean.FALSE;" + cham_nl() + "    if (t.indexOf(46) >= 0 || t.indexOf(101) >= 0 || t.indexOf(69) >= 0) return Double.valueOf(t);" + cham_nl() + "    return Long.valueOf(t);" + cham_nl() + "  }}" + cham_nl() + "  static Object fit(Object v, Class<?> c) {{" + cham_nl() + "    if (v instanceof Long) {{ long n = (Long) v; if (c == int.class || c == Integer.class) return (int) n; if (c == long.class || c == Long.class || c == Object.class) return n; if (c == double.class || c == Double.class) return (double) n; if (c == float.class) return (float) n; if (c == short.class) return (short) n; if (c == byte.class) return (byte) n; return null; }}" + cham_nl() + "    if (v instanceof Double) {{ if (c == double.class || c == Double.class || c == Object.class) return v; if (c == float.class) return ((Double) v).floatValue(); return null; }}" + cham_nl() + "    if (v instanceof Boolean) return (c == boolean.class || c == Boolean.class || c == Object.class) ? v : null;" + cham_nl() + "    if (v instanceof String) return c.isAssignableFrom(String.class) ? v : (c == char.class && ((String) v).length() == 1 ? (Object) ((String) v).charAt(0) : null);" + cham_nl() + "    return c.isInstance(v) ? v : null;" + cham_nl() + "  }}" + cham_nl() + "  static int score(Object v, Class<?> c) {{ if (v instanceof Long) return c == long.class ? 4 : c == int.class ? 3 : c == double.class ? 2 : 1; if (v instanceof Double) return c == double.class ? 3 : 1; return c == Object.class ? 1 : 2; }}" + cham_nl() + "  static String js(Object v) {{" + cham_nl() + "    if (v == null) return `null`; if (v instanceof Number || v instanceof Boolean) return v.toString();" + cham_nl() + "    StringBuilder b = new StringBuilder().append((char) 34);" + cham_nl() + "    for (char ch : v.toString().toCharArray()) {{ if (ch == 34 || ch == 92) b.append((char) 92).append(ch); else if (ch < 32) b.append((char) 92).append(`u`).append(String.format(`%04x`, (int) ch)); else b.append(ch); }}" + cham_nl() + "    return b.append((char) 34).toString();" + cham_nl() + "  }}" + cham_nl() + "  public static void main(String[] a) throws Exception {{" + cham_nl() + "    java.io.PrintStream o = new java.io.PrintStream(System.out, true, `UTF-8`);" + cham_nl() + "    try {{" + cham_nl() + "      String d = new String(System.in.readAllBytes(), `UTF-8`);" + cham_nl() + "      int i = d.indexOf(10), j = d.indexOf(10, i + 1);" + cham_nl() + "      String t = d.substring(0, i).trim(), f = d.substring(i + 1, j).trim(); s = d.substring(j + 1); p = 0;" + cham_nl() + "      List<?> args = (List<?>) val();" + cham_nl() + "      Method best = null; Object[] bv = null; int bs = -1;" + cham_nl() + "      for (Method m : Class.forName(t).getMethods()) {{" + cham_nl() + "        if (!m.getName().equals(f) || !Modifier.isStatic(m.getModifiers()) || m.getParameterCount() != args.size()) continue;" + cham_nl() + "        Class<?>[] pt = m.getParameterTypes(); Object[] v = new Object[pt.length]; int sc = 0; boolean ok = true;" + cham_nl() + "        for (int k = 0; k < pt.length; k++) {{ v[k] = fit(args.get(k), pt[k]); if (v[k] == null) {{ ok = false; break; }} sc += score(args.get(k), pt[k]); }}" + cham_nl() + "        if (ok && sc > bs) {{ best = m; bv = v; bs = sc; }}" + cham_nl() + "      }}" + cham_nl() + "      if (best == null) throw new NoSuchMethodException(t + `.` + f + ` with ` + args.size() + ` arguments`);" + cham_nl() + "      o.print(`ok` + (char) 10 + js(best.invoke(null, bv)));" + cham_nl() + "    }} catch (Throwable e) {{ Throwable r = (e instanceof InvocationTargetException && e.getCause() != null) ? e.getCause() : e; o.print(`error` + (char) 10 + r); }}" + cham_nl() + "  }}" + cham_nl() + "}}" + cham_nl(), 0, "")
-fn cham_bridge(lang) = if lang == "python" then cham_bridge_python() else if lang == "node" or lang == "javascript" or lang == "typescript" then cham_bridge_node() else if lang == "dotnet" then cham_bridge_dotnet() else if lang == "java" then cham_bridge_java() else ""
+## perl, ruby, php, lua: the target is a file of the language, a module name, or - for the language's own functions;
+## Module.function names a function of a module (Perl package, Ruby module, PHP class, Lua table)
+fn cham_bridge_perl() = "use strict; use warnings; use JSON::PP;" + cham_nl() + "my $out;" + cham_nl() + "eval {{" + cham_nl() + "  local $/; my $d = <STDIN>;" + cham_nl() + "  my ($t, $f, $a) = split(chr(10), $d, 3);" + cham_nl() + "  $t =~ s/[[:space:]]+$//; $f =~ s/[[:space:]]+$//;" + cham_nl() + "  my $pkg = 'main';" + cham_nl() + "  if ($t ne '-') {{" + cham_nl() + "    if (-f $t) {{ require $t; }} else {{ die 'refused: bad module name ' . $t . chr(10) unless $t =~ /^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$/; eval 'require ' . $t . '; 1' or die $@; $pkg = $t; }}" + cham_nl() + "  }}" + cham_nl() + "  $f =~ s/[.]/::/g;" + cham_nl() + "  my $name = $f =~ /::/ ? $f : $pkg . '::' . $f;" + cham_nl() + "  no strict 'refs';" + cham_nl() + "  die 'no function ' . $name . chr(10) unless defined &{{$name}};" + cham_nl() + "  my @r = &{{$name}}(@{{ JSON::PP->new->allow_nonref->decode($a) }});" + cham_nl() + "  $out = 'ok' . chr(10) . JSON::PP->new->allow_nonref->canonical->encode(@r == 1 ? $r[0] : [@r]);" + cham_nl() + "  1;" + cham_nl() + "}} or do {{ my $e = $@; $e =~ s/[[:space:]]+$//; $out = 'error' . chr(10) . $e; }};" + cham_nl() + "binmode(STDOUT); print $out;"
+fn cham_bridge_ruby() = "require 'json'" + cham_nl() + "begin" + cham_nl() + "  t, f, a = STDIN.read.split(10.chr, 3)" + cham_nl() + "  t = t.strip; f = f.strip" + cham_nl() + "  require(File.file?(t) ? File.expand_path(t) : t) if t != '-'" + cham_nl() + "  parts = f.split('.')" + cham_nl() + "  o = Object" + cham_nl() + "  parts[0..-2].each {{ |p| o = o.const_get(p) }}" + cham_nl() + "  args = JSON.parse(a)" + cham_nl() + "  v = parts.length > 1 ? o.public_send(parts[-1], *args) : send(parts[-1], *args)" + cham_nl() + "  STDOUT.write('ok' + 10.chr + JSON.generate(v))" + cham_nl() + "rescue Exception => e" + cham_nl() + "  STDOUT.write('error' + 10.chr + e.message.to_s)" + cham_nl() + "end"
+fn cham_bridge_php() = "<?php" + cham_nl() + "ob_start();" + cham_nl() + "try {{" + cham_nl() + "  $p = explode(chr(10), stream_get_contents(STDIN), 3);" + cham_nl() + "  $t = trim($p[0]); $f = trim($p[1]);" + cham_nl() + "  if ($t !== '-') {{ if (!is_file($t)) throw new Exception('not found: ' . $t); require $t; }}" + cham_nl() + "  $a = json_decode($p[2], true, 512, JSON_THROW_ON_ERROR);" + cham_nl() + "  $k = strpos($f, '.');" + cham_nl() + "  $c = $k === false ? $f : [substr($f, 0, $k), substr($f, $k + 1)];" + cham_nl() + "  if (!is_callable($c)) throw new Exception('no function ' . $f);" + cham_nl() + "  $v = call_user_func_array($c, $a);" + cham_nl() + "  $o = 'ok' . chr(10) . json_encode($v, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);" + cham_nl() + "}} catch (Throwable $e) {{ $o = 'error' . chr(10) . $e->getMessage(); }}" + cham_nl() + "ob_end_clean();" + cham_nl() + "echo $o;"
+fn cham_bridge_lua() = "local Q, B, NL = string.char(34), string.char(92), string.char(10)" + cham_nl() + "local unpack = table.unpack or unpack" + cham_nl() + "local s, p" + cham_nl() + "local function ws() while p <= #s and s:byte(p) <= 32 do p = p + 1 end end" + cham_nl() + "local val" + cham_nl() + "local function str()" + cham_nl() + "  p = p + 1" + cham_nl() + "  local out = {{}}" + cham_nl() + "  while true do" + cham_nl() + "    local c = s:sub(p, p)" + cham_nl() + "    if c == '' then error('bad JSON string', 0) end" + cham_nl() + "    if c == Q then p = p + 1; break end" + cham_nl() + "    if c == B then" + cham_nl() + "      local e = s:sub(p + 1, p + 1)" + cham_nl() + "      if e == 'u' then" + cham_nl() + "        local cp = tonumber(s:sub(p + 2, p + 5), 16)" + cham_nl() + "        p = p + 6" + cham_nl() + "        if cp >= 0xD800 and cp <= 0xDBFF and s:sub(p, p + 1) == B .. 'u' then" + cham_nl() + "          cp = 0x10000 + (cp - 0xD800) * 0x400 + (tonumber(s:sub(p + 2, p + 5), 16) - 0xDC00); p = p + 6" + cham_nl() + "        end" + cham_nl() + "        out[#out + 1] = utf8.char(cp)" + cham_nl() + "      else" + cham_nl() + "        local m = ({{ n = NL, t = string.char(9), r = string.char(13), b = string.char(8), f = string.char(12) }})[e]" + cham_nl() + "        out[#out + 1] = m or e" + cham_nl() + "        p = p + 2" + cham_nl() + "      end" + cham_nl() + "    else out[#out + 1] = c; p = p + 1 end" + cham_nl() + "  end" + cham_nl() + "  return table.concat(out)" + cham_nl() + "end" + cham_nl() + "val = function()" + cham_nl() + "  ws()" + cham_nl() + "  local c = s:sub(p, p)" + cham_nl() + "  if c == '[' then" + cham_nl() + "    p = p + 1; local a, n = {{}}, 0" + cham_nl() + "    ws()" + cham_nl() + "    if s:sub(p, p) == ']' then p = p + 1; return a, 0 end" + cham_nl() + "    while true do" + cham_nl() + "      n = n + 1; a[n] = (val()); ws()" + cham_nl() + "      local d = s:sub(p, p); p = p + 1" + cham_nl() + "      if d == ']' then break elseif d ~= ',' then error('bad JSON array', 0) end" + cham_nl() + "    end" + cham_nl() + "    return a, n" + cham_nl() + "  elseif c == '{{' then" + cham_nl() + "    p = p + 1; local o = {{}}" + cham_nl() + "    ws()" + cham_nl() + "    if s:sub(p, p) == '}}' then p = p + 1; return o end" + cham_nl() + "    while true do" + cham_nl() + "      ws(); local k = str(); ws()" + cham_nl() + "      if s:sub(p, p) ~= ':' then error('bad JSON object', 0) end" + cham_nl() + "      p = p + 1; o[k] = (val()); ws()" + cham_nl() + "      local d = s:sub(p, p); p = p + 1" + cham_nl() + "      if d == '}}' then break elseif d ~= ',' then error('bad JSON object', 0) end" + cham_nl() + "    end" + cham_nl() + "    return o" + cham_nl() + "  elseif c == Q then return str()" + cham_nl() + "  elseif s:sub(p, p + 3) == 'true' then p = p + 4; return true" + cham_nl() + "  elseif s:sub(p, p + 4) == 'false' then p = p + 5; return false" + cham_nl() + "  elseif s:sub(p, p + 3) == 'null' then p = p + 4; return nil" + cham_nl() + "  else" + cham_nl() + "    local num = s:match('^-?%d+%.?%d*[eE]?[+-]?%d*', p)" + cham_nl() + "    if not num or num == '' then error('bad JSON value', 0) end" + cham_nl() + "    p = p + #num" + cham_nl() + "    return tonumber(num)" + cham_nl() + "  end" + cham_nl() + "end" + cham_nl() + "local enc" + cham_nl() + "enc = function(v)" + cham_nl() + "  local t = type(v)" + cham_nl() + "  if t == 'nil' then return 'null'" + cham_nl() + "  elseif t == 'boolean' then return v and 'true' or 'false'" + cham_nl() + "  elseif t == 'number' then" + cham_nl() + "    if math.type and math.type(v) == 'integer' then return string.format('%d', v) end" + cham_nl() + "    if v ~= v or v == math.huge or v == -math.huge then return 'null' end" + cham_nl() + "    if v == math.floor(v) and v > -1e15 and v < 1e15 then return string.format('%.1f', v) end" + cham_nl() + "    return string.format('%.17g', v)" + cham_nl() + "  elseif t == 'string' then" + cham_nl() + "    return Q .. v:gsub('[%c' .. Q .. B .. ']', function(c) return string.format(B .. 'u%04x', c:byte()) end) .. Q" + cham_nl() + "  elseif t == 'table' then" + cham_nl() + "    local out = {{}}" + cham_nl() + "    if #v > 0 or next(v) == nil then" + cham_nl() + "      for i = 1, #v do out[i] = enc(v[i]) end" + cham_nl() + "      return '[' .. table.concat(out, ',') .. ']'" + cham_nl() + "    end" + cham_nl() + "    local keys = {{}}" + cham_nl() + "    for k in pairs(v) do keys[#keys + 1] = tostring(k) end" + cham_nl() + "    table.sort(keys)" + cham_nl() + "    for i, k in ipairs(keys) do" + cham_nl() + "      local x = v[k]; if x == nil then x = v[tonumber(k)] end" + cham_nl() + "      out[i] = enc(k) .. ':' .. enc(x)" + cham_nl() + "    end" + cham_nl() + "    return '{{' .. table.concat(out, ',') .. '}}'" + cham_nl() + "  end" + cham_nl() + "  return enc(tostring(v))" + cham_nl() + "end" + cham_nl() + "local ok, res = pcall(function()" + cham_nl() + "  local d = io.read('*a')" + cham_nl() + "  local i = d:find(NL, 1, true); local j = d:find(NL, i + 1, true)" + cham_nl() + "  local t = d:sub(1, i - 1):gsub('%s+$', ''); local f = d:sub(i + 1, j - 1):gsub('%s+$', '')" + cham_nl() + "  s = d:sub(j + 1); p = 1" + cham_nl() + "  local args, n = val()" + cham_nl() + "  if type(args) ~= 'table' or n == nil then error('the arguments must be a JSON array', 0) end" + cham_nl() + "  local m = _G" + cham_nl() + "  if t ~= '-' then" + cham_nl() + "    local fh = io.open(t, 'r')" + cham_nl() + "    if fh then fh:close(); local r = dofile(t); if type(r) == 'table' then m = r end" + cham_nl() + "    else m = require(t) end" + cham_nl() + "  end" + cham_nl() + "  local o, first = m, true" + cham_nl() + "  for part in f:gmatch('[^.]+') do" + cham_nl() + "    local nx = nil" + cham_nl() + "    if type(o) == 'table' then nx = o[part] end" + cham_nl() + "    if nx == nil and first then nx = _G[part] end" + cham_nl() + "    o = nx; first = false" + cham_nl() + "    if o == nil then error('no function ' .. f, 0) end" + cham_nl() + "  end" + cham_nl() + "  return enc((o(unpack(args, 1, n))))" + cham_nl() + "end)" + cham_nl() + "io.write(ok and ('ok' .. NL .. res) or ('error' .. NL .. tostring(res)))"
+fn cham_bridge(lang) = if lang == "perl" then cham_bridge_perl() else if lang == "ruby" then cham_bridge_ruby() else if lang == "php" then cham_bridge_php() else if lang == "lua" then cham_bridge_lua() else if lang == "python" then cham_bridge_python() else if lang == "node" or lang == "javascript" or lang == "typescript" then cham_bridge_node() else if lang == "dotnet" then cham_bridge_dotnet() else if lang == "java" then cham_bridge_java() else ""
 ## TypeScript targets are loaded by the Node bridge with type stripping on
 fn cham_bridge_lang(lang) = if lang == "typescript" then "node_ts" else lang
 ## names that may reach the foreign runtime: letters, digits, _ . and, for a package or file target, / @ - : \ ~ ( ) +, a
@@ -773,7 +833,7 @@ fn cham_name_ok(s, i, path) = if i >= count(s) then count(s) > 0 and count(s) <=
 fn cham_call_fail(err) = {ok: 0, result: "", err: err}
 fn cham_line_end(s, i) = if i >= count(s) then i else if ord_at(s, i) == 10 then i else cham_line_end(s, i + 1)
 fn cham_strip_cr(s) = if count(s) > 0 and ord_at(s, count(s) - 1) == 13 then slice(s, 0, count(s) - 1) else s
-fn cham_call_check(lang, target, function, args_json) = if cham_bridge(lang) == "" then "no call bridge for " + lang + " (python, node, javascript, typescript, dotnet, java); use chameleon_run, or the C ABI door for a native library" else if not cham_name_ok(target, 0, true) or not cham_name_ok(function, 0, false) then "refused: the target or function name has characters outside letters, digits, _ and ." else if count(args_json) < 2 or at(args_json, 0) != "[" then "refused: the arguments must be a JSON array" else ""
+fn cham_call_check(lang, target, function, args_json) = if cham_bridge(lang) == "" then "no call bridge for " + lang + " (python, node, javascript, typescript, dotnet, java, perl, ruby, php, lua); use chameleon_run, or the C ABI door for a native library" else if not cham_name_ok(target, 0, true) or not cham_name_ok(function, 0, false) then "refused: the target or function name has characters outside letters, digits, _ and ." else if count(args_json) < 2 or at(args_json, 0) != "[" then "refused: the arguments must be a JSON array" else ""
 fn cham_call_answer(lang, r) =
     let e = cham_line_end(r.out, 0) in
     let head = cham_strip_cr(slice(r.out, 0, e)) in
@@ -786,6 +846,194 @@ fn cham_call_answer(lang, r) =
         cham_call_fail(body)
     else
         cham_call_fail(if r.err != "" then r.err else "the " + lang + " runtime answered nothing (status " + str(r.status) + ")")
+## --- persistent sessions of the isolated door: one runtime kept alive, many calls ---------------------------------------
+## The runtime starts once (the same rule of the doors: signed, root-owned or pinned), in a private folder, and answers
+## one call after the other: what a module keeps in memory stays between calls, and a call costs a line on a pipe, not a
+## process start. A request is three lines (target, function, the JSON array on one line); an answer is one line that
+## starts with the byte 1 (`ok JSON` or `error MESSAGE`), so whatever else the foreign code prints is set aside (and
+## shown when the runtime ends by itself). Past its time limit a call kills the runtime: the session is then closed.
+fn cham_sess_python() = "import sys, json, importlib" + cham_nl() + "sys.stdin.reconfigure(encoding='utf-8'); sys.stdout.reconfigure(encoding='utf-8')" + cham_nl() + "while True:" + cham_nl() + "    t = sys.stdin.readline()" + cham_nl() + "    if not t:" + cham_nl() + "        break" + cham_nl() + "    f = sys.stdin.readline(); a = sys.stdin.readline()" + cham_nl() + "    try:" + cham_nl() + "        o = importlib.import_module(t.strip())" + cham_nl() + "        for p in f.strip().split('.'):" + cham_nl() + "            o = getattr(o, p)" + cham_nl() + "        r = 'ok ' + json.dumps(o(*json.loads(a)), default=str)" + cham_nl() + "    except BaseException as e:" + cham_nl() + "        r = 'error ' + ' '.join((type(e).__name__ + ': ' + str(e)).split())" + cham_nl() + "    sys.stdout.write(chr(1) + r + chr(10)); sys.stdout.flush()" + cham_nl()
+fn cham_sess_node() = "const NL = String.fromCharCode(10), SOH = String.fromCharCode(1);" + cham_nl() + "const say = r => process.stdout.write(SOH + r + NL);" + cham_nl() + "const fail = e => say('error ' + String(e && e.message ? e.message : e).split(NL).join(' ').split(String.fromCharCode(13)).join(' '));" + cham_nl() + "let lines = [], busy = false;" + cham_nl() + "const step = () => {{" + cham_nl() + "  if (busy || lines.length < 3) return;" + cham_nl() + "  busy = true;" + cham_nl() + "  const [t0, f0, a0] = lines.splice(0, 3);" + cham_nl() + "  const done = r => {{ r(); busy = false; step(); }};" + cham_nl() + "  try {{" + cham_nl() + "    const t = t0.trim(), f = f0.trim(), a = JSON.parse(a0);" + cham_nl() + "    let o = require(t.startsWith('.') ? require('path').resolve(t) : t), self = o;" + cham_nl() + "    for (const p of f.split('.')) {{ self = o; o = o[p]; }}" + cham_nl() + "    Promise.resolve(o.apply(self, a)).then(v => done(() => say('ok ' + JSON.stringify(v === undefined ? null : v))), e => done(() => fail(e)));" + cham_nl() + "  }} catch (e) {{ done(() => fail(e)); }}" + cham_nl() + "}};" + cham_nl() + "require('readline').createInterface({{ input: process.stdin, terminal: false }}).on('line', l => {{ lines.push(l); step(); }});" + cham_nl()
+fn cham_sess_perl() = "use strict; use warnings; use JSON::PP;" + cham_nl() + "$| = 1; binmode(STDOUT);" + cham_nl() + "my $js = JSON::PP->new->allow_nonref->canonical;" + cham_nl() + "my %seen;" + cham_nl() + "while (defined(my $t = <STDIN>)) {{" + cham_nl() + "  my $f = <STDIN>; my $a = <STDIN>;" + cham_nl() + "  my $out;" + cham_nl() + "  eval {{" + cham_nl() + "    $t =~ s/[[:space:]]+$//; $f =~ s/[[:space:]]+$//;" + cham_nl() + "    my $pkg = 'main';" + cham_nl() + "    if ($t ne '-') {{" + cham_nl() + "      if (-f $t) {{ require $t; }} else {{ die 'refused: bad module name ' . $t . chr(10) unless $t =~ /^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$/; eval 'require ' . $t . '; 1' or die $@; $pkg = $t; }}" + cham_nl() + "    }}" + cham_nl() + "    $f =~ s/[.]/::/g;" + cham_nl() + "    my $name = $f =~ /::/ ? $f : $pkg . '::' . $f;" + cham_nl() + "    no strict 'refs';" + cham_nl() + "    die 'no function ' . $name . chr(10) unless defined &{{$name}};" + cham_nl() + "    my @r = &{{$name}}(@{{ $js->decode($a) }});" + cham_nl() + "    $out = 'ok ' . $js->encode(@r == 1 ? $r[0] : [@r]);" + cham_nl() + "    1;" + cham_nl() + "  }} or do {{ my $e = $@; $e =~ s/[[:space:]]+/ /g; $e =~ s/ $//; $out = 'error ' . $e; }};" + cham_nl() + "  print chr(1) . $out . chr(10);" + cham_nl() + "}}" + cham_nl()
+fn cham_sess_ruby() = "require 'json'" + cham_nl() + "STDOUT.sync = true" + cham_nl() + "while (t = STDIN.gets)" + cham_nl() + "  f = STDIN.gets; a = STDIN.gets" + cham_nl() + "  begin" + cham_nl() + "    t = t.strip; f = f.strip" + cham_nl() + "    require(File.file?(t) ? File.expand_path(t) : t) if t != '-'" + cham_nl() + "    parts = f.split('.')" + cham_nl() + "    o = Object" + cham_nl() + "    parts[0..-2].each {{ |p| o = o.const_get(p) }}" + cham_nl() + "    args = JSON.parse(a)" + cham_nl() + "    v = parts.length > 1 ? o.public_send(parts[-1], *args) : send(parts[-1], *args)" + cham_nl() + "    r = 'ok ' + JSON.generate(v)" + cham_nl() + "  rescue Exception => e" + cham_nl() + "    r = 'error ' + e.message.to_s.split.join(' ')" + cham_nl() + "  end" + cham_nl() + "  STDOUT.write(1.chr + r + 10.chr)" + cham_nl() + "end" + cham_nl()
+fn cham_sess_php() = "<?php" + cham_nl() + "while (($t = fgets(STDIN)) !== false) {{" + cham_nl() + "  $f = fgets(STDIN); $a = fgets(STDIN);" + cham_nl() + "  ob_start();" + cham_nl() + "  try {{" + cham_nl() + "    $t = trim($t); $f = trim($f);" + cham_nl() + "    if ($t !== '-') {{ if (!is_file($t)) throw new Exception('not found: ' . $t); require_once $t; }}" + cham_nl() + "    $args = json_decode($a, true, 512, JSON_THROW_ON_ERROR);" + cham_nl() + "    $k = strpos($f, '.');" + cham_nl() + "    $c = $k === false ? $f : [substr($f, 0, $k), substr($f, $k + 1)];" + cham_nl() + "    if (!is_callable($c)) throw new Exception('no function ' . $f);" + cham_nl() + "    $o = 'ok ' . json_encode(call_user_func_array($c, $args), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);" + cham_nl() + "  }} catch (Throwable $e) {{ $o = 'error ' . implode(' ', preg_split('/[[:space:]]+/', trim($e->getMessage()))); }}" + cham_nl() + "  ob_end_clean();" + cham_nl() + "  fwrite(STDOUT, chr(1) . $o . chr(10)); fflush(STDOUT);" + cham_nl() + "}}" + cham_nl()
+fn cham_sess_lua() = "local Q, B, NL = string.char(34), string.char(92), string.char(10)" + cham_nl() + "local unpack = table.unpack or unpack" + cham_nl() + "local s, p" + cham_nl() + "local function ws() while p <= #s and s:byte(p) <= 32 do p = p + 1 end end" + cham_nl() + "local val" + cham_nl() + "local function str()" + cham_nl() + "  p = p + 1" + cham_nl() + "  local out = {{}}" + cham_nl() + "  while true do" + cham_nl() + "    local c = s:sub(p, p)" + cham_nl() + "    if c == '' then error('bad JSON string', 0) end" + cham_nl() + "    if c == Q then p = p + 1; break end" + cham_nl() + "    if c == B then" + cham_nl() + "      local e = s:sub(p + 1, p + 1)" + cham_nl() + "      if e == 'u' then" + cham_nl() + "        local cp = tonumber(s:sub(p + 2, p + 5), 16)" + cham_nl() + "        p = p + 6" + cham_nl() + "        if cp >= 0xD800 and cp <= 0xDBFF and s:sub(p, p + 1) == B .. 'u' then" + cham_nl() + "          cp = 0x10000 + (cp - 0xD800) * 0x400 + (tonumber(s:sub(p + 2, p + 5), 16) - 0xDC00); p = p + 6" + cham_nl() + "        end" + cham_nl() + "        out[#out + 1] = utf8.char(cp)" + cham_nl() + "      else" + cham_nl() + "        local m = ({{ n = NL, t = string.char(9), r = string.char(13), b = string.char(8), f = string.char(12) }})[e]" + cham_nl() + "        out[#out + 1] = m or e" + cham_nl() + "        p = p + 2" + cham_nl() + "      end" + cham_nl() + "    else out[#out + 1] = c; p = p + 1 end" + cham_nl() + "  end" + cham_nl() + "  return table.concat(out)" + cham_nl() + "end" + cham_nl() + "val = function()" + cham_nl() + "  ws()" + cham_nl() + "  local c = s:sub(p, p)" + cham_nl() + "  if c == '[' then" + cham_nl() + "    p = p + 1; local a, n = {{}}, 0" + cham_nl() + "    ws()" + cham_nl() + "    if s:sub(p, p) == ']' then p = p + 1; return a, 0 end" + cham_nl() + "    while true do" + cham_nl() + "      n = n + 1; a[n] = (val()); ws()" + cham_nl() + "      local d = s:sub(p, p); p = p + 1" + cham_nl() + "      if d == ']' then break elseif d ~= ',' then error('bad JSON array', 0) end" + cham_nl() + "    end" + cham_nl() + "    return a, n" + cham_nl() + "  elseif c == '{{' then" + cham_nl() + "    p = p + 1; local o = {{}}" + cham_nl() + "    ws()" + cham_nl() + "    if s:sub(p, p) == '}}' then p = p + 1; return o end" + cham_nl() + "    while true do" + cham_nl() + "      ws(); local k = str(); ws()" + cham_nl() + "      if s:sub(p, p) ~= ':' then error('bad JSON object', 0) end" + cham_nl() + "      p = p + 1; o[k] = (val()); ws()" + cham_nl() + "      local d = s:sub(p, p); p = p + 1" + cham_nl() + "      if d == '}}' then break elseif d ~= ',' then error('bad JSON object', 0) end" + cham_nl() + "    end" + cham_nl() + "    return o" + cham_nl() + "  elseif c == Q then return str()" + cham_nl() + "  elseif s:sub(p, p + 3) == 'true' then p = p + 4; return true" + cham_nl() + "  elseif s:sub(p, p + 4) == 'false' then p = p + 5; return false" + cham_nl() + "  elseif s:sub(p, p + 3) == 'null' then p = p + 4; return nil" + cham_nl() + "  else" + cham_nl() + "    local num = s:match('^-?%d+%.?%d*[eE]?[+-]?%d*', p)" + cham_nl() + "    if not num or num == '' then error('bad JSON value', 0) end" + cham_nl() + "    p = p + #num" + cham_nl() + "    return tonumber(num)" + cham_nl() + "  end" + cham_nl() + "end" + cham_nl() + "local enc" + cham_nl() + "enc = function(v)" + cham_nl() + "  local t = type(v)" + cham_nl() + "  if t == 'nil' then return 'null'" + cham_nl() + "  elseif t == 'boolean' then return v and 'true' or 'false'" + cham_nl() + "  elseif t == 'number' then" + cham_nl() + "    if math.type and math.type(v) == 'integer' then return string.format('%d', v) end" + cham_nl() + "    if v ~= v or v == math.huge or v == -math.huge then return 'null' end" + cham_nl() + "    if v == math.floor(v) and v > -1e15 and v < 1e15 then return string.format('%.1f', v) end" + cham_nl() + "    return string.format('%.17g', v)" + cham_nl() + "  elseif t == 'string' then" + cham_nl() + "    return Q .. v:gsub('[%c' .. Q .. B .. ']', function(c) return string.format(B .. 'u%04x', c:byte()) end) .. Q" + cham_nl() + "  elseif t == 'table' then" + cham_nl() + "    local out = {{}}" + cham_nl() + "    if #v > 0 or next(v) == nil then" + cham_nl() + "      for i = 1, #v do out[i] = enc(v[i]) end" + cham_nl() + "      return '[' .. table.concat(out, ',') .. ']'" + cham_nl() + "    end" + cham_nl() + "    local keys = {{}}" + cham_nl() + "    for k in pairs(v) do keys[#keys + 1] = tostring(k) end" + cham_nl() + "    table.sort(keys)" + cham_nl() + "    for i, k in ipairs(keys) do" + cham_nl() + "      local x = v[k]; if x == nil then x = v[tonumber(k)] end" + cham_nl() + "      out[i] = enc(k) .. ':' .. enc(x)" + cham_nl() + "    end" + cham_nl() + "    return '{{' .. table.concat(out, ',') .. '}}'" + cham_nl() + "  end" + cham_nl() + "  return enc(tostring(v))" + cham_nl() + "end" + cham_nl() + "local loaded = {{}}" + cham_nl() + "while true do" + cham_nl() + "  local t = io.read('*l')" + cham_nl() + "  if t == nil then break end" + cham_nl() + "  local f = io.read('*l'); local a = io.read('*l')" + cham_nl() + "  local ok, res = pcall(function()" + cham_nl() + "    t = t:gsub('%s+$', ''); f = f:gsub('%s+$', '')" + cham_nl() + "    s = a or ''; p = 1" + cham_nl() + "    local args, n = val()" + cham_nl() + "    if type(args) ~= 'table' or n == nil then error('the arguments must be a JSON array', 0) end" + cham_nl() + "    local m = _G" + cham_nl() + "    if t ~= '-' then" + cham_nl() + "      if loaded[t] == nil then" + cham_nl() + "        local fh = io.open(t, 'r')" + cham_nl() + "        if fh then fh:close(); local r = dofile(t); loaded[t] = type(r) == 'table' and r or _G" + cham_nl() + "        else loaded[t] = require(t) end" + cham_nl() + "      end" + cham_nl() + "      m = loaded[t]" + cham_nl() + "    end" + cham_nl() + "    local o, first = m, true" + cham_nl() + "    for part in f:gmatch('[^.]+') do" + cham_nl() + "      local nx = nil" + cham_nl() + "      if type(o) == 'table' then nx = o[part] end" + cham_nl() + "      if nx == nil and first then nx = _G[part] end" + cham_nl() + "      o = nx; first = false" + cham_nl() + "      if o == nil then error('no function ' .. f, 0) end" + cham_nl() + "    end" + cham_nl() + "    return enc((o(unpack(args, 1, n))))" + cham_nl() + "  end)" + cham_nl() + "  io.write(string.char(1) .. (ok and ('ok ' .. res) or ('error ' .. tostring(res):gsub('%s+', ' '))) .. NL)" + cham_nl() + "  io.flush()" + cham_nl() + "end" + cham_nl()
+fn cham_sess_script(lang) = if lang == "python" then cham_sess_python() else if lang == "node" or lang == "javascript" or lang == "typescript" then cham_sess_node() else if lang == "perl" then cham_sess_perl() else if lang == "ruby" then cham_sess_ruby() else if lang == "php" then cham_sess_php() else if lang == "lua" then cham_sess_lua() else ""
+fn cham_sess_none(err) = {ok: 0, err: err, lang: "", plat: os_platform(), pid: 0, hproc: 0, win: 0 - 1, rout: 0 - 1, dir: "", script: "", hold: 0}
+fn cham_sess_nop() = {ok: 0, pid: 0, hproc: 0, win: 0 - 1, rout: 0 - 1}
+fn cham_sess_closeh(h) = if h == 0 or h == 0 - 1 then 0 else ws_call("kernel32.dll", "CloseHandle", [h])
+## Linux: one socket pair is the child's input, output and error (a send to a dead runtime answers, it does not signal)
+## socketpair 53 (AF_UNIX 1, SOCK_STREAM 1 | SOCK_CLOEXEC 524288), fork 57, dup2 33, close 3, chdir 80, exit 60
+fn cham_sess_child(fd1, dir, prog, args) =
+    let a = sys_call(33, fd1, 0, 0, 0, 0) + sys_call(33, fd1, 1, 0, 0, 0) + sys_call(33, fd1, 2, 0, 0, 0) in
+    let dz = buf_from_str(dir + chr(0)) in
+    let c = sys_call(80, buf_addr(dz), 0, 0, 0, 0) in
+    let e = (if buf_len(dz) > 0 and c == 0 then os_exec(prog, args) else 0) in
+    let x = sys_call(60, 127, 0, 0, 0, 0) in
+    cham_sess_nop()
+fn cham_sess_spawn_lin(prog, args, dir) =
+    let sv = buf_new(8) in
+    let r = sys_call(53, 1, 524289, 0, buf_addr(sv), 0) in
+    if r != 0 then
+        cham_sess_nop()
+    else
+        let fd0 = bit_and(buf_get_u64le(sv, 0), 4294967295) in
+        let fd1 = bit_shr(buf_get_u64le(sv, 0), 32) in
+        let pid = sys_call(57, 0, 0, 0, 0, 0) in
+        if pid == 0 then
+            cham_sess_child(fd1, dir, prog, args)
+        else
+            let c = sys_call(3, fd1, 0, 0, 0, 0) in
+            if pid < 0 then (let c0 = sys_call(3, fd0, 0, 0, 0, 0) in cham_sess_nop()) else {ok: 1, pid: pid, hproc: 0, win: fd0, rout: fd0}
+## Windows: two pipes; the child inherits its two ends and nothing else (PROC_THREAD_ATTRIBUTE_HANDLE_LIST 0x20002),
+## has no window (CREATE_NO_WINDOW 0x08000000 | EXTENDED_STARTUPINFO_PRESENT 0x00080000) and starts in the private folder
+fn cham_sess_cmd(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cham_sess_cmd(t, acc + (if acc == "" then "" else " ") + chr(34) + h + chr(34))
+fn cham_sess_quoted(xs) = match xs
+    Nil        => false
+    Cons(h, t) => cham_has_text(h, chr(34), 0) or cham_sess_quoted(t)
+fn cham_sess_pipe(sa) = let r = buf_new(8) in let w = buf_new(8) in let ok = ws_call("kernel32.dll", "CreatePipe", [buf_addr(r), buf_addr(w), buf_addr(sa), 65536]) in if ok == 0 or buf_len(sa) != 24 then {ok: 0, r: 0, w: 0} else {ok: 1, r: buf_get_u64le(r, 0), w: buf_get_u64le(w, 0)}
+fn cham_sess_spawn_win(prog, args, dir) =
+    let sa = buf_set_u64le(buf_set_u64le(buf_new(24), 0, 24), 16, 1) in
+    let ip = cham_sess_pipe(sa) in
+    let op = cham_sess_pipe(sa) in
+    if ip.ok != 1 or op.ok != 1 or cham_sess_quoted(Cons(prog, args)) then
+        (let z = cham_sess_closeh(ip.r) + cham_sess_closeh(ip.w) + cham_sess_closeh(op.r) + cham_sess_closeh(op.w) in cham_sess_nop())
+    else
+        let n1 = ws_call("kernel32.dll", "SetHandleInformation", [ip.w, 1, 0]) in
+        let n2 = ws_call("kernel32.dll", "SetHandleInformation", [op.r, 1, 0]) in
+        let hs = buf_set_u64le(buf_set_u64le(buf_new(16), 0, ip.r), 8, op.w) in
+        let sz = buf_new(8) in
+        let i0 = ws_call("kernel32.dll", "InitializeProcThreadAttributeList", [0, 1, 0, buf_addr(sz)]) in
+        let need = buf_get_u64le(sz, 0) in
+        let al = buf_new(if need > 0 and need < 65536 then need else 8) in
+        let i1 = (if need > 0 and need < 65536 then ws_call("kernel32.dll", "InitializeProcThreadAttributeList", [buf_addr(al), 1, 0, buf_addr(sz)]) else 0) in
+        let up = (if i1 != 0 then ws_call("kernel32.dll", "UpdateProcThreadAttribute", [buf_addr(al), 0, 131074, buf_addr(hs), 16, 0, 0]) else 0) in
+        let si0 = buf_set_u64le(buf_set_u64le(buf_new(112), 0, 112), 56, bit_shl(256, 32)) in
+        let si1 = buf_set_u64le(buf_set_u64le(buf_set_u64le(si0, 80, ip.r), 88, op.w), 96, op.w) in
+        let si = buf_set_u64le(si1, 104, buf_addr(al)) in
+        let cmd = ws_wstr(cham_sess_cmd(Cons(prog, args), "")) in
+        let cwd = ws_wstr(dir) in
+        let pi = buf_new(24) in
+        let ok = (if up != 0 then ws_call("kernel32.dll", "CreateProcessW", [0, buf_addr(cmd), 0, 0, 1, 134742016, 0, buf_addr(cwd), buf_addr(si), buf_addr(pi)]) else 0) in
+        let dl = (if i1 != 0 then ws_call("kernel32.dll", "DeleteProcThreadAttributeList", [buf_addr(al)]) else 0) in
+        let keep = buf_len(hs) + buf_len(al) + buf_len(si) + buf_len(cmd) + buf_len(cwd) + buf_len(sa) + buf_len(sz) in
+        let c1 = cham_sess_closeh(ip.r) + cham_sess_closeh(op.w) in
+        if ok == 0 or keep == 0 then
+            (let z = cham_sess_closeh(ip.w) + cham_sess_closeh(op.r) in cham_sess_nop())
+        else
+            let ct = cham_sess_closeh(buf_get_u64le(pi, 8)) in
+            {ok: 1, pid: bit_and(buf_get_u64le(pi, 16), 4294967295), hproc: buf_get_u64le(pi, 0), win: ip.w, rout: op.r}
+## sendto 44 with MSG_NOSIGNAL 16384 (the address is 0: the sixth argument is not read)
+fn cham_sess_write(s, text) =
+    let b = buf_from_str(text) in
+    let n = buf_len(b) in
+    if s.plat == "windows" then
+        (let wr = buf_new(8) in let ok = ws_call("kernel32.dll", "WriteFile", [s.win, buf_addr(b), n, buf_addr(wr), 0]) in if ok != 0 and bit_and(buf_get_u64le(wr, 0), 4294967295) == n and buf_len(b) == n then 1 else 0)
+    else
+        (let r = sys_call(44, s.win, buf_addr(b), n, 16384, 0) in if r == n and buf_len(b) == n then 1 else 0)
+## one read: n bytes (0 = nothing yet, -1 = the runtime ended) and the bytes
+fn cham_sess_read_win(s) =
+    let av = buf_new(8) in
+    let pk = ws_call("kernel32.dll", "PeekNamedPipe", [s.rout, 0, 0, 0, buf_addr(av), 0]) in
+    let n0 = bit_and(buf_get_u64le(av, 0), 4294967295) in
+    if pk == 0 then
+        {n: 0 - 1, data: ""}
+    else if n0 == 0 then
+        {n: 0, data: ""}
+    else
+        let n = (if n0 > 65536 then 65536 else n0) in
+        let b = buf_new(n) in
+        let got = buf_new(8) in
+        let ok = ws_call("kernel32.dll", "ReadFile", [s.rout, buf_addr(b), n, buf_addr(got), 0]) in
+        let g = bit_and(buf_get_u64le(got, 0), 4294967295) in
+        if ok == 0 or g == 0 or g > buf_len(b) then {n: 0 - 1, data: ""} else {n: g, data: buf_to_str(b, 0, g)}
+## poll 7 on POLLIN (1), read 0
+fn cham_sess_read_lin(s, wait_ms) =
+    let pf = buf_set_u64le(buf_new(8), 0, s.rout + bit_shl(1, 32)) in
+    let r = sys_call(7, buf_addr(pf), 1, wait_ms, 0, 0) in
+    if r <= 0 or buf_len(pf) != 8 then
+        {n: 0, data: ""}
+    else
+        let b = buf_new(32768) in
+        let g = sys_call(0, s.rout, buf_addr(b), 32768, 0, 0) in
+        if g <= 0 or g > buf_len(b) then {n: 0 - 1, data: ""} else {n: g, data: buf_to_str(b, 0, g)}
+fn cham_sess_tail(s) = if count(s) > 2000 then slice(s, count(s) - 2000, count(s)) else s
+## the first whole line of acc that is an answer (searched from `from`); the other whole lines go to the noise
+fn cham_sess_take(acc, from, noise) =
+    let e = cham_line_end(acc, from) in
+    if e >= count(acc) then
+        {found: 0, line: "", acc: acc, from: count(acc), noise: noise}
+    else
+        let line = cham_strip_cr(slice(acc, 0, e)) in
+        let rest = slice(acc, e + 1, count(acc)) in
+        if count(line) > 0 and ord_at(line, 0) == 1 then {found: 1, line: slice(line, 1, count(line)), acc: rest, from: 0, noise: noise} else cham_sess_take(rest, 0, cham_sess_tail(noise + line + " "))
+## state 1 = an answer, 0 = the time is over, -1 = the runtime ended
+fn cham_sess_wait(s, acc, from, noise, deadline, spins) =
+    let t = cham_sess_take(acc, from, noise) in
+    let left = deadline - os_monotonic_ns() in
+    if t.found == 1 then
+        {state: 1, line: t.line, noise: t.noise}
+    else if left <= 0 then
+        {state: 0, line: "", noise: t.noise}
+    else
+        let r = (if s.plat == "windows" then cham_sess_read_win(s) else cham_sess_read_lin(s, (if left > 1000000000 then 1000 else left / 1000000 + 1))) in
+        if r.n < 0 then
+            {state: 0 - 1, line: "", noise: cham_sess_tail(t.noise + t.acc)}
+        else if r.n == 0 then
+            (let z = (if s.plat == "windows" then ws_call("kernel32.dll", "Sleep", [(if spins < 400 then 0 else 1)]) else 0) in cham_sess_wait(s, t.acc, t.from, t.noise, deadline, spins + 1))
+        else
+            cham_sess_wait(s, t.acc + r.data, t.from, t.noise, deadline, 0)
+## kill 62 with SIGKILL
+fn cham_sess_kill(s) = if s.plat == "windows" then (if s.hproc == 0 then 0 else ws_call("kernel32.dll", "TerminateProcess", [s.hproc, 1])) else if s.pid <= 0 then 0 else (let k = sys_call(62, s.pid, 9, 0, 0, 0) in 1)
+## the JSON array on one line: a line break outside a JSON string is white space
+fn cham_sess_flat(s, i, st, acc) = if i >= count(s) then acc + slice(s, st, i) else if ord_at(s, i) == 10 or ord_at(s, i) == 13 then cham_sess_flat(s, i + 1, i + 1, acc + slice(s, st, i) + " ") else cham_sess_flat(s, i + 1, st, acc)
+fn cham_sess_open_with(lang, rt) =
+    let sp = cham_spec(cham_bridge_lang(lang)) in
+    let d = cham_work() in
+    let script = d + cham_sep() + "session" + sp.ext in
+    if d == "" then
+        (let u = (if rt.hold != 0 then cham_unhold(rt.hold) else 0) in cham_sess_none("cannot make a private working folder in " + cham_tmp_dir()))
+    else if fs_write_sync(script, cham_sess_script(lang)) != 1 then
+        (let u = (if rt.hold != 0 then cham_unhold(rt.hold) else 0) + fs_remove(script) + fs_rmdir(d) in cham_sess_none("cannot write " + script))
+    else
+        let args = cham_app(sp.pre, cham_l1(script)) in
+        let p = (if os_platform() == "windows" then cham_sess_spawn_win(rt.path, args, d) else cham_sess_spawn_lin(rt.path, args, d)) in
+        if p.ok != 1 then
+            (let u = (if rt.hold != 0 then cham_unhold(rt.hold) else 0) + fs_remove(script) + fs_rmdir(d) in cham_sess_none("cannot start " + rt.path))
+        else
+            {ok: 1, err: "", lang: lang, plat: os_platform(), pid: p.pid, hproc: p.hproc, win: p.win, rout: p.rout, dir: d, script: script, hold: rt.hold}
+fn cham_sess_check(lang) = if cham_sess_script(lang) == "" then "no session for " + lang + " (python, node, javascript, typescript, perl, ruby, php, lua); use chameleon_call or chameleon_run" else if os_platform() != "windows" and os_platform() != "linux" then "sessions of the isolated door: Linux and Windows" else ""
+## chameleon_session_open(lang) -> a session: ok, err (and what the other session functions need)
+fn chameleon_session_open(lang) = let e = cham_sess_check(lang) in if e != "" then cham_sess_none(e) else let rt = cham_rt(lang) in if rt.ok != 1 then cham_sess_none(rt.err) else cham_sess_open_with(lang, rt)
+fn chameleon_session_open_pinned(lang, pin) = let e = cham_sess_check(lang) in if e != "" then cham_sess_none(e) else let rt = cham_rt_pinned(pin) in if rt.ok != 1 then cham_sess_none(rt.err) else cham_sess_open_with(lang, rt)
+## chameleon_session_call(session, target, function, args_json, timeout_ms) -> ok, result (JSON text), err: as chameleon_call
+fn cham_sess_answer(sess, r, timeout_ms) =
+    if r.state == 1 then
+        (if slice(r.line, 0, 3) == "ok " then {ok: 1, result: slice(r.line, 3, count(r.line)), err: ""} else if slice(r.line, 0, 6) == "error " then cham_call_fail(slice(r.line, 6, count(r.line))) else cham_call_fail("the " + sess.lang + " runtime answered outside the protocol: " + r.line))
+    else if r.state == 0 then
+        (let k = cham_sess_kill(sess) in cham_call_fail("timed out after " + str(timeout_ms) + " ms; the session is closed"))
+    else
+        cham_call_fail("the " + sess.lang + " runtime ended" + (if r.noise != "" then ": " + r.noise else ""))
+fn chameleon_session_call(sess, target, function, args_json, timeout_ms) =
+    let e = (if sess.ok != 1 then "the session is not open" + (if sess.err != "" then ": " + sess.err else "") else if timeout_ms <= 0 or timeout_ms > 3600000 then "a time limit from 1 ms to 1 hour is required" else cham_call_check(sess.lang, target, function, args_json)) in
+    if e != "" then
+        cham_call_fail(e)
+    else if cham_sess_write(sess, cham_target(sess.lang, target) + cham_nl() + function + cham_nl() + cham_sess_flat(args_json, 0, 0, "") + cham_nl()) != 1 then
+        cham_call_fail("the session is closed (the " + sess.lang + " runtime is not running)")
+    else
+        cham_sess_answer(sess, cham_sess_wait(sess, "", 0, "", os_monotonic_ns() + timeout_ms * 1000000, 0), timeout_ms)
+## chameleon_session_close(session): ends the runtime and removes its private folder; once per session. wait4 61
+fn chameleon_session_close(sess) =
+    if sess.ok != 1 then
+        0
+    else
+        let k = cham_sess_kill(sess) in
+        let c = (if sess.plat == "windows" then (let w = ws_call("kernel32.dll", "WaitForSingleObject", [sess.hproc, 5000]) in cham_sess_closeh(sess.win) + cham_sess_closeh(sess.rout) + cham_sess_closeh(sess.hproc)) else (let st = buf_new(8) in sys_call(3, sess.win, 0, 0, 0, 0) + sys_call(61, sess.pid, buf_addr(st), 0, 0, 0) + buf_len(st))) in
+        let u = (if sess.hold != 0 then cham_unhold(sess.hold) else 0) in
+        let z = fs_remove(sess.script) + fs_rmdir(sess.dir) in
+        1
 ## A file target (Node: the module file; .NET: FILE::Type, a C# source or an assembly) written relative to the current
 ## folder is made absolute: the foreign process runs in a private folder of its own.
 fn cham_sep2(s, i) = if i + 2 > count(s) then 0 - 1 else if ord_at(s, i) == 58 and ord_at(s, i + 1) == 58 then i else cham_sep2(s, i + 1)
@@ -1473,6 +1721,39 @@ fn lume_chameleon_status_json(raw_arg: str, out_dir: str) -> str = let input_tex
 
 fn test_isolated_door_refusals() = (chameleon_call("cobol", "m", "f", "[]", 1000)).ok == 0 and (chameleon_call("python", "os; import x", "f", "[]", 1000)).ok == 0 and (chameleon_call("python", "math", "sqrt(1)", "[]", 1000)).ok == 0 and (chameleon_call("python", "math", "sqrt", "16", 1000)).ok == 0 and (chameleon_run("python", "print(1)", "", 0)).ok == 0 and chameleon_runtime("cobol") == ""
 fn test_isolated_python_when_installed() = if chameleon_runtime("python") == "" then true else let a = chameleon_call("python", "math", "sqrt", "[16]", 20000) in let b = chameleon_call("python", "json", "dumps", "[[1, 2, 3]]", 20000) in let c = chameleon_call("python", "math", "sqrt", "[-1]", 20000) in let d = chameleon_call("python", "no_such_module_lume", "f", "[]", 20000) in let e = chameleon_call("python", "time", "sleep", "[5]", 500) in a.ok == 1 and a.result == "4.0" and b.ok == 1 and b.result == chr(34) + "[1, 2, 3]" + chr(34) and c.ok == 0 and c.err != "" and d.ok == 0 and e.ok == 0
+## a module file of the language in a private folder, one call into it, the folder removed
+fn cham_t_file_call(lang, name, text, function, args_json) = let d = cham_work() in let f = d + cham_sep() + name in let w = fs_write_sync(f, text) in let r = chameleon_call(lang, f, function, args_json, 30000) in let z = fs_remove(f) + fs_rmdir(d) in if d != "" and w == 1 then r else cham_call_fail("cannot write " + f)
+fn cham_t_said(lang, ok, r) = if ok then true else let z = os_fd_write(2, lang + " bridge: " + r.result + " " + r.err + chr(10)) in false
+fn test_isolated_perl_when_installed() = if chameleon_runtime("perl") == "" or not chameleon_runtime_trusted(chameleon_runtime("perl")) then true else let a = chameleon_call("perl", "List::Util", "sum", "[1, 2, 3.5]", 30000) in let b = chameleon_call("perl", "-", "nope", "[]", 30000) in let c = cham_t_file_call("perl", "m.pl", "sub add {{ return $_[0] + $_[1]; }}\nsub pair {{ return {{ name => $_[0], n => [1, 2] }}; }}\n1;\n", "add", "[40, 2]") in let d = cham_t_file_call("perl", "m.pl", "sub pair {{ return {{ name => $_[0], n => [1, 2] }}; }}\n1;\n", "pair", "[" + chr(34) + "x" + chr(34) + "]") in let e = chameleon_call("perl", "No::Such::LumeModule", "f", "[]", 30000) in cham_t_said("perl", a.ok == 1 and a.result == "6.5" and b.ok == 0 and b.err != "" and c.ok == 1 and c.result == "42" and d.ok == 1 and d.result == "{{" + chr(34) + "n" + chr(34) + ":[1,2]," + chr(34) + "name" + chr(34) + ":" + chr(34) + "x" + chr(34) + "}}" and e.ok == 0, c)
+fn test_isolated_ruby_when_installed() = if chameleon_runtime("ruby") == "" or not chameleon_runtime_trusted(chameleon_runtime("ruby")) then true else let a = chameleon_call("ruby", "-", "Math.sqrt", "[16]", 30000) in let b = chameleon_call("ruby", "-", "nope", "[]", 30000) in let c = cham_t_file_call("ruby", "m.rb", "def add(a, b)\n  a + b\nend\n", "add", "[40, 2]") in let d = cham_t_file_call("ruby", "m.rb", "module Shop\n  def self.total(xs)\n    xs.sum\n  end\nend\n", "Shop.total", "[[1, 2, 3]]") in cham_t_said("ruby", a.ok == 1 and a.result == "4.0" and b.ok == 0 and b.err != "" and c.ok == 1 and c.result == "42" and d.ok == 1 and d.result == "6", c)
+fn test_isolated_php_when_installed() = if chameleon_runtime("php") == "" or not chameleon_runtime_trusted(chameleon_runtime("php")) then true else let a = chameleon_call("php", "-", "strrev", "[" + chr(34) + "abc" + chr(34) + "]", 30000) in let b = chameleon_call("php", "-", "nope", "[]", 30000) in let c = cham_t_file_call("php", "m.php", "<?php\nfunction add($a, $b) {{ return $a + $b; }}\n", "add", "[40, 2]") in let d = cham_t_file_call("php", "m.php", "<?php\nclass Shop {{ static function total($xs) {{ return array_sum($xs); }} }}\n", "Shop.total", "[[1, 2, 3]]") in cham_t_said("php", a.ok == 1 and a.result == chr(34) + "cba" + chr(34) and b.ok == 0 and b.err != "" and c.ok == 1 and c.result == "42" and d.ok == 1 and d.result == "6", c)
+fn test_isolated_lua_when_installed() = if chameleon_runtime("lua") == "" or not chameleon_runtime_trusted(chameleon_runtime("lua")) then true else let a = chameleon_call("lua", "-", "math.max", "[1.5, -2, 700]", 30000) in let b = chameleon_call("lua", "-", "nope", "[]", 30000) in let c = cham_t_file_call("lua", "m.lua", "local M = {{}}\nfunction M.add(a, b) return a + b end\nreturn M\n", "add", "[40, 2]") in let d = chameleon_call("lua", "-", "string.rep", "[" + chr(34) + "ab" + chr(34) + ", 3]", 30000) in cham_t_said("lua", a.ok == 1 and a.result == "700" and b.ok == 0 and b.err == "no function nope" and c.ok == 1 and c.result == "42" and d.ok == 1 and d.result == chr(34) + "ababab" + chr(34), c)
+## a session: the module keeps its counter between calls, a line break in the arguments and what the module prints do no
+## harm, a wrong name is an answer, an endless call is cut at its time limit and closes the session, the folder is removed
+fn cham_t_sess_ok(lang) = chameleon_runtime(lang) != "" and chameleon_runtime_trusted(chameleon_runtime(lang))
+fn cham_t_sess_file(lang, name, text) =
+    if not cham_t_sess_ok(lang) then
+        true
+    else
+        let d = cham_work() in
+        let f = d + cham_sep() + name in
+        let w = fs_write_sync(f, text) in
+        let s = chameleon_session_open(lang) in
+        let a = chameleon_session_call(s, f, "bump", "[40]", 30000) in
+        let b = chameleon_session_call(s, f, "bump", "[" + chr(10) + "2]", 30000) in
+        let c = chameleon_session_call(s, f, "nope", "[]", 30000) in
+        let e = chameleon_session_call(s, f, "bump", "[0]", 30000) in
+        let t = chameleon_session_call(s, f, "spin", "[]", 400) in
+        let g = chameleon_session_call(s, f, "bump", "[1]", 30000) in
+        let z = chameleon_session_close(s) + fs_remove(f) + fs_rmdir(d) in
+        cham_t_said(lang + " session", d != "" and w == 1 and s.ok == 1 and a.ok == 1 and a.result == "40" and b.ok == 1 and b.result == "42" and c.ok == 0 and c.err != "" and e.ok == 1 and e.result == "42" and t.ok == 0 and cham_has_text(t.err, "timed out", 0) and g.ok == 0 and fs_path_exists(s.dir) == 0, (if a.ok != 1 then a else if b.ok != 1 then b else if e.ok != 1 then e else {ok: 0, result: s.err + "|" + c.err + "|" + t.err + "|" + g.err, err: ""}))
+fn test_session_python_when_installed() = if not cham_t_sess_ok("python") then true else let s = chameleon_session_open("python") in let a = chameleon_session_call(s, "os", "getpid", "[]", 30000) in let b = chameleon_session_call(s, "os", "getpid", "[]", 30000) in let c = chameleon_session_call(s, "math", "sqrt", "[-1]", 30000) in let d = chameleon_session_call(s, "math", "sqrt", "[16]", 30000) in let t = chameleon_session_call(s, "time", "sleep", "[30]", 400) in let g = chameleon_session_call(s, "math", "sqrt", "[16]", 30000) in let z = chameleon_session_close(s) in cham_t_said("python session", s.ok == 1 and a.ok == 1 and toint(a.result) > 0 and a.result == b.result and c.ok == 0 and c.err != "" and d.ok == 1 and d.result == "4.0" and t.ok == 0 and g.ok == 0 and fs_path_exists(s.dir) == 0, (if a.ok != 1 then a else {ok: 0, result: s.err + "|" + b.result + "|" + c.err + "|" + d.result + "|" + t.err + "|" + g.err, err: ""}))
+fn test_session_node_when_installed() = cham_t_sess_file("node", "m.cjs", "let n = 0;\nmodule.exports = {{ bump: k => {{ n += k; console.log('noise'); return n; }}, spin: () => {{ for (;;) {{}} }} }};\n")
+fn test_session_perl_when_installed() = cham_t_sess_file("perl", "m.pl", "my $n = 0;\nsub bump {{ $n += $_[0]; print 'noise' . chr(10); return $n; }}\nsub spin {{ while (1) {{ }} }}\n1;\n")
+fn test_session_ruby_when_installed() = cham_t_sess_file("ruby", "m.rb", "$n = 0\ndef bump(k)\n  $n += k\n  puts 'noise'\n  $n\nend\ndef spin\n  loop {{ }}\nend\n")
+fn test_session_php_when_installed() = cham_t_sess_file("php", "m.php", "<?php\n$GLOBALS['n'] = 0;\nfunction bump($k) {{ $GLOBALS['n'] += $k; echo 'noise'; return $GLOBALS['n']; }}\nfunction spin() {{ while (true) {{ }} }}\n")
+fn test_session_lua_when_installed() = cham_t_sess_file("lua", "m.lua", "local M = {{ n = 0 }}\nfunction M.bump(k) M.n = M.n + k; print('noise'); return M.n end\nfunction M.spin() while true do end end\nreturn M\n")
+fn test_session_refusals() = let a = chameleon_session_open("cobol") in let b = chameleon_session_call(a, "m", "f", "[]", 1000) in let c = chameleon_session_open_pinned("python", chameleon_pin("relative/python", "00")) in a.ok == 0 and a.err != "" and b.ok == 0 and c.ok == 0 and chameleon_session_close(a) == 0
 fn test_isolated_node_when_installed() = if chameleon_runtime("node") == "" then true else let a = chameleon_call("node", "path", "basename", "[" + chr(34) + "/a/b/lume.txt" + chr(34) + "]", 20000) in let b = chameleon_call("node", "no-such-package-lume", "f", "[]", 20000) in a.ok == 1 and a.result == chr(34) + "lume.txt" + chr(34) and b.ok == 0 and b.err != ""
 fn test_isolated_dotnet_when_installed() = if os_platform() != "windows" or chameleon_runtime("dotnet") == "" then true else let a = chameleon_call("dotnet", "System.Math", "Max", "[3, 7]", 30000) in let b = chameleon_call("dotnet", "System.No.Such.Type", "F", "[]", 30000) in a.ok == 1 and a.result == "7" and b.ok == 0
 ## a program in each language that prints  lume 42 ; "" for a language this table has no sample of
@@ -1539,6 +1820,15 @@ fn test_isolated_language_table() = (cham_spec("cobol")).kind == "compile" and (
 fn test_pinned_door_refusals() = let a = chameleon_c_open_pinned("C:" + chr(92) + "x.dll", "abc") in let b = chameleon_c_open_pinned("x.dll", "0000000000000000000000000000000000000000000000000000000000000000") in let c = chameleon_c_open_pinned("C:" + chr(92) + "no" + chr(92) + "such-lume-probe.dll", "0000000000000000000000000000000000000000000000000000000000000000") in a.ok == 0 and b.ok == 0 and c.ok == 0 and a.h == 0
 fn test_pinned_door_checks_the_hash() = if os_platform() != "windows" then true else let p = cham_root("SystemRoot") + "system32" + chr(92) + "version.dll" in let good = fs_sha256_file(p) in let bad = chameleon_c_open_pinned(p, "0000000000000000000000000000000000000000000000000000000000000000") in let ok = chameleon_c_open_pinned(p, good) in bad.ok == 0 and ok.ok == 1 and chameleon_c_sym(ok, "GetFileVersionInfoSizeW") != 0
 fn test_signature_embedded_and_catalog() = if os_platform() != "windows" then true else let sr = cham_root("SystemRoot") in let ps = sr + "system32" + chr(92) + "windowspowershell" + chr(92) + "v1.0" + chr(92) + "powershell.exe" in let t = os_getenv("TEMP") + chr(92) + "lume_cham_unsigned_" + str(os_getpid()) + ".exe" in let w = fs_write_sync(t, "MZ not a program") in let bad = cham_sig_ok(t) in let rm = fs_remove(t) in cham_sig_ok(sr + "system32" + chr(92) + "kernel32.dll") and cham_sig_cat(ps) and cham_sig_ok(ps) and w == 1 and not bad
+## printf-style functions: the variable arguments after the dot
+fn test_variadic_call_by_signature() = if os_platform() != "windows" then chameleon_c_call_sig(0, "w.i", Nil) == 0 else let m = chameleon_c_open(cham_root("SystemRoot") + "system32" + chr(92) + "msvcrt.dll") in let out = buf_new(64) in let fmt = chameleon_c_cstr("%d-%s-%.2f-%I64d") in let word = chameleon_c_cstr("ok") in let n = chameleon_c_call_sig(chameleon_c_sym(m, "_snprintf"), "wiii.widi", [buf_addr(out), 64, buf_addr(fmt), 42, buf_addr(word), f64_bits(f64("1.5")), 0 - 9000000000]) in let f2 = chameleon_c_cstr("%.1f") in let n2 = chameleon_c_call_sig(chameleon_c_sym(m, "_snprintf"), "wiii.f", [buf_addr(out) + 32, 32, buf_addr(f2), f64_bits(f64("2.5"))]) in m.ok == 1 and buf_len(fmt) > 0 and buf_len(word) > 0 and buf_len(f2) > 0 and n == 22 and buf_to_str(out, 0, 22) == "42-ok-1.50--9000000000" and n2 == 3 and buf_to_str(out, 32, 3) == "2.5" and chameleon_c_call_sig(1, ".w", Nil) == 0 and chameleon_c_call_sig(1, "w.i.i", [1, 2]) == 0
+## structs by value: div_t in a register, lldiv_t and a complex number through a hidden pointer and a private copy,
+## a POINT of Win32 in a register
+fn cham_t_z(re, im) = buf_set_u64le(buf_set_u64le(buf_new(16), 0, f64_bits(f64(re))), 8, f64_bits(f64(im)))
+fn cham_t_i32s(b, i, xs) = match xs
+    Nil        => b
+    Cons(h, t) => cham_t_i32s(cham_put32(b, 4 * i, h), i + 1, t)
+fn test_structs_by_value() = if os_platform() != "windows" then chameleon_c_call_sig(0, "{{ww}}ww", [1, 2]) == 0 else let u = chameleon_c_open(cham_root("SystemRoot") + "system32" + chr(92) + "ucrtbase.dll") in let us = chameleon_c_open(cham_root("SystemRoot") + "system32" + chr(92) + "user32.dll") in let q = chameleon_c_call_sig(chameleon_c_sym(u, "div"), "{{ww}}ww", [0 - 7, 2]) in let l = chameleon_c_call_sig(chameleon_c_sym(u, "lldiv"), "{{ii}}ii", [9000000007, 10]) in let z = cham_t_z("3.0", "4.0") in let ab = chameleon_c_call_sig(chameleon_c_sym(u, "cabs"), "d{{dd}}", [buf_addr(z)]) in let cj = chameleon_c_call_sig(chameleon_c_sym(u, "conj"), "{{dd}}{{dd}}", [buf_addr(z)]) in let rect = cham_t_i32s(buf_new(16), 0, [0, 0, 10, 10]) in let inside = cham_t_i32s(buf_new(8), 0, [5, 5]) in let outside = cham_t_i32s(buf_new(8), 0, [50, 5]) in let hit = chameleon_c_call_sig(chameleon_c_sym(us, "PtInRect"), "wi{{ww}}", [buf_addr(rect), buf_addr(inside)]) in let miss = chameleon_c_call_sig(chameleon_c_sym(us, "PtInRect"), "wi{{ww}}", [buf_addr(rect), buf_addr(outside)]) in u.ok == 1 and us.ok == 1 and buf_len(z) == 16 and buf_len(rect) == 16 and buf_len(inside) + buf_len(outside) == 16 and buf_len(q) == 8 and chameleon_c_int32(buf_get_u64le(q, 0)) == 0 - 3 and chameleon_c_int32(bit_shr(buf_get_u64le(q, 0), 32)) == 0 - 1 and buf_len(l) == 16 and buf_get_u64le(l, 0) == 900000000 and buf_get_u64le(l, 8) == 7 and f64_from_bits(ab) == f64("5.0") and buf_len(cj) == 16 and f64_from_bits(buf_get_u64le(cj, 0)) == f64("3.0") and f64_from_bits(buf_get_u64le(cj, 8)) == f64("-4.0") and hit == 1 and miss == 0 and cham_sig_size("{{bwh}}") == 12 and chameleon_c_call_sig(1, "{{ww", Nil) == 0 and chameleon_c_call_sig(1, "i{{x}}", [1]) == 0 and chameleon_c_call_sig(1, "i{{ww}}", [0]) == 0
 fn test_call_by_signature() = if os_platform() != "windows" then chameleon_c_call_sig(0, "i", Nil) == 0 else let u = chameleon_c_open(cham_root("SystemRoot") + "system32" + chr(92) + "ucrtbase.dll") in let p = chameleon_c_call_sig(chameleon_c_sym(u, "pow"), "ddd", [f64_bits(f64("2.0")), f64_bits(f64("10.0"))]) in let q = chameleon_c_call_sig(chameleon_c_sym(u, "sqrtf"), "ff", [f64_bits(f64("6.25"))]) in let a = chameleon_c_call_sig(chameleon_c_sym(u, "abs"), "ww", [0 - 7]) in let l = chameleon_c_call_sig(chameleon_c_sym(u, "ldexp"), "ddw", [f64_bits(f64("0.75")), 4]) in u.ok == 1 and p == f64_bits(f64("1024.0")) and q == f64_bits(f64("2.5")) and a == 7 and l == f64_bits(f64("12.0")) and chameleon_c_call_sig(chameleon_c_sym(u, "abs"), "wx", [1]) == 0 and chameleon_c_call_sig(chameleon_c_sym(u, "abs"), "ww", Nil) == 0
 fn test_door_value() = let d = chameleon_door() in if os_platform() != "windows" then d.ok == 0 and d.os != "windows" else let u = (d.open)(cham_root("SystemRoot") + "system32" + chr(92) + "ucrtbase.dll") in let s = (d.cstr)("lume") in let n = (d.call)((d.sym)(u, "strlen"), "ii", [buf_addr(s)]) in let b = (d.bytes_at)(buf_addr(s), 4) in d.ok == 1 and u.ok == 1 and n == 4 and buf_to_str(b, 0, 4) == "lume" and (d.str_at)(buf_addr(s), 16) == "lume" and ((d.open)("ucrtbase.dll")).ok == 0
 fn test_runtime_trust_rule() = if os_platform() == "windows" then chameleon_runtime_trusted(cham_root("SystemRoot") + "system32" + chr(92) + "cmd.exe") and not chameleon_runtime_trusted("cmd.exe") and not chameleon_runtime_trusted(cham_root("SystemRoot") + "system32" + chr(92) + "no-such-lume.exe") else if os_platform() == "linux" then chameleon_runtime_trusted("/bin/sh") and not chameleon_runtime_trusted("sh") and not chameleon_runtime_trusted("/tmp") and not chameleon_runtime_trusted("/usr/../bin/sh") and cham_chain("/usr/bin") and not cham_chain("/tmp") else true

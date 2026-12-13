@@ -660,6 +660,22 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      `w` int do C, `u` 32 bits sem sinal, `d` double, `f` float, `v` sem resultado; ex.: `f64_from_bits(cabi_call(
      cabi_sym(m, "pow"), "ddd", [f64_bits(f64("2.0")), f64_bits(f64("10.0"))]))`. Auxiliares `cabi_cstr`, `cabi_str_at`,
      `cabi_bytes_at`, `cabi_prepare` / `cabi_invoke` para laco quente. Sem opcao de build: o modulo leva linhas `## @link`.
+     Funcoes variadicas (nas duas portas): um ponto antes dos argumentos variaveis -- `"wiii.wd"` e `snprintf(buf,
+     n, fmt, int, double)`; um `f` depois do ponto vai como double, como no C. Structs POR VALOR (nas duas
+     portas): os campos entre chaves, `i w u d f`, `h` (inteiro de 16 bits), `b` (byte) -- `"{ww}ww"` e
+     `div_t div(int, int)`, `"d{dd}"` e `double cabs(double complex)`, `"wi{ww}"` e `PtInRect(const RECT *,
+     POINT)`. Um argumento struct e o ENDERECO dos bytes dela (`buf_addr(b)`); um resultado struct e um buffer
+     novo com os bytes.
+     CALLBACKS, o C chamando Lume (nas duas portas): a funcao e uma biblioteca Lume -- um fonte com
+     `pub extern "c" fn cmp(a: int, b: int) -> int / {io, sys} = ...` (ate seis parametros inteiros ou
+     ponteiros, resultado inteiro) -- compilada com `chameleon_build("lume", "cb.src", "cb.dll", 300000)`
+     (ou `lume build cb.src -o cb.so`), aberta com `(door.open_pinned)(r.out, r.sha256)`; o endereco de
+     `(door.sym)(lib, "cmp")` vai como argumento `i`: `(door.call)(qsort, "viiii", [buf_addr(dados), n, 8,
+     cmp])`. Dentro dela `use std/cmem` le e escreve o que os enderecos apontam: `cmem_u8/u32/i32/u64(end)`,
+     `cmem_put_u8/u32/u64(end, v)`, `cmem_read(end, n)` -> buffer, `cmem_write(end, buf)`, `cmem_str(end, max)`,
+     `cmem_put_str(end, s)`; um endereco ilegivel e uma resposta (0, vazio), nao uma queda. A biblioteca tem o
+     proprio heap Lume: divide com o programa a memoria atras dos enderecos. O C deve chama-la na thread da
+     chamada, enquanto a chamada roda (`qsort`, `bsearch`, `EnumWindows`, `sqlite3_exec`).
      `cabi_open` so admite biblioteca do SISTEMA (um nome simples e procurado nas pastas de biblioteca do sistema,
      nunca pelo LD_LIBRARY_PATH; o arquivo e cada pasta ate / sao do root e ninguem mais escreve neles); qualquer
      outro arquivo entra por `cabi_open_pinned`, e os bytes conferidos sao os bytes carregados (copia privada em
@@ -689,7 +705,17 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      `python` (qualquer modulo: `chameleon_call("python", "math", "sqrt", "[16]", 20000)`), `node` / `javascript` /
      `typescript` (qualquer pacote npm ou arquivo de modulo), `dotnet` (qualquer metodo estatico de um tipo .NET; o
      alvo `ARQUIVO::Namespace.Tipo` carrega antes um fonte C# ou um assembly), `java`
-     (qualquer metodo publico estatico no class path, JDK 11+). `chameleon_run(ling, fonte, entrada, limite_ms)` ->
+     (qualquer metodo publico estatico no class path, JDK 11+), `perl` (um modulo como `List::Util` ou um arquivo
+     `.pl` / `.pm`), `ruby` (uma biblioteca ou um arquivo `.rb`), `php` (um arquivo `.php`) e `lua` (um modulo ou um
+     arquivo `.lua`): nessas o alvo `-` significa as funcoes da propria linguagem (`chameleon_call("php", "-",
+     "strrev", ...)`) e `Modulo.funcao` nomeia uma funcao de um pacote Perl, modulo Ruby, classe PHP ou tabela Lua.
+     SESSOES, um runtime mantido vivo para varias chamadas (`python node javascript typescript perl ruby php lua`):
+     `let s = chameleon_session_open(ling)` -> `ok, err`; `chameleon_session_call(s, alvo, funcao, args_json,
+     limite_ms)` -> `ok, result, err` como `chameleon_call`; `chameleon_session_close(s)` (uma vez). O que um modulo
+     guarda em memoria fica entre as chamadas e uma chamada custa uma linha num pipe, nao a partida de um processo;
+     o que o codigo estrangeiro imprime nao atrapalha as respostas; uma chamada que passa do limite encerra o
+     runtime e a sessao fica fechada (a chamada seguinte avisa). Sob contrato: `chameleon_session_open_pinned(ling,
+     pin)`. `chameleon_run(ling, fonte, entrada, limite_ms)` ->
      `ok, status, out, err, timed_out` roda um programa inteiro em `python node javascript typescript dotnet java
      ruby php perl lua r julia go rust c cpp` (os tres ultimos sao compilados antes). `chameleon_runtime(ling)` e o
      caminho do runtime ou texto vazio quando nao esta instalado; `chameleon_languages()` lista os nomes.
@@ -716,7 +742,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     motivo e nada e escrito.
   - `rust` (todo `extern "C" fn` com corpo) e `go` (toda funcao sob `//export`): as mesmas funcoes de porta.
     Compile a biblioteca com `chameleon_build("rust", "lib.rs", "lib.dll", 300000)` -> `ok, out, sha256, log,
-    err` (tambem `c`, `cpp`, `go`; `java` compila classes) e abra com `(door.open_pinned)(r.out, r.sha256)`;
+    err` (tambem `c`, `cpp`, `go`, `lume` para biblioteca de callback; `java` compila classes) e abra com `(door.open_pinned)(r.out, r.sha256)`;
     escreva o hash no programa quando a biblioteca for a que sera entregue. O compilador passa pela regra das
     portas (`chameleon_build_pinned(lang, chameleon_pin(caminho, sha256_hex), ...)` para um que o sistema nao garante).
   - `python` (todo `def` de topo): `fn MOD_NOME(py, m, ...)` sobre `use std/cpython`; `MOD_load(py, pasta)` importa
@@ -759,10 +785,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   sem sinal, colecoes, objetos, entrada / saida, chamadas a outras bibliotecas) nunca e adivinhado: a funcao e
   deixada de fora e o modulo a cita com o motivo; toda funcao escrita passou pela checagem de tipos de Lume. Um
   `.sql` ou OpenAPI da o modulo do `lume adapt`. Para biblioteca que deve continuar na linguagem dela, use `lume adapt`.
-- **Ainda nao:** a porta ABI C em execucao no macOS, struct por valor, lista variavel de argumentos, callbacks
-  de C para Lume (alem do procedimento de janela), pontes de chamada da porta isolada para ruby, php, perl, lua,
-  r e julia (rodam programas inteiros) e sessoes persistentes da porta isolada (cada chamada inicia um processo,
-  50-300 ms). Os itens abaixo descrevem as leis de fronteira que `lume chameleon` relata.
+- **Ainda nao:** a porta ABI C em execucao no macOS, callbacks que o C guarda e chama depois de outra thread,
+  parametros de ponto flutuante em callback, pontes de chamada e sessoes da porta isolada para r, julia e go
+  (rodam programas inteiros), sessoes para dotnet e java (cada chamada inicia um processo). Os itens abaixo descrevem as leis de fronteira que `lume chameleon` relata.
 - **9 Ecossistemas Estrangeiros Verificados:** `c_abi` (C/C++ `.h`/`.dll`/`.so` Win64 shadow space de 32 bytes e SysV ABI),
   `rust_cdylib` (Rust `cdylib` transferencia linear Perceus e guarda de unwind), `python_capi` (CPython
   `PyObject*` conservacao de refcount e tensores DLPack zero-copy), `node_napi_wasm` (Node-API e limites

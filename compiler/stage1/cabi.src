@@ -17,6 +17,13 @@
 ##                                                i  64-bit integer or pointer      w  signed 32-bit int (C `int`)
 ##                                                u  unsigned 32-bit int            d  double        f  float
 ##                                                v  no result (return type only)
+##                                                .  the arguments after it are the variable ones of a variadic
+##                                                   function (`printf`): "wii.wd" is snprintf(buf, n, fmt, int, double);
+##                                                   an f after the dot is passed as a double, as C does
+##                                                {{..}} a struct BY VALUE, its fields in braces: i w u d f, h (16-bit
+##                                                   int), b (byte): "{{ww}}ww" is div_t div(int, int), "d{{dd}}" is
+##                                                   double cabs(double complex). The argument is the ADDRESS of the
+##                                                   struct bytes (`buf_addr`); a struct result is a new buffer
 ##                                              args is a list with one int per argument; a d or f argument is the
 ##                                              IEEE-754 bits of the double (`f64_bits(x)`). The result is an int; for
 ##                                              a d or f result it is the bits of the double (`f64_from_bits(r)`), the
@@ -39,6 +46,7 @@ extern "c" fn dlerror() -> int
 extern "c" fn memcpy(dst: int, src: int, n: int) -> int
 extern "c" fn strnlen(s: int, max: int) -> int
 extern "c" fn ffi_prep_cif(cif: int, abi: int, nargs: int, rtype: int, atypes: int) -> int
+extern "c" fn ffi_prep_cif_var(cif: int, abi: int, nfixed: int, ntotal: int, rtype: int, atypes: int) -> int
 extern "c" fn ffi_call(cif: int, fnp: int, rvalue: int, avalues: int) -> int
 
 fn cabi_fail(err) = {ok: 0, h: 0, err: err}
@@ -99,22 +107,67 @@ fn cabi_sym(lib, name) = if lib.ok != 1 or name == "" then 0 else dlsym(lib.h, n
 ## --- the call: libffi -------------------------------------------------------------------------------------------------
 fn cabi_ffi() = let p = cabi_resolve("libffi.so.8") in if p == "" then 0 else dlopen(p, 2)
 fn cabi_type_name(c) = if c == "i" then "ffi_type_sint64" else if c == "w" then "ffi_type_sint32" else if c == "u" then "ffi_type_uint32" else if c == "d" then "ffi_type_double" else if c == "f" then "ffi_type_float" else if c == "v" then "ffi_type_void" else ""
-fn cabi_sig_ok(sig, i) = if i >= count(sig) then count(sig) >= 1 and count(sig) <= 33 else if cabi_type_name(at(sig, i)) == "" or (i > 0 and at(sig, i) == "v") then false else cabi_sig_ok(sig, i + 1)
-fn cabi_types(ffi, sig, i, b) = if i >= count(sig) then b else cabi_types(ffi, sig, i + 1, buf_set_u64le(b, 8 * (i - 1), dlsym(ffi, cabi_type_name(at(sig, i)))))
-fn cabi_no_cif(err) = {ok: 0, cif: buf_new(0), types: buf_new(0), sig: "", err: err}
+fn cabi_field_name(c) = if c == "h" then "ffi_type_sint16" else if c == "b" then "ffi_type_uint8" else if c == "v" then "" else cabi_type_name(c)
+fn cabi_field_size(c) = if c == "i" or c == "d" then 8 else if c == "w" or c == "u" or c == "f" then 4 else if c == "h" then 2 else 1
+fn cabi_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cabi_rev(t, Cons(h, acc))
+fn cabi_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => cabi_len(t, n + 1)
+## a variadic signature: where its dot is (0 - 1 when there is none) and the letters without it, an f after the dot as d
+fn cabi_dot(sig, i) = if i >= count(sig) then 0 - 1 else if at(sig, i) == "." then i else cabi_dot(sig, i + 1)
+fn cabi_undot(sig, i, dot, acc) = if i >= count(sig) then acc else let c = at(sig, i) in cabi_undot(sig, i + 1, dot, (if i == dot then acc else if dot >= 0 and i > dot and c == "f" then acc + "d" else acc + c))
+## the items of a signature: a letter, or a struct by value with its braces; Nil when a brace does not close
+fn cabi_close(sig, i) = if i >= count(sig) then 0 - 1 else if at(sig, i) == "}}" then i else cabi_close(sig, i + 1)
+fn cabi_items(sig, i, acc) = if i >= count(sig) then cabi_rev(acc, Nil) else if at(sig, i) == "{{" then (let j = cabi_close(sig, i) in if j < 0 then Nil else cabi_items(sig, j + 1, Cons(slice(sig, i, j + 1), acc))) else cabi_items(sig, i + 1, Cons(at(sig, i), acc))
+fn cabi_is_struct(item) = count(item) > 1
+fn cabi_fields_ok(item, i) = if i >= count(item) - 1 then count(item) >= 3 else if cabi_field_name(at(item, i)) == "" then false else cabi_fields_ok(item, i + 1)
+fn cabi_items_ok(items, i) = match items
+    Nil        => i >= 1 and i <= 33
+    Cons(h, t) => if cabi_is_struct(h) then (if cabi_fields_ok(h, 1) then cabi_items_ok(t, i + 1) else false) else if cabi_type_name(h) == "" or (i > 0 and h == "v") then false else cabi_items_ok(t, i + 1)
+## the size of a struct: every field at its own alignment, the whole rounded to the widest one
+fn cabi_struct_size(item, i, off, widest) = if i >= count(item) - 1 then ((off + widest - 1) / widest) * widest else let s = cabi_field_size(at(item, i)) in let o = ((off + s - 1) / s) * s in cabi_struct_size(item, i + 1, o + s, (if s > widest then s else widest))
+fn cabi_item_size(item) = if cabi_is_struct(item) then cabi_struct_size(item, 1, 0, 1) else 8
+## libffi's description of a struct: {{size 0, alignment 0 (libffi fills them), type 13 at byte 10, elements at 16}}
+fn cabi_struct_els(ffi, item, i, b) = if i >= count(item) - 1 then b else cabi_struct_els(ffi, item, i + 1, buf_set_u64le(b, 8 * (i - 1), dlsym(ffi, cabi_field_name(at(item, i)))))
+fn cabi_struct_type(ffi, item) = let el = cabi_struct_els(ffi, item, 1, buf_new(8 * count(item))) in let st = buf_set_u64le(buf_set(buf_new(24), 10, 13), 16, buf_addr(el)) in {st: st, el: el}
+## the ffi_type of every item: {{ptrs (their addresses, in order), keep (the struct descriptions, alive with the cif)}}
+fn cabi_item_types(ffi, items, ptrs, keep) = match items
+    Nil        => {ptrs: cabi_rev(ptrs, Nil), keep: keep}
+    Cons(h, t) => if cabi_is_struct(h) then (let s = cabi_struct_type(ffi, h) in cabi_item_types(ffi, t, Cons(buf_addr(s.st), ptrs), Cons(s, keep))) else cabi_item_types(ffi, t, Cons(dlsym(ffi, cabi_type_name(h)), ptrs), keep)
+fn cabi_put_ptrs(ps, i, b) = match ps
+    Nil        => b
+    Cons(h, t) => cabi_put_ptrs(t, i + 1, buf_set_u64le(b, 8 * i, h))
+fn cabi_head(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => h
+fn cabi_tail(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => t
+fn cabi_first_item(items) = match items
+    Nil        => "v"
+    Cons(h, t) => h
+fn cabi_no_cif(err) = {ok: 0, cif: buf_new(0), types: buf_new(0), sig: "", items: Nil, keep: Nil, err: err}
 ## FFI_UNIX64 is ABI 2 on x86-64 Linux; ffi_cif is 32 bytes there. The cif points at the type array: both stay in the record.
-fn cabi_prepare(sig) =
+fn cabi_prepare(sig0) =
     let ffi = cabi_ffi() in
+    let dot = cabi_dot(sig0, 0) in
+    let sig = cabi_undot(sig0, 0, dot, "") in
+    let items = cabi_items(sig, 0, Nil) in
+    let fixed = cabi_len(cabi_items(slice(sig0, 0, (if dot < 0 then 0 else dot)), 0, Nil), 0) - 1 in
     if ffi == 0 then
         cabi_no_cif("libffi.so.8 is not installed: " + cabi_last_error())
-    else if not cabi_sig_ok(sig, 0) then
-        cabi_no_cif("bad signature " + sig + ": the return type then up to 32 argument types, each i w u d f (v only for the return)")
+    else if dot == 0 or not cabi_items_ok(items, 0) then
+        cabi_no_cif("bad signature " + sig0 + ": the return type then up to 32 argument types, each i w u d f or a struct in braces (v only for the return), one dot before the variable arguments")
     else
-        let n = count(sig) - 1 in
-        let types = cabi_types(ffi, sig, 1, buf_new(8 * n + 8)) in
+        let n = cabi_len(items, 0) - 1 in
+        let ty = cabi_item_types(ffi, items, Nil, Nil) in
+        let types = cabi_put_ptrs(cabi_tail(ty.ptrs), 0, buf_new(8 * n + 8)) in
         let cif = buf_new(64) in
-        let st = ffi_prep_cif(buf_addr(cif), 2, n, dlsym(ffi, cabi_type_name(at(sig, 0))), buf_addr(types)) in
-        if st != 0 or buf_len(types) == 0 then cabi_no_cif("ffi_prep_cif refused the signature " + sig) else {ok: 1, cif: cif, types: types, sig: sig, err: ""}
+        let rt = cabi_head(ty.ptrs) in
+        let st = (if dot < 0 then ffi_prep_cif(buf_addr(cif), 2, n, rt, buf_addr(types)) else ffi_prep_cif_var(buf_addr(cif), 2, fixed, n, rt, buf_addr(types))) in
+        if st != 0 or buf_len(types) == 0 then cabi_no_cif("ffi_prep_cif refused the signature " + sig0) else {ok: 1, cif: cif, types: types, sig: sig, items: items, keep: ty.keep, err: ""}
 ## IEEE-754 double bits -> float bits (round to nearest; a value too small for a float becomes 0, too large infinity)
 fn cabi_f32_bits(b) =
     let s = bit_and(bit_shr(b, 63), 1) in
@@ -135,23 +188,33 @@ fn cabi_f64_bits(f) =
     else if e == 255 then bit_shl(hi + 2047, 52) + bit_shl(m, 29)
     else bit_shl(hi + e + 896, 52) + bit_shl(m, 29)
 fn cabi_arg_bits(c, v) = if c == "d" then v else if c == "f" then cabi_f32_bits(v) else if c == "w" or c == "u" then bit_and(v, 4294967295) else v
-fn cabi_fill(sig, args, i, vals, ptrs) = match args
-    Nil        => i
-    Cons(v, t) => if i >= count(sig) - 1 then i + 1 else let a = buf_set_u64le(vals, 8 * i, cabi_arg_bits(at(sig, i + 1), v)) in let p = buf_set_u64le(ptrs, 8 * i, buf_addr(vals) + 8 * i) in cabi_fill(sig, t, i + 1, vals, ptrs)
+## every argument: its value in `vals` and the address of that value in `ptrs`; a struct is already an address
+fn cabi_fill(items, args, i, vals, ptrs) = match args
+    Nil        => (match items
+        Nil        => i
+        Cons(x, y) => 0 - 1)
+    Cons(v, t) => (match items
+        Nil          => 0 - 1
+        Cons(it, rest) => if cabi_is_struct(it) then (let p = buf_set_u64le(ptrs, 8 * i, v) in cabi_fill(rest, t, i + 1, vals, ptrs)) else let a = buf_set_u64le(vals, 8 * i, cabi_arg_bits(it, v)) in let p = buf_set_u64le(ptrs, 8 * i, buf_addr(vals) + 8 * i) in cabi_fill(rest, t, i + 1, vals, ptrs))
 fn cabi_result(c, r) = if c == "v" then 0 else if c == "w" then (let u = bit_and(r, 4294967295) in if u >= 2147483648 then u - 4294967296 else u) else if c == "u" then bit_and(r, 4294967295) else if c == "f" then cabi_f64_bits(bit_and(r, 4294967295)) else r
+fn cabi_keep_len(keep, n) = match keep
+    Nil        => n
+    Cons(h, t) => cabi_keep_len(t, n + buf_len(h.st) + buf_len(h.el))
 fn cabi_invoke(cif, fp, args) =
     if cif.ok != 1 or fp == 0 then
         0
     else
-        let n = count(cif.sig) - 1 in
+        let n = cabi_len(cif.items, 0) - 1 in
         let vals = buf_new(8 * n + 8) in
         let ptrs = buf_new(8 * n + 8) in
-        if cabi_fill(cif.sig, args, 0, vals, ptrs) != n then
+        let ret = cabi_first_item(cif.items) in
+        let size = cabi_item_size(ret) in
+        if cabi_fill(cabi_tail(cif.items), args, 0, vals, ptrs) != n then
             0
         else
-            let rv = buf_new(16) in
+            let rv = buf_new(size + 16) in
             let c = ffi_call(buf_addr(cif.cif), fp, buf_addr(rv), buf_addr(ptrs)) in
-            if buf_len(vals) + buf_len(ptrs) + buf_len(cif.types) > 0 then cabi_result(at(cif.sig, 0), buf_get_u64le(rv, 0)) else 0
+            if buf_len(vals) + buf_len(ptrs) + buf_len(cif.types) + cabi_keep_len(cif.keep, 0) <= 0 then 0 else if cabi_is_struct(ret) then buf_copy(buf_new(size), 0, rv, 0, size) else cabi_result(ret, buf_get_u64le(rv, 0))
 fn cabi_call(fp, sig, args) = cabi_invoke(cabi_prepare(sig), fp, args)
 
 fn cabi_door() = {ok: 1, os: "linux", open: cabi_open, open_global: cabi_open_global, open_pinned: cabi_open_pinned, sym: cabi_sym, call: cabi_call, cstr: cabi_cstr, str_at: cabi_str_at, bytes_at: cabi_bytes_at}
@@ -163,6 +226,11 @@ fn test_doubles() = let m = cabi_open("libm.so.6") in f64_from_bits(cabi_call(ca
 fn test_floats() = let m = cabi_open("libm.so.6") in f64_from_bits(cabi_call(cabi_sym(m, "sqrtf"), "ff", [f64_bits(f64("6.25"))])) == f64("2.5") and f64_from_bits(cabi_call(cabi_sym(m, "powf"), "fff", [f64_bits(f64("2.0")), f64_bits(f64("0.5"))])) == f64_from_bits(cabi_f64_bits(1068827891)) and cabi_f32_bits(f64_bits(f64("1.0"))) == 1065353216 and cabi_f32_bits(f64_bits(f64("-0.1"))) == 3184315597 and cabi_f64_bits(1065353216) == f64_bits(f64("1.0"))
 fn test_signed_32_bit_results() = let c = cabi_open("libc.so.6") in cabi_call(cabi_sym(c, "abs"), "ww", [0 - 7]) == 7 and cabi_call(cabi_sym(c, "atoi"), "wi", [buf_addr(cabi_cstr("-42"))]) == 0 - 42 and cabi_call(cabi_sym(c, "toupper"), "ww", [97]) == 65
 fn test_many_arguments() = let c = cabi_open("libc.so.6") in let out = buf_new(64) in let fmt = cabi_cstr("%d-%d-%d-%d-%d-%d-%d-%d") in let cif = cabi_prepare("wiiiwwwwwwww") in cif.ok == 1 and count(cif.sig) == 12
+## printf-style functions: the variable arguments after the dot
+fn test_variadic_call() = let c = cabi_open("libc.so.6") in let out = buf_new(64) in let fmt = cabi_cstr("%d-%s-%.2f-%ld") in let word = cabi_cstr("ok") in let n = cabi_call(cabi_sym(c, "snprintf"), "wiii.widi", [buf_addr(out), 64, buf_addr(fmt), 42, buf_addr(word), f64_bits(f64("1.5")), 0 - 9000000000]) in let n2 = cabi_call(cabi_sym(c, "snprintf"), "wiii.f", [buf_addr(out) + 32, 32, buf_addr(cabi_cstr("%.1f")), f64_bits(f64("2.5"))]) in buf_len(fmt) > 0 and buf_len(word) > 0 and n == 22 and buf_to_str(out, 0, 22) == "42-ok-1.50--9000000000" and n2 == 3 and buf_to_str(out, 32, 3) == "2.5" and (cabi_prepare(".w")).ok == 0 and (cabi_prepare("w.i.i")).ok == 0
+## structs by value: div_t in one register, ldiv_t in two, a complex number in two floating-point registers
+fn cabi_t_z(re, im) = buf_set_u64le(buf_set_u64le(buf_new(16), 0, f64_bits(f64(re))), 8, f64_bits(f64(im)))
+fn test_structs_by_value() = let c = cabi_open("libc.so.6") in let m = cabi_open("libm.so.6") in let q = cabi_call(cabi_sym(c, "div"), "{{ww}}ww", [0 - 7, 2]) in let l = cabi_call(cabi_sym(c, "ldiv"), "{{ii}}ii", [9000000007, 10]) in let z = cabi_t_z("3.0", "4.0") in let ab = cabi_call(cabi_sym(m, "cabs"), "d{{dd}}", [buf_addr(z)]) in let cj = cabi_call(cabi_sym(m, "conj"), "{{dd}}{{dd}}", [buf_addr(z)]) in let ip = buf_set(buf_set(buf_set(buf_set(buf_new(4), 0, 127), 1, 0), 2, 0), 3, 1) in let txt = cabi_str_at(cabi_call(cabi_sym(c, "inet_ntoa"), "i{{u}}", [buf_addr(ip)]), 32) in buf_len(z) == 16 and buf_len(ip) == 4 and buf_len(q) == 8 and cabi_result("w", buf_get_u64le(q, 0)) == 0 - 3 and cabi_result("w", bit_shr(buf_get_u64le(q, 0), 32)) == 0 - 1 and buf_len(l) == 16 and buf_get_u64le(l, 0) == 900000000 and buf_get_u64le(l, 8) == 7 and f64_from_bits(ab) == f64("5.0") and buf_len(cj) == 16 and f64_from_bits(buf_get_u64le(cj, 0)) == f64("3.0") and f64_from_bits(buf_get_u64le(cj, 8)) == f64("-4.0") and txt == "127.0.0.1" and cabi_item_size("{{bwh}}") == 12 and cabi_item_size("{{bi}}") == 16 and (cabi_prepare("{{ww")).ok == 0 and (cabi_prepare("i{{}}")).ok == 0 and (cabi_prepare("i{{x}}")).ok == 0
 fn test_bad_signatures() = (cabi_prepare("")).ok == 0 and (cabi_prepare("ix")).ok == 0 and (cabi_prepare("iv")).ok == 0 and cabi_call(0, "i", Nil) == 0 and cabi_call(1, "q", Nil) == 0 and (let c = cabi_open("libc.so.6") in cabi_call(cabi_sym(c, "abs"), "ww", Nil) == 0)
 fn test_pinned() = let src = cabi_resolve("libz.so.1") in let p = "/tmp/lume_cabi_pin_" + str(os_getpid()) + ".so" in if src == "" or fs_copy(src, p) != 1 then false else let good = fs_sha256_file(p) in let plain = cabi_open(p) in let ok = cabi_open_pinned(p, good) in let crc = cabi_call(cabi_sym(ok, "crc32"), "iiiu", [0, buf_addr(cabi_cstr("123456789")), 9]) in let bad = cabi_open_pinned(p, "0000000000000000000000000000000000000000000000000000000000000000") in let ap = fs_append_sync(p, "x") in let changed = cabi_open_pinned(p, good) in let rm = fs_remove(p) in plain.ok == 0 and ok.ok == 1 and crc == 3421780262 and bad.ok == 0 and changed.ok == 0 and (cabi_open_pinned("libz.so.1", good)).ok == 0 and (cabi_open_pinned(p, "abc")).ok == 0
 fn test_system_rule() = cabi_resolve("libz.so.1") != "" and cabi_is_system(cabi_resolve("libc.so.6")) and not cabi_is_system("/tmp") and not cabi_root_only("/tmp") and cabi_resolve("no-such-lume.so") == ""

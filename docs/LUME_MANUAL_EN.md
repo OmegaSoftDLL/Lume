@@ -690,6 +690,21 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      C int, `u` unsigned 32-bit, `d` double, `f` float, `v` no result; e.g. `f64_from_bits(cabi_call(cabi_sym(m,
      "pow"), "ddd", [f64_bits(f64("2.0")), f64_bits(f64("10.0"))]))`. Helpers `cabi_cstr`, `cabi_str_at`, `cabi_bytes_at`,
      `cabi_prepare` / `cabi_invoke` for a hot loop. No build option: the module carries `## @link` lines.
+     Variadic functions (both doors): a dot before the variable arguments -- `"wiii.wd"` is `snprintf(buf, n,
+     fmt, int, double)`; an `f` after the dot goes as a double, as in C. Structs BY VALUE (both doors): the
+     fields in braces, `i w u d f`, `h` (16-bit int), `b` (byte) -- `"{ww}ww"` is `div_t div(int, int)`,
+     `"d{dd}"` is `double cabs(double complex)`, `"wi{ww}"` is `PtInRect(const RECT *, POINT)`. A struct
+     argument is the ADDRESS of its bytes (`buf_addr(b)`); a struct result is a new buffer with its bytes.
+     CALLBACKS, C calling Lume (both doors): the function is a Lume library -- a source with
+     `pub extern "c" fn cmp(a: int, b: int) -> int / {io, sys} = ...` (up to six integer or pointer
+     parameters, an integer result) -- built with `chameleon_build("lume", "cb.src", "cb.dll", 300000)` (or
+     `lume build cb.src -o cb.so`), opened with `(door.open_pinned)(r.out, r.sha256)`; the address from
+     `(door.sym)(lib, "cmp")` goes as an `i` argument: `(door.call)(qsort, "viiii", [buf_addr(data), n, 8,
+     cmp])`. Inside it `use std/cmem` reads and writes what the addresses point at: `cmem_u8/u32/i32/u64(addr)`,
+     `cmem_put_u8/u32/u64(addr, v)`, `cmem_read(addr, n)` -> buffer, `cmem_write(addr, buf)`, `cmem_str(addr,
+     max)`, `cmem_put_str(addr, s)`; an address that cannot be read is an answer (0, empty), not a crash. The
+     library has its own Lume heap: it shares with the program the memory behind the addresses. C must call it
+     on the calling thread while the call runs (`qsort`, `bsearch`, `EnumWindows`, `sqlite3_exec`).
      `cabi_open` admits a SYSTEM library only (a bare name is looked up in the system library folders, never
      through LD_LIBRARY_PATH; the file and every folder up to / are root's and nobody else can write them);
      any other file enters by `cabi_open_pinned`, and the bytes hashed are the bytes loaded (a private in-memory
@@ -718,7 +733,17 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      `python` (any module: `chameleon_call("python", "math", "sqrt", "[16]", 20000)`), `node` / `javascript` /
      `typescript` (any npm package or a module file), `dotnet` (any static method of a .NET type; the target
      `FILE::Namespace.Type` loads a C# source or an assembly first), `java` (any public static
-     method on the class path, JDK 11+). `chameleon_run(lang, source, stdin_text, timeout_ms)` -> `ok, status, out,
+     method on the class path, JDK 11+), `perl` (a module such as `List::Util` or a `.pl` / `.pm` file), `ruby` (a
+     library or a `.rb` file), `php` (a `.php` file) and `lua` (a module or a `.lua` file): there the target `-`
+     means the functions of the language itself (`chameleon_call("php", "-", "strrev", ...)`) and
+     `Module.function` names a function of a Perl package, a Ruby module, a PHP class or a Lua table.
+     SESSIONS, one runtime kept alive for many calls (`python node javascript typescript perl ruby php lua`):
+     `let s = chameleon_session_open(lang)` -> `ok, err`; `chameleon_session_call(s, target, function, args_json,
+     timeout_ms)` -> `ok, result, err` as `chameleon_call`; `chameleon_session_close(s)` (once). What a module
+     keeps in memory stays between calls and a call costs a line on a pipe, not a process start; what the foreign
+     code prints does not disturb the answers; a call past its time limit ends the runtime and the session is
+     closed (the next call says so). Under contract: `chameleon_session_open_pinned(lang, pin)`.
+     `chameleon_run(lang, source, stdin_text, timeout_ms)` -> `ok, status, out,
      err, timed_out` runs a whole program in `python node javascript typescript dotnet java ruby php perl lua r
      julia go rust c cpp` (the last three are compiled first). `chameleon_runtime(lang)` is the runtime's path or
      an empty string when it is not installed; `chameleon_languages()` lists the names.
@@ -744,7 +769,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     bind exactly (arrays, callbacks, variadics, preprocessor lines) is refused with the reason, nothing is written.
   - `rust` (every `extern "C" fn` with a body) and `go` (every function under `//export`): the same door
     functions. Build the library with `chameleon_build("rust", "lib.rs", "lib.dll", 300000)` -> `ok, out,
-    sha256, log, err` (also `c`, `cpp`, `go`; `java` compiles classes) and open it with
+    sha256, log, err` (also `c`, `cpp`, `go`, `lume` for a callback library; `java` compiles classes) and open it with
     `(door.open_pinned)(r.out, r.sha256)`; write the hash in the program once the library is the one that ships.
     The compiler passes the rule of the doors (`chameleon_build_pinned(lang, chameleon_pin(path, sha256_hex), ...)`
     for one the system does not vouch for).
@@ -787,10 +812,9 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   input / output, calls to other libraries) is never guessed: the function is left out and the module names it
   with the reason; every function written has passed the Lume type check. A `.sql` or OpenAPI file gives the
   `lume adapt` module. For a library that must keep running in its own language, use `lume adapt` instead.
-- **Not yet:** the run-time C ABI door on macOS, struct-by-value arguments, variable argument lists, callbacks
-  from C into Lume (other than the window procedure), call bridges of the isolated door for ruby, php, perl, lua,
-  r and julia (they run whole programs) and persistent sessions of the isolated door (each call starts a process,
-  50-300 ms). The items below describe the boundary laws that `lume chameleon` reports.
+- **Not yet:** the run-time C ABI door on macOS, callbacks C keeps and calls later from another thread, floating
+  point parameters in a callback, call bridges and sessions of the isolated door for r, julia and go (they run
+  whole programs), sessions for dotnet and java (each call starts a process). The items below describe the boundary laws that `lume chameleon` reports.
 - **9 Verified Foreign Ecosystems:** `c_abi` (C/C++ `.h`/`.dll`/`.so` Win64 32-byte shadow space & SysV ABI),
   `rust_cdylib` (Rust `cdylib` Perceus ownership transfer & unwind guard), `python_capi` (CPython
   `PyObject*` refcount conservation & zero-copy DLPack tensors), `node_napi_wasm` (Node-API & WASM

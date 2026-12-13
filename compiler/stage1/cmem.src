@@ -1,0 +1,90 @@
+## cmem.src -- the memory a C caller hands to Lume (`use std/cmem`): read and write the bytes at an address.
+##
+## A function that C calls back -- a comparator for `qsort`, the procedure of `EnumWindows`, the row handler of
+## `sqlite3_exec` -- receives addresses, not Lume values. This module turns them into buffers and numbers and back,
+## on Linux and on Windows, in pure Lume, with no library linked: Linux goes through the process's own memory file
+## (pread / pwrite on /proc/self/mem), Windows through ReadProcessMemory / WriteProcessMemory on the process itself.
+## An address that cannot be read or written is an answer (an empty buffer, 0), never a crash.
+##
+## The callback itself is a Lume library: a source with `pub extern "c" fn NAME(a: int, ...) -> int / {{io, sys}} = ...`
+## (up to six integer or pointer parameters, an integer result), built by `chameleon_build("lume", src, out, ms)` of
+## `use lchameleon` (or `lume build src -o NAME.so|NAME.dll`), opened through the door under its hash, its function
+## address taken with the door's `sym` and passed as an `i` argument. The library has its own Lume heap: what it
+## shares with the program is the memory behind the addresses it receives. C must call it on the thread that made
+## the call, while the call runs (`qsort`, `EnumWindows`, `bsearch`, ...), not later from another thread.
+##
+##   cmem_read(addr, n) -> buf                n bytes copied from addr; an empty buffer when they cannot be read
+##   cmem_write(addr, b) -> int               the bytes of b written at addr; 1, or 0 when they cannot be written
+##   cmem_u8(addr) / cmem_u32(addr) / cmem_i32(addr) / cmem_u64(addr)      one number (little endian); 0 when unreadable
+##   cmem_put_u8 / cmem_put_u32 / cmem_put_u64 (addr, v) -> int             one number written; 1 or 0
+##   cmem_str(addr, max) -> str               the C string at addr (at most max bytes, the NUL not included)
+##   cmem_put_str(addr, s) -> int             s and a NUL written at addr; 1 or 0
+use winsys
+
+fn cmem_z(s) = let n = count(s) in buf_copy(buf_new(n + 1), 0, buf_from_str(s), 0, n)
+## Linux: open 2, close 3, pread64 17, pwrite64 18
+fn cmem_lin_read(addr, n) =
+    let p = cmem_z("/proc/self/mem") in
+    let fd = sys_call(2, buf_addr(p), 0, 0, 0, 0) in
+    if fd < 0 or buf_len(p) == 0 then
+        buf_new(0)
+    else
+        let b = buf_new(n) in
+        let got = sys_call(17, fd, buf_addr(b), n, addr, 0) in
+        let c = sys_call(3, fd, 0, 0, 0, 0) in
+        if got == n and buf_len(b) == n then b else buf_new(0)
+fn cmem_lin_write(addr, b) =
+    let p = cmem_z("/proc/self/mem") in
+    let fd = sys_call(2, buf_addr(p), 1, 0, 0, 0) in
+    if fd < 0 or buf_len(p) == 0 then
+        0
+    else
+        let n = buf_len(b) in
+        let put = sys_call(18, fd, buf_addr(b), n, addr, 0) in
+        let c = sys_call(3, fd, 0, 0, 0, 0) in
+        if put == n and buf_len(b) == n then 1 else 0
+## Windows: the pseudo handle of the process itself is -1
+fn cmem_win_read(addr, n) =
+    let b = buf_new(n) in
+    let got = buf_new(8) in
+    let ok = ws_callq("kernel32.dll", "ReadProcessMemory", [0 - 1, addr, buf_addr(b), n, buf_addr(got)]) in
+    if ok != 0 and buf_get_u64le(got, 0) == n and buf_len(b) == n then b else buf_new(0)
+fn cmem_win_write(addr, b) =
+    let n = buf_len(b) in
+    let put = buf_new(8) in
+    let ok = ws_callq("kernel32.dll", "WriteProcessMemory", [0 - 1, addr, buf_addr(b), n, buf_addr(put)]) in
+    if ok != 0 and buf_get_u64le(put, 0) == n and buf_len(b) == n then 1 else 0
+
+fn cmem_read(addr, n) = if addr == 0 or n <= 0 then buf_new(0) else if os_platform() == "windows" then cmem_win_read(addr, n) else if os_platform() == "linux" then cmem_lin_read(addr, n) else buf_new(0)
+fn cmem_write(addr, b) = if addr == 0 then 0 else if buf_len(b) == 0 then 1 else if os_platform() == "windows" then cmem_win_write(addr, b) else if os_platform() == "linux" then cmem_lin_write(addr, b) else 0
+fn cmem_num(addr, n) = let b = cmem_read(addr, n) in if buf_len(b) != n then 0 else buf_get_u64le(buf_copy(buf_new(8), 0, b, 0, n), 0)
+fn cmem_u8(addr) = cmem_num(addr, 1)
+fn cmem_u32(addr) = cmem_num(addr, 4)
+fn cmem_i32(addr) = let u = cmem_num(addr, 4) in if u >= 2147483648 then u - 4294967296 else u
+fn cmem_u64(addr) = cmem_num(addr, 8)
+fn cmem_put_num(addr, v, n) = cmem_write(addr, buf_copy(buf_new(n), 0, buf_set_u64le(buf_new(8), 0, v), 0, n))
+fn cmem_put_u8(addr, v) = cmem_put_num(addr, bit_and(v, 255), 1)
+fn cmem_put_u32(addr, v) = cmem_put_num(addr, bit_and(v, 4294967295), 4)
+fn cmem_put_u64(addr, v) = cmem_put_num(addr, v, 8)
+fn cmem_nul(b, i, n) = if i >= n then n else if buf_get(b, i) == 0 then i else cmem_nul(b, i + 1, n)
+## the text is read in pieces of k bytes; a piece that cannot be read whole is read again in smaller ones
+fn cmem_str_from(addr, max, k, acc) =
+    if max <= 0 then
+        acc
+    else
+        let n = (if k < max then k else max) in
+        let b = cmem_read(addr, n) in
+        if buf_len(b) != n then
+            (if k > 1 then cmem_str_from(addr, max, (if k > 16 then 16 else 1), acc) else acc)
+        else
+            let z = cmem_nul(b, 0, n) in
+            if z < n then acc + buf_to_str(b, 0, z) else cmem_str_from(addr + n, max - n, k, acc + buf_to_str(b, 0, n))
+fn cmem_str(addr, max) = if addr == 0 then "" else cmem_str_from(addr, max, 256, "")
+fn cmem_put_str(addr, s) = cmem_write(addr, cmem_z(s))
+
+## --- tests: the program's own buffers, through their addresses -------------------------------------------------------
+fn test_read_and_write_numbers() = let b = buf_set_u64le(buf_set_u64le(buf_new(16), 0, 81985529216486895), 8, 4294967295) in let a = buf_addr(b) in let w = cmem_put_u32(a + 8, 0 - 2) in let w8 = cmem_put_u8(a + 12, 7) in buf_len(b) == 16 and cmem_u64(a) == 81985529216486895 and cmem_u32(a) == 2309737967 and cmem_u8(a + 1) == 205 and w == 1 and w8 == 1 and cmem_i32(a + 8) == 0 - 2 and buf_get_u64le(b, 8) == 34359738366 and cmem_put_u64(a, 5) == 1 and buf_get_u64le(b, 0) == 5
+fn test_text() = let b = buf_new(600) in let a = buf_addr(b) in let w = cmem_put_str(a, "lume chameleon") in let long = cmem_put_str(a + 32, cmem_t_rep("ab", 270, "")) in buf_len(b) == 600 and w == 1 and long == 1 and cmem_str(a, 64) == "lume chameleon" and cmem_str(a, 4) == "lume" and count(cmem_str(a + 32, 1000)) == 540 and buf_get(b, 14) == 0 and cmem_str(0, 10) == ""
+fn cmem_t_rep(s, n, acc) = if n <= 0 then acc else cmem_t_rep(s, n - 1, acc + s)
+## an address nothing is mapped at is an answer, not a crash
+fn test_bad_address_is_an_answer() = buf_len(cmem_read(16, 8)) == 0 and cmem_u64(16) == 0 and cmem_write(16, buf_new(4)) == 0 and cmem_str(16, 20) == "" and buf_len(cmem_read(0, 8)) == 0 and cmem_write(0, buf_new(1)) == 0
