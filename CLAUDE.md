@@ -29,6 +29,27 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-12 (newest first)
 
+- CHAMELEON DELIVERY (owner /goal: everything real, nothing simulated; commits 658b0f1a .. dc9f1e62, C:\Lume installed
+  at dc9f1e62; the two ~/.lume homes wait for the owner's `!` run of mem/_reinstall_homes2.sh):
+  - C ABI door (cabi.src on Linux, chameleon_door() on Windows): variadic calls (`.` in the signature), structs by
+    value (`{..}`), callbacks into Lume (a Lume library with `pub extern "c" fn`, built by chameleon_build("lume")),
+    new module cmem.src (memory at an address). Pinned (SHA-256) or system-vouched libraries only.
+  - Isolated door: 50 language names in chameleon_run; call bridges (chameleon_call) for python node javascript
+    typescript dotnet java perl ruby php lua r go wasm; sessions (one runtime kept alive) for the same minus go.
+    `lume chameleon` reports the machine's real doors under `doors` (chameleon_doors_json).
+  - wasm: a module's exports and WASI programs (`_start`) through Node; a `lume build --target wasm32-wasi` program
+    runs through the door (in the tests as 238 literal bytes).
+  - dbf.src: a new memo file is written `.dbt` / `.fpt` in lower case (Harbour on Linux opens only that name).
+  - The Acer has every compiler (cobc fpc gfortran gnat gobjc hbmk2 zig nim ldc2 deno ruby php lua tcl gawk guile sbcl
+    ocaml R erlang elixir ghc go rustc javac node): `test_every_installed_language_runs` is the real proof there.
+    Battery script: mem/acer_battery_bg.sh (`make test < /dev/null`: a qemu test reading the tty stopped the run).
+  - WRITTEN, NOT VERIFIED, NOT COMMITTED: compiler/stage1/postgres.src (libpq) and duckdb.src (libduckdb C API) with
+    postgres_ok.src / duckdb_ok.src. They compile and their refusal tests pass; no server or library was available
+    (installing PostgreSQL / downloading libduckdb on the Acer was not permitted in that session). Run with
+    LUME_TEST_POSTGRES=<conninfo> and LUME_TEST_DUCKDB_LIB=<libduckdb.so> before committing and documenting them.
+  - Still open: C ABI door on macOS (needs the Mach-O backend, item C), callbacks called later from another thread,
+    floating-point parameters in a callback, a julia call bridge (no julia on any machine), a session for go, gRPC.
+    Never run on any machine: julia bun swift kotlin scala groovy dart fsharp racket clojure octave matlab.
 - LumeDesk requests 66-70 (all pure Lume over `ws_call` / COM vtables, no new asm, no runtime change):
   - 66 `win_window_list()` / `win_window_rect(hwnd)` (winsys.src): GetTopWindow/GetWindow walk (no callback), DWM
     extended frame bounds, cloaked windows count as not visible. Checked live (290 windows, own window found).

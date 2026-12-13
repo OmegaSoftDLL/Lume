@@ -350,7 +350,7 @@ Lume provides an end-to-end developer qualification and binary verification suit
 
 <img src="docs/assets/lume-chameleon-emblem.jpg" alt="Lumi — Universal Chameleon Polyglot Lambda Emblem" width="220" align="right" />
 
-Implemented in [`compiler/stage1/lchameleon.src`](compiler/stage1/lchameleon.src) (`256/256` certified obligations, `160/160` `ltv`-validated, `0/2,392` uncovered MC/DC, `19/19` unit tests), Lume's **Chameleon Polyglot Engine** generates fail-closed FFI bridges and transpiles legacy modules across **9 ecosystems**. Every foreign value enters Lume as an untrusted `unverified[T]` handle inside the `/ {ffi}` effect and must satisfy a compile-time **`[I0003]` `QF_LIA` refinement contract** (plus FFI callback arena epoch guards) before promotion to `verified[T]`.
+Implemented in [`compiler/stage1/lchameleon.src`](compiler/stage1/lchameleon.src) (`256/256` certified obligations, `160/160` `ltv`-validated, `0/2,392` uncovered MC/DC, `123/123` unit tests), Lume's **Chameleon Polyglot Engine** generates fail-closed FFI bridges and transpiles legacy modules across **9 ecosystems**. Every foreign value enters Lume as an untrusted `unverified[T]` handle inside the `/ {ffi}` effect and must satisfy a compile-time **`[I0003]` `QF_LIA` refinement contract** (plus FFI callback arena epoch guards) before promotion to `verified[T]`.
 
 <br clear="right"/>
 
@@ -371,6 +371,24 @@ Implemented in [`compiler/stage1/lchameleon.src`](compiler/stage1/lchameleon.src
 | **`dotnet_pinvoke`** | **C# / .NET 8+ (`P/Invoke` & `NativeAOT`)** | `GCHandle.Alloc(Pinned)` blittable struct layout and marshaling verification | `lume adapt dotnet <Api.cs>` |
 | **`sql_relational`** | **SQL (`PostgreSQL` / `SQLite` / `DuckDB`)** | DDL/DML schema lifting to typed `table[T]` with exact `decimal` scale & ACID WAL invariants | `lume adapt sql <schema.sql>` |
 | **`openapi_rpc`** | **OpenAPI 3.1 / JSON-Schema / gRPC** | Authenticated TLS 1.3 transport + bounded payload contracts (`0 < body <= max_bytes`) | `lume adapt openapi <api.yaml>` |
+
+**What the doors do today** (`lume chameleon` reports, under `doors`, what they find on the machine it runs on):
+
+- **C ABI door** (Linux `use std/cabi`, Windows `use lchameleon`): any shared library is loaded while the program runs and any
+  of its functions called — integers, pointers, `float` / `double`, variadic calls, structs by value, and callbacks into Lume
+  (`pub extern "c" fn` in a Lume library). `use std/sqlite`, `use std/cpython` and `use std/cmem` are written over it.
+- **Isolated door**: `chameleon_run` runs a whole program of 50 language names in a process of its own (Python, Node,
+  TypeScript, .NET, Java, Ruby, PHP, Perl, Lua, R, Julia, Go, Rust, C, C++, COBOL, Fortran, Pascal, Ada, Clipper / Harbour, Zig,
+  Nim, D, Swift, Kotlin, Scala, Elixir, Erlang, Haskell, OCaml, F#, Lisp, Scheme, Tcl, AWK, shells, ...); `chameleon_call`
+  calls one function of a module with JSON arguments (python node javascript typescript dotnet java perl ruby php lua r go
+  wasm); `chameleon_session_open` keeps one runtime alive for many calls.
+- **WebAssembly**: a `.wasm` module's exports are called through the door, and a WASI program — one built by
+  `lume build --target wasm32-wasi`, for example — runs with no arguments, no environment and no folder.
+- **Tables**: `use std/dbf` reads and writes dBase, Clipper, Harbour and FoxPro tables with their memo files, checked both ways
+  against Harbour.
+- **The rule of the doors**: nothing enters unsigned or without a contract — a library, a runtime or a compiler is admitted when
+  the system vouches for it (Authenticode / catalog signature on Windows, a root-owned file in root-owned folders on Linux) or
+  when the program names its SHA-256.
 
 ```sh
 lume chameleon                                # Inspect all 9 verified ecosystems & [I0003] contract status
