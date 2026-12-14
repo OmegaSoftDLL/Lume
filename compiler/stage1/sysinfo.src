@@ -1,11 +1,12 @@
-## sysinfo.src -- disks and network interfaces for inventories (`use sysinfo`), the same on Linux and Windows.
+## sysinfo.src -- disks and network interfaces for inventories (`use sysinfo`), the same on Linux, Windows and macOS.
 ##
 ## fs_statvfs(path) -> {ok, total_bytes, free_bytes, available_bytes, type}
 ##     The file system that holds path: its size, the free bytes, the bytes an unprivileged user may still take, and
 ##     its type ("ext4", "xfs", "btrfs", "tmpfs", "9p", "ntfs", "vfat", "exfat", ... or "0x<magic>" on Linux; the
 ##     Windows file system name: "NTFS", "ReFS", "FAT32", "exFAT"). ok is 0 when path does not exist. Linux: statfs;
 ##     Windows: GetVolumePathNameW, GetDiskFreeSpaceExW and GetVolumeInformationW through the layer's generic Win32
-##     call (1010 / 1011). A Windows path may be written "C:\dir", "C:/dir" or "/c/dir".
+##     call (1010 / 1011). A Windows path may be written "C:\dir", "C:/dir" or "/c/dir". macOS: statfs64 (the type is
+##     f_fstypename: "apfs", "hfs", "msdos", ...).
 ## fs_size(path) -> int
 ##     The size of the file at path in bytes, or 0 when the path does not exist (same convention as fs_statvfs; a
 ##     directory also reports 0). Linux: the stat syscall (st_size); Windows: GetFileAttributesExW (nFileSizeHigh/Low)
@@ -19,7 +20,8 @@
 ##     some tunnels, "" when it has none),
 ##     up (1 / 0), and its IPv4 (family 4) and IPv6 (family 6) addresses with the prefix length. Linux:
 ##     /sys/class/net, SIOCGIFFLAGS, SIOCGIFCONF + SIOCGIFNETMASK (every IPv4 address, aliases included) and
-##     /proc/net/if_inet6; Windows: GetAdaptersAddresses.
+##     /proc/net/if_inet6; Windows: GetAdaptersAddresses; macOS: the routing table
+##     (sysctl CTL_NET / PF_ROUTE / NET_RT_IFLIST).
 ## cpu_cores() -> {logical, performance, efficiency}
 ##     The logical processors and how many of them belong to performance and to efficiency cores (hybrid CPUs:
 ##     Intel P / E cores, ARM big.LITTLE), so a pool can size itself or give the heavy work to the fast cores. A CPU
@@ -94,7 +96,10 @@ fn si_tmpdir() = let b = buf_new(528) in let n = si_call("kernel32.dll", "GetTem
 fn si_is_tmp(p) = count(p) >= 4 and slice(p, 0, 4) == "/tmp" and (count(p) == 4 or at(p, 4) == "/")
 fn si_winpath(p) = if si_is_tmp(p) then (let td = si_tmpdir() in if td == "" then si_slashes(p, 0, "") else td + si_slashes((if count(p) == 4 then "" else slice(p, 5, count(p))), 0, "")) else if count(p) >= 2 and at(p, 0) == "/" and (count(p) == 2 or at(p, 2) == "/") then si_slashes(si_upper(at(p, 1)) + ":" + (if count(p) == 2 then "/" else slice(p, 2, count(p))), 0, "") else si_slashes(p, 0, "")
 fn si_statfs_win(path) = let wp = si_wstr(si_winpath(path)) in let root = buf_new(1040) in let v = si_call("kernel32.dll", "GetVolumePathNameW", Cons(buf_addr(wp), Cons(buf_addr(root), Cons(520, Nil)))) in let q = buf_new(24) in let d = si_call("kernel32.dll", "GetDiskFreeSpaceExW", Cons(buf_addr(wp), Cons(buf_addr(q), Cons(buf_addr(q) + 8, Cons(buf_addr(q) + 16, Nil))))) in if bit_and(d, 4294967295) == 0 then {ok: 0, total_bytes: 0, free_bytes: 0, available_bytes: 0, type: ""} else let fsn = buf_new(132) in let g = si_call("kernel32.dll", "GetVolumeInformationW", Cons(buf_addr(root), Cons(0, Cons(0, Cons(0, Cons(0, Cons(0, Cons(buf_addr(fsn), Cons(66, Nil))))))))) in {ok: 1, total_bytes: si_u64(q, 8), free_bytes: si_u64(q, 16), available_bytes: si_u64(q, 0), type: (if bit_and(g, 4294967295) == 0 then "" else si_wtext(fsn, 0, 132))}
-fn fs_statvfs(path) = if path == "" then {ok: 0, total_bytes: 0, free_bytes: 0, available_bytes: 0, type: ""} else if si_win() then si_statfs_win(path) else si_statfs_linux(path)
+## macOS: statfs64 (XNU 345, through the layer's raw XNU numbers): f_bsize at 0, f_blocks / f_bfree / f_bavail at 8 /
+## 16 / 24, f_fstypename (16 bytes, NUL-ended) at 72; the struct is 2168 bytes
+fn si_statfs_darwin(path) = let b = buf_new(2176) in let p = si_cz(path) in let r = sys_call(33554777, buf_addr(p), buf_addr(b), 0, 0, 0) in if r != 0 then {ok: 0, total_bytes: 0, free_bytes: 0, available_bytes: 0, type: ""} else let bs = si_u32(b, 0) in {ok: 1, total_bytes: si_u64(b, 8) * bs, free_bytes: si_u64(b, 16) * bs, available_bytes: si_u64(b, 24) * bs, type: si_cname(b, 72, 0)}
+fn fs_statvfs(path) = if path == "" then {ok: 0, total_bytes: 0, free_bytes: 0, available_bytes: 0, type: ""} else if si_win() then si_statfs_win(path) else if os_platform() == "macos" then si_statfs_darwin(path) else si_statfs_linux(path)
 
 ## --- fs_size / fs_is_dir ---------------------------------------------------------------------------------------------
 ## Linux: stat (syscall 4). struct stat x86_64: st_mode at +24 (4), st_size at +48 (8). S_IFMT 0xF000, S_IFDIR 0x4000.
@@ -153,7 +158,55 @@ fn si_v6hex(b, o, k) = if k >= 16 then "" else si_hex2(buf_get(b, o + k)) + si_v
 fn si_uni(b, u, lim) = if u < 0 then Nil else let rest = si_uni(b, si_off(b, si_u64(b, u + 8), lim), lim) in let sa = si_off(b, si_u64(b, u + 16), lim) in if sa < 0 then rest else let fam = buf_get(b, sa) + 256 * buf_get(b, sa + 1) in let pl = buf_get(b, u + 56) in if fam == 2 then Cons({ip: si_dotted(b, sa + 4), prefix: pl, family: 4}, rest) else if fam == 23 then Cons({ip: si_v6text(si_v6bytes(b, sa + 8)), prefix: pl, family: 6}, rest) else rest
 fn si_ads(b, o, lim) = if o < 0 then Nil else let rest = si_ads(b, si_off(b, si_u64(b, o + 8), lim), lim) in if si_u32(b, o + 100) == 24 then rest else let ml = si_u32(b, o + 88) in Cons({name: si_wtext(b, si_off(b, si_u64(b, o + 72), lim), lim), index: si_u32(b, o + 4), mac: (if ml > 0 and ml <= 8 then si_mac(b, o + 80, ml, 0) else ""), up: (if si_u32(b, o + 104) == 1 then 1 else 0), addresses: si_uni(b, si_off(b, si_u64(b, o + 24), lim), lim)}, rest)
 fn si_if_win2(cap) = let b = buf_new(cap) in let sz = si_put64(buf_new(8), 0, cap, 0) in let r = bit_and(si_call("iphlpapi.dll", "GetAdaptersAddresses", Cons(0, Cons(14, Cons(0, Cons(buf_addr(b), Cons(buf_addr(sz), Nil)))))), 4294967295) in if r == 111 and cap < 4194304 then si_if_win2(si_u32(sz, 0) + 4096) else if r != 0 then Nil else si_ads(b, 0, cap)
-fn net_interfaces() = if si_win() then si_if_win2(65536) else si_if_linux()
+## --- net_interfaces: macOS (sysctl CTL_NET / PF_ROUTE / NET_RT_IFLIST, XNU __sysctl 202) ----------------------------
+## the dump is a run of routing messages (u16 length at 0, type at 3): RTM_IFINFO (14) is an if_msghdr (flags at 8,
+## index at 12, 112 bytes) followed by the interface's sockaddr_dl (family 18; name length at 5, address length at 6,
+## the name then the address from 8); RTM_NEWADDR (12) is an ifa_msghdr (address bitmask at 4, index at 12, 20 bytes)
+## followed by one sockaddr per bit set (RTA_NETMASK 4, RTA_IFA 32), each padded to 4 bytes (a zero length takes 4)
+fn sid_put32(b, o, v) = buf_set(buf_set(buf_set(buf_set(b, o, v % 256), o + 1, (v / 256) % 256), o + 2, (v / 65536) % 256), o + 3, (v / 16777216) % 256)
+fn sid_u16(b, o) = buf_get(b, o) + 256 * buf_get(b, o + 1)
+fn sid_mib() = sid_put32(sid_put32(sid_put32(sid_put32(sid_put32(sid_put32(buf_new(24), 0, 4), 4, 17), 8, 0), 12, 0), 16, 3), 20, 0)
+fn sid_dump() =
+    let mib = sid_mib() in
+    let lb = si_put64(buf_new(8), 0, 0, 0) in
+    let r0 = sys_call(33554634, buf_addr(mib), 6, 0, buf_addr(lb), 0) in
+    if r0 != 0 then
+        {n: 0, b: buf_new(1)}
+    else
+        let cap = si_u64(lb, 0) + 8192 in
+        let b = buf_new(cap) in
+        let l2 = si_put64(lb, 0, cap, 0) in
+        let r1 = sys_call(33554634, buf_addr(mib), 6, buf_addr(b), buf_addr(lb), 0) in
+        if r1 != 0 then {n: 0, b: b} else {n: si_u64(lb, 0), b: b}
+fn sid_msgs(b, o, n) = if o + 4 > n then Nil else let len = sid_u16(b, o) in if len < 4 then Nil else Cons(o, sid_msgs(b, o + len, n))
+fn sid_hx2(v) = si_hd(v / 16) + si_hd(v % 16)
+fn sid_mac(b, o, k, n) = if k >= n then "" else sid_hx2(buf_get(b, o + k)) + (if k + 1 < n then ":" else "") + sid_mac(b, o, k + 1, n)
+fn sid_text(b, o, k, n) = if k >= n then "" else chr(buf_get(b, o + k)) + sid_text(b, o, k + 1, n)
+fn sid_zero(b, o, k, n) = if k >= n then true else if buf_get(b, o + k) != 0 then false else sid_zero(b, o, k + 1, n)
+## the interfaces: [{idx, name, mac, flags}]
+fn sid_ifs(b, ms) = match ms
+    Nil        => Nil
+    Cons(o, t) => if buf_get(b, o + 3) == 14 and buf_get(b, o + 113) == 18 then (let nl = buf_get(b, o + 117) in let al = buf_get(b, o + 118) in Cons({idx: sid_u16(b, o + 12), name: sid_text(b, o + 120, 0, nl), mac: (if al == 6 and sid_zero(b, o + 120 + nl, 0, 6) == false then sid_mac(b, o + 120 + nl, 0, 6) else ""), flags: si_u32(b, o + 8)}, sid_ifs(b, t))) else sid_ifs(b, t)
+fn sid_adv(l) = if l == 0 then 4 else (l + 3) / 4 * 4
+## the sockaddr of bit `want` in an address bitmask, or -1
+fn sid_sa(b, p, addrs, bit, want) = if bit > 128 then 0 - 1 else let has = bit_and(addrs, bit) != 0 in if has and bit == want then p else sid_sa(b, if has then p + sid_adv(buf_get(b, p)) else p, addrs, bit * 2, want)
+fn sid_ones(b, o, e) = if o >= e then 0 else si_bits(buf_get(b, o)) + sid_ones(b, o + 1, e)
+fn sid_prefix(b, m, start, full) = if m < 0 then full else let e = m + buf_get(b, m) in let lim = m + start + full / 8 in sid_ones(b, m + start, if e < lim then e else lim)
+## a KAME link-local address carries its scope in bytes 2-3: shown without it
+fn sid_v6hex(b, o, k, ll) = if k >= 16 then "" else sid_hx2(if ll and (k == 2 or k == 3) then 0 else buf_get(b, o + k)) + sid_v6hex(b, o, k + 1, ll)
+## the addresses: [{idx, ip, prefix, family}]
+fn sid_addrs(b, ms) = match ms
+    Nil        => Nil
+    Cons(o, t) => if buf_get(b, o + 3) != 12 then sid_addrs(b, t) else (let am = si_u32(b, o + 4) in let ia = sid_sa(b, o + 20, am, 1, 32) in let mk = sid_sa(b, o + 20, am, 1, 4) in let rest = sid_addrs(b, t) in if ia < 0 then rest else if buf_get(b, ia + 1) == 2 then Cons({idx: sid_u16(b, o + 12), ip: si_dotted(b, ia + 4), prefix: sid_prefix(b, mk, 4, 32), family: 4}, rest) else if buf_get(b, ia + 1) == 30 then Cons({idx: sid_u16(b, o + 12), ip: si_v6text(sid_v6hex(b, ia + 8, 0, buf_get(b, ia + 8) == 254 and bit_and(buf_get(b, ia + 9), 192) == 128)), prefix: sid_prefix(b, mk, 8, 128), family: 6}, rest) else rest)
+fn sid_of(i, xs) = match xs
+    Nil        => Nil
+    Cons(a, t) => if a.idx == i then Cons({ip: a.ip, prefix: a.prefix, family: a.family}, sid_of(i, t)) else sid_of(i, t)
+fn sid_join(ifs, ads) = match ifs
+    Nil        => Nil
+    Cons(f, t) => if bit_and(f.flags, 8) != 0 then sid_join(t, ads) else Cons({name: f.name, mac: f.mac, up: bit_and(f.flags, 1), addresses: sid_of(f.idx, ads)}, sid_join(t, ads))
+fn si_if_darwin() = let d = sid_dump() in let ms = sid_msgs(d.b, 0, d.n) in sid_join(sid_ifs(d.b, ms), sid_addrs(d.b, ms))
+
+fn net_interfaces() = if si_win() then si_if_win2(65536) else if os_platform() == "macos" then si_if_darwin() else si_if_linux()
 
 ## --- cpu_cores -------------------------------------------------------------------------------------------------------
 ## a Linux CPU list ("0-3,8-11"): how many processors it names

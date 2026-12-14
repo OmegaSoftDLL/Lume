@@ -477,7 +477,7 @@ fn emitcode_stream(encs, syms, tbase) = match encs
 ##                               named text label (the runtime's labels end the last user function) or to the
 ##                               end of the code.
 ## Without either directive nothing below runs and the output is byte-identical to what it always was.
-## With them (static ELF only; `.need`/`.extern`/`.kernel`/--iso inputs are rejected) the same image is
+## With them (static ELF, or the static Mach-O below on macOS; `.need`/`.extern`/`.kernel`/--iso inputs are rejected) the same image is
 ## written (same program header, code, rodata, entry point; of the ELF header only e_shoff / e_shentsize /
 ## e_shnum / e_shstrndx change) and, AFTER the loadable bytes, never loaded: .debug_abbrev, .debug_info,
 ## .debug_line, .symtab, .strtab, .shstrtab and ten section headers (.text/.rodata/.bss describe the image).
@@ -528,7 +528,7 @@ fn dw_maxfile(files, m) = match files
     Nil        => m
     Cons(h, t) => dw_maxfile(t, if h.n > m then h.n else m)
 fn dw_chkfiles(files) = if dw_maxfile(files, 0) != len(files) then lerr(".file numbers must be contiguous from 1 (" + str(len(files)) + " declared, the highest is " + str(dw_maxfile(files, 0)) + ")") else 0
-fn dw_static_only(d, what) = if d.on == 1 then lerr("debug directives (.file/.loc) are only supported for the static ELF output, not with " + what) else 0
+fn dw_static_only(d, what) = if d.on == 1 then lerr("debug directives (.file/.loc) are only supported for the static ELF or Mach-O output, not with " + what) else 0
 ## encoders
 fn dw_uleb(v) = if v < 128 then Cons(v, Nil) else Cons(v % 128 + 128, dw_uleb(v / 128))
 fn dw_sleb(v) = let b = (v % 128 + 128) % 128 in let r = (v - b) / 128 in if (r == 0 and b < 64) or (r == 0 - 1 and b >= 64) then Cons(b, Nil) else Cons(b + 128, dw_sleb(r))
@@ -665,6 +665,8 @@ fn so_globl1(h, rest) = match h
     GL(s) => if s == "_start" or has_str(rest, s) == 1 then rest else Cons(s, rest)
     _     => rest
 fn so_soname_go(i) = if i + 1 >= os_arg_count() then "liblume.so" else if os_arg_at(i) == "--soname" then os_arg_at(i + 1) else so_soname_go(i + 1)
+## `--elf` asks for the ELF form of a library on macOS too
+fn so_elf_go(i) = if i >= os_arg_count() then 0 else if os_arg_at(i) == "--elf" then 1 else so_elf_go(i + 1)
 fn so_chain(i, n) = if i > n then Nil else app(b4(if i < n then i + 1 else 0), so_chain(i + 1, n))
 fn so_hash(n) = app(b4(1), app(b4(n + 1), app(b4(if n > 0 then 1 else 0), app(b4(0), so_chain(1, n)))))
 fn so_dynsym(names, offs, syms) = match names
@@ -871,6 +873,164 @@ fn pe_relocs(rvas) = match rvas
     Cons(r, t) => let page = r / 4096 * 4096 in let s = pe_page_take(rvas, page) in let k = len(s.mine) in let kk = k + k % 2 in app(b4(page), app(b4(8 + kk * 2), app(pe_rel_entries(s.mine, page), app(if k % 2 == 1 then b2(0) else Nil, pe_relocs(s.rest)))))
 
 fn asmpe_mode(lay, strict) = let items = lay.dyn in let zk = if has_krn(items) == 1 then lerr("a `.kernel` image cannot be written as a PE executable (`--pe`)") else 0 in let zd = dw_static_only(lay.dbg, "PE output (`--pe`)") in asmpe(lay, collect_needs(items), collect_exts(items), strict)
+## lasm running on macOS writes the host's programs by default: an image becomes a Mach-O (mode 7: like `--macho`, static
+## or dyld-loaded, except that a `.kernel` image keeps its ELF form); `--elf` (mode 6) forces the ELF output.
+fn asm_host_iso(iso) = if iso == 0 and os_platform() == "macos" then 7 else iso
+## --- Mach-O container (`--macho`, macOS x86-64, docs/42 section 10): one 4096-byte header page (mach_header_64,
+## __PAGEZERO over the low 4 GiB as XNU requires of a 64-bit image, one RWX __TEXT segment that maps the header page
+## and the image, LC_UNIXTHREAD with rip = _start: a static executable, no dyld), then the code at 0x100001000, the
+## rodata and the bss, laid out as in the static ELF. With `.need` / `.extern` the dyld-loaded form below is written.
+fn mo_name16(s) = app(str_nul_bytes(s, 0, count(s)), zeros(15 - count(s)))
+fn mo_seg(name, va, vs, fs, prot) = app(b4(25), app(b4(72), app(mo_name16(name), app(b8(va), app(b8(vs), app(b8(0), app(b8(fs), app(b4(prot), app(b4(prot), app(b4(0), b4(0)))))))))))
+fn mo_thread(entry) = app(b4(5), app(b4(184), app(b4(4), app(b4(42), app(zeros(128), app(b8(entry), zeros(32)))))))
+## The image ends in a __LINKEDIT segment (page-aligned in the file, one 8-byte string table, an LC_SYMTAB with no
+## symbols): `codesign` refuses a main executable without it ("failed strict validation"), and with it an ad-hoc
+## `codesign -s -` signs the file in place (C7; mandatory on Apple Silicon, optional on Intel).
+fn mo_headers(entry, filesz, vmsz) = let le = pe_al(filesz, 4096) in app(b4(4277009103), app(b4(16777223), app(b4(3), app(b4(2), app(b4(5), app(b4(424), app(b4(1), app(b4(0), app(mo_seg("__PAGEZERO", 0, 4294967296, 0, 0), app(mo_seg("__TEXT", 4294967296, vmsz, filesz, 7), app(mo_seg_at("__LINKEDIT", 4294967296 + vmsz, 4096, le, 8, 1), app(app(b4(2), app(b4(24), app(b4(le), app(b4(0), app(b4(le), b4(8)))))), app(mo_thread(entry), zeros(3640))))))))))))))
+fn mo_linkedit(filesz) = app(zeros(pe_al(filesz, 4096) - filesz), Cons(32, zeros(7)))
+fn asmmacho(lay, strict) = let cs = lay.co in let rs = len(lay.robytes) in let base = 4294971392 in let syms = app(mapsym(lay.tls, base), app(mapsym(lay.rls, base + cs), mapsym(lay.bls, base + cs + rs))) in let zref = chkrefs(lay.encs, syms, strict) in let zentry = chkentry(syms, strict) in let h = emitall(mo_headers(symaddr(syms, "_start"), 4096 + cs + rs, pe_al(4096 + cs + rs + lay.boff, 4096))) in let c = emitcode_stream(lay.encs, syms, base) in let r = emitall(ro_final(lay, syms)) in emitall(mo_linkedit(4096 + cs + rs))
+## --- dyld-loaded Mach-O (`.need` / `.extern` with --macho, or by default on macOS; docs/42 section 10, C3) ---------
+## dyld wants __TEXT exactly r-x, so the image moves out of it: __TEXT maps only the header page, an RWX __LUME segment
+## maps the image at the static address (code at 0x100001000, the import stubs `jmp *slot(%rip)` after it, the rodata,
+## one GOT slot per import, then the bss), __LINKEDIT holds the bind opcodes. Every import is bound at load time with a
+## flat lookup (BIND_SPECIAL_DYLIB_FLAT_LOOKUP, no MH_TWOLEVEL: any loaded library may define it, as with ld.so) under
+## its C name `_sym`. A Linux library name of the C runtime (libc, libm, libdl, libpthread, librt) is libSystem; any
+## other `.need` is loaded by that name. LC_MAIN enters the Darwin layer's __darwin_dyld_start (dyld calls it as
+## main(argc, argv, envp)), which lays the arguments out as the kernel does and enters _start. The layer's __darwin_dl_slots get
+## dlopen and dlsym bound as well (its run-time resolver, sys_call 1010).
+fn mo_lib(n) = if n == "libc.so.6" or n == "libm.so.6" or n == "libdl.so.2" or n == "libpthread.so.0" or n == "librt.so.1" or n == "libc.so" or n == "libm.so" then "/usr/lib/libSystem.B.dylib" else n
+fn mo_libs_acc(needs, acc) = match needs
+    Nil        => acc
+    Cons(h, t) => let m = mo_lib(h) in mo_libs_acc(t, if has_str(acc, m) == 1 then acc else app(acc, Cons(m, Nil)))
+fn mo_libs(needs) = mo_libs_acc(needs, Cons("/usr/lib/libSystem.B.dylib", Nil))
+fn mo_dylib(name) = let n = count(name) in let sz = pe_al(25 + n, 8) in app(b4(12), app(b4(sz), app(b4(24), app(b4(2), app(b4(65536), app(b4(65536), app(str_nul_bytes(name, 0, n), zeros(sz - 25 - n))))))))
+fn mo_dylibs(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => app(mo_dylib(h), mo_dylibs(t))
+fn mo_uleb(v) = if v < 128 then Cons(v, Nil) else Cons(v % 128 + 128, mo_uleb(v / 128))
+## per import: SET_DYLIB_SPECIAL_IMM(flat), SET_SYMBOL_TRAILING_FLAGS_IMM "_sym", SET_TYPE_IMM(pointer),
+## SET_SEGMENT_AND_OFFSET_ULEB(__LUME, slot), DO_BIND; then DONE
+fn mo_binds(exts, off) = match exts
+    Nil        => Cons(0, Nil)
+    Cons(s, t) => app(Cons(62, Cons(64, Nil)), app(str_nul_bytes("_" + s, 0, count(s) + 1), app(Cons(81, Cons(114, mo_uleb(off))), Cons(144, mo_binds(t, off + 8)))))
+## the opcodes without their final DONE
+fn mo_init(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => if isnil(t) == 1 then Nil else Cons(h, mo_init(t))
+## the Darwin layer's __darwin_dl_slots get dlopen and dlsym (its run-time symbol resolver, sys_call 1010)
+fn mo_dl_binds(syms, base, b1) = if symlocated(syms, "__darwin_dl_slots") == 0 then b1 else app(mo_init(b1), mo_binds(Cons("dlopen", Cons("dlsym", Nil)), symaddr(syms, "__darwin_dl_slots") - base))
+fn mo_seg_at(name, va, vs, fo, fs, prot) = app(b4(25), app(b4(72), app(mo_name16(name), app(b8(va), app(b8(vs), app(b8(fo), app(b8(fs), app(b4(prot), app(b4(prot), app(b4(0), b4(0)))))))))))
+fn mo_plt_code(n, i, cs0, got, base) = if i >= n then Nil else app(Cons(255, Cons(37, b4(base + got + i * 8 - (base + cs0 + i * 6 + 6)))), mo_plt_code(n, i + 1, cs0, got, base))
+fn asmmacho_dyn(lay, needs, exts, strict) = let base = 4294971392 in let nexts = len(exts) in let cs0 = lay.co in let ppad = (8 - nexts * 6 % 8) % 8 in let cs = cs0 + nexts * 6 + ppad in let rs = len(lay.robytes) in let gpad = (8 - (cs + rs) % 8) % 8 in let got = cs + rs + gpad in let dend = got + nexts * 8 in let syms = app(mapsym(app(mk_plt_tls(exts, cs0, 0), lay.tls), base), app(mapsym(lay.rls, base + cs), mapsym(lay.bls, base + dend))) in let zref = chkrefs(lay.encs, syms, strict) in let zentry = chkentry(syms, strict) in let zl = (if symlocated(syms, "__darwin_dyld_start") == 0 then lerr("a dynamically linked Mach-O needs the Darwin layer's __darwin_dyld_start (`lumec --darwin` output)") else 0) in let vml = pe_al(dend + lay.boff, 4096) in let libs = mo_libs(needs) in let bind = mo_dl_binds(syms, base, mo_binds(exts, got)) in let blen = pe_al(len(bind), 8) in let le_file = pe_al(4096 + dend, 4096) in let le_size = blen + 8 in let lc_seg = app(mo_seg_at("__PAGEZERO", 0, 4294967296, 0, 0, 0), app(mo_seg_at("__TEXT", 4294967296, 4096, 0, 4096, 5), app(mo_seg_at("__LUME", base, vml, 4096, dend, 7), mo_seg_at("__LINKEDIT", base + vml, pe_al(le_size, 4096), le_file, le_size, 1)))) in let lc_dyld = app(b4(2147483682), app(b4(48), app(b4(0), app(b4(0), app(b4(le_file), app(b4(blen), zeros(24))))))) in let lc_sym = app(b4(2), app(b4(24), app(b4(le_file), app(b4(0), app(b4(le_file + blen), b4(8)))))) in let lc_dys = app(b4(11), app(b4(80), zeros(72))) in let lc_ldr = app(b4(14), app(b4(32), app(b4(12), app(str_nul_bytes("/usr/lib/dyld", 0, 13), zeros(6))))) in let lc_bv = app(b4(50), app(b4(24), app(b4(1), app(b4(658176), app(b4(658176), b4(0)))))) in let lc_main = app(b4(2147483688), app(b4(24), app(b8(symaddr(syms, "__darwin_dyld_start") - 4294967296), b8(0)))) in let cmds = app(lc_seg, app(lc_dyld, app(lc_sym, app(lc_dys, app(lc_ldr, app(lc_bv, app(lc_main, mo_dylibs(libs)))))))) in let ncmd = 10 + len(libs) in let csz = len(cmds) in let zc = (if 32 + csz > 4096 then lerr("too many `.need` libraries for one Mach-O header page") else 0) in let h = emitall(app(b4(4277009103), app(b4(16777223), app(b4(3), app(b4(2), app(b4(ncmd), app(b4(csz), app(b4(5), app(b4(0), app(cmds, zeros(4064 - csz))))))))))) in let c = emitcode_stream(lay.encs, syms, base) in emitall(app(mo_plt_code(nexts, 0, cs0, got, base), app(zeros(ppad), app(ro_final(lay, syms), app(zeros(gpad + nexts * 8 + le_file - 4096 - dend), app(bind, app(zeros(blen - len(bind)), Cons(32, zeros(7)))))))))
+## --- Mach-O dynamic library (`lasm --shared` on macOS, or `--macho --shared`; docs/42 section 10, C3) -----------
+## The counterpart of the ELF shared object: base 0, __TEXT r-x maps the header page, an RWX __LUME segment the image
+## (code | rodata | bss) at 0x1000, __LINKEDIT the rebase opcodes (every `.quad label` of the rodata gets the slide)
+## and the export trie (every `.globl` but _start, under its C name `_sym`, at its offset from the header).
+## LC_ID_DYLIB names it @rpath/<soname>, so a host finds it through its rpath or DYLD_LIBRARY_PATH.
+## The trie's child offsets are written as 4-byte (padded) ULEB128, so a node's size never depends on where its
+## children land.
+fn mo_uleb4(v) = Cons(v % 128 + 128, Cons(v / 128 % 128 + 128, Cons(v / 16384 % 128 + 128, Cons(v / 2097152 % 128, Nil))))
+fn mo_term(e) = app(Cons(0, Nil), mo_uleb(e.a))
+fn mo_terminal(xs, d) = match xs
+    Nil        => {has: 0, a: 0}
+    Cons(e, t) => if count(e.s) == d then {has: 1, a: e.a} else mo_terminal(t, d)
+fn mo_with(xs, d, c) = match xs
+    Nil        => Nil
+    Cons(e, t) => if count(e.s) > d and at(e.s, d) == c then Cons(e, mo_with(t, d, c)) else mo_with(t, d, c)
+fn mo_without(xs, d, c) = match xs
+    Nil        => Nil
+    Cons(e, t) => if count(e.s) > d and at(e.s, d) == c then mo_without(t, d, c) else Cons(e, mo_without(t, d, c))
+fn mo_first_long(xs, d) = match xs
+    Nil        => ""
+    Cons(e, t) => if count(e.s) > d then at(e.s, d) else mo_first_long(t, d)
+## the children of a node: [{c, xs}] by the next character, in first-appearance order
+fn mo_groups(xs, d) = let c = mo_first_long(xs, d) in if c == "" then Nil else Cons({c: c, xs: mo_with(xs, d, c)}, mo_groups(mo_without(xs, d, c), d))
+fn mo_node_size(xs, d, gs) = let tm = mo_terminal(xs, d) in (if tm.has == 1 then (let ti = mo_term(tm) in len(mo_uleb(len(ti))) + len(ti)) else 1) + 1 + len(gs) * 6
+fn mo_tree_size(xs, d) = let gs = mo_groups(xs, d) in mo_node_size(xs, d, gs) + mo_groups_size(gs, d)
+fn mo_groups_size(gs, d) = match gs
+    Nil        => 0
+    Cons(g, t) => mo_tree_size(g.xs, d + 1) + mo_groups_size(t, d)
+fn mo_edges(gs, d, off) = match gs
+    Nil        => Nil
+    Cons(g, t) => app(Cons(ord(g.c), Cons(0, Nil)), app(mo_uleb4(off), mo_edges(t, d, off + mo_tree_size(g.xs, d + 1))))
+fn mo_subtrees(gs, d, off) = match gs
+    Nil        => Nil
+    Cons(g, t) => app(mo_trie_at(g.xs, d + 1, off), mo_subtrees(t, d, off + mo_tree_size(g.xs, d + 1)))
+fn mo_trie_at(xs, d, off) = let gs = mo_groups(xs, d) in let tm = mo_terminal(xs, d) in let head = (if tm.has == 1 then (let ti = mo_term(tm) in app(mo_uleb(len(ti)), ti)) else Cons(0, Nil)) in let kids = off + mo_node_size(xs, d, gs) in app(head, app(Cons(len(gs), Nil), app(mo_edges(gs, d, kids), mo_subtrees(gs, d, kids))))
+fn mo_exports(globs, syms) = match globs
+    Nil         => Nil
+    Cons(nm, t) => if nm == "__darwin_lume_start" then mo_exports(t, syms) else Cons({s: "_" + nm, a: symaddr(syms, nm)}, mo_exports(t, syms))
+## REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB with segment 1 (__LUME: __TEXT is 0, __LINKEDIT 2), DO_REBASE_IMM_TIMES 1
+fn mo_rebases(fix, robase) = match fix
+    Nil        => Cons(0, Nil)
+    Cons(f, t) => app(Cons(33, mo_uleb(robase + f.o)), Cons(81, mo_rebases(t, robase)))
+fn mo_rebase_all(fix, robase) = if isnil(fix) == 1 then Cons(0, Nil) else Cons(17, mo_rebases(fix, robase))
+fn mo_id_dylib(name) = let n = count(name) in let sz = pe_al(25 + n, 8) in app(b4(13), app(b4(sz), app(b4(24), app(b4(2), app(b4(65536), app(b4(65536), app(str_nul_bytes(name, 0, n), zeros(sz - 25 - n))))))))
+fn mo_pad8(xs) = app(xs, zeros(pe_al(len(xs), 8) - len(xs)))
+fn asmmacho_so(lay, strict) = let items = lay.dyn in if isnil(collect_needs(items)) == 0 or isnil(collect_exts(items)) == 0 then lerr("a shared library that imports (`.need` / `.extern`) is not supported yet") else let globs = so_globls(items) in let cs = lay.co in let rs = len(lay.robytes) in let t = 4096 in let fend = cs + rs in let bpad = (16 - fend % 16) % 16 in let syms = app(mapsym(lay.tls, t), app(mapsym(lay.rls, t + cs), mapsym(lay.bls, t + fend + bpad))) in let zref = chkrefs(lay.encs, syms, strict) in let zg = so_chkglobs(globs, syms) in let vml = pe_al(fend + bpad + lay.boff, 4096) in let rebase = mo_pad8(mo_rebase_all(lay.rofix, cs)) in let trie = mo_pad8(mo_trie_at(mo_exports(globs, syms), 0, 0)) in let le_file = pe_al(4096 + fend, 4096) in let le_size = len(rebase) + len(trie) + 8 in let idn = "@rpath/" + so_soname_go(1) in let lc_seg = app(mo_seg_at("__TEXT", 0, 4096, 0, 4096, 5), app(mo_seg_at("__LUME", 4096, vml, 4096, fend, 7), mo_seg_at("__LINKEDIT", 4096 + vml, pe_al(le_size, 4096), le_file, le_size, 1))) in let lc_dyld = app(b4(2147483682), app(b4(48), app(b4(le_file), app(b4(len(rebase)), app(zeros(24), app(b4(le_file + len(rebase)), b4(len(trie)))))))) in let lc_sym = app(b4(2), app(b4(24), app(b4(le_file), app(b4(0), app(b4(le_file + len(rebase) + len(trie)), b4(8)))))) in let lc_dys = app(b4(11), app(b4(80), zeros(72))) in let lc_bv = app(b4(50), app(b4(24), app(b4(1), app(b4(658176), app(b4(658176), b4(0)))))) in let cmds = app(lc_seg, app(mo_id_dylib(idn), app(lc_dyld, app(lc_sym, app(lc_dys, app(lc_bv, mo_dylib("/usr/lib/libSystem.B.dylib"))))))) in let csz = len(cmds) in let h = emitall(app(b4(4277009103), app(b4(16777223), app(b4(3), app(b4(6), app(b4(9), app(b4(csz), app(b4(1048709), app(b4(0), app(cmds, zeros(4064 - csz))))))))))) in let c = emitcode_stream(lay.encs, syms, t) in emitall(app(ro_final(lay, syms), app(zeros(le_file - 4096 - fend), app(rebase, app(trie, Cons(32, zeros(7)))))))
+## --- Mach-O relocatable object (`lasm --macho-obj`, macOS; docs/42 section 10, C5): what a C linker (ld64 through
+## cc, ar for a `.a`) takes. ld64 gives a segment of another name rw- only, so the image is split in two sections of
+## an unnamed segment: __TEXT,__text (the code, one 6-byte import stub `jmp _sym` + nop per `.extern`, the rodata) at
+## address 0 and __DATA,__bss (zero-fill) after it. The code reaches its rodata and its labels %rip-relatively inside
+## one section, so only these get relocations: a %rip operand into the bss (X86_64_RELOC_SIGNED, _1, _2 or _4 by the
+## bytes after the displacement: the instruction is encoded a second time with the bss one byte further and the first
+## byte that changes is the displacement), every `.quad label` (X86_64_RELOC_UNSIGNED against its section) and every
+## import stub (X86_64_RELOC_BRANCH to the undefined `_sym`). Every `.globl` (and the Darwin layer's
+## __darwin_dyld_start, the entry of a linked program) is an external symbol `_name`.
+fn mob_shift(xs, d) = match xs
+    Nil        => Nil
+    Cons(e, t) => Cons({nm: e.nm, o: e.o + d}, mob_shift(t, d))
+fn mob_first_diff(a, b, i) = match a
+    Nil        => 0 - 1
+    Cons(x, t) => if x != lhead(b) then i else mob_first_diff(t, ltail(b), i + 1)
+fn mob_rinfo(sym, pcrel, lg, ext, ty) = sym + pcrel * 16777216 + lg * 33554432 + ext * 134217728 + ty * 268435456
+fn mob_type(trail) = if trail == 0 then 1 else if trail == 1 then 6 else if trail == 2 then 7 else 8
+## the SIGNED relocations of the code: [{a: address, info}]
+fn mob_code_rel(encs, syms, syms2) = match encs
+    Nil        => Nil
+    Cons(e, t) => if e.reloc == 0 then mob_code_rel(t, syms, syms2) else (let b1 = enc(e.ins, e.off + e.ln, syms) in let k = mob_first_diff(b1, enc(e.ins, e.off + e.ln, syms2), 0) in if k < 0 then mob_code_rel(t, syms, syms2) else Cons({a: e.off + k, info: mob_rinfo(2, 1, 2, 0, mob_type(e.ln - k - 4))}, mob_code_rel(t, syms, syms2)))
+fn mob_ro_rel(fix, robase, bsyms) = match fix
+    Nil        => Nil
+    Cons(f, t) => Cons({a: robase + f.o, info: mob_rinfo(if symlocated(bsyms, f.nm) == 1 then 2 else 1, 0, 3, 0, 0)}, mob_ro_rel(t, robase, bsyms))
+## stub i: e9 <rel32> 90, BRANCH to undefined symbol (next + i)
+fn mob_stub_rel(exts, cs0, i, und0) = match exts
+    Nil        => Nil
+    Cons(s, t) => Cons({a: cs0 + i * 6 + 1, info: mob_rinfo(und0 + i, 1, 2, 1, 2)}, mob_stub_rel(t, cs0, i + 1, und0))
+fn mob_stub_code(n) = if n <= 0 then Nil else app(Cons(233, Cons(0, Cons(0, Cons(0, Cons(0, Cons(144, Nil)))))), mob_stub_code(n - 1))
+fn mob_rel_bytes(rs) = match rs
+    Nil        => Nil
+    Cons(r, t) => app(b4(r.a), app(b4(r.info), mob_rel_bytes(t)))
+fn mob_defs(globs, syms, bsyms) = match globs
+    Nil         => Nil
+    Cons(nm, t) => if nm == "__darwin_lume_start" or symlocated(syms, nm) == 0 then mob_defs(t, syms, bsyms) else Cons({s: "_" + nm, sect: (if symlocated(bsyms, nm) == 1 then 2 else 1), v: symaddr(syms, nm)}, mob_defs(t, syms, bsyms))
+fn mob_strs(xs, off) = match xs
+    Nil        => {bytes: Nil, offs: Nil, end: off}
+    Cons(h, t) => let r = mob_strs(t, off + count(h) + 1) in {bytes: app(str_nul_bytes(h, 0, count(h)), r.bytes), offs: Cons(off, r.offs), end: r.end}
+fn mob_def_names(ds) = match ds
+    Nil        => Nil
+    Cons(d, t) => Cons(d.s, mob_def_names(t))
+fn mob_und_names(exts) = match exts
+    Nil        => Nil
+    Cons(s, t) => Cons("_" + s, mob_und_names(t))
+fn mob_nl_defs(ds, offs) = match ds
+    Nil        => Nil
+    Cons(d, t) => app(b4(lhead(offs)), app(Cons(15, Cons(d.sect, b2(0))), app(b8(d.v), mob_nl_defs(t, ltail(offs)))))
+fn mob_nl_unds(n, offs) = if n <= 0 then Nil else app(b4(lhead(offs)), app(Cons(1, Cons(0, b2(0))), app(b8(0), mob_nl_unds(n - 1, ltail(offs)))))
+fn mob_drop(xs, n) = if n <= 0 then xs else mob_drop(ltail(xs), n - 1)
+fn mob_sect(sn, gn, addr, size, off, al, reloff, nrel, flags) = app(mo_name16(sn), app(mo_name16(gn), app(b8(addr), app(b8(size), app(b4(off), app(b4(al), app(b4(reloff), app(b4(nrel), app(b4(flags), zeros(12))))))))))
+fn asmmacho_obj(lay, strict) = let items = lay.dyn in let exts = collect_exts(items) in let nexts = len(exts) in let cs0 = lay.co in let ppad = (8 - nexts * 6 % 8) % 8 in let cs = cs0 + nexts * 6 + ppad in let rs = len(lay.robytes) in let tsz = cs + rs in let bssa = pe_al(tsz, 4096) in let tl = app(mk_plt_tls(exts, cs0, 0), lay.tls) in let syms = app(mapsym(tl, 0), app(mapsym(lay.rls, cs), mapsym(lay.bls, bssa))) in let syms2 = app(mapsym(tl, 0), app(mapsym(lay.rls, cs), mapsym(lay.bls, bssa + 1))) in let bsyms = mapsym(lay.bls, bssa) in let zref = chkrefs(lay.encs, syms, strict) in let globs = Cons("__darwin_dyld_start", so_globls(items)) in let defs = mob_defs(globs, syms, bsyms) in let ndef = len(defs) in let rels = app(mob_code_rel(lay.encs, syms, syms2), app(mob_stub_rel(exts, cs0, 0, ndef), mob_ro_rel(lay.rofix, cs, bsyms))) in let nrel = len(rels) in let hsz = 400 in let reloff = hsz + pe_al(tsz, 8) in let symoff = reloff + nrel * 8 in let nsym = ndef + nexts in let stroff = symoff + nsym * 16 in let st = mob_strs(app(mob_def_names(defs), mob_und_names(exts)), 1) in let strsz = pe_al(st.end, 8) in let seg = app(b4(25), app(b4(232), app(zeros(16), app(b8(0), app(b8(bssa + lay.boff), app(b8(hsz), app(b8(tsz), app(b4(7), app(b4(7), app(b4(2), b4(0))))))))))) in let s1 = mob_sect("__text", "__TEXT", 0, tsz, hsz, 4, reloff, nrel, 2147484672) in let s2 = mob_sect("__bss", "__DATA", bssa, lay.boff, 0, 12, 0, 0, 1) in let bv = app(b4(50), app(b4(24), app(b4(1), app(b4(658176), app(b4(658176), b4(0)))))) in let symtab = app(b4(2), app(b4(24), app(b4(symoff), app(b4(nsym), app(b4(stroff), b4(strsz)))))) in let dys = app(b4(11), app(b4(80), app(b4(0), app(b4(0), app(b4(0), app(b4(ndef), app(b4(ndef), app(b4(nexts), zeros(48))))))))) in let h = emitall(app(b4(4277009103), app(b4(16777223), app(b4(3), app(b4(1), app(b4(4), app(b4(360), app(b4(0), app(b4(0), app(seg, app(s1, app(s2, app(bv, app(symtab, app(dys, zeros(8)))))))))))))))) in let c = emitcode_stream(lay.encs, syms, 0) in emitall(app(mob_stub_code(nexts), app(zeros(ppad), app(ro_final(lay, syms), app(zeros(pe_al(tsz, 8) - tsz), app(mob_rel_bytes(rels), app(mob_nl_defs(defs, st.offs), app(mob_nl_unds(nexts, mob_drop(st.offs, ndef)), app(Cons(0, st.bytes), zeros(strsz - st.end))))))))))
+## --- the static Mach-O with debug info (`.file` / `.loc` on macOS): the image of asmmacho, unchanged at the same
+## addresses, with __TEXT describing its code as one `__text` section, then (never mapped: prot 0) a __DWARF segment
+## after the image holding __debug_abbrev, __debug_info and __debug_line (the bytes of the ELF form with the code base
+## 0x100001000), and an LC_SYMTAB with one global `_name` per function (n_sect 1 = __text), which lldb, atos, nm and
+## dwarfdump read from the executable itself (no .dSYM is needed).
+fn mo_sect(sect, seg, addr, size, off, flags) = app(mo_name16(sect), app(mo_name16(seg), app(b8(addr), app(b8(size), app(b4(off), app(b4(0), app(b4(0), app(b4(0), app(b4(flags), zeros(12))))))))))
+fn mo_segn(name, va, vs, fo, fs, prot, n, sects) = app(b4(25), app(b4(72 + 80 * n), app(mo_name16(name), app(b8(va), app(b8(vs), app(b8(fo), app(b8(fs), app(b4(prot), app(b4(prot), app(b4(n), app(b4(0), sects)))))))))))
+fn mo_dsyms(fns, tb, soff, sy, st) = match fns
+    Nil        => {sy: rev_append(sy, Nil), st: rev_append(st, Nil)}
+    Cons(h, t) => let nb = dw_cstr("_" + h.nm) in mo_dsyms(t, tb, soff + len(nb), rev_append(app(b4(soff), Cons(15, Cons(1, app(b2(0), b8(tb + h.o))))), sy), rev_append(nb, st))
+fn asmmacho_dbg(lay, strict) = let cs = lay.co in let rs = len(lay.robytes) in let tb = 4294971392 in let syms = app(mapsym(lay.tls, tb), app(mapsym(lay.rls, tb + cs), mapsym(lay.bls, tb + cs + rs))) in let zref = chkrefs(lay.encs, syms, strict) in let zentry = chkentry(syms, strict) in let d = lay.dbg in let files = d.files in let rows = rev_append(d.rows, Nil) in let fns = rev_append(d.fns, Nil) in let z1 = dw_chkrows(rows, files) in let z2 = dw_chkfiles(files) in let nf = len(files) in let abbrev = dw_abbrev() in let lo = dw_lo(fns) in let info = dw_info(fns, dw_fpath(files, 1), tb + lo, dw_hi(fns, lo) - lo, tb) in let line = dw_line(files, nf, rows, dw_ends(fns), tb, cs) in let sy = mo_dsyms(fns, tb, 2, Nil, Nil) in let nab = len(abbrev) in let nin = len(info) in let nln = len(line) in let img = 4096 + cs + rs in let vmsz = pe_al(img + lay.boff, 4096) in let pdw = pe_al(img, 4096) in let ndw = nab + nin + nln in let o_sy = pe_al(pdw + ndw, 4096) in let p1 = o_sy - pdw - ndw in let nsy = len(sy.sy) in let o_st = o_sy + nsy in let nst = 2 + len(sy.st) in let dva = 4294967296 + vmsz in let sects_t = mo_sect("__text", "__TEXT", tb, cs, 4096, 2147484672) in let sects_d = app(mo_sect("__debug_abbrev", "__DWARF", dva, nab, pdw, 33554432), app(mo_sect("__debug_info", "__DWARF", dva + nab, nin, pdw + nab, 33554432), mo_sect("__debug_line", "__DWARF", dva + nab + nin, nln, pdw + nab + nin, 33554432))) in let lc = app(mo_seg("__PAGEZERO", 0, 4294967296, 0, 0), app(mo_segn("__TEXT", 4294967296, vmsz, 0, img, 7, 1, sects_t), app(mo_segn("__DWARF", dva, pe_al(ndw, 4096), pdw, ndw, 0, 3, sects_d), app(mo_seg_at("__LINKEDIT", dva + pe_al(ndw, 4096), pe_al(nsy + nst, 4096), o_sy, nsy + nst, 1), app(mo_thread(symaddr(syms, "_start")), app(b4(2), app(b4(24), app(b4(o_sy), app(b4(nsy / 16), app(b4(o_st), b4(nst))))))))))) in let h = emitall(app(b4(4277009103), app(b4(16777223), app(b4(3), app(b4(2), app(b4(6), app(b4(len(lc)), app(b4(1), app(b4(0), app(lc, zeros(4064 - len(lc)))))))))))) in let c = emitcode_stream(lay.encs, syms, tb) in let r = emitall(ro_final(lay, syms)) in emitall(app(zeros(pdw - img), app(abbrev, app(info, app(line, app(zeros(p1), app(sy.sy, Cons(32, Cons(0, sy.st)))))))))
+fn asmmacho_mode(lay, strict) = let items = lay.dyn in let zk = if has_krn(items) == 1 then lerr("a `.kernel` image cannot be written as a Mach-O executable (`--macho`)") else 0 in if isnil(collect_needs(items)) == 1 and isnil(collect_exts(items)) == 1 then (if lay.dbg.on == 1 then asmmacho_dbg(lay, strict) else asmmacho(lay, strict)) else let zd = dw_static_only(lay.dbg, "`.need` / `.extern` (dynamically linked output)") in asmmacho_dyn(lay, collect_needs(items), collect_exts(items), strict)
 
 fn has_krn(items) = match items
     Nil        => 0
@@ -910,9 +1070,9 @@ fn buildsyms(lay, cs, rs) = app(mapsym(lay.tls, 4194424), app(mapsym(lay.rls, 41
 fn asm_layout(src, iso) = let its = reslocals(parseitems(splitlines(src, 0), 0), Nil) in layout(tabias(its, cbias(its, iso)), 0, 0, 0)
 fn assemble_mode_iso(src, strict, iso) = assemble_back(asm_layout(src, iso), strict, iso)
 ## where the code starts in the loaded image, modulo any alignment: the ELF headers come first (static 0x400078,
-## dynamic 0x4000e8, shared object 176), a PE .text and a kernel start on a page. `.balign` in code aligns the real
-## address, so each TA item learns this offset before the layout.
-fn cbias(its, iso) = if iso == 2 or iso == 4 then 0 else if iso == 3 then 176 else if scan_krn(its) == 1 then 0 else if scan_dyn(its) == 1 then 232 else 120
+## dynamic 0x4000e8, shared object 176), a PE .text, a kernel and every Mach-O form (executable, dylib, object) start on a
+## page. `.balign` in code aligns the real address, so each TA item learns this offset before the layout.
+fn cbias(its, iso) = if iso == 2 or iso == 4 or iso == 5 or iso == 8 or (iso == 7 and scan_krn(its) == 0) or (iso == 3 and os_platform() == "macos" and so_elf_go(1) == 0) then 0 else if iso == 3 then 176 else if scan_krn(its) == 1 then 0 else if scan_dyn(its) == 1 then 232 else 120
 fn scan_krn(its) = match its
     Nil        => 0
     Cons(h, t) => if isknr(h) == 1 then 1 else scan_krn(t)
@@ -932,7 +1092,7 @@ fn tabias(its, b) = match its
 fn tab1(h, b) = match h
     TA(n) => TB(n, b)
     _     => h
-fn assemble_back(lay, strict, iso) = let zdup = chkdups(lay, strict) in let items = lay.dyn in if iso == 2 then asmpe_mode(lay, strict) else if iso == 3 then asmso(lay, strict) else if iso == 4 then asmpe2(lay, collect_needs(items), collect_exts(items), strict, 1) else if has_krn(items) == 1 then (let zk = dw_static_only(lay.dbg, "a `.kernel` image") in if iso == 1 then asmiso(lay, strict) else asmkernel(lay, strict)) else let needs = collect_needs(items) in let exts = collect_exts(items) in if isnil(needs) == 1 and isnil(exts) == 1 then asm2(lay, strict) else let zd = dw_static_only(lay.dbg, "`.need` / `.extern` (dynamically linked output)") in asmdyn(lay, needs, exts, strict)
+fn assemble_back(lay, strict, iso) = let zdup = chkdups(lay, strict) in let items = lay.dyn in if iso == 2 then asmpe_mode(lay, strict) else if iso == 5 then asmmacho_mode(lay, strict) else if iso == 8 then asmmacho_obj(lay, strict) else if iso == 3 then (if os_platform() == "macos" and so_elf_go(1) == 0 then asmmacho_so(lay, strict) else asmso(lay, strict)) else if iso == 4 then asmpe2(lay, collect_needs(items), collect_exts(items), strict, 1) else if has_krn(items) == 1 then (let zk = dw_static_only(lay.dbg, "a `.kernel` image") in if iso == 1 then asmiso(lay, strict) else asmkernel(lay, strict)) else let needs = collect_needs(items) in let exts = collect_exts(items) in if isnil(needs) == 1 and isnil(exts) == 1 then (if iso == 7 then asmmacho_mode(lay, strict) else asm2(lay, strict)) else let zd = dw_static_only(lay.dbg, "`.need` / `.extern` (dynamically linked output)") in if iso == 7 then asmmacho_dyn(lay, needs, exts, strict) else asmdyn(lay, needs, exts, strict)
 fn assemble_mode(src, strict) = assemble_mode_iso(src, strict, 0)
 fn assemble(src) = assemble_mode(src, 1)
 fn asm2(lay, strict) = asm3(lay, lay.co, len(lay.robytes), strict)
@@ -942,7 +1102,7 @@ fn asm6(lay, syms, entry, filesz, memsz) = if lay.dbg.on == 1 then asm_dbg(lay, 
 fn endswith(s, p) = let n = count(s) in let m = count(p) in n >= m and slice(s, n - m, n) == p
 fn asm_is_flag(arg) = count(arg) > 1 and at(arg, 0) == "-"
 fn asm_eff_strict(strict, file) = if strict != 2 then strict else if endswith(file, "undefined_call.s") or endswith(file, "w1_undefined_symbol.s") then 0 else 1
-fn asmargs(i, strict, iso, file, extra) = if i >= os_arg_count() then {strict: asm_eff_strict(strict, file), iso: iso, file: file, extra: extra} else let arg = os_arg_at(i) in if arg == "--strict" then asmargs(i + 1, 1, iso, file, extra) else if arg == "--lenient" or arg == "--allow-undefined" then asmargs(i + 1, 0, iso, file, extra) else if arg == "--iso" then asmargs(i + 1, strict, 1, file, extra) else if arg == "--pe" then asmargs(i + 1, strict, if iso == 3 then 4 else 2, file, extra) else if arg == "--shared" then asmargs(i + 1, strict, if iso == 2 then 4 else 3, file, extra) else if arg == "--soname" then (if i + 1 >= os_arg_count() then ctfail("lasm: [L0001] missing name after '--soname'\n") else asmargs(i + 2, strict, iso, file, extra)) else if arg == "--subsystem" then (if i + 1 >= os_arg_count() then ctfail("lasm: [L0001] missing value after '--subsystem'\n") else asmargs(i + 2, strict, iso, file, extra)) else if arg == "--manifest" or arg == "--icon" or arg == "--version-info" then (if i + 1 >= os_arg_count() then ctfail("lasm: [L0001] missing value after '" + arg + "'\n") else asmargs(i + 2, strict, iso, file, extra)) else if arg == "-o" then (if i + 1 >= os_arg_count() then ctfail("lasm: [L0001] missing output path after '-o'\n") else asmargs(i + 2, strict, iso, file, os_arg_at(i + 1))) else if asm_is_flag(arg) then ctfail("lasm: [L0001] unknown option '" + arg + "'\n") else if file == "" then asmargs(i + 1, strict, iso, arg, extra) else if extra == "" then asmargs(i + 1, strict, iso, file, arg) else ctfail("lasm: [L0001] unexpected positional argument '" + arg + "'\n")
+fn asmargs(i, strict, iso, file, extra) = if i >= os_arg_count() then {strict: asm_eff_strict(strict, file), iso: asm_host_iso(iso), file: file, extra: extra} else let arg = os_arg_at(i) in if arg == "--strict" then asmargs(i + 1, 1, iso, file, extra) else if arg == "--lenient" or arg == "--allow-undefined" then asmargs(i + 1, 0, iso, file, extra) else if arg == "--iso" then asmargs(i + 1, strict, 1, file, extra) else if arg == "--macho" then asmargs(i + 1, strict, 5, file, extra) else if arg == "--macho-obj" then asmargs(i + 1, strict, 8, file, extra) else if arg == "--elf" then asmargs(i + 1, strict, 6, file, extra) else if arg == "--pe" then asmargs(i + 1, strict, if iso == 3 then 4 else 2, file, extra) else if arg == "--shared" then asmargs(i + 1, strict, if iso == 2 then 4 else 3, file, extra) else if arg == "--soname" then (if i + 1 >= os_arg_count() then ctfail("lasm: [L0001] missing name after '--soname'\n") else asmargs(i + 2, strict, iso, file, extra)) else if arg == "--subsystem" then (if i + 1 >= os_arg_count() then ctfail("lasm: [L0001] missing value after '--subsystem'\n") else asmargs(i + 2, strict, iso, file, extra)) else if arg == "--manifest" or arg == "--icon" or arg == "--version-info" then (if i + 1 >= os_arg_count() then ctfail("lasm: [L0001] missing value after '" + arg + "'\n") else asmargs(i + 2, strict, iso, file, extra)) else if arg == "-o" then (if i + 1 >= os_arg_count() then ctfail("lasm: [L0001] missing output path after '-o'\n") else asmargs(i + 2, strict, iso, file, os_arg_at(i + 1))) else if asm_is_flag(arg) then ctfail("lasm: [L0001] unknown option '" + arg + "'\n") else if file == "" then asmargs(i + 1, strict, iso, arg, extra) else if extra == "" then asmargs(i + 1, strict, iso, file, arg) else ctfail("lasm: [L0001] unexpected positional argument '" + arg + "'\n")
 fn asm_read_input(file) = if file == "" then readall() else if fs_path_exists(file) == 0 then ctfail("lasm: [L0001] cannot read input file '" + file + "'\n") else fs_read_file(file)
 fn asm_run_cli(cli) = let res = assemble_mode_iso(asm_read_input(cli.file), cli.strict, cli.iso) in if cli.extra != "" then ctfail("lasm: [L0001] unexpected output path '" + cli.extra + "'; lasm writes ELF to stdout (use '> " + cli.extra + "')\n") else res
 

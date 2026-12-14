@@ -27,6 +27,42 @@ fi
 # amalgamating compiler/stage1/lume/*.src. Regenerate it before any test feeds it
 # to the toolchain, so a fresh checkout (where lumec.src is gitignored) still runs.
 _amtmp=$(mktemp -d)
+# the native toolchain hosts (lumec + lasm, the native driver): x86_64 Linux (ELF) and x86_64 macOS (Mach-O, docs/42
+# section 10); the seed-ELF and GNU as/ld checks stay Linux-only
+_native_x64=0
+case "$(uname -s)/$(uname -m)" in Linux/x86_64 | Darwin/x86_64) _native_x64=1 ;; esac
+# macOS: lumec and lasm write Mach-O programs there by default; ELF_LC / ELF_LA keep the Linux form for the checks
+# that compare ELF bytes. seed_exe in.s out: a seed-assembled program of this host -- lume0 asm's ELF on Linux; on
+# macOS the assembly gets the --darwin form and __darwin_fixups (compiler/stage1/darwin_seed_bridge.lume), lume0 asm,
+# and the lasm --macho header page in front. gnu_exe in.s out: GNU as + ld on Linux, seed_exe on macOS.
+_darwin=0; ELF_LC=""; ELF_LA=""
+if [ "$(uname -s)" = "Darwin" ]; then _darwin=1; ELF_LC="--linux"; ELF_LA="--elf"; fi
+seed_exe() {
+    if [ "$_darwin" != 1 ]; then "$BIN" asm "$1" "$2"; return; fi
+    (ulimit -s 65520 2>/dev/null; "$BIN" run ../../compiler/stage1/darwin_seed_bridge.lume asm "$1" "$1.d.s") &&
+        "$BIN" asm "$1.d.s" "$2.elf" &&
+        "$BIN" run ../../compiler/stage1/darwin_seed_bridge.lume hdr "$(od -An -tx1 -N120 "$2.elf" | tr -d " \n")" "$(wc -c < "$2.elf" | tr -d " ")" | xxd -r -p > "$2" &&
+        cat "$2.elf" >> "$2" && chmod +x "$2" && rm -f "$1.d.s" "$2.elf"
+}
+gnu_exe() {
+    if [ "$_darwin" = 1 ]; then seed_exe "$1" "$2"; return; fi
+    as -o "$2.o" "$1" && ld -o "$2" "$2.o"
+}
+# timeout SECS[s] cmd...: macOS has no coreutils timeout; the same contract (exit 124 when the time runs out), with the
+# command keeping this shell's stdin
+if ! command -v timeout >/dev/null 2>&1; then
+    timeout() {
+        _to_t=${1%s}; shift
+        "$@" <&0 &
+        _to_p=$!
+        ( sleep "$_to_t" & _to_s=$!; trap 'kill $_to_s 2>/dev/null; exit 0' TERM; wait "$_to_s"; kill -9 "$_to_p" 2>/dev/null && : > "$_amtmp/to.$_to_p" ) &
+        _to_w=$!
+        wait "$_to_p"; _to_rc=$?
+        kill "$_to_w" 2>/dev/null; wait "$_to_w" 2>/dev/null
+        if [ -e "$_amtmp/to.$_to_p" ]; then rm -f "$_amtmp/to.$_to_p"; return 124; fi
+        return $_to_rc
+    }
+fi
 printf '@root %s\n' "$(CDPATH= cd -- ../.. && pwd)" > "$_amtmp/amalgamate.in"
 # the seed heap: every case here allocates past the first collection
 for f in tests/gc/*.lume; do
@@ -146,13 +182,13 @@ fi
 # building these Lume-written programs via the instrumented seed is far too slow/heavy
 # for the runner; they are fully exercised in the normal `make test` on both OSes, and
 # elf.c/asmgen.c stay ASan-covered by the `as/ld` block above.
-if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -z "${LUME0_ASAN:-}" ]; then
+if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     ntmp=$(mktemp -d)
     export LUME_BIN_DIR="$ntmp"
     for prog in nfib ev strtest modtest reclist list calc slicen data_native_backend; do
         case "$prog" in calc) exp=calc_asm;; modtest) exp=modtest_core;; list) exp=list_core_native;; *) exp=${prog}_asm;; esac
         $BIN run ../../compiler/stage1/data_cc.lume ../../compiler/stage1/$prog.src "$ntmp/$prog.s" >/dev/null 2>&1
-        $BIN asm "$ntmp/$prog.s" "$ntmp/$prog" >/dev/null 2>&1
+        seed_exe "$ntmp/$prog.s" "$ntmp/$prog" >/dev/null 2>&1
         if [ -x "$ntmp/$prog" ] && "$ntmp/$prog" 2>/dev/null | diff -u ../../tests/conformance/stage1/$exp.expected - >/dev/null; then ok "no-toolchain data_cc: $prog.src -> lume0 asm -> native (NO as/ld/cc)"; else bad "no-toolchain data_cc: $prog.src -> lume0 asm -> native"; fi
     done
     # block language via the native adapter: block_cc.lume (block_ast ->
@@ -165,48 +201,53 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -z "${LUME0_
             sort) exp=block_sort_native; feat="arrays+negatives";;
             forloop) exp=block_for_native; feat="range desugar + nested";; esac
         $BIN run ../../compiler/stage1/block_cc.lume ../../compiler/stage1/$blk.blk "$ntmp/blk_$blk.s" >/dev/null 2>&1
-        $BIN asm "$ntmp/blk_$blk.s" "$ntmp/blk_$blk" >/dev/null 2>&1
+        seed_exe "$ntmp/blk_$blk.s" "$ntmp/blk_$blk" >/dev/null 2>&1
         if [ -x "$ntmp/blk_$blk" ] && "$ntmp/blk_$blk" 2>/dev/null | diff -u ../../tests/conformance/stage1/$exp.expected - >/dev/null; then ok "no-toolchain: block_cc $blk.blk ($feat) -> native"; else bad "no-toolchain: block_cc $blk.blk ($feat) -> native"; fi
     done
     cat ../../compiler/stage1/decimal.src ../../compiler/stage1/decimal_native.src >"$ntmp/decimal_cat.src"
     $BIN run ../../compiler/stage1/compiler_in_core.lume "$ntmp/decimal_cat.src" >"$ntmp/decimal_interp.out" 2>"$ntmp/decimal_interp.err"
     $BIN run ../../compiler/stage1/data_cc.lume "$ntmp/decimal_cat.src" "$ntmp/decimal.s" >"$ntmp/decimal_codegen.out" 2>"$ntmp/decimal_codegen.err"
-    $BIN asm "$ntmp/decimal.s" "$ntmp/decimal" >"$ntmp/decimal_asm.out" 2>"$ntmp/decimal_asm.err"
+    seed_exe "$ntmp/decimal.s" "$ntmp/decimal" >"$ntmp/decimal_asm.out" 2>"$ntmp/decimal_asm.err"
     if [ -x "$ntmp/decimal" ] && "$ntmp/decimal" >"$ntmp/decimal_native.out" 2>"$ntmp/decimal_native.err" && diff -u ../../tests/conformance/stage1/decimal_native.expected "$ntmp/decimal_interp.out" >/dev/null && diff -u ../../tests/conformance/stage1/decimal_native.expected "$ntmp/decimal_native.out" >/dev/null; then ok "phase-2 D1: exact decimal literals + scale-aware arithmetic agree in interpreter and native"; else bad "phase-2 D1: exact decimal literals + scale-aware arithmetic"; diff -u ../../tests/conformance/stage1/decimal_native.expected "$ntmp/decimal_interp.out" || true; diff -u ../../tests/conformance/stage1/decimal_native.expected "$ntmp/decimal_native.out" || true; cat "$ntmp/decimal_interp.err" "$ntmp/decimal_codegen.err" "$ntmp/decimal_asm.err" "$ntmp/decimal_native.err"; fi
     cat ../../compiler/stage1/table.src ../../compiler/stage1/decimal.src ../../compiler/stage1/table_test.src >"$ntmp/table_cat.src"
     $BIN run ../../compiler/stage1/compiler_in_core.lume "$ntmp/table_cat.src" >"$ntmp/table_interp.out" 2>"$ntmp/table_interp.err"
     $BIN run ../../compiler/stage1/data_asm_cc.lume "$ntmp/table_cat.src" "$ntmp/table.s" >"$ntmp/table_codegen.out" 2>"$ntmp/table_codegen.err"
-    if as -o "$ntmp/table.o" "$ntmp/table.s" 2>/dev/null && ld -o "$ntmp/table" "$ntmp/table.o" 2>/dev/null && "$ntmp/table" >"$ntmp/table_native.out" 2>"$ntmp/table_native.err" && diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_interp.out" >/dev/null && diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_native.out" >/dev/null; then ok "phase-2 D2: typed CSV table parsing agrees in interpreter and native"; else bad "phase-2 D2: typed CSV table parsing"; diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_interp.out" || true; diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_native.out" || true; cat "$ntmp/table_interp.err" "$ntmp/table_codegen.err" "$ntmp/table_native.err"; fi
+    if gnu_exe "$ntmp/table.s" "$ntmp/table" 2>/dev/null && "$ntmp/table" >"$ntmp/table_native.out" 2>"$ntmp/table_native.err" && diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_interp.out" >/dev/null && diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_native.out" >/dev/null; then ok "phase-2 D2: typed CSV table parsing agrees in interpreter and native"; else bad "phase-2 D2: typed CSV table parsing"; diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_interp.out" || true; diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_native.out" || true; cat "$ntmp/table_interp.err" "$ntmp/table_codegen.err" "$ntmp/table_native.err"; fi
     cat ../../compiler/stage1/table.src ../../compiler/stage1/decimal.src ../../compiler/stage1/query.src ../../compiler/stage1/query_test.src >"$ntmp/query_cat.src"
     $BIN run ../../compiler/stage1/compiler_in_core.lume "$ntmp/query_cat.src" >"$ntmp/query_interp.out" 2>"$ntmp/query_interp.err"
     $BIN run ../../compiler/stage1/data_asm_cc.lume "$ntmp/query_cat.src" "$ntmp/query.s" >"$ntmp/query_codegen.out" 2>"$ntmp/query_codegen.err"
-    if as -o "$ntmp/query.o" "$ntmp/query.s" 2>/dev/null && ld -o "$ntmp/query" "$ntmp/query.o" 2>/dev/null && "$ntmp/query" >"$ntmp/query_native.out" 2>"$ntmp/query_native.err" && diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_interp.out" >/dev/null && diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_native.out" >/dev/null; then ok "phase-2 D3: where/order/join/group queries agree in interpreter and native"; else bad "phase-2 D3: where/order/join/group queries"; diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_interp.out" || true; diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_native.out" || true; cat "$ntmp/query_interp.err" "$ntmp/query_codegen.err" "$ntmp/query_native.err"; fi
-    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_rpn.src "$ntmp/sh_rpn.s" >/dev/null 2>&1; $BIN asm "$ntmp/sh_rpn.s" "$ntmp/sh_rpn" >/dev/null 2>&1; if [ -x "$ntmp/sh_rpn" ] && "$ntmp/sh_rpn" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_rpn_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_rpn.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_rpn.src -> lume0 asm -> native"; fi
-    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_tree.src "$ntmp/sh_tree.s" >/dev/null 2>&1; $BIN asm "$ntmp/sh_tree.s" "$ntmp/sh_tree" >/dev/null 2>&1; if [ -x "$ntmp/sh_tree" ] && "$ntmp/sh_tree" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_tree_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_tree.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_tree.src -> lume0 asm -> native"; fi
-    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_stackvm.src "$ntmp/sh_stackvm.s" >/dev/null 2>&1; $BIN asm "$ntmp/sh_stackvm.s" "$ntmp/sh_stackvm" >/dev/null 2>&1; if [ -x "$ntmp/sh_stackvm" ] && "$ntmp/sh_stackvm" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_stackvm_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_stackvm.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_stackvm.src -> lume0 asm -> native"; fi
-    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_lists.src "$ntmp/sh_lists.s" >/dev/null 2>&1; $BIN asm "$ntmp/sh_lists.s" "$ntmp/sh_lists" >/dev/null 2>&1; if [ -x "$ntmp/sh_lists" ] && "$ntmp/sh_lists" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_lists_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_lists.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_lists.src -> lume0 asm -> native"; fi
-    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_str.src "$ntmp/sh_str.s" >/dev/null 2>&1; $BIN asm "$ntmp/sh_str.s" "$ntmp/sh_str" >/dev/null 2>&1; if [ -x "$ntmp/sh_str" ] && "$ntmp/sh_str" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_str_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_str.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_str.src -> lume0 asm -> native"; fi
-    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_bignum.src "$ntmp/sh_bignum.s" >/dev/null 2>&1; $BIN asm "$ntmp/sh_bignum.s" "$ntmp/sh_bignum" >/dev/null 2>&1; if [ -x "$ntmp/sh_bignum" ] && "$ntmp/sh_bignum" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_bignum_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_bignum.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_bignum.src -> lume0 asm -> native"; fi
+    if gnu_exe "$ntmp/query.s" "$ntmp/query" 2>/dev/null && "$ntmp/query" >"$ntmp/query_native.out" 2>"$ntmp/query_native.err" && diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_interp.out" >/dev/null && diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_native.out" >/dev/null; then ok "phase-2 D3: where/order/join/group queries agree in interpreter and native"; else bad "phase-2 D3: where/order/join/group queries"; diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_interp.out" || true; diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_native.out" || true; cat "$ntmp/query_interp.err" "$ntmp/query_codegen.err" "$ntmp/query_native.err"; fi
+    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_rpn.src "$ntmp/sh_rpn.s" >/dev/null 2>&1; seed_exe "$ntmp/sh_rpn.s" "$ntmp/sh_rpn" >/dev/null 2>&1; if [ -x "$ntmp/sh_rpn" ] && "$ntmp/sh_rpn" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_rpn_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_rpn.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_rpn.src -> lume0 asm -> native"; fi
+    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_tree.src "$ntmp/sh_tree.s" >/dev/null 2>&1; seed_exe "$ntmp/sh_tree.s" "$ntmp/sh_tree" >/dev/null 2>&1; if [ -x "$ntmp/sh_tree" ] && "$ntmp/sh_tree" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_tree_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_tree.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_tree.src -> lume0 asm -> native"; fi
+    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_stackvm.src "$ntmp/sh_stackvm.s" >/dev/null 2>&1; seed_exe "$ntmp/sh_stackvm.s" "$ntmp/sh_stackvm" >/dev/null 2>&1; if [ -x "$ntmp/sh_stackvm" ] && "$ntmp/sh_stackvm" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_stackvm_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_stackvm.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_stackvm.src -> lume0 asm -> native"; fi
+    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_lists.src "$ntmp/sh_lists.s" >/dev/null 2>&1; seed_exe "$ntmp/sh_lists.s" "$ntmp/sh_lists" >/dev/null 2>&1; if [ -x "$ntmp/sh_lists" ] && "$ntmp/sh_lists" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_lists_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_lists.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_lists.src -> lume0 asm -> native"; fi
+    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_str.src "$ntmp/sh_str.s" >/dev/null 2>&1; seed_exe "$ntmp/sh_str.s" "$ntmp/sh_str" >/dev/null 2>&1; if [ -x "$ntmp/sh_str" ] && "$ntmp/sh_str" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_str_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_str.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_str.src -> lume0 asm -> native"; fi
+    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_bignum.src "$ntmp/sh_bignum.s" >/dev/null 2>&1; seed_exe "$ntmp/sh_bignum.s" "$ntmp/sh_bignum" >/dev/null 2>&1; if [ -x "$ntmp/sh_bignum" ] && "$ntmp/sh_bignum" 2>/dev/null | diff -u ../../tests/conformance/stage1/sh_bignum_asm.expected - >/dev/null; then ok "no-toolchain stress: sh_bignum.src -> lume0 asm -> native"; else bad "no-toolchain stress: sh_bignum.src -> lume0 asm -> native"; fi
     for prog in sh_args sh_show sh_heap; do
-        $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/$prog.src "$ntmp/$prog.s" >/dev/null 2>&1; $BIN asm "$ntmp/$prog.s" "$ntmp/$prog" >/dev/null 2>&1
+        $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/$prog.src "$ntmp/$prog.s" >/dev/null 2>&1; seed_exe "$ntmp/$prog.s" "$ntmp/$prog" >/dev/null 2>&1
         if [ -x "$ntmp/$prog" ] && "$ntmp/$prog" 2>/dev/null | diff -u ../../tests/conformance/stage1/${prog}_asm.expected - >/dev/null; then ok "no-toolchain gap: $prog.src (7+ params / print list+record+ctor / heap grows past 64MB) -> native"; else bad "no-toolchain gap: $prog.src -> native"; fi
     done
     # heap exhaustion: under a 200MB address-space cap the native binary must stop with a clear message and exit 12 (never segfault)
-    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_oom.src "$ntmp/sh_oom.s" >/dev/null 2>&1; $BIN asm "$ntmp/sh_oom.s" "$ntmp/sh_oom" >/dev/null 2>&1
-    (ulimit -v 200000; "$ntmp/sh_oom" >"$ntmp/oom.out" 2>"$ntmp/oom.err"; echo $? >"$ntmp/oom.code")
-    if [ "$(cat "$ntmp/oom.code" 2>/dev/null)" = "12" ] && diff -u ../../tests/conformance/stage1/sh_oom_asm.expected "$ntmp/oom.out" >/dev/null && grep -q "out of memory" "$ntmp/oom.err"; then ok "no-toolchain: heap exhaustion -> clear error + exit 12 (no segfault)"; else bad "no-toolchain: heap exhaustion -> clear error + exit 12"; fi
+    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/sh_oom.src "$ntmp/sh_oom.s" >/dev/null 2>&1; seed_exe "$ntmp/sh_oom.s" "$ntmp/sh_oom" >/dev/null 2>&1
+    # macOS: XNU refuses an address-space limit (setrlimit RLIMIT_AS), so the cap there is the runtime's own LUME_HEAP_CAP
+    if [ "$_darwin" = 1 ]; then
+        (LUME_HEAP_CAP=200M "$ntmp/sh_oom" >"$ntmp/oom.out" 2>"$ntmp/oom.err"; echo $? >"$ntmp/oom.code")
+    else
+        (ulimit -v 200000; "$ntmp/sh_oom" >"$ntmp/oom.out" 2>"$ntmp/oom.err"; echo $? >"$ntmp/oom.code")
+    fi
+    if [ "$(cat "$ntmp/oom.code" 2>/dev/null)" = "12" ] && diff -u ../../tests/conformance/stage1/sh_oom_asm.expected "$ntmp/oom.out" >/dev/null && grep -Eq "out of memory|heap cap exceeded" "$ntmp/oom.err"; then ok "no-toolchain: heap exhaustion -> clear error + exit 12 (no segfault)"; else bad "no-toolchain: heap exhaustion -> clear error + exit 12"; fi
     $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/bigints.src "$ntmp/bi.s" >/dev/null 2>&1
-    if $BIN asm "$ntmp/bi.s" "$ntmp/bi" >/dev/null 2>&1 && "$ntmp/bi" 2>/dev/null | diff -u ../../tests/conformance/stage1/bigints_asm.expected - >/dev/null; then ok "no-toolchain: 64-bit integer literals (movabs) -> native"; else bad "no-toolchain: 64-bit integer literals"; fi
+    if seed_exe "$ntmp/bi.s" "$ntmp/bi" >/dev/null 2>&1 && "$ntmp/bi" 2>/dev/null | diff -u ../../tests/conformance/stage1/bigints_asm.expected - >/dev/null; then ok "no-toolchain: 64-bit integer literals (movabs) -> native"; else bad "no-toolchain: 64-bit integer literals"; fi
     $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/esc_native.src "$ntmp/en.s" >/dev/null 2>&1
-    if $BIN asm "$ntmp/en.s" "$ntmp/en" >/dev/null 2>&1 && "$ntmp/en" 2>/dev/null | diff -u ../../tests/conformance/stage1/esc_native_asm.expected - >/dev/null; then ok "no-toolchain: string escapes (\\n \\t \\\" \\\\) -> native"; else bad "no-toolchain: string escapes -> native"; fi
+    if seed_exe "$ntmp/en.s" "$ntmp/en" >/dev/null 2>&1 && "$ntmp/en" 2>/dev/null | diff -u ../../tests/conformance/stage1/esc_native_asm.expected - >/dev/null; then ok "no-toolchain: string escapes (\\n \\t \\\" \\\\) -> native"; else bad "no-toolchain: string escapes -> native"; fi
     # top-level `let` -> globals (visible to fns and prints, shadowed by params / let-in / pattern binds); native must equal the pinned expected AND the interpreter
     $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/toplevel_let.src "$ntmp/tl.s" >/dev/null 2>&1
-    if $BIN asm "$ntmp/tl.s" "$ntmp/tl" >/dev/null 2>&1 && "$ntmp/tl" 2>/dev/null | diff -u ../../tests/conformance/stage1/toplevel_let_asm.expected - >/dev/null; then ok "no-toolchain: top-level let (globals) -> native"; else bad "no-toolchain: top-level let (globals) -> native"; fi
+    if seed_exe "$ntmp/tl.s" "$ntmp/tl" >/dev/null 2>&1 && "$ntmp/tl" 2>/dev/null | diff -u ../../tests/conformance/stage1/toplevel_let_asm.expected - >/dev/null; then ok "no-toolchain: top-level let (globals) -> native"; else bad "no-toolchain: top-level let (globals) -> native"; fi
     if $BIN run ../../compiler/stage1/compiler_in_core.lume ../../compiler/stage1/toplevel_let.src 2>/dev/null | diff -u ../../tests/conformance/stage1/toplevel_let_asm.expected - >/dev/null; then ok "interpreter: top-level let (globals) == native expected"; else bad "interpreter: top-level let (globals) == native expected"; fi
     # read(): one line of stdin. native is fed via a PIPE and via a file; the interpreter (lume0 has no stdin builtin; it reads /dev/stdin) only supports a redirected file and the first line
     printf 'hello\nworld\n' >"$ntmp/in1.txt"
     $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/read_line.src "$ntmp/rl.s" >/dev/null 2>&1
-    if $BIN asm "$ntmp/rl.s" "$ntmp/rl" >/dev/null 2>&1 && cat "$ntmp/in1.txt" | "$ntmp/rl" 2>/dev/null | diff -u ../../tests/conformance/stage1/read_line_asm.expected - >/dev/null && "$ntmp/rl" <"$ntmp/in1.txt" 2>/dev/null | diff -u ../../tests/conformance/stage1/read_line_asm.expected - >/dev/null; then ok "no-toolchain: read() one line of stdin (pipe + file) -> native"; else bad "no-toolchain: read() one line of stdin -> native"; fi
+    if seed_exe "$ntmp/rl.s" "$ntmp/rl" >/dev/null 2>&1 && cat "$ntmp/in1.txt" | "$ntmp/rl" 2>/dev/null | diff -u ../../tests/conformance/stage1/read_line_asm.expected - >/dev/null && "$ntmp/rl" <"$ntmp/in1.txt" 2>/dev/null | diff -u ../../tests/conformance/stage1/read_line_asm.expected - >/dev/null; then ok "no-toolchain: read() one line of stdin (pipe + file) -> native"; else bad "no-toolchain: read() one line of stdin -> native"; fi
     if $BIN run ../../compiler/stage1/compiler_in_core.lume ../../compiler/stage1/read_line.src <"$ntmp/in1.txt" 2>/dev/null | diff -u ../../tests/conformance/stage1/read_line_asm.expected - >/dev/null; then ok "interpreter: read() == native expected (same stdin)"; else bad "interpreter: read() == native expected"; fi
     # EOF without trailing newline, empty stdin, and an empty first line: native must equal the interpreter on each
     for inp in 'no newline' '' '\nafter' 'a\r\nb'; do
@@ -217,33 +258,33 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -z "${LUME0_
     done
     # several read() calls consume successive lines (native only: pinned by hand, the interpreter cannot keep a stdin cursor)
     $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/read_lines.src "$ntmp/rls.s" >/dev/null 2>&1
-    if $BIN asm "$ntmp/rls.s" "$ntmp/rls" >/dev/null 2>&1 && printf 'one\ntwo\nthree\nfour' | "$ntmp/rls" 2>/dev/null | diff -u ../../tests/conformance/stage1/read_lines_asm.expected - >/dev/null; then ok "no-toolchain: successive read() calls -> native (pinned)"; else bad "no-toolchain: successive read() calls -> native"; fi
+    if seed_exe "$ntmp/rls.s" "$ntmp/rls" >/dev/null 2>&1 && printf 'one\ntwo\nthree\nfour' | "$ntmp/rls" 2>/dev/null | diff -u ../../tests/conformance/stage1/read_lines_asm.expected - >/dev/null; then ok "no-toolchain: successive read() calls -> native (pinned)"; else bad "no-toolchain: successive read() calls -> native"; fi
     $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/lclex.src "$ntmp/lx.s" >/dev/null 2>&1
-    if $BIN asm "$ntmp/lx.s" "$ntmp/lx" >/dev/null 2>&1 && "$ntmp/lx" 2>/dev/null | diff -u ../../tests/conformance/stage1/lclex_asm.expected - >/dev/null; then ok "self-host R4: core lexer (written in Lume-Core) -> native"; else bad "self-host R4: core lexer -> native"; fi
+    if seed_exe "$ntmp/lx.s" "$ntmp/lx" >/dev/null 2>&1 && "$ntmp/lx" 2>/dev/null | diff -u ../../tests/conformance/stage1/lclex_asm.expected - >/dev/null; then ok "self-host R4: core lexer (written in Lume-Core) -> native"; else bad "self-host R4: core lexer -> native"; fi
     $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/lcparse.src "$ntmp/pp.s" >/dev/null 2>&1
-    if $BIN asm "$ntmp/pp.s" "$ntmp/pp" >/dev/null 2>&1 && "$ntmp/pp" 2>/dev/null | diff -u ../../tests/conformance/stage1/lcparse_asm.expected - >/dev/null; then ok "self-host R5: core expression parser (in Lume-Core) -> native"; else bad "self-host R5: core expression parser -> native"; fi
+    if seed_exe "$ntmp/pp.s" "$ntmp/pp" >/dev/null 2>&1 && "$ntmp/pp" 2>/dev/null | diff -u ../../tests/conformance/stage1/lcparse_asm.expected - >/dev/null; then ok "self-host R5: core expression parser (in Lume-Core) -> native"; else bad "self-host R5: core expression parser -> native"; fi
     $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/lumec.src "$ntmp/lc.s" >/dev/null 2>&1
     # lumec reads the source from stdin: compile it once, then use it as a real compiler on several programs
     c6=1
     for pr in nfib:nfib_asm ev:ev_asm strtest:strtest_asm modtest:modtest_core bigints:bigints_asm; do
-        if ! ( $BIN asm "$ntmp/lc.s" "$ntmp/lc" >/dev/null 2>&1 && cat "../../compiler/stage1/${pr%%:*}.src" | "$ntmp/lc" >"$ntmp/lcout.s" 2>/dev/null && $BIN asm "$ntmp/lcout.s" "$ntmp/lcout" >/dev/null 2>&1 && "$ntmp/lcout" 2>/dev/null | diff -u "../../tests/conformance/stage1/${pr##*:}.expected" - >/dev/null ); then c6=0; echo "  R6c mismatch: ${pr%%:*}"; fi
+        if ! ( seed_exe "$ntmp/lc.s" "$ntmp/lc" >/dev/null 2>&1 && cat "../../compiler/stage1/${pr%%:*}.src" | "$ntmp/lc" >"$ntmp/lcout.s" 2>/dev/null && seed_exe "$ntmp/lcout.s" "$ntmp/lcout" >/dev/null 2>&1 && "$ntmp/lcout" 2>/dev/null | diff -u "../../tests/conformance/stage1/${pr##*:}.expected" - >/dev/null ); then c6=0; echo "  R6c mismatch: ${pr%%:*}"; fi
     done
     if [ "$c6" = 1 ]; then ok "self-host R6c: lumec (native) reads stdin, compiles {nfib,ev,strtest,modtest,bigints} to native, no C"; else bad "self-host R6c: lumec (native) reads stdin, compiles {nfib,ev,strtest,modtest,bigints} to native, no C"; fi
     cat ../../compiler/stage1/decimal.src ../../compiler/stage1/decimal_lumec.src >"$ntmp/decimal_lumec.src"
-    if "$ntmp/lc" <"$ntmp/decimal_lumec.src" >"$ntmp/decimal_lumec.s" 2>/dev/null && $BIN asm "$ntmp/decimal_lumec.s" "$ntmp/decimal_lumec" >/dev/null 2>&1 && [ -x "$ntmp/decimal_lumec" ] && "$ntmp/decimal_lumec" 2>/dev/null | diff -u ../../tests/conformance/stage1/decimal_lumec.expected - >/dev/null; then ok "phase-2 D1: lumec parses decimal literals and runs the exact decimal API natively"; else bad "phase-2 D1: lumec decimal literal/API pipeline"; fi
+    if "$ntmp/lc" <"$ntmp/decimal_lumec.src" >"$ntmp/decimal_lumec.s" 2>/dev/null && seed_exe "$ntmp/decimal_lumec.s" "$ntmp/decimal_lumec" >/dev/null 2>&1 && [ -x "$ntmp/decimal_lumec" ] && "$ntmp/decimal_lumec" 2>/dev/null | diff -u ../../tests/conformance/stage1/decimal_lumec.expected - >/dev/null; then ok "phase-2 D1: lumec parses decimal literals and runs the exact decimal API natively"; else bad "phase-2 D1: lumec decimal literal/API pipeline"; fi
     # escape decoding: lumec (native) must decode string-literal escapes exactly like the oracle (data_asm_cc)
     printf 'fn f() = "a\\nb"\nprint f()' >"$ntmp/esc.src"
     $BIN run ../../compiler/stage1/data_asm_cc.lume "$ntmp/esc.src" "$ntmp/esc_o.s" >/dev/null 2>&1
-    if $BIN asm "$ntmp/esc_o.s" "$ntmp/esc_o" >/dev/null 2>&1 && "$ntmp/lc" <"$ntmp/esc.src" >"$ntmp/esc_l.s" 2>/dev/null && $BIN asm "$ntmp/esc_l.s" "$ntmp/esc_l" >/dev/null 2>&1 && "$ntmp/esc_o" >"$ntmp/esc_o.out" 2>/dev/null && "$ntmp/esc_l" >"$ntmp/esc_l.out" 2>/dev/null && [ -s "$ntmp/esc_o.out" ] && cmp -s "$ntmp/esc_o.out" "$ntmp/esc_l.out"; then ok "self-host: lumec decodes string escapes like the oracle"; else bad "self-host: lumec decodes string escapes like the oracle"; fi
+    if seed_exe "$ntmp/esc_o.s" "$ntmp/esc_o" >/dev/null 2>&1 && "$ntmp/lc" <"$ntmp/esc.src" >"$ntmp/esc_l.s" 2>/dev/null && seed_exe "$ntmp/esc_l.s" "$ntmp/esc_l" >/dev/null 2>&1 && "$ntmp/esc_o" >"$ntmp/esc_o.out" 2>/dev/null && "$ntmp/esc_l" >"$ntmp/esc_l.out" 2>/dev/null && [ -s "$ntmp/esc_o.out" ] && cmp -s "$ntmp/esc_o.out" "$ntmp/esc_l.out"; then ok "self-host: lumec decodes string escapes like the oracle"; else bad "self-host: lumec decodes string escapes like the oracle"; fi
     # lexer skips `##` comments (whole-line, trailing, at EOF without newline) and readall keeps blank lines: output must equal the comment-free source
     printf 'fn f(x) = x + 1\nprint f(41)\n' >"$ntmp/cm_a.src"
     printf '## header\n\nfn f(x) = x + 1 ## trailing\n\n\n  ## indented\nprint f(41) ## last' >"$ntmp/cm_b.src"
     if "$ntmp/lc" <"$ntmp/cm_a.src" >"$ntmp/cm_a.s" 2>/dev/null && "$ntmp/lc" <"$ntmp/cm_b.src" >"$ntmp/cm_b.s" 2>/dev/null && [ -s "$ntmp/cm_a.s" ] && cmp -s "$ntmp/cm_a.s" "$ntmp/cm_b.s"; then ok "self-host: lumec lexer skips ## comments and reads blank lines (readall)"; else bad "self-host: lumec lexer skips ## comments and reads blank lines (readall)"; fi
     # fixpoint (verbatim): lumec compiles its own unmodified source (comments and blank lines included) to gen1; the resulting lumec2 must reproduce gen1 bit-for-bit
     cp ../../compiler/stage1/lumec.src "$ntmp/fx.src"
-    if "$ntmp/lc" <"$ntmp/fx.src" >"$ntmp/gen1.s" 2>/dev/null && $BIN asm "$ntmp/gen1.s" "$ntmp/lc2" >/dev/null 2>&1 && "$ntmp/lc2" <"$ntmp/fx.src" >"$ntmp/gen2.s" 2>/dev/null && [ -s "$ntmp/gen1.s" ] && cmp -s "$ntmp/gen1.s" "$ntmp/gen2.s"; then ok "self-host fixpoint (verbatim): lumec -> lumec2 recompiles its own source bit-identically"; else bad "self-host fixpoint (verbatim): lumec -> lumec2 recompiles its own source bit-identically"; fi
+    if "$ntmp/lc" <"$ntmp/fx.src" >"$ntmp/gen1.s" 2>/dev/null && seed_exe "$ntmp/gen1.s" "$ntmp/lc2" >/dev/null 2>&1 && "$ntmp/lc2" <"$ntmp/fx.src" >"$ntmp/gen2.s" 2>/dev/null && [ -s "$ntmp/gen1.s" ] && cmp -s "$ntmp/gen1.s" "$ntmp/gen2.s"; then ok "self-host fixpoint (verbatim): lumec -> lumec2 recompiles its own source bit-identically"; else bad "self-host fixpoint (verbatim): lumec -> lumec2 recompiles its own source bit-identically"; fi
     # self-host asm: lasm (an x86-64 assembler + ELF64 writer written in Lume-Core) reads a .s on stdin and emits a runnable ELF to stdout -- no C, no as/ld. lumec compiles lasm to native; lasm then assembles the .s lumec emits for nfib, and the resulting ELF must print the expected output.
-    if "$ntmp/lc" <../../compiler/stage1/lasm.src >"$ntmp/lasm.s" 2>/dev/null && $BIN asm "$ntmp/lasm.s" "$ntmp/lasm" >/dev/null 2>&1 && "$ntmp/lc" <../../compiler/stage1/nfib.src >"$ntmp/nfib_for_lasm.s" 2>/dev/null && "$ntmp/lasm" <"$ntmp/nfib_for_lasm.s" >"$ntmp/nfib_lasm.elf" 2>/dev/null && chmod +x "$ntmp/nfib_lasm.elf" && "$ntmp/nfib_lasm.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/nfib_asm.expected - >/dev/null; then ok "self-host asm: lasm (Lume assembler) assembles nfib to a running ELF"; else bad "self-host asm: lasm (Lume assembler) assembles nfib to a running ELF"; fi
+    if "$ntmp/lc" <../../compiler/stage1/lasm.src >"$ntmp/lasm.s" 2>/dev/null && seed_exe "$ntmp/lasm.s" "$ntmp/lasm" >/dev/null 2>&1 && "$ntmp/lc" <../../compiler/stage1/nfib.src >"$ntmp/nfib_for_lasm.s" 2>/dev/null && "$ntmp/lasm" <"$ntmp/nfib_for_lasm.s" >"$ntmp/nfib_lasm.elf" 2>/dev/null && chmod +x "$ntmp/nfib_lasm.elf" && "$ntmp/nfib_lasm.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/nfib_asm.expected - >/dev/null; then ok "self-host asm: lasm (Lume assembler) assembles nfib to a running ELF"; else bad "self-host asm: lasm (Lume assembler) assembles nfib to a running ELF"; fi
     # movabs: lumec emits `movq $imm, %reg` with imm64 literals (bigints.src); lasm must encode those as REX.W B8+r imm64 (10 bytes) like the oracle, not truncate them to imm32.
     if "$ntmp/lc" <../../compiler/stage1/bigints.src >"$ntmp/bi_for_lasm.s" 2>/dev/null && "$ntmp/lasm" <"$ntmp/bi_for_lasm.s" >"$ntmp/bi_lasm.elf" 2>/dev/null && chmod +x "$ntmp/bi_lasm.elf" && "$ntmp/bi_lasm.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/bigints_asm.expected - >/dev/null; then ok "self-host asm: lasm assembles bigints (movabs/imm64) to a running ELF"; else bad "self-host asm: lasm assembles bigints (movabs/imm64) to a running ELF"; fi
     # byte-PERFECT: lasm no longer appends a trailing newline, so its ELF must equal the lume0 asm
@@ -251,13 +292,13 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -z "${LUME0_
     # whole compiler (lumec's own ~300KB asm); each ELF is then run to confirm it still behaves.
     bp=1
     for pr in nfib:nfib_asm bigints:bigints_asm; do
-        "$ntmp/lc" <"../../compiler/stage1/${pr%%:*}.src" >"$ntmp/bp.s" 2>/dev/null
-        "$ntmp/lasm" <"$ntmp/bp.s" >"$ntmp/bp_l.elf" 2>/dev/null; chmod +x "$ntmp/bp_l.elf"
+        "$ntmp/lc" $ELF_LC <"../../compiler/stage1/${pr%%:*}.src" >"$ntmp/bp.s" 2>/dev/null
+        "$ntmp/lasm" $ELF_LA <"$ntmp/bp.s" >"$ntmp/bp_l.elf" 2>/dev/null; chmod +x "$ntmp/bp_l.elf"; if [ "$_darwin" = 1 ]; then "$ntmp/lc" <"../../compiler/stage1/${pr%%:*}.src" 2>/dev/null | "$ntmp/lasm" >"$ntmp/bp_run" 2>/dev/null; else cp "$ntmp/bp_l.elf" "$ntmp/bp_run"; fi; chmod +x "$ntmp/bp_run"
         $BIN asm "$ntmp/bp.s" "$ntmp/bp_o.elf" >/dev/null 2>&1
-        if ! ( [ -s "$ntmp/bp_o.elf" ] && cmp -s "$ntmp/bp_l.elf" "$ntmp/bp_o.elf" && "$ntmp/bp_l.elf" 2>/dev/null | diff -u "../../tests/conformance/stage1/${pr##*:}.expected" - >/dev/null ); then bp=0; echo "  byte-perfect mismatch: ${pr%%:*}"; fi
+        if ! ( [ -s "$ntmp/bp_o.elf" ] && cmp -s "$ntmp/bp_l.elf" "$ntmp/bp_o.elf" && "$ntmp/bp_run" 2>/dev/null | diff -u "../../tests/conformance/stage1/${pr##*:}.expected" - >/dev/null ); then bp=0; echo "  byte-perfect mismatch: ${pr%%:*}"; fi
     done
-    "$ntmp/lc" <../../compiler/stage1/lumec.src >"$ntmp/bp_c.s" 2>/dev/null
-    "$ntmp/lasm" <"$ntmp/bp_c.s" >"$ntmp/bp_c_l.elf" 2>/dev/null
+    "$ntmp/lc" $ELF_LC <../../compiler/stage1/lumec.src >"$ntmp/bp_c.s" 2>/dev/null
+    "$ntmp/lasm" $ELF_LA <"$ntmp/bp_c.s" >"$ntmp/bp_c_l.elf" 2>/dev/null
     $BIN asm "$ntmp/bp_c.s" "$ntmp/bp_c_o.elf" >/dev/null 2>&1
     if ! ( [ -s "$ntmp/bp_c_o.elf" ] && cmp -s "$ntmp/bp_c_l.elf" "$ntmp/bp_c_o.elf" ); then bp=0; echo "  byte-perfect mismatch: whole compiler"; fi
     if [ "$bp" = 1 ]; then ok "self-host asm: lasm ELF == lume0 asm oracle byte-for-byte (nfib, bigints, whole compiler; 0 diff)"; else bad "self-host asm: lasm ELF == lume0 asm oracle byte-for-byte (0 diff)"; fi
@@ -266,7 +307,7 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -z "${LUME0_
     # and the oracle and print "Hi!" -- proving the statements run for effect and are never dropped.
     te_exp=../../tests/conformance/stage1/toplevel_expr_asm.expected
     "$ntmp/lc" <../../compiler/stage1/toplevel_expr.src >"$ntmp/te_l.s" 2>/dev/null; "$ntmp/lasm" <"$ntmp/te_l.s" >"$ntmp/te_l.elf" 2>/dev/null; chmod +x "$ntmp/te_l.elf"
-    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/toplevel_expr.src "$ntmp/te_o.s" >/dev/null 2>&1; $BIN asm "$ntmp/te_o.s" "$ntmp/te_o.elf" >/dev/null 2>&1; chmod +x "$ntmp/te_o.elf"
+    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/toplevel_expr.src "$ntmp/te_o.s" >/dev/null 2>&1; seed_exe "$ntmp/te_o.s" "$ntmp/te_o.elf" >/dev/null 2>&1; chmod +x "$ntmp/te_o.elf"
     if [ -x "$ntmp/te_l.elf" ] && "$ntmp/te_l.elf" 2>/dev/null | diff -u "$te_exp" - >/dev/null && [ -x "$ntmp/te_o.elf" ] && "$ntmp/te_o.elf" 2>/dev/null | diff -u "$te_exp" - >/dev/null; then ok "top-level expression statement (emit/flush, value discarded): lumec and data_asmgen oracle both -> native 'Hi!'"; else bad "top-level expression statement (emit/flush): lumec and oracle -> native"; fi
     # zero-C loop: after the one-time bootstrap (lasm built via lume0 asm above), the whole pipeline needs NO lume0 asm.
     # lumec compiles its own source to gen.s; LASM (not lume0 asm) assembles gen.s into a working lumecB ELF; lumecB
@@ -299,7 +340,7 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -z "${LUME0_
     "$ntmp/ct2.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/comptime2_asm.expected - >/dev/null || ct2_ok=0
     # PROOF of compile-time folding: each comptime call becomes a `movq $N` immediate in the program-entry (main)
     # section -- there is NO `call fib`/`call fact` after `_start:` (fib/fact are still emitted as callable fns).
-    awk '/^_start:/{p=1} p{print}' "$ntmp/ct2.s" >"$ntmp/ct2_main.s"
+    awk '/^(_start|__darwin_lume_start):/{if(p)exit; p=1} p{print}' "$ntmp/ct2.s" >"$ntmp/ct2_main.s"
     grep -q 'movq \$111, %rax' "$ntmp/ct2_main.s" || ct2_ok=0
     grep -q 'movq \$241, %rax' "$ntmp/ct2_main.s" || ct2_ok=0
     grep -q 'call fib' "$ntmp/ct2_main.s" && ct2_ok=0
@@ -537,7 +578,10 @@ DEPMAIN
     # lume verify: a good file passes every step with each step's time in its line, a refuted contract fails at its
     # step, a file without contracts passes (nothing to certify), and the second run comes from the cache
     vw=$(mktemp -d)
-    printf 'fn sq(x: int) -> int = x * x\nfn test_sq() = sq(3) == 9\n' > "$vw/good.src"
+    # good.src carries the unique temp dir as a comment so its content never matches a verify-cache entry left by an
+    # earlier battery run on this machine: v1 is then deterministically a cold run (no "(cached)" suffix) and v2,
+    # re-verifying the identical file, is served from the cache.
+    printf '# %s\nfn sq(x: int) -> int = x * x\nfn test_sq() = sq(3) == 9\n' "$vw" > "$vw/good.src"
     printf 'fn bad(x: int) -> int ensures result > x = x\nfn test_bad() = bad(1) == 1\n' > "$vw/bad.src"
     (cd "$vw" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" verify good.src bad.src > v1.out 2>&1); (cd "$vw" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" verify good.src > v2.out 2>&1)
     if grep -q "^ok   good.src  (check [0-9]*\.[0-9]* s, test [0-9.]* s, prove [0-9.]* s, fmt [0-9.]* s, certify [0-9.]* s)$" "$vw/v1.out" && grep -q "^FAIL bad.src: check (exit" "$vw/v1.out" && grep -q "2 files: 1 passed" "$vw/v1.out" && grep -q "^ok   good.src  (check.*(cached)$" "$vw/v2.out"; then ok "lume verify: per-step times in each line, a failing step reported, a contract-free file passes, the cache answers the second run"; else bad "lume verify report"; cat "$vw/v1.out" "$vw/v2.out" | tail -n 8; fi
@@ -733,7 +777,7 @@ DEPMAIN
     LUME_BIN_DIR="$ntmp" ../../lume pkg verify "$ntmp/pkgdemo" >/dev/null 2>&1 || pkg_ok=0
     printf '\n## tampered\n' >>"$ntmp/pkgdemo/main.src"
     LUME_BIN_DIR="$ntmp" ../../lume pkg verify "$ntmp/pkgdemo" >/dev/null 2>&1 && pkg_ok=0
-    sed -i 's/allow = \["io"\]/allow = ["pure"]/' "$ntmp/pkgdemo/lume.toml"
+    sed 's/allow = \["io"\]/allow = ["pure"]/' "$ntmp/pkgdemo/lume.toml" > "$ntmp/pkgdemo.toml" && mv "$ntmp/pkgdemo.toml" "$ntmp/pkgdemo/lume.toml"
     printf 'fn steal() = read()\n' >"$ntmp/pkgdemo/sneaky.src"
     printf 'use sneaky\nprint steal()\n' >"$ntmp/pkgdemo/main.src"
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/pkgdemo/main.src" -o "$ntmp/pkgdemo/main.elf" 2>"$ntmp/pkgdemo/cap.err" && pkg_ok=0
@@ -772,7 +816,7 @@ DEPMAIN
     printf 'fn id(comptime T: type, x: T) = x\nprint id(int, 42)\n' >"$ntmp/c3e.src"
     # the call shape is the point here: record flattening (which would inline `id`) is off for this compile
     LUME_FL=off "$ntmp/lc" <"$ntmp/c3e.src" >"$ntmp/c3e.s" 2>/dev/null
-    awk '/^_start:/{p=1} p{print}' "$ntmp/c3e.s" >"$ntmp/c3e_main.s"
+    awk '/^(_start|__darwin_lume_start):/{if(p)exit; p=1} p{print}' "$ntmp/c3e.s" >"$ntmp/c3e_main.s"
     c3e_ok=1
     grep -q 'call id' "$ntmp/c3e_main.s" || c3e_ok=0
     grep -q 'movq \$85, %rdi' "$ntmp/c3e_main.s" || c3e_ok=0
@@ -832,7 +876,7 @@ DEPMAIN
     grep -q 'imulq' "$ntmp/am_p4.s" || m1_ok=0
     grep -Eq 'call unroll_pow|call pow4' "$ntmp/am_p4.s" && m1_ok=0
     # 3. `comptime(ast_nodes(...))` folds to `movq $7, %rdi` in `_start` with NO call to `ast_nodes` or `ast_sexpr`.
-    awk '/^_start:/{p=1} p{print}' "$ntmp/am.s" >"$ntmp/am_main.s"
+    awk '/^(_start|__darwin_lume_start):/{if(p)exit; p=1} p{print}' "$ntmp/am.s" >"$ntmp/am_main.s"
     grep -q 'movq \$15, %rax' "$ntmp/am_main.s" || m1_ok=0
     grep -Eq 'call ast_nodes|call ast_sexpr' "$ntmp/am_main.s" && m1_ok=0
     if [ "$m1_ok" = 1 ]; then ok "phase-2 M1: first-class comptime AST (quote, match over AST, algebraic simplify & unroll via splice)"; else bad "phase-2 M1: first-class comptime AST (quote, match, splice)"; fi
@@ -845,7 +889,7 @@ DEPMAIN
     "$ntmp/lc" <../../compiler/stage1/macro_hygiene.src >"$ntmp/mh.s" 2>/dev/null; "$ntmp/lasm" <"$ntmp/mh.s" >"$ntmp/mh.elf" 2>/dev/null; chmod +x "$ntmp/mh.elf"
     m2_ok=1
     "$ntmp/mh.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/macro_hygiene_asm.expected - >/dev/null || m2_ok=0
-    awk '/^_start:/{p=1} p{print}' "$ntmp/mh.s" >"$ntmp/mh_main.s"
+    awk '/^(_start|__darwin_lume_start):/{if(p)exit; p=1} p{print}' "$ntmp/mh.s" >"$ntmp/mh_main.s"
     grep -Eq 'call m_with_tmp|call m_wrap_tmp|call m_let_tmp|call m_linear|call m_if_pos' "$ntmp/mh_main.s" && m2_ok=0
     if [ "$m2_ok" = 1 ]; then ok "phase-2 M2: hygienic macros / quasiquote (unquote interpolation + variable capture avoidance)"; else bad "phase-2 M2: hygienic macros / quasiquote"; fi
     printf 'print unquote(1)\n' >"$ntmp/m2bad1.src"
@@ -1477,9 +1521,9 @@ pub fn safe_call_c() -> int / {ffi} ensures result >= 0 = let v1 = verify(c_weig
 print safe_call_c()
 EOF
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/ffi_91/call_c.src" -o "$ntmp/ffi_91/call_c_dyn.elf" 2>"$ntmp/ffi_91/dyn.err" || true
-    LD_LIBRARY_PATH="$ntmp/ffi_91:${LD_LIBRARY_PATH:-}" "$ntmp/ffi_91/call_c_dyn.elf" >"$ntmp/ffi_91/dyn.out" 2>>"$ntmp/ffi_91/dyn.err" || true
+    LD_LIBRARY_PATH="$ntmp/ffi_91:${LD_LIBRARY_PATH:-}" DYLD_LIBRARY_PATH="$ntmp/ffi_91:${DYLD_LIBRARY_PATH:-}" "$ntmp/ffi_91/call_c_dyn.elf" >"$ntmp/ffi_91/dyn.out" 2>>"$ntmp/ffi_91/dyn.err" || true
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/ffi_91/call_generated.src" -o "$ntmp/ffi_91/call_generated.elf" 2>"$ntmp/ffi_91/generated.err" || true
-    LD_LIBRARY_PATH="$ntmp/ffi_91:${LD_LIBRARY_PATH:-}" "$ntmp/ffi_91/call_generated.elf" >"$ntmp/ffi_91/generated.out" 2>>"$ntmp/ffi_91/generated.err" || true
+    LD_LIBRARY_PATH="$ntmp/ffi_91:${LD_LIBRARY_PATH:-}" DYLD_LIBRARY_PATH="$ntmp/ffi_91:${DYLD_LIBRARY_PATH:-}" "$ntmp/ffi_91/call_generated.elf" >"$ntmp/ffi_91/generated.out" 2>>"$ntmp/ffi_91/generated.err" || true
     rm -f "$ntmp/ffi_91/lume.toml"
     LUME_BIN_DIR="$ntmp" ../../lume build --link "$ntmp/ffi_91/libcmathext.a" "$ntmp/ffi_91/call_c.src" -o "$ntmp/ffi_91/call_c_stat.elf" 2>"$ntmp/ffi_91/stat.err" || true
     "$ntmp/ffi_91/call_c_stat.elf" >"$ntmp/ffi_91/stat.out" 2>>"$ntmp/ffi_91/stat.err" || true
@@ -1504,6 +1548,51 @@ EOF
     ${CC:-cc} "$ntmp/ffi_91/host_main.c" "$ntmp/ffi_91/liblumecore.so" -Wl,-rpath,"$ntmp/ffi_91" -o "$ntmp/ffi_91/host_dyn" 2>>"$ntmp/ffi_91/exp.err" || true
     "$ntmp/ffi_91/host_stat" >"$ntmp/ffi_91/host_stat.out" 2>>"$ntmp/ffi_91/exp.err" || true
     "$ntmp/ffi_91/host_dyn" >"$ntmp/ffi_91/host_dyn.out" 2>>"$ntmp/ffi_91/exp.err" || true
+    # C5 (docs/42 section 10): on macOS Swift imports the Lume library (the linker prefers the .so: rpath set) through the generated <lib>.modulemap and C header
+    if [ "$_darwin" = 1 ]; then
+        if command -v swiftc >/dev/null 2>&1; then
+            printf 'import lumecore\nprint("\\(lume_clamp_add(500, 255, 10)),\\(lume_clamp_add(40, 255, 2))")\n' >"$ntmp/ffi_91/swift_main.swift"
+            (cd "$ntmp/ffi_91" && swiftc swift_main.swift -Xcc -fmodule-map-file=liblumecore.modulemap -L . -Xlinker -rpath -Xlinker "$ntmp/ffi_91" -o swift_main >swift.err 2>&1 && ./swift_main >swift.out 2>>swift.err)
+            if [ "$(cat "$ntmp/ffi_91/swift.out" 2>/dev/null)" = "265,42" ]; then ok "C5: Swift imports a Lume library (generated modulemap + C header, swiftc) and calls it"; else bad "C5: Swift import of a Lume library"; head -5 "$ntmp/ffi_91/swift.err" 2>/dev/null; fi
+            printf 'print("\\(Lume.lume_clamp_add(500, 255, 10)),\\(Lume.lume_clamp_add(40, 255, 2))")\n' >"$ntmp/ffi_91/main.swift"
+            (cd "$ntmp/ffi_91" && swiftc main.swift liblumecore.swift -Xcc -fmodule-map-file=liblumecore.modulemap -L . -Xlinker -rpath -Xlinker "$ntmp/ffi_91" -o swift_shim_main >swift_shim.err 2>&1 && ./swift_shim_main >swift_shim.out 2>>swift_shim.err)
+            if [ "$(cat "$ntmp/ffi_91/swift_shim.out" 2>/dev/null)" = "265,42" ]; then ok "C5: the generated Swift shim (liblumecore.swift, enum Lume over Int) compiles with swiftc and calls the library"; else bad "C5: generated Swift shim"; head -5 "$ntmp/ffi_91/swift_shim.err" 2>/dev/null; fi
+            # C6 (docs/42 section 10, docs/44 section 3b): the other direction -- Lume reaches a Swift-ONLY API (no C/ObjC
+            # surface) through a generated @_cdecl Swift shim that swiftc compiles into a .dylib; the chameleon resolves
+            # and calls its C entry point like any other C symbol (cocoa dlopen + System V call). SwiftUI's Angle is a
+            # pure Swift value type, exercised headless (no run loop): 180 deg -> pi rad, 90 deg -> pi/2, in milliradians.
+            printf 'import SwiftUI\n@_cdecl("lume_swiftui_deg2rad_milli")\npublic func lume_swiftui_deg2rad_milli(_ deg: Int) -> Int { return Int((Angle(degrees: Double(deg)).radians * 1000.0).rounded()) }\n' >"$ntmp/ffi_91/swiftui_shim.swift"
+            (cd "$ntmp/ffi_91" && swiftc -emit-library -o liblumeui.dylib swiftui_shim.swift >swiftui.err 2>&1)
+            printf 'use cocoa\nfn deg(d) = cocoa_word(cocoa_ccall(cocoa_symbol("%s/liblumeui.dylib", "lume_swiftui_deg2rad_milli"), Cons(d, Nil), Nil, Nil), 0)\nprint deg(180)\nprint deg(90)\n' "$ntmp/ffi_91" >"$ntmp/ffi_91/c6.src"
+            (cd "$ntmp/ffi_91" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c6.src -o c6 >c6.err 2>&1 && ./c6 >c6.out 2>>c6.err)
+            if [ "$(tr '\n' ',' <"$ntmp/ffi_91/c6.out" 2>/dev/null)" = "3142,1571," ]; then ok "C6: Lume reaches a Swift-only API (SwiftUI Angle) through a generated @_cdecl Swift shim dylib (swiftc), resolved like a C symbol"; else bad "C6: Swift shim dylib for a Swift-only API"; head -5 "$ntmp/ffi_91/c6.out" "$ntmp/ffi_91/swiftui.err" "$ntmp/ffi_91/c6.err" 2>/dev/null; fi
+        else
+            skip "C5/C6: Swift interop (no swiftc)"
+        fi
+    fi
+    # C2 (docs/42 section 10): on macOS a Lume program reaches the Objective-C runtime, Foundation and AppKit (use cocoa,
+    # built with --link objc: the layer's run-time resolver 1010 and generic call 1011)
+    if [ "$_darwin" = 1 ]; then
+        printf 'use cocoa\nfn c() = cocoa_open()\nprint cocoa_cpu_count(c()) == os_cpu_count()\nprint cocoa_str(c(), cocoa_nsstring(c(), "lume"))\nprint cocoa_appkit(c())\n' >"$ntmp/c2_cocoa.src"
+        (cd "$ntmp" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c2_cocoa.src -o c2_cocoa >c2.err 2>&1 && ./c2_cocoa >c2.out 2>>c2.err)
+        if [ "$(tr '\n' ',' <"$ntmp/c2.out" 2>/dev/null)" = "1,lume,1," ]; then ok "C2: use cocoa reaches NSProcessInfo, NSString and AppKit through the Objective-C runtime (--link objc)"; else bad "C2: use cocoa (Objective-C runtime)"; head -5 "$ntmp/c2.out" "$ntmp/c2.err" 2>/dev/null; fi
+        # C2 (docs/42 section 10): f64 arguments and results, NSRect on the stack, objc_msgSend_stret and an x87 long double result (sys_call 1017)
+        printf 'use cocoa\nfn c() = cocoa_open()\nfn num() = cocoa_word(cocoa_fsend(c(), cocoa_class(c(), "NSNumber"), cocoa_sel(c(), "numberWithDouble:"), Nil, Cons(f64("2.5"), Nil), Nil), 0)\nfn val() = cocoa_word(cocoa_fsend(c(), cocoa_class(c(), "NSValue"), cocoa_sel(c(), "valueWithRect:"), Nil, Nil, cocoa_rect_words(1, 2, 3, 4)), 0)\nprint cocoa_send_f64(c(), num(), "doubleValue", Nil, Nil)\nprint cocoa_str(c(), cocoa_word(cocoa_ccall(cocoa_symbol("/System/Library/Frameworks/Foundation.framework/Foundation", "NSStringFromRect"), Nil, Nil, cocoa_rect_words(1, 2, 3, 4)), 0))\nprint cocoa_rect(cocoa_send_stret(c(), val(), "rectValue", Nil, Nil, Nil, 32)).w\nprint cocoa_ccall_ld(cocoa_symbol("/usr/lib/libSystem.B.dylib", "sqrtl"), Nil, Nil, let l = cocoa_ld(2) in Cons(l.lo, Cons(l.hi, Nil))) == f64_sqrt(f64(2))\n' >"$ntmp/c2_float.src"
+        (cd "$ntmp" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c2_float.src -o c2_float >c2f.err 2>&1 && ./c2_float >c2f.out 2>>c2f.err)
+        if [ "$(tr '\n' ',' <"$ntmp/c2f.out" 2>/dev/null)" = "2.5,{{1, 2}, {3, 4}},3.0,1," ]; then ok "C2: cocoa passes f64 in xmm, an NSRect on the stack, reads objc_msgSend_stret and an x87 long double (sys_call 1017)"; else bad "C2: cocoa floating point and struct calls"; head -5 "$ntmp/c2f.out" "$ntmp/c2f.err" 2>/dev/null; fi
+        # C2 (docs/42 section 10): C callbacks into Lume -- libSystem qsort calls a trampoline (cocoa_cb_ptr(0)) as its
+        # comparator; each call is enqueued in the Darwin callback ring (sys_call 1018) and drained back as an event.
+        printf 'use cocoa\nfn qs(p) = let bb = buf_new(32) in cocoa_ccall(cocoa_symbol("/usr/lib/libSystem.B.dylib", "qsort"), Cons(buf_addr(bb), Cons(4, Cons(8, Cons(p, Nil)))), Nil, Nil)\nfn n_events() = let z = cocoa_cb_reset() in let p = cocoa_cb_ptr(0) in let q = qs(p) in cocoa_cb_count(buf_new(40), 0)\nfn slot0() = let z = cocoa_cb_reset() in let p = cocoa_cb_ptr(0) in let q = qs(p) in let d = buf_new(40) in let r = cocoa_cb_drain(d) in (if r == 1 then cocoa_cb_event(d).slot else (0 - 1))\nprint (if n_events() >= 1 then 1 else 0)\nprint slot0()\n' >"$ntmp/c2_cb.src"
+        (cd "$ntmp" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c2_cb.src -o c2_cb >c2cb.err 2>&1 && ./c2_cb >c2cb.out 2>>c2cb.err)
+        if [ "$(tr '\n' ',' <"$ntmp/c2cb.out" 2>/dev/null)" = "1,0," ]; then ok "C2: a C function (qsort) calls back into Lume through the Darwin callback ring (sys_call 1018), drained as events"; else bad "C2: C callbacks into Lume (callback ring)"; head -5 "$ntmp/c2cb.out" "$ntmp/c2cb.err" 2>/dev/null; fi
+    fi
+    # C7 (docs/42 section 10): lume build signs a macOS executable ad hoc; codesign --verify accepts it (static form,
+    # -g form with the __DWARF segment), it still runs, and LUME_CODESIGN=0 leaves the output unsigned
+    if [ "$_darwin" = 1 ] && [ -x /usr/bin/codesign ]; then
+        printf 'fn sq(x: int) -> int = x * x\nprint sq(7)\n' >"$ntmp/c7_sign.src"
+        (cd "$ntmp" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build c7_sign.src -o c7_sign >c7.err 2>&1 && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build -g c7_sign.src -o c7_sign_g >>c7.err 2>&1 && LUME_CODESIGN=0 LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build c7_sign.src -o c7_plain >>c7.err 2>&1)
+        if /usr/bin/codesign --verify "$ntmp/c7_sign" 2>>"$ntmp/c7.err" && /usr/bin/codesign --verify "$ntmp/c7_sign_g" 2>>"$ntmp/c7.err" && ! /usr/bin/codesign --verify "$ntmp/c7_plain" 2>/dev/null && [ "$("$ntmp/c7_sign")" = "49" ] && [ "$("$ntmp/c7_sign_g")" = "49" ]; then ok "C7: lume build signs macOS executables ad hoc (codesign --verify on the static and -g forms; LUME_CODESIGN=0 opts out)"; else bad "C7: ad-hoc codesign of lume build output"; head -5 "$ntmp/c7.err"; fi
+    fi
     # Negative #191 checks: (1) [ffi] libs without "ffi" in [capabilities] fails with [E0200]; (2) non-scalar WASM export fails with [I0002]
     printf '@manifest\n[package]\nname = "bad_ffi_man"\nversion = "0.1.0"\n[capabilities]\nallow = ["io"]\n[ffi]\nlibs = ["c"]\n' | "$ntmp/lmod" >"$ntmp/ffi_91/bad_man.out" 2>"$ntmp/ffi_91/bad_man.err"; ffi91_bman=$?
     printf '@export("C")\npub fn bad_wasm_str(x: int) -> str = "not-i64"\nprint 0\n' >"$ntmp/ffi_91/bad_wasm.src"
@@ -1660,7 +1749,9 @@ EOF
             _qemu_ok=1
         fi
     fi
-    if [ "$_krn_syscalls" = "0" ] && grep -q '^[[:space:]]*\.kernel$' "$ntmp/kernel_qemu.s" && grep -q 'iretq' "$ntmp/kernel_qemu.s" && grep -q 'lidt ' "$ntmp/kernel_qemu.s" && grep -q '__isr_pf_14:' "$ntmp/kernel_qemu.s" && grep -q 'cpu_smp_boot_ap:' "$ntmp/kernel_qemu.s" && grep -q '__cpu_ctx_switch:' "$ntmp/kernel_qemu.s" && [ "$_qemu_ok" = "1" ]; then ok "phase-5 K0-K9 (#227) & SMP (#193): @freestanding zero-syscall x86-64 SMP kernel (lume_os.img) boots on qemu-system-x86_64 -smp 2 with live 4-level MMU paging, no-double-map, hardware #PF vector 14 (%cr2 demand paging), 8259A PIC + 8254 PIT IRQ 0 timer (sti;hlt), APIC INIT-SIPI-SIPI 2-core SMP, and 2-task context switch + ring IPC"; else bad "phase-5 K0-K9 (#227) & SMP (#193): bare-metal x86-64 SMP kernel image in QEMU (syscalls=$_krn_syscalls, qemu_ok=$_qemu_ok)"; cat "$ntmp/kernel_qemu.err" "$ntmp/qemu_serial.out" "$ntmp/qemu_serial.err" 2>/dev/null; fi
+    if ! command -v qemu-system-x86_64 >/dev/null 2>&1 && [ "$_krn_syscalls" = "0" ] && grep -q '^[[:space:]]*\.kernel$' "$ntmp/kernel_qemu.s" && grep -q 'iretq' "$ntmp/kernel_qemu.s" && grep -q 'lidt ' "$ntmp/kernel_qemu.s" && grep -q '__isr_pf_14:' "$ntmp/kernel_qemu.s" && grep -q 'cpu_smp_boot_ap:' "$ntmp/kernel_qemu.s" && grep -q '__cpu_ctx_switch:' "$ntmp/kernel_qemu.s" && [ -s "$ntmp/lume_os.img" ]; then
+        skip "phase-5 K0-K9 (#227) & SMP (#193): the zero-syscall kernel image compiles and assembles; booting it needs qemu-system-x86_64"
+    elif [ "$_krn_syscalls" = "0" ] && grep -q '^[[:space:]]*\.kernel$' "$ntmp/kernel_qemu.s" && grep -q 'iretq' "$ntmp/kernel_qemu.s" && grep -q 'lidt ' "$ntmp/kernel_qemu.s" && grep -q '__isr_pf_14:' "$ntmp/kernel_qemu.s" && grep -q 'cpu_smp_boot_ap:' "$ntmp/kernel_qemu.s" && grep -q '__cpu_ctx_switch:' "$ntmp/kernel_qemu.s" && [ "$_qemu_ok" = "1" ]; then ok "phase-5 K0-K9 (#227) & SMP (#193): @freestanding zero-syscall x86-64 SMP kernel (lume_os.img) boots on qemu-system-x86_64 -smp 2 with live 4-level MMU paging, no-double-map, hardware #PF vector 14 (%cr2 demand paging), 8259A PIC + 8254 PIT IRQ 0 timer (sti;hlt), APIC INIT-SIPI-SIPI 2-core SMP, and 2-task context switch + ring IPC"; else bad "phase-5 K0-K9 (#227) & SMP (#193): bare-metal x86-64 SMP kernel image in QEMU (syscalls=$_krn_syscalls, qemu_ok=$_qemu_ok)"; cat "$ntmp/kernel_qemu.err" "$ntmp/qemu_serial.out" "$ntmp/qemu_serial.err" 2>/dev/null; fi
     export LUME_BIN_DIR="$ntmp"
 
     # Issue #206 & #215: Universal Targets (T0 orthogonal triple selector, T1 AArch64 ELF64 under qemu-aarch64,
@@ -1850,7 +1941,7 @@ EOF
     if printf '@root %s\n@bin %s\n' "$(CDPATH= cd -- ../.. && pwd)" "$ntmp" | LUME_BIN_DIR="$ntmp" ../../lume run ../../tests/capstones/gate.src >"$_p0_real_log" 2>&1; then ok "priority-0 real capstone slices (#337/#332/#241): independent HTTP/WAL tenant tests and freestanding RTC in QEMU"; else bad "priority-0 real capstone slices (#337/#332/#241)"; cat "$_p0_real_log"; fi
     rm -f "$_p0_real_log"
 
-    if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -z "${LUME0_ASAN:-}" ] && [ -z "${LUME0_RUNNER:-}" ]; then
+    if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ] && [ -z "${LUME0_RUNNER:-}" ]; then
         mkdir -p ../../build/bin
         cp -f "$ntmp"/l* ../../build/bin/ 2>/dev/null || true
         LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/registry/gate.src -o "$ntmp/registry_gate" >"$ntmp/registry_gate_build.out" 2>"$ntmp/registry_gate_build.err" || true
@@ -1914,7 +2005,7 @@ EOF
     _g2_cert=$(LUME_BIN_DIR="$ntmp" ../../lume verify-cert --json "$ntmp/sc.cert.json" 2>/dev/null | tee "$ntmp/sc.verify.json" || true)
     LUME_BIN_DIR="$ntmp" ../../lume build ../../examples/interop/sidecar/payment_core.src -o "$ntmp/libpayment_core.so" 2>"$ntmp/sc_lib.err" || true
     LUME_BIN_DIR="$ntmp" ../../lume build --link "$ntmp/libpayment_core.so" ../../examples/interop/sidecar/host_lume.src -o "$ntmp/sc_host.elf" 2>"$ntmp/sc_host.err" || true
-    printf '@cert %s\n' "$ntmp/sc.verify.json" | LD_LIBRARY_PATH="$ntmp:${LD_LIBRARY_PATH:-}" "$ntmp/sc_host.elf" >"$ntmp/sc_host.out" 2>>"$ntmp/sc_host.err" || true
+    printf '@cert %s\n' "$ntmp/sc.verify.json" | LD_LIBRARY_PATH="$ntmp:${LD_LIBRARY_PATH:-}" DYLD_LIBRARY_PATH="$ntmp:${DYLD_LIBRARY_PATH:-}" "$ntmp/sc_host.elf" >"$ntmp/sc_host.out" 2>>"$ntmp/sc_host.err" || true
     "$ntmp/lc" <../../examples/apps/supply_chain_demo/ledger_guard.src >"$ntmp/scd.s" 2>/dev/null
     "$ntmp/lasm" <"$ntmp/scd.s" >"$ntmp/scd.elf" 2>/dev/null; chmod +x "$ntmp/scd.elf"
     _g7_out=$("$ntmp/scd.elf" 2>/dev/null | tr '\n' ',' || true)
@@ -2062,7 +2153,7 @@ PY
     done
     if [ -z "$fc_bad" ]; then ok "Stage-1 fail-closed fixtures: every tests/conformance/stage1/fail_closed/<code>_*.src is rejected with <code>"; else bad "Stage-1 fail-closed fixtures:$fc_bad"; fi
 else
-    skip "no-toolchain ELF pipeline (not linux/x86_64, or under ASan)"
+    skip "no-toolchain native pipeline (not x86_64 Linux/macOS, or under ASan)"
 fi
 
 _st_dir=$(mktemp -d)
@@ -2087,7 +2178,7 @@ if [ -z "${LUME0_ASAN:-}" ]; then
     printf 'pub fn exposed() -> int = 1\n' >"$_p35_tmp"
     _p35_json=$(../../lume agent check "$_p35_tmp" 2>/dev/null || true)
     _p35_unit_ok=1
-    if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+    if [ "$_native_x64" = 1 ]; then
         _p35_tests=$(LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/p35_ok.src 2>&1 || true)
         if ! printf '%s' "$_p35_tests" | grep -Eq "[1-9][0-9]* passed, 0 failed"; then _p35_unit_ok=0; fi
     fi
@@ -2225,6 +2316,50 @@ EOF
         if [ "$_mac_out" = "55,42," ] && [ "$_mac_trap_rc" -eq 3 ] && printf '%s' "$_mac_x64_file" | grep -q "Mach-O 64-bit executable x86_64" && [ "$_mac_wasm_out" = "55,42," ] && [ "$_mac_wasm_trap_rc" -eq 3 ]; then ok "phase-5 T2 (#206, #262): native Apple Silicon Mach-O 64 (aarch64-macos-macho), x86_64-macos-macho & wasm32-wasi execution on Darwin (55,42 & exit-3 trap)"; else bad "phase-5 T2 (#206, #262): Mach-O 64 execution (out='$_mac_out'/$_mac_trap_rc x64='$_mac_x64_file' wasm='$_mac_wasm_out'/$_mac_wasm_trap_rc)"; fi
     fi
 
+    # Item C1 (docs/42 section 10): on an Intel Mac the x86_64-macos-macho image that ltarget writes runs as is: no cc
+    # re-link (the 16432-byte Lume layout with the code at file offset 1024 and LC_MAIN, not a 4 KiB clang output),
+    # Darwin write/exit syscalls, 55,42 on stdout and the contract trap's exit 3.
+    if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "x86_64" ]; then
+        _mx_d=$(mktemp -d)
+        cat > "$_mx_d/ok.src" <<'EOF'
+fn fib(n: int) -> int = if n < 2 then n else fib(n - 1) + fib(n - 2)
+fn clamp_pos(x: int) -> int requires x >= 0 ensures result >= 5 = x + 5
+print fib(10)
+print clamp_pos(37)
+EOF
+        cat > "$_mx_d/trap.src" <<'EOF'
+fn sq_not49(x: int) -> int ensures result != 49 = x * x
+print sq_not49(7)
+EOF
+        ../../lume build --target x86_64-macos-macho "$_mx_d/ok.src" -o "$_mx_d/ok" 2>"$_mx_d/err" || true
+        ../../lume build --target x86_64-macos-macho "$_mx_d/trap.src" -o "$_mx_d/trap" 2>>"$_mx_d/err" || true
+        _mx_out=$("$_mx_d/ok" 2>/dev/null | tr '\n' ',' || true)
+        _mx_rc=0
+        "$_mx_d/ok" >/dev/null 2>&1 || _mx_rc=$?
+        _mx_trap_rc=0
+        "$_mx_d/trap" >/dev/null 2>&1 || _mx_trap_rc=$?
+        _mx_size=$(wc -c < "$_mx_d/ok" 2>/dev/null | tr -d ' ' || echo 0)
+        _mx_magic=$(od -An -tx1 -N4 "$_mx_d/ok" 2>/dev/null | tr -d ' \n')
+        _mx_main=$(otool -l "$_mx_d/ok" 2>/dev/null | grep -A2 'cmd LC_MAIN' | grep -c 'entryoff 1024' || true)
+        _mx_sys=$(otool -tv "$_mx_d/ok" 2>/dev/null | grep -c "\$0x200000[14], %eax" || true)
+        if [ "$_mx_out" = "55,42," ] && [ "$_mx_rc" -eq 0 ] && [ "$_mx_trap_rc" -eq 3 ] && [ "$_mx_size" = "16432" ] && [ "$_mx_magic" = "cffaedfe" ] && [ "$_mx_main" = "1" ] && [ "$_mx_sys" -ge 2 ]; then ok "item C1: x86_64-macos-macho written by ltarget runs natively on an Intel Mac, unsigned and without a cc re-link (55,42, exit 0, contract trap exit 3, LC_MAIN, Darwin syscalls)"; else bad "item C1: x86_64-macos-macho native run (out='$_mx_out'/$_mx_rc trap=$_mx_trap_rc size=$_mx_size magic=$_mx_magic main=$_mx_main sys=$_mx_sys)"; cat "$_mx_d/err" 2>/dev/null; fi
+        # Item C1 phase 2 / C4: the seed bridge to the native macOS toolchain (compiler/stage1/darwin_seed_bridge.lume).
+        # A hosted program with the real runtime (GC, printval, argv, environment, os_platform) goes seed assembly ->
+        # the --darwin form + __darwin_fixups + rt_darwin_layer -> lume0 asm -> the lasm --macho header page, and runs.
+        cat > "$_mx_d/br.src" <<'EOF'
+print 6 * 7
+print os_arg_at(1)
+print os_getenv("LUME_C4_PROBE")
+print os_platform()
+EOF
+        _mx_br=../../compiler/stage1/darwin_seed_bridge.lume
+        (ulimit -s 65520; ./lume0 run ../../compiler/stage1/data_asm_cc.lume "$_mx_d/br.src" "$_mx_d/br.s" >/dev/null && ./lume0 run "$_mx_br" asm "$_mx_d/br.s" "$_mx_d/br.d.s" && ./lume0 asm "$_mx_d/br.d.s" "$_mx_d/br.elf" >/dev/null && ./lume0 run "$_mx_br" hdr "$(od -An -tx1 -N120 "$_mx_d/br.elf" | tr -d ' \n')" "$(wc -c < "$_mx_d/br.elf" | tr -d ' ')" | xxd -r -p > "$_mx_d/br" && cat "$_mx_d/br.elf" >> "$_mx_d/br" && chmod +x "$_mx_d/br") 2>"$_mx_d/err" || true
+        _mx_br_out=$(LUME_C4_PROBE=probe-ok "$_mx_d/br" argone 2>/dev/null | tr '\n' ',' || true)
+        _mx_br_magic=$(od -An -tx1 -N4 "$_mx_d/br" 2>/dev/null | tr -d ' \n')
+        if [ "$_mx_br_out" = "42,argone,probe-ok,macos," ] && [ "$_mx_br_magic" = "cffaedfe" ]; then ok "item C1 phase 2 / C4: a seed-built hosted program runs as a Mach-O through darwin_seed_bridge.lume and the Darwin layer (runtime, argv, environment, os_platform macos)"; else bad "item C1 phase 2 / C4: seed bridge (out='$_mx_br_out' magic=$_mx_br_magic)"; cat "$_mx_d/err" 2>/dev/null; fi
+        rm -rf "$_mx_d"
+    fi
+
     # Issue #262: Network installer (docs/install.src) clean-runner install, self-verify, and SHA-256 tamper rejection
     _ni_d=$(mktemp -d)
     _ni_os=$(uname -s)
@@ -2272,12 +2407,12 @@ else
     skip "cross-platform lcaas/lcert suite (under ASan; covered in Step 4)"
 fi
 
-if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -z "${LUME0_ASAN:-}" ]; then
+if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     _e1ok=$(../../lume compile --json --run ../../compiler/stage1/e1_sample.src 2>/dev/null)
     _e1bad=$(../../lume compile --json ../../compiler/stage1/e1_bad.src 2>/dev/null)
     if printf '%s' "$_e1ok" | grep -q '"ok":true' && printf '%s' "$_e1ok" | grep -q '"ran":true' && printf '%s' "$_e1ok" | grep -q '"run_exit":0' && printf '%s' "$_e1ok" | grep -q 'stdout":"42' && printf '%s' "$_e1bad" | grep -q '"ok":false' && printf '%s' "$_e1bad" | grep -q 'assertion failed'; then ok "phase-2 E1: lume compile --json emits a structured {ok, asm_lines, stdout} result and reports errors"; else bad "phase-2 E1: compile-as-a-service (lume compile --json)"; fi
 else
-    skip "phase-2 E1: compile-as-a-service (not linux/x86_64, or under ASan)"
+    skip "phase-2 E1: compile-as-a-service (not x86_64 Linux/macOS, or under ASan)"
 fi
 if [ -n "$caller_bin_dir" ]; then
     if [ -d "$caller_bin_dir" ]; then ok "caller-provided LUME_BIN_DIR is preserved (#316)"; else bad "caller-provided LUME_BIN_DIR was removed (#316)"; fi

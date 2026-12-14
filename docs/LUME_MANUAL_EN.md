@@ -384,7 +384,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             -1 on an immediate error), wait for `epoll_out()`, then `net_tcp_connect_result(fd)` -> 0 up, else
             the error number (111 refused, 110 timed out)
             Addresses: `net_local_addr(fd)`, `os_ipv4_interfaces()`, `os_ipv6_interfaces()` (short form, no ::1,
-            a link-local one with its scope: `fe80::1%3`), on Linux and on Windows
+            a link-local one with its scope: `fe80::1%3`), on Linux, Windows and macOS
 - System primitives (for runtime and library code, effects sys / io): `sys_call(nr, a1, a2, a3, a4, a5)` is the
             operating system call (Linux numbers, answered alike on Windows; small ints; -errno on failure);
             `buf_addr(b)` is the address of a buffer's bytes, to build the structures a call takes
@@ -413,6 +413,18 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `cpu_times()` -> `{user, system, idle, total}` ms since boot over all CPUs (sample twice for a ratio),
             `process_names()` -> a list of `{pid, name}`; `fs_size(path)` -> bytes (0 if missing),
             `fs_is_dir(path)` -> 1 / 0 (Linux and Windows; a `/tmp` or `/c/...` path is accepted on Windows)
+- Apple system (`use cocoa`; macOS, a program built with `--link objc` or `[ffi] libs = ["objc"]`; elsewhere every
+            answer is "absent"): `cocoa_open()` -> `{ok, err, ms, gc, sr, st, fp}`, `cocoa_class(c, name)`, `cocoa_sel(c, name)`,
+            `cocoa_send(c, obj, sel, args)` / `cocoa_msg(c, obj, selname, args)` (objc_msgSend with words),
+            `cocoa_nsstring(c, s)`, `cocoa_str(c, ns)`, `cocoa_cstr(p)`, `cocoa_appkit(c)`, `cocoa_cpu_count(c)`,
+            `cocoa_process_name(c)`, `cocoa_os_version(c)`; the layer's run-time resolver `sys_call(1010, lib, sym)` and
+            generic call `sys_call(1011, fp, args, n)` as on Windows; floating point and structs (x86-64 System V):
+            `cocoa_fsend(c, obj, sel, args, fargs, stack)` (f64 fargs in xmm0-7, stack words such as an NSRect) ->
+            result buffer read with `cocoa_word(b, i)`, `cocoa_send_f64`, `cocoa_send_pair` (NSPoint, NSSize),
+            `cocoa_send_range` (NSRange), `cocoa_send_stret(..., size)` and `cocoa_rect(b)` (objc_msgSend_stret),
+            `cocoa_send_fpret` (long double), `cocoa_rect_words(x, y, w, h)`, `cocoa_symbol(lib, name)` and
+            `cocoa_ccall` / `cocoa_ccall_f64` / `cocoa_ccall_ld` for C functions, `cocoa_ld(x)` / `cocoa_ld_f64(lo, hi)`
+            (80-bit long double); the layer's full call `sys_call(1017, fp, b, n, ld)`
 - Windows system (`use winsys`; on Linux every answer is "absent"): registry `reg_get_string(root, key, name)`,
             `reg_get_dword`, `reg_key_exists(root, key)`, `reg_value_exists` (root "HKLM", "HKCU", "HKCR", "HKU"),
             and writes `reg_set_string` / `reg_set_dword(root, key, name, value)`, `reg_delete_value`, `reg_delete_key`;
@@ -1187,6 +1199,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
 ### Wave 12 Industrial Commands (Domains `#116..#121`) and the Wave 13 Closure
   lume build [--subsystem windows] [--icon <f.ico>] [--manifest <f.xml>] [--version-info <k=v,...>] <src.src> [-o <out>]   Windows PE resources (GUI subsystem, icon, manifest, VERSIONINFO Details tab)
   lume build --dwarf|-g <src.src> [-o <out>]             DWARF v4 line table and symbols (`.debug_line`, `.debug_info`, `.debug_abbrev`, `.symtab`, `.strtab`)
+                                                         on macOS: the `__DWARF` segment of a static Mach-O + LC_SYMTAB (lldb, atos, dwarfdump)
   lume build --keep-proven-checks|--critical <src.src>   Keep the run-time check of every proven `ensures` (defence in depth)
   lume build --target aarch64-linux-gnu|aarch64-elf|riscv64-linux-gnu|riscv64-none-elf|riscv64-none-bin|riscv32-none-elf|riscv32-none-bin <kernel.src> -o <out>
                                                          Certified integer-kernel back ends (`larm64`, `lriscv`), `lumec` front end first
@@ -1480,7 +1493,7 @@ print run_lumeputer_demo()
 | `[L0010]` | Link                 | A symbol is defined twice in one image, which would otherwise send calls to the wrong routine. |
 | `[L0002]` | String Escape        | Unknown escape sequence in string literal (valid escapes: `\n`, `\r`, `\t`, `\b`, `\f`, `\0`, `\xHH`, `\'`, `\"`, `\\`, `\{`, `\}`, `\$`). |
 | `[W0002]` | P33 Secret Scanner   | Hardcoded private key/token detected before binary emission; move secrets out of source. |
-| `[W0003]` | Duplicate Name       | One name is defined in two modules of the same program, and it is actually used unqualified where two of them are visible (a compile error; fully-qualified uses raise none). Rename one, make one `priv`, or write `module.name`. |
+| `[W0003]` | Duplicate Name       | One name is defined in two modules of the same program, and it is actually used unqualified where two of them are visible (a local `let`, parameter or match binding of that name is not such a use) (a compile error; fully-qualified uses raise none). Rename one, make one `priv`, or write `module.name`. |
 | `[W0004]` | f64 Meets int        | An arithmetic operator mixes an f64 and an int (a warning: the int is converted at run time). Write `f64(n)` to say so, or `f64_int(x)` for an int result. |
 | `[W0005]` | Deprecated           | The function is marked `## Deprecated: <message>` (comment directly above it) and is called from another module. It keeps working for at least one whole MINOR release (docs/STABILITY.md); move to the replacement the message names. |
 

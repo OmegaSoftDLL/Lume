@@ -388,16 +388,158 @@ HEAD, and the **Stage-0 seed builds natively and clean with clang** (`make` in `
 `ltarget.src` already ships an **x86_64-macos-macho** writer in its verified-core universal backend — the foothold to
 validate on real hardware and then wire into `lasm --macho`.
 
+**C1 phase 1 done (2026-11-28): first native Mach-O on real Apple hardware.** `lume build --target x86_64-macos-macho`
+runs ltarget (through the seed on the Mac) and the image it writes is the executable: a 16432-byte Mach-O 64 with
+`LC_MAIN` through dyld, `LC_LOAD_DYLIB libSystem`, the code at file offset 1024 and direct BSD syscalls (`write`
+0x2000004, `exit` 0x2000001). On this Intel Mac it runs unsigned and prints `55`, `42` with exit 0; the contract trap
+exits 3. Until now the legacy dispatcher threw the Lume image away on Darwin and re-linked its code through `cc`; it now
+does that only for the AArch64 image on Apple Silicon (signing, C7). Regression: `bootstrap/lume0/tests/run.sh`, block
+"item C1" (Darwin x86_64 only; it fails on the `cc` re-link: size 4272, no `LC_MAIN` at 1024). Also fixed on the way:
+`lume test` on macOS failed on its second run (BSD `mktemp` leaves `XXXXXX.src` unexpanded). Open, found here: on
+macOS `lume run`/`lume test` of a `.src` go through the Lume-in-seed interpreter (`data_eval.lume`), which answers 0
+for a builtin it does not implement (`emit`, `os_getenv`, `mmio_volatile_*`...), so a test file reports nothing and
+exits 0. It closes with C1 phase 2 (native Mach-O `lumec`/`lasm`, the real runtime): phase 2 is next.
+
+**C1 phase 2 + C4 v1 done (2026-11-28): the real compiler runs natively on macOS and rebuilds itself.**
+`lumec --darwin` keeps the Linux program and its hosted start-up, renames its `_start` to `__darwin_lume_start`, turns
+every `syscall` into `call __darwin_syscall` 128 bytes below `%rsp` (past the System V red zone, where the start-up keeps
+its `getrlimit` buffer: a plain `call` overwrote it and crashed at 0x3fff000), makes `os_platform()` say `macos` and
+appends the Darwin layer `rt_darwin_layer()` (`runtime_core.lume`; working source `build/macos-native/darwin_layer.s`,
+like `win64_layer.s`). `lasm --macho` writes a static Mach-O: one 4096-byte header page (`__PAGEZERO` over the low
+4 GiB, which XNU requires of a 64-bit image, one RWX `__TEXT` holding the header and the image, `LC_UNIXTHREAD` at
+`_start`; no dyld), the code at 0x100001000, rodata and bss as in the static ELF; `.need`/`.extern` are refused until C3.
+Layer v1: `_start` maps a 4 GiB main stack (XNU fixes the stack at exec; Linux grows it to the raised soft limit) and
+copies argc/argv/envp onto it; `__darwin_syscall` maps the ~40 Linux calls the runtime makes to BSD calls (class
+0x2000000) with flags, structs (`stat`, `dirent`, `stack_t`, `sigaction`, `rlimit`) and errno translated, and returns
+-ENOSYS for the rest; `__darwin_sigtramp` hands the Linux-shaped siginfo/ucontext to the runtime handler (arena faults,
+stack guard) and returns through `sigreturn`. Bootstrap without Linux: the seed compiles `lumec.src` (~40 s), the
+Lume tool `compiler/stage1/darwin_seed_bridge.lume` (run by `lume0`) gives that assembly the `--darwin` form plus
+`__darwin_fixups` (the 4463 `.quad label` words hold 0x400000 addresses in the seed ELF) and prints the Mach-O header
+page placed in front of the seed ELF; `lumec0`/`lasm0` built that way rebuild `lumec`/`lasm` with `--darwin`/`--macho`.
+Result on the Intel Mac: the native `lumec` compiles itself in 17 s and the self-build is a byte-identical fixpoint
+(assembly and Mach-O); the seed route lands on the same bytes. Linux output is unchanged (63 programs, `lumec`, `lasm`,
+`--win64`, compared old vs new compiler). Next: the legacy dispatcher uses this native toolchain on Darwin x86_64
+(it still interprets `.src` through `data_eval`, the cause of the 9 macOS-only battery failures), then the layer gaps
+(fork/exec/pipes, sockets, `fcntl`, nanosecond clocks).
+
+**Batch 3 (2026-11-28): the native driver on macOS; the seed battery adapted to the Mac.** The `./lume` shim sends
+Darwin x86_64 to the native `lume_driver` as on Linux (fresh clone: seed -> `darwin_seed_bridge.lume` -> `lumec`/`lasm`
+-> `lmod` -> `lume_driver` -> the core tools, 16.5 min on the i7-6820HQ); the `data_eval` silent-0 path is no longer
+used for `.src` on the Mac. On macOS `lumec` writes the `--darwin` form and `lasm` a Mach-O by default (`--linux` /
+`--elf` keep the Linux form, for byte comparisons with the seed); `hostio` is the one place that says which flags
+the host needs (`hio_cflags`, `hio_aflags`, `hio_linux_form`, `hio_seed_host_asm`). Darwin layer v2: fork (the XNU
+child returns rdx = 1), pipe (fds in rax/rdx), kill, setpgid, nanosleep (select), getrusage (`ru_maxrss` bytes ->
+KiB), ioctl (TIOCGWINSZ, FIONREAD, FIONBIO), a zero-length mmap is -EINVAL; sockets with the BSD `sockaddr`
+(`sa_len` byte, AF_INET6 30), `MSG_*` and `SOL_SOCKET`/IP/TCP/IPv6 option maps (`MSG_NOSIGNAL` -> `SO_NOSIGPIPE`);
+epoll on kqueue (EVFILT_READ/WRITE, EV_CLEAR/EV_ONESHOT, packed 12-byte `epoll_event`). The seed battery
+(`bootstrap/lume0/tests/run.sh`) runs its native pipeline block on macOS too: `seed_exe` (the seed's ELF on Linux, the
+bridge on macOS) and `gnu_exe` (GNU as/ld on Linux); only the checks that execute a seed ELF or GNU as/ld output stay
+Linux-only. The raw-ABI, seed-safe and trust-root gates run on macOS (the trust root reproduces the Mach-O `lumec`);
+the heap-exhaustion check uses `LUME_HEAP_CAP` there (XNU refuses `RLIMIT_AS`).
+
+Batch 3, clean-clone run on the Mac: the layer gained `poll`, `fcntl` (F_GETFL/F_SETFL flag translation: O_NONBLOCK
+0x800 <-> 4, O_APPEND, O_ASYNC; F_DUPFD_CLOEXEC 1030 -> 67) and a pass-through for XNU numbers (>= 0x2000000), so Lume
+code reaches macOS-only calls itself; the signal trampoline keeps the ucontext, infostyle and token on its stack (the
+Lume fault handler uses r12-r15 freely, as `rt_sigreturn` restores them on Linux: frozen arena pages now come back on
+macOS). `use sysinfo` on macOS: `fs_statvfs` through `statfs64` (type `apfs`), `net_interfaces` from the routing
+table (`sysctl` NET_RT_IFLIST). `hio_cflags()` is empty on macOS (`lumec` itself writes the --darwin form of a hosted
+program and leaves a `.kernel` image plain); the legacy script's `is_native_x86_64` takes Darwin x86_64 to the native
+core tools. The QEMU boots are skipped where `qemu-system-x86_64` is missing (the kernel image is still compiled and
+assembled).
+
+**C3 (2026-11-28): dyld-loaded Mach-O and Lume dylibs.** dyld 4 (macOS 26) refuses a `__TEXT` that is not exactly
+r-x and an executable without libSystem; it accepts an RWX segment of another name and a flat-namespace bind. So a
+program with `.need`/`.extern` (an `extern "c"` call, `[ffi] libs`, `--link libX.so`) is written by `lasm --macho`
+(and by default on macOS) as: `__TEXT` r-x over the header page only, `__LUME` RWX with the image at the static
+address (code at 0x100001000, one `jmp *slot(%rip)` stub per import, the rodata, the GOT, the bss), `__LINKEDIT` with
+the bind opcodes (`BIND_SPECIAL_DYLIB_FLAT_LOOKUP`, `_sym`: any loaded library may define it, as with ld.so),
+`LC_LOAD_DYLINKER`, `LC_LOAD_DYLIB` for libSystem (what libc/libm/libdl/libpthread/librt name on Linux) and every
+other `.need` by its name, and `LC_MAIN` at the layer's `__darwin_dyld_start`, which lays argc/argv/envp out as the
+kernel does and enters `_start`. `lasm --shared` on macOS writes an `MH_DYLIB` (`LC_ID_DYLIB @rpath/<soname>`, base 0,
+`__TEXT` r-x header page + `__LUME` RWX image, rebase opcodes for every `.quad label`, an export trie of every `.globl`
+as `_sym`); a C host links it with `cc` and a Lume program loads it with `.need`. dyld finds a library by
+`DYLD_LIBRARY_PATH` (Linux: `LD_LIBRARY_PATH`) or the host's rpath.
+
+**C5, objects (2026-11-28): `lasm --macho-obj`.** ld64 makes a segment of another name rw- only, so a relocatable
+object keeps two sections of an unnamed segment: __TEXT,__text (the code, a 6-byte `jmp _sym` stub per `.extern`,
+the rodata) at 0 and __DATA,__bss (zero-fill) on the next page. The code reaches its rodata and labels
+%rip-relatively inside one section; only a %rip operand into the bss (X86_64_RELOC_SIGNED/_1/_2/_4: lasm encodes the
+instruction once more with the bss a byte further, and the first byte that changes is the displacement), a `.quad
+label` (UNSIGNED against its section) and an import stub (BRANCH to the undefined `_sym`) get relocations. Every
+`.globl` and the layer's __darwin_dyld_start are external `_name` symbols. On macOS the legacy dispatcher builds `-o
+libNAME.a` with it and `ar`, `-o libNAME.so` with `lasm --shared`, and a program with `--link lib.a` as an object
+linked by `cc` (entry `__darwin_dyld_start`): a Lume program calls a C archive, and a C host links a Lume archive.
+A library build on macOS also writes `<lib>.modulemap` next to its `.h` (module NAME, header, link NAME), so Swift imports
+it: `swiftc -Xcc -fmodule-map-file=libNAME.modulemap -L dir` and `import NAME`. Left of C5: the optional generated
+`.swift` shim.
+
+**C6 (2026-12-07): Lume reaches a Swift-only API through a generated `@_cdecl` shim dylib (docs/44 §3b).** The reverse
+of C5: where an Apple API has no C/Objective-C surface (pure SwiftUI), Lume calls it through a tiny Swift shim that
+`swiftc -emit-library` compiles into a `.dylib`. The shim's `@_cdecl("name")` entry points are ordinary C symbols, so
+the chameleon resolves and calls them exactly like any other C symbol over the C2 float/struct path -- no Swift-mangled
+linking, no new runtime code. Validated headless on the Intel Mac (frozen-seed battery, C6 block): a shim over
+SwiftUI's `Angle` value type (`Angle(degrees:).radians`), compiled to `liblumeui.dylib`, is called from a `use cocoa`
+program via `cocoa_ccall(cocoa_symbol(dylib, "lume_swiftui_deg2rad_milli"), ...)`: 180 deg -> 3142 milliradians
+(pi x 1000), 90 deg -> 1571. This closes the §3b path; a full SwiftUI view needs a run loop (AppKit host) and is
+C2-callback work (blocks/delegates), the remaining item below.
+
+**C2b (2026-12-07): C callbacks into Lume through a ring (sys_call 1018).** A C library that takes a function pointer (qsort, a sort comparator, an AppKit target/action) cannot jump into a Lume closure directly: closures are defunctionalised into per-program `__closure_call_N` dispatchers the asm floor does not know. The Darwin layer instead exposes eight fixed integer-only trampolines `__darwin_cb0..cb7`; each stamps its slot id and enqueues `{slot, a0, a1, a2, a3}` into a 64-entry ring (drop-on-full), so a C caller invoking a trampoline records an event rather than calling back synchronously. `sys_call(1018, 0, _)` resets the ring, `sys_call(1018, 1, slot)` returns a trampoline address to hand to C, and `sys_call(1018, 2, buf)` drains the oldest event into a 40-byte buffer. `cocoa.src` wraps this as `cocoa_cb_reset`, `cocoa_cb_ptr(slot)`, `cocoa_cb_drain(buf)`, `cocoa_cb_event` and `cocoa_cb_count`; Lume reads the events and dispatches to its own closures on the main thread. The ring is pure integer stores, so it needs no `seed_safe()` cut (unlike the 1017 FP dispatch). Validated headless on the Intel Mac (frozen-seed battery, C2 block): qsort over libSystem calls `cocoa_cb_ptr(0)` as its comparator and the drained events reconstruct the comparisons. 430/0/3.
+
+**C2 (2026-11-28): `use cocoa`.** The Darwin layer gained the macOS counterparts of the Windows layer's 1010 / 1011:
+`sys_call(1010, lib, sym)` resolves a C symbol with dlopen (RTLD_NOW) + dlsym, whose addresses sit in the layer's
+`__darwin_dl_slots` (bound by lasm in every dyld-loaded image; 0 in a static one), and `sys_call(1011, fp, args, n)`
+calls fp with n words (x86-64 System V: six in registers, the rest on the stack, al = 0; the call is a push of the
+return address and a `ret`, as the seed assembler that builds the layer once has no indirect call; fp 0 answers 0).
+`compiler/stage1/cocoa.src` is Lume over them, like `winsys.src`: `cocoa_open`, `cocoa_class`, `cocoa_sel`,
+`cocoa_send`/`cocoa_msg` (objc_msgSend with words; an NSRect is its four f64 words on the stack), `cocoa_nsstring`,
+`cocoa_str`, `cocoa_appkit` and NSProcessInfo queries. A Cocoa program lists the runtime (`--link objc` or `[ffi] libs =
+["objc"]`; the driver maps `objc`, `framework:NAME`, absolute paths and `NAME` -> libNAME.dylib on macOS); elsewhere
+every answer is "absent". f64 results (xmm0), the `_stret`/`_fpret` variants and structs land over the full System V call 1017; C callbacks into Lume land over the ring 1018 (C2b above). Left: Objective-C blocks (a block is a struct with an invoke pointer -- a thin wrapper over the same ring).
+
+**C8 (2026-11-29): the full test universe on macOS.** The 271 files with `fn test_` run through the native driver on the
+Intel Mac (isolated HOME, each from the repository root, else from its own folder): 3611 tests passed, 0 failed. Two
+files give no summary, neither a macOS defect: `tests/registry/pkgver/app/app.src` needs its packages published and
+installed first (the battery's package check does that and passes), and `tests/namespaces/namespaces_ok.src` calls its
+own `ajuda` unqualified while two imports define it too, which rule #12 (W0003 as an error, required by the battery)
+refuses on every platform. The run found and fixed: Mach-O inspection in the reverse-engineering engine, IPv4 / IPv6
+interfaces from the routing table (sysctl NET_RT_IFLIST), DYLD_LIBRARY_PATH for `@library` tests, and W0003 firing on
+a local binding of the name. The gates found: the monotonic clock of the Darwin layer was the wall clock in microseconds (now
+nanoseconds since boot from the commpage time data, as mach_absolute_time; CPU-time clocks from getrusage), and
+`lume build --incremental` linked the Linux form (`lumec --link` now writes the Darwin form on macOS). The frozen-seed battery is 425 passed, 0 failed, 3 skipped (the GNU `as` backend and two
+QEMU boots; no QEMU on the Mac).
+
+**Debug info on macOS (2026-11-29).** `lume build -g` (`lumec --dwarf`) now gives a Mach-O on macOS too, ahead of the
+CodeView work of §9 item 9: lasm writes the static image at the same addresses with `__TEXT,__text` described, a
+never-mapped `__DWARF` segment holding the DWARF v4 `__debug_abbrev` / `__debug_info` / `__debug_line` of the ELF form,
+and an LC_SYMTAB (`_name` per function). No `.dSYM` and no linker: `dwarfdump --verify` is clean, `atos` maps each
+function to its `.src` line, and lldb stops at `dw_combine at dw_prog.src:8` with a source-level backtrace.
+`dwarf_cache_gate` checks it with `otool -l`, `dwarfdump`, `nm` and `atos` on macOS. Found on the way: the Darwin rename
+of the entry label missed it when a `.loc` stood between `.globl _start` and `_start:`, and a module that lmod rejects
+made `lume test` leave its bundle, map and request files behind (every platform; now removed on failure).
+
+**Gates on macOS (2026-11-29).** 34 gates built and run as the battery does: 20 pass outright (soak_battle with the
+commpage clock, incremental, dwarf_cache, safetensors, gc, ownership, prover_fuzz, trust_root, make, registry, ...),
+the capstone gate passes with `@bin`, and lcaas_scale_gate measured no memory because it called GNU `time -f %M`
+(the BSD `time` of macOS takes `-l` and reports bytes; fixed). What is left fails the same way on every platform and
+is not a macOS item: the translation-validation cluster (ltv / ltv_rt / lstack / tv / tv_rt / smt_cert / crypto_tls /
+safety_envelope: they still expect the asm trap stubs `__rt_ovf` and `ctfail` that the runtime now compiles from Lume,
+and `.p2align 5` under `LUME_SRC_MAP`), the oversize certificate term (cert_source, lcaas_scale: lcaas now proves the
+fixture within the limit), a `V0001` counterexample in realtime_gate, self-prove in claude_audit_gate; and the host
+limits lasm_gate (GNU `as`), multi_arch and synergy (qemu-user, readelf). `driver_gate` with every tool built: 22
+checks run, the 7 failures are that cluster; its cli_parity section (114 commands, 229 names, 239 options) has 0
+mismatches and 2 smoke failures, both ltv. The 116 example programs: 112 exit 0, 2 exit 3 (negative cases), the
+ledger server runs until the timeout, and the sidecar host needs its `payment_core` library built first, as on Linux.
+
 | # | Item | Where | Size | Status |
 | --- | --- | --- | --- | --- |
-| C1 | `lasm --macho`: Mach-O object/executable emission (mirror of `--pe`) | draft on Linux, validate on Mac | large | [ ] |
-| C2 | `cocoa.src`: the Apple surface over `objc_msg`/`objc_get_class`/`sel_register_name` (mirror of `winsys.src`/`ws_call`) | draft on Linux | medium | [ ] |
-| C3 | FFI marshaller for the Apple AArch64 ABI + `objc_msgSend` variants (`_stret`/`_fpret` on x86-64; single entry on arm64) | Mac-only to validate | large | [ ] |
-| C4 | `darwin_layer.s`: the irreducible Darwin ABI floor — Mach-O `_start`, BSD/Mach syscall boundary (class `0x2000000`), dyld symbol resolver (`dlopen`/`dlsym`) | Mac-only | large | [ ] |
-| C5 | Swift export (3a): emit C-ABI exports + `.h` + `module.modulemap` + optional generated `.swift` shim so `swiftc` compiles against a Lume library | draft on Linux, compile on Mac | large | [ ] |
+| C1 | `lasm --macho`: Mach-O object/executable emission (mirror of `--pe`) | draft on Linux, validate on Mac | large | [~] phase 1 (ltarget writer) and phase 2 (`lasm --macho` static executable, native self-hosting fixpoint) done; dispatcher wiring next |
+| C2 | `cocoa.src`: the Apple surface over `objc_msg`/`objc_get_class`/`sel_register_name` (mirror of `winsys.src`/`ws_call`) | draft on Linux | medium | [~] `use cocoa` over the layer's 1010 / 1011 (dlopen/dlsym slots, SysV generic call): classes, selectors, objc_msgSend with words, NSString, AppKit load; floating point and structs over the layer's full System V call 1017 (f64 in xmm0-7, stack words such as an NSRect, results in rax:rdx / xmm0:xmm1, `objc_msgSend_stret`, `objc_msgSend_fpret` and C long double through an 80-bit <-> f64 conversion in Lume; seed-built intermediates leave 1017 out); C callbacks into Lume over the ring 1018 (qsort validated); left: Objective-C blocks |
+| C3 | FFI marshaller for the Apple AArch64 ABI + `objc_msgSend` variants (`_stret`/`_fpret` on x86-64; single entry on arm64) | Mac-only to validate | large | [~] x86-64: dyld-loaded Mach-O (`.need`/`.extern`, flat binds), Lume dylibs (`MH_DYLIB`), Lume <-> C both ways, the `objc_msgSend` `_stret` / `_fpret` variants and f64 / long double / struct marshalling (C2); left: AArch64 |
+| C4 | `darwin_layer.s`: the irreducible Darwin ABI floor — Mach-O `_start`, BSD/Mach syscall boundary (class `0x2000000`), dyld symbol resolver (`dlopen`/`dlsym`) | Mac-only | large | [~] v2: `_start` + 4 GiB stack, `__darwin_dyld_start`, ~50 syscalls (poll, fcntl, sockets, kqueue epoll), XNU pass-through, signals; nanosecond monotonic clock from the commpage; io_uring answers -38 as on a Linux kernel that disables it (XNU has none; documented, not faked), and no Lume code calls accept4 |
+| C5 | Swift export (3a): emit C-ABI exports + `.h` + `module.modulemap` + optional generated `.swift` shim so `swiftc` compiles against a Lume library | draft on Linux, compile on Mac | large | [x] `lasm --macho-obj`, `.a` both ways; a macOS library build writes `<lib>.h` (every export), `<lib>.modulemap` and the generated `<lib>.swift` shim (`enum Lume`, Int / String) from lcaas; `swiftc` imports and calls it (two battery checks) |
 | C6 | Swift import (3b): generated `@_cdecl`/`@objc` shim `.dylib` for Swift-only APIs (SwiftUI) the chameleon calls as C | Mac-only to validate | medium | [ ] |
-| C7 | Code signing in `lume build`: ad-hoc `codesign -s -` (required to launch on Apple Silicon); optional `arm64`+`x86_64` universal binary | Mac-only | medium | [ ] |
-| C8 | Validation: frozen-seed battery 438/0 on macOS, full test universe + programs byte-identical to Linux/Windows, measured perf not below Linux, `swiftc` bridge compiles and matches, `codesign --verify` + clean launch | Mac-only | — | [ ] |
+| C7 | Code signing in `lume build`: ad-hoc `codesign -s -` (required to launch on Apple Silicon); optional `arm64`+`x86_64` universal binary | Mac-only | medium | [~] `lume build` signs ad hoc (`-i lume`, deterministic; `LUME_CODESIGN=0` opts out); lasm ends every Mach-O in a `__LINKEDIT` so codesign accepts it; `codesign --verify` passes on static, `-g` and dyld images; left: the universal binary (needs the AArch64 backend, C3) |
+| C8 | Validation: frozen-seed battery 438/0 on macOS, full test universe + programs byte-identical to Linux/Windows, measured perf not below Linux, `swiftc` bridge compiles and matches, `codesign --verify` + clean launch | Mac-only | — | [~] battery 425/0/3 (3 skips: GNU as, QEMU); universe 3611/0; `-g` DWARF Mach-O + dwarf_cache_gate; programs and gates as on Linux, CLI parity 0 mismatches (left: the cross-platform ltv cluster); perf measured (docs/43: no syscall in the hot sections, same checksum; no same-hardware Linux); codesign --verify on built programs |
 
 Order: start C2 and the C5 emitter + C1 scaffolding on Linux now (no Mac needed to write them); C3/C4/C6/C7 and all of
 C8 close on the Mac once it is on Tailscale. C4/C3 are the same irreducible-ABI category as the Windows

@@ -242,6 +242,62 @@ fn rv_inspect_raw_pe(path: str) =
         ops: ops
     }
 
+## Mach-O 64 (macOS/iOS): the load commands give the segments (LC_SEGMENT_64), the `__text` section, and the entry
+## (LC_MAIN's file offset, or LC_UNIXTHREAD's rip for a static image). The CPU type is reported in the ELF e_machine
+## numbering the field already uses for ELF (x86-64 16777223 -> 62, arm64 16777228 -> 183; another type as itself).
+fn rv_cstr16(path: str, off: int, i: int, acc: str) -> str =
+    if i >= 16 then acc
+    else
+        let b = fs_read_byte(path, off + i) in
+        if b <= 0 then acc else rv_cstr16(path, off, i + 1, acc + chr(b))
+
+## section_64 records (80 bytes) follow the segment command; the file offset of `__text` or -1
+fn rv_macho_text_sect(path: str, off: int, i: int, n: int) -> int =
+    if i >= n then -1
+    else if rv_cstr16(path, off, 0, "") == "__text" then rv_read_u32_le(path, off + 48)
+    else rv_macho_text_sect(path, off + 80, i + 1, n)
+
+fn rv_macho_cmds(path: str, off: int, i: int, n: int, acc) =
+    if i >= n then acc
+    else
+        let cmd = rv_read_u32_le(path, off) in
+        let size = rv_read_u32_le(path, off + 4) in
+        let acc2 = if cmd == 25 then
+                let name = rv_cstr16(path, off + 8, 0, "") in
+                let fileoff = rv_read_u32_le(path, off + 40) in
+                let filesz = rv_read_u32_le(path, off + 48) in
+                let prot = rv_read_u32_le(path, off + 60) in
+                let ts = rv_macho_text_sect(path, off + 72, 0, rv_read_u32_le(path, off + 64)) in
+                let seg_code = if ts > 0 then ts else if bit_and(prot, 4) != 0 and filesz > 0 then (if fileoff == 0 and filesz > 4096 then 4096 else if fileoff > 0 then fileoff else 0) else 0 in
+                {segs: (if acc.segs == "" then name else acc.segs + "," + name), nseg: acc.nseg + 1,
+                 code_off: (if ts > 0 then ts else if acc.code_off == 0 then seg_code else acc.code_off), entry: acc.entry}
+            else if cmd == 2147483688 then {segs: acc.segs, nseg: acc.nseg, code_off: acc.code_off, entry: rv_read_u32_le(path, off + 8)}
+            else if cmd == 5 and acc.entry == 0 then {segs: acc.segs, nseg: acc.nseg, code_off: acc.code_off, entry: rv_read_u32_le(path, off + 144)}
+            else acc in
+        if size <= 0 then acc2 else rv_macho_cmds(path, off + size, i + 1, n, acc2)
+
+fn rv_macho_arch(cpu: int) -> int = if cpu == 16777223 then 62 else if cpu == 16777228 then 183 else cpu
+
+fn rv_inspect_macho(path: str) =
+    let fsz = fs_file_size(path, 0) in
+    let lc = rv_macho_cmds(path, 32, 0, rv_read_u32_le(path, 16), {segs: "", nseg: 0, code_off: 0, entry: 0}) in
+    let co = if lc.code_off > 0 then lc.code_off else 32 in
+    {
+        file_size: fsz,
+        lfanew: 0,
+        arch_code: rv_macho_arch(rv_read_u32_le(path, 4)),
+        pe_magic: 0,
+        section_count: lc.nseg,
+        sections_str: lc.segs,
+        max_raw_end: fsz,
+        code_off: co,
+        entry_addr: lc.entry,
+        extracted_strings: rv_extract_strings_loop(path, co, co + 2048, "", "", 0),
+        ops: rv_scan_binary_window(path, co, co + 2048, {
+            prologues: 0, movs: 0, syscalls: 0, calls: 0, indirect_calls: 0, branches: 0, rets: 0, ascii_pairs: 0
+        })
+    }
+
 fn rv_extract_strings_loop(path: str, i: int, limit: int, cur: str, acc: str, cnt: int) -> str =
     if i >= limit or cnt >= 16 then (if count(cur) >= 5 and cnt < 16 then (if acc == "" then cur else acc + ", " + cur) else acc)
     else
@@ -336,7 +392,7 @@ fn reversa_scout_scan(target_path: str) =
     let fsize = if exists == 1 then fs_file_size(target_path, 0) else 0 in
     let pre_sha = if exists == 1 then rv_fast_sha256(target_path, is_bin) else capsule_sha256_text(target_path) in
     if cls2.kind == "binary" and exists == 1 then
-        let outer = if b0 == 77 and b1 == 90 then rv_inspect_raw_pe(target_path) else {
+        let outer = if b0 == 77 and b1 == 90 then rv_inspect_raw_pe(target_path) else if b0 == 207 and b1 == 250 and b2 == 237 and b3 == 254 then rv_inspect_macho(target_path) else {
             file_size: fsize, lfanew: 0, arch_code: (if b0 == 127 then rv_read_u16_le(target_path, 18) else 0), pe_magic: 0,
             section_count: 1, sections_str: ".text(elf64)", max_raw_end: fsize,
             code_off: (if b0 == 127 then 120 else 64), entry_addr: (if b0 == 127 then rv_read_u32_le(target_path, 24) else 4096),

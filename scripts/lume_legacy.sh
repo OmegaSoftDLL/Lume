@@ -75,8 +75,9 @@ run_l0() {
     fi
 }
 
-is_linux_x86_64() {
-    [ -z "${LUME0_RUNNER:-}" ] && [ -z "${LUME_FORCE_SEED:-}" ] && [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]
+# the native toolchain (lumec + lasm) runs here: x86_64 Linux (ELF) or x86_64 macOS (Mach-O, docs/42 section 10)
+is_native_x86_64() {
+    [ -z "${LUME0_RUNNER:-}" ] && [ -z "${LUME_FORCE_SEED:-}" ] && [ "$(uname -m)" = "x86_64" ] && { [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; }
 }
 
 # Locate or build the native self-hosted compiler (lumec) and assembler (lasm).
@@ -156,7 +157,7 @@ ensure_core_tool() {
 
 # Run a Lume-Core tool (<tool>.src) with $2 as its stdin file, writing to stdout.
 run_core_tool() {
-    if is_linux_x86_64 && [ -z "${LUME0_ASAN:-}" ]; then
+    if is_native_x86_64 && [ -z "${LUME0_ASAN:-}" ]; then
         ensure_core_tool "$1"
         "$BIN_DIR/$1" < "$2"
     else
@@ -337,6 +338,17 @@ cmd_targets() {
     printf '@targets-json\n' > "$_t_in"
     run_core_tool ltarget "$_t_in"
     rm -f "$_t_in"
+}
+
+# macOS: next to the C header of a library build, <lib>.modulemap makes it a Clang module Swift imports
+# (`swiftc -Xcc -fmodule-map-file=libNAME.modulemap -L dir`, then `import NAME`): module NAME, header libNAME.h, link NAME
+swift_modulemap() {
+    [ "$(uname -s)" = "Darwin" ] || return 0
+    _smm_base=$(basename -- "$1")
+    _smm_mod=${_smm_base#lib}
+    printf 'module %s {\n    header "%s.h"\n    link "%s"\n    export *\n}\n' "$_smm_mod" "$_smm_base" "$_smm_mod" > "$1.modulemap"
+    # and <lib>.swift, the optional shim lcaas generates (enum Lume: one static func per export over Int / String)
+    jsonrpc_extract_str "$_ce_json" "swift_shim" | sed "s/__LUME_MODULE__/$_smm_mod/g" > "$1.swift"
 }
 
 cmd_build() {
@@ -528,13 +540,14 @@ cmd_build() {
                 _thex=${_tres#HEX:*:}
                 hex_to_bin_file "$_thex" "$_out"
                 chmod +x "$_out" 2>/dev/null || true
+                # x86_64-macos-macho: the Mach-O that ltarget wrote is the executable (LC_MAIN through dyld, BSD
+                # syscalls); it runs unsigned on an Intel Mac, so it is never re-linked. Only the AArch64 image is
+                # still re-linked through cc on Apple Silicon, which refuses an unsigned binary (docs/42 section 10, C7).
                 if [ "$(uname -s)" = "Darwin" ]; then
                     case "$_target" in
+                        *x86_64*) ;;
                         *macos*|*darwin*)
                             _march="arm64"
-                            case "$_target" in
-                                *x86_64*) _march="x86_64" ;;
-                            esac
                             if command -v perl >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
                                 _ms=$(mktemp).s
                                 perl -e '
@@ -597,7 +610,7 @@ cmd_build() {
                 ;;
         esac
     fi
-    if ! is_linux_x86_64; then
+    if ! is_native_x86_64; then
         case "$_src" in
             scripts/install.src|*/scripts/install.src)
                 mkdir -p "$(dirname -- "$_out")"
@@ -762,10 +775,19 @@ EOF_RI
             if [ -z "$_chdr" ]; then
                 jsonrpc_extract_str "$_ce_json" "c_header" > "${_out%.a}.h"
                 printf '\n' >> "${_out%.a}.h"
+                swift_modulemap "${_out%.a}"
             fi
-            sed 's/\.globl _start/.globl __lume_mod_init/; s/^_start:/__lume_mod_init:/' "$_tmps" > "$_tmps.lib.s"
+            # macOS: the program's start is __darwin_lume_start already, and the layer's own _start must keep its name
+            if [ "$(uname -s)" = "Darwin" ]; then cp "$_tmps" "$_tmps.lib.s"; else
+            sed 's/\.globl _start/.globl __lume_mod_init/; s/^_start:/__lume_mod_init:/' "$_tmps" > "$_tmps.lib.s"; fi
             _tmpo="$_tmps.o"
-            if ! ${CC:-cc} -c -x assembler "$_tmps.lib.s" -o "$_tmpo"; then
+            # macOS: lasm writes the Mach-O object itself (the system assembler there takes no ELF directives)
+            if [ "$(uname -s)" = "Darwin" ]; then
+                "$LASM" --strict --macho-obj < "$_tmps.lib.s" > "$_tmpo" || _tmpo_fail=1
+            elif ! ${CC:-cc} -c -x assembler "$_tmps.lib.s" -o "$_tmpo"; then
+                _tmpo_fail=1
+            fi
+            if [ "${_tmpo_fail:-0}" = 1 ]; then
                 rm -f "$_bundled" "$_tmps" "$_tmps.lib.s" "$_tmpo" "$_out"
                 exit 1
             fi
@@ -778,9 +800,18 @@ EOF_RI
             if [ -z "$_chdr" ]; then
                 jsonrpc_extract_str "$_ce_json" "c_header" > "${_out%.so}.h"
                 printf '\n' >> "${_out%.so}.h"
+                swift_modulemap "${_out%.so}"
             fi
-            sed 's/\.globl _start/.globl __lume_mod_init/; s/^_start:/__lume_mod_init:/' "$_tmps" > "$_tmps.lib.s"
-            if ! ${CC:-cc} -shared -fno-lto -x assembler "$_tmps.lib.s" -o "$_out"; then
+            # macOS: the program's start is __darwin_lume_start already, and the layer's own _start must keep its name
+            if [ "$(uname -s)" = "Darwin" ]; then cp "$_tmps" "$_tmps.lib.s"; else
+            sed 's/\.globl _start/.globl __lume_mod_init/; s/^_start:/__lume_mod_init:/' "$_tmps" > "$_tmps.lib.s"; fi
+            # macOS: lasm --shared writes the Mach-O dylib (MH_DYLIB) itself
+            if [ "$(uname -s)" = "Darwin" ]; then
+                "$LASM" --strict --shared --soname "$(basename -- "$_out")" < "$_tmps.lib.s" > "$_out" || _so_fail=1
+            elif ! ${CC:-cc} -shared -fno-lto -x assembler "$_tmps.lib.s" -o "$_out"; then
+                _so_fail=1
+            fi
+            if [ "${_so_fail:-0}" = 1 ]; then
                 rm -f "$_bundled" "$_tmps" "$_tmps.lib.s" "$_out"
                 exit 1
             fi
@@ -801,14 +832,39 @@ EOF_RI
             m)
                 _need_hdr="${_need_hdr}    .need \"libm.so.6\"\n"
                 ;;
+            objc)
+                _need_hdr="${_need_hdr}    .need \"/usr/lib/libobjc.A.dylib\"\n"
+                ;;
+            framework:*)
+                _need_hdr="${_need_hdr}    .need \"/System/Library/Frameworks/${_lk#framework:}.framework/${_lk#framework:}\"\n"
+                ;;
+            *.dylib)
+                _need_hdr="${_need_hdr}    .need \"$(basename -- "$_lk")\"\n"
+                ;;
             *.so*)
                 _need_hdr="${_need_hdr}    .need \"$(basename -- "$_lk")\"\n"
                 ;;
             *)
-                _need_hdr="${_need_hdr}    .need \"lib${_lk}.so\"\n"
+                if [ "$(uname -s)" = "Darwin" ]; then
+                    _need_hdr="${_need_hdr}    .need \"lib${_lk}.dylib\"\n"
+                else
+                    _need_hdr="${_need_hdr}    .need \"lib${_lk}.so\"\n"
+                fi
                 ;;
         esac
     done
+    if [ "$_has_static_link" -eq 1 ] && [ "$(uname -s)" = "Darwin" ]; then
+        # macOS: the program as a Mach-O object (its `.extern`s stay undefined symbols for ld64), linked by cc with the
+        # archives; dyld enters the Darwin layer at __darwin_dyld_start
+        sed '/^[ \t]*\.need /d' "$_tmps" > "$_tmps.st.s"
+        if ! "$LASM" --strict --macho-obj < "$_tmps.st.s" > "$_tmps.st.o" || ! ${CC:-cc} "$_tmps.st.o" $_links -Wl,-e,___darwin_dyld_start -o "$_out"; then
+            rm -f "$_bundled" "$_tmps" "$_tmps.st.s" "$_tmps.st.o" "$_out"
+            exit 1
+        fi
+        chmod +x "$_out"
+        rm -f "$_bundled" "$_tmps" "$_tmps.st.s" "$_tmps.st.o"
+        return 0
+    fi
     if [ "$_has_static_link" -eq 1 ]; then
         sed '/^[ \t]*\.need /d; /^[ \t]*\.extern /d' "$_tmps" > "$_tmps.st.s"
         if ! ${CC:-cc} -nostartfiles -no-pie -x assembler "$_tmps.st.s" -x none $_links -o "$_out"; then
@@ -1045,7 +1101,7 @@ PY
             return $?
             ;;
         *.src)
-            if is_linux_x86_64 && [ -z "${LUME0_ASAN:-}" ]; then
+            if is_native_x86_64 && [ -z "${LUME0_ASAN:-}" ]; then
                 _tmpbin=$(mktemp)
                 cmd_build "$_file" -o "$_tmpbin"
                 _rc=0
@@ -1105,7 +1161,7 @@ cmd_compile() {
     _asm=$(mktemp)
     _diag=$(mktemp)
     _exit=0
-    if is_linux_x86_64 && { [ -x "$BIN_DIR/lc" ] || [ -x "$BIN_DIR/lumec" ] || [ -z "${LUME0_ASAN:-}" ]; }; then
+    if is_native_x86_64 && { [ -x "$BIN_DIR/lc" ] || [ -x "$BIN_DIR/lumec" ] || [ -z "${LUME0_ASAN:-}" ]; }; then
         ensure_native_toolchain
         "$LUMEC" < "$_bundled" > "$_asm" 2> "$_diag" || _exit=$?
     else
@@ -1119,7 +1175,7 @@ cmd_compile() {
     _bin=$(mktemp)
     if [ "$_exit" -eq 0 ] && [ "$_run" -eq 1 ]; then
         _didrun=1
-        if is_linux_x86_64 && { [ -x "$BIN_DIR/lc" ] || [ -x "$BIN_DIR/lumec" ] || [ -z "${LUME0_ASAN:-}" ]; }; then
+        if is_native_x86_64 && { [ -x "$BIN_DIR/lc" ] || [ -x "$BIN_DIR/lumec" ] || [ -z "${LUME0_ASAN:-}" ]; }; then
             ensure_native_toolchain
             "$LASM" --strict < "$_asm" > "$_bin" 2>/dev/null; chmod +x "$_bin"
         else
@@ -1221,18 +1277,21 @@ cmd_test() {
         fi
         case "$_file" in
             *.src)
-                _bundled=$(mktemp "${TMPDIR:-/tmp}/lume_tb_XXXXXX.src")
+                # BSD mktemp (macOS) leaves a template with a suffix such as XXXXXX.src unexpanded, so the second
+                # run failed with "File exists": the .src files live in a private mktemp -d directory instead.
+                _tdir=$(mktemp -d "${TMPDIR:-/tmp}/lume_test.XXXXXX")
+                _bundled="$_tdir/bundle.src"
                 if ! bundle_src_if_needed "$_file" "$_bundled"; then
-                    rm -f "$_bundled"
+                    rm -rf "$_tdir"
                     _overall=1
                     continue
                 fi
-                _tmpsrc=$(mktemp "${TMPDIR:-/tmp}/lume_test_XXXXXX.src")
+                _tmpsrc="$_tdir/test.src"
                 run_core_tool ltest "$_bundled" > "$_tmpsrc"
                 if ! cmd_run "$_tmpsrc"; then
                     _overall=1
                 fi
-                rm -f "$_bundled" "$_tmpsrc"
+                rm -rf "$_tdir"
                 ;;
             *)
                 if ! run_surface_tests "$_file"; then
@@ -1260,7 +1319,7 @@ cmd_fmt() {
     # The Stage-0 formatter (the seed, used where the native toolchain cannot run) does not know the whole language
     # (it turned `a +% b` into `a + 0` and dropped requires/ensures): it refuses to touch a .src file instead of
     # rewriting it wrongly. A read-only --check or --stdout is refused too, so nobody copies its output back.
-    if ! is_linux_x86_64 || [ -n "${LUME0_ASAN:-}" ]; then
+    if ! is_native_x86_64 || [ -n "${LUME0_ASAN:-}" ]; then
         for _arg in "$@"; do
             case "$_arg" in
                 *.src) echo "lume fmt: refused: this host runs the Stage-0 formatter, which does not format all of Lume and would change $_arg. Run lume fmt with the native toolchain (lume.exe on Windows, Linux x86-64)." >&2; exit 3 ;;
@@ -1283,8 +1342,8 @@ cmd_fmt() {
                 # contracts, `law` and `+%`, and its output used to overwrite the file (data loss on
                 # Windows/macOS). Fail closed: never read, rewrite or judge a .src without the native
                 # toolchain.
-                if ! is_linux_x86_64; then
-                    echo "lume fmt: $_file: formatting .src needs the native toolchain (x86_64 Linux); this host only has the seed — file left unchanged" >&2
+                if ! is_native_x86_64; then
+                    echo "lume fmt: $_file: formatting .src needs the native toolchain (x86_64 Linux or macOS); this host only has the seed — file left unchanged" >&2
                     _rc=1
                     continue
                 fi
@@ -1346,7 +1405,7 @@ cmd_check() {
                 rm -f "$_bundled"
                 exit 1
             fi
-            if is_linux_x86_64 && { [ -x "$BIN_DIR/lc" ] || [ -x "$BIN_DIR/lumec" ] || [ -z "${LUME0_ASAN:-}" ]; }; then
+            if is_native_x86_64 && { [ -x "$BIN_DIR/lc" ] || [ -x "$BIN_DIR/lumec" ] || [ -z "${LUME0_ASAN:-}" ]; }; then
                 ensure_native_toolchain
                 "$LUMEC" < "$_bundled" > /dev/null
                 rm -f "$_bundled"
@@ -2800,7 +2859,7 @@ registry_cid_material() {
 registry_evaluate() {
     _re_dir=$1
     REG_TARGET=$2
-    if ! is_linux_x86_64 || [ -n "${LUME0_ASAN:-}" ] || [ "$REG_TARGET" != "x86_64-linux-elf" ]; then
+    if ! is_native_x86_64 || [ "$(uname -s)" != "Linux" ] || [ -n "${LUME0_ASAN:-}" ] || [ "$REG_TARGET" != "x86_64-linux-elf" ]; then
         registry_error "$REG_ACTION" R0004 "this increment publishes and resolves only on the x86_64-linux-elf execution target"
         return 1
     fi

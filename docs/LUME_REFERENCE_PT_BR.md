@@ -263,6 +263,7 @@ pelo gate dos exemplos a cada versao.
 | `W0004` | f64 e int misturados numa expressao | compilador (aviso) | `W0004_f64_int_mix` |
 | `W0005` | chamada a funcao marcada `## Deprecated:` em outro modulo | compilador (aviso) | - |
 | `W0064` | programa sem a partida hospedada (imagem de kernel) para Windows | lumec --win64 | - |
+| `W0065` | programa sem a partida hospedada (imagem de kernel) para macOS | lumec --darwin | - |
 
 ## 4. Builtins basicos (estavel)
 
@@ -729,7 +730,7 @@ um anel); `os_io_uring_register(fd, opcode, nargs)` passa um argumento nulo e re
 para o opcode 0). Nenhum builtin mapeia os aneis, entao um programa Lume pode criar, entrar e fechar um anel
 (`net_close(fd)`) mas nao preencher as filas: servem para sondar o kernel. Linux: as chamadas de sistema reais;
 Windows: uma emulacao que valida o setup (1..32768 entradas) e responde como o Linux 6.18, em que enter nao submete
-nada e, se pedido para esperar, bloqueia para sempre.
+nada e, se pedido para esperar, bloqueia para sempre; macOS: -38 nas tres (o XNU nao tem io_uring, a resposta de um kernel que o desliga).
 
 O runtime guarda o ultimo status de wait, `os_last_timed_out()` e os inteiros do pipe na area de rascunho de 32 bytes
 que `print` usa para escrever numeros: imprimir um inteiro de 9 ou mais digitos, ou chamar `os_pipe_new()`, entre um
@@ -1041,7 +1042,12 @@ de suporte longo: `docs/STABILITY.md`). `grad`,
   imutaveis).
 - O achatamento de registros inlineia funcoes pequenas; `LUME_FL=off` desliga (para medir alocacao ou ler o
   formato das chamadas no assembly).
-- Os alvos macOS cobrem so o nucleo verificado (write / exit); `winsys` existe so no Windows.
+- O macOS em Intel (x86_64) roda o toolchain nativo: programas, dylibs e objetos Mach-O, FFI C pelo dyld, Swift por
+  um `.modulemap` gerado; o Apple Silicon (AArch64) cobre so o nucleo verificado (write / exit); `winsys` existe so
+  no Windows. `lume build` assina o executavel macOS ad hoc (`codesign -s -`, identificador `lume`;
+  `LUME_CODESIGN=0` o deixa sem assinatura) e `lume build -g` guarda nele DWARF v4 para lldb, atos e dwarfdump. Uma biblioteca
+  (`-o libNOME.so`, um MH_DYLIB) tambem grava libNOME.h, libNOME.modulemap e libNOME.swift (`enum Lume`: uma static
+  func por export C sobre Int / String) para `swiftc main.swift libNOME.swift -Xcc -fmodule-map-file=libNOME.modulemap -L .`.
 
 ## 11. Mudou nesta versao
 

@@ -365,7 +365,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    -1 no erro imediato), espere `epoll_out()`, depois `net_tcp_connect_result(fd)` -> 0 conectado,
                    senao o numero do erro (111 recusado, 110 tempo esgotado)
                    Enderecos: `net_local_addr(fd)`, `os_ipv4_interfaces()`, `os_ipv6_interfaces()` (forma curta, sem
-                   ::1, o de enlace local com o escopo: `fe80::1%3`), no Linux e no Windows
+                   ::1, o de enlace local com o escopo: `fe80::1%3`), no Linux, Windows e macOS
 - Primitivas de sistema (para runtime e bibliotecas, efeitos sys / io): `sys_call(nr, a1, a2, a3, a4, a5)` e a
                    chamada ao sistema operacional (numeros do Linux, atendidos igual no Windows; ints pequenos;
                    -errno na falha); `buf_addr(b)` e o endereco dos bytes de um buffer, para montar as estruturas
@@ -395,6 +395,17 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   (amostre duas vezes para uma taxa), `process_names()` -> lista de `{pid, name}`;
                   `fs_size(caminho)` -> bytes (0 se ausente),
                   `fs_is_dir(caminho)` -> 1 / 0 (Linux e Windows; no Windows aceita um caminho `/tmp` ou `/c/...`)
+- Sistema Apple (`use cocoa`; macOS, programa construido com `--link objc` ou `[ffi] libs = ["objc"]`; nos outros
+                  sistemas tudo responde "ausente"): `cocoa_open()`, `cocoa_class(c, nome)`, `cocoa_sel(c, nome)`,
+                  `cocoa_send(c, obj, sel, args)` / `cocoa_msg(c, obj, nome_sel, args)` (objc_msgSend com palavras),
+                  `cocoa_nsstring(c, s)`, `cocoa_str(c, ns)`, `cocoa_cstr(p)`, `cocoa_appkit(c)`, `cocoa_cpu_count(c)`,
+                  `cocoa_process_name(c)`, `cocoa_os_version(c)`; o resolvedor `sys_call(1010, lib, sym)` e a chamada
+                  generica `sys_call(1011, fp, args, n)` da camada, como no Windows; ponto flutuante e structs (System V):
+                  `cocoa_fsend(c, obj, sel, args, fargs, stack)` (f64 em xmm0-7, palavras de pilha como um NSRect),
+                  `cocoa_word(b, i)`, `cocoa_send_f64`, `cocoa_send_pair` (NSPoint, NSSize), `cocoa_send_range` (NSRange),
+                  `cocoa_send_stret(..., tamanho)` e `cocoa_rect(b)`, `cocoa_send_fpret` (long double),
+                  `cocoa_rect_words`, `cocoa_symbol(lib, nome)`, `cocoa_ccall` / `cocoa_ccall_f64` / `cocoa_ccall_ld`,
+                  `cocoa_ld(x)` / `cocoa_ld_f64(lo, hi)` (long double de 80 bits); chamada completa `sys_call(1017, ...)`
 - Sistema Windows (`use winsys`; no Linux tudo responde "ausente"): registro `reg_get_string(raiz, chave, nome)`,
                   `reg_get_dword`, `reg_key_exists`, `reg_value_exists`, e escrita `reg_set_string` / `reg_set_dword`,
                   `reg_delete_value`, `reg_delete_key`; GUI/instalador `win_message_box(hwnd, titulo, texto, kind)`,
@@ -1153,6 +1164,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 
 ### Comandos Industriais da Onda 12 (Dominios `#116..#121`) e Fechamento da Onda 13
   lume build --dwarf|-g <src.src> [-o <out>]             Tabela de linhas e simbolos DWARF v4 (`.debug_line`, `.debug_info`, `.debug_abbrev`, `.symtab`, `.strtab`)
+                                                         no macOS: o segmento `__DWARF` de um Mach-O estatico + LC_SYMTAB (lldb, atos, dwarfdump)
   lume build --keep-proven-checks|--critical <src.src>   Mantem o cheque em runtime de todo `ensures` provado (defesa em profundidade)
   lume build --target aarch64-linux-gnu|aarch64-elf|riscv64-linux-gnu|riscv64-none-elf|riscv64-none-bin|riscv32-none-elf|riscv32-none-bin <kernel.src> -o <out>
                                                          Back ends certificados de kernel inteiro (`larm64`, `lriscv`), com o front-end do `lumec` antes
@@ -1443,7 +1455,7 @@ print run_lumeputer_demo()
 | `[L0010]` | Ligacao              | Um simbolo definido duas vezes na mesma imagem, o que mandaria chamadas para a rotina errada. |
 | `[L0002]` | Escape de String     | Sequencia de escape desconhecida em string (validos: `\n`, `\r`, `\t`, `\b`, `\f`, `\0`, `\xHH`, `\'`, `\"`, `\\`, `\{`, `\}`, `\$`). |
 | `[W0002]` | Scanner de Segredos  | Chave privada ou token detectado no codigo-fonte durante `--protect`; remova o segredo literal. |
-| `[W0003]` | Nome Duplicado       | Um nome definido em dois modulos do mesmo programa e usado sem qualificar onde dois deles sao visiveis (erro de compilacao; usos totalmente qualificados nao avisam). Renomeie um, use `priv` em um, ou escreva `modulo.nome`. |
+| `[W0003]` | Nome Duplicado       | Um nome definido em dois modulos do mesmo programa e usado sem qualificar onde dois deles sao visiveis (um `let`, parametro ou padrao de match local com esse nome nao e tal uso) (erro de compilacao; usos totalmente qualificados nao avisam). Renomeie um, use `priv` em um, ou escreva `modulo.nome`. |
 | `[W0004]` | f64 com int          | Um operador aritmetico mistura f64 e int (aviso: o int e convertido em execucao). Escreva `f64(n)` para deixar explicito, ou `f64_int(x)` para um resultado int. |
 | `[W0005]` | Obsoleto             | A funcao esta marcada com `## Deprecated: <mensagem>` (comentario logo acima dela) e e chamada de outro modulo. Ela continua funcionando por pelo menos uma versao MINOR inteira (docs/STABILITY.md); passe para a substituta indicada. |
 

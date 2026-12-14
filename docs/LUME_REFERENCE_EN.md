@@ -263,6 +263,7 @@ both checked by the examples gate on every release.
 | `W0004` | f64 and int mixed in one expression | compiler (warning) | `W0004_f64_int_mix` |
 | `W0005` | call to a function marked `## Deprecated:` in another module | compiler (warning) | - |
 | `W0064` | a program without the hosted start-up (a kernel image) for Windows | lumec --win64 | - |
+| `W0065` | a program without the hosted start-up (a kernel image) for macOS | lumec --darwin | - |
 
 ## 4. Core builtins (stable)
 
@@ -723,7 +724,7 @@ and, when wait > 0, waits for that many completions; answers the number submitte
 opcode 0). No builtin maps the rings, so a Lume program can create, enter and close a ring (`net_close(fd)`) but
 not fill its queues: these are for probing the kernel. Linux: the real system calls; Windows: an emulation that
 validates setup (1..32768 entries) and answers like Linux 6.18, where enter submits nothing and, asked to wait,
-blocks for ever.
+blocks for ever; macOS: -38 from all three (XNU has no io_uring, the answer of a kernel that disables it).
 
 The runtime keeps the last wait status, `os_last_timed_out()` and the pipe integers in the 32-byte scratch area
 that `print` uses to write numbers: printing an integer of 9 or more digits, or calling `os_pipe_new()`, between a
@@ -1032,7 +1033,12 @@ line: `docs/STABILITY.md`). `grad`, `value_and_grad`, `jvp`,
 - Constant list and record literals (nested ones too) are shared static data: they are never mutated (Lume values are immutable).
 - Record flattening inlines small functions; `LUME_FL=off` turns it off (for measuring allocation or reading the
   call shape in the assembly).
-- macOS targets cover the verified core only (write / exit); `winsys` exists only on Windows.
+- macOS on Intel (x86_64) runs the native toolchain: Mach-O programs, dylibs and objects, C FFI through dyld, Swift
+  through a generated `.modulemap`; Apple Silicon (AArch64) covers the verified core only (write / exit); `winsys`
+  exists only on Windows. `lume build` signs a macOS executable ad hoc (`codesign -s -`, identifier `lume`;
+  `LUME_CODESIGN=0` leaves it unsigned) and `lume build -g` keeps DWARF v4 in it for lldb, atos and dwarfdump. A library
+  build (`-o libNAME.so`, an MH_DYLIB) also writes libNAME.h, libNAME.modulemap and libNAME.swift (`enum Lume`: one
+  static func per C export over Int / String) for `swiftc main.swift libNAME.swift -Xcc -fmodule-map-file=libNAME.modulemap -L .`.
 
 ## 11. Changed in this version
 
