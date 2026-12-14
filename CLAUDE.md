@@ -61,10 +61,13 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   then dies 90 s after the distro starts (`Wsl/Service/E_UNEXPECTED`); only `wsl --shutdown` clears it. Every heavy WSL
   run gets `LUME_HEAP_CAP`, a finite `ulimit -s` and `systemd-run --scope -p MemoryMax=...` (mem/_guard.sh,
   _diffc.sh). (3) A `|` inside an argument of `wsl -- grep ...` from Git Bash is a pipe on the other side: script file.
-- Still open from this work: the chameleon's bash door on Windows hands a Windows path to `bash` (from PowerShell the
-  first `bash` is the WSL launcher: `test_every_installed_language_runs` fails there, passes from Git Bash); lasm
-  still peaks at 4.1 GB on that assembly (parsed items); `vfnlookup` list callers in veval (the prover); lmod's priv rename
-  also rewrites words inside `#` comments; the column of an error in a qualified call is the bundle's column.
+- Chameleon on Windows (commit 98a59231): `bash.exe` in System32 / WindowsApps is the launcher of the Linux subsystem;
+  it now gets the script as `/mnt/<drive>/...` (`cham_script_arg`). From PowerShell `test_every_installed_language_runs`
+  failed for bash; lchameleon.src is 124/0 on Windows and Linux.
+- Still open from this work: lasm still peaks at 4.1 GB on that assembly (the parsed items); `vfnlookup` list callers
+  in veval (the prover); the check/verify side (lcaas) was not measured on the large bundle; lmod's priv rename also
+  rewrites words inside `#` comments; the column of an error in a qualified call is the bundle's column; the heap cap
+  refuses `6GB` (accept a trailing B in rt_fail.src `rtm_end` at the next runtime round).
 
 ## State on 2026-12-13 (newest first)
 
