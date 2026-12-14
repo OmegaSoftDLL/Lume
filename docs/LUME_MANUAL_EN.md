@@ -747,7 +747,14 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      the real DuckDB library through the same door (`duckdb_open_lib(door, lib, path)`, `duckdb_exec`,
      `duckdb_query(db, sql, params)` -> `cols`, `rows`, `changed`; `duckdb_query_typed`): DuckDB is a file the
      program brings, opened under contract with `(door.open_pinned)(path, sha256)`. Run against libduckdb 2.0.1
-     on macOS.
+     on macOS. `use std/postgres` is PostgreSQL's own client library (libpq) through the same door:
+     `postgres_open(door, conninfo)` (Linux, the system's libpq.so.5) or `postgres_open_lib(door, lib, conninfo)`
+     over a library the program opened, `postgres_exec`, `postgres_query(db, sql, params)` (params bound to
+     $1 $2 ..., never spliced into the SQL), `postgres_query_typed`, `postgres_version`, `postgres_close`. Run
+     against a PostgreSQL 17.6 server on macOS. A library that needs other libraries of its own folder (libpq
+     needs the libssl and libcrypto beside it) enters with `cabi_open_pinned_set(pins)`: a list of
+     `cabi_pin(path, sha256_hex)`, the dependencies first, the library to open last; each file under its own
+     SHA-256.
   3. *Isolated door* (every system with processes): the other language runs in ITS OWN runtime, in a child process
      with a mandatory time limit; a crash or a hang there never takes the Lume program down.
      `chameleon_call(lang, target, function, args_json, timeout_ms)` -> `ok, result, err` (result is JSON text) for

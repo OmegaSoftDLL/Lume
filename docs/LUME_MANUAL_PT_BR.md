@@ -717,7 +717,15 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      Python sem copia). `use std/duckdb` e a biblioteca DuckDB real pela mesma porta (`duckdb_open_lib(porta,
      lib, caminho)`, `duckdb_exec`, `duckdb_query(db, sql, params)` -> `cols`, `rows`, `changed`;
      `duckdb_query_typed`): o DuckDB e um arquivo que o programa traz, aberto sob contrato com
-     `(porta.open_pinned)(caminho, sha256)`. Executado contra a libduckdb 2.0.1 no macOS.
+     `(porta.open_pinned)(caminho, sha256)`. Executado contra a libduckdb 2.0.1 no macOS. `use std/postgres`
+     e a biblioteca cliente do proprio PostgreSQL (libpq) pela mesma porta: `postgres_open(porta, conninfo)`
+     (Linux, a libpq.so.5 do sistema) ou `postgres_open_lib(porta, lib, conninfo)` sobre uma biblioteca que o
+     programa abriu, `postgres_exec`, `postgres_query(db, sql, params)` (params ligados a $1 $2 ..., nunca
+     colados no SQL), `postgres_query_typed`, `postgres_version`, `postgres_close`. Executado contra um
+     servidor PostgreSQL 17.6 no macOS. Uma biblioteca que precisa de outras da propria pasta (a libpq precisa
+     da libssl e da libcrypto ao lado dela) entra com `cabi_open_pinned_set(pins)`: uma lista de
+     `cabi_pin(caminho, sha256_hex)`, as dependencias primeiro, a biblioteca a abrir por ultimo; cada arquivo
+     sob o proprio SHA-256.
   3. *Porta isolada* (todo sistema com processos): a outra linguagem roda no PROPRIO runtime, em processo filho com
      limite de tempo obrigatorio; uma queda ou travamento la nunca derruba o programa Lume.
      `chameleon_call(ling, alvo, funcao, args_json, limite_ms)` -> `ok, result, err` (result e texto JSON) para

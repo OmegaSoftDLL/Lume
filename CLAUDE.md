@@ -59,6 +59,21 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     ("code signature invalid", libduckdb): the pinned copy now lives in a private folder until dyld has loaded it.
     NOT run: the Go session on Windows and Linux (no Go there; the Acer has it), DuckDB on Linux / Windows.
     postgres.src stays uncommitted (no server anywhere).
+  - POSTGRESQL, BUN, DART, RACKET (afternoon; owner allowed them in `~/lume-langs/` ON THE MAC): PostgreSQL 17.6
+    (EDB binaries zip in `~/lume-langs/pg`, data in `pgdata`, a private server on a unix socket only:
+    `~/lume-langs/pg5.sh` starts it, socket folder `~/lume-langs/pgsock`, port 54329, user lume, trust).
+    `postgres.src` / `postgres_ok.src` are now verified and committed: Mac 23/0 with
+    `LUME_TEST_POSTGRES="host=<pgsock> port=54329 dbname=postgres user=lume"`,
+    `LUME_TEST_POSTGRES_LIB=<pg>/pgsql/lib/libpq.5.dylib`, `LUME_TEST_POSTGRES_DEPS=$(bash ~/lume-langs/deps5.sh)`.
+    libpq needs its neighbours (`@loader_path/../lib/libssl.3.dylib` ...), which a single pinned copy cannot find:
+    new `cabi_open_pinned_set(pins)` (`cabi_pin(path, sha)`; dependencies first, the library last). Linux loads
+    them one by one (ld.so matches the loaded SONAMEs; test: copies of libssl + libcrypto, no file named libcrypto
+    mapped), macOS puts every hashed copy in one private folder `<d>/lib/` (dyld does NOT reuse a pre-loaded
+    pinned copy: measured). bun 1.4.5, dart 3.14.3, racket 8.15 run through the pinned door
+    (`LUME_TEST_RT_bun=~/lume-langs/bun/bun-darwin-x64/bun`, `..._dart=~/lume-langs/dart/dart-sdk/bin/dart`,
+    `..._racket=~/lume-langs/racket/racket/bin/racket`; new test
+    `test_every_language_named_by_the_environment_runs`). NOT run: PostgreSQL on Linux / Windows (the Windows
+    pinned door has no set), kotlin scala groovy clojure (need a JDK: not allowed yet), fsharp octave matlab swift.
   - THE WHOLE TEST UNIVERSE RAN ON THE MAC (the 165 files of mem/tests_all.txt, `build/macos-native/tall.sh`, results
     in `build/macos-native/ta_m/`): 163 clean at first, now all. What it found: `use sysinfo` had no macOS side for
     `mem_info`, `uptime_secs`, `cpu_times`, `process_names` and the `index` of `net_interfaces` (now sysctl, and for
