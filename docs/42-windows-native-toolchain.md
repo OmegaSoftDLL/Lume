@@ -488,7 +488,7 @@ C2-callback work (blocks/delegates), the remaining item below.
 **The chameleon's doors on macOS (2026-12-14).** The branch and the Mac's clone are one tree again (the item C
 commits were merged with the Windows / Linux work). `use std/cabi` is the run-time C ABI door on macOS as on Linux:
 dlopen / dlsym and the system's libffi (`/usr/lib/libffi.dylib`); a system library is a path dyld's shared cache holds
-or a root-owned file, any other file enters under its SHA-256 as an unlinked private copy loaded through `/dev/fd/N`.
+or a root-owned file, any other file enters under its SHA-256 as a copy in a private folder loaded through `/dev/fd/N` and removed once dyld holds it (the kernel refuses the code signature of a signed library whose file is already unlinked).
 The isolated door (languages run as programs, call bridges, sessions) uses the Linux trust rule; the Darwin layer
 gained socketpair for the sessions. `use std/cmem` copies through a pipe of the process. A Lume library called back
 by C takes its entry lock with `%gs:0` as the owner. On the Intel Mac: cabi 14/0, lchameleon 124/0,

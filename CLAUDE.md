@@ -38,7 +38,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   `t1.sh` / `t2.sh <test files>` run tests with an isolated HOME). Keep the Mac awake: `caffeinate -ims -t 28800 &`.
   - CHAMELEON ON macOS, all run on the Mac: `use std/cabi` is the C ABI door there too (cabi 14/0). A system library
     is one dyld's shared cache holds (`_dyld_shared_cache_contains_path`, the files are not on disk) or a root-owned
-    file; `libc.so.6` / `libm.so.6` open libSystem; the pinned copy is an unlinked private file loaded through
+    file; `libc.so.6` / `libm.so.6` open libSystem; the pinned copy is a file in a private 0700 folder (removed once loaded) opened through
     `/dev/fd/N` (no memfd there; measured: dyld loads it); libffi is `/usr/lib/libffi.dylib` (`## @link libffi.so.8`
     maps to it). The isolated door trusts a root-owned runtime in root-owned folders as on Linux, sessions work
     (the Darwin layer gained socketpair, call 53), `/usr/bin/java` without a JDK is "not installed"
