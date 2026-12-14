@@ -29,6 +29,33 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-14 (newest first)
 
+- LUMEDESK REQUEST 76 (night; a physical FIDO2 key of the client used on the remote machine). Three pieces, no asm, no
+  foreign library:
+  - `lasm --pe`: an EXECUTABLE that has `.globl` symbols besides `_start` gets an export directory (`asmpe2`,
+    `hasx`), so a program finds its own `pub extern "c" fn` with GetProcAddress(GetModuleHandleW(0), name): COM
+    methods and other system callbacks are Lume code. A program without exports is byte-identical (old vs new).
+  - `webauthn_plugin.src` (`use std/webauthn_plugin`): the Windows 11 plugin passkey authenticator. COM local
+    server of `IPluginAuthenticator` in Lume (STA, the methods are exported Lume functions), each request relayed
+    over a named pipe to the agent (`webauthn_plugin_serve` / `_next` / `_reply`), registration calls
+    (`_register`, `_state`, `_remove`, `_op_public_key`, `_add_credential`), `webauthn_plugin_manifest(m)` (the
+    package's AppxManifest.xml). Windows 72/0: the three-process test (plugin, a COM client in another process, the
+    agent) carries make / get / cancel through real COM marshalling. Linux 72/0 (the Windows calls refuse).
+  - `ctap.src` (`use std/ctap`): CTAP2 over USB HID for the client side (the plugin request carries the client data
+    HASH, which the system dialog API does not accept): CTAPHID framing, a CBOR codec, PIN protocol one (ECDH P-256
+    on the pk_* / pj_* field code of lcrypto_tls, AES-256-CBC with the inverse cipher written here), Linux hidraw
+    and Windows hid.dll / setupapi. 34/0 on both; vectors: RFC 8949 A, FIPS 197 C.3, SP 800-38A F.2.5.
+    A name starting with `ct_` makes its parameters secrets (C0009): the helpers are `fk_*`.
+  - MEASURED, NOT SOLVED: `WebAuthNPluginAddAuthenticator` answers 0x80073D54 without package identity (this PC)
+    and 0x80090029 NTE_NOT_SUPPORTED with identity on the Dell G3 (build 26300, an RDP session, loose registration
+    in Developer Mode). Which of the three is the cause is unknown: it needs a packaged run in a CONSOLE session on
+    24H2 / 25H2. NOT run: any physical key (no machine has one): `ctap_open` / `ctap_pin_token` / `ctap_request`
+    against hardware, the struct offsets of the plugin request against a real Windows call, the operation
+    signature check, whether the request bytes carry the CTAP command byte (`ctap_request` takes both).
+  - Acer battery on 73f73d64: 436/2. The two were expectations, not defects: request 75's kernel pass now PROVES
+    hbind, parsetypedecimal2, nia_cauchy_schwarz and arr_row_diff (certificates `checked:true`); run.sh updated.
+    The Acer's language part: lchameleon 130/0 (go rustc javac node python there), langs_ok 166/0, adapt, lbind,
+    lmorph, morph (fpc and hbmk2 outputs equal), cpython_ok 25/0, sqlite_ok 22/0, tls 181/0.
+
 - macOS JOINED THE BRANCH (morning; the Mac answered at 04:31 after a night offline). The whole macOS target (item C:
   lumec --darwin, lasm --macho, the Darwin layer, the native driver, `use cocoa`, Swift shims, DWARF) lived in 12
   commits on the Mac's own clone, never pushed, based on 2026-12-07: merged here (e3698d19; 7 conflicts: lasm
