@@ -1,0 +1,192 @@
+## grpc_ok.src -- `use std/grpc`: HPACK against the examples of RFC 7541, the Protocol Buffers wire format against
+## the bytes of its specification, ALPN and certificates issued to an address, and the client against a real HTTP/2
+## server (Node's `http2`, with and without TLS) when Node is installed.
+##
+## The root, the certificate and the private key below exist only for this test: the key is public, nothing trusts
+## the root (the test names it in SSL_CERT_FILE for its own connections), and the certificate is for localhost,
+## 127.0.0.1 and ::1.
+use grpc
+
+fn gt_nl() = chr(10)
+fn gt_h(s) = lcs_unhex(s)
+fn gt_show(hs, acc) = match hs
+    Nil        => acc
+    Cons(h, t) => gt_show(t, acc + h.k + ": " + h.v + "|")
+fn gt_say(what) = let z = os_fd_write(2, "grpc_ok: " + what + gt_nl()) in false
+fn gt_rep(s, n) = if n <= 0 then "" else if n == 1 then s else let h = gt_rep(s, n / 2) in h + h + (if n % 2 == 1 then s else "")
+fn gt_len(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + gt_len(t)
+fn gt_nth(xs, k) = match xs
+    Nil        => ""
+    Cons(h, t) => if k == 0 then h else gt_nth(t, k - 1)
+
+## --- HPACK: RFC 7541, Appendix C ---------------------------------------------------------------------------------------
+fn test_hpack_integers() = lcs_hex(hp_enc_int(10, 5, 0)) == "0a" and lcs_hex(hp_enc_int(1337, 5, 0)) == "1f9a0a" and lcs_hex(hp_enc_int(42, 8, 0)) == "2a" and (hp_int(gt_h("1f9a0a"), 0, 5)).v == 1337 and (hp_int(gt_h("ea"), 0, 5)).v == 10 and (hp_int(gt_h("1f"), 0, 5)).ok == 0 and (hp_int(gt_h("1fffffffffffff"), 0, 5)).ok == 0
+fn test_hpack_response_without_huffman() = let d = hp_decode(gt_h("4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d"), 0, {dyn: Nil, max: 256}, Nil) in d.ok == 1 and gt_show(d.hs, "") == ":status: 302|cache-control: private|date: Mon, 21 Oct 2013 20:13:21 GMT|location: https://www.example.com|"
+fn gt_c6(st0) =
+    let a = hp_decode(gt_h("488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3"), 0, st0, Nil) in
+    let b = hp_decode(gt_h("4883640effc1c0bf"), 0, a.st, Nil) in
+    let c = hp_decode(gt_h("88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007"), 0, b.st, Nil) in
+    a.ok == 1 and b.ok == 1 and c.ok == 1 and gt_show(a.hs, "") == ":status: 302|cache-control: private|date: Mon, 21 Oct 2013 20:13:21 GMT|location: https://www.example.com|" and gt_show(b.hs, "") == ":status: 307|cache-control: private|date: Mon, 21 Oct 2013 20:13:21 GMT|location: https://www.example.com|" and gt_show(c.hs, "") == ":status: 200|cache-control: private|date: Mon, 21 Oct 2013 20:13:22 GMT|location: https://www.example.com|content-encoding: gzip|set-cookie: foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1|"
+fn test_hpack_huffman_responses_with_eviction() = gt_c6({dyn: Nil, max: 256})
+fn test_hpack_requests_with_huffman() =
+    let a = hp_decode(gt_h("828684418cf1e3c2e5f23a6ba0ab90f4ff"), 0, hp_new(), Nil) in
+    let b = hp_decode(gt_h("828684be5886a8eb10649cbf"), 0, a.st, Nil) in
+    let c = hp_decode(gt_h("828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"), 0, b.st, Nil) in
+    a.ok == 1 and b.ok == 1 and c.ok == 1 and gt_show(a.hs, "") == ":method: GET|:scheme: http|:path: /|:authority: www.example.com|" and gt_show(b.hs, "") == ":method: GET|:scheme: http|:path: /|:authority: www.example.com|cache-control: no-cache|" and gt_show(c.hs, "") == ":method: GET|:scheme: https|:path: /index.html|:authority: www.example.com|custom-key: custom-value|"
+fn test_hpack_refuses_what_is_not_a_header_block() = (hp_decode(gt_h("ff"), 0, hp_new(), Nil)).ok == 0 and (hp_decode(gt_h("be"), 0, hp_new(), Nil)).ok == 0 and (hp_decode(gt_h("80"), 0, hp_new(), Nil)).ok == 0 and (hp_decode(gt_h("0003616263"), 0, hp_new(), Nil)).ok == 0 and (hp_decode(gt_h("000161830000"), 0, hp_new(), Nil)).ok == 0 and (hp_huff(gt_h("ffffffff"))).ok == 0 and (hp_huff(gt_h("00"))).ok == 0
+fn test_hpack_what_the_client_sends_reads_back() =
+    let long = gt_rep("v", 300) in
+    let d = hp_decode(hp_encode(Cons({k: ":method", v: "POST"}, Cons({k: "X-Mixed-Case", v: long}, Cons({k: "empty", v: ""}, Nil))), ""), 0, hp_new(), Nil) in
+    d.ok == 1 and gt_show(d.hs, "") == ":method: POST|x-mixed-case: " + long + "|empty: |"
+
+## --- Protocol Buffers ---------------------------------------------------------------------------------------------------
+fn gt_min() = 0 - 9223372036854775807 - 1
+fn test_protobuf_bytes_of_the_specification() = lcs_hex(pb_int(1, 150)) == "089601" and lcs_hex(pb_str(2, "testing")) == "120774657374696e67" and lcs_hex(pb_msg(3, pb_int(1, 150))) == "1a03089601" and lcs_hex(pb_int(1, 0 - 1)) == "08ffffffffffffffffff01" and lcs_hex(pb_int(1, 0 - 2)) == "08feffffffffffffffff01" and lcs_hex(pb_int(1, gt_min())) == "0880808080808080808001" and lcs_hex(pb_bool(4, true)) == "2001" and lcs_hex(pb_int(16, 1)) == "800101"
+fn test_protobuf_zigzag() = lcs_hex(pb_sint(1, 0)) == "0800" and lcs_hex(pb_sint(1, 0 - 1)) == "0801" and lcs_hex(pb_sint(1, 1)) == "0802" and lcs_hex(pb_sint(1, 0 - 2)) == "0803" and lcs_hex(pb_sint(1, 2147483647)) == "08feffffff0f" and lcs_hex(pb_sint(1, 0 - 2147483648)) == "08ffffffff0f" and lcs_hex(pb_sint(1, gt_min())) == "08ffffffffffffffffff01" and lcs_hex(pb_sint(1, 9223372036854775807)) == "08feffffffffffffffff01" and pb_unzigzag(0) == 0 and pb_unzigzag(1) == 0 - 1 and pb_unzigzag(2) == 1 and pb_unzigzag(4294967294) == 2147483647 and pb_unzigzag(0 - 1) == gt_min() and pb_unzigzag(0 - 2) == 9223372036854775807
+fn test_protobuf_fixed_and_double() = lcs_hex(pb_fixed32(5, 3735928559)) == "2defbeadde" and lcs_hex(pb_fixed64(6, 1)) == "310100000000000000" and lcs_hex(pb_fixed64(6, 0 - 1)) == "31ffffffffffffffff" and lcs_hex(pb_double(7, f64_from_bits(4607182418800017408))) == "39000000000000f03f"
+fn gt_msg() = pb_str(1, "Jos" + gt_h("c3a9")) + pb_int(2, 0 - 7) + pb_msg(3, pb_int(1, 5) + pb_str(2, "in")) + pb_str(4, "a") + pb_str(4, "b") + pb_fixed32(5, 3735928559) + pb_fixed64(6, 0 - 1) + pb_sint(7, 0 - 300) + pb_int(2, 9)
+fn test_protobuf_reads_what_it_writes() =
+    let d = pb_decode(gt_msg()) in
+    let inner = pb_decode(pb_get_bytes(d.fields, 3)) in
+    d.ok == 1 and pb_get_bytes(d.fields, 1) == "Jos" + gt_h("c3a9") and pb_get_int(d.fields, 2, 0) == 9 and inner.ok == 1 and pb_get_int(inner.fields, 1, 0) == 5 and pb_get_bytes(inner.fields, 2) == "in" and gt_len(pb_get_all(d.fields, 4)) == 2 and gt_nth(pb_get_all(d.fields, 4), 1) == "b" and pb_get_bytes(d.fields, 4) == "b" and pb_get_int(d.fields, 5, 0) == 3735928559 and pb_get_int(d.fields, 6, 0) == 0 - 1 and pb_unzigzag(pb_get_int(d.fields, 7, 0)) == 0 - 300 and pb_get_int(d.fields, 9, 77) == 77 and pb_get_bytes(d.fields, 9) == ""
+fn test_protobuf_negative_number_round_trip() = let d = pb_decode(pb_int(1, 0 - 1) + pb_int(2, gt_min()) + pb_int(3, 9223372036854775807)) in d.ok == 1 and pb_get_int(d.fields, 1, 0) == 0 - 1 and pb_get_int(d.fields, 2, 0) == gt_min() and pb_get_int(d.fields, 3, 0) == 9223372036854775807
+fn test_protobuf_refuses_a_cut_message() = (pb_decode(gt_h("0896"))).ok == 0 and (pb_decode(gt_h("1205616263"))).ok == 0 and (pb_decode(gt_h("0d0102"))).ok == 0 and (pb_decode(gt_h("0b"))).ok == 0 and (pb_decode(gt_h("0001"))).ok == 0 and (pb_decode("")).ok == 1
+
+## --- gRPC framing, addresses, refusals -----------------------------------------------------------------------------------
+fn test_grpc_message_framing() =
+    let two = grpc_frames(Cons("abc", Cons("", Cons("z", Nil))), "") in
+    let s = grpc_split(two, 0, Nil) in
+    lcs_hex(two) == "00000000036162630000000000" + "00000000017a" and s.ok == 1 and gt_len(s.msgs) == 3 and gt_nth(s.msgs, 0) == "abc" and gt_nth(s.msgs, 1) == "" and gt_nth(s.msgs, 2) == "z" and (grpc_split(slice(two, 0, 7), 0, Nil)).ok == 0 and (grpc_split(gt_h("0100000001") + "x", 0, Nil)).ok == 0 and grpc_unpct("not%20found%3A%20caf%C3%A9 100%", 0, "") == "not found: caf" + gt_h("c3a9") + " 100%"
+fn test_addresses() =
+    let a = h2_url("https://api.example.org") in
+    let b = h2_url("http://127.0.0.1:50051/ignored") in
+    a.ok == 1 and a.secure and a.host == "api.example.org" and a.port == 443 and a.auth == "api.example.org" and b.ok == 1 and b.secure == false and b.host == "127.0.0.1" and b.port == 50051 and b.auth == "127.0.0.1:50051" and (h2_url("ftp://x")).ok == 0 and (h2_url("https://")).ok == 0 and (h2_url("http://host:port")).ok == 0
+fn test_refusals_without_a_network() =
+    let o = grpc_open("gopher://nowhere", 500) in
+    let c = grpc_call(o.conn, "/a.B/C", "x", Nil, 500) in
+    let p = http2_open("http://127.0.0.1:1", 1500) in
+    o.ok == 0 and o.err != "" and c.ok == 0 and c.err != "" and c.status == 2 and p.ok == 0 and grpc_close(o.conn) == 0
+
+## --- TLS: the protocol name (ALPN) and certificates issued to an address -------------------------------------------------
+fn test_alpn_in_the_hello_and_in_the_answer() =
+    let r = gt_rep("r", 32) in
+    tl_ch_alpn(tl_hello("example.org", r, r, r, "h2")) == "h2" and tl_ch_alpn(tl_hello("127.0.0.1", r, r, r, "h2")) == "h2" and tl_ch_alpn(tl_hello("example.org", r, r, r, "http/1.1")) == "http/1.1" and count(tl_hello("example.org", r, r, r, "h2")) - count(tl_hello("127.0.0.1", r, r, r, "h2")) == 20 and tl_ee_alpn(gt_h("0800000b000900100005000302" + "6832")) == "h2" and tl_ee_alpn(gt_h("080000020000")) == ""
+fn gt_ca() = "-----BEGIN CERTIFICATE-----" + gt_nl() + "MIIBrDCCAVOgAwIBAgIUQQmWjCr/iFGZlJIwV6V1rs03xVwwCgYIKoZIzj0EAwIw" + gt_nl() + "IzEhMB8GA1UEAwwYTHVtZSB0ZXN0IHJvb3QgKGdycGNfb2spMCAXDTI2MTIxMzIz" + gt_nl() + "MTk0NVoYDzIwNTEwODA0MjMxOTQ1WjAjMSEwHwYDVQQDDBhMdW1lIHRlc3Qgcm9v" + gt_nl() + "dCAoZ3JwY19vaykwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR4fwMUwmUBPJOv" + gt_nl() + "jWt+7MHx7Mx2ik2hernC5J2jXyC04W9ZiTDtn5w1IGdIZhachmyJycya2rJh1Ni9" + gt_nl() + "gwjYDeYSo2MwYTAdBgNVHQ4EFgQUEFpsY5eql0lVzuBrNK6hG3bnSowwHwYDVR0j" + gt_nl() + "BBgwFoAUEFpsY5eql0lVzuBrNK6hG3bnSowwDwYDVR0TAQH/BAUwAwEB/zAOBgNV" + gt_nl() + "HQ8BAf8EBAMCAgQwCgYIKoZIzj0EAwIDRwAwRAIgHVpcma68jRlllxrIaGEcgQwJ" + gt_nl() + "unc6FuaDCz89p7yF8n0CIBtJUq8DOoVb5ZE7q2J+WmNvhyFb4VKioQfZP3VxNTm6" + gt_nl() + "-----END CERTIFICATE-----" + gt_nl()
+fn gt_leaf() = "-----BEGIN CERTIFICATE-----" + gt_nl() + "MIIB4DCCAYWgAwIBAgIUVb+0q3YRNFq8IodB0m1vK55e9lswCgYIKoZIzj0EAwIw" + gt_nl() + "IzEhMB8GA1UEAwwYTHVtZSB0ZXN0IHJvb3QgKGdycGNfb2spMCAXDTI2MTIxMzIz" + gt_nl() + "MTk0NVoYDzIwNTEwNzI1MjMxOTQ1WjAZMRcwFQYDVQQDDA5sdW1lIGdycGMgdGVz" + gt_nl() + "dDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABOM1LLrkkmQ9oS2ZjFk4cXJzvKhM" + gt_nl() + "skkOWM50QbgfsSsVf2hrBA0s7pro1O5D6gk2o/oQJ8GZ3T8Qwj3/QKe8ez2jgZ4w" + gt_nl() + "gZswLAYDVR0RBCUwI4IJbG9jYWxob3N0hwR/AAABhxAAAAAAAAAAAAAAAAAAAAAB" + gt_nl() + "MAkGA1UdEwQCMAAwCwYDVR0PBAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0G" + gt_nl() + "A1UdDgQWBBS0gjwooItnbos6Zqf5BolaAmARwzAfBgNVHSMEGDAWgBQQWmxjl6qX" + gt_nl() + "SVXO4Gs0rqEbdudKjDAKBggqhkjOPQQDAgNJADBGAiEAvsWUCiVhpZGcvzFMI7ec" + gt_nl() + "Wikjotmhzeni8YGiQtEdAEICIQDQ9B7IHrTrlErK02uBncIOPljB6q4Ht0dEwIub" + gt_nl() + "6uSf6A==" + gt_nl() + "-----END CERTIFICATE-----" + gt_nl()
+fn gt_key() = "-----BEGIN PRIVATE KEY-----" + gt_nl() + "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgqIKDeKNNe1e0L/qS" + gt_nl() + "r6bUxYQpCLMMnFLcOBHgqhJ4RzChRANCAATjNSy65JJkPaEtmYxZOHFyc7yoTLJJ" + gt_nl() + "DljOdEG4H7ErFX9oawQNLO6a6NTuQ+oJNqP6ECfBmd0/EMI9/0CnvHs9" + gt_nl() + "-----END PRIVATE KEY-----" + gt_nl()
+fn gt_other() = "-----BEGIN CERTIFICATE-----" + gt_nl() + "MIIBsTCCAVegAwIBAgIUHEkUWXHxV1zdZ7A6qtZf8+iXmQwwCgYIKoZIzj0EAwIw" + gt_nl() + "LTErMCkGA1UEAwwiTHVtZSB0ZXN0IHJvb3QgdGhhdCBzaWduZWQgbm90aGluZzAg" + gt_nl() + "Fw0yNjEyMTMyMzIzMTZaGA8yMDUxMDgwNDIzMjMxNlowLTErMCkGA1UEAwwiTHVt" + gt_nl() + "ZSB0ZXN0IHJvb3QgdGhhdCBzaWduZWQgbm90aGluZzBZMBMGByqGSM49AgEGCCqG" + gt_nl() + "SM49AwEHA0IABHNrc8/UMgBOAnbPbYDCf1Ezde/J/xJe7ypOl8j8NhcQWlRpAkHB" + gt_nl() + "EyqghkZ8r40cIIv9TD3VHMS+yf5K6LF5ayOjUzBRMB0GA1UdDgQWBBTirvLPeZ8D" + gt_nl() + "vqBf5/lUfOWqRq7h9DAfBgNVHSMEGDAWgBTirvLPeZ8DvqBf5/lUfOWqRq7h9DAP" + gt_nl() + "BgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIBYj2t195Qs1sIK81+ap" + gt_nl() + "LUmslBmXTzBrK7KFCOXfy11lAiEAxp6Z+jbX+BBXEaKhVFYxw7KHriQDb2a+q401" + gt_nl() + "vrPYF1I=" + gt_nl() + "-----END CERTIFICATE-----" + gt_nl()
+fn gt_chain_for(host) = x509_verify_chain(pki_pem_certs(gt_leaf()), pki_pem_certs(gt_ca()), host, os_unix_time())
+fn test_certificate_for_an_address() =
+    let ips = (x509_parse(gt_nth(pki_pem_certs(gt_leaf()), 0))).ips in
+    gt_len(ips) == 2 and lcs_hex(gt_nth(ips, 0)) == "7f000001" and gt_chain_for("127.0.0.1") == "" and gt_chain_for("::1") == "" and gt_chain_for("0:0:0:0:0:0:0:1") == "" and gt_chain_for("localhost") == "" and gt_chain_for("127.0.0.2") != "" and gt_chain_for("::2") != "" and gt_chain_for("example.org") != "" and x509_verify_chain(pki_pem_certs(gt_leaf()), Nil, "127.0.0.1", os_unix_time()) != ""
+
+## --- the client against Node's http2 server -----------------------------------------------------------------------------
+fn gt_js() = "const http2 = require('http2'), https = require('https'), fs = require('fs');" + gt_nl() + "const a = process.argv;" + gt_nl() + "function varint(buf, i) {{ let v = 0, m = 1; for (;;) {{ const b = buf[i++]; v += (b & 127) * m; m *= 128; if (b < 128) return [v, i]; }} }}" + gt_nl() + "function enc(v) {{ const o = []; while (v >= 128) {{ o.push(128 + v % 128); v = Math.floor(v / 128); }} o.push(v); return Buffer.from(o); }}" + gt_nl() + "function frame(b) {{ const h = Buffer.alloc(5); h.writeUInt32BE(b.length, 1); return Buffer.concat([h, b]); }}" + gt_nl() + "function msgs(body) {{ const o = []; let i = 0; while (i + 5 <= body.length) {{ const n = body.readUInt32BE(i + 1); o.push(body.subarray(i + 5, i + 5 + n)); i += 5 + n; }} return o; }}" + gt_nl() + "function trailers(stream, t) {{ stream.on('wantTrailers', () => stream.sendTrailers(t)); }}" + gt_nl() + "function handle(stream, headers) {{" + gt_nl() + "  const chunks = [];" + gt_nl() + "  stream.on('data', c => chunks.push(c));" + gt_nl() + "  stream.on('end', () => {{" + gt_nl() + "    const body = Buffer.concat(chunks), path = headers[':path'];" + gt_nl() + "    if (path === '/plain') {{ stream.respond({{ ':status': 200, 'content-type': 'text/plain', 'x-method': headers[':method'], 'x-len': String(body.length) }}); stream.end('hello over h2'); return; }}" + gt_nl() + "    if (path === '/quit') {{ stream.respond({{ ':status': 200 }}); stream.end('bye'); setTimeout(() => process.exit(0), 200); return; }}" + gt_nl() + "    const m = msgs(body);" + gt_nl() + "    const head = {{ ':status': 200, 'content-type': 'application/grpc+proto', 'x-seen-auth': headers['authorization'] || '', 'x-big': String((headers['x-big'] || '').length), 'x-te': headers['te'] || '', 'x-timeout': headers['grpc-timeout'] || '', 'x-ctype': headers['content-type'] || '' }};" + gt_nl() + "    if (path === '/t.Echo/Say') {{" + gt_nl() + "      let i = 0, name = '', n = 0; const b = m[0];" + gt_nl() + "      while (i < b.length) {{ let t; [t, i] = varint(b, i); if (t === 10) {{ let l; [l, i] = varint(b, i); name = b.subarray(i, i + l).toString('utf8'); i += l; }} else if (t === 16) {{ [n, i] = varint(b, i); }} else break; }}" + gt_nl() + "      const s = Buffer.from('hi ' + name, 'utf8');" + gt_nl() + "      stream.respond(head, {{ waitForTrailers: true }}); trailers(stream, {{ 'grpc-status': '0' }});" + gt_nl() + "      stream.end(frame(Buffer.concat([Buffer.from([10]), enc(s.length), s, Buffer.from([16]), enc(n * 2)])));" + gt_nl() + "    }} else if (path === '/t.Echo/Raw') {{" + gt_nl() + "      stream.respond(head, {{ waitForTrailers: true }}); trailers(stream, {{ 'grpc-status': '0', 'x-count': String(m.length) }});" + gt_nl() + "      stream.end(Buffer.concat(m.map(frame)));" + gt_nl() + "    }} else if (path === '/t.Echo/Many') {{" + gt_nl() + "      stream.respond(head, {{ waitForTrailers: true }}); trailers(stream, {{ 'grpc-status': '0' }});" + gt_nl() + "      stream.write(frame(Buffer.from('one'))); stream.write(frame(Buffer.from('two'))); stream.end(frame(Buffer.from('three')));" + gt_nl() + "    }} else if (path === '/t.Echo/Fail') {{" + gt_nl() + "      stream.respond({{ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '5', 'grpc-message': 'not%20found%3A%20caf%C3%A9' }}, {{ endStream: true }});" + gt_nl() + "    }} else {{" + gt_nl() + "      stream.respond({{ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '12', 'grpc-message': 'no such method' }}, {{ endStream: true }});" + gt_nl() + "    }}" + gt_nl() + "  }});" + gt_nl() + "}}" + gt_nl() + "const tls = {{ cert: fs.readFileSync(a[5]), key: fs.readFileSync(a[6]) }};" + gt_nl() + "const s1 = http2.createServer(); s1.on('stream', handle); s1.listen(+a[2], '127.0.0.1');" + gt_nl() + "const s2 = http2.createSecureServer(tls); s2.on('stream', handle); s2.listen(+a[3], '127.0.0.1');" + gt_nl() + "const s3 = https.createServer(tls, (q, r) => {{ r.end('http/1.1 only'); }}); s3.listen(+a[4], '127.0.0.1');" + gt_nl() + "setTimeout(() => process.exit(0), 90000);" + gt_nl()
+fn gt_dir() = cham_tmp_dir() + "/lume_grpc_ok_" + str(os_getpid())
+fn gt_url(port) = "http://127.0.0.1:" + str(port)
+fn gt_urls(port) = "https://127.0.0.1:" + str(port)
+## the server takes a moment to listen: the first connection is tried for up to 20 seconds
+fn gt_connect(port, tries) =
+    let o = http2_open(gt_url(port), 2000) in
+    if o.ok == 1 then
+        (let r = http2_request(o.conn, "GET", "/plain", Nil, "", 3000) in if r.ok == 1 then {ok: 1, conn: r.conn} else if tries <= 0 then {ok: 0, conn: r.conn} else let z = http2_close(r.conn) + os_sleep_ms(200) in gt_connect(port, tries - 1))
+    else if tries <= 0 then
+        {ok: 0, conn: o.conn}
+    else
+        let z = os_sleep_ms(200) in gt_connect(port, tries - 1)
+fn gt_plain(c0) =
+    let a = http2_request(c0, "GET", "/plain", Nil, "", 20000) in
+    let b = http2_request(a.conn, "POST", "/plain", Cons({k: "Content-Type", v: "text/plain"}, Nil), gt_rep("p", 100), 20000) in
+    {conn: b.conn, ok: (if a.ok == 1 and a.status == 200 and a.data == "hello over h2" and http2_header(a, "X-Method") == "GET" and http2_header(a, "content-type") == "text/plain" and http2_header(a, "x-len") == "0" then true else gt_say("GET /plain: " + a.err + " " + str(a.status) + " " + a.data)) and (if b.ok == 1 and http2_header(b, "x-method") == "POST" and http2_header(b, "x-len") == "100" then true else gt_say("POST /plain: " + b.err))}
+fn gt_unary(c0) =
+    let r = grpc_call(c0, "/t.Echo/Say", pb_str(1, "Jos" + gt_h("c3a9")) + pb_int(2, 21), Cons({k: "authorization", v: "Bearer t0k"}, Nil), 20000) in
+    let d = pb_decode(r.data) in
+    {conn: r.conn, ok: (if r.ok == 1 and r.status == 0 and d.ok == 1 and pb_get_bytes(d.fields, 1) == "hi Jos" + gt_h("c3a9") and pb_get_int(d.fields, 2, 0) == 42 and h2_header(r.headers, "x-seen-auth") == "Bearer t0k" and h2_header(r.headers, "x-te") == "trailers" and h2_header(r.headers, "x-timeout") == "20000m" and h2_header(r.headers, "x-ctype") == "application/grpc" and h2_header(r.trailers, "grpc-status") == "0" then true else gt_say("unary: " + r.err + " status " + str(r.status) + " data " + lcs_hex(r.data) + " " + gt_show(r.headers, "")))}
+fn gt_stream(c0) =
+    let r = grpc_call(c0, "/t.Echo/Many", "", Nil, 20000) in
+    let m = grpc_call_many(r.conn, "/t.Echo/Raw", Cons("first", Cons("", Cons("third message", Nil))), Nil, 20000) in
+    {conn: m.conn, ok: (if r.ok == 1 and gt_len(r.messages) == 3 and gt_nth(r.messages, 0) == "one" and gt_nth(r.messages, 1) == "two" and gt_nth(r.messages, 2) == "three" and r.data == "one" then true else gt_say("server streaming: " + r.err + " " + str(gt_len(r.messages)))) and (if m.ok == 1 and gt_len(m.messages) == 3 and gt_nth(m.messages, 0) == "first" and gt_nth(m.messages, 1) == "" and gt_nth(m.messages, 2) == "third message" and h2_header(m.trailers, "x-count") == "3" then true else gt_say("client streaming: " + m.err))}
+fn gt_errors(c0) =
+    let f = grpc_call(c0, "/t.Echo/Fail", "x", Nil, 20000) in
+    let u = grpc_call(f.conn, "/t.Echo/Nope", "x", Nil, 20000) in
+    {conn: u.conn, ok: (if f.ok == 0 and f.status == 5 and f.message == "not found: caf" + gt_h("c3a9") and f.err == "grpc-status 5: not found: caf" + gt_h("c3a9") then true else gt_say("error answer: " + f.err + " " + str(f.status))) and (if u.ok == 0 and u.status == 12 and u.message == "no such method" then true else gt_say("unknown method: " + u.err + " " + str(u.status)))}
+## 1.5 MiB each way passes both flow-control windows several times; 20000 bytes of metadata need CONTINUATION frames
+fn gt_large(c0) =
+    let big = gt_rep("0123456789abcdef", 93750) in
+    let r = grpc_call(c0, "/t.Echo/Raw", big, Nil, 60000) in
+    let h = grpc_call(r.conn, "/t.Echo/Raw", "small", Cons({k: "x-big", v: gt_rep("h", 20000)}, Nil), 20000) in
+    {conn: h.conn, ok: (if r.ok == 1 and count(r.data) == 1500000 and r.data == big and h2_header(r.trailers, "x-count") == "1" then true else gt_say("large message: " + r.err + " got " + str(count(r.data)))) and (if h.ok == 1 and h.data == "small" and h2_header(h.headers, "x-big") == "20000" then true else gt_say("large metadata: " + h.err + " " + h2_header(h.headers, "x-big")))}
+fn gt_tls(tport, hport) =
+    let o = grpc_open(gt_urls(tport), 20000) in
+    let r = grpc_call(o.conn, "/t.Echo/Say", pb_str(1, "tls") + pb_int(2, 4), Nil, 20000) in
+    let d = pb_decode(r.data) in
+    let z = grpc_close(r.conn) in
+    let h1 = grpc_open(gt_urls(hport), 20000) in
+    let z2 = grpc_close(h1.conn) in
+    (if o.ok == 1 and r.ok == 1 and pb_get_bytes(d.fields, 1) == "hi tls" and pb_get_int(d.fields, 2, 0) == 8 then true else gt_say("over TLS: open '" + o.err + "' call '" + r.err + "'")) and (if h1.ok == 0 and h1.err != "" then true else gt_say("a server without HTTP/2 was accepted"))
+## a root that did not sign the server's certificate: the connection is refused
+fn gt_tls_untrusted(tport, dir) =
+    let w = fs_write_sync(dir + "/other.pem", gt_other()) in
+    let e = os_setenv("SSL_CERT_FILE", dir + "/other.pem") in
+    let o = grpc_open(gt_urls(tport), 20000) in
+    let z = grpc_close(o.conn) in
+    if o.ok == 0 then true else gt_say("a certificate from an unknown root was accepted")
+fn gt_client(port, dir) =
+    let c0 = gt_connect(port, 100) in
+    if c0.ok != 1 then
+        gt_say("the Node server did not start")
+    else
+        let a = gt_plain(c0.conn) in
+        let b = gt_unary(a.conn) in
+        let c = gt_stream(b.conn) in
+        let d = gt_errors(c.conn) in
+        let e = gt_large(d.conn) in
+        let f = gt_unary(e.conn) in
+        let old = os_getenv("SSL_CERT_FILE") in
+        let s = os_setenv("SSL_CERT_FILE", dir + "/ca.pem") in
+        let t = gt_tls(port + 1, port + 2) in
+        let u = gt_tls_untrusted(port + 1, dir) in
+        let back = (if old == "" then os_unsetenv("SSL_CERT_FILE") else os_setenv("SSL_CERT_FILE", old)) in
+        let q = http2_request(f.conn, "GET", "/quit", Nil, "", 5000) in
+        let z = http2_close(q.conn) in
+        a.ok and b.ok and c.ok and d.ok and e.ok and f.ok and t and u and f.conn.next == 23
+fn gt_sweep(dir) = fs_remove(dir + "/server.cjs") + fs_remove(dir + "/ca.pem") + fs_remove(dir + "/leaf.pem") + fs_remove(dir + "/leaf.key") + fs_remove(dir + "/other.pem") + fs_rmdir(dir)
+fn test_grpc_against_a_real_http2_server() =
+    let node = chameleon_runtime("node") in
+    if node == "" then
+        true
+    else
+        let dir = gt_dir() in
+        let port = 23000 + (os_getpid() * 3) % 20000 in
+        let m = fs_mkdir(dir) in
+        let w = fs_write_sync(dir + "/server.cjs", gt_js()) + fs_write_sync(dir + "/ca.pem", gt_ca()) + fs_write_sync(dir + "/leaf.pem", gt_leaf()) + fs_write_sync(dir + "/leaf.key", gt_key()) in
+        let pid = os_fork() in
+        if pid == 0 then
+            os_exit(os_run(node, Cons(dir + "/server.cjs", Cons(str(port), Cons(str(port + 1), Cons(str(port + 2), Cons(dir + "/leaf.pem", Cons(dir + "/leaf.key", Nil))))))))
+        else
+            let ok = gt_client(port, dir) in
+            let k = (if ok then 0 else os_kill(pid, 9)) in
+            let wt = os_waitpid(pid) in
+            let z = gt_sweep(dir) in
+            ok
+
+## --- public servers (only with LUME_TEST_NET=1) --------------------------------------------------------------------------
+fn test_http2_with_a_public_server() =
+    if os_getenv("LUME_TEST_NET") != "1" then
+        true
+    else
+        let o = http2_open("https://www.google.com", 15000) in
+        let r = http2_request(o.conn, "GET", "/", Cons({k: "user-agent", v: "lume-http2"}, Nil), "", 15000) in
+        let z = http2_close(r.conn) in
+        if o.ok == 1 and r.ok == 1 and r.status == 200 and count(r.data) > 1000 and http2_header(r, "content-type") != "" then true else gt_say("www.google.com: open '" + o.err + "' request '" + r.err + "' status " + str(r.status))
+fn test_grpc_with_a_public_server() =
+    if os_getenv("LUME_TEST_NET") != "1" then
+        true
+    else
+        let o = grpc_open("https://grpcb.in", 15000) in
+        let r = grpc_call(o.conn, "/grpcbin.GRPCBin/DummyUnary", pb_str(1, "hello from lume"), Nil, 15000) in
+        let n = grpc_call(r.conn, "/grpcbin.GRPCBin/NoSuchMethod", "", Nil, 15000) in
+        let z = grpc_close(n.conn) in
+        if o.ok == 1 and r.ok == 1 and r.status == 0 and pb_get_bytes((pb_decode(r.data)).fields, 1) == "hello from lume" and n.ok == 0 and n.status == 12 then true else gt_say("grpcb.in: open '" + o.err + "' call '" + r.err + "' unknown method status " + str(n.status))

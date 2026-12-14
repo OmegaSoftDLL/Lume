@@ -27,6 +27,19 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-13 (newest first)
+
+- gRPC CLIENT IN LUME (new module `grpc.src`, `use std/grpc`; no asm, no foreign library): HTTP/2 client (RFC 9113:
+  HPACK with the Huffman code generated from RFC 7541's table, CONTINUATION, flow control both ways, one request at a
+  time per connection), gRPC framing (`grpc_open`, `grpc_call`, `grpc_call_many`, `grpc_close`: unary, client streaming,
+  server streaming) and the Protocol Buffers wire format (`pb_*`). `tls.src` gained ALPN (`tls_open_alpn`,
+  `tls_upgrade_alpn`; the handshake fails unless the server names the protocol) and `tlspki.src` certificates issued to
+  an ADDRESS (iPAddress names, field `ips`; a host written as an address is never matched against a dNSName and gets no
+  SNI). Tests `grpc_ok.src`: RFC 7541 Appendix C, the protobuf specification's bytes, Node's `http2` server (h2c and
+  TLS, 1.5 MiB each way, 20000-byte metadata) and, with LUME_TEST_NET=1, www.google.com (HTTP/2) and grpcb.in (a real
+  gRPC service). Linux and Windows: 194/0. The test root/key inside grpc_ok.src are throwaway (nothing trusts them).
+  NOT there: compressed messages, bidirectional streaming (interleaved send/receive), a gRPC server.
+
 ## State on 2026-12-12 (newest first)
 
 - CHAMELEON DELIVERY (owner /goal: everything real, nothing simulated; commits 658b0f1a .. dc9f1e62, C:\Lume installed

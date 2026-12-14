@@ -8,6 +8,9 @@
 ##   tls_close(conn)                    sends close_notify and closes the socket
 ##   tls_upgrade(fd, host, ms)          the same handshake over a TCP connection already open (STARTTLS): -> {ok, err,
 ##                                      conn}; the connection then belongs to conn (tls_close closes it)
+##   tls_open_alpn(host, port, ms, alpn) / tls_upgrade_alpn(fd, host, ms, alpn)
+##                                      the same asking for one application protocol (ALPN: "h2" is HTTP/2); the
+##                                      handshake fails unless the server names it
 ##   tls_system_roots()                 the trusted roots: SSL_CERT_FILE, else /etc/ssl/certs/ca-certificates.crt (and
 ##                                      the other usual bundle paths) on Linux, the ROOT store through crypt32.dll on
 ##                                      Windows (opened by the chameleon, lchameleon)
@@ -107,8 +110,8 @@ fn tl_sendgo(fd, data, tries) =
 
 ## --- ClientHello ------------------------------------------------------------------------------------------------------
 fn tl_ext(t, body) = tl_u16(t) + tl_vec16(body)
-fn tl_hello(host, rnd, sid, xpub) =
-    let exts = tl_ext(0, tl_vec16(tl_byte(0) + tl_vec16(host))) + tl_ext(10, tl_vec16(tl_u16(29))) + tl_ext(13, tl_vec16(tl_u16(1027) + tl_u16(1283) + tl_u16(2052) + tl_u16(2053) + tl_u16(2054) + tl_u16(1025) + tl_u16(1281) + tl_u16(1537))) + tl_ext(43, tl_vec8(tl_u16(772))) + tl_ext(45, tl_vec8(tl_byte(1))) + tl_ext(51, tl_vec16(tl_u16(29) + tl_vec16(xpub))) + tl_ext(16, tl_vec16(tl_vec8("http/1.1"))) in
+fn tl_hello(host, rnd, sid, xpub, alpn) =
+    let exts = (if pki_host_ip(host) != "" then "" else tl_ext(0, tl_vec16(tl_byte(0) + tl_vec16(host)))) + tl_ext(10, tl_vec16(tl_u16(29))) + tl_ext(13, tl_vec16(tl_u16(1027) + tl_u16(1283) + tl_u16(2052) + tl_u16(2053) + tl_u16(2054) + tl_u16(1025) + tl_u16(1281) + tl_u16(1537))) + tl_ext(43, tl_vec8(tl_u16(772))) + tl_ext(45, tl_vec8(tl_byte(1))) + tl_ext(51, tl_vec16(tl_u16(29) + tl_vec16(xpub))) + tl_ext(16, tl_vec16(tl_vec8(alpn))) in
     let body = tl_u16(771) + rnd + tl_vec8(sid) + tl_vec16(tl_u16(4865) + tl_u16(4867)) + tl_vec8(tl_byte(0)) + tl_vec16(exts) in
     tl_byte(1) + tl_u24(count(body)) + body
 
@@ -212,21 +215,21 @@ fn tls_request_max(host, port, data, ms, max) =
         else
             let ep = epoll_create_fd() in
             let a = epoll_add(ep, fd, 1, 1) in
-            let r = tl_run({fd: fd, ep: ep, ms: ms, max: max, buf: ""}, host, data, roots) in
+            let r = tl_run({fd: fd, ep: ep, ms: ms, max: max, buf: ""}, host, data, roots, "http/1.1") in
             let z1 = net_close(fd) in
             let z2 = net_close(ep) in
             r
 fn lcs_isempty(xs) = match xs
     Nil        => true
     Cons(h, t) => false
-fn tl_run(c, host, data, roots) =
+fn tl_run(c, host, data, roots, alpn) =
     let xpriv = tl_rand(32) in
     let rnd = tl_rand(32) in
     let sid = tl_rand(32) in
     if count(xpriv) != 32 or count(rnd) != 32 then
         tl_fail("no system randomness")
     else
-        let ch = tl_hello(host, rnd, sid, lcs_x25519_base(xpriv)) in
+        let ch = tl_hello(host, rnd, sid, lcs_x25519_base(xpriv), alpn) in
         let s1 = tl_send(c, tl_byte(22) + tl_u16(769) + tl_vec16(ch)) in
         if s1 != 1 then
             tl_fail("send failed")
@@ -255,12 +258,24 @@ fn tl_run2(c, host, data, roots, ch, shm, xpriv) =
             let t1 = ch + shm in
             let chs = tl_derive(hs, "c hs traffic", t1) in
             let shs = tl_derive(hs, "s hs traffic", t1) in
-            tl_run3({c: c, k: tl_keys(shs, keylen), suite: sh.suite, msgs: ""}, host, data, roots, {hs: hs, chs: chs, shs: shs, keylen: keylen, asked: 0, ctx: ""}, t1)
+            tl_run3({c: c, k: tl_keys(shs, keylen), suite: sh.suite, msgs: ""}, host, data, roots, {hs: hs, chs: chs, shs: shs, keylen: keylen, asked: 0, ctx: "", alpn: tl_ch_alpn(ch)}, t1)
+## the application protocol (ALPN, RFC 7301): the one this ClientHello offers and the one EncryptedExtensions names
+fn tl_ext_body(s, i, end, want) = if i + 4 > end then "" else let n = tl_g16(s, i + 2) in if tl_g16(s, i) == want then slice(s, i + 4, i + 4 + n) else tl_ext_body(s, i + 4 + n, end, want)
+fn tl_alpn_first(b) = if count(b) < 3 or count(b) < 3 + ord_at(b, 2) then "" else slice(b, 3, 3 + ord_at(b, 2))
+fn tl_ch_alpn(ch) =
+    let a = 38 in
+    let b = a + 1 + ord_at(ch, a) in
+    let d = b + 2 + tl_g16(ch, b) in
+    let e = d + 1 + ord_at(ch, d) in
+    if count(ch) < e + 2 then "" else tl_alpn_first(tl_ext_body(ch, e + 2, count(ch), 16))
+fn tl_ee_alpn(m) = if count(m) < 6 then "" else tl_alpn_first(tl_ext_body(m, 6, count(m), 16))
 ## EncryptedExtensions, Certificate, CertificateVerify, Finished
 fn tl_run3(st, host, data, roots, ks, tr) =
     let ee = tl_nextmsg(st) in
     if ee.ok == 0 or ord_at(ee.m, 0) != 8 then
         tl_fail("expected EncryptedExtensions" + tl_why(ee.m))
+    else if ks.alpn != "http/1.1" and tl_ee_alpn(ee.m) != ks.alpn then
+        tl_fail("the server did not accept the protocol " + ks.alpn + (if tl_ee_alpn(ee.m) == "" then " (it named none)" else " (it chose " + tl_ee_alpn(ee.m) + ")"))
     else
         let cq = tl_nextmsg(ee.st) in
         let asked = (if cq.ok == 1 and ord_at(cq.m, 0) == 13 then 1 else 0) in
@@ -276,7 +291,7 @@ fn tl_run3(st, host, data, roots, ks, tr) =
                 tl_fail("certificate: " + verr)
             else
                 let tr2 = tr + ee.m + (if asked == 1 then cq.m else "") + ce.m in
-                let ks2 = {hs: ks.hs, chs: ks.chs, shs: ks.shs, keylen: ks.keylen, asked: asked, ctx: (if asked == 1 then slice(cq.m, 5, 5 + ord_at(cq.m, 4)) else "")} in
+                let ks2 = {hs: ks.hs, chs: ks.chs, shs: ks.shs, keylen: ks.keylen, asked: asked, ctx: (if asked == 1 then slice(cq.m, 5, 5 + ord_at(cq.m, 4)) else ""), alpn: ks.alpn} in
                 let cv = tl_nextmsg(ce.st) in
                 if cv.ok == 0 or ord_at(cv.m, 0) != 15 then
                     tl_fail("expected CertificateVerify" + tl_why(cv.m))
@@ -371,10 +386,10 @@ fn tl_h_put_raw(h, s) = let a = tl_h_set(h, 56, count(s)) in if count(s) == 0 th
 fn tl_h_put_plain(h, s) = let a = tl_h_set(h, 64, count(s)) in if count(s) == 0 then 0 else let b = buf_copy(h, tl_h_plain(), s, 0, count(s)) in 0
 fn tl_h_end(h) = if tl_h_get(h, 40) != 1 then 0 else let a = tl_h_set(h, 40, 0) in let b = net_close(tl_h_get(h, 0)) in let d = net_close(tl_h_get(h, 8)) in let e = buf_copy(h, 72, pki_zeros(64), 0, 64) in 0
 fn tl_no_conn(err) = {ok: 0, err: err, conn: buf_new(0)}
-fn tl_live(fd, host, ms, roots) =
+fn tl_live(fd, host, ms, roots, alpn) =
     let ep = epoll_create_fd() in
     let a = epoll_add(ep, fd, 1, 1) in
-    let r = tl_run({fd: fd, ep: ep, ms: ms, max: 0 - 1, buf: ""}, host, "", roots) in
+    let r = tl_run({fd: fd, ep: ep, ms: ms, max: 0 - 1, buf: ""}, host, "", roots, alpn) in
     if r.ok != 1 then
         (let z = net_close(fd) + net_close(ep) in tl_no_conn(r.err))
     else if count(r.live.c.buf) > 90000 then
@@ -382,14 +397,20 @@ fn tl_live(fd, host, ms, roots) =
     else
         {ok: 1, err: "", conn: tl_h_new(r.live)}
 ## the handshake over a TCP connection that is already open (after STARTTLS); the connection is closed when it fails
-fn tls_upgrade(fd, host, ms) =
+fn tls_upgrade(fd, host, ms) = tls_upgrade_alpn(fd, host, ms, "http/1.1")
+## the same, asking for one application protocol by its ALPN name ("h2" for HTTP/2): the handshake fails unless the
+## server names that protocol
+fn tls_upgrade_alpn(fd, host, ms, alpn) =
     let roots = tls_system_roots() in
     if fd < 0 then
         tl_no_conn("not a connection")
     else if lcs_isempty(roots) then
         (let z = net_close(fd) in tl_no_conn("no trusted roots found (set SSL_CERT_FILE to a PEM bundle)"))
     else
-        tl_live(fd, host, ms, roots)
+        tl_live(fd, host, ms, roots, (if alpn == "" then "http/1.1" else alpn))
+fn tls_open_alpn(host, port, ms, alpn) =
+    let fd = dns_tcp_connect_timeout(host, port, ms) in
+    if fd < 0 then tl_no_conn("cannot connect to " + host + ":" + str(port)) else tls_upgrade_alpn(fd, host, ms, alpn)
 fn tls_open(host, port, ms) =
     let fd = dns_tcp_connect_timeout(host, port, ms) in
     if fd < 0 then tl_no_conn("cannot connect to " + host + ":" + str(port)) else tls_upgrade(fd, host, ms)

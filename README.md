@@ -386,6 +386,9 @@ Implemented in [`compiler/stage1/lchameleon.src`](compiler/stage1/lchameleon.src
   `lume build --target wasm32-wasi`, for example — runs with no arguments, no environment and no folder.
 - **Tables**: `use std/dbf` reads and writes dBase, Clipper, Harbour and FoxPro tables with their memo files, checked both ways
   against Harbour.
+- **gRPC**: `use std/grpc` is a gRPC client written in Lume — HTTP/2 (HPACK, flow control), TLS 1.3 with ALPN and the
+  Protocol Buffers wire format, no foreign library — for unary, client-streaming and server-streaming calls; checked against
+  Node's `http2` server and a public gRPC service.
 - **The rule of the doors**: nothing enters unsigned or without a contract — a library, a runtime or a compiler is admitted when
   the system vouches for it (Authenticode / catalog signature on Windows, a root-owned file in root-owned folders on Linux) or
   when the program names its SHA-256.
