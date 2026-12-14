@@ -61,13 +61,32 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   then dies 90 s after the distro starts (`Wsl/Service/E_UNEXPECTED`); only `wsl --shutdown` clears it. Every heavy WSL
   run gets `LUME_HEAP_CAP`, a finite `ulimit -s` and `systemd-run --scope -p MemoryMax=...` (mem/_guard.sh,
   _diffc.sh). (3) A `|` inside an argument of `wsl -- grep ...` from Git Bash is a pipe on the other side: script file.
+- CALLBACKS, second half of the night (commits a5819173, a3d79e38, cc2cac5a; C:\Lume installed, 48 tools):
+  - `pub extern "c" fn` takes `f64` (C double) and `f32` (C float) parameters and results, mixed with integers
+    (05_codegen `lffi_export_stub_fp`; the Win64 wrapper reorders by position from the `.Lfpsig_NAME__sig_<i|d..>`
+    label the generator writes before the stub: 07_driver `lw_fpsig` / `lw_wargs`).
+  - C may call a Lume library from any thread: every exported function takes a re-entrant lock (`lffi_x_enter` /
+    `lffi_x_leave`, owner = %fs:0 / TEB). Four C threads at once crashed before. On Windows the waiter calls `Sleep`
+    directly (`lw_xwait`): the Win64 layer is NOT re-entrant between threads (three of four threads hung in
+    `__win_syscall` nanosleep while the lock holder was inside the layer).
+  - lasm: `movq %fs:N / %gs:N, %r64`, `cvtss2sd`, `cvtsd2ss`; lasm_gate has 26 families (its stale `nop` negative
+    case made the gate fail since the alignment work: fixed).
+  - `LUME_HEAP_CAP=6GB` is accepted (rt_fail.src `rtm_end`); cpython.src / cabi.src tests bind buffers before the
+    argument list. The other `buf_addr(<call>)` sites are direct `sys_call` arguments (nothing allocates in between).
+  - Tests: tests/chameleon/langs Linux 159/0, Windows 146/0 (twice); lchameleon 124/0 both; cabi 14/0; differential
+    old vs new compiler 799 same / 3 different (the 3 sources with exports); seed gate, seed check, fixpoint.
+  - A Lume LIBRARY never collects (runtime_core "library" note: the host may hold its pointers): 2000 callbacks that
+    each build a 1000-element list keep 50 MB. Documented in the manual; a collection at the outermost exit would free
+    what the host still points at, so it needs an explicit design (pins), not a switch.
+  - BLOCKED tonight, nothing to run them on: the Acer (ssh banner times out) and the Mac (port 22 times out) were
+    offline; this PC has no go, julia, PostgreSQL or libduckdb. So still open: the 438 battery, Go session, Julia
+    bridge, PostgreSQL / DuckDB verification, the macOS door, the never-run languages.
 - Chameleon on Windows (commit 98a59231): `bash.exe` in System32 / WindowsApps is the launcher of the Linux subsystem;
   it now gets the script as `/mnt/<drive>/...` (`cham_script_arg`). From PowerShell `test_every_installed_language_runs`
   failed for bash; lchameleon.src is 124/0 on Windows and Linux.
 - Still open from this work: lasm still peaks at 4.1 GB on that assembly (the parsed items); `vfnlookup` list callers
   in veval (the prover); the check/verify side (lcaas) was not measured on the large bundle; lmod's priv rename also
-  rewrites words inside `#` comments; the column of an error in a qualified call is the bundle's column; the heap cap
-  refuses `6GB` (accept a trailing B in rt_fail.src `rtm_end` at the next runtime round).
+  rewrites words inside `#` comments; the column of an error in a qualified call is the bundle's column.
 
 ## State on 2026-12-13 (newest first)
 
@@ -102,8 +121,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     postgres_ok.src / duckdb_ok.src. They compile and their refusal tests pass; no server or library was available
     (installing PostgreSQL / downloading libduckdb on the Acer was not permitted in that session). Run with
     LUME_TEST_POSTGRES=<conninfo> and LUME_TEST_DUCKDB_LIB=<libduckdb.so> before committing and documenting them.
-  - Still open: C ABI door on macOS (needs the Mach-O backend, item C), callbacks called later from another thread,
-    floating-point parameters in a callback, a julia call bridge (no julia on any machine), a session for go, gRPC.
+  - Still open: C ABI door on macOS (needs the Mach-O backend, item C), a julia call bridge (no julia on any
+    machine), a session for go. (Done since: gRPC client 12-13; callbacks with doubles and from any thread 12-14.)
     Never run on any machine: julia bun swift kotlin scala groovy dart fsharp racket clojure octave matlab.
 - LumeDesk requests 66-70 (all pure Lume over `ws_call` / COM vtables, no new asm, no runtime change):
   - 66 `win_window_list()` / `win_window_rect(hwnd)` (winsys.src): GetTopWindow/GetWindow walk (no callback), DWM
@@ -175,7 +194,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   file; dozens of files importing session/mesh/QUIC repeat the work (~7 min/file, >20 GB; client_app blew a 4 GB cap
   and FAILED = LIVE memory, not garbage; even lcaas's own full build times out >30 min on the same O(n²)). A GC tweak
   does nothing. INTERIM delivered: `lume build --incremental` (per-module .frag + interface-sig cache v2, validated:
-  correct binaries, reuses frags, lower peak) + `LUME_HEAP_CAP=4G` to `6G` (the suffix is K, M or G: `6GB` is refused). REAL FIX (next, big, focused): a per-module
+  correct binaries, reuses frags, lower peak) + `LUME_HEAP_CAP=4G` to `6G`. REAL FIX (next, big, focused): a per-module
   check/verify analysis cache by SHA-256, reused across files AND across check/test/prove/certify. See
   [[open-language-fixes]] #15.
 - STILL OPEN from the same report: #4 col-0 line silently accepted (parser layout) — needs the dev's EXACT minimal
