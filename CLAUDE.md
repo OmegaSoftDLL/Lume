@@ -49,6 +49,17 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   - The Darwin layer's working file is `build/macos-native/darwin_layer.s` (git-ignored, on the Mac AND here);
     `build/macos-native/sync_darwin_layer.src <root>` regenerates `rt_darwin_layer()` (round trip checked: identical).
     The seed assembler builds the layer too: no xmm / x87 outside the block the seed bridge cuts.
+  - THE WHOLE TEST UNIVERSE RAN ON THE MAC (the 165 files of mem/tests_all.txt, `build/macos-native/tall.sh`, results
+    in `build/macos-native/ta_m/`): 163 clean at first, now all. What it found: `use sysinfo` had no macOS side for
+    `mem_info`, `uptime_secs`, `cpu_times`, `process_names` and the `index` of `net_interfaces` (now sysctl, and for
+    the CPU counters a Mach message: the layer's new call 1019 = mach_msg2, because XNU kills a process that uses the
+    old mach_msg trap; Mach trap numbers from 0x1000000 pass through the layer unchanged); getpgid (Linux 121) was
+    not mapped, so `os_kill_tree` never killed the group. lasm has no `pushq $imm`: push a zeroed register.
+  - `thismodule.name` (lmod `ns_self_als`): a module that defines a name one of its imports defines too could not
+    follow W0003's own fix-it for its own function (it became a method call, R0202). Only for shared names, never
+    when the module binds a local of the module's name. tests/namespaces/namespaces_ok.src was failing on every
+    system since the W0003-is-an-error change (it is not in the 438 battery). Old vs new lmod: 19 programs, same
+    binaries.
   - Found on the way, every system: `lume run` / `lume test` left LUME_SRC_MAP in the program's environment (a
     program that calls lumec got the stack-trace table: trust_root_gate / runtime_sync_gate failed when RUN and passed
     when built); the `embed("` path rewrite copied the source one character at a time (the driver's own build: 45 s

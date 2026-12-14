@@ -32,19 +32,23 @@
 ##     Physical memory: the total installed, the bytes a new allocation may still take (available), and the bytes
 ##     wholly unused (free). On Windows available and free are the same figure (the OS reports one). Linux:
 ##     /proc/meminfo (MemTotal / MemAvailable / MemFree, kB -> bytes); Windows: GlobalMemoryStatusEx (ullTotalPhys /
-##     ullAvailPhys) through the layer's generic Win32 call.
+##     ullAvailPhys) through the layer's generic Win32 call; macOS: sysctl hw.memsize, vm.page_free_count and
+##     vm.page_pageable_external_count (the file pages the kernel gives back under pressure).
 ## uptime_secs() -> int
-##     Seconds since the machine booted. Linux: the first field of /proc/uptime; Windows: GetTickCount64 / 1000.
+##     Seconds since the machine booted. Linux: the first field of /proc/uptime; Windows: GetTickCount64 / 1000;
+##     macOS: the clock minus sysctl kern.boottime.
 ## process_names() -> [{pid, name}]
 ##     Every process the caller may see: its pid and its short image name ("lume", "explorer.exe"). Linux: the numeric
-##     entries of /proc with /proc/<pid>/comm; Windows: CreateToolhelp32Snapshot + Process32FirstW/Process32NextW.
+##     entries of /proc with /proc/<pid>/comm; Windows: CreateToolhelp32Snapshot + Process32FirstW/Process32NextW;
+##     macOS: sysctl kern.proc.all (the name is at most 16 bytes there).
 ## cpu_times() -> {user, system, idle, total}
 ##     Cumulative CPU time since boot, summed over all logical processors, in milliseconds: the time spent in user
 ##     code (user), in the kernel (system), and idle (idle); total is their sum. Sample it twice and divide the
 ##     busy delta (user + system) by the total delta for a utilisation ratio over the interval. Linux: the aggregate
 ##     "cpu" line of /proc/stat (USER_HZ jiffies, 100 Hz -> 10 ms; iowait folds into idle, irq/softirq/steal into
 ##     system; guest/guest_nice are already inside user/nice). Windows: GetSystemTimes (FILETIME, 100 ns units;
-##     kernel time includes idle, so system is kernel minus idle).
+##     kernel time includes idle, so system is kernel minus idle). macOS: host_statistics (HOST_CPU_LOAD_INFO), a
+##     Mach message to the host port (ticks of 10 ms; nice counts as user).
 ## Written in Lume over sys_call; the programs that use them never name a system call.
 
 fn si_win() = os_platform() == "windows"
@@ -203,7 +207,7 @@ fn sid_of(i, xs) = match xs
     Cons(a, t) => if a.idx == i then Cons({ip: a.ip, prefix: a.prefix, family: a.family}, sid_of(i, t)) else sid_of(i, t)
 fn sid_join(ifs, ads) = match ifs
     Nil        => Nil
-    Cons(f, t) => if bit_and(f.flags, 8) != 0 then sid_join(t, ads) else Cons({name: f.name, mac: f.mac, up: bit_and(f.flags, 1), addresses: sid_of(f.idx, ads)}, sid_join(t, ads))
+    Cons(f, t) => if bit_and(f.flags, 8) != 0 then sid_join(t, ads) else Cons({name: f.name, index: f.idx, mac: f.mac, up: bit_and(f.flags, 1), addresses: sid_of(f.idx, ads)}, sid_join(t, ads))
 fn si_if_darwin() = let d = sid_dump() in let ms = sid_msgs(d.b, 0, d.n) in sid_join(sid_ifs(d.b, ms), sid_addrs(d.b, ms))
 
 fn net_interfaces() = if si_win() then si_if_win2(65536) else if os_platform() == "macos" then si_if_darwin() else si_if_linux()
@@ -250,11 +254,17 @@ fn si_memv(ls, key) = match ls
     Cons(l, t) => let w = si_words(l, 0, 0, Nil) in if si_nth(w, 0) == key then si_numat(si_nth(w, 1), 0) else si_memv(t, key)
 fn si_mem_linux() = let ls = si_lines(fs_read_file("/proc/meminfo"), 0, 0, Nil) in {total_bytes: si_memv(ls, "MemTotal:") * 1024, available_bytes: si_memv(ls, "MemAvailable:") * 1024, free_bytes: si_memv(ls, "MemFree:") * 1024}
 fn si_mem_win() = let b = si_put64(buf_new(64), 0, 64, 0) in let ok = bit_and(si_call("kernel32.dll", "GlobalMemoryStatusEx", Cons(buf_addr(b), Nil)), 4294967295) in if ok == 0 then {total_bytes: 0, available_bytes: 0, free_bytes: 0} else {total_bytes: si_u64(b, 8), available_bytes: si_u64(b, 16), free_bytes: si_u64(b, 16)}
-fn mem_info() = if si_win() then si_mem_win() else si_mem_linux()
+## macOS: sysctlbyname (XNU 274). Total is hw.memsize; free is the free page count; available adds the file-backed
+## pages the kernel gives back under pressure (vm.page_pageable_external_count), as "MemAvailable" does on Linux.
+fn sid_name64(name) = let nm = si_cz(name) in let b = buf_new(16) in let lb = si_put64(buf_new(8), 0, 16, 0) in let r = sys_call(33554706, buf_addr(nm), count(name), buf_addr(b), buf_addr(lb), 0) in if r != 0 or buf_len(nm) == 0 or buf_len(lb) != 8 then 0 else si_u64(b, 0)
+fn si_mem_darwin() = let total = sid_name64("hw.memsize") in let ps = sid_name64("hw.pagesize") in let free = sid_name64("vm.page_free_count") * ps in let av = free + sid_name64("vm.page_pageable_external_count") * ps in {total_bytes: total, available_bytes: (if av > total then total else av), free_bytes: free}
+fn mem_info() = if si_win() then si_mem_win() else if os_platform() == "macos" then si_mem_darwin() else si_mem_linux()
 
 ## --- uptime_secs -----------------------------------------------------------------------------------------------------
 fn si_uptime_win() = si_call("kernel32.dll", "GetTickCount64", Nil) / 1000
-fn uptime_secs() = if si_win() then si_uptime_win() else si_numat(fs_read_file("/proc/uptime"), 0)
+## macOS: kern.boottime is the wall-clock second the system started (a timeval)
+fn si_uptime_darwin() = let boot = sid_name64("kern.boottime") in if boot <= 0 then 0 else os_unix_time() - boot
+fn uptime_secs() = if si_win() then si_uptime_win() else if os_platform() == "macos" then si_uptime_darwin() else si_numat(fs_read_file("/proc/uptime"), 0)
 
 ## --- cpu_times -------------------------------------------------------------------------------------------------------
 ## Linux: the aggregate "cpu" line of /proc/stat, fields in USER_HZ jiffies (100 Hz -> 10 ms each). guest and
@@ -276,7 +286,27 @@ fn si_cpu_win() =
     let user = si_u64(b, 16) / 10000 in
     let system = kernel - idle in
     {user: user, system: system, idle: idle, total: user + system + idle}
-fn cpu_times() = if si_win() then si_cpu_win() else si_cpu_linux()
+## macOS: the kernel keeps these counters behind a Mach message, not a system call: host_statistics(host,
+## HOST_CPU_LOAD_INFO 3) is message 216 to the host port. Mach traps (class 0x1000000): mach_reply_port 26,
+## task_self 28, host_self 29, port deallocate 18, port mod_refs 19 (the reply port's receive right); the message
+## itself goes through the layer's call 1019 (mach_msg2: send 1 | receive 2 | a kernel-object call 0x200000000).
+## Request (40 bytes): header {{bits 0x1513 (copy-send, make-send-once), size, host, reply, voucher, id}}, the NDR
+## record (byte 4 = 1: little endian), flavor, count 4. Reply: header, NDR, return code at 32, count at 36, then
+## user / system / idle / nice ticks of 10 ms at 40.
+fn si_cpu_darwin() =
+    let host = sys_call(16777245, 0, 0, 0, 0, 0) in
+    let reply = sys_call(16777242, 0, 0, 0, 0, 0) in
+    let task = sys_call(16777244, 0, 0, 0, 0, 0) in
+    let m0 = sid_put32(sid_put32(sid_put32(sid_put32(sid_put32(buf_new(256), 0, 5395), 4, 40), 8, host), 12, reply), 20, 216) in
+    let m = sid_put32(sid_put32(buf_set(m0, 28, 1), 32, 3), 36, 4) in
+    let r = sys_call(1019, buf_addr(m), 8589934595, 256, 0, 0) in
+    let z = sys_call(16777235, task, reply, 1, 0 - 1, 0) + sys_call(16777234, task, host, 0, 0, 0) in
+    if r != 0 or buf_len(m) != 256 or si_u32(m, 32) != 0 or si_u32(m, 36) < 4 then {user: 0, system: 0, idle: 0, total: 0} else
+    let user = (si_u32(m, 40) + si_u32(m, 52)) * 10 in
+    let system = si_u32(m, 44) * 10 in
+    let idle = si_u32(m, 48) * 10 in
+    {user: user, system: system, idle: idle, total: user + system + idle}
+fn cpu_times() = if si_win() then si_cpu_win() else if os_platform() == "macos" then si_cpu_darwin() else si_cpu_linux()
 
 ## --- process_names ---------------------------------------------------------------------------------------------------
 fn si_procs_lin(names) = match names
@@ -297,7 +327,20 @@ fn si_procs_win() =
     let first = bit_and(si_call("kernel32.dll", "Process32FirstW", Cons(snap, Cons(buf_addr(b), Nil))), 4294967295) in
     let r = (if first == 0 then Nil else si_procs_win_loop(snap, b, Nil)) in
     let c = si_call("kernel32.dll", "CloseHandle", Cons(snap, Nil)) in r
-fn process_names() = if si_win() then si_procs_win() else si_procs_linux()
+## macOS: sysctl CTL_KERN 1 / KERN_PROC 14 / KERN_PROC_ALL 0 answers one kinfo_proc (648 bytes on x86-64) per
+## process: the pid at 40, the command name (at most 16 bytes) at 243
+fn sid_procs_at(b, o, n) = if o + 648 > n then Nil else Cons({pid: si_u32(b, o + 40), name: si_cname(b, o + 243, 0)}, sid_procs_at(b, o + 648, n))
+fn si_procs_darwin() =
+    let mib = sid_put32(sid_put32(sid_put32(sid_put32(buf_new(16), 0, 1), 4, 14), 8, 0), 12, 0) in
+    let lb = si_put64(buf_new(8), 0, 0, 0) in
+    let r0 = sys_call(33554634, buf_addr(mib), 4, 0, buf_addr(lb), 0) in
+    if r0 != 0 then Nil else
+    let cap = si_u64(lb, 0) + 64800 in
+    let b = buf_new(cap) in
+    let l2 = si_put64(lb, 0, cap, 0) in
+    let r1 = sys_call(33554634, buf_addr(mib), 4, buf_addr(b), buf_addr(lb), 0) in
+    if r1 != 0 or buf_len(mib) != 16 then Nil else sid_procs_at(b, 0, si_u64(lb, 0))
+fn process_names() = if si_win() then si_procs_win() else if os_platform() == "macos" then si_procs_darwin() else si_procs_linux()
 fn si_haspid(ps, pid) = match ps
     Nil        => false
     Cons(h, t) => if h.pid == pid then true else si_haspid(t, pid)

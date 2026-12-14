@@ -388,13 +388,14 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   /dev/ptmx); o ConPTY captura o filho so quando o host nao tem console proprio (servico / GUI)
 - Inventario: `use sysinfo` -> `fs_statvfs(caminho)` (total, livre, disponivel, tipo), `net_interfaces()` (nome,
                   index, MAC, up, enderecos com prefixo; sem loopback; index e o indice de interface do kernel que
-                  o route_add / route6_add recebem; Linux e Windows), `cpu_cores()` -> `{logical,
+                  o route_add / route6_add recebem), `cpu_cores()` -> `{logical,
                   performance, efficiency}` (CPUs hibridos: nucleos P / E; todos iguais: efficiency 0),
                   `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (segundos desde o
                   boot), `cpu_times()` -> `{user, system, idle, total}` em ms desde o boot somando todas as CPUs
                   (amostre duas vezes para uma taxa), `process_names()` -> lista de `{pid, name}`;
                   `fs_size(caminho)` -> bytes (0 se ausente),
-                  `fs_is_dir(caminho)` -> 1 / 0 (Linux e Windows; no Windows aceita um caminho `/tmp` ou `/c/...`)
+                  `fs_is_dir(caminho)` -> 1 / 0 (no Windows aceita um caminho `/tmp` ou `/c/...`). Tudo isso no
+                  Linux, no Windows e no macOS (la: sysctl, e uma mensagem Mach a porta do host para a CPU)
 - Sistema Apple (`use cocoa`; macOS, programa construido com `--link objc` ou `[ffi] libs = ["objc"]`; nos outros
                   sistemas tudo responde "ausente"): `cocoa_open()`, `cocoa_class(c, nome)`, `cocoa_sel(c, nome)`,
                   `cocoa_send(c, obj, sel, args)` / `cocoa_msg(c, obj, nome_sel, args)` (objc_msgSend com palavras),
@@ -1456,7 +1457,7 @@ print run_lumeputer_demo()
 | `[L0010]` | Ligacao              | Um simbolo definido duas vezes na mesma imagem, o que mandaria chamadas para a rotina errada. |
 | `[L0002]` | Escape de String     | Sequencia de escape desconhecida em string (validos: `\n`, `\r`, `\t`, `\b`, `\f`, `\0`, `\xHH`, `\'`, `\"`, `\\`, `\{`, `\}`, `\$`). |
 | `[W0002]` | Scanner de Segredos  | Chave privada ou token detectado no codigo-fonte durante `--protect`; remova o segredo literal. |
-| `[W0003]` | Nome Duplicado       | Um nome definido em dois modulos do mesmo programa e usado sem qualificar onde dois deles sao visiveis (um `let`, parametro ou padrao de match local com esse nome nao e tal uso) (erro de compilacao; usos totalmente qualificados nao avisam). Renomeie um, use `priv` em um, ou escreva `modulo.nome`. |
+| `[W0003]` | Nome Duplicado       | Um nome definido em dois modulos do mesmo programa e usado sem qualificar onde dois deles sao visiveis (um `let`, parametro ou padrao de match local com esse nome nao e tal uso) (erro de compilacao; usos totalmente qualificados nao avisam). Renomeie um, use `priv` em um, ou escreva `modulo.nome` (um modulo escreve o proprio nome do mesmo jeito: `estemodulo.nome`). |
 | `[W0004]` | f64 com int          | Um operador aritmetico mistura f64 e int (aviso: o int e convertido em execucao). Escreva `f64(n)` para deixar explicito, ou `f64_int(x)` para um resultado int. |
 | `[W0005]` | Obsoleto             | A funcao esta marcada com `## Deprecated: <mensagem>` (comentario logo acima dela) e e chamada de outro modulo. Ela continua funcionando por pelo menos uma versao MINOR inteira (docs/STABILITY.md); passe para a substituta indicada. |
 
