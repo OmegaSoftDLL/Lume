@@ -195,35 +195,55 @@ fn resitem(h, t, cs) = match h
 fn resdef(nm, ro, t, cs) = if isnumlbl(nm) then Cons(mklabel(ro, locname(nm, cntget(cs, nm))), reslocals(t, cntinc(cs, nm))) else Cons(mklabel(ro, nm), reslocals(t, cs))
 fn mklabel(ro, nm) = if ro == 1 then RL(nm) else TL(nm)
 
-## --- symbol table (256 hash buckets; each bucket preserves the association-list fallback) ---
-fn symhash_i(s, i, n, acc) = if i >= n then acc else symhash_i(s, i + 1, n, (acc * 31 + ord(at(s, i))) % 256)
-fn symhash(s) = symhash_i(s, 0, count(s), 0)
-
-fn symbucket_put(e, hash, bs) = match bs
-    Nil        => Cons({bucket: hash, entries: Cons(e, Nil)}, Nil)
-    Cons(b, t) => if b.bucket == hash then Cons({bucket: hash, entries: Cons(e, b.entries)}, t) else Cons(b, symbucket_put(e, hash, t))
-
-fn symbucket_map(xs, base, bs) = match xs
-    Nil        => bs
-    Cons(h, t) => let e = {nm: h.nm, v: base + h.o} in symbucket_map(t, base, symbucket_put(e, symhash(e.nm), bs))
-
-fn mapsym(xs, base) = symbucket_map(xs, base, Nil)
-
-fn symaddr_bucket(entries, nm) = match entries
+## --- symbol table: a map from a name to its address, a binary trie over a hash of the name with leaves of up to
+## four entries (arithmetic only: the seed has no bit operations). It was 256 buckets of lists: a program of a million
+## labels walked 4000 entries at every reference and compared every pair of a bucket for duplicates, so the assembly
+## of a 5 MB program (93 MB of text) did not finish in ten minutes. A symbol table is a list of such maps (text,
+## read-only data, bss), searched in that order.
+fn sy_hash(s, i, n, h) = if i >= n then h else sy_hash(s, i + 1, n, (h * 131 + ord(at(s, i))) % 1073741789)
+fn sy_key(s) = sy_hash(s, 0, count(s), 7)
+fn sy_assoc(items, nm) = match items
     Nil        => 0 - 1
-    Cons(h, t) => if h.nm == nm then h.v else symaddr_bucket(t, nm)
+    Cons(e, t) => if e.nm == nm then e.v else sy_assoc(t, nm)
+## the address of a name in one map, or -1
+fn sy_find(m, h, nm) = match m
+    Nil          => 0 - 1
+    SyLeaf(xs)   => sy_assoc(xs, nm)
+    SyNode(l, r) => if h % 2 == 0 then sy_find(l, h / 2, nm) else sy_find(r, h / 2, nm)
+fn sy_drop(items, nm) = match items
+    Nil        => Nil
+    Cons(e, t) => if e.nm == nm then t else Cons(e, sy_drop(t, nm))
+fn sy_over(xs, n) = match xs
+    Nil        => 0
+    Cons(e, t) => if n <= 0 then 1 else sy_over(t, n - 1)
+fn sy_part(xs, bit) = match xs
+    Nil        => Nil
+    Cons(e, t) => if e.h % 2 == bit then Cons({nm: e.nm, v: e.v, h: e.h / 2}, sy_part(t, bit)) else sy_part(t, bit)
+fn sy_leaf(xs) = if isnil(xs) == 1 then Nil else SyLeaf(xs)
+## d counts the hash bits already used: below 28 a full leaf splits, past it the leaf grows (equal hashes)
+fn sy_ins(m, e, d) = match m
+    Nil          => SyLeaf(Cons(e, Nil))
+    SyLeaf(xs)   => let ys = Cons(e, sy_drop(xs, e.nm)) in if d >= 28 or sy_over(ys, 4) == 0 then SyLeaf(ys) else SyNode(sy_leaf(sy_part(ys, 0)), sy_leaf(sy_part(ys, 1)))
+    SyNode(l, r) => let e2 = {nm: e.nm, v: e.v, h: e.h / 2} in if e.h % 2 == 0 then SyNode(sy_ins(l, e2, d + 1), r) else SyNode(l, sy_ins(r, e2, d + 1))
+## the later definition of a name replaces the earlier one (as the bucket lists answered the last one first)
+fn sy_put(m, nm, v) = sy_ins(m, {nm: nm, v: v, h: sy_key(nm)}, 0)
+fn sy_build(xs, base, m) = match xs
+    Nil        => m
+    Cons(h, t) => sy_build(t, base, sy_put(m, h.nm, base + h.o))
+
+fn mapsym(xs, base) = Cons(sy_build(xs, base, Nil), Nil)
 
 fn symaddr_h(syms, nm, hash) = match syms
     Nil        => 0
-    Cons(b, t) => if b.bucket == hash then let v = symaddr_bucket(b.entries, nm) in if v >= 0 then v else symaddr_h(t, nm, hash) else symaddr_h(t, nm, hash)
+    Cons(m, t) => let v = sy_find(m, hash, nm) in if v >= 0 then v else symaddr_h(t, nm, hash)
 
-fn symaddr(syms, nm) = symaddr_h(syms, nm, symhash(nm))
+fn symaddr(syms, nm) = symaddr_h(syms, nm, sy_key(nm))
 ## strict-mode predicate: is `nm` defined anywhere in the symbol table? (symaddr alone cannot
 ## distinguish "defined at address 0" from "missing"; real addresses are always >= 32768.)
 fn symlocated_h(syms, nm, hash) = match syms
     Nil        => 0
-    Cons(b, t) => if b.bucket == hash then (if symaddr_bucket(b.entries, nm) >= 0 then 1 else symlocated_h(t, nm, hash)) else symlocated_h(t, nm, hash)
-fn symlocated(syms, nm) = symlocated_h(syms, nm, symhash(nm))
+    Cons(m, t) => if sy_find(m, hash, nm) >= 0 then 1 else symlocated_h(t, nm, hash)
+fn symlocated(syms, nm) = symlocated_h(syms, nm, sy_key(nm))
 
 ## --- encoder: ModRM/SIB/REX + displacement (port of emit_rm) ---
 fn scalebits(x) = if x == 2 then 1 else if x == 4 then 2 else if x == 8 then 3 else 0
@@ -577,16 +597,10 @@ fn chkrefs1(encs, syms) = match encs
     Nil        => 0
     Cons(e, t) => let z = if e.reloc == 1 then chkinsref(e.ins, syms) else 0 in chkrefs1(t, syms)
 ## a symbol defined twice stops the link: otherwise one definition silently wins and every jump goes there
-fn dupmem(nm, es) = match es
+fn sy_dups(xs, m) = match xs
     Nil        => 0
-    Cons(h, t) => if h.nm == nm then 1 else dupmem(nm, t)
-fn dupentries(es) = match es
-    Nil        => 0
-    Cons(h, t) => if dupmem(h.nm, t) == 1 then ctfail("lasm: link error [L0010]: symbol '" + h.nm + "' is defined twice\n") else dupentries(t)
-fn dupbuckets(bs) = match bs
-    Nil        => 0
-    Cons(b, t) => let z = dupentries(b.entries) in dupbuckets(t)
-fn chkdups(lay, strict) = if strict == 0 then 0 else dupbuckets(mapsym(app(lay.tls, app(lay.rls, lay.bls)), 0))
+    Cons(h, t) => if sy_find(m, sy_key(h.nm), h.nm) >= 0 then ctfail("lasm: link error [L0010]: symbol '" + h.nm + "' is defined twice\n") else sy_dups(t, sy_put(m, h.nm, 0))
+fn chkdups(lay, strict) = if strict == 0 then 0 else sy_dups(app(lay.tls, app(lay.rls, lay.bls)), Nil)
 fn chkentry(syms, strict) = if strict == 1 and symlocated(syms, "_start") == 0 then ctfail("lasm: link error [L0001]: undefined entry symbol '_start'\n") else 0
 
 ## --- ELF64 container (VBASE 0x400000, 120-byte headers, one RWX PT_LOAD; or 232-byte dynamic ELF64 with PT_INTERP/PT_DYNAMIC/DT_NEEDED/PLT/GOT) ---
@@ -810,7 +824,9 @@ fn pe_sect1(name, vsize, rva, raw, ptr, chars) = app(app(str_nul_bytes(name, 0, 
 fn pe_sects(h) = app(pe_sect1(".text", h.tsize, 4096, h.traw, 512, 1610612768), app(pe_sect1(".rdata", h.rsize, h.rd, h.rraw, 512 + h.traw, 1073741888), app((if h.rsrc_vsize > 0 then pe_sect1(".rsrc", h.rsrc_vsize, h.rsrc_rva, h.rsrc_raw, h.rsrc_ptr, 1073741888) else Nil), pe_sect1(".bss", h.bvs, h.bs, 0, 0, 3221225600))))
 fn pe_headers(h) = let dos = app(Cons(77, Cons(90, zeros(58))), b4(64)) in let coff = app(b2(34404), app(b2(if h.rsrc_vsize > 0 then 4 else 3), app(b4(0), app(b4(0), app(b4(0), app(b2(240), b2(if h.dll == 1 then 8226 else 35))))))) in let hs = app(dos, app(Cons(80, Cons(69, Cons(0, Cons(0, Nil)))), app(coff, app(pe_opt(h), pe_sects(h))))) in app(hs, zeros(512 - len(hs)))
 fn asmpe(lay, needs, exts, strict) = asmpe2(lay, needs, exts, strict, 0)
-fn asmpe2(lay, needs, exts, strict, dll) = let base = if dll == 1 then 6442450944 else 4194304 in let groups = pe_groups(needs, pe_binds(exts, needs)) in let flat = pe_flat_slots(groups, 0) in let names = pe_names(flat) in let nth = len(flat) in let cs0 = lay.co in let tsize = cs0 + nth * 6 in let traw = pe_al(tsize, 512) in let rd = pe_al(4096 + tsize, 4096) in let rs = len(lay.robytes) in let io = pe_al(rs, 8) in let ndll = len(groups) in let ilt_off = io + (ndll + 1) * 20 in let nslot = nth + ndll in let iat_off = ilt_off + nslot * 8 in let hn_off = iat_off + nslot * 8 in let hnb = pe_hn_bytes(names) in let dn_off = hn_off + len(hnb) in let dnb = pe_dll_bytes(groups) in let isize = dn_off + len(dnb) in let globs = if dll == 1 then pe_sort(so_globls(lay.dyn), Nil) else Nil in let eo = pe_al(isize, 4) in let ex_sz = if dll == 1 then pe_ex_size(globs, pe_soname_go(1)) else 0 in let rl_o = pe_al(eo + ex_sz, 4) in let rvas = pe_rvas(lay.rofix, rd) in let rl_b = if dll == 1 then pe_relocs(rvas) else Nil in let rsize = if dll == 1 then rl_o + len(rl_b) else isize in let rraw = pe_al(rsize, 512) in let rsrc_rva = pe_al(rd + rsize, 4096) in let rsrc_body = (if dll == 1 then Nil else pe_rsrc_build(rsrc_rva)) in let rsrc_vsize = len(rsrc_body) in let rsrc_raw = pe_al(rsrc_vsize, 512) in let rsrc_ptr = 512 + traw + rraw in let bs = pe_al((if rsrc_vsize > 0 then rsrc_rva + rsrc_vsize else rd + rsize), 4096) in let bvs = if lay.boff > 0 then lay.boff else 16 in let syms = app(mapsym(app(mk_plt_tls(names, cs0, 0), lay.tls), base + 4096), app(mapsym(lay.rls, base + rd), mapsym(lay.bls, base + bs))) in let zref = chkrefs(lay.encs, syms, strict) in let zentry = if dll == 1 then so_chkglobs(globs, syms) else chkentry(syms, strict) in let ex_b = if dll == 1 then pe_exports(globs, pe_soname_go(1), rd + eo, syms, base) else Nil in let code = app(emitcode2b(lay.encs, syms, base + 4096), pe_thunk_code(flat, 0, cs0, rd + iat_off)) in let ilt = pe_ilt(groups, pe_hn_list(names, rd + hn_off)) in let idata = app(pe_idt(groups, pe_dll_rvas(groups, rd + dn_off), 0, rd + ilt_off, rd + iat_off), app(ilt, app(ilt, app(hnb, dnb)))) in let rbody = app(ro_final(lay, syms), app(zeros(io - rs), app(idata, if dll == 1 then app(zeros(eo - isize), app(ex_b, app(zeros(rl_o - eo - ex_sz), rl_b))) else Nil))) in let hdr = pe_headers({dll: dll, base: base, ex: if dll == 1 then rd + eo else 0, exsz: ex_sz, rl: if dll == 1 then rd + rl_o else 0, rlsz: len(rl_b), entry: if dll == 1 then 0 else symaddr(syms, "_start") - base, traw: traw, rraw: rraw, tsize: tsize, rsize: rsize, rd: rd, bs: bs, bvs: bvs, rsrc_rva: (if rsrc_vsize > 0 then rsrc_rva else 0), rsrc_vsize: rsrc_vsize, rsrc_raw: rsrc_raw, rsrc_ptr: rsrc_ptr, img: pe_al(bs + bvs, 4096), idt: rd + io, idtsz: (ndll + 1) * 20, iat: rd + iat_off, iatsz: nslot * 8}) in emitall(app(hdr, app(code, app(zeros(traw - tsize), app(rbody, app(zeros(rraw - rsize), app(rsrc_body, zeros(rsrc_raw - rsrc_vsize))))))))
+## the image is written section by section as it is encoded (as the ELF path does): one list holding every byte of
+## the code cost 24 bytes of memory per byte of program, several times over
+fn asmpe2(lay, needs, exts, strict, dll) = let base = if dll == 1 then 6442450944 else 4194304 in let groups = pe_groups(needs, pe_binds(exts, needs)) in let flat = pe_flat_slots(groups, 0) in let names = pe_names(flat) in let nth = len(flat) in let cs0 = lay.co in let tsize = cs0 + nth * 6 in let traw = pe_al(tsize, 512) in let rd = pe_al(4096 + tsize, 4096) in let rs = len(lay.robytes) in let io = pe_al(rs, 8) in let ndll = len(groups) in let ilt_off = io + (ndll + 1) * 20 in let nslot = nth + ndll in let iat_off = ilt_off + nslot * 8 in let hn_off = iat_off + nslot * 8 in let hnb = pe_hn_bytes(names) in let dn_off = hn_off + len(hnb) in let dnb = pe_dll_bytes(groups) in let isize = dn_off + len(dnb) in let globs = if dll == 1 then pe_sort(so_globls(lay.dyn), Nil) else Nil in let eo = pe_al(isize, 4) in let ex_sz = if dll == 1 then pe_ex_size(globs, pe_soname_go(1)) else 0 in let rl_o = pe_al(eo + ex_sz, 4) in let rvas = pe_rvas(lay.rofix, rd) in let rl_b = if dll == 1 then pe_relocs(rvas) else Nil in let rsize = if dll == 1 then rl_o + len(rl_b) else isize in let rraw = pe_al(rsize, 512) in let rsrc_rva = pe_al(rd + rsize, 4096) in let rsrc_body = (if dll == 1 then Nil else pe_rsrc_build(rsrc_rva)) in let rsrc_vsize = len(rsrc_body) in let rsrc_raw = pe_al(rsrc_vsize, 512) in let rsrc_ptr = 512 + traw + rraw in let bs = pe_al((if rsrc_vsize > 0 then rsrc_rva + rsrc_vsize else rd + rsize), 4096) in let bvs = if lay.boff > 0 then lay.boff else 16 in let syms = app(mapsym(app(mk_plt_tls(names, cs0, 0), lay.tls), base + 4096), app(mapsym(lay.rls, base + rd), mapsym(lay.bls, base + bs))) in let zref = chkrefs(lay.encs, syms, strict) in let zentry = if dll == 1 then so_chkglobs(globs, syms) else chkentry(syms, strict) in let ex_b = if dll == 1 then pe_exports(globs, pe_soname_go(1), rd + eo, syms, base) else Nil in let ilt = pe_ilt(groups, pe_hn_list(names, rd + hn_off)) in let idata = app(pe_idt(groups, pe_dll_rvas(groups, rd + dn_off), 0, rd + ilt_off, rd + iat_off), app(ilt, app(ilt, app(hnb, dnb)))) in let rbody = app(ro_final(lay, syms), app(zeros(io - rs), app(idata, if dll == 1 then app(zeros(eo - isize), app(ex_b, app(zeros(rl_o - eo - ex_sz), rl_b))) else Nil))) in let hdr = pe_headers({dll: dll, base: base, ex: if dll == 1 then rd + eo else 0, exsz: ex_sz, rl: if dll == 1 then rd + rl_o else 0, rlsz: len(rl_b), entry: if dll == 1 then 0 else symaddr(syms, "_start") - base, traw: traw, rraw: rraw, tsize: tsize, rsize: rsize, rd: rd, bs: bs, bvs: bvs, rsrc_rva: (if rsrc_vsize > 0 then rsrc_rva else 0), rsrc_vsize: rsrc_vsize, rsrc_raw: rsrc_raw, rsrc_ptr: rsrc_ptr, img: pe_al(bs + bvs, 4096), idt: rd + io, idtsz: (ndll + 1) * 20, iat: rd + iat_off, iatsz: nslot * 8}) in let z1 = emitall(hdr) in let z2 = emitcode_stream(lay.encs, syms, base + 4096) in let z3 = emitall(pe_thunk_code(flat, 0, cs0, rd + iat_off)) in let z4 = emitall(zeros(traw - tsize)) in let z5 = emitall(rbody) in let z6 = emitall(zeros(rraw - rsize)) in let z7 = emitall(rsrc_body) in emitall(zeros(rsrc_raw - rsrc_vsize))
 ## --- the DLL tail: export directory (names sorted, as the loader's binary search needs) and base relocations ---
 fn pe_soname_go(i) = if i + 1 >= os_arg_count() then "lume.dll" else if os_arg_at(i) == "--soname" then os_arg_at(i + 1) else pe_soname_go(i + 1)
 fn pe_ins(x, xs) = match xs
@@ -883,7 +899,10 @@ fn asmiso(lay, strict) = let cs = lay.co in let rs = len(lay.robytes) in let sym
 ## ([L0001]) instead of a silent jump to address 0 (#428, #19); `--lenient` / `--allow-undefined`
 ## keeps the historical address-0 resolution for inputs that intentionally rely on it. ---
 fn buildsyms(lay, cs, rs) = app(mapsym(lay.tls, 4194424), app(mapsym(lay.rls, 4194424 + cs), mapsym(lay.bls, 4194424 + cs + rs)))
-fn assemble_mode_iso(src, strict, iso) = let its = reslocals(parseitems(splitlines(src, 0), 0), Nil) in assemble_back(layout(tabias(its, cbias(its, iso)), 0, 0, 0), strict, iso)
+## the lines and the parsed items are needed only to lay the program out: they live in asm_layout's frame, so the
+## collector can free them (about 1.4 GB for a 93 MB assembly) before the symbols are resolved and the image written
+fn asm_layout(src, iso) = let its = reslocals(parseitems(splitlines(src, 0), 0), Nil) in layout(tabias(its, cbias(its, iso)), 0, 0, 0)
+fn assemble_mode_iso(src, strict, iso) = assemble_back(asm_layout(src, iso), strict, iso)
 ## where the code starts in the loaded image, modulo any alignment: the ELF headers come first (static 0x400078,
 ## dynamic 0x4000e8, shared object 176), a PE .text and a kernel start on a page. `.balign` in code aligns the real
 ## address, so each TA item learns this offset before the layout.
