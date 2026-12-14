@@ -252,7 +252,11 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
 - `lume prove <arquivo.src>`           Prova todos os contratos e leis.
 - `lume verify [--jobs=N] [--build-timeout-ms <ms>] <arquivo.src>...`  check, test, prove, a checagem de formato e
                   certify em muitos arquivos; cache por arquivo; cada etapa cronometrada. `--build-timeout-ms` eleva
-                  o teto por etapa (padrao 120 s, ou 600 s para bundle grande) para um prove/certify lento.
+                  o teto por etapa (padrao 120 s, ou 600 s para bundle grande) para um prove/certify lento. Um arquivo
+                  cujas obrigacoes nao provadas pertencem todas a modulos IMPORTADOS passa na etapa certify (a
+                  linha as nomeia: `[not proven in imported modules: ...]`); o modulo importado falha na propria
+                  linha. Um contrato ou lei que o provador deixa em aberto vai ao kernel de certificados antes
+                  de sair como `runtime_checked`.
 - `lume pkg publish|add|resolve|install [--store=DIR | --registry=URL|DIR|git+URL] [--cache=DIR] [--offline] [--allow-http] [--locked|--update] [--allow-failing]`, `lume pkg add NOME --git=URL [--rev=REV]` versoes de pacotes: registros remotos (indice HTTPS, arquivos conferidos por SHA-256 antes da extracao, dependencias git fixadas no lume.lock, instalacao offline pelo cache), store com testes e provas, requisitos `^`/`~`/`>=`/`<`, resolucao transitiva, lume_modules/, lume.lock respeitado nas instalacoes seguintes, recusa quando os testes ou provas do pacote falham;
   `lume pkg audit [dir]` confere os hashes do lock e o certificado de prova do pacote.
 - `use std/hash|csv|utf8|datetime|regex|deflate|zstd|http|tls`  biblioteca padrao: hashes, CSV, UTF-8, datas e fusos, regex, gzip / zlib, Zstandard, HTTP e HTTPS.

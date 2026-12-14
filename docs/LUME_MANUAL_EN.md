@@ -265,7 +265,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - `lume prove <file.src>`              Prove all contracts and laws (`QF_LIA` / `QF_ALIA`).
 - `lume verify [--jobs=N] [--build-timeout-ms <ms>] <file.src>...`  check, test, prove, the format check and certify
             many files; per-file cache by bundle hash; each step timed. `--build-timeout-ms` raises the per-step tool
-            budget (default 120 s, or 600 s for a large bundle) for a slow prove/certify.
+            budget (default 120 s, or 600 s for a large bundle) for a slow prove/certify. A file whose unproven
+            obligations all belong to IMPORTED modules passes its certify step (the line names them: `[not proven
+            in imported modules: ...]`); the imported module fails on its own line. A contract or law the prover
+            leaves open is put to the certificate kernel before it is reported `runtime_checked`.
 - `lume pkg publish|add|resolve|install [--store=DIR | --registry=URL|DIR|git+URL] [--cache=DIR] [--offline] [--allow-http] [--locked|--update] [--allow-failing]`, `lume pkg add NAME --git=URL [--rev=REV]` package versions: remote registries (HTTPS index, archives SHA-256-checked before extraction, git dependencies pinned in lume.lock, offline installs from the cache), store with tests and proofs, `^`/`~`/`>=`/`<` requirements, transitive resolution, lume_modules/, lume.lock honoured on later installs, refused when a package's own tests or proofs fail;
   `lume pkg audit [dir]` checks the lock file hashes and the package proof certificate.
 - `use std/hash|csv|utf8|datetime|regex|deflate|zstd|http|tls`  standard library: digests, CSV, UTF-8, dates and zones, regex, gzip / zlib, Zstandard, HTTP and HTTPS.
