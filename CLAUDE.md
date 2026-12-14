@@ -72,8 +72,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     pinned copy: measured). bun 1.4.5, dart 3.14.3, racket 8.15 run through the pinned door
     (`LUME_TEST_RT_bun=~/lume-langs/bun/bun-darwin-x64/bun`, `..._dart=~/lume-langs/dart/dart-sdk/bin/dart`,
     `..._racket=~/lume-langs/racket/racket/bin/racket`; new test
-    `test_every_language_named_by_the_environment_runs`). NOT run: PostgreSQL on Linux / Windows (the Windows
-    pinned door has no set), kotlin scala groovy clojure (need a JDK: not allowed yet), fsharp octave matlab swift.
+    `test_every_language_named_by_the_environment_runs`). Windows has the set too:
+    `chameleon_c_open_pinned_set(pins)` with `chameleon_pin` (the loader answers imports with the pinned modules
+    already loaded; test on this PC with another program's libssl-3-x64 + libcrypto-3-x64: alone refused, the set
+    loads), and both doors carry `open_pinned_set`. NOT run: PostgreSQL on Linux / Windows (no libpq / server
+    there), kotlin scala groovy clojure (need a JDK: not allowed yet), fsharp octave matlab swift.
   - THE WHOLE TEST UNIVERSE RAN ON THE MAC (the 165 files of mem/tests_all.txt, `build/macos-native/tall.sh`, results
     in `build/macos-native/ta_m/`): 163 clean at first, now all. What it found: `use sysinfo` had no macOS side for
     `mem_info`, `uptime_secs`, `cpu_times`, `process_names` and the `index` of `net_interfaces` (now sysctl, and for

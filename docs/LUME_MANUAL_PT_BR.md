@@ -699,7 +699,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      e seus modulos de extensao). Um argumento `d` / `f` sao os bits do double (`f64_bits(x)`).
      *Porta ABI C em execucao no Windows*: `chameleon_c_open(caminho)` carrega uma DLL assinada de System32 ou
      Program Files; `chameleon_c_open_pinned(caminho, sha256_hex)` carrega QUALQUER DLL cujo SHA-256 seja o escrito
-     no programa. Depois `chameleon_c_sym(lib, nome)` e `chameleon_c_call(fp, args)`: inteiros e ponteiros como
+     no programa. `chameleon_c_open_pinned_set(pins)` (lista de `chameleon_pin(caminho, sha256_hex)`,
+     dependencias primeiro, a biblioteca a abrir por ultimo) serve a uma DLL que importa outras da propria
+     pasta: o carregador atende as importacoes com os modulos fixados ja carregados, nunca pela pasta.
+     Depois `chameleon_c_sym(lib, nome)` e `chameleon_c_call(fp, args)`: inteiros e ponteiros como
      estao, um double como `f64_bits(x)`, um float como `ws_f32_of(f64_bits(x))`, em qualquer posicao;
      `chameleon_c_call_fp` (e `ws_callx` / `ws_vcallx` no winsys) devolvem o resultado de ponto flutuante em bits
      (`f64_from_bits(r)`). Passe um buffer como `buf_addr(b)` de um buffer preso por `let`. Auxiliares: `chameleon_c_cstr(s)`,
@@ -709,7 +712,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      caminho final do mesmo handle que foi conferido, e suas dependencias vem so de System32 (abra antes, com o
      hash dela, a dependencia que fica ao lado).
      *Um valor de porta para todo sistema*: `cabi_door()` (Linux) e `chameleon_door()` (Windows) devolvem o mesmo
-     registro (`open`, `open_global`, `open_pinned`, `sym`, `call`, `cstr`, `str_at`, `bytes_at`); um binding
+     registro (`open`, `open_global`, `open_pinned`, `open_pinned_set`, `sym`, `call`, `cstr`, `str_at`, `bytes_at`); um binding
      escrito sobre ele roda nos dois. Dois vem com a Lume: `use std/sqlite` (o SQLite do sistema:
      `sqlite_open(porta, caminho)`, `sqlite_exec`, `sqlite_query(db, sql, params)` -> `cols`, `rows`) e
      `use std/cpython` (CPython dentro do processo: `python_open(porta)`, `python_import`, `python_call`,

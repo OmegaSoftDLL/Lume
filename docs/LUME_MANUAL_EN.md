@@ -729,6 +729,9 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      extension modules). A `d` / `f` argument is the bits of the double (`f64_bits(x)`).
      *Run-time C ABI door on Windows*: `chameleon_c_open(path)` loads a signed DLL from System32 or Program Files;
      `chameleon_c_open_pinned(path, sha256_hex)` loads ANY DLL whose SHA-256 is the one written in the program.
+     `chameleon_c_open_pinned_set(pins)` (a list of `chameleon_pin(path, sha256_hex)`, dependencies first, the
+     library to open last) is for a DLL that imports others of its own folder: the loader answers the imports
+     with the pinned modules already loaded, never from the folder.
      Then `chameleon_c_sym(lib, name)` and `chameleon_c_call(fp, args)`: integers and pointers as they are, a
      double as `f64_bits(x)`, a float as `ws_f32_of(f64_bits(x))`, in any position; `chameleon_c_call_fp` (and
      `ws_callx` / `ws_vcallx` in winsys) answer a floating-point result as bits (`f64_from_bits(r)`). Pass a
@@ -739,7 +742,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      final path of the very handle that was hashed, and its dependencies come from System32 alone (open a
      dependency that sits beside it first, under its own pin).
      *One door value for every system*: `cabi_door()` (Linux) and `chameleon_door()` (Windows) answer the same
-     record (`open`, `open_global`, `open_pinned`, `sym`, `call`, `cstr`, `str_at`, `bytes_at`); a binding written
+     record (`open`, `open_global`, `open_pinned`, `open_pinned_set`, `sym`, `call`, `cstr`, `str_at`, `bytes_at`); a binding written
      against it runs on both. Two ship with Lume: `use std/sqlite` (the system's SQLite: `sqlite_open(door,
      path)`, `sqlite_exec`, `sqlite_query(db, sql, params)` -> `cols`, `rows`) and `use std/cpython` (CPython
      inside the process: `python_open(door)`, `python_import`, `python_call`, `python_eval`, values both ways;
