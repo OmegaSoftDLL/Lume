@@ -172,7 +172,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   file; dozens of files importing session/mesh/QUIC repeat the work (~7 min/file, >20 GB; client_app blew a 4 GB cap
   and FAILED = LIVE memory, not garbage; even lcaas's own full build times out >30 min on the same O(n²)). A GC tweak
   does nothing. INTERIM delivered: `lume build --incremental` (per-module .frag + interface-sig cache v2, validated:
-  correct binaries, reuses frags, lower peak) + `LUME_HEAP_CAP=4-6GB`. REAL FIX (next, big, focused): a per-module
+  correct binaries, reuses frags, lower peak) + `LUME_HEAP_CAP=4G` to `6G` (the suffix is K, M or G: `6GB` is refused). REAL FIX (next, big, focused): a per-module
   check/verify analysis cache by SHA-256, reused across files AND across check/test/prove/certify. See
   [[open-language-fixes]] #15.
 - STILL OPEN from the same report: #4 col-0 line silently accepted (parser layout) — needs the dev's EXACT minimal
