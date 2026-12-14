@@ -1838,13 +1838,31 @@ fn lv_key(root, f, tools) = let bm = ld_bundle_text_map(root, f, "verify") in lc
 fn lv_run(root, self, f, steps, out) = lv_runt(root, self, f, steps, out, "")
 fn lv_runt(root, self, f, steps, out, acc) = match steps
     Nil        => {fail: "", times: acc}
-    Cons(s, t) => let t0 = os_monotonic_ns() in let rc = os_run_capture_timeout(self, lv_args(s, f), out, out + ".err", 1800000) in let acc2 = (if acc == "" then "" else acc + ", ") + s + " " + lv_secs(os_monotonic_ns() - t0) in if rc != 0 and lv_nothing_to_certify(s, out) == 0 then (let sig = bit_and(rc, 127) in if sig != 0 and sig != 127 then {fail: s + ": killed by signal " + str(sig) + (if sig == 9 then " (out of memory?)" else "") + "  ::  " + lv_tail(fs_read_file(out) + fs_read_file(out + ".err")), times: acc2} else {fail: s + " (exit " + str(if rc % 256 == 0 then rc / 256 else rc) + "): " + lv_fail_detail2(s, fs_read_file(out) + fs_read_file(out + ".err")), times: acc2}) else lv_runt(root, self, f, t, out, acc2)
+    Cons(s, t) => let t0 = os_monotonic_ns() in let rc = os_run_capture_timeout(self, lv_args(s, f), out, out + ".err", 1800000) in let acc2 = (if acc == "" then "" else acc + ", ") + s + " " + lv_secs(os_monotonic_ns() - t0) in if rc != 0 and lv_nothing_to_certify(s, out) == 0 and lv_cert_imported(s, f, out) != "" then lv_runt(root, self, f, t, out, acc2 + " [not proven in imported modules: " + lv_cert_imported(s, f, out) + "]") else if rc != 0 and lv_nothing_to_certify(s, out) == 0 then (let sig = bit_and(rc, 127) in if sig != 0 and sig != 127 then {fail: s + ": killed by signal " + str(sig) + (if sig == 9 then " (out of memory?)" else "") + "  ::  " + lv_tail(fs_read_file(out) + fs_read_file(out + ".err")), times: acc2} else {fail: s + " (exit " + str(if rc % 256 == 0 then rc / 256 else rc) + "): " + lv_fail_detail3(s, f, fs_read_file(out) + fs_read_file(out + ".err")), times: acc2}) else lv_runt(root, self, f, t, out, acc2)
 fn lv_secs(ns) = let ms = ns / 1000000 in str(ms / 1000) + "." + lv_pad3(ms % 1000) + " s"
 fn lv_pad3(v) = if v < 10 then "00" + str(v) else if v < 100 then "0" + str(v) else str(v)
 ## a file without requires / ensures / laws has nothing to certify: lcert answers "unverified" with 0 obligations, which
 ## is not a failure of the file (its check, test, prove and format steps already passed)
 fn lv_nothing_to_certify(s, out) = if s != "certify" then 0 else if ld_contains_at(fs_read_file(out) + fs_read_file(out + ".err"), "\"total_obligations\":0,", 0) == 1 then 1 else 0
 fn lv_hex(k) = if ld_starts(k, "sha256:") == 1 then slice(k, 7, count(k)) else k
+## `certify` judges the whole bundle: one contract or law of an IMPORTED module that is not proven made every file
+## that imports it fail, each with the same obligation (LumeDesk request 75). In `lume verify` every file has its own
+## line, so the imported module already fails on its own: a file whose unproven obligations ALL belong to other
+## modules passes its certify step, and the line names them. An obligation counts as the file's own when the file's
+## text declares its name (`fn name(`, `law name(`, `type name`); a `call_requires` obligation is named after the
+## callee, not the caller, so it always counts as the file's own. Anything this scan cannot read stays a failure.
+fn lv_ci_base(nm) = let p = ld_find_sub(nm, "__priv_", 0) in if p >= count(nm) then nm else slice(nm, 0, p)
+fn lv_ci_has(s, t) = if ld_find_sub(s, t, 0) < count(s) then 1 else 0
+fn lv_ci_own(src, nm, kind) = let b = lv_ci_base(nm) in if kind == "call_requires" or kind == "" or b == "" then 1 else if lv_ci_has(src, "fn " + b + "(") == 1 or lv_ci_has(src, "law " + b + "(") == 1 or lv_ci_has(src, "type " + b + " ") == 1 or lv_ci_has(src, "type " + b + "=") == 1 then 1 else 0
+fn lv_ci_add(r, src, nm, kind) = if lv_ci_own(src, nm, kind) == 1 then {own: 1, names: r.names} else if lv_ci_has(", " + r.names + ",", ", " + nm + ",") == 1 then r else {own: 0, names: (if r.names == "" then nm else r.names + ", " + nm)}
+fn lv_ci_obj(s, p) = let o = lv_objstart(s, p) in slice(s, o, p)
+fn lv_ci_st(s, i, src, r) = let p = ld_find_sub(s, "\"status\":\"", i) in if p >= count(s) or r.own == 1 then r else let st = p + 10 in let stv = slice(s, st, lv_strend(s, st)) in if stv == "proven" or stv == "budget_checked" or stv == "structural_checked" then lv_ci_st(s, st, src, r) else let obj = lv_ci_obj(s, p) in lv_ci_st(s, st, src, lv_ci_add(r, src, lv_jval(obj, "name"), lv_jval(obj, "kind")))
+fn lv_ci_ck(s, i, src, r) = let p = ld_find_sub(s, "\"checked\":false", i) in if p >= count(s) or r.own == 1 then r else let obj = lv_ci_obj(s, p) in lv_ci_ck(s, p + 15, src, lv_ci_add(r, src, lv_jval(obj, "name"), lv_jval(obj, "kind")))
+## the FAIL line of a certify step leads with the first unproven obligation that is the file's OWN (an imported one
+## may come first in the list and is not what the author of this file has to fix)
+fn lv_cert_bad_own(s, i, src) = let p = ld_find_sub(s, "\"status\":\"", i) in if p >= count(s) then "" else let st = p + 10 in let stv = slice(s, st, lv_strend(s, st)) in if stv == "proven" or stv == "budget_checked" or stv == "structural_checked" then lv_cert_bad_own(s, st, src) else let hd = lv_ci_obj(s, p) in let nm = lv_jval(hd, "name") in if lv_ci_own(src, nm, lv_jval(hd, "kind")) == 0 then lv_cert_bad_own(s, st, src) else let obj = slice(s, p, ld_find_sub(s, "}}", p)) in let obl = lv_jval(obj, "obligation") in if obl == "" then lv_cert_bad_own(s, st, src) else let cex = lv_jval(obj, "counterexample") in "certify: '" + nm + "' " + stv + ": " + obl + (if cex != "" then "  counterexample: " + cex else "")
+fn lv_fail_detail3(step, f, s) = if step != "certify" then lv_fail_detail2(step, s) else let o = lv_cert_bad_own(s, 0, fs_read_file(f)) in if o == "" then lv_fail_detail2(step, s) else o + "  ::  " + lv_tail(s)
+fn lv_cert_imported(step, f, out) = if step != "certify" then "" else let s = fs_read_file(out) in if lv_ci_has(s, "\"total_obligations\":") == 0 or lv_ci_has(s, "\"diagnostics\":[{{") == 1 then "" else let src = fs_read_file(f) in let r = lv_ci_ck(s, 0, src, lv_ci_st(s, 0, src, {own: 0, names: ""})) in if r.own == 1 then "" else r.names
 ## a stored result line, marked as coming from the cache (the bundle and the tools are the same, so is the result)
 fn lv_cachedline(l) = let b = (if count(l) > 0 and at(l, count(l) - 1) == chr(10) then slice(l, 0, count(l) - 1) else l) in b + " (cached)" + chr(10)
 ## the failure text on one line, so a report line is one file

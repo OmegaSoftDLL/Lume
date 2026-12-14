@@ -76,7 +76,29 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     `chameleon_c_open_pinned_set(pins)` with `chameleon_pin` (the loader answers imports with the pinned modules
     already loaded; test on this PC with another program's libssl-3-x64 + libcrypto-3-x64: alone refused, the set
     loads), and both doors carry `open_pinned_set`. NOT run: PostgreSQL on Linux / Windows (no libpq / server
-    there), kotlin scala groovy clojure (need a JDK: not allowed yet), fsharp octave matlab swift.
+    there), fsharp octave matlab swift.
+  - KOTLIN, SCALA, GROOVY, CLOJURE (evening; owner allowed a JDK and the four in `~/lume-langs/` ON THE MAC): Temurin
+    21 (`jdk/jdk-21.0.13.1+2/Contents/Home`), kotlinc 2.5.0, scala 3.10.1, groovy 6.0.1, clojure tools 1.12.8
+    (installed by hand into `clojure/inst`; its first run fetches the Clojure jars into ~/.m2). `~/lume-langs/env5.sh`
+    exports every LUME_TEST_* name plus JAVA_HOME / PATH; with it lchameleon is 130/0 on the Mac (the four run
+    through the pinned door). A JDK in a user folder is refused by `chameleon_call` (not root-owned) and enters by
+    `chameleon_call_pinned`: test_isolated_java_when_installed now takes whichever the machine has. The whole
+    universe on the Mac at 02c6f191: 167 files clean.
+- LUMEDESK REQUEST 75 (check never ends on large modules; certify fails a file for an imported module's law):
+  - `lume check src/app/client_app.src` was stuck in ONE law (`sha3_out_bounded`): the size estimate of a
+    certificate term (`cs_cw_e`) counted a `match` as written, but the cleaner reduces a match whose scrutinee is a
+    constructor and inlines the calls of the arm (a fold over a literal table unrolls). `cs_cw_arms` now charges
+    every arm both ways. Measured: never ended (30 min) -> lcaas ends; `check` 143 s on the scratch copy (90 s of
+    it the driver's bundling on /mnt/c). 10 of 110 repository sources with contracts used to pass 240 s in certify.
+  - A contract or law the prover leaves open goes to the kernel (`lk_prove_term` on the certificate term) before it
+    is reported `runtime_checked` (`cs_kp_all`): the kernel already proved a `let` whose value is an `if` and the
+    range of `bit_and(x, mask)` over a non-linear x; lcaas gave up first. Old vs new lcaas, `certify` on 110
+    sources: 0 obligations lost, 24 files gained proofs, 5 more are kernel_verified.
+  - `lume verify`: a file whose unproven obligations all belong to imported modules passes certify and the line
+    says `[not proven in imported modules: ...]` (`lv_cert_imported`); a FAIL line leads with the file's own
+    obligation. `lume certify` of one file is unchanged (the certificate covers the bundle).
+  - lcaas ends with its parent on Linux (PR_SET_PDEATHSIG): a killed driver left lcaas running for hours.
+  - Tests: compiler/stage1/prover_kernel_ok.src. WSL here has no pgrep / pkill: use ps + awk.
   - THE WHOLE TEST UNIVERSE RAN ON THE MAC (the 165 files of mem/tests_all.txt, `build/macos-native/tall.sh`, results
     in `build/macos-native/ta_m/`): 163 clean at first, now all. What it found: `use sysinfo` had no macOS side for
     `mem_info`, `uptime_secs`, `cpu_times`, `process_names` and the `index` of `net_interfaces` (now sysctl, and for

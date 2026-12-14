@@ -3035,14 +3035,27 @@ fn cs_cw_e1(e, ft, d, env, w) = match e
     Rec(items)      => cs_cw_rec(items, ft, d, env, 1, w)
     RecT(tn, items) => cs_cw_rec(items, ft, d, env, 1, w)
     Call(cnm, args) => let ra = cs_cw_args(args, ft, d, env, {vals: Nil, s: 1, w: w}) in if d <= 4 and cnm != "old" and cs_vuser_shadows(cnm, ft) == 1 then cs_cw_inline(cs_fnlookup(cnm, ft), ra, ft, d) else cs_cw_r(ra.s, 1, if cnm == "__lume_rec_update" then 1 else 0, ra.w)
-    Match(sc, arms) => let rs = cs_cw_e(sc, ft, 5, env, w) in cs_cw_arms(arms, ft, env, cs_cw_sat(1 + rs.s), rs.w)
+    Match(sc, arms) => let rs = cs_cw_e(sc, ft, d, env, w) in cs_cw_arms(arms, ft, {d: d, env: env, v: rs}, {s: cs_cw_sat(1 + rs.s), lv: 1, k: 0}, rs.w)
     _               => cs_cw_r(1, 1, 0, w)
 ## a record value is substituted for the binder; any other value stays a `let`
 fn cs_cw_let(nm, rv, b, ft, d, env) = if rv.k == 1 then cs_cw_e(b, ft, d, Cons({nm: nm, s: rv.s, lv: rv.lv, k: 1}, env), rv.w) else let rb = cs_cw_e(b, ft, d, Cons(cs_cw_one(nm), env), rv.w) in cs_cw_r(cs_cw_sat(1 + rv.s + rb.s), 1, rb.k, rb.w)
-## a `match` is kept as written (its calls are not inlined), with the arguments substituted into it
-fn cs_cw_arms(xs, ft, env, s, w) = match xs
-    Nil        => cs_cw_r(s, 1, 0, w)
-    Cons(h, t) => let r = cs_cw_e(h.body, ft, 5, env, w) in cs_cw_arms(t, ft, env, cs_cw_sat(s + r.s), r.w)
+## a `match` has two outcomes in cs_cert_clean_e1: its scrutinee is cleaned (calls inlined) and, when that gives a
+## constructor, ONE arm is taken, the parts of the scrutinee substituted for the binders of its pattern, and cleaned
+## in turn (a `seq_fold` over a literal list unrolls this way, one inlining level per element); otherwise the match
+## stays as written. The count charges both for every arm -- as written, and inlined with each binder as large as
+## the whole scrutinee -- so it is an upper estimate whichever happens, and the walk steps cover the scrutinee that
+## is cleaned and then dropped. (It used to count the match as written only: a law over SHA-3, whose sponge folds
+## over literal tables, passed the count and its cleaning did not end in 30 minutes.)
+fn cs_cw_pbind(p, v, env) = match p
+    PBind(nm)      => Cons({nm: nm, s: v.s, lv: v.lv, k: v.k}, env)
+    PCons(tag, ps) => cs_cw_pbinds(ps, v, env)
+    _              => env
+fn cs_cw_pbinds(ps, v, env) = match ps
+    Nil        => env
+    Cons(p, t) => cs_cw_pbinds(t, v, cs_cw_pbind(p, v, env))
+fn cs_cw_arms(xs, ft, cx, acc, w) = match xs
+    Nil        => cs_cw_r(acc.s, acc.lv, acc.k, w)
+    Cons(h, t) => let r0 = cs_cw_e(h.body, ft, 5, cx.env, w) in let r1 = cs_cw_e(h.body, ft, cx.d, cs_cw_pbind(h.pat, cx.v, cx.env), r0.w) in cs_cw_arms(t, ft, cx, {s: cs_cw_sat(acc.s + r0.s + r1.s), lv: cs_cw_sat(acc.lv + r1.lv), k: (if r1.k == 1 then 1 else acc.k)}, r1.w)
 fn cs_cw_rec(xs, ft, d, env, s, w) = match xs
     Nil        => cs_cw_r(s, 1, 1, w)
     Cons(h, t) => let r = cs_cw_e(h.val, ft, d, env, w) in cs_cw_rec(t, ft, d, env, cs_cw_sat(s + r.s), r.w)
@@ -3418,7 +3431,15 @@ fn cs_bv_vsigs(vs) = match vs
 ## the proofs of the program as written (status and certificate terms), then the obligations left runtime_checked
 ## are proved again on the boolean reading (cs_bv_prog) and take a proven or refuted status from it; the terms stay
 ## those of the source, so `lcert --check-source` binds them as before
-fn cs_vprove_plus_term(prog, vsigs, invs, wcets, osigs) = let r = cs_vprove_plus_term1(prog, vsigs, invs, wcets, osigs) in if cs_bv_any_open(r.proofs) == 0 then r else let r2 = cs_vprove_plus_term1(cs_bv_prog(prog), cs_bv_vsigs(vsigs), invs, wcets, osigs) in {proofs: cs_bv_merge(r.proofs, r2.proofs), diags: cs_app(r.diags, cs_bv_newdiags(r2.diags, r.diags))}
+fn cs_vprove_plus_term(prog, vsigs, invs, wcets, osigs) = let r = cs_vprove_plus_term1(prog, vsigs, invs, wcets, osigs) in if cs_bv_any_open(r.proofs) == 0 then r else let r2 = cs_vprove_plus_term1(cs_bv_prog(prog), cs_bv_vsigs(vsigs), invs, wcets, osigs) in {proofs: cs_kp_all(cs_bv_merge(r.proofs, r2.proofs)), diags: cs_app(r.diags, cs_bv_newdiags(r2.diags, r.diags))}
+## last attempt for a contract or a law still open (no counterexample, no proof): the certificate kernel itself
+## (lcert.src) is asked about the certificate term. The kernel knows shapes this prover gives up on (a `let` whose
+## value is an `if`, the range of a `bit_and` with a constant mask over an argument that is not linear); what it
+## proves is exactly what `certify` and `lcert` check again, so the status can only say what the certificate will.
+fn cs_kp_one(h) = if h.status == "runtime_checked" and (h.kind == "contract" or h.kind == "law") and count(h.counterexample) == 0 and cs_cert_term_oversize(h.term) == 0 and lk_prove_term(h.term) == 1 then {name: h.name, kind: h.kind, status: "proven", obligation: h.obligation, term: h.term, counterexample: ""} else h
+fn cs_kp_all(pfs) = match pfs
+    Nil        => Nil
+    Cons(h, t) => Cons(cs_kp_one(h), cs_kp_all(t))
 fn cs_bv_any_open(pfs) = match pfs
     Nil        => 0
     Cons(h, t) => if h.status == "runtime_checked" then 1 else cs_bv_any_open(t)
@@ -5108,7 +5129,10 @@ fn caas_entry_dispatch(input) = if cs_startswith(input, "@focus ") == 1 then caa
 
 fn caas_native_mcp() = if os_arg_count() != 4 then ctfail("native MCP requires a bundle path and source hash\n") else let bundle = os_arg_at(2) in let content = fs_read_file(bundle) in let actual_hash = sha256_hex(content) in if actual_hash != os_arg_at(3) then ctfail("native MCP bundle hash mismatch\n") else let served = lcert_mcp("@sha256 " + actual_hash + "\n" + content) in os_exit(0)
 
-fn caas_main() = if os_arg_count() >= 2 and os_arg_at(1) == "@mcp-server" then caas_native_mcp() else caas_entry_dispatch(readall())
+## one request from standard input: the process is worth nothing once whoever asked is gone. A driver that is killed
+## (a timeout, Ctrl-C, a closed terminal) used to leave this process running on its own, for hours on a large
+## module; on Linux the kernel now ends it with its parent (PR_SET_PDEATHSIG = prctl 1, SIGKILL = 9).
+fn caas_main() = if os_arg_count() >= 2 and os_arg_at(1) == "@mcp-server" then caas_native_mcp() else let g = (if os_platform() == "linux" then sys_call(157, 1, 9, 0, 0, 0) else 0) in caas_entry_dispatch(readall())
 
 print caas_main()
 
