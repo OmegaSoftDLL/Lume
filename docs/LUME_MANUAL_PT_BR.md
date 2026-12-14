@@ -298,7 +298,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - `heap_stats()`               Retorna estatisticas do heap em tempo real
 - `gc_collect()` / `gc_count()` Forca uma coleta / conta as coletas
 - `lume run --memory <arq.src>` Mede o pico de memoria fisica (RSS em KB)
-- `LUME_HEAP_CAP=<bytes>`, `LUME_GC=on|off`, `LUME_GC_STRESS=<n>` Controlam o heap
+- `LUME_HEAP_CAP=<bytes>` (ou `512M`, `6G`, `6GB`), `LUME_GC=on|off`, `LUME_GC_STRESS=<n>` Controlam o heap
 
 ## 5.3 E-Capsules Reprodutiveis (`std.capsule`)
 - `lume capsule seal <arq.src> -o <saida.lcaps>` Sela codigo, entradas, saidas e SHA-256.
@@ -766,6 +766,14 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     err` (tambem `c`, `cpp`, `go`, `lume` para biblioteca de callback; `java` compila classes) e abra com `(door.open_pinned)(r.out, r.sha256)`;
     escreva o hash no programa quando a biblioteca for a que sera entregue. O compilador passa pela regra das
     portas (`chameleon_build_pinned(lang, chameleon_pin(caminho, sha256_hex), ...)` para um que o sistema nao garante).
+    *Biblioteca de callback em Lume*: `pub extern "c" fn nome(a: int, x: f64, s: str) -> f64` e uma funcao C da
+    biblioteca (ate 6 parametros). Um `int` e um inteiro de 64 bits ou um ponteiro (leia com `use std/cmem`), um
+    `f64` e um `double` de C e um `f32` um `float` de C (parametro ou resultado, misturado com inteiros em
+    qualquer ordem, Linux e Windows; a funcao ve um f64 nos dois casos), um `str` e uma string C. A biblioteca
+    mantem o que aloca ate o processo terminar (o hospedeiro pode guardar ponteiros dela): o callback deve
+    calcular, nao acumular. O C pode guardar a funcao e chama-la depois de QUALQUER thread: uma thread por vez
+    executa o codigo Lume da biblioteca (as outras esperam na entrada; a mesma thread pode entrar de novo
+    atraves do C), entao um callback nao deve esperar por outra thread que esteja chamando a biblioteca.
   - `python` (todo `def` de topo): `fn MOD_NOME(py, m, ...)` sobre `use std/cpython`; `MOD_load(py, pasta)` importa
     o arquivo; anotacoes `int float str bytes bool` convertem nos dois sentidos, o resto e um handle.
   - `java` (metodos e construtores publicos de uma classe, por descritor JNI): `fn CLASSE_NOME(vm, cls, ...)` sobre
@@ -806,8 +814,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   sem sinal, colecoes, objetos, entrada / saida, chamadas a outras bibliotecas) nunca e adivinhado: a funcao e
   deixada de fora e o modulo a cita com o motivo; toda funcao escrita passou pela checagem de tipos de Lume. Um
   `.sql` ou OpenAPI da o modulo do `lume adapt`. Para biblioteca que deve continuar na linguagem dela, use `lume adapt`.
-- **Ainda nao:** a porta ABI C em execucao no macOS, callbacks que o C guarda e chama depois de outra thread,
-  parametros de ponto flutuante em callback, ponte de chamada da porta isolada para julia (roda programas
+- **Ainda nao:** a porta ABI C em execucao no macOS,
+  ponte de chamada da porta isolada para julia (roda programas
   inteiros), sessao para go (cada chamada compila e inicia um programa). `lume chameleon` relata, em
   `doors`, o que as portas encontram nesta maquina (`chameleon_doors_json()`): para cada linguagem o runtime ou
   compilador no PATH, se o sistema o garante, se tem ponte de chamada e sessao. Os itens abaixo descrevem as leis

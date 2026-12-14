@@ -793,6 +793,13 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     `(door.open_pinned)(r.out, r.sha256)`; write the hash in the program once the library is the one that ships.
     The compiler passes the rule of the doors (`chameleon_build_pinned(lang, chameleon_pin(path, sha256_hex), ...)`
     for one the system does not vouch for).
+    *A callback library in Lume*: `pub extern "c" fn name(a: int, x: f64, s: str) -> f64` is a C function of the
+    library (at most 6 parameters). An `int` is a 64-bit integer or a pointer (read it with `use std/cmem`), an
+    `f64` is a C `double` and an `f32` a C `float` (parameter or result, mixed with integers in any order, Linux
+    and Windows; the function sees an f64 either way), a `str` a C string. The library keeps what it allocates
+    until the process ends (the host may hold its pointers): let a callback compute, not accumulate. C may keep the function and call it later from ANY thread: one thread at a time runs the
+    library's Lume code (the others wait at the entry; the same thread may enter again through C), so a callback
+    must not wait for another thread that is itself calling the library.
   - `python` (every top-level `def`): `fn MOD_NAME(py, m, ...)` over `use std/cpython`; `MOD_load(py, folder)`
     imports the file; `int float str bytes bool` annotations convert both ways, anything else is a handle.
   - `java` (the public methods and constructors of a class, by JNI descriptor): `fn CLASS_NAME(vm, cls, ...)` over
@@ -832,8 +839,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   input / output, calls to other libraries) is never guessed: the function is left out and the module names it
   with the reason; every function written has passed the Lume type check. A `.sql` or OpenAPI file gives the
   `lume adapt` module. For a library that must keep running in its own language, use `lume adapt` instead.
-- **Not yet:** the run-time C ABI door on macOS, callbacks C keeps and calls later from another thread, floating
-  point parameters in a callback, a call bridge of the isolated door for julia (it runs whole programs),
+- **Not yet:** the run-time C ABI door on macOS,
+  a call bridge of the isolated door for julia (it runs whole programs),
   a session for go (each call compiles and starts a program). `lume chameleon` reports, under `doors`, what
   the doors find on this machine (`chameleon_doors_json()`): for each language the runtime or compiler on PATH,
   whether the system vouches for it, whether it has a call bridge and a session. The items below describe the

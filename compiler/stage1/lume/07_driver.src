@@ -453,13 +453,24 @@ fn lw_ffi(asm) = let names = lw_externs(asm) in match names
 ## A DLL's exports are entered with the Win64 ABI (rcx, rdx, r8, r9, then the stack past 32 bytes of shadow space;
 ## rsi and rdi kept): each `.globl NAME` but _start gets a wrapper that moves the arguments to the registers of the
 ## Lume stub (now __lume_sysv_NAME) and keeps rsi / rdi. The library's lazy start-up starts the Win64 layer first.
-fn lw_globl_names(s, i, acc) = let p = ld_w_find(s, "    .globl ", i) in if p < 0 then acc else let e = ld_w_find(s, "\n", p) in let nm = slice(s, p + 11, if e < 0 then count(s) else e) in lw_globl_names(s, if e < 0 then count(s) else e, if nm == "_start" then acc else Cons(nm, acc))
+fn lw_globl_names(s, i, acc) = let p = ld_w_find(s, "    .globl ", i) in if p < 0 then acc else let e = ld_w_find(s, "\n", p) in let nm = slice(s, p + 11, if e < 0 then count(s) else e) in lw_globl_names(s, if e < 0 then count(s) else e, if nm == "_start" then acc else Cons({nm: nm, sig: lw_fpsig(s, p, nm)}, acc))
+## the classes of the parameters of an export with doubles: the label the generator wrote on the line before `.globl`
+fn lw_line_start(s, i) = if i <= 0 then 0 else if at(s, i - 1) == "\n" then i else lw_line_start(s, i - 1)
+fn lw_fpsig(s, p, nm) = if p < 2 or at(s, p - 2) != ":" then "" else let b = lw_line_start(s, p - 1) in let pre = ".Lfpsig_" + nm + "__sig_" in if p - 2 - b <= count(pre) or slice(s, b, b + count(pre)) != pre then "" else slice(s, b + count(pre), p - 2)
+fn lw_wsrc(p) = if p == 0 then "%rcx" else if p == 1 then "%rdx" else if p == 2 then "%r8" else if p == 3 then "%r9" else str(64 + (p - 4) * 8) + "(%rsp)"
+## Win64 -> SysV for the parameters of classes `sig`: position p holds an integer in its register (or stack slot) or a
+## double in xmm<p> (or the same stack slot); SysV wants the k-th integer in areg(k) and the j-th double in xmm<j>.
+## In rising p no source is overwritten before it is read (k <= p, j <= p); a double moves through the spare slot.
+fn lw_wargs(sig, p, k, j) = if p >= count(sig) then "" else if at(sig, p) == "d" then (if p >= 4 then "    movsd " + lw_wsrc(p) + ", %xmm" + str(j) + "\n" else if p == j then "" else "    movsd %xmm" + str(p) + ", (%rsp)\n    movsd (%rsp), %xmm" + str(j) + "\n") + lw_wargs(sig, p + 1, k, j + 1) else "    movq " + lw_wsrc(p) + ", " + areg(k) + "\n" + lw_wargs(sig, p + 1, k + 1, j)
 fn ld_w_find(s, pat, i) = if i + count(pat) > count(s) then 0 - 1 else if lw_match(s, i, pat, 0, count(pat)) == 1 then i else ld_w_find(s, pat, i + 1)
-fn lw_export_wrap(nm) = "    .globl " + nm + "\n" + nm + ":\n    pushq %rsi\n    pushq %rdi\n    subq $8, %rsp\n    movq %rcx, %rdi\n    movq %rdx, %rsi\n    movq %r8, %rdx\n    movq %r9, %rcx\n    movq 64(%rsp), %r8\n    movq 72(%rsp), %r9\n    call __lume_sysv_" + nm + "\n    addq $8, %rsp\n    popq %rdi\n    popq %rsi\n    ret\n__lume_sysv_" + nm + ":\n"
+fn lw_export_wrap(nm, sig) = "    .globl " + nm + "\n" + nm + ":\n    pushq %rsi\n    pushq %rdi\n    subq $8, %rsp\n" + (if sig == "" then "    movq %rcx, %rdi\n    movq %rdx, %rsi\n    movq %r8, %rdx\n    movq %r9, %rcx\n    movq 64(%rsp), %r8\n    movq 72(%rsp), %r9\n" else lw_wargs(sig, 0, 0, 0)) + "    call __lume_sysv_" + nm + "\n    addq $8, %rsp\n    popq %rdi\n    popq %rsi\n    ret\n__lume_sysv_" + nm + ":\n"
 fn lw_exports_rw(asm, names) = match names
-    Nil         => asm
-    Cons(nm, t) => lw_exports_rw(lw_replace(asm, "    .globl " + nm + "\n" + nm + ":\n", lw_export_wrap(nm)), t)
-fn lw_exports(asm) = lw_replace(lw_exports_rw(asm, lw_globl_names(asm, 0, Nil)), "__lume_lib_init:\n    movq $1, __gc_off(%rip)\n", "__lume_lib_init:\n    call __win_start\n    movq $1, __gc_off(%rip)\n")
+    Nil        => asm
+    Cons(h, t) => lw_exports_rw(lw_replace(asm, "    .globl " + h.nm + "\n" + h.nm + ":\n", lw_export_wrap(h.nm, h.sig)), t)
+## the wait of a thread that finds the entry lock taken: on Windows it must not pass through the layer (another thread
+## is inside it): 256 yields (Sleep(0)), then one millisecond sleeps and yields in turns of 256
+fn lw_xwait(asm) = lw_replace(asm, "    subq $16, %rsp\n    movq $0, (%rsp)\n    movq $50000, 8(%rsp)\n    movq %rsp, %rdi\n    xorq %rsi, %rsi\n    movq $35, %rax\n    syscall\n    addq $16, %rsp\n    jmp .Lxw_", "    incq %r12\n    movq %r12, %rcx\n    shrq $8, %rcx\n    andq $1, %rcx\n    subq $32, %rsp\n    call Sleep\n    addq $32, %rsp\n    jmp .Lxw_")
+fn lw_exports(asm) = lw_replace(lw_replace(lw_exports_rw(lw_xwait(asm), lw_globl_names(asm, 0, Nil)), "    movq %fs:0, %rbx\n    cmpq %rbx, .Lrt_xown(%rip)\n", "    movq %gs:48, %rbx\n    cmpq %rbx, .Lrt_xown(%rip)\n"), "__lume_lib_init:\n    movq $1, __gc_off(%rip)\n", "__lume_lib_init:\n    call __win_start\n    movq $1, __gc_off(%rip)\n")
 
 fn lw_win64(asm) = let a1 = lw_replace(asm, runtime_hosted_init(), rt_win64_init()) in if a1 == asm then ctfail("lumec: [W0064] --win64 needs a hosted program (a `.kernel` image has no Windows form)\n") else rt_win64_imports() + lw_probe(lw_replace(lw_replace(lw_exports(lw_ffi(a1)), "    syscall\n", "    call __win_syscall\n"), ".Lrt_platform:\n    .asciz \"linux\"\n", ".Lrt_platform:\n    .asciz \"windows\"\n")) + rt_win64_layer()
 ## `lumec --lex`: only the lexer over the source (string literals, escapes, comments, """...""" strings): silent and

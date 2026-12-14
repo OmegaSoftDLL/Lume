@@ -47,7 +47,7 @@ fn lg_lib(lang, door, file, text) =
 ## --- a callback: C calls a function written in Lume -------------------------------------------------------------------
 ## the comparator qsort calls for every pair, and a counter kept in memory the caller owns (the 32-bit numbers are
 ## written and read as overlapping 64-bit words: the buffer has four spare bytes)
-fn lg_cb_src() = "use std/cmem\npub extern \"c\" fn lume_cmp(a: int, b: int) -> int / {{io, sys}} = let x = cmem_u64(a) in let y = cmem_u64(b) in if x < y then 0 - 1 else if x > y then 1 else 0\npub extern \"c\" fn lume_desc(a: int, b: int) -> int / {{io, sys}} = let x = cmem_i32(a) in let y = cmem_i32(b) in if x > y then 0 - 1 else if x < y then 1 else 0\npub extern \"c\" fn lume_count(counter: int, add: int) -> int / {{io, sys}} = let n = cmem_u64(counter) + add in let w = cmem_put_u64(counter, n) in n\nprint 0\n"
+fn lg_cb_src() = "use std/cmem\npub extern \"c\" fn lume_cmp(a: int, b: int) -> int / {{io, sys}} = let x = cmem_u64(a) in let y = cmem_u64(b) in if x < y then 0 - 1 else if x > y then 1 else 0\npub extern \"c\" fn lume_desc(a: int, b: int) -> int / {{io, sys}} = let x = cmem_i32(a) in let y = cmem_i32(b) in if x > y then 0 - 1 else if x < y then 1 else 0\npub extern \"c\" fn lume_count(counter: int, add: int) -> int / {{io, sys}} = let n = cmem_u64(counter) + add in let w = cmem_put_u64(counter, n) in n\nfn cb_build(n, acc) = if n == 0 then acc else cb_build(n - 1, Cons(n, acc))\nfn cb_total(xs, s) = match xs\n    Nil        => s\n    Cons(h, t) => cb_total(t, s + h)\nfn cb_rep(k, n, s) = if k == 0 then s else cb_rep(k - 1, n, s + cb_total(cb_build(n, Nil), 0))\npub extern \"c\" fn lume_work(n: int) -> int / {{io, sys}} = cb_rep(200, n, 0) % 1000000\npub extern \"c\" fn lume_scale3(x: f64, n: int, y: f64) -> f64 / {{io, sys}} = x * f64(str(n)) + y\npub extern \"c\" fn lume_mix6(a: int, x: f64, b: int, y: f64, c: int, z: f64) -> int / {{io, sys}} = a + b + c + f64_int(x + y + z)\npub extern \"c\" fn lume_f32(x: f32, n: int, y: f32) -> f32 / {{io, sys}} = x * f64(str(n)) + y\npub extern \"c\" fn lume_half(n: int) -> f64 / {{io, sys}} = f64(str(n)) / f64(\"2.0\")\nprint 0\n"
 fn lg_cb_put(b, i, xs) = match xs
     Nil        => b
     Cons(h, t) => lg_cb_put(buf_set_u64le(b, 8 * i, h), i + 1, t)
@@ -75,6 +75,72 @@ fn lg_callback(door, crt) =
         let said = (if ok then 0 else os_fd_write(2, "lume callback: " + r.err + " " + slice(r.log, 0, 900) + chr(10))) in
         let z = lg_sweep(d, ["lumecb.src", "lume_cb" + lg_ext(), "lume_cb.h"]) in
         ok
+## threads: the system starts four threads whose start routine IS the Lume function (pthread_create / CreateThread),
+## all at once, while this thread calls it too; each allocates two hundred lists and every answer must be right
+fn lg_cb_want(n) = (200 * (n * (n + 1) / 2)) % 1000000
+fn lg_th_start(door, sys, fnp, n) =
+    if os_platform() == "windows" then
+        (door.call)((door.sym)(sys, "CreateThread"), "iiiiiii", [0, 0, fnp, n, 0, 0])
+    else
+        let t = buf_new(8) in
+        let r = (door.call)((door.sym)(sys, "pthread_create"), "wiiii", [buf_addr(t), 0, fnp, n]) in
+        if r == 0 then buf_get_u64le(t, 0) else 0
+fn lg_th_join_win(door, sys, h) =
+    let w = (door.call)((door.sym)(sys, "WaitForSingleObject"), "wiw", [h, 120000]) in
+    let b = buf_new(8) in
+    let g = (door.call)((door.sym)(sys, "GetExitCodeThread"), "wii", [h, buf_addr(b)]) in
+    let z = (door.call)((door.sym)(sys, "CloseHandle"), "wi", [h]) in
+    if w == 0 and g != 0 then bit_and(buf_get_u64le(b, 0), 4294967295) else 0 - 1
+fn lg_th_join(door, sys, h) =
+    if os_platform() == "windows" then
+        lg_th_join_win(door, sys, h)
+    else
+        let b = buf_new(8) in
+        let r = (door.call)((door.sym)(sys, "pthread_join"), "wii", [h, buf_addr(b)]) in
+        if r == 0 then buf_get_u64le(b, 0) else 0 - 1
+fn lg_cb_threads(door, lib) =
+    let sys = (door.open)(if os_platform() == "windows" then os_getenv("SystemRoot") + chr(92) + "system32" + chr(92) + "kernel32.dll" else "libc.so.6") in
+    let w = (door.sym)(lib, "lume_work") in
+    let h1 = lg_th_start(door, sys, w, 1001) in
+    let h2 = lg_th_start(door, sys, w, 1002) in
+    let h3 = lg_th_start(door, sys, w, 1003) in
+    let h4 = lg_th_start(door, sys, w, 1004) in
+    let mine = (door.call)(w, "ii", [900]) in
+    let r1 = lg_th_join(door, sys, h1) in
+    let r2 = lg_th_join(door, sys, h2) in
+    let r3 = lg_th_join(door, sys, h3) in
+    let r4 = lg_th_join(door, sys, h4) in
+    let ok = sys.ok == 1 and w != 0 and h1 != 0 and h2 != 0 and h3 != 0 and h4 != 0 and mine == lg_cb_want(900) and r1 == lg_cb_want(1001) and r2 == lg_cb_want(1002) and r3 == lg_cb_want(1003) and r4 == lg_cb_want(1004) in
+    let said = (if ok then 0 else os_fd_write(2, "callback threads: " + str(mine) + " " + str(r1) + " " + str(r2) + " " + str(r3) + " " + str(r4) + chr(10))) in
+    ok
+## doubles across the boundary: C passes them in the floating-point registers (their own order on Linux, the
+## parameter's position on Windows), mixed with integers, and gets a double back the same way
+fn lg_cb_fp(door, lib) =
+    let s = (door.sym)(lib, "lume_scale3") in
+    let m = (door.sym)(lib, "lume_mix6") in
+    let h = (door.sym)(lib, "lume_half") in
+    let r1 = f64_from_bits((door.call)(s, "ddid", [f64_bits(f64("1.5")), 3, f64_bits(f64("0.25"))])) in
+    let r2 = f64_from_bits((door.call)(s, "ddid", [f64_bits(f64("-2.0")), 2, f64_bits(f64("10000000000.0"))])) in
+    let r3 = (door.call)(m, "iididid", [1, f64_bits(f64("1.5")), 2, f64_bits(f64("2.25")), 3, f64_bits(f64("3.25"))]) in
+    let r4 = f64_from_bits((door.call)(h, "di", [7])) in
+    let r5 = f64_from_bits((door.call)((door.sym)(lib, "lume_f32"), "ffif", [f64_bits(f64("1.5")), 3, f64_bits(f64("0.25"))])) in
+    f64_str(r5, 4) == "4.7500" and s != 0 and m != 0 and h != 0 and f64_str(r1, 4) == "4.7500" and f64_str(r2, 1) == "9999999996.0" and r3 == 13 and f64_str(r4, 2) == "3.50" and lg_cb_fp_c(door, s)
+## and as a true callback: a C library that receives the Lume function and calls it with doubles
+fn lg_cb_c_src() = "#ifdef _WIN32\n__declspec(dllexport)\n#endif\ndouble lume_apply(double (*f)(double, long long, double), double x, long long n) {{ double s = 0.0; long long i; for (i = 1; i <= n; i++) s += f(x, i, 0.5); return s; }}\n"
+fn lg_cb_fp_c(door, fnp) =
+    if chameleon_compiler("c") == "" then
+        true
+    else
+        let d = cham_work() in
+        let src = d + lg_sep() + "lumeapply.c" in
+        let out = d + lg_sep() + "lume_apply" + lg_ext() in
+        let w = fs_write_sync(src, lg_cb_c_src()) in
+        let r = lg_build("c", src, out) in
+        let lib = (if r.ok == 1 then (door.open_pinned)(out, r.sha256) else {ok: 0}) in
+        let got = (if lib.ok == 1 then f64_str(f64_from_bits((door.call)((door.sym)(lib, "lume_apply"), "didi", [fnp, f64_bits(f64("1.5")), 4])), 2) else "") in
+        let said = (if got == "17.00" then 0 else os_fd_write(2, "c callback with doubles: [" + got + "] " + r.err + " " + slice(r.log, 0, 900) + chr(10))) in
+        let z = lg_sweep(d, ["lumeapply.c", "lume_apply" + lg_ext(), "lume_apply.o", "lume_apply.obj", "lume_apply.lib", "lume_apply.exp", "lume_apply.pdb", "lume_apply.h"]) in
+        got == "17.00"
 fn lg_cb_run(door, lib, c, data, d32, counter) =
     let cmp = (door.sym)(lib, "lume_cmp") in
     let desc = (door.sym)(lib, "lume_desc") in
@@ -87,7 +153,7 @@ fn lg_cb_run(door, lib, c, data, d32, counter) =
     let key = buf_set_u64le(buf_new(8), 0, 42) in
     let hit = (door.call)((door.sym)(c, "bsearch"), "iiiiii", [buf_addr(key), buf_addr(data), 6, 8, cmp]) in
     let miss = (door.call)((door.sym)(c, "bsearch"), "iiiiii", [buf_addr(buf_set_u64le(key, 0, 43)), buf_addr(data), 6, 8, cmp]) in
-    cmp != 0 and desc != 0 and cnt != 0 and q != 0 and buf_len(key) == 8 and lg_cb_show(data, 0, 6, "") == "1 3 7 42 50 99 " and lg_cb_show32(d32, 0, 5, "") == "300 5 0 -1 -9 " and n1 == 40 and n2 == 42 and buf_get_u64le(counter, 0) == 42 and hit == buf_addr(data) + 24 and miss == 0
+    lg_cb_fp(door, lib) and lg_cb_threads(door, lib) and cmp != 0 and desc != 0 and cnt != 0 and q != 0 and buf_len(key) == 8 and lg_cb_show(data, 0, 6, "") == "1 3 7 42 50 99 " and lg_cb_show32(d32, 0, 5, "") == "300 5 0 -1 -9 " and n1 == 40 and n2 == 42 and buf_get_u64le(counter, 0) == 42 and hit == buf_addr(data) + 24 and miss == 0
 fn lg_fortran_lib(door) = lg_lib("fortran", door, "lumef.f90", lg_fortran())
 fn lg_pascal_lib(door) = lg_lib("pascal", door, "lumepas.pas", lg_pascal())
 fn lg_cobol_lib(door) = lg_lib("cobol", door, "lumecob.cob", lg_cobol())
