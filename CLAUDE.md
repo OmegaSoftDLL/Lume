@@ -29,6 +29,30 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-14 (newest first)
 
+- macOS JOINED THE BRANCH (morning; the Mac answered at 04:31 after a night offline). The whole macOS target (item C:
+  lumec --darwin, lasm --macho, the Darwin layer, the native driver, `use cocoa`, Swift shims, DWARF) lived in 12
+  commits on the Mac's own clone, never pushed, based on 2026-12-07: merged here (e3698d19; 7 conflicts: lasm
+  arguments, lume_driver, runtime_core, sysinfo, the manuals). The Mac's clone was fast-forwarded to the merge
+  (`git push ricardobueno@100.66.199.59:lume HEAD:refs/heads/from-pc`, then `git merge --ff-only from-pc` there) and
+  its native toolchain rebuilt (`build/macos-native/rebuild_mac.sh [quick]` ON THE MAC: fixpoint, 26 tools, ~8 min;
+  `t1.sh` / `t2.sh <test files>` run tests with an isolated HOME). Keep the Mac awake: `caffeinate -ims -t 28800 &`.
+  - CHAMELEON ON macOS, all run on the Mac: `use std/cabi` is the C ABI door there too (cabi 14/0). A system library
+    is one dyld's shared cache holds (`_dyld_shared_cache_contains_path`, the files are not on disk) or a root-owned
+    file; `libc.so.6` / `libm.so.6` open libSystem; the pinned copy is an unlinked private file loaded through
+    `/dev/fd/N` (no memfd there; measured: dyld loads it); libffi is `/usr/lib/libffi.dylib` (`## @link libffi.so.8`
+    maps to it). The isolated door trusts a root-owned runtime in root-owned folders as on Linux, sessions work
+    (the Darwin layer gained socketpair, call 53), `/usr/bin/java` without a JDK is "not installed"
+    (`/usr/libexec/java_home`). `cmem` reads and writes through a pipe of the process (the kernel's checked copy:
+    EFAULT instead of a crash). Callbacks: the entry-lock owner is `%gs:0` there (07_driver `lw_darwin_tls`).
+    Mac results: lchameleon 124/0, tests/chameleon/langs 159/0 (C calls Lume back, doubles, four threads), cmem
+    58/0, cocoa 18/0. 10 isolated languages are installed on that Mac.
+  - The Darwin layer's working file is `build/macos-native/darwin_layer.s` (git-ignored, on the Mac AND here);
+    `build/macos-native/sync_darwin_layer.src <root>` regenerates `rt_darwin_layer()` (round trip checked: identical).
+    The seed assembler builds the layer too: no xmm / x87 outside the block the seed bridge cuts.
+  - Found on the way, every system: `lume run` / `lume test` left LUME_SRC_MAP in the program's environment (a
+    program that calls lumec got the stack-trace table: trust_root_gate / runtime_sync_gate failed when RUN and passed
+    when built); the `embed("` path rewrite copied the source one character at a time (the driver's own build: 45 s
+    of driver CPU on the Mac, now none).
 - LARGE PROGRAMS BUILD (LumeDesk request 74: `lume build` of LumeDesk 0.4.1 — 252 modules, a 5.5 MB bundle, 18.9
   thousand functions — never finished and died with "heap cap exceeded" at 8, 12 and 18 GB). Measured on this PC with
   the developer's exact command: **98-103 s, exit 0** (lmod ~25 s, lumec 44 s / 2.9 GB peak, lasm 18 s / 4.1 GB peak);
@@ -78,9 +102,9 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   - A Lume LIBRARY never collects (runtime_core "library" note: the host may hold its pointers): 2000 callbacks that
     each build a 1000-element list keep 50 MB. Documented in the manual; a collection at the outermost exit would free
     what the host still points at, so it needs an explicit design (pins), not a switch.
-  - BLOCKED tonight, nothing to run them on: the Acer (ssh banner times out) and the Mac (port 22 times out) were
-    offline; this PC has no go, julia, PostgreSQL or libduckdb. So still open: the 438 battery, Go session, Julia
-    bridge, PostgreSQL / DuckDB verification, the macOS door, the never-run languages.
+  - BLOCKED, nothing to run them on: the Acer (offline since 12-13); no machine has go (but the Acer), julia,
+    PostgreSQL or libduckdb. So still open: the 438 battery, Go session, Julia bridge, PostgreSQL / DuckDB
+    verification, the never-run languages. (The macOS door: done, see above.)
 - Chameleon on Windows (commit 98a59231): `bash.exe` in System32 / WindowsApps is the launcher of the Linux subsystem;
   it now gets the script as `/mnt/<drive>/...` (`cham_script_arg`). From PowerShell `test_every_installed_language_runs`
   failed for bash; lchameleon.src is 124/0 on Windows and Linux.

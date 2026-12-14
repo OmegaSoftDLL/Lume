@@ -665,8 +665,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - **O que funciona hoje: tres portas para codigo de fora.** Use-as em vez de escrever a biblioteca de novo.
   1. *ABI C na compilacao* (Linux, Windows): `extern "c" fn nome(...)` com `[ffi] libs` no `lume.toml` ou
      `lume build --link <lib>`; qualquer biblioteca com ABI C (C, C++ `extern "C"`, Rust `cdylib`, Go `c-shared`, Zig).
-  2. *Porta ABI C em execucao no Linux* (`use std/cabi`): `cabi_open(caminho)` / `cabi_open_pinned(caminho, sha256_hex)`
-     carregam QUALQUER biblioteca (.so) com o programa rodando; `cabi_sym(lib, nome)`; `cabi_call(fp, sig, args)` chama
+  2. *Porta ABI C em execucao no Linux e no macOS* (`use std/cabi`): `cabi_open(caminho)` / `cabi_open_pinned(caminho, sha256_hex)`
+     carregam QUALQUER biblioteca (.so, .dylib) com o programa rodando (macOS: biblioteca do sistema e a que o cache
+     compartilhado do dyld contem, ex. `libz.1.dylib`; `libc.so.6` / `libm.so.6` abrem a libSystem); `cabi_sym(lib, nome)`; `cabi_call(fp, sig, args)` chama
      pela libffi do sistema. `sig` e o tipo do retorno e uma letra por argumento: `i` inteiro de 64 bits ou ponteiro,
      `w` int do C, `u` 32 bits sem sinal, `d` double, `f` float, `v` sem resultado; ex.: `f64_from_bits(cabi_call(
      cabi_sym(m, "pow"), "ddd", [f64_bits(f64("2.0")), f64_bits(f64("10.0"))]))`. Auxiliares `cabi_cstr`, `cabi_str_at`,
@@ -825,7 +826,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   sem sinal, colecoes, objetos, entrada / saida, chamadas a outras bibliotecas) nunca e adivinhado: a funcao e
   deixada de fora e o modulo a cita com o motivo; toda funcao escrita passou pela checagem de tipos de Lume. Um
   `.sql` ou OpenAPI da o modulo do `lume adapt`. Para biblioteca que deve continuar na linguagem dela, use `lume adapt`.
-- **Ainda nao:** a porta ABI C em execucao no macOS,
+- **Ainda nao:**
   ponte de chamada da porta isolada para julia (roda programas
   inteiros), sessao para go (cada chamada compila e inicia um programa). `lume chameleon` relata, em
   `doors`, o que as portas encontram nesta maquina (`chameleon_doors_json()`): para cada linguagem o runtime ou

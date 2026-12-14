@@ -2,16 +2,17 @@
 ##
 ## A function that C calls back -- a comparator for `qsort`, the procedure of `EnumWindows`, the row handler of
 ## `sqlite3_exec` -- receives addresses, not Lume values. This module turns them into buffers and numbers and back,
-## on Linux and on Windows, in pure Lume, with no library linked: Linux goes through the process's own memory file
-## (pread / pwrite on /proc/self/mem), Windows through ReadProcessMemory / WriteProcessMemory on the process itself.
+## on Linux, Windows and macOS, in pure Lume, with no library linked: Linux goes through the process's own memory
+## file (pread / pwrite on /proc/self/mem), Windows through ReadProcessMemory / WriteProcessMemory on the process
+## itself, macOS through a pipe of the process (the kernel's own checked copy).
 ## An address that cannot be read or written is an answer (an empty buffer, 0), never a crash.
 ##
 ## The callback itself is a Lume library: a source with `pub extern "c" fn NAME(a: int, ...) -> int / {{io, sys}} = ...`
 ## (up to six integer or pointer parameters, an integer result), built by `chameleon_build("lume", src, out, ms)` of
 ## `use lchameleon` (or `lume build src -o NAME.so|NAME.dll`), opened through the door under its hash, its function
 ## address taken with the door's `sym` and passed as an `i` argument. The library has its own Lume heap: what it
-## shares with the program is the memory behind the addresses it receives. C must call it on the thread that made
-## the call, while the call runs (`qsort`, `EnumWindows`, `bsearch`, ...), not later from another thread.
+## shares with the program is the memory behind the addresses it receives. C may call it from any thread, and
+## several at once: every exported function takes the library's entry lock.
 ##
 ##   cmem_read(addr, n) -> buf                n bytes copied from addr; an empty buffer when they cannot be read
 ##   cmem_write(addr, b) -> int               the bytes of b written at addr; 1, or 0 when they cannot be written
@@ -43,6 +44,16 @@ fn cmem_lin_write(addr, b) =
         let put = sys_call(18, fd, buf_addr(b), n, addr, 0) in
         let c = sys_call(3, fd, 0, 0, 0, 0) in
         if put == n and buf_len(b) == n then 1 else 0
+## macOS has no memory file. The kernel itself does the checked copy: the bytes go through a pipe of the process
+## (write copies them in from the address, read copies them out to it), and an address that cannot be read or
+## written makes that call fail (EFAULT) instead of faulting the program. pipe 22, read 0, write 1, close 3; at most
+## 4096 bytes at a time, well inside the pipe's buffer.
+fn cmem_mac_pipe() = let sv = buf_new(8) in let r = sys_call(22, buf_addr(sv), 0, 0, 0, 0) in if r != 0 or buf_len(sv) != 8 then {ok: 0, r: 0, w: 0} else {ok: 1, r: bit_and(buf_get_u64le(sv, 0), 4294967295), w: bit_shr(buf_get_u64le(sv, 0), 32)}
+fn cmem_mac_shut(p) = sys_call(3, p.r, 0, 0, 0, 0) + sys_call(3, p.w, 0, 0, 0, 0)
+fn cmem_mac_in(p, addr, b, off, n) = if off >= n then 1 else let k = (if n - off > 4096 then 4096 else n - off) in let w = sys_call(1, p.w, addr + off, k, 0, 0) in if w != k then 0 else let g = sys_call(0, p.r, buf_addr(b) + off, k, 0, 0) in if g != k then 0 else cmem_mac_in(p, addr, b, off + k, n)
+fn cmem_mac_out(p, addr, b, off, n) = if off >= n then 1 else let k = (if n - off > 4096 then 4096 else n - off) in let w = sys_call(1, p.w, buf_addr(b) + off, k, 0, 0) in if w != k then 0 else let g = sys_call(0, p.r, addr + off, k, 0, 0) in if g != k then 0 else cmem_mac_out(p, addr, b, off + k, n)
+fn cmem_mac_read(addr, n) = let p = cmem_mac_pipe() in if p.ok != 1 then buf_new(0) else let b = buf_new(n) in let ok = cmem_mac_in(p, addr, b, 0, n) in let c = cmem_mac_shut(p) in if ok == 1 and buf_len(b) == n then b else buf_new(0)
+fn cmem_mac_write(addr, b) = let p = cmem_mac_pipe() in if p.ok != 1 then 0 else let n = buf_len(b) in let ok = cmem_mac_out(p, addr, b, 0, n) in let c = cmem_mac_shut(p) in if ok == 1 and buf_len(b) == n then 1 else 0
 ## Windows: the pseudo handle of the process itself is -1
 fn cmem_win_read(addr, n) =
     let b = buf_new(n) in
@@ -55,8 +66,8 @@ fn cmem_win_write(addr, b) =
     let ok = ws_callq("kernel32.dll", "WriteProcessMemory", [0 - 1, addr, buf_addr(b), n, buf_addr(put)]) in
     if ok != 0 and buf_get_u64le(put, 0) == n and buf_len(b) == n then 1 else 0
 
-fn cmem_read(addr, n) = if addr == 0 or n <= 0 then buf_new(0) else if os_platform() == "windows" then cmem_win_read(addr, n) else if os_platform() == "linux" then cmem_lin_read(addr, n) else buf_new(0)
-fn cmem_write(addr, b) = if addr == 0 then 0 else if buf_len(b) == 0 then 1 else if os_platform() == "windows" then cmem_win_write(addr, b) else if os_platform() == "linux" then cmem_lin_write(addr, b) else 0
+fn cmem_read(addr, n) = if addr == 0 or n <= 0 then buf_new(0) else if os_platform() == "windows" then cmem_win_read(addr, n) else if os_platform() == "linux" then cmem_lin_read(addr, n) else if os_platform() == "macos" then cmem_mac_read(addr, n) else buf_new(0)
+fn cmem_write(addr, b) = if addr == 0 then 0 else if buf_len(b) == 0 then 1 else if os_platform() == "windows" then cmem_win_write(addr, b) else if os_platform() == "linux" then cmem_lin_write(addr, b) else if os_platform() == "macos" then cmem_mac_write(addr, b) else 0
 fn cmem_num(addr, n) = let b = cmem_read(addr, n) in if buf_len(b) != n then 0 else buf_get_u64le(buf_copy(buf_new(8), 0, b, 0, n), 0)
 fn cmem_u8(addr) = cmem_num(addr, 1)
 fn cmem_u32(addr) = cmem_num(addr, 4)

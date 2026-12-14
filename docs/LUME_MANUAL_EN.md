@@ -696,8 +696,9 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
 - **What works today: three doors to foreign code.** Use them instead of writing a library again.
   1. *Build-time C ABI* (Linux, Windows): `extern "c" fn name(...)` with `[ffi] libs` in `lume.toml` or
      `lume build --link <lib>`; any library with a C ABI (C, C++ `extern "C"`, Rust `cdylib`, Go `c-shared`, Zig).
-  2. *Run-time C ABI door on Linux* (`use std/cabi`): `cabi_open(path)` / `cabi_open_pinned(path, sha256_hex)` load ANY
-     shared library (.so) while the program runs; `cabi_sym(lib, name)`; `cabi_call(fp, sig, args)` calls it through
+  2. *Run-time C ABI door on Linux and macOS* (`use std/cabi`): `cabi_open(path)` / `cabi_open_pinned(path, sha256_hex)` load ANY
+     shared library (.so, .dylib) while the program runs (macOS: a system library is one dyld's shared cache holds,
+     e.g. `libz.1.dylib`; `libc.so.6` / `libm.so.6` open libSystem); `cabi_sym(lib, name)`; `cabi_call(fp, sig, args)` calls it through
      the system's libffi. `sig` is the return type then one letter per argument: `i` 64-bit integer or pointer, `w`
      C int, `u` unsigned 32-bit, `d` double, `f` float, `v` no result; e.g. `f64_from_bits(cabi_call(cabi_sym(m,
      "pow"), "ddd", [f64_bits(f64("2.0")), f64_bits(f64("10.0"))]))`. Helpers `cabi_cstr`, `cabi_str_at`, `cabi_bytes_at`,
@@ -851,7 +852,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   input / output, calls to other libraries) is never guessed: the function is left out and the module names it
   with the reason; every function written has passed the Lume type check. A `.sql` or OpenAPI file gives the
   `lume adapt` module. For a library that must keep running in its own language, use `lume adapt` instead.
-- **Not yet:** the run-time C ABI door on macOS,
+- **Not yet:**
   a call bridge of the isolated door for julia (it runs whole programs),
   a session for go (each call compiles and starts a program). `lume chameleon` reports, under `doors`, what
   the doors find on this machine (`chameleon_doors_json()`): for each language the runtime or compiler on PATH,

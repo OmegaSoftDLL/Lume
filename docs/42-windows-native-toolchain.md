@@ -485,6 +485,15 @@ C2-callback work (blocks/delegates), the remaining item below.
 
 **C2b (2026-12-07): C callbacks into Lume through a ring (sys_call 1018).** A C library that takes a function pointer (qsort, a sort comparator, an AppKit target/action) cannot jump into a Lume closure directly: closures are defunctionalised into per-program `__closure_call_N` dispatchers the asm floor does not know. The Darwin layer instead exposes eight fixed integer-only trampolines `__darwin_cb0..cb7`; each stamps its slot id and enqueues `{slot, a0, a1, a2, a3}` into a 64-entry ring (drop-on-full), so a C caller invoking a trampoline records an event rather than calling back synchronously. `sys_call(1018, 0, _)` resets the ring, `sys_call(1018, 1, slot)` returns a trampoline address to hand to C, and `sys_call(1018, 2, buf)` drains the oldest event into a 40-byte buffer. `cocoa.src` wraps this as `cocoa_cb_reset`, `cocoa_cb_ptr(slot)`, `cocoa_cb_drain(buf)`, `cocoa_cb_event` and `cocoa_cb_count`; Lume reads the events and dispatches to its own closures on the main thread. The ring is pure integer stores, so it needs no `seed_safe()` cut (unlike the 1017 FP dispatch). Validated headless on the Intel Mac (frozen-seed battery, C2 block): qsort over libSystem calls `cocoa_cb_ptr(0)` as its comparator and the drained events reconstruct the comparisons. 430/0/3.
 
+**The chameleon's doors on macOS (2026-12-14).** The branch and the Mac's clone are one tree again (the item C
+commits were merged with the Windows / Linux work). `use std/cabi` is the run-time C ABI door on macOS as on Linux:
+dlopen / dlsym and the system's libffi (`/usr/lib/libffi.dylib`); a system library is a path dyld's shared cache holds
+or a root-owned file, any other file enters under its SHA-256 as an unlinked private copy loaded through `/dev/fd/N`.
+The isolated door (languages run as programs, call bridges, sessions) uses the Linux trust rule; the Darwin layer
+gained socketpair for the sessions. `use std/cmem` copies through a pipe of the process. A Lume library called back
+by C takes its entry lock with `%gs:0` as the owner. On the Intel Mac: cabi 14/0, lchameleon 124/0,
+tests/chameleon/langs 159/0, cmem 58/0, cocoa 18/0.
+
 **C2 (2026-11-28): `use cocoa`.** The Darwin layer gained the macOS counterparts of the Windows layer's 1010 / 1011:
 `sys_call(1010, lib, sym)` resolves a C symbol with dlopen (RTLD_NOW) + dlsym, whose addresses sit in the layer's
 `__darwin_dl_slots` (bound by lasm in every dyld-loaded image; 0 in a static one), and `sys_call(1011, fp, args, n)`
