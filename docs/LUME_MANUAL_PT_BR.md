@@ -714,7 +714,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      `sqlite_open(porta, caminho)`, `sqlite_exec`, `sqlite_query(db, sql, params)` -> `cols`, `rows`) e
      `use std/cpython` (CPython dentro do processo: `python_open(porta)`, `python_import`, `python_call`,
      `python_eval`, valores nos dois sentidos; `python_memoryview` e `python_dlpack` entregam um buffer Lume ao
-     Python sem copia).
+     Python sem copia). `use std/duckdb` e a biblioteca DuckDB real pela mesma porta (`duckdb_open_lib(porta,
+     lib, caminho)`, `duckdb_exec`, `duckdb_query(db, sql, params)` -> `cols`, `rows`, `changed`;
+     `duckdb_query_typed`): o DuckDB e um arquivo que o programa traz, aberto sob contrato com
+     `(porta.open_pinned)(caminho, sha256)`. Executado contra a libduckdb 2.0.1 no macOS.
   3. *Porta isolada* (todo sistema com processos): a outra linguagem roda no PROPRIO runtime, em processo filho com
      limite de tempo obrigatorio; uma queda ou travamento la nunca derruba o programa Lume.
      `chameleon_call(ling, alvo, funcao, args_json, limite_ms)` -> `ok, result, err` (result e texto JSON) para
@@ -734,13 +737,18 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      um resultado `i64` alem de 2^53 vem como texto JSON. A funcao `_start` roda um programa WASI (por exemplo um
      feito por `lume build --target wasm32-wasi`): o array JSON sao os argumentos dele e a resposta e
      `{"exit": codigo, "out": texto}`.
-     SESSOES, um runtime mantido vivo para varias chamadas (`python node javascript typescript dotnet java perl ruby php lua r wasm`):
+     SESSOES, um runtime mantido vivo para varias chamadas (`python node javascript typescript dotnet java perl ruby php lua r julia wasm`):
      `let s = chameleon_session_open(ling)` -> `ok, err`; `chameleon_session_call(s, alvo, funcao, args_json,
      limite_ms)` -> `ok, result, err` como `chameleon_call`; `chameleon_session_close(s)` (uma vez). O que um modulo
      guarda em memoria fica entre as chamadas e uma chamada custa uma linha num pipe, nao a partida de um processo;
      o que o codigo estrangeiro imprime nao atrapalha as respostas; uma chamada que passa do limite encerra o
      runtime e a sessao fica fechada (a chamada seguinte avisa). Sob contrato: `chameleon_session_open_pinned(ling,
-     pin)`. `chameleon_run(ling, fonte, entrada, limite_ms)` ->
+     pin)`. Go nao acha uma funcao pelo nome enquanto roda, entao a sessao dele e aberta com as funcoes que pode
+     chamar: `chameleon_session_open_go(["strings.ToUpper", "encoding/json.Valid"])` (ou `..._go_pinned(pin,
+     nomes)`) compila todas num programa que fica vivo; nome errado e a mensagem do compilador Go, na abertura.
+     `julia`: o alvo e `-` (Base e Main), um arquivo `.jl` (incluido uma vez) ou um modulo
+     (`chameleon_call("julia", "Statistics", "mean", "[[1, 2, 3]]", 60000)`); matriz volta como linhas.
+     `chameleon_run(ling, fonte, entrada, limite_ms)` ->
      `ok, status, out, err, timed_out` roda um programa inteiro. Os 50 nomes de `chameleon_languages()` e o
      programa que cada um precisa no PATH: `python` (python3, python), `node` = `javascript`, `typescript` (node
      22.6 ou mais novo, senao deno ou bun), `deno`, `bun`, `dotnet` (C# pelo pwsh / powershell), `fsharp`
@@ -827,9 +835,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   sem sinal, colecoes, objetos, entrada / saida, chamadas a outras bibliotecas) nunca e adivinhado: a funcao e
   deixada de fora e o modulo a cita com o motivo; toda funcao escrita passou pela checagem de tipos de Lume. Um
   `.sql` ou OpenAPI da o modulo do `lume adapt`. Para biblioteca que deve continuar na linguagem dela, use `lume adapt`.
-- **Ainda nao:**
-  ponte de chamada da porta isolada para julia (roda programas
-  inteiros), sessao para go (cada chamada compila e inicia um programa). `lume chameleon` relata, em
+- **O que esta maquina tem:** `lume chameleon` relata, em
   `doors`, o que as portas encontram nesta maquina (`chameleon_doors_json()`): para cada linguagem o runtime ou
   compilador no PATH, se o sistema o garante, se tem ponte de chamada e sessao. Os itens abaixo descrevem as leis
   de fronteira que o mesmo relatorio leva.

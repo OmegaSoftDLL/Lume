@@ -67,8 +67,9 @@ fn cabi_cstr(s) = let n = count(s) in buf_copy(buf_new(n + 1), 0, buf_from_str(s
 ## library when dyld says its cache holds that path (`_dyld_shared_cache_contains_path`); a library that is a file
 ## passes the root-owned chain as on Linux. The names Linux gives the C library (libc.so.6, libm.so.6, libdl.so.2,
 ## libpthread.so.0) open libSystem, as they do for `## @link`. There is no memfd: the pinned copy is a file created
-## exclusively (mode 0600), unlinked at once and reached only through its descriptor (/dev/fd/N), so what is hashed
-## is still what is loaded.
+## exclusively (mode 0600) in a folder only this user can enter, hashed and loaded through its descriptor
+## (/dev/fd/N), then removed. It must still have its name while dyld loads it: the kernel refuses the code signature
+## of a signed library whose file is already unlinked (measured with libduckdb: "code signature invalid").
 fn cabi_mac() = os_platform() == "macos"
 fn cabi_mac_name(name) = if name == "libc.so.6" or name == "libm.so.6" or name == "libdl.so.2" or name == "libpthread.so.0" then "/usr/lib/libSystem.B.dylib" else name
 fn cabi_mac_sealed(path) = slice(path, 0, 9) == "/usr/lib/" or slice(path, 0, 16) == "/System/Library/"
@@ -98,9 +99,13 @@ fn cabi_hex_low(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i)
 ## copy the file into a memfd (memfd_create 319, open 2, sendfile 40, close 3): the descriptor of the private copy, < 0 on error
 fn cabi_pump(m, fd, total) = let n = sys_call(40, m, fd, 0, 1048576, 0) in if n > 0 then cabi_pump(m, fd, total + n) else if n == 0 then total else 0 - 1
 fn cabi_private_copy(path) = let p = cabi_cstr(path) in let fd = sys_call(2, buf_addr(p), 0, 0, 0, 0) in if fd < 0 or buf_len(p) == 0 then 0 - 1 else let nm = cabi_cstr("lume-chameleon") in let m = sys_call(319, buf_addr(nm), 0, 0, 0, 0) in if m < 0 or buf_len(nm) == 0 then (let c = sys_call(3, fd, 0, 0, 0, 0) in 0 - 1) else let n = cabi_pump(m, fd, 0) in let c = sys_call(3, fd, 0, 0, 0, 0) in if n <= 0 then (let c2 = sys_call(3, m, 0, 0, 0, 0) in 0 - 1) else m
-## macOS: open 2 (O_RDWR | O_CREAT | O_EXCL = 194, mode 0600), read 0, write 1, unlink 87, lseek 8 through the layer
+## macOS: open 2 (O_RDWR | O_CREAT | O_EXCL = 194, mode 0600), read 0, write 1, lseek 8 through the layer
 fn cabi_copy_loop(src, dst, b, total) = let n = sys_call(0, src, buf_addr(b), 65536, 0, 0) in if n < 0 then 0 - 1 else if n == 0 then total else let w = sys_call(1, dst, buf_addr(b), n, 0, 0) in if w != n then 0 - 1 else cabi_copy_loop(src, dst, b, total + n)
-fn cabi_private_copy_mac(path) = let p = cabi_cstr(path) in let fd = sys_call(2, buf_addr(p), 0, 0, 0, 0) in if fd < 0 or buf_len(p) == 0 then 0 - 1 else let t = cabi_cstr("/tmp/lume-chameleon-" + str(os_getpid()) + "-" + str(os_monotonic_ns())) in let m = sys_call(2, buf_addr(t), 194, 384, 0, 0) in if m < 0 then (let c = sys_call(3, fd, 0, 0, 0, 0) in 0 - 1) else let u = sys_call(87, buf_addr(t), 0, 0, 0, 0) in let n = cabi_copy_loop(fd, m, buf_new(65536), 0) in let c = sys_call(3, fd, 0, 0, 0, 0) in if n <= 0 or u != 0 or buf_len(t) == 0 then (let c2 = sys_call(3, m, 0, 0, 0, 0) in 0 - 1) else m
+fn cabi_mac_nocopy() = {fd: 0 - 1, dir: "", file: ""}
+fn cabi_mac_copy_to(fd, d) = let f = d + "/lib" in let t = cabi_cstr(f) in let m = sys_call(2, buf_addr(t), 194, 384, 0, 0) in if m < 0 or buf_len(t) == 0 then (let c = fs_rmdir(d) in cabi_mac_nocopy()) else let n = cabi_copy_loop(fd, m, buf_new(65536), 0) in if n <= 0 then (let c = sys_call(3, m, 0, 0, 0, 0) + fs_remove(f) + fs_rmdir(d) in cabi_mac_nocopy()) else {fd: m, dir: d, file: f}
+fn cabi_private_copy_mac(path) = let p = cabi_cstr(path) in let fd = sys_call(2, buf_addr(p), 0, 0, 0, 0) in if fd < 0 or buf_len(p) == 0 then cabi_mac_nocopy() else let d = "/tmp/lume-chameleon-" + str(os_getpid()) + "-" + str(os_monotonic_ns()) in let k = (if fs_mkdir_private(d) != 1 then cabi_mac_nocopy() else cabi_mac_copy_to(fd, d)) in let c = sys_call(3, fd, 0, 0, 0, 0) in k
+fn cabi_mac_copy_done(k) = if k.fd < 0 then 0 else fs_remove(k.file) + fs_rmdir(k.dir) + sys_call(3, k.fd, 0, 0, 0, 0)
+fn cabi_open_pinned_mac(path, sha256_hex) = let k = cabi_private_copy_mac(path) in if k.fd < 0 then cabi_fail("refused: " + path + " cannot be read") else let got = fs_sha256_file(cabi_fd_path(k.fd)) in let lib = (if got != cabi_hex_low(sha256_hex, 0, "") then cabi_fail("refused: " + path + " has SHA-256 " + got + ", not the pinned one") else cabi_load(cabi_fd_path(k.fd), 2, path)) in let c = cabi_mac_copy_done(k) in lib
 ## the path of an open descriptor; on macOS /dev/fd/N shares the file position, so it is set back to the start
 fn cabi_fd_path(m) = if cabi_mac() then (let z = sys_call(8, m, 0, 0, 0, 0) in "/dev/fd/" + str(m)) else "/proc/self/fd/" + str(m)
 fn cabi_open_pinned(path, sha256_hex) =
@@ -111,8 +116,10 @@ fn cabi_open_pinned(path, sha256_hex) =
     else if fs_path_exists(path) == 0 then
         cabi_fail("not found: " + path)
     else
-        let m = (if cabi_mac() then cabi_private_copy_mac(path) else cabi_private_copy(path)) in
-        if m < 0 then
+        let m = (if cabi_mac() then 0 - 2 else cabi_private_copy(path)) in
+        if m == 0 - 2 then
+            cabi_open_pinned_mac(path, sha256_hex)
+        else if m < 0 then
             cabi_fail("refused: " + path + " cannot be read")
         else
             let got = fs_sha256_file(cabi_fd_path(m)) in

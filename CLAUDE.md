@@ -49,6 +49,16 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   - The Darwin layer's working file is `build/macos-native/darwin_layer.s` (git-ignored, on the Mac AND here);
     `build/macos-native/sync_darwin_layer.src <root>` regenerates `rt_darwin_layer()` (round trip checked: identical).
     The seed assembler builds the layer too: no xmm / x87 outside the block the seed bridge cuts.
+  - GO SESSION, JULIA BRIDGE + SESSION, DUCKDB (owner allowed Go 1.27.5, Julia 1.10.10 and libduckdb 2.0.1 in
+    `~/lume-langs/` ON THE MAC, a user folder: not root-owned, so they run under contract). Tests name them with
+    `LUME_TEST_RT_go=~/lume-langs/go/bin/go LUME_TEST_RT_julia=~/lume-langs/julia/bin/julia
+    LUME_TEST_DUCKDB_LIB=~/lume-langs/duckdb/libduckdb.dylib` (lchameleon `cham_t_have` / `cham_t_pin`). Mac:
+    lchameleon 128/0, duckdb_ok 17/0, cabi 14/0. `chameleon_session_open_go(names)` compiles the named functions
+    into one program (Go has no lookup by name); Julia has no JSON library, its bridge reads and writes it.
+    macOS door fix: the kernel refuses the code signature of a signed library whose file is ALREADY UNLINKED
+    ("code signature invalid", libduckdb): the pinned copy now lives in a private folder until dyld has loaded it.
+    NOT run: the Go session on Windows and Linux (no Go there; the Acer has it), DuckDB on Linux / Windows.
+    postgres.src stays uncommitted (no server anywhere).
   - THE WHOLE TEST UNIVERSE RAN ON THE MAC (the 165 files of mem/tests_all.txt, `build/macos-native/tall.sh`, results
     in `build/macos-native/ta_m/`): 163 clean at first, now all. What it found: `use sysinfo` had no macOS side for
     `mem_info`, `uptime_secs`, `cpu_times`, `process_names` and the `index` of `net_interfaces` (now sysctl, and for

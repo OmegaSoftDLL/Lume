@@ -743,7 +743,11 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      against it runs on both. Two ship with Lume: `use std/sqlite` (the system's SQLite: `sqlite_open(door,
      path)`, `sqlite_exec`, `sqlite_query(db, sql, params)` -> `cols`, `rows`) and `use std/cpython` (CPython
      inside the process: `python_open(door)`, `python_import`, `python_call`, `python_eval`, values both ways;
-     `python_memoryview` and `python_dlpack` hand a Lume buffer to Python without a copy).
+     `python_memoryview` and `python_dlpack` hand a Lume buffer to Python without a copy). `use std/duckdb` is
+     the real DuckDB library through the same door (`duckdb_open_lib(door, lib, path)`, `duckdb_exec`,
+     `duckdb_query(db, sql, params)` -> `cols`, `rows`, `changed`; `duckdb_query_typed`): DuckDB is a file the
+     program brings, opened under contract with `(door.open_pinned)(path, sha256)`. Run against libduckdb 2.0.1
+     on macOS.
   3. *Isolated door* (every system with processes): the other language runs in ITS OWN runtime, in a child process
      with a mandatory time limit; a crash or a hang there never takes the Lume program down.
      `chameleon_call(lang, target, function, args_json, timeout_ms)` -> `ok, result, err` (result is JSON text) for
@@ -757,18 +761,23 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      `Module.function` names a function of a Perl package, a Ruby module, a PHP class or a Lua table. `go`: the
      target is an import path and the call compiles a small program that takes the function by reflection
      (`chameleon_call("go", "strings", "ToUpper", ...)`; a last result of type `error` that is not nil is
-     the failure; give it a time limit that covers the compilation). `wasm`: the target is a `.wasm` file and
+     the failure; give it a time limit that covers the compilation). `julia`: the target is `-` (Base and
+     Main), a `.jl` file (included once) or a module (`chameleon_call("julia", "Statistics", "mean",
+     "[[1, 2, 3]]", 60000)`); a matrix answers as its rows. `wasm`: the target is a `.wasm` file and
      the function one of its exports, run by Node (`chameleon_call("wasm", "calc.wasm", "add", "[40, 2]",
      20000)`); a module that imports WASI gets it with no arguments, no environment and no folder, any other
      import is refused; an `i64` result beyond 2^53 comes as a JSON string. The function `_start` runs a WASI
      program (one built by `lume build --target wasm32-wasi`, for example): the JSON array is its arguments and
      the answer is `{"exit": code, "out": text}`.
-     SESSIONS, one runtime kept alive for many calls (`python node javascript typescript dotnet java perl ruby php lua r wasm`):
+     SESSIONS, one runtime kept alive for many calls (`python node javascript typescript dotnet java perl ruby php lua r julia wasm`):
      `let s = chameleon_session_open(lang)` -> `ok, err`; `chameleon_session_call(s, target, function, args_json,
      timeout_ms)` -> `ok, result, err` as `chameleon_call`; `chameleon_session_close(s)` (once). What a module
      keeps in memory stays between calls and a call costs a line on a pipe, not a process start; what the foreign
      code prints does not disturb the answers; a call past its time limit ends the runtime and the session is
-     closed (the next call says so). Under contract: `chameleon_session_open_pinned(lang, pin)`.
+     closed (the next call says so). Under contract: `chameleon_session_open_pinned(lang, pin)`. Go cannot look
+     a function up by name while it runs, so its session is opened with the functions it may call:
+     `chameleon_session_open_go(["strings.ToUpper", "encoding/json.Valid"])` (or `..._go_pinned(pin, names)`)
+     compiles them into one program that stays alive; a wrong name is the Go compiler's message, at open.
      `chameleon_run(lang, source, stdin_text, timeout_ms)` -> `ok, status, out,
      err, timed_out` runs a whole program. The 50 names of `chameleon_languages()` and the program each needs
      on PATH: `python` (python3, python), `node` = `javascript`, `typescript` (node 22.6 or newer, else deno or
@@ -853,9 +862,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   input / output, calls to other libraries) is never guessed: the function is left out and the module names it
   with the reason; every function written has passed the Lume type check. A `.sql` or OpenAPI file gives the
   `lume adapt` module. For a library that must keep running in its own language, use `lume adapt` instead.
-- **Not yet:**
-  a call bridge of the isolated door for julia (it runs whole programs),
-  a session for go (each call compiles and starts a program). `lume chameleon` reports, under `doors`, what
+- **What this machine has:** `lume chameleon` reports, under `doors`, what
   the doors find on this machine (`chameleon_doors_json()`): for each language the runtime or compiler on PATH,
   whether the system vouches for it, whether it has a call bridge and a session. The items below describe the
   boundary laws the same report carries.
