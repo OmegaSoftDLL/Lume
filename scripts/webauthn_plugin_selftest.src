@@ -1,0 +1,103 @@
+# webauthn_plugin_selftest.src -- the Windows passkey plugin authenticator on a real machine, end to end, in Lume:
+# it packages itself, registers the package, registers the authenticator WITH the package's identity, and shows
+# every request Windows hands the plugin (the proof that the structures of std/webauthn_plugin match Windows).
+#
+#   lume build scripts/webauthn_plugin_selftest.src -o wps.exe
+#   wps.exe install C:\some\empty\folder     package + authenticator; prints what webauthn.dll answered
+#   wps.exe agent 3                          waits for 3 requests and prints each (kind, sizes, the CBOR in hex);
+#                                            answers "no credential" so the dialog goes on to the next authenticator
+#   wps.exe uninstall                        removes the authenticator and the package
+#
+# What it needs from the machine: Windows 11 24H2 / 25H2 with the plugin API, Developer Mode on (the package is
+# registered from loose files), a console session. Between install and agent the user turns the authenticator on:
+# Settings > Accounts > Passkeys > Advanced options. Then any WebAuthn dialog (a browser on a passkey test site)
+# lists "Lume selftest"; choosing it makes Windows start this program as the COM server, and the agent prints.
+use std/webauthn_plugin
+use std/winsys
+use std/ctap
+use std/hash
+
+fn wps_clsid() = "4C554D45-7E57-4A10-9C76-53454C465445"
+fn wps_pipe() = "lume-wap-selftest"
+fn wps_alias() = "lume-wap-selftest.exe"
+fn wps_package() = "Lume.WebAuthnPluginSelftest"
+fn wps_bs() = chr(92)
+fn wps_say(s) = os_fd_write(1, s + chr(10))
+fn wps_hex8(v, n, acc) = if n == 0 then acc else wps_hex8(v / 16, n - 1, at("0123456789abcdef", v % 16) + acc)
+fn wps_hr(v) = "0x" + wps_hex8(bit_and(v, 4294967295), 8, "")
+
+# a PNG of one colour (the package logo): IHDR, one stored zlib block, IEND
+fn wps_be32(n) = chr((n / 16777216) % 256) + chr((n / 65536) % 256) + chr((n / 256) % 256) + chr(n % 256)
+fn wps_chunk(kind, data) = wps_be32(count(data)) + kind + data + wps_be32(crc32(kind + data))
+fn wps_rep(s, n, acc) = if n <= 0 then acc else wps_rep(s, n - 1, acc + s)
+fn wps_png(side) =
+    let row = chr(0) + wps_rep(chr(32) + chr(96) + chr(160) + chr(255), side, "") in
+    let raw = wps_rep(row, side, "") in
+    let n = count(raw) in
+    let z = chr(120) + chr(1) + chr(1) + chr(n % 256) + chr(n / 256) + chr(255 - n % 256) + chr(255 - n / 256) + raw + wps_be32(adler32(raw)) in
+    chr(137) + "PNG" + chr(13) + chr(10) + chr(26) + chr(10) + wps_chunk("IHDR", wps_be32(side) + wps_be32(side) + chr(8) + chr(6) + chr(0) + chr(0) + chr(0)) + wps_chunk("IDAT", z) + wps_chunk("IEND", "")
+
+fn wps_ps(command, dir) = let rc = os_run_capture(os_getenv("SystemRoot") + wps_bs() + "System32" + wps_bs() + "WindowsPowerShell" + wps_bs() + "v1.0" + wps_bs() + "powershell.exe", Cons("-NoProfile", Cons("-NonInteractive", Cons("-Command", Cons(command, Nil)))), dir + wps_bs() + "ps.out", dir + wps_bs() + "ps.err") in {rc: rc, out: fs_read_file(dir + wps_bs() + "ps.out"), err: fs_read_file(dir + wps_bs() + "ps.err")}
+fn wps_alias_path() = os_getenv("LOCALAPPDATA") + wps_bs() + "Microsoft" + wps_bs() + "WindowsApps" + wps_bs() + wps_alias()
+fn wps_state_file() = os_getenv("LOCALAPPDATA") + wps_bs() + "lume-wap-selftest.dir"
+
+# install: the package folder, its registration, then this program again through the alias (with identity)
+fn wps_install(dir) =
+    let d = dir + wps_bs() + "pkg" in
+    let m0 = fs_mkdir(dir) in
+    let m1 = fs_mkdir(d) in
+    let c = fs_copy(os_self_exe(), d + wps_bs() + "app.exe") in
+    let l = fs_write_sync(d + wps_bs() + "logo.png", wps_png(64)) in
+    let x = webauthn_plugin_manifest({name: wps_package(), publisher: "CN=Lume Selftest", version: "1.0.0.0", display: "Lume selftest", app_exe: "app.exe", alias: wps_alias(), plugin_exe: "app.exe", clsid: wps_clsid(), logo: "logo.png"}) in
+    let w = fs_write_sync(d + wps_bs() + "AppxManifest.xml", x) in
+    let k = fs_write_sync(wps_state_file(), dir) in
+    if x == "" or fs_path_exists(d + wps_bs() + "app.exe") == 0 then "install: could not write the package folder " + d else
+        let s0 = wps_say("supported by webauthn.dll: " + str(webauthn_plugin_supported()) + "; remote session: " + str(ws_call("user32.dll", "GetSystemMetrics", ws_l1(4096)))) in
+        let r = wps_ps("Add-AppxPackage -Register '" + d + wps_bs() + "AppxManifest.xml'", dir) in
+        if r.rc != 0 or count(r.err) > 0 then "install: the package was refused, exit " + str(r.rc) + " (Developer Mode off? Settings > System > For developers): " + r.err else
+            let s1 = wps_say("package registered") in
+            let out = dir + wps_bs() + "register.txt" in
+            let rc = os_run_capture(wps_alias_path(), Cons("register", Cons(out, Nil)), dir + wps_bs() + "alias.out", dir + wps_bs() + "alias.err") in
+            if fs_path_exists(out) == 0 then "install: the alias did not run this program (exit " + str(rc) + "): " + fs_read_file(dir + wps_bs() + "alias.err") else fs_read_file(out)
+
+# run through the alias: this process has the package's identity
+fn wps_register(out) =
+    let r = webauthn_plugin_register(wps_clsid(), "Lume selftest", "lume.invalid", webauthn_plugin_info("LumeSelftestPlug")) in
+    let st = webauthn_plugin_state(wps_clsid()) in
+    let line = "register: ok=" + str(r.ok) + " hr=" + wps_hr(r.hr) + " operation key bytes=" + str(count(r.op_public_key)) + " state=" + st + (if r.err == "" then "" else " (" + r.err + ")") in
+    let w = fs_write_sync(out, line + chr(10)) in
+    line
+fn wps_remove(out) = let r = webauthn_plugin_remove(wps_clsid()) in let line = "remove: ok=" + str(r.ok) + " hr=" + wps_hr(r.hr) in let w = fs_write_sync(out, line + chr(10)) in line
+fn wps_uninstall() =
+    let dir = fs_read_file(wps_state_file()) in
+    if dir == "" then "uninstall: nothing was installed by this program" else
+        let out = dir + wps_bs() + "remove.txt" in
+        let rc = os_run_capture(wps_alias_path(), Cons("remove", Cons(out, Nil)), dir + wps_bs() + "alias.out", dir + wps_bs() + "alias.err") in
+        let s0 = wps_say(if fs_path_exists(out) == 1 then fs_read_file(out) else "remove: the alias did not run (exit " + str(rc) + ")") in
+        let r = wps_ps("Get-AppxPackage -Name " + wps_package() + " | Remove-AppxPackage", dir) in
+        if r.rc != 0 or count(r.err) > 0 then "uninstall: the package stays: " + r.err else "no package of this program is registered now"
+
+# the agent: what Windows really sends. The request is decoded as CBOR with and without a leading command byte.
+fn wps_cbor_note(req) = let a = cbor_decode(req) in let b = (if count(req) > 1 then cbor_decode(slice(req, 1, count(req))) else {ok: 0, v: CbNull, next: 0}) in if a.ok == 1 and a.next == count(req) then "a CBOR value from byte 0" else if b.ok == 1 and b.next == count(req) - 1 then "command byte " + str(ord_at(req, 0)) + " then a CBOR value" else "not one CBOR value"
+fn wps_agent(left, seen) = if left <= 0 then "agent: " + str(seen) + " requests seen" else
+    let r = webauthn_plugin_next(wps_pipe(), "", 600000) in
+    if r.ok == 0 then "agent: " + str(seen) + " requests seen, then: " + r.err else
+        let s0 = wps_say(r.kind + ": transaction " + lcs_hex(r.transaction) + ", signature " + str(count(r.signature)) + " bytes, request " + str(count(r.request)) + " bytes (" + wps_cbor_note(r.request) + ")") in
+        let s1 = wps_say("  " + lcs_hex(r.request)) in
+        let a = webauthn_plugin_reply(r, if r.kind == "cancel" then 0 else webauthn_plugin_hr_not_found(), "") in
+        wps_agent(left - 1, seen + 1)
+
+fn wps_embedding(i) = if i >= os_arg_count() then 0 else let a = os_arg_at(i) in if a == "-Embedding" or a == "/Embedding" or a == "-embedding" or a == "/embedding" then 1 else wps_embedding(i + 1)
+fn wps_num(s, i, acc) = if i >= count(s) then acc else let d = ord_at(s, i) - 48 in if d < 0 or d > 9 then acc else wps_num(s, i + 1, acc * 10 + d)
+fn wps_main() =
+    let a = if os_arg_count() > 1 then os_arg_at(1) else "" in
+    let b = if os_arg_count() > 2 then os_arg_at(2) else "" in
+    if wps_embedding(1) == 1 then (let r = webauthn_plugin_serve(wps_clsid(), wps_pipe(), 60000) in "served " + str(r.calls) + " calls " + r.err) else
+    if os_platform() != "windows" then "this self-test is for Windows" else
+    if a == "install" and b != "" then wps_install(b) else
+    if a == "register" and b != "" then wps_register(b) else
+    if a == "remove" and b != "" then wps_remove(b) else
+    if a == "agent" then wps_agent(if b == "" then 1 else wps_num(b, 0, 0), 0) else
+    if a == "uninstall" then wps_uninstall() else
+        "usage: install <folder> | agent [requests] | uninstall"
+print wps_main()

@@ -38,7 +38,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     server of `IPluginAuthenticator` in Lume (STA, the methods are exported Lume functions), each request relayed
     over a named pipe to the agent (`webauthn_plugin_serve` / `_next` / `_reply`), registration calls
     (`_register`, `_state`, `_remove`, `_op_public_key`, `_add_credential`), `webauthn_plugin_manifest(m)` (the
-    package's AppxManifest.xml). Windows 72/0: the three-process test (plugin, a COM client in another process, the
+    package's AppxManifest.xml: COM server class + an execution alias, the way a program gets the identity that
+    registering needs; Windows parsed the generated file on this PC and stopped only at the developer licence,
+    0x80073CFF). `scripts/webauthn_plugin_selftest.src` is the end-to-end run for a real machine (build it, then
+    `install <folder>` / `agent N` / `uninstall`): it packages itself, registers, and prints every request
+    Windows sends, decoded as CBOR. It needs Developer Mode and a console session: NOT run past the licence check. Windows 72/0: the three-process test (plugin, a COM client in another process, the
     agent) carries make / get / cancel through real COM marshalling. Linux 72/0 (the Windows calls refuse).
   - `ctap.src` (`use std/ctap`): CTAP2 over USB HID for the client side (the plugin request carries the client data
     HASH, which the system dialog API does not accept): CTAPHID framing, a CBOR codec, PIN protocol one (ECDH P-256
