@@ -42,6 +42,19 @@
 ##      assembler's encoding of the text (tests/harness/lasm_gate);
 ##   A4 the three callees ltv models that are not integer helpers: simd_add4_i64 / simd_sub4_i64 (4 * (a +- b)) and
 ##      __lume_promise_new (identity on its value); calls of user functions are uninterpreted, not axioms.
+## Inlined callees. lumec replaces a call of a small function by its body (05_codegen.src rxq_prog) after the AST
+## this file reads, so an uninterpreted call can have no counterpart in the code. A function REJECTED by the plain
+## comparison is compared again with a set of callees unfolded: their calls are read, on the AST side and at every
+## real `call` of the code alike, as the callee's own SOURCE body (never the compiler's inlined tree) with the
+## parameters bound to the argument values. Giving the symbol f_g its definition adds no assumption for code that
+## has g inlined; where the code still calls g the reading rests on g's code implementing g's source, so g must be
+## validated itself (induction on the depth of calls). The compiler's candidate table only orders the sets tried.
+## The report names the set that validated a function: callees_unfolded, callees_unfolded_at_calls,
+## unfolded_conditions (the callee conditions that take part in the branch correlation; ast_decisions stays the
+## function's own conditions). At a real call of an unfolded callee the callee's conditions have no instruction in
+## this function (they are decided in the callee's code, correlated in the callee's own validation): the walk
+## records them as conditions of the call and they must be the next conditions of the AST, with the same formulas.
+## Details: "unfolding of user calls" below.
 ## The native boundary run (@exec 1) re-checks every accepted function on the real machine as before.
 ## Arithmetic is over the integers: the theorem is "for all inputs on which no i64 overflow trap occurs".
 ## Constant-time kernels (`@secret` + `@no_alloc`, Wave 14) are the exception, in both directions: their code has no
@@ -102,12 +115,14 @@
 ##         external check off when a solver is installed, and none to switch the native check off at all]
 ## stdout: one JSON object; exit status non-zero when a function was rejected, a certificate failed a check or the
 ##         runtime helpers did not verify (the JSON is still on stdout). Per function: secret, constant_time_kernel,
+##         callees_unfolded, callees_unfolded_at_calls, unfolded_conditions,
 ##         ct_checked_transitively, ct_callees_inspected, ast_decisions, object_decision_branches,
 ##         representation_branches, unreachable_branches, correlated; per module: secret_functions / secret_validated /
 ##         secret_rejected, constant_time_kernels(_validated), smt2_checked_native, smt2_checked_external,
 ##         runtime_helpers, runtime_helpers_verified, runtime_helper_paths, runtime_helper_obligations,
 ##         runtime_helpers_called, branch_correlation {functions, ast_conditions, object_decision_branches,
-##         representation_branches, unreachable_branches, uncorrelated}.
+##         representation_branches, unreachable_branches, uncorrelated, unfolded_conditions},
+##         validated_with_callees_unfolded.
 ## Library (lmcdc.src): tv_cond_leaves(c), tv_bc_module(root, srcp, src, only) -> {err, rs}, tv_bc_get(rs, name).
 use lumec
 use lcert
@@ -417,9 +432,10 @@ fn tv_lmerge2(h, t, b, c) = match b
 fn tv_merge(a, b) = if a.live == 2 or b.live == 2 then tv_clash() else if a.live == 0 then b else if b.live == 0 then a else if len(a.stk) != len(b.stk) then tv_clash() else let cm = tv_common(tv_dfirst(a.pc), a.pc, b.pc) in let ca = tv_dform(tv_dstrip(a.pc, cm)) in let cb = tv_dform(tv_dstrip(b.pc, cm)) in let c = if tv_fist(cb) == 1 then TfT else ca in if tv_pk(a.eff) != tv_pk(b.eff) and tv_fist(c) == 1 then tv_clash() else tv_s(tv_emerge(a.rg, b.rg, c), tv_emerge(a.sl, b.sl, c), tv_lmerge(a.stk, b.stk, c), if tv_gk(a.fl) == tv_gk(b.fl) then a.fl else TgNone, tv_dsimp(app(a.pc, b.pc)), tv_pite(c, a.eff, b.eff))
 
 ## --- instruction semantics. A step returns {st: fall-through state, jl: jump label, js: state at the jump target,
-##     tp: path condition that reached `call ctfail`, err: rejection} ---
-fn tv_ok(s) = {st: s, jl: "", js: tv_dead(), tp: Nil, tid: 0, err: ""}
-fn tv_bad(msg) = {st: tv_dead(), jl: "", js: tv_dead(), tp: Nil, tid: 0, err: msg}
+##     tp: path condition that reached a trap (`call ctfail`, or the trap of an unfolded callee), tq: the message
+##     identity on that path (a polynomial: a constant for `call ctfail`), err: rejection} ---
+fn tv_ok(s) = {st: s, jl: "", js: tv_dead(), tp: Nil, tq: Nil, err: ""}
+fn tv_bad(msg) = {st: tv_dead(), jl: "", js: tv_dead(), tp: Nil, tq: Nil, err: msg}
 fn tv_greg(r) = if r == "%rax" or r == "%rdi" or r == "%rsi" or r == "%rdx" or r == "%rcx" or r == "%r8" or r == "%r9" then 1 else 0
 fn tv_greg32(r) = if r == "%eax" then "%rax" else if r == "%edi" then "%rdi" else if r == "%esi" then "%rsi" else if r == "%edx" then "%rdx" else if r == "%ecx" then "%rcx" else if r == "%r8d" then "%r8" else if r == "%r9d" then "%r9" else ""
 fn tv_isimm(o) = if count(o) > 1 and at(o, 0) == "$" and tv_isint(slice(o, 1, count(o))) == 1 then 1 else 0
@@ -491,7 +507,7 @@ fn tv_condf(cc, g) = match g
     TgTag(f)  => if tv_iseq(cc) == 1 then tv_cf_some(tv_fnot(f)) else if tv_isne(cc) == 1 then tv_cf_some(f) else tv_cf_none()
     TgOvf(f)  => if cc == "o" then tv_cf_some(tv_fnot(f)) else if cc == "no" then tv_cf_some(f) else tv_cf_none()
     _         => tv_cf_none()
-fn tv_jcc(cc, lab, s) = let c = tv_condf(cc, s.fl) in if c.ok == 0 then tv_bad("conditional jump on flags the validator cannot derive") else {st: tv_assume(s, tv_fnot(c.f)), jl: lab, js: tv_assume(s, c.f), tp: Nil, tid: 0, err: ""}
+fn tv_jcc(cc, lab, s) = let c = tv_condf(cc, s.fl) in if c.ok == 0 then tv_bad("conditional jump on flags the validator cannot derive") else {st: tv_assume(s, tv_fnot(c.f)), jl: lab, js: tv_assume(s, c.f), tp: Nil, tq: Nil, err: ""}
 fn tv_setcc(cc, s) = let c = tv_condf(cc, s.fl) in if c.ok == 0 then tv_bad("setcc on flags the validator cannot derive") else tv_ok(tv_setr(s, "%rax", TvSet(c.f)))
 fn tv_movzb(v, s) = match v
     TvSet(f) => tv_ok(tv_setr(s, "%rax", TvM(tv_pite(f, tv_pc(1), Nil))))
@@ -506,7 +522,25 @@ fn tv_sig_get(fns, nm) = match fns
     Cons(h, t) => if h.nm == nm then h else tv_sig_get(t, nm)
 fn tv_arg_word(s, i) = if i < 6 then tv_eget(s.rg, tv_areg(i)) else tv_stk_get(s.stk, i - 6)
 fn tv_args(s, i, n) = if i >= n then {ok: 1, ps: Nil} else let a = tv_wpoly(tv_arg_word(s, i)) in let r = tv_args(s, i + 1, n) in if a.ok == 0 or r.ok == 0 then {ok: 0, ps: Nil} else {ok: 1, ps: Cons(a.p, r.ps)}
-fn tv_call_user(sym, sg, s) = if sg.n < 0 then tv_bad("call to a symbol with no model") else if sg.ok == 0 then tv_bad("call to a function outside the integer fragment") else let a = tv_args(s, 0, sg.n) in if a.ok == 0 then tv_bad("call argument is not a canonical value") else tv_ret(s, TvW(tv_patom(TaCall(sym, a.ps))), tv_padd(s.eff, tv_patom(TaEff("call." + sym, a.ps))))
+## A call of a user function. Uninterpreted (the symbol f_<sym> applied to the argument values) unless the function is
+## in the unfolding set of this comparison (tv_uf_fn): then the call is READ AS THE CALLEE'S OWN SOURCE BODY with its
+## parameters bound to the argument values -- the same reading tv_den_call gives the call on the AST side. The path
+## splits on the trap condition of that body: the part on which it reaches ctfail ends here with the body's message,
+## the rest goes on with the body's value in %rax and the body's div / mod / call effects performed.
+fn tv_call_user(sym, sg, s, cx) = if sg.n < 0 then tv_bad("call to a symbol with no model") else if sg.ok == 0 then tv_bad("call to a function outside the integer fragment") else let a = tv_args(s, 0, sg.n) in if a.ok == 0 then tv_bad("call argument is not a canonical value") else tv_call_user2(sym, a.ps, s, tv_uf_fn(sym, cx), cx)
+fn tv_call_plain(sym, ps, s) = tv_ret(s, TvW(tv_patom(TaCall(sym, ps))), tv_padd(s.eff, tv_patom(TaEff("call." + sym, ps))))
+fn tv_call_user2(sym, ps, s, mf, cx) = match mf
+    Nil        => tv_call_plain(sym, ps, s)
+    Cons(g, t) => if len(g.ps) != len(ps) then tv_call_plain(sym, ps, s) else tv_call_user3(sym, ps, s, tv_uf_den(g, ps, cx))
+fn tv_call_user3(sym, ps, s, db) = if db.err != "" then tv_call_plain(sym, ps, s) else let live = tv_dassume(s.pc, db.t, 0) in {st: if isnil(live) == 1 then tv_dead() else tv_s(Cons({n: "%rax", v: TvW(db.v)}, Nil), s.sl, s.stk, TgNone, live, tv_padd(s.eff, db.e)), jl: "", js: tv_dead(), tp: tv_dassume(s.pc, db.t, 1), tq: db.m, err: ""}
+## the paths of d on which the formula f has the given truth value, as disjoint conjunctions of literals
+fn tv_dassume(d, f, sense) = match f
+    TfT             => if sense == 1 then d else Nil
+    TfF             => if sense == 1 then Nil else d
+    TfNot(g)        => tv_dassume(d, g, 1 - sense)
+    TfAnd(g, h)     => if sense == 1 then tv_dassume(tv_dassume(d, g, 1), h, 1) else app(tv_dassume(d, g, 0), tv_dassume(tv_dassume(d, g, 1), h, 0))
+    TfOr(g, h)      => if sense == 1 then app(tv_dassume(d, g, 1), tv_dassume(tv_dassume(d, g, 0), h, 1)) else tv_dassume(tv_dassume(d, g, 0), h, 0)
+    TfLit(kd, p, q) => tv_dadd(d, {k: tv_fk(f), s: sense, f: f})
 fn tv_call2(sym, a, b, s) = if a.ok == 0 or b.ok == 0 then tv_bad("runtime call operand is not a canonical value") else if sym == "addv" then tv_ret(s, TvW(tv_padd(a.p, b.p)), s.eff) else if sym == "__rt_sub" then tv_ret(s, TvW(tv_psub(a.p, b.p)), s.eff) else if sym == "__rt_mul" then tv_ret(s, TvW(tv_pmul(a.p, b.p)), s.eff) else if sym == "__rt_div" then tv_ret(s, TvW(tv_patom(TaDiv(a.p, b.p))), tv_padd(s.eff, tv_patom(TaEff("div", Cons(a.p, Cons(b.p, Nil)))))) else if sym == "__rt_mod" then tv_ret(s, TvW(tv_patom(TaMod(a.p, b.p))), tv_padd(s.eff, tv_patom(TaEff("mod", Cons(a.p, Cons(b.p, Nil)))))) else if sym == "__rt_wadd" then tv_ret(s, TvW(tv_patom(TaBit("wadd", a.p, b.p))), s.eff) else if sym == "__rt_wsub" then tv_ret(s, TvW(tv_patom(TaBit("wsub", a.p, b.p))), s.eff) else if sym == "__rt_wmul" then tv_ret(s, TvW(tv_patom(TaBit("wmul", a.p, b.p))), s.eff) else if sym == "simd_add4_i64" then tv_ret(s, TvW(tv_pscale(tv_padd(a.p, b.p), 4)), tv_padd(s.eff, tv_patom(TaEff("simd_add4", Cons(a.p, Cons(b.p, Nil)))))) else if sym == "simd_sub4_i64" then tv_ret(s, TvW(tv_pscale(tv_psub(a.p, b.p), 4)), tv_padd(s.eff, tv_patom(TaEff("simd_sub4", Cons(a.p, Cons(b.p, Nil)))))) else if sym == "cmpv" then tv_ret(s, TvCmp(tv_psub(a.p, b.p)), s.eff) else tv_ret(s, TvEqr(tv_psub(a.p, b.p)), s.eff)
 ## __rt_cond returns (the word of true) only for a boxed integer and traps on everything else, a tagged integer
 ## included; a boxed integer does not fit 63 bits, so it is not 0. The call is therefore modelled only on paths
@@ -526,17 +560,17 @@ fn tv_call_mkint(v, s) = match v
 fn tv_call_un2(s) = let a = tv_wpoly(tv_eget(s.rg, "%rax")) in let b = tv_wpoly(tv_eget(s.rg, "%rcx")) in if a.ok == 0 or b.ok == 0 then tv_bad("__rt_un2 operand is not a canonical value") else tv_ok(tv_s(Cons({n: "%rax", v: TvRaw(a.p)}, Cons({n: "%rcx", v: TvRaw(b.p)}, Nil)), s.sl, s.stk, TgNone, s.pc, s.eff))
 fn tv_call_prom(x, s) = if x.ok == 0 then tv_bad("__lume_promise_new operand is not a canonical value") else tv_ret(s, TvW(x.p), tv_padd(s.eff, tv_patom(TaEff("promise_new", Cons(x.p, Nil)))))
 fn tv_ctfail(v, s) = match v
-    TvAddr(l) => {st: tv_dead(), jl: "", js: tv_dead(), tp: s.pc, tid: tv_strhash(l, 0, 7), err: ""}
-    TvM(p)    => if tv_pisc(p) == 1 then {st: tv_dead(), jl: "", js: tv_dead(), tp: s.pc, tid: tv_pc0(p), err: ""} else tv_bad("ctfail message in %rdi is not a string literal")
+    TvAddr(l) => {st: tv_dead(), jl: "", js: tv_dead(), tp: s.pc, tq: tv_pc(tv_strhash(l, 0, 7)), err: ""}
+    TvM(p)    => if tv_pisc(p) == 1 then {st: tv_dead(), jl: "", js: tv_dead(), tp: s.pc, tq: tv_pc(tv_pc0(p)), err: ""} else tv_bad("ctfail message in %rdi is not a string literal")
     _         => tv_bad("ctfail message in %rdi is not a string literal")
 fn tv_is_call2(sym) = if sym == "addv" or sym == "__rt_sub" or sym == "__rt_mul" or sym == "__rt_div" or sym == "__rt_mod" or sym == "__rt_wadd" or sym == "__rt_wsub" or sym == "__rt_wmul" or sym == "simd_add4_i64" or sym == "simd_sub4_i64" or sym == "cmpv" or sym == "eqv" then 1 else 0
-fn tv_call(sym, s, cx) = if sym == "ctfail" then tv_ctfail(tv_eget(s.rg, "%rdi"), s) else if tv_is_call2(sym) == 1 then tv_call2(sym, tv_wpoly(tv_eget(s.rg, "%rdi")), tv_wpoly(tv_eget(s.rg, "%rsi")), s) else if sym == "__rt_cond" then tv_call_cond(tv_wpoly(tv_eget(s.rg, "%rax")), s) else if sym == "__rt_un2" then tv_call_un2(s) else if sym == "__lume_promise_new" then tv_call_prom(tv_wpoly(tv_eget(s.rg, "%rdi")), s) else if sym == "mkint" then tv_call_mkint(tv_eget(s.rg, "%rdi"), s) else if sym == "__rt_ustk" then tv_call_ustk(s) else tv_call_user(sym, tv_sig_get(cx.fns, sym), s)
+fn tv_call(sym, s, cx) = if sym == "ctfail" then tv_ctfail(tv_eget(s.rg, "%rdi"), s) else if tv_is_call2(sym) == 1 then tv_call2(sym, tv_wpoly(tv_eget(s.rg, "%rdi")), tv_wpoly(tv_eget(s.rg, "%rsi")), s) else if sym == "__rt_cond" then tv_call_cond(tv_wpoly(tv_eget(s.rg, "%rax")), s) else if sym == "__rt_un2" then tv_call_un2(s) else if sym == "__lume_promise_new" then tv_call_prom(tv_wpoly(tv_eget(s.rg, "%rdi")), s) else if sym == "mkint" then tv_call_mkint(tv_eget(s.rg, "%rdi"), s) else if sym == "__rt_ustk" then tv_call_ustk(s) else tv_call_user(sym, tv_sig_get(cx.fns, sym), s, cx)
 fn tv_step(i, s, cx) = if cx.ct == 1 then tv_ct_step(i, s, cx) else tv_step0(i, s, cx)
 ## `.p2align K` (lumec writes it before a function and at its tail-call label under LUME_SRC_MAP, as the driver runs it):
 ## the assembler fills the gap with NOP instructions (lasm.src, "alignment inside code"), which change no register, flag
 ## or memory cell and fall through. It is executed as exactly that; any other directive inside a body stays a rejection.
 fn tv_isalign(op, a, b) = if op == ".p2align" and b == "" and count(a) > 0 and tv_isdigits(a, 0) == 1 then 1 else 0
-fn tv_step0(i, s, cx) = let op = i.op in let a = i.a in let b = i.b in if tv_isalign(op, a, b) == 1 then tv_ok(s) else if op == "movq" then tv_mov(a, b, s, cx) else if op == "leaq" then tv_lea(a, b, s) else if op == "subq" and tv_isimm(a) == 1 and b == "%rsp" then tv_rsp_sub(tv_imm(a), s) else if op == "addq" and tv_isimm(a) == 1 and b == "%rsp" then tv_rsp_add(tv_imm(a), s) else if op == "addq" or op == "subq" or op == "imulq" then tv_arith(op, a, b, s) else if op == "incq" and b == "" then tv_arith("addq", "$1", a, s) else if op == "decq" and b == "" then tv_arith("subq", "$1", a, s) else if op == "sarq" and a == "$1" and tv_greg(b) == 1 then tv_sar_reg(tv_asm(tv_eget(s.rg, b), s.pc), b, s) else if (op == "shlq" or op == "salq") and a == "$1" and tv_greg(b) == 1 then tv_shl1_reg(tv_asm(tv_eget(s.rg, b), s.pc), b, s) else if (op == "salq" or op == "shlq") and a == "%cl" and b == "%rax" then tv_raw_shift("shl", s) else if op == "sarq" and a == "%cl" and b == "%rax" then tv_raw_shift("shr", s) else if op == "andq" and tv_greg(a) == 1 and tv_greg(b) == 1 then tv_and_ins(a, b, s) else if op == "xorq" and tv_greg(a) == 1 and tv_greg(b) == 1 then tv_xor_ins(a, b, s) else if op == "xorl" and tv_greg32(a) != "" and a == b then tv_ok(tv_setf(tv_setr(s, tv_greg32(a), TvM(Nil)), TgEq(Nil))) else if op == "orq" and tv_greg(a) == 1 and tv_greg(b) == 1 then tv_raw_bin("or", a, b, s) else if op == "testb" and a == "$1" and b == "%al" then tv_ok(tv_setf(s, tv_tagf(tv_eget(s.rg, "%rax")))) else if op == "testb" and a == "$1" and b == "%dl" then tv_ok(tv_setf(s, tv_tagf(tv_eget(s.rg, "%rdx")))) else if op == "cmpq" then tv_cmp(a, b, s) else if op == "pushq" and tv_greg(a) == 1 and b == "" then tv_ok(tv_s(s.rg, s.sl, Cons(tv_eget(s.rg, a), s.stk), s.fl, s.pc, s.eff)) else if op == "popq" and tv_greg(a) == 1 and b == "" then tv_pop(a, s) else if op == "movzbq" and a == "%al" and b == "%rax" then tv_movzb(tv_eget(s.rg, "%rax"), s) else if op == "call" and b == "" then tv_call(a, s, cx) else if op == "jmp" and b == "" then {st: tv_dead(), jl: a, js: s, tp: Nil, tid: 0, err: ""} else if tv_starts(op, "set") == 1 and a == "%al" and b == "" then tv_setcc(slice(op, 3, count(op)), s) else if tv_starts(op, "j") == 1 and b == "" then tv_jcc(slice(op, 1, count(op)), a, s) else tv_bad("instruction outside the validated set")
+fn tv_step0(i, s, cx) = let op = i.op in let a = i.a in let b = i.b in if tv_isalign(op, a, b) == 1 then tv_ok(s) else if op == "movq" then tv_mov(a, b, s, cx) else if op == "leaq" then tv_lea(a, b, s) else if op == "subq" and tv_isimm(a) == 1 and b == "%rsp" then tv_rsp_sub(tv_imm(a), s) else if op == "addq" and tv_isimm(a) == 1 and b == "%rsp" then tv_rsp_add(tv_imm(a), s) else if op == "addq" or op == "subq" or op == "imulq" then tv_arith(op, a, b, s) else if op == "incq" and b == "" then tv_arith("addq", "$1", a, s) else if op == "decq" and b == "" then tv_arith("subq", "$1", a, s) else if op == "sarq" and a == "$1" and tv_greg(b) == 1 then tv_sar_reg(tv_asm(tv_eget(s.rg, b), s.pc), b, s) else if (op == "shlq" or op == "salq") and a == "$1" and tv_greg(b) == 1 then tv_shl1_reg(tv_asm(tv_eget(s.rg, b), s.pc), b, s) else if (op == "salq" or op == "shlq") and a == "%cl" and b == "%rax" then tv_raw_shift("shl", s) else if op == "sarq" and a == "%cl" and b == "%rax" then tv_raw_shift("shr", s) else if op == "andq" and tv_greg(a) == 1 and tv_greg(b) == 1 then tv_and_ins(a, b, s) else if op == "xorq" and tv_greg(a) == 1 and tv_greg(b) == 1 then tv_xor_ins(a, b, s) else if op == "xorl" and tv_greg32(a) != "" and a == b then tv_ok(tv_setf(tv_setr(s, tv_greg32(a), TvM(Nil)), TgEq(Nil))) else if op == "orq" and tv_greg(a) == 1 and tv_greg(b) == 1 then tv_raw_bin("or", a, b, s) else if op == "testb" and a == "$1" and b == "%al" then tv_ok(tv_setf(s, tv_tagf(tv_eget(s.rg, "%rax")))) else if op == "testb" and a == "$1" and b == "%dl" then tv_ok(tv_setf(s, tv_tagf(tv_eget(s.rg, "%rdx")))) else if op == "cmpq" then tv_cmp(a, b, s) else if op == "pushq" and tv_greg(a) == 1 and b == "" then tv_ok(tv_s(s.rg, s.sl, Cons(tv_eget(s.rg, a), s.stk), s.fl, s.pc, s.eff)) else if op == "popq" and tv_greg(a) == 1 and b == "" then tv_pop(a, s) else if op == "movzbq" and a == "%al" and b == "%rax" then tv_movzb(tv_eget(s.rg, "%rax"), s) else if op == "call" and b == "" then tv_call(a, s, cx) else if op == "jmp" and b == "" then {st: tv_dead(), jl: a, js: s, tp: Nil, tq: Nil, err: ""} else if tv_starts(op, "set") == 1 and a == "%al" and b == "" then tv_setcc(slice(op, 3, count(op)), s) else if tv_starts(op, "j") == 1 and b == "" then tv_jcc(slice(op, 1, count(op)), a, s) else tv_bad("instruction outside the validated set")
 
 ## --- the walk: instructions in address order, states merged at labels; every jump must go forward to a local label ---
 fn tv_pend_merge(pend, lab, s) = match pend
@@ -560,11 +594,34 @@ fn tv_bc_ev(k, f, pc, i, acc) = {tp: acc.tp, tm: acc.tm, err: acc.err, bc: Cons(
 fn tv_bc_note2(acc, i, s, c, k) = tv_bc_ev(if c.ok == 0 then "U" else if k == "R" and tv_starts(i.op, "set") == 1 then "U" else k, c.f, s.pc, i, acc)
 fn tv_bc_note(acc, i, s) = let cc = tv_bc_cc(i) in if cc == "" then acc else tv_bc_note2(acc, i, s, tv_condf(cc, s.fl), tv_bc_kind(s.fl))
 fn tv_bc_dead(acc, i) = if tv_bc_cc(i) == "" then acc else tv_bc_ev("X", TfF, Nil, i, acc)
+## A real `call g` of an unfolded callee (tv_call_user reads it as g's source body): the conditions of that body are
+## decided inside g's own code, so this function has no instruction for them. They are recorded here, in order, as
+## events of kind "C" with the formula the body gives each at these arguments (op "dead": the call is unreachable,
+## only their number is known; op "bad": a condition without a denotation). tv_bc_pair matches each against the
+## next condition of the lowered AST, which must be a condition of an unfolded callee with the same formula.
+fn tv_bc_cpush(acc, xs, pc, i, dead) = match xs
+    Nil        => acc
+    Cons(h, t) => tv_bc_cpush({tp: acc.tp, tm: acc.tm, err: acc.err, bc: Cons({k: "C", f: h.f, pc: pc, txt: i.txt, op: if h.ok == 0 then "bad" else if dead == 1 then "dead" else "call"}, acc.bc)}, t, pc, i, dead)
+fn tv_uf_zero(ps) = match ps
+    Nil        => Nil
+    Cons(h, t) => Cons(Nil, tv_uf_zero(t))
+fn tv_bc_iscall(i) = if i.lab == "" and i.op == "call" and i.b == "" then 1 else 0
+fn tv_bc_cnote(acc, i, s, cx) = if tv_bc_iscall(i) == 0 then acc else tv_bc_cnote2(acc, i, s, cx, tv_uf_fn(i.a, cx))
+fn tv_bc_cnote2(acc, i, s, cx, mf) = match mf
+    Nil        => acc
+    Cons(g, t) => let a = tv_args(s, 0, len(g.ps)) in if a.ok == 0 or (tv_uf_den(g, a.ps, cx)).err != "" then acc else tv_bc_cpush(acc, tv_bc(g.body, tv_uf_env(g.ps, a.ps), tv_cx_in(cx, g.nm)), s.pc, i, 0)
+fn tv_bc_cdead(acc, i, cx) = if tv_bc_iscall(i) == 0 then acc else tv_bc_cdead2(acc, i, cx, tv_uf_fn(i.a, cx))
+fn tv_bc_cdead2(acc, i, cx, mf) = match mf
+    Nil        => acc
+    Cons(g, t) => tv_bc_cpush(acc, tv_bc(g.body, tv_uf_env(g.ps, tv_uf_zero(g.ps)), tv_cx_in(cx, g.nm)), Nil, i, 1)
+fn tv_bc_nc(evs) = match evs
+    Nil        => 0
+    Cons(e, t) => (if e.k == "C" then 1 else 0) + tv_bc_nc(t)
 fn tv_run(ins, s, pend, seen, acc, cx) = match ins
     Nil          => {st: s, pend: pend, acc: acc}
-    Cons(i, rest) => if acc.err != "" then {st: s, pend: pend, acc: acc} else if i.lab != "" then tv_run_lab(i.lab, rest, s, pend, seen, acc, cx) else if s.live == 0 then tv_run(rest, s, pend, seen, tv_bc_dead(acc, i), cx) else tv_run_mac(tv_macro(i, rest, s, cx), i, rest, s, pend, seen, acc, cx)
+    Cons(i, rest) => if acc.err != "" then {st: s, pend: pend, acc: acc} else if i.lab != "" then tv_run_lab(i.lab, rest, s, pend, seen, acc, cx) else if s.live == 0 then tv_run(rest, s, pend, seen, tv_bc_cdead(tv_bc_dead(acc, i), i, cx), cx) else tv_run_mac(tv_macro(i, rest, s, cx), i, rest, s, pend, seen, acc, cx)
 fn tv_run_lab(lab, rest, s, pend, seen, acc, cx) = if tv_starts(lab, ".") == 0 then tv_run(rest, s, pend, seen, tv_acc_err(acc, "non-local label " + lab + " inside the function"), cx) else let m = tv_pend_merge(pend, lab, s) in if m.live == 2 then tv_run(rest, m, pend, seen, tv_acc_err(acc, "paths with different stack depth or effects meet at " + lab), cx) else tv_run(rest, m, tv_pend_drop(pend, lab), Cons(lab, seen), acc, cx)
-fn tv_run_ins(r, i, rest, pend, seen, acc, cx) = if r.err != "" then tv_run(rest, r.st, pend, seen, tv_acc_err(acc, r.err + ": `" + i.txt + "`"), cx) else if r.jl != "" and tv_has(seen, r.jl) == 1 then tv_run(rest, r.st, pend, seen, tv_acc_err(acc, "backward jump: `" + i.txt + "`"), cx) else tv_run(rest, r.st, if r.jl != "" and r.js.live == 1 then Cons({l: r.jl, st: r.js}, pend) else pend, seen, {tp: app(acc.tp, r.tp), tm: if isnil(r.tp) == 1 then acc.tm else tv_pite(tv_dform(r.tp), tv_pc(r.tid), acc.tm), err: "", bc: acc.bc}, cx)
+fn tv_run_ins(r, i, rest, pend, seen, acc, cx) = if r.err != "" then tv_run(rest, r.st, pend, seen, tv_acc_err(acc, r.err + ": `" + i.txt + "`"), cx) else if r.jl != "" and tv_has(seen, r.jl) == 1 then tv_run(rest, r.st, pend, seen, tv_acc_err(acc, "backward jump: `" + i.txt + "`"), cx) else tv_run(rest, r.st, if r.jl != "" and r.js.live == 1 then Cons({l: r.jl, st: r.js}, pend) else pend, seen, {tp: app(acc.tp, r.tp), tm: if isnil(r.tp) == 1 then acc.tm else tv_pite(tv_dform(r.tp), r.tq, acc.tm), err: "", bc: acc.bc}, cx)
 
 ## --- assembly text: the lines of each wanted function, parsed ---
 fn tv_nl(s, n, i) = if i >= n then n else if at(s, i) == "\n" then i else tv_nl(s, n, i + 1)
@@ -644,7 +701,100 @@ fn tv_p0(ps) = match ps
 fn tv_p1(ps) = match ps
     Cons(h, t) => tv_p0(t)
     _          => Nil
-fn tv_den_call(nm, a, cx) = if a.err != "" then tv_derr(a.err) else if nm == "__lume_promise_new" and len(a.ps) == 1 then (let p = tv_p0(a.ps) in tv_d(p, a.t, tv_padd(a.e, tv_patom(TaEff("promise_new", Cons(p, Nil)))), a.m)) else if tv_den_bit_kd(nm) != "" and len(a.ps) == 2 then tv_d(tv_patom(TaBit(tv_den_bit_kd(nm), tv_p0(a.ps), tv_p1(a.ps))), a.t, a.e, a.m) else if nm == "simd_add4_i64" and len(a.ps) == 2 then (let p = tv_p0(a.ps) in let q = tv_p1(a.ps) in tv_d(tv_pscale(tv_padd(p, q), 4), a.t, tv_padd(a.e, tv_patom(TaEff("simd_add4", Cons(p, Cons(q, Nil))))), a.m)) else if nm == "simd_sub4_i64" and len(a.ps) == 2 then (let p = tv_p0(a.ps) in let q = tv_p1(a.ps) in tv_d(tv_pscale(tv_psub(p, q), 4), a.t, tv_padd(a.e, tv_patom(TaEff("simd_sub4", Cons(p, Cons(q, Nil))))), a.m)) else if nm == "ct_eq" and len(a.ps) == 2 then tv_d(tv_cteq_val(tv_p0(a.ps), tv_p1(a.ps)), a.t, a.e, a.m) else if nm == "ct_select" and len(a.ps) == 3 then tv_d(tv_selraw(tv_p0(a.ps), tv_p1(a.ps), tv_p2(a.ps)), a.t, a.e, a.m) else if nm == cx.self then tv_derr("self recursion") else let sg = tv_sig_get(cx.fns, nm) in if sg.n < 0 or sg.ok == 0 then tv_derr("call to '" + nm + "', which is outside the integer fragment") else if sg.n != len(a.ps) then tv_derr("call to '" + nm + "' with a wrong number of arguments") else tv_d(tv_patom(TaCall(nm, a.ps)), a.t, tv_padd(a.e, tv_patom(TaEff("call." + nm, a.ps))), a.m)
+fn tv_den_call(nm, a, cx) = if a.err != "" then tv_derr(a.err) else if nm == "__lume_promise_new" and len(a.ps) == 1 then (let p = tv_p0(a.ps) in tv_d(p, a.t, tv_padd(a.e, tv_patom(TaEff("promise_new", Cons(p, Nil)))), a.m)) else if tv_den_bit_kd(nm) != "" and len(a.ps) == 2 then tv_d(tv_patom(TaBit(tv_den_bit_kd(nm), tv_p0(a.ps), tv_p1(a.ps))), a.t, a.e, a.m) else if nm == "simd_add4_i64" and len(a.ps) == 2 then (let p = tv_p0(a.ps) in let q = tv_p1(a.ps) in tv_d(tv_pscale(tv_padd(p, q), 4), a.t, tv_padd(a.e, tv_patom(TaEff("simd_add4", Cons(p, Cons(q, Nil))))), a.m)) else if nm == "simd_sub4_i64" and len(a.ps) == 2 then (let p = tv_p0(a.ps) in let q = tv_p1(a.ps) in tv_d(tv_pscale(tv_psub(p, q), 4), a.t, tv_padd(a.e, tv_patom(TaEff("simd_sub4", Cons(p, Cons(q, Nil))))), a.m)) else if nm == "ct_eq" and len(a.ps) == 2 then tv_d(tv_cteq_val(tv_p0(a.ps), tv_p1(a.ps)), a.t, a.e, a.m) else if nm == "ct_select" and len(a.ps) == 3 then tv_d(tv_selraw(tv_p0(a.ps), tv_p1(a.ps), tv_p2(a.ps)), a.t, a.e, a.m) else if nm == cx.self then tv_derr("self recursion") else let sg = tv_sig_get(cx.fns, nm) in if sg.n < 0 or sg.ok == 0 then tv_derr("call to '" + nm + "', which is outside the integer fragment") else if sg.n != len(a.ps) then tv_derr("call to '" + nm + "' with a wrong number of arguments") else tv_den_user(nm, a, tv_uf_fn(nm, cx), cx)
+fn tv_den_plain(nm, a) = tv_d(tv_patom(TaCall(nm, a.ps)), a.t, tv_padd(a.e, tv_patom(TaEff("call." + nm, a.ps))), a.m)
+fn tv_den_user(nm, a, mf, cx) = match mf
+    Nil        => tv_den_plain(nm, a)
+    Cons(g, t) => tv_den_user2(nm, a, tv_uf_den(g, a.ps, cx))
+fn tv_den_user2(nm, a, db) = if db.err != "" then tv_den_plain(nm, a) else tv_d(db.v, tv_for(a.t, db.t), tv_padd(a.e, db.e), tv_m2(a, db))
+
+## --- unfolding of user calls (2026-12-15). lumec inlines small functions (05_codegen.src rxq_prog) AFTER the AST
+##     this validator reads, so the code of a caller may hold the callee's body instead of a `call`. An uninterpreted
+##     call on the AST side can then never be matched. The comparison of one function may therefore be made with a
+##     set S of callee names UNFOLDED (cx.unf): a call of g in S is read, on the AST side (tv_den_call) and at a real
+##     `call g` of the object code (tv_call_user) alike, as the denotation of g's OWN SOURCE body -- the AST this
+##     validator parsed, never the compiler's inlined tree -- with the parameters bound to the argument values, the
+##     arguments evaluated first (call by value, in order): its value, its ctfail traps with their messages after the
+##     arguments' traps, and its div / mod / call effects. Unfolding nests (a callee of g in S is unfolded inside g's
+##     body) and is cut where it would not end or not be sound to read: never the function being validated, never a
+##     function already being unfolded (cx.ust: a cycle keeps the uninterpreted call), never a function whose body
+##     calls the function being validated, never a @secret function or a constant-time kernel, never a function
+##     outside the integer fragment, at most 8 levels. Which S is tried is decided in tv_validate_v; S is a guess that
+##     the comparison against the machine code confirms or refutes, it is never an assumption. ---
+fn tv_acalls(x, acc) = match x
+    Bin(op, l, r)   => tv_acalls(l, tv_acalls(r, acc))
+    If(c, t, e2)    => tv_acalls(c, tv_acalls(t, tv_acalls(e2, acc)))
+    LetIn(nm, v, b) => tv_acalls(v, tv_acalls(b, acc))
+    Call(nm, args)  => Cons(nm, tv_acalls_l(args, acc))
+    _               => acc
+fn tv_acalls_l(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => tv_acalls(h, tv_acalls_l(t, acc))
+## the function a call of nm unfolds into under cx: Cons(g, Nil), or Nil when the call stays uninterpreted
+fn tv_uf_fn(nm, cx) = if cx.ct == 1 or tv_has(cx.unf, nm) == 0 or nm == cx.self or tv_has(cx.ust, nm) == 1 or len(cx.ust) >= 8 or tv_has(cx.cts, nm) == 1 then Nil else tv_uf_fn2(tv_fs_get(cx.fs, nm), cx)
+fn tv_uf_fn2(mf, cx) = match mf
+    Nil        => Nil
+    Cons(g, t) => if (tv_dens_get(cx.dens, g.nm)).ok == 1 and tv_has(tv_acalls(g.body, Nil), cx.self) == 0 then Cons(g, Nil) else Nil
+fn tv_cx_in(cx, nm) = {self: cx.self, fns: cx.fns, dens: cx.dens, frame: cx.frame, params: cx.params, ct: cx.ct, cts: cx.cts, fs: cx.fs, fuel: cx.fuel, unf: cx.unf, ust: Cons(nm, cx.ust)}
+fn tv_uf_env(ps, vs) = match ps
+    Nil        => Nil
+    Cons(h, t) => tv_uf_env2(h, t, vs)
+fn tv_uf_env2(h, t, vs) = match vs
+    Nil        => Nil
+    Cons(v, r) => Cons({n: h, p: v}, tv_uf_env(t, r))
+fn tv_uf_den(g, vs, cx) = if len(g.ps) != len(vs) then tv_derr("call to '" + g.nm + "' with a wrong number of arguments") else tv_den(g.body, tv_uf_env(g.ps, vs), tv_cx_in(cx, g.nm))
+## the names a comparison under cx really unfolds, in evaluation order (the walk of tv_den, without the values)
+fn tv_uf_used(x, cx, acc) = match x
+    Bin(op, l, r)   => tv_uf_used(r, cx, tv_uf_used(l, cx, acc))
+    If(c, t, e2)    => tv_uf_used(e2, cx, tv_uf_used(t, cx, tv_uf_used(c, cx, acc)))
+    LetIn(nm, v, b) => tv_uf_used(b, cx, tv_uf_used(v, cx, acc))
+    Call(nm, args)  => tv_uf_used_c(nm, tv_uf_fn(nm, cx), cx, tv_uf_used_l(args, cx, acc))
+    _               => acc
+fn tv_uf_used_l(xs, cx, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => tv_uf_used_l(t, cx, tv_uf_used(h, cx, acc))
+fn tv_uf_used_c(nm, mf, cx, acc) = match mf
+    Nil        => acc
+    Cons(g, t) => tv_uf_used(g.body, tv_cx_in(cx, nm), if tv_has(acc, nm) == 1 then acc else Cons(nm, acc))
+fn tv_uf_union(a, b) = match b
+    Nil        => a
+    Cons(h, t) => tv_uf_union(if tv_has(a, h) == 1 then a else app(a, Cons(h, Nil)), t)
+## the candidates: every typed integer function the body reaches through calls, the function itself, @secret
+## functions, kernels, directly recursive functions and functions without a denotation left out
+fn tv_uf_reach(names, cx0, self, acc) = match names
+    Nil        => acc
+    Cons(n, t) => if n == self or tv_has(acc, n) == 1 then tv_uf_reach(t, cx0, self, acc) else tv_uf_reach2(n, t, tv_fs_get(cx0.fs, n), cx0, self, acc)
+fn tv_uf_reach2(n, t, mf, cx0, self, acc) = match mf
+    Nil        => tv_uf_reach(t, cx0, self, acc)
+    Cons(g, x) => if tv_has(cx0.secrets, n) == 1 or tv_has(cx0.cts, n) == 1 or (tv_dens_get(cx0.dens, n)).ok == 0 or tv_has(tv_acalls(g.body, Nil), n) == 1 then tv_uf_reach(t, cx0, self, acc) else tv_uf_reach(app(tv_acalls(g.body, Nil), t), cx0, self, Cons(n, acc))
+## the symbols the emitted function really calls
+fn tv_uf_called(ls, acc) = match ls
+    Nil        => acc
+    Cons(l, t) => tv_uf_called(t, if tv_starts(l, "    call ") == 1 and tv_has(acc, slice(l, 9, count(l))) == 0 then Cons(slice(l, 9, count(l)), acc) else acc)
+fn tv_uf_sel(r, hint, useh, c) = match r
+    Nil        => Nil
+    Cons(h, t) => if (useh == 1 and tv_has(hint, h) == 0) or tv_has(c, h) == 1 then tv_uf_sel(t, hint, useh, c) else Cons(h, tv_uf_sel(t, hint, useh, c))
+fn tv_uf_plans2(ps, seen) = match ps
+    Nil        => Nil
+    Cons(p, t) => let k = tv_uf_names(p) in if isnil(p) == 1 or tv_has(seen, k) == 1 then tv_uf_plans2(t, seen) else Cons(p, tv_uf_plans2(t, Cons(k, seen)))
+## The sets tried, in this order, each only when it differs from the ones before: (1) the callees the compiler's own
+## candidate table names (cx0.hint: an UNTRUSTED hint, it only orders the search) that the emitted code does not
+## call; (2) those, called or not; (3) every candidate the emitted code does not call; (4) every candidate.
+fn tv_uf_plans(f, fl, cx0) = let r = rev(tv_uf_reach(tv_acalls(f.body, Nil), cx0, f.nm, Nil)) in let c = tv_uf_called(fl.ls, Nil) in tv_uf_plans2(Cons(tv_uf_sel(r, cx0.hint, 1, c), Cons(tv_uf_sel(r, cx0.hint, 1, Nil), Cons(tv_uf_sel(r, Nil, 0, c), Cons(r, Nil)))), Nil)
+fn tv_uf_hnames(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h.nm, tv_uf_hnames(t))
+fn tv_uf_sec(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons("secret:" + h, tv_uf_sec(t))
+fn tv_uf_hint(prog, secrets, cts) = tv_uf_hnames(rxq_take(rxq_table(prog, app(cts, tv_uf_sec(secrets))), rxq_limit()))
+fn tv_cx0_with(cx0, s) = {fns: cx0.fns, dens: cx0.dens, secrets: cx0.secrets, cts: cx0.cts, fs: cx0.fs, fl: cx0.fl, labs: cx0.labs, asm: cx0.asm, asmn: cx0.asmn, unf: s, hint: cx0.hint}
+fn tv_uf_ucall(c, cx) = match c
+    Nil        => Nil
+    Cons(n, t) => if isnil(tv_uf_fn(n, cx)) == 1 then tv_uf_ucall(t, cx) else Cons(n, tv_uf_ucall(t, cx))
+fn tv_uf_names(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h + (if isnil(t) == 1 then "" else ", ") + tv_uf_names(t)
 fn tv_cond(x, env, cx) = match x
     Bin(op, l, r) => if op == "and" then tv_cond_and(tv_cond(l, env, cx), tv_cond(r, env, cx)) else if op == "or" then tv_cond_or(tv_cond(l, env, cx), tv_cond(r, env, cx)) else if tv_iscmp(op) == 1 then tv_cond_cmp(op, tv_den(l, env, cx), tv_den(r, env, cx)) else tv_cond_val(tv_den(x, env, cx))
     _             => tv_cond_val(tv_den(x, env, cx))
@@ -909,15 +1059,27 @@ fn tv_bc_mn_eq(want, mat) = if mat == 1 then (if want == 1 then "sete" else "set
 ## set<cc> writes 1), mn the mnemonic of that instruction. An `if` and a Boolean value built from and / or jump when
 ## the tree is false (sense 0); a comparison used as a value is materialised by set<cc>, which writes 1 when it is
 ## true (sense 1); a value used as a condition is compared with the word of false (`je` when the sense is 0).
-fn tv_bc_one(c, sense, mn) = if c.err != "" then Cons({ok: 0, f: TfF, mn: ""}, Nil) else Cons({ok: 1, f: if sense == 1 then c.f else tv_fnot(c.f), mn: mn}, Nil)
+fn tv_bc_one(c, sense, mn) = if c.err != "" then Cons({ok: 0, f: TfF, mn: "", u: 0}, Nil) else Cons({ok: 1, f: if sense == 1 then c.f else tv_fnot(c.f), mn: mn, u: 0}, Nil)
 fn tv_bc_tree(c, sense, mat, env, cx) = tv_bc_leaves(tv_cond_leaves(c), tv_bc_senses(c, sense), mat, env, cx)
 fn tv_bc(x, env, cx) = match x
     Bin(op, l, r)   => if op == "and" or op == "or" then tv_bc_tree(x, 0, 0, env, cx) else if tv_iscmp(op) == 1 then tv_bc_tree(x, 1, 1, env, cx) else app(tv_bc(l, env, cx), tv_bc(r, env, cx))
     If(c, t, e2)    => app(tv_bc_tree(c, 0, 0, env, cx), app(tv_bc(t, env, cx), tv_bc(e2, env, cx)))
     LetIn(nm, v, b) => tv_bc_let(nm, tv_den(v, env, cx), v, b, env, cx)
-    Call(nm, args)  => tv_bc_args(args, env, cx)
+    Call(nm, args)  => app(tv_bc_args(args, env, cx), if nm == "ctfail" then Nil else tv_bc_call(tv_uf_fn(nm, cx), args, env, cx))
     _               => Nil
-fn tv_bc_let(nm, dv, v, b, env, cx) = app(tv_bc(v, env, cx), if dv.err != "" then Cons({ok: 0, f: TfF, mn: ""}, Nil) else tv_bc(b, Cons({n: nm, p: dv.v}, env), cx))
+## the conditions of an unfolded callee follow those of its arguments (the order of the inlined code: the arguments
+## are bound first); they are marked u: 1 -- conditions of the callee's source, not of this function's own
+fn tv_bc_call(mf, args, env, cx) = match mf
+    Nil        => Nil
+    Cons(g, t) => tv_bc_call2(g, tv_den_args(args, env, cx), cx)
+fn tv_bc_call2(g, a, cx) = if a.err != "" or len(a.ps) != len(g.ps) then Nil else if (tv_uf_den(g, a.ps, cx)).err != "" then Nil else tv_bc_mark(tv_bc(g.body, tv_uf_env(g.ps, a.ps), tv_cx_in(cx, g.nm)))
+fn tv_bc_mark(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({ok: h.ok, f: h.f, mn: h.mn, u: 1}, tv_bc_mark(t))
+fn tv_bc_nu(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => h.u + tv_bc_nu(t)
+fn tv_bc_let(nm, dv, v, b, env, cx) = app(tv_bc(v, env, cx), if dv.err != "" then Cons({ok: 0, f: TfF, mn: "", u: 0}, Nil) else tv_bc(b, Cons({n: nm, p: dv.v}, env), cx))
 fn tv_bc_args(args, env, cx) = match args
     Nil        => Nil
     Cons(h, t) => app(tv_bc(h, env, cx), tv_bc_args(t, env, cx))
@@ -940,7 +1102,11 @@ fn tv_bc_prove3(p, f, g, sg, n, b, c) = if c.need != "" then tv_bc_split(p, f, g
 fn tv_bc_eq(p, f, g) = if tv_fk(f) == tv_fk(g) then 1 else (tv_bc_prove(p, f, g, Nil, 0)).ok
 ## {ok, un: validated but not correlated, why, na: AST conditions, nd: decision branches, nr: representation
 ##  branches, nx: unreachable conditionals (they are counted in nd / nr too)}
-fn tv_bcr(ok, un, why, na, nd, nr, nx) = {ok: ok, un: un, why: why, na: na, nd: nd, nr: nr, nx: nx}
+fn tv_bcr(ok, un, why, na, nd, nr, nx) = {ok: ok, un: un, why: why, na: na, nd: nd, nr: nr, nx: nx, nu: 0}
+## na counts the function's OWN conditions (what lmcdc.src measures); nu those of unfolded callees that have a
+## decision instruction in this function (the callee is inlined there; nc of them belong to real calls and have
+## none). The pairing runs over all of them: nd = na + nu when the function is correlated.
+fn tv_bc_own(b, nu, nc) = {ok: b.ok, un: b.un, why: b.why, na: b.na - nu, nd: b.nd, nr: b.nr, nx: b.nx, nu: nu - nc}
 fn tv_bc_clip(t) = if count(t) > 160 then slice(t, 0, 160) + "..." else t
 fn tv_bc_syn0(syn) = match syn
     Nil        => "D"
@@ -950,12 +1116,15 @@ fn tv_bc_syn1(syn) = match syn
     Cons(h, t) => t
 fn tv_bc_pair(ats, evs, syn, na, nd, nr, nx) = match evs
     Nil        => if isnil(ats) == 1 then tv_bcr(1, 0, "", na, nd, nr, nx) else tv_bcr(0, 1, "condition #" + str(na - len(ats) + 1) + " of the " + str(na) + " conditions of the lowered AST has no decision branch in the emitted code (" + str(nd) + " decision branches)", na, nd, nr, nx)
-    Cons(e, t) => tv_bc_pair1(e, if e.k == "X" then tv_bc_syn0(syn) else e.k, if e.k == "X" then 1 else 0, ats, t, tv_bc_syn1(syn), na, nd, nr, nx)
+    Cons(e, t) => if e.k == "C" then tv_bc_pairc(e, ats, t, syn, na, nd, nr, nx) else tv_bc_pair1(e, if e.k == "X" then tv_bc_syn0(syn) else e.k, if e.k == "X" then 1 else 0, ats, t, tv_bc_syn1(syn), na, nd, nr, nx)
+fn tv_bc_pairc(e, ats, t, syn, na, nd, nr, nx) = match ats
+    Nil        => tv_bcr(0, 1, "a condition of the callee read at `" + e.txt + "` corresponds to no condition of the lowered AST", na, nd, nr, nx)
+    Cons(a, u) => if a.ok == 1 and a.u == 1 and e.op != "bad" and (e.op == "dead" or tv_bc_eq(tv_dform(e.pc), a.f, e.f) == 1) then tv_bc_pair(u, t, syn, na, nd, nr, nx) else tv_bcr(0, 1, "the conditions of the callee read at `" + e.txt + "` are not the next conditions of the lowered AST", na, nd, nr, nx)
 fn tv_bc_pair1(e, k, dead, ats, t, syn, na, nd, nr, nx) = if k == "U" then tv_bcr(0, 1, "`" + e.txt + "` is a conditional the validator cannot classify as a decision branch or a representation branch", na, nd, nr, nx) else if k == "R" then tv_bc_pair(ats, t, syn, na, nd, nr + 1, nx + dead) else tv_bc_pair2(e, dead, ats, t, syn, na, nd, nr, nx)
 fn tv_bc_pair2(e, dead, ats, t, syn, na, nd, nr, nx) = match ats
     Nil        => tv_bcr(0, 1, "decision branch #" + str(nd + 1) + " `" + e.txt + "` corresponds to no condition of the lowered AST (it has " + str(na) + ")", na, nd + 1, nr, nx)
     Cons(a, u) => if a.ok == 0 then tv_bcr(0, 1, "condition #" + str(nd + 1) + " of the lowered AST has no denotation", na, nd, nr, nx) else if dead == 1 then (if e.op == a.mn then tv_bc_pair(u, t, syn, na, nd + 1, nr, nx + 1) else tv_bcr(0, 1, "unreachable decision branch #" + str(nd + 1) + " `" + e.txt + "` is not the instruction the compilation scheme emits for condition #" + str(nd + 1) + " of the lowered AST (`" + a.mn + "`)", na, nd + 1, nr, nx)) else if tv_bc_eq(tv_dform(e.pc), a.f, e.f) == 1 then tv_bc_pair(u, t, syn, na, nd + 1, nr, nx) else tv_bcr(0, 1, "decision branch #" + str(nd + 1) + " `" + e.txt + "` does not test condition #" + str(nd + 1) + " of the lowered AST with the sense the compilation scheme gives it: the instruction acts when " + tv_bc_clip(tv_xf(e.f, 0)) + ", the condition requires " + tv_bc_clip(tv_xf(a.f, 0)), na, nd + 1, nr, nx)
-fn tv_bc_check(f, r, inss, cx) = let ats = if cx.ct == 1 then Nil else tv_bc(f.body, tv_env0(f.ps), cx) in let evs = rev(r.acc.bc) in let syn = tv_bc_syn(inss, "") in if len(evs) != len(syn) then tv_bcr(0, 1, "the walk did not account for every conditional instruction of the function", len(ats), 0, 0, 0) else tv_bc_pair(ats, evs, syn, len(ats), 0, 0, 0)
+fn tv_bc_check(f, r, inss, cx) = let ats = if cx.ct == 1 then Nil else tv_bc(f.body, tv_env0(f.ps), cx) in let evs = rev(r.acc.bc) in let syn = tv_bc_syn(inss, "") in if len(evs) - tv_bc_nc(evs) != len(syn) then tv_bcr(0, 1, "the walk did not account for every conditional instruction of the function", len(ats), 0, 0, 0) else tv_bc_own(tv_bc_pair(ats, evs, syn, len(ats), 0, 0, 0), tv_bc_nu(ats), tv_bc_nc(evs))
 fn tv_res_bc(v, status, why, b) = {nm: v.nm, status: status, why: why, leaves: v.leaves, vecs: v.vecs, kern: v.kern, lines: v.lines, exp: v.exp, g: v.g, bc: b}
 fn tv_bc_fin2(v, b) = if b.ok == 1 then tv_res_bc(v, v.status, v.why, b) else tv_res_bc(v, "rejected", "branch correlation: " + b.why, b)
 fn tv_bc_fin(v, f, r, inss, cx) = if v.status != "validated" then v else tv_bc_fin2(v, tv_bc_check(f, r, inss, cx))
@@ -1015,9 +1184,12 @@ fn tv_stem(p) = let b = slice(p, tv_base(p, 0, 0), count(p)) in let dot = tv_fin
 fn tv_ps_of(fs, nm) = match fs
     Nil        => Nil
     Cons(f, t) => if f.nm == nm then f.ps else tv_ps_of(t, nm)
+## a certificate of a comparison made with callees unfolded holds the unfolded terms (no f_<callee> is declared
+## for them) and says so
+fn tv_uf_hdr(c, unf) = if isnil(unf) == 1 then "" else c + "Callees unfolded: " + tv_uf_names(unf) + ". Their calls are replaced, in the AST terms and at every real call of\n" + c + "the emitted code alike, by the denotation of their own source bodies; only the remaining callees are uninterpreted.\n"
 fn tv_write_certs(rs, fs, dir, stem, hdr, lean_hdr) = match rs
     Nil        => 0
-    Cons(r, t) => (if r.status == "validated" then (let a = fs_write_sync(dir + "/" + stem + "__" + r.nm + ".smt2", tv_smt(r.nm, tv_ps_of(fs, r.nm), r.g, hdr)) in let b = fs_write_sync(dir + "/" + stem + "__" + r.nm + ".lean", tv_lean(r.nm, tv_ps_of(fs, r.nm), r.g, lean_hdr)) in 1) else 0) + tv_write_certs(t, fs, dir, stem, hdr, lean_hdr)
+    Cons(r, t) => (if r.status == "validated" then (let a = fs_write_sync(dir + "/" + stem + "__" + r.nm + ".smt2", tv_smt(r.nm, tv_ps_of(fs, r.nm), r.g, hdr + tv_uf_hdr("; ", r.unf))) in let b = fs_write_sync(dir + "/" + stem + "__" + r.nm + ".lean", tv_lean(r.nm, tv_ps_of(fs, r.nm), r.g, lean_hdr + tv_uf_hdr("-- ", r.unf))) in 1) else 0) + tv_write_certs(t, fs, dir, stem, hdr, lean_hdr)
 fn tv_wait_exit(raw) = if raw < 0 or raw % 256 == 127 then 1 else if raw % 256 == 0 then raw / 256 else 128 + raw % 128
 fn tv_solver() = if hio_tool_exists("/usr/bin/z3") == 1 then "/usr/bin/z3" else if hio_tool_exists("/usr/local/bin/z3") == 1 then "/usr/local/bin/z3" else if hio_tool_exists("/usr/bin/cvc5") == 1 then "/usr/bin/cvc5" else if hio_tool_exists("/usr/local/bin/cvc5") == 1 then "/usr/local/bin/cvc5" else ""
 ## Every certificate goes through the external solver when one is installed; anything but `unsat` is a failure. The
@@ -1101,19 +1273,19 @@ fn tv_sum_kern(rs) = match rs
     Nil        => 0
     Cons(r, t) => (if r.status == "validated" then r.kern else 0) + tv_sum_kern(t)
 ## --- the module: everything that depends only on the source text and the assembly text ---
-fn tv_module(src, asm, only) = let secrets = tv_secrets(lumec_parse(src)) in let cts = tv_cts(lumec_parse(src)) in let prog = nf_late(lumec_expand(src)) in let sigs = tv_sigs(prog) in let fs = tv_fns(prog, sigs) in let sel = tv_pick(fs, only) in let cx = {fns: sigs, dens: tv_dens_ok(tv_dens(fs, fs, sigs, cts)), secrets: secrets, cts: cts, fs: fs, fl: tv_scan(asm, count(asm), 0, tv_names(fs), "", Nil, Nil), labs: tv_labs(asm, count(asm), 0, Nil), asm: asm, asmn: count(asm)} in {fs: fs, sel: sel, cx: cx, rs: tv_all(sel, cx.fl, cx)}
+fn tv_module(src, asm, only) = let secrets = tv_secrets(lumec_parse(src)) in let cts = tv_cts(lumec_parse(src)) in let prog = nf_late(lumec_expand(src)) in let sigs = tv_sigs(prog) in let fs = tv_fns(prog, sigs) in let sel = tv_pick(fs, only) in let cx = {fns: sigs, dens: tv_dens_ok(tv_dens(fs, fs, sigs, cts)), secrets: secrets, cts: cts, fs: fs, fl: tv_scan(asm, count(asm), 0, tv_names(fs), "", Nil, Nil), labs: tv_labs(asm, count(asm), 0, Nil), asm: asm, asmn: count(asm), unf: Nil, hint: tv_uf_hint(prog, secrets, cts)} in {fs: fs, sel: sel, cx: cx, rs: tv_all(sel, cx.fl, cx)}
 fn tv_bc_sum(rs, k) = match rs
     Nil        => 0
-    Cons(r, t) => (if k == 4 then r.bc.un else if r.status != "validated" then 0 else if k == 0 then r.bc.na else if k == 1 then r.bc.nd else if k == 2 then r.bc.nr else r.bc.nx) + tv_bc_sum(t, k)
+    Cons(r, t) => (if k == 4 then r.bc.un else if r.status != "validated" then 0 else if k == 0 then r.bc.na else if k == 1 then r.bc.nd else if k == 2 then r.bc.nr else if k == 5 then r.bc.nu else r.bc.nx) + tv_bc_sum(t, k)
 ## library entry of lmcdc.src: compile `srcp` with the real lumec and validate + correlate its functions (no
 ## certificate, no solver, no native run). {err, rs}; tv_bc_get(rs, nm) -> {found, status, why, na, ok}
 fn tv_bc_module(root, srcp, src, only) = let mk = hio_run("mkdir", Cons("-p", Cons(root + "/build/ltv-work", Nil))) in let work = root + "/build/ltv-work/" + tv_stem(srcp) + ".bc." + str(os_getpid()) in let cc = tv_wait_exit(os_run_input_capture_timeout(root + "/build/bin/lumec", Nil, srcp, work + ".s", work + ".lumec.err", 600000)) in if cc != 0 or fs_path_exists(work + ".s") == 0 then {err: "lumec rejected " + srcp, rs: Nil} else let asm = fs_read_file(work + ".s") in let m = tv_module(src, asm, only) in let c1 = fs_remove(work + ".s") in let c2 = fs_remove(work + ".lumec.err") in {err: "", rs: m.rs}
 fn tv_bc_get(rs, nm) = match rs
     Nil        => {found: 0, status: "", why: "", na: 0, ok: 0}
     Cons(r, t) => if r.nm == nm then {found: 1, status: r.status, why: r.why, na: r.bc.na, ok: if r.status == "validated" then r.bc.ok else 0} else tv_bc_get(t, nm)
-fn tv_theorem() = "trap equivalence (same message) + value equality in %rax + equal div/mod/call effects + frame discipline + [C0010] machine constant-time on @secret fn, closed over calls (the code of every routine reached by call or jmp is scanned), over the integers (no i64 overflow); the integer runtime helpers the code calls (mkint, addv, __rt_sub, __rt_mul, __rt_div, __rt_mod, __rt_wadd, __rt_wsub, __rt_wmul, cmpv, eqv, __rt_cond, __rt_un2, __rt_ustk) are not axioms: their emitted code in this same assembly is verified by ltv_rt against the specifications this validator uses (see runtime_helpers / runtime_helpers_verified); every .smt2 certificate is re-checked by the independent native checker lsmt (smt2_checked_native); every conditional instruction is correlated one-to-one with a condition of the lowered AST or classified as a representation branch (branch_correlation). Axiomatic remainder: the allocator / collector contract of __lume_alloc_a, the non-returning trap tails (__rt_die3, ctfail), the x86-64 CPU facts X1-X10 of ltv_rt.src and the assembler's encodings, and the models of simd_add4_i64 / simd_sub4_i64 / __lume_promise_new. For a constant-time kernel (@secret + @no_alloc) the hypothesis is instead that every parameter is an immediate in [-2^62, 2^62), which the entry guard of the kernel enforces by faulting, and under it no operation overflows: ltv re-derives every range by its own interval analysis and rejects what it cannot derive"
+fn tv_theorem() = "trap equivalence (same message) + value equality in %rax + equal div/mod/call effects + frame discipline + [C0010] machine constant-time on @secret fn, closed over calls (the code of every routine reached by call or jmp is scanned), over the integers (no i64 overflow); the integer runtime helpers the code calls (mkint, addv, __rt_sub, __rt_mul, __rt_div, __rt_mod, __rt_wadd, __rt_wsub, __rt_wmul, cmpv, eqv, __rt_cond, __rt_un2, __rt_ustk) are not axioms: their emitted code in this same assembly is verified by ltv_rt against the specifications this validator uses (see runtime_helpers / runtime_helpers_verified); every .smt2 certificate is re-checked by the independent native checker lsmt (smt2_checked_native); every conditional instruction is correlated one-to-one with a condition of the lowered AST or classified as a representation branch (branch_correlation). Axiomatic remainder: the allocator / collector contract of __lume_alloc_a, the non-returning trap tails (__rt_die3, ctfail), the x86-64 CPU facts X1-X10 of ltv_rt.src and the assembler's encodings, and the models of simd_add4_i64 / simd_sub4_i64 / __lume_promise_new. For a constant-time kernel (@secret + @no_alloc) the hypothesis is instead that every parameter is an immediate in [-2^62, 2^62), which the entry guard of the kernel enforces by faulting, and under it no operation overflows: ltv re-derives every range by its own interval analysis and rejects what it cannot derive. Unfolding rule: a call of a user function is uninterpreted (the same symbol on both sides) unless the function lists callees under callees_unfolded; for those the call is replaced, in the AST and at every real call of the emitted code alike, by the callee's own source body with its parameters bound to the argument values (arguments first, then the body's value, ctfail traps and div/mod/call effects), which is what makes code with the callee inlined comparable; a callee the code still calls (callees_unfolded_at_calls) must itself be validated, by induction on the depth of calls"
 fn tv_first(a, b, c, d) = if a != "" then a else if b != "" then b else if c != "" then c else d
-fn tv_main(input) = let root = tv_get(input, "root") in let srcp = tv_get(input, "src") in if root == "" or srcp == "" then ctfail("ltv: usage: @root <repo> and @src <file.src> are required on stdin\n") else if fs_path_exists(srcp) == 0 then ctfail("ltv: cannot read " + srcp + "\n") else let src = fs_read_file(srcp) in let mk = hio_run("mkdir", Cons("-p", Cons(root + "/build/ltv-work", Nil))) in let work = root + "/build/ltv-work/" + tv_stem(srcp) + "." + str(os_getpid()) in let asmp = tv_get(input, "asm") in let asm_path = if asmp != "" then asmp else work + ".s" in let cc = if asmp != "" then 0 else tv_wait_exit(os_run_input_capture_timeout(root + "/build/bin/lumec", Nil, srcp, asm_path, work + ".lumec.err", 600000)) in if cc != 0 then ctfail("ltv: lumec rejected " + srcp + ":\n" + fs_read_file(work + ".lumec.err")) else if fs_path_exists(asm_path) == 0 then ctfail("ltv: cannot read " + asm_path + "\n") else let asm = fs_read_file(asm_path) in let only = tv_get(input, "fn") in let m = tv_module(src, asm, only) in let fs = m.fs in if only != "" and isnil(m.sel) == 1 then tv_finish("{\"ok\":false,\"tool\":\"ltv\",\"error\":\"function '" + only + "' is not a typed integer function of " + tv_jesc(srcp) + "\",\"validated\":0,\"rejected\":0,\"unsupported\":1,\"functions\":[{\"name\":\"" + only + "\",\"status\":\"unsupported\",\"reason\":\"not a typed integer function\"}]}", 1) else let rs = m.rs in let rt = tv_rt(asm, m.cx.labs, rs, m.cx.fl) in let dir = tv_or(tv_get(input, "out"), root + "/build/certification/proofs") in let md = hio_run("mkdir", Cons("-p", Cons(dir, Nil))) in let sh = tv_sha256(src) in let ah = tv_sha256(asm) in let ncert = tv_write_certs(rs, fs, dir, tv_stem(srcp), "; source " + srcp + " sha256 " + sh + "\n; assembly sha256 " + ah + "\n", "-- source " + srcp + " sha256 " + sh + "\n-- assembly sha256 " + ah + "\n") in let nat = tv_native(rs, dir, tv_stem(srcp)) in let solver = tv_or(tv_get(input, "solver"), tv_solver()) in let sv = if solver == "" or nat.bad != "" then {n: 0, bad: ""} else tv_solve(rs, dir, tv_stem(srcp), solver, work) in let ex = if tv_get(input, "exec") == "1" then tv_exec(root, src, rs, fs, work) else {n: 0, bad: ""} in let rej = tv_count(rs, "rejected") in let bad = tv_first(rt.bad, nat.bad, sv.bad, ex.bad) in let clean = if asmp == "" and bad == "" then fs_remove(asm_path) else 0 in tv_finish("{\"ok\":" + (if rej == 0 and bad == "" then "true" else "false") + ",\"tool\":\"ltv\",\"theorem\":\"" + tv_theorem() + "\",\"source\":\"" + tv_jesc(srcp) + "\",\"source_sha256\":\"" + sh + "\",\"asm_sha256\":\"" + ah + "\",\"typed_integer_functions\":" + str(len(rs)) + ",\"validated\":" + str(tv_count(rs, "validated")) + ",\"rejected\":" + str(rej) + ",\"unsupported\":" + str(tv_count(rs, "unsupported")) + ",\"secret_functions\":" + str(tv_nsec(rs, "", 0)) + ",\"secret_validated\":" + str(tv_nsec(rs, "validated", 0)) + ",\"secret_rejected\":" + str(tv_nsec(rs, "rejected", 0)) + ",\"constant_time_kernels\":" + str(tv_nsec(rs, "", 1)) + ",\"constant_time_kernels_validated\":" + str(tv_nsec(rs, "validated", 1)) + ",\"proof_cases\":" + str(tv_sum_leaves(rs)) + ",\"boundary_vectors\":" + str(tv_sum_vecs(rs)) + ",\"kernel_rederived\":" + str(tv_sum_kern(rs)) + ",\"native_vectors\":" + str(ex.n) + ",\"certificates_written\":" + str(ncert * 2) + ",\"certificate_dir\":\"" + tv_jesc(dir) + "\",\"smt2_checked_native\":" + str(nat.n) + ",\"smt2_checked_external\":" + str(sv.n) + ",\"external_solver\":\"" + (if solver == "" then "none installed" else solver) + "\",\"external_solver_unsat\":" + str(sv.n) + ",\"lean_checked\":false,\"runtime_helpers\":\"" + rt.state + "\",\"runtime_helpers_verified\":" + str(rt.n) + ",\"runtime_helper_paths\":" + str(rt.paths) + ",\"runtime_helper_obligations\":" + str(rt.obl) + ",\"runtime_helpers_called\":[" + tv_jnames(rt.used) + "],\"branch_correlation\":{\"functions\":" + str(tv_count(rs, "validated")) + ",\"ast_conditions\":" + str(tv_bc_sum(rs, 0)) + ",\"object_decision_branches\":" + str(tv_bc_sum(rs, 1)) + ",\"representation_branches\":" + str(tv_bc_sum(rs, 2)) + ",\"unreachable_branches\":" + str(tv_bc_sum(rs, 3)) + ",\"uncorrelated\":" + str(tv_bc_sum(rs, 4)) + "},\"error\":\"" + tv_jesc(bad) + "\",\"functions\":[" + tv_json_fns(rs) + "]}", if rej == 0 and bad == "" then 0 else 1)
+fn tv_main(input) = let root = tv_get(input, "root") in let srcp = tv_get(input, "src") in if root == "" or srcp == "" then ctfail("ltv: usage: @root <repo> and @src <file.src> are required on stdin\n") else if fs_path_exists(srcp) == 0 then ctfail("ltv: cannot read " + srcp + "\n") else let src = fs_read_file(srcp) in let mk = hio_run("mkdir", Cons("-p", Cons(root + "/build/ltv-work", Nil))) in let work = root + "/build/ltv-work/" + tv_stem(srcp) + "." + str(os_getpid()) in let asmp = tv_get(input, "asm") in let asm_path = if asmp != "" then asmp else work + ".s" in let cc = if asmp != "" then 0 else tv_wait_exit(os_run_input_capture_timeout(root + "/build/bin/lumec", Nil, srcp, asm_path, work + ".lumec.err", 600000)) in if cc != 0 then ctfail("ltv: lumec rejected " + srcp + ":\n" + fs_read_file(work + ".lumec.err")) else if fs_path_exists(asm_path) == 0 then ctfail("ltv: cannot read " + asm_path + "\n") else let asm = fs_read_file(asm_path) in let only = tv_get(input, "fn") in let m = tv_module(src, asm, only) in let fs = m.fs in if only != "" and isnil(m.sel) == 1 then tv_finish("{\"ok\":false,\"tool\":\"ltv\",\"error\":\"function '" + only + "' is not a typed integer function of " + tv_jesc(srcp) + "\",\"validated\":0,\"rejected\":0,\"unsupported\":1,\"functions\":[{\"name\":\"" + only + "\",\"status\":\"unsupported\",\"reason\":\"not a typed integer function\"}]}", 1) else let rs = m.rs in let rt = tv_rt(asm, m.cx.labs, rs, m.cx.fl) in let dir = tv_or(tv_get(input, "out"), root + "/build/certification/proofs") in let md = hio_run("mkdir", Cons("-p", Cons(dir, Nil))) in let sh = tv_sha256(src) in let ah = tv_sha256(asm) in let ncert = tv_write_certs(rs, fs, dir, tv_stem(srcp), "; source " + srcp + " sha256 " + sh + "\n; assembly sha256 " + ah + "\n", "-- source " + srcp + " sha256 " + sh + "\n-- assembly sha256 " + ah + "\n") in let nat = tv_native(rs, dir, tv_stem(srcp)) in let solver = tv_or(tv_get(input, "solver"), tv_solver()) in let sv = if solver == "" or nat.bad != "" then {n: 0, bad: ""} else tv_solve(rs, dir, tv_stem(srcp), solver, work) in let ex = if tv_get(input, "exec") == "1" then tv_exec(root, src, rs, fs, work) else {n: 0, bad: ""} in let rej = tv_count(rs, "rejected") in let bad = tv_first(rt.bad, nat.bad, sv.bad, ex.bad) in let clean = if asmp == "" and bad == "" then fs_remove(asm_path) else 0 in tv_finish("{\"ok\":" + (if rej == 0 and bad == "" then "true" else "false") + ",\"tool\":\"ltv\",\"theorem\":\"" + tv_theorem() + "\",\"source\":\"" + tv_jesc(srcp) + "\",\"source_sha256\":\"" + sh + "\",\"asm_sha256\":\"" + ah + "\",\"typed_integer_functions\":" + str(len(rs)) + ",\"validated\":" + str(tv_count(rs, "validated")) + ",\"rejected\":" + str(rej) + ",\"unsupported\":" + str(tv_count(rs, "unsupported")) + ",\"validated_with_callees_unfolded\":" + str(tv_nunf(rs)) + ",\"secret_functions\":" + str(tv_nsec(rs, "", 0)) + ",\"secret_validated\":" + str(tv_nsec(rs, "validated", 0)) + ",\"secret_rejected\":" + str(tv_nsec(rs, "rejected", 0)) + ",\"constant_time_kernels\":" + str(tv_nsec(rs, "", 1)) + ",\"constant_time_kernels_validated\":" + str(tv_nsec(rs, "validated", 1)) + ",\"proof_cases\":" + str(tv_sum_leaves(rs)) + ",\"boundary_vectors\":" + str(tv_sum_vecs(rs)) + ",\"kernel_rederived\":" + str(tv_sum_kern(rs)) + ",\"native_vectors\":" + str(ex.n) + ",\"certificates_written\":" + str(ncert * 2) + ",\"certificate_dir\":\"" + tv_jesc(dir) + "\",\"smt2_checked_native\":" + str(nat.n) + ",\"smt2_checked_external\":" + str(sv.n) + ",\"external_solver\":\"" + (if solver == "" then "none installed" else solver) + "\",\"external_solver_unsat\":" + str(sv.n) + ",\"lean_checked\":false,\"runtime_helpers\":\"" + rt.state + "\",\"runtime_helpers_verified\":" + str(rt.n) + ",\"runtime_helper_paths\":" + str(rt.paths) + ",\"runtime_helper_obligations\":" + str(rt.obl) + ",\"runtime_helpers_called\":[" + tv_jnames(rt.used) + "],\"branch_correlation\":{\"functions\":" + str(tv_count(rs, "validated")) + ",\"ast_conditions\":" + str(tv_bc_sum(rs, 0)) + ",\"object_decision_branches\":" + str(tv_bc_sum(rs, 1)) + ",\"representation_branches\":" + str(tv_bc_sum(rs, 2)) + ",\"unreachable_branches\":" + str(tv_bc_sum(rs, 3)) + ",\"uncorrelated\":" + str(tv_bc_sum(rs, 4)) + ",\"unfolded_conditions\":" + str(tv_bc_sum(rs, 5)) + "},\"error\":\"" + tv_jesc(bad) + "\",\"functions\":[" + tv_json_fns(rs) + "]}", if rej == 0 and bad == "" then 0 else 1)
 ## a rejection still leaves the report on stdout; the status then comes from ctfail
 fn tv_finish(json, code) = if code == 0 then json else let w = fs_write_sync("/dev/stdout", json + "\n") in ctfail("ltv: translation validation FAILED (fail-closed); the report is on stdout\n")
 
@@ -1283,7 +1455,7 @@ fn tv_guard(s, cx) = let l = tv_andl(tv_eget(s.rg, "%rax")) in if l.ok == 0 then
 fn tv_cteq2(a, b, s, cx) = let wa = tv_ct_bits(a, s.pc) in let wb = tv_ct_bits(b, s.pc) in if cx.ct == 1 and wa.ok == 1 and wb.ok == 1 and wa.t == 1 and wb.t == 1 then tv_ok(tv_setf(tv_setr(tv_setr(s, "%rax", TvM(tv_cteq_val(wa.u, wb.u))), "%rcx", TvUnk), TgNone)) else tv_bad("is-equal sequence on operands that are neither two unboxed raw words nor two immediate words")
 fn tv_cteq(s, cx) = let a = tv_eget(s.rg, "%rax") in let b = tv_eget(s.rg, "%rcx") in let ra = tv_rawpoly(a) in let rb = tv_rawpoly(b) in if ra.ok == 1 and rb.ok == 1 then tv_ok(tv_setf(tv_setr(tv_setr(s, "%rax", TvRaw(tv_cteq_val(ra.p, rb.p))), "%rcx", TvUnk), TgNone)) else tv_cteq2(a, b, s, cx)
 fn tv_macro(i, rest, s, cx) = if i.txt == "andq $1, %rax" and cx.ct == 1 and tv_txt(rest, 0) == "decq %rax" and tv_txt(rest, 1) == "orq %rsp, %rax" and tv_txt(rest, 2) == "movq (%rax), %rax" then {n: 4, r: tv_guard(s, cx)} else if i.txt == "xorq %rcx, %rax" and tv_txt(rest, 0) == "movq %rax, %rcx" and tv_txt(rest, 1) == "negq %rcx" and tv_txt(rest, 2) == "orq %rcx, %rax" and tv_txt(rest, 3) == "shrq $63, %rax" and tv_txt(rest, 4) == "xorq $1, %rax" then {n: 6, r: tv_cteq(s, cx)} else {n: 0, r: tv_ok(s)}
-fn tv_run_mac(mc, i, rest, s, pend, seen, acc, cx) = if mc.n > 0 then tv_run_ins(mc.r, i, drop(rest, mc.n - 1), pend, seen, acc, cx) else tv_run_ins(tv_step(i, s, cx), i, rest, pend, seen, tv_bc_note(acc, i, s), cx)
+fn tv_run_mac(mc, i, rest, s, pend, seen, acc, cx) = if mc.n > 0 then tv_run_ins(mc.r, i, drop(rest, mc.n - 1), pend, seen, acc, cx) else tv_run_ins(tv_step(i, s, cx), i, rest, pend, seen, tv_bc_cnote(tv_bc_note(acc, i, s), i, s, cx), cx)
 fn tv_has_guard(inss) = match inss
     Nil        => 0
     Cons(i, r) => if i.lab == "" and i.txt == "andq $1, %rax" and tv_txt(r, 0) == "decq %rax" and tv_txt(r, 1) == "orq %rsp, %rax" and tv_txt(r, 2) == "movq (%rax), %rax" then 1 else tv_has_guard(r)
@@ -1315,7 +1487,7 @@ fn tv_fs_get(fs, nm) = match fs
 ## only bounds a cycle the compiler would have rejected)
 fn tv_ct_range2(mf, cx, fuel) = match mf
     Nil        => tv_ivfull()
-    Cons(f, t) => let d = tv_cden(f.body, tv_env0(f.ps), tv_ct_hy0(f.ps), {self: f.nm, fns: cx.fns, dens: cx.dens, frame: 0, params: f.ps, ct: 1, cts: cx.cts, fs: cx.fs, fuel: fuel - 1}) in if d.err != "" then tv_ivfull() else let iv = tv_ivp(d.v, Cons(d.hy, Nil)) in if tv_ivfits(iv) == 1 then iv else tv_ivfull()
+    Cons(f, t) => let d = tv_cden(f.body, tv_env0(f.ps), tv_ct_hy0(f.ps), {self: f.nm, fns: cx.fns, dens: cx.dens, frame: 0, params: f.ps, ct: 1, cts: cx.cts, fs: cx.fs, fuel: fuel - 1, unf: Nil, ust: Nil}) in if d.err != "" then tv_ivfull() else let iv = tv_ivp(d.v, Cons(d.hy, Nil)) in if tv_ivfits(iv) == 1 then iv else tv_ivfull()
 fn tv_ct_range(nm, cx, fuel) = if fuel <= 0 then tv_ivfull() else tv_ct_range2(tv_fs_get(cx.fs, nm), cx, fuel)
 fn tv_cden_kcall(nm, a, cx) = let sg = tv_sig_get(cx.fns, nm) in if sg.n != len(a.ps) then tv_cderr("call of kernel '" + nm + "' with a wrong number of arguments") else let v = tv_patom(TaCall(nm, a.ps)) in let rg = tv_ct_range(nm, cx, cx.fuel) in tv_cd(v, tv_padd(a.e, tv_patom(TaEff("call." + nm, a.ps))), app(a.hy, Cons(tv_lit_of(tv_hyp("hge", v, rg.lo)), Cons(tv_lit_of(tv_hyp("hle", v, rg.hi)), Nil))))
 fn tv_cden_shift(kd, p, q, a) = if tv_pisc(q) == 0 or tv_pc0(q) < 0 or tv_pc0(q) > 62 then tv_cderr("shift by an amount that is not an integer literal in range") else if kd == "shr" then tv_cd(tv_shrp(p, tv_pc0(q)), a.e, a.hy) else if tv_pc0(q) > 61 or tv_pscale_ok(p, tv_pow2(tv_pc0(q))) == 0 then tv_cderr("the result of bit_shl is not proven to fit the 63-bit immediate range by the validator's own interval analysis") else tv_cden_fit(tv_pscale(p, tv_pow2(tv_pc0(q))), a.e, a.hy, "bit_shl")
@@ -1378,7 +1550,7 @@ fn tv_validate3(f, g, cx) = let pr = tv_prove(g, Nil, 0) in if pr.ok == 0 then t
 
 ## --- one function, fail-closed: an arithmetic trap inside the validator (a coefficient that leaves 64 bits) is a
 ##     rejection of that function, not a crash of the tool ---
-fn tv_cx(f, cx0, frame, ct) = {self: f.nm, fns: cx0.fns, dens: cx0.dens, frame: frame, params: f.ps, ct: ct, cts: cx0.cts, fs: cx0.fs, fuel: 8}
+fn tv_cx(f, cx0, frame, ct) = {self: f.nm, fns: cx0.fns, dens: cx0.dens, frame: frame, params: f.ps, ct: ct, cts: cx0.cts, fs: cx0.fs, fuel: 8, unf: cx0.unf, ust: Nil}
 fn tv_rej(f, why) = tv_res(f.nm, "rejected", why, 0, 0, 0, Nil, Nil, tv_g0())
 fn tv_validate1(f, fl, cx0, is_sec, is_ct, sc) = let cx1 = tv_cx(f, cx0, 0, is_ct) in let d = tv_den_fn(f, cx1) in if d.err != "" and is_sec == 0 then tv_res(f.nm, "unsupported", d.err, 0, 0, 0, Nil, Nil, tv_g0()) else if fl.ok == 0 then tv_rej(f, "the function is missing from the assembly") else let fr = tv_frame(fl.ls) in if fr.ok == 0 then tv_rej(f, "prologue is not `pushq %rbp; movq %rsp, %rbp`") else if fr.frame % 16 != 0 or fr.frame < 0 then tv_rej(f, "frame of " + str(fr.frame) + " bytes breaks the 16-byte stack alignment") else let ep = tv_epi(rev(fr.body)) in if ep.ok == 0 then tv_rej(f, "epilogue is not `movq %rbp, %rsp; popq %rbp; ret`") else let inss = tv_inss(ep.body) in if sc.err != "" then tv_rej(f, sc.err) else if is_ct == 1 and isnil(f.ps) == 0 and tv_has_guard(inss) == 0 then tv_rej(f, "[C0010] machine constant-time violation in @secret fn: constant-time kernel without the literal fail-closed entry guard `andq $1, %rax; decq %rax; orq %rsp, %rax; movq (%rax), %rax`") else if d.err != "" then (if is_ct == 1 then tv_rej(f, "constant-time kernel: " + d.err) else tv_res(f.nm, "unsupported", d.err, 0, 0, 0, Nil, Nil, tv_g0())) else tv_validate2(f, d, tv_run(inss, tv_s(tv_regs0(f.ps, 0), Nil, Nil, TgNone, Cons(Nil, Nil), Nil), Nil, Nil, {tp: Nil, tm: Nil, err: "", bc: Nil}, tv_cx(f, cx0, fr.frame, is_ct)), cx1, inss)
 fn tv_guarded(f, fl, cx0, is_sec, is_ct, sc) = if __lume_try_begin() == 0 then tv_guarded2(tv_validate1(f, fl, cx0, is_sec, is_ct, sc)) else tv_rej(f, "the validator stopped on this function (fail-closed): " + __lume_try_msg())
@@ -1390,7 +1562,26 @@ fn tv_callee1(r, g, mf, t, cx0) = match mf
 fn tv_callees_ok(r, seen, cx0) = match seen
     Nil        => r
     Cons(g, t) => if tv_has(cx0.cts, g) == 0 or g == r.nm then tv_callees_ok(r, t, cx0) else tv_callee1(r, g, tv_fs_get(cx0.fs, g), t, cx0)
-fn tv_validate(f, fl, cx0) = let is_sec = tv_has(cx0.secrets, f.nm) in let is_ct = tv_has(cx0.cts, f.nm) in let sc = if is_sec == 1 and fl.ok == 1 then tv_sc_fn(f.nm, cx0) else {err: "", seen: Nil} in let r = tv_guarded(f, fl, cx0, is_sec, is_ct, sc) in let r2 = if is_ct == 1 and r.status == "validated" then tv_callees_ok(r, sc.seen, cx0) else r in {nm: r2.nm, status: r2.status, why: r2.why, leaves: r2.leaves, vecs: r2.vecs, kern: r2.kern, lines: r2.lines, exp: r2.exp, g: r2.g, bc: r2.bc, sec: is_sec, ct: is_ct, seen: sc.seen, trans: if is_sec == 1 and fl.ok == 1 and sc.err == "" then 1 else 0}
+## One function. First the comparison with every user call uninterpreted, as always. Only when that REJECTS a plain
+## function (not @secret, not a kernel) it is repeated with a set of callees unfolded (tv_uf_plans; see "unfolding
+## of user calls"). A comparison that validates with a real `call g` read as g's source body rests on g's code
+## implementing g's source: it is accepted only when g itself validates (tv_uf_deps; a function already under
+## validation up the chain is taken as given: induction on the depth of calls). The result names the callees
+## unfolded (unf) and those of them the code really calls (ucall); with none it is the plain comparison.
+fn tv_validate(f, fl, cx0) = tv_validate_v(f, fl, cx0, Nil)
+fn tv_validate_v(f, fl, cx0, vis) = let is_sec = tv_has(cx0.secrets, f.nm) in let is_ct = tv_has(cx0.cts, f.nm) in let sc = if is_sec == 1 and fl.ok == 1 then tv_sc_fn(f.nm, cx0) else {err: "", seen: Nil} in let r0 = tv_guarded(f, fl, cx0, is_sec, is_ct, sc) in let u = if r0.status == "rejected" and is_sec == 0 and is_ct == 0 and fl.ok == 1 then tv_uf_try(f, fl, cx0, sc, r0, tv_uf_plans(f, fl, cx0), Cons(f.nm, vis), "") else {r: r0, unf: Nil, ucall: Nil} in let r = u.r in let r2 = if is_ct == 1 and r.status == "validated" then tv_callees_ok(r, sc.seen, cx0) else r in {nm: r2.nm, status: r2.status, why: r2.why, leaves: r2.leaves, vecs: r2.vecs, kern: r2.kern, lines: r2.lines, exp: r2.exp, g: r2.g, bc: r2.bc, sec: is_sec, ct: is_ct, seen: sc.seen, trans: if is_sec == 1 and fl.ok == 1 and sc.err == "" then 1 else 0, unf: u.unf, ucall: u.ucall}
+fn tv_uf_clip(t) = if count(t) > 240 then slice(t, 0, 240) + "..." else t
+fn tv_uf_note(s, why) = " [also rejected with the calls of " + tv_uf_names(s) + " read as their source bodies: " + tv_uf_clip(why) + "]"
+fn tv_uf_try(f, fl, cx0, sc, r0, plans, vis, notes) = match plans
+    Nil        => {r: if notes == "" then r0 else tv_res_bc(r0, r0.status, r0.why + notes, r0.bc), unf: Nil, ucall: Nil}
+    Cons(s, t) => tv_uf_try2(f, fl, cx0, sc, r0, t, vis, notes, s, tv_guarded(f, fl, tv_cx0_with(cx0, s), 0, 0, sc))
+fn tv_uf_try2(f, fl, cx0, sc, r0, t, vis, notes, s, r) = if r.status != "validated" then tv_uf_try(f, fl, cx0, sc, r0, t, vis, notes + tv_uf_note(s, r.why)) else let cx = tv_cx(f, tv_cx0_with(cx0, s), 0, 0) in let uc = tv_uf_ucall(tv_uf_called(fl.ls, Nil), cx) in let dep = tv_uf_deps(uc, cx0, vis) in if dep != "" then tv_uf_try(f, fl, cx0, sc, r0, t, vis, notes + tv_uf_note(s, dep)) else {r: r, unf: tv_uf_union(rev(tv_uf_used(f.body, cx, Nil)), uc), ucall: uc}
+fn tv_uf_deps(uc, cx0, vis) = match uc
+    Nil        => ""
+    Cons(g, t) => if tv_has(vis, g) == 1 then tv_uf_deps(t, cx0, vis) else tv_uf_dep1(g, t, cx0, vis, tv_fs_get(cx0.fs, g))
+fn tv_uf_dep1(g, t, cx0, vis, mf) = match mf
+    Nil         => "the code calls '" + g + "', which has no typed source"
+    Cons(gf, x) => let v = tv_validate_v(gf, tv_fn_lines(cx0.fl, g), cx0, vis) in if v.status == "validated" then tv_uf_deps(t, cx0, vis) else "the code calls '" + g + "', and '" + g + "' itself is " + v.status
 fn tv_cts1(st, rest) = match st
     OSig(nm, pubf, freef, pl, rty, fromp) => if freef / 128 % 2 == 1 and freef / 512 % 2 == 1 then Cons(nm, rest) else rest
     _                                     => rest
@@ -1399,7 +1590,7 @@ fn tv_cts(prog) = match prog
     Cons(h, t) => tv_cts1(h, tv_cts(t))
 fn tv_dens(fs, all, sigs, cts) = match fs
     Nil        => Nil
-    Cons(f, t) => Cons({ok: 1, nm: f.nm, ps: f.ps, d: tv_den_fn(f, {self: f.nm, fns: sigs, dens: Nil, frame: 0, params: f.ps, ct: tv_has(cts, f.nm), cts: cts, fs: all, fuel: 8})}, tv_dens(t, all, sigs, cts))
+    Cons(f, t) => Cons({ok: 1, nm: f.nm, ps: f.ps, d: tv_den_fn(f, {self: f.nm, fns: sigs, dens: Nil, frame: 0, params: f.ps, ct: tv_has(cts, f.nm), cts: cts, fs: all, fuel: 8, unf: Nil, ust: Nil})}, tv_dens(t, all, sigs, cts))
 fn tv_all(fs, fl, cx) = match fs
     Nil        => Nil
     Cons(f, t) => Cons(tv_validate(f, tv_fn_lines(fl, f.nm), cx), tv_all(t, fl, cx))
@@ -1409,7 +1600,10 @@ fn tv_jnames(xs) = match xs
     Cons(h, t) => "\"" + tv_jesc(h) + "\"" + (if isnil(t) == 1 then "" else ",") + tv_jnames(t)
 fn tv_json_fns(rs) = match rs
     Nil        => ""
-    Cons(r, t) => "{\"name\":\"" + r.nm + "\",\"status\":\"" + r.status + "\",\"reason\":\"" + tv_jesc(r.why) + "\",\"proof_cases\":" + str(r.leaves) + ",\"boundary_vectors\":" + str(r.vecs) + ",\"kernel_rederived\":" + (if r.status == "validated" and r.kern == 1 then "true" else "false") + ",\"secret\":" + tv_jbool(r.sec) + ",\"constant_time_kernel\":" + tv_jbool(r.ct) + ",\"ct_checked_transitively\":" + tv_jbool(r.trans) + ",\"ct_callees_inspected\":[" + tv_jnames(r.seen) + "],\"ast_decisions\":" + str(r.bc.na) + ",\"object_decision_branches\":" + str(r.bc.nd) + ",\"representation_branches\":" + str(r.bc.nr) + ",\"unreachable_branches\":" + str(r.bc.nx) + ",\"correlated\":" + tv_jbool(if r.status == "validated" then r.bc.ok else 0) + "}" + (if isnil(t) == 1 then "" else ",") + tv_json_fns(t)
+    Cons(r, t) => "{\"name\":\"" + r.nm + "\",\"status\":\"" + r.status + "\",\"reason\":\"" + tv_jesc(r.why) + "\",\"proof_cases\":" + str(r.leaves) + ",\"boundary_vectors\":" + str(r.vecs) + ",\"kernel_rederived\":" + (if r.status == "validated" and r.kern == 1 then "true" else "false") + ",\"secret\":" + tv_jbool(r.sec) + ",\"constant_time_kernel\":" + tv_jbool(r.ct) + ",\"ct_checked_transitively\":" + tv_jbool(r.trans) + ",\"ct_callees_inspected\":[" + tv_jnames(r.seen) + "],\"ast_decisions\":" + str(r.bc.na) + ",\"object_decision_branches\":" + str(r.bc.nd) + ",\"representation_branches\":" + str(r.bc.nr) + ",\"unreachable_branches\":" + str(r.bc.nx) + ",\"correlated\":" + tv_jbool(if r.status == "validated" then r.bc.ok else 0) + ",\"callees_unfolded\":[" + tv_jnames(r.unf) + "],\"callees_unfolded_at_calls\":[" + tv_jnames(r.ucall) + "],\"unfolded_conditions\":" + str(r.bc.nu) + "}" + (if isnil(t) == 1 then "" else ",") + tv_json_fns(t)
+fn tv_nunf(rs) = match rs
+    Nil        => 0
+    Cons(r, t) => (if r.status == "validated" and isnil(r.unf) == 0 then 1 else 0) + tv_nunf(t)
 fn tv_nsec(rs, status, ct) = match rs
     Nil        => 0
     Cons(r, t) => (if r.sec == 1 and (status == "" or r.status == status) and (ct == 0 or r.ct == 1) then 1 else 0) + tv_nsec(t, status, ct)
@@ -1446,7 +1640,7 @@ fn tv_t_ints(xs) = match xs
     Nil        => ""
     Cons(h, t) => str(h) + tv_t_ints(t)
 fn tv_t_tree() = Bin("or", Bin("and", Bin("<", Var("x"), Var("y")), Bin("<", Var("y"), Num(10))), Bin("==", Var("x"), Num(7)))
-fn tv_t_cx() = {self: "t", fns: Nil, dens: Nil, frame: 0, params: Cons("x", Cons("y", Nil)), ct: 0, cts: Nil, fs: Nil, fuel: 8}
+fn tv_t_cx() = {self: "t", fns: Nil, dens: Nil, frame: 0, params: Cons("x", Cons("y", Nil)), ct: 0, cts: Nil, fs: Nil, fuel: 8, unf: Nil, ust: Nil}
 fn tv_t_keys(xs) = match xs
     Nil        => ""
     Cons(a, t) => (if a.ok == 1 then tv_fk(a.f) else "?") + " " + tv_t_keys(t)
@@ -1461,5 +1655,44 @@ fn test_tv_bc_enumerates_in_code_order() = let env = tv_env0(Cons("x", Cons("y",
 fn test_tv_bc_eq_is_exact() = let a = tv_lt(tv_psub(tv_t_x(), tv_t_y())) in let b = tv_eq(tv_psub(tv_t_x(), tv_pc(7))) in if tv_bc_eq(TfT, a, a) == 1 and tv_bc_eq(TfT, a, tv_fnot(a)) == 0 and tv_bc_eq(TfT, tv_fnot(a), a) == 0 and tv_bc_eq(TfT, TfAnd(a, b), TfAnd(b, a)) == 1 and tv_bc_eq(TfT, TfAnd(a, b), b) == 0 and tv_bc_eq(a, TfAnd(a, b), b) == 1 and tv_bc_eq(tv_fnot(a), TfAnd(a, b), b) == 0 and tv_bc_eq(TfF, a, tv_fnot(a)) == 1 and tv_bc_eq(TfT, TfT, TfF) == 0 then 1 else 0
 ## the textual class is used only for instructions the walk proved unreachable
 fn test_tv_bc_syn_classes() = let i1 = tv_inss(Cons("    testb $1, %al", Cons("    jz .Lb1", Cons("    cmpq %rsi, %rdi", Cons("    jmp .Lc1", Cons(".Lc1:", Cons("    jge .Le0", Cons("    addq %rsi, %rax", Cons("    jno .Lc3", Cons("    setle %al", Nil)))))))))) in if tv_join(tv_bc_syn(i1, "")) == "RDRD" then 1 else 0
+## --- unfolding of user calls: the functions below are the text lumec emitted for tv_t_usrc() (k7 and chk are inlined
+##     into usek / usechk; `two` and `mix` hold one inlined and one real call of sel / ordc). The parameters put a
+##     wrong constant, a wrong jump or a wrong callee into that text. ---
+fn tv_t_usrc() = "fn k7() -> int = 7\nfn usek(x: int) -> int = x + k7()\nfn chk(x: int) -> int = if x < 0 then ctfail(\"low\\n\") else x\nfn usechk(x: int, y: int) -> int = chk(x) + chk(y - 1)\nfn sel(x: int, y: int) -> int = if x < y then x else y\nfn two(x: int, y: int) -> int = sel(x, y) + sel(x + 1, y + 1)\nfn ordc(x: int, y: int) -> int = if x < y then ctfail(\"ord\\n\") else x - y\nfn mix(x: int, y: int) -> int = ordc(x, y) + ordc(x + 1, y + 2)\nfn ping(x: int) -> int = if x < 1 then 0 else pong(x - 1)\nfn pong(x: int) -> int = if x < 1 then 1 else ping(x - 1)\nprint usek(1)\n"
+fn tv_t_a_k7() = "k7:\n    pushq %rbp\n    movq %rsp, %rbp\n.Ltail_k7:\n    movq $15, %rax\n    movq %rbp, %rsp\n    popq %rbp\n    ret\n"
+fn tv_t_a_chk() = "chk:\n    pushq %rbp\n    movq %rsp, %rbp\n    subq $16, %rsp\n.Ltail_chk:\n    movq %rdi, -8(%rbp)\n    movq -8(%rbp), %rax\n    testb $1, %al\n    jz .Lb2\n    cmpq $1, %rax\n    jmp .Lc2\n.Lb2:\n    movq %rax, %rdi\n    movq $1, %rsi\n    call cmpv\n    cmpq $0, %rax\n.Lc2:\n    jge .Le1\n    movq $44953463842, %rdi\n    call ctfail\n    jmp .Lx1\n.Le1:\n    movq -8(%rbp), %rax\n.Lx1:\n    movq %rbp, %rsp\n    popq %rbp\n    ret\n"
+fn tv_t_a_ordc() = "ordc:\n    pushq %rbp\n    movq %rsp, %rbp\n    subq $16, %rsp\n.Ltail_ordc:\n    movq %rdi, -8(%rbp)\n    movq %rsi, -16(%rbp)\n    movq -8(%rbp), %rdi\n    movq -16(%rbp), %rsi\n    movq %rdi, %rax\n    andq %rsi, %rax\n    testb $1, %al\n    jz .Lb17\n    cmpq %rsi, %rdi\n    jmp .Lc17\n.Lb17:\n    call cmpv\n    cmpq $0, %rax\n.Lc17:\n    jge .Le16\n    movq $44634894114, %rdi\n    call ctfail\n    jmp .Lx16\n.Le16:\n    movq -8(%rbp), %rdi\n    movq -16(%rbp), %rsi\n    movq %rdi, %rax\n    andq %rsi, %rax\n    testb $1, %al\n    jz .Lb18\n    leaq -1(%rsi), %rcx\n    movq %rdi, %rax\n    subq %rcx, %rax\n    jno .Lc18\n.Lb18:\n    call __rt_sub\n.Lc18:\n.Lx16:\n    movq %rbp, %rsp\n    popq %rbp\n    ret\n"
+fn tv_t_a_mix() = "mix:\n    pushq %rbp\n    movq %rsp, %rbp\n    subq $32, %rsp\n.Ltail_mix:\n    movq %rdi, -8(%rbp)\n    movq %rsi, -16(%rbp)\n    movq -8(%rbp), %rax\n    movq %rax, -24(%rbp)\n    movq -16(%rbp), %rax\n    movq %rax, -32(%rbp)\n    movq -24(%rbp), %rdi\n    movq -32(%rbp), %rsi\n    movq %rdi, %rax\n    andq %rsi, %rax\n    testb $1, %al\n    jz .Lb21\n    cmpq %rsi, %rdi\n    jmp .Lc21\n.Lb21:\n    call cmpv\n    cmpq $0, %rax\n.Lc21:\n    jge .Le20\n    movq $44634894114, %rdi\n    call ctfail\n    jmp .Lx20\n.Le20:\n    movq -24(%rbp), %rdi\n    movq -32(%rbp), %rsi\n    movq %rdi, %rax\n    andq %rsi, %rax\n    testb $1, %al\n    jz .Lb22\n    leaq -1(%rsi), %rcx\n    movq %rdi, %rax\n    subq %rcx, %rax\n    jno .Lc22\n.Lb22:\n    call __rt_sub\n.Lc22:\n.Lx20:\n    pushq %rax\n    movq -8(%rbp), %rax\n    testb $1, %al\n    jz .Lb23\n    addq $2, %rax\n    jno .Lc23\n    subq $2, %rax\n.Lb23:\n    movq %rax, %rdi\n    movq $3, %rsi\n    call addv\n.Lc23:\n    pushq %rax\n    movq -16(%rbp), %rax\n    testb $1, %al\n    jz .Lb24\n    addq $4, %rax\n    jno .Lc24\n    subq $4, %rax\n.Lb24:\n    movq %rax, %rdi\n    movq $5, %rsi\n    call addv\n.Lc24:\n    movq %rax, %rsi\n    popq %rdi\n    call ordc\n    movq %rax, %rsi\n    popq %rdi\n    movq %rdi, %rax\n    andq %rsi, %rax\n    testb $1, %al\n    jz .Lb19\n    leaq -1(%rdi), %rax\n    addq %rsi, %rax\n    jno .Lc19\n.Lb19:\n    call addv\n.Lc19:\n    movq %rbp, %rsp\n    popq %rbp\n    ret\n"
+fn tv_t_a_usek(k, w) = "usek:\n    pushq %rbp\n    movq %rsp, %rbp\n    subq $16, %rsp\n.Ltail_usek:\n    movq %rdi, -8(%rbp)\n    movq -8(%rbp), %rax\n    testb $1, %al\n    jz .Lb0\n    " + "addq $" + k + "," + " %rax\n    jno .Lc0\n    " + "subq $" + k + "," + " %rax\n.Lb0:\n    movq %rax, %rdi\n    " + "movq $" + w + "," + " %rsi\n    call addv\n.Lc0:\n    movq %rbp, %rsp\n    popq %rbp\n    ret\n"
+fn tv_t_a_usechk(jcc) = "usechk:\n    pushq %rbp\n    movq %rsp, %rbp\n    subq $32, %rsp\n.Ltail_usechk:\n    movq %rdi, -8(%rbp)\n    movq %rsi, -16(%rbp)\n    movq -8(%rbp), %rax\n    movq %rax, -24(%rbp)\n    movq -24(%rbp), %rax\n    testb $1, %al\n    jz .Lb5\n    cmpq $1, %rax\n    jmp .Lc5\n.Lb5:\n    movq %rax, %rdi\n    movq $1, %rsi\n    call cmpv\n    cmpq $0, %rax\n.Lc5:\n" + "    " + jcc + " " + ".Le4\n    movq $44953463842, %rdi\n    call ctfail\n    jmp .Lx4\n.Le4:\n    movq -24(%rbp), %rax\n.Lx4:\n    pushq %rax\n    movq -16(%rbp), %rax\n    testb $1, %al\n    jz .Lb6\n    subq $2, %rax\n    jno .Lc6\n    addq $2, %rax\n.Lb6:\n    movq %rax, %rdi\n    movq $3, %rsi\n    call __rt_sub\n.Lc6:\n    movq %rax, -32(%rbp)\n    movq -32(%rbp), %rax\n    testb $1, %al\n    jz .Lb8\n    cmpq $1, %rax\n    jmp .Lc8\n.Lb8:\n    movq %rax, %rdi\n    movq $1, %rsi\n    call cmpv\n    cmpq $0, %rax\n.Lc8:\n    jge .Le7\n    movq $44953463842, %rdi\n    call ctfail\n    jmp .Lx7\n.Le7:\n    movq -32(%rbp), %rax\n.Lx7:\n    movq %rax, %rsi\n    popq %rdi\n    movq %rdi, %rax\n    andq %rsi, %rax\n    testb $1, %al\n    jz .Lb3\n    leaq -1(%rdi), %rax\n    addq %rsi, %rax\n    jno .Lc3\n.Lb3:\n    call addv\n.Lc3:\n    movq %rbp, %rsp\n    popq %rbp\n    ret\n"
+fn tv_t_a_sel(jcc) = "sel:\n    pushq %rbp\n    movq %rsp, %rbp\n    subq $16, %rsp\n.Ltail_sel:\n    movq %rdi, -8(%rbp)\n    movq %rsi, -16(%rbp)\n    movq -8(%rbp), %rdi\n    movq -16(%rbp), %rsi\n    movq %rdi, %rax\n    andq %rsi, %rax\n    testb $1, %al\n    jz .Lb10\n    cmpq %rsi, %rdi\n    jmp .Lc10\n.Lb10:\n    call cmpv\n    cmpq $0, %rax\n.Lc10:\n" + "    " + jcc + " " + ".Le9\n    movq -8(%rbp), %rax\n    jmp .Lx9\n.Le9:\n    movq -16(%rbp), %rax\n.Lx9:\n    movq %rbp, %rsp\n    popq %rbp\n    ret\n"
+fn tv_t_a_two(callee) = "two:\n    pushq %rbp\n    movq %rsp, %rbp\n    subq $32, %rsp\n.Ltail_two:\n    movq %rdi, -8(%rbp)\n    movq %rsi, -16(%rbp)\n    movq -8(%rbp), %rax\n    movq %rax, -24(%rbp)\n    movq -16(%rbp), %rax\n    movq %rax, -32(%rbp)\n    movq -24(%rbp), %rdi\n    movq -32(%rbp), %rsi\n    movq %rdi, %rax\n    andq %rsi, %rax\n    testb $1, %al\n    jz .Lb13\n    cmpq %rsi, %rdi\n    jmp .Lc13\n.Lb13:\n    call cmpv\n    cmpq $0, %rax\n.Lc13:\n    jge .Le12\n    movq -24(%rbp), %rax\n    jmp .Lx12\n.Le12:\n    movq -32(%rbp), %rax\n.Lx12:\n    pushq %rax\n    movq -8(%rbp), %rax\n    testb $1, %al\n    jz .Lb14\n    addq $2, %rax\n    jno .Lc14\n    subq $2, %rax\n.Lb14:\n    movq %rax, %rdi\n    movq $3, %rsi\n    call addv\n.Lc14:\n    pushq %rax\n    movq -16(%rbp), %rax\n    testb $1, %al\n    jz .Lb15\n    addq $2, %rax\n    jno .Lc15\n    subq $2, %rax\n.Lb15:\n    movq %rax, %rdi\n    movq $3, %rsi\n    call addv\n.Lc15:\n    movq %rax, %rsi\n    popq %rdi\n" + "    call " + callee + "\n" + "    movq %rax, %rsi\n    popq %rdi\n    movq %rdi, %rax\n    andq %rsi, %rax\n    testb $1, %al\n    jz .Lb11\n    leaq -1(%rdi), %rax\n    addq %rsi, %rax\n    jno .Lc11\n.Lb11:\n    call addv\n.Lc11:\n    movq %rbp, %rsp\n    popq %rbp\n    ret\n"
+fn tv_t_uasm(k, w, j1, j2, callee) = tv_t_a_k7() + tv_t_a_usek(k, w) + tv_t_a_chk() + tv_t_a_usechk(j1) + tv_t_a_sel(j2) + tv_t_a_two(callee) + tv_t_a_ordc() + tv_t_a_mix()
+fn tv_t_uok() = tv_t_uasm("14", "15", "jge", "jge", "sel")
+fn tv_t_first(xs) = match xs
+    Cons(h, t) => h
+    _          => ctfail("ltv test: no result\n")
+fn tv_t_ur(asm, nm) = tv_t_first((tv_module(tv_t_usrc(), asm, nm)).rs)
+fn tv_t_is(r, status, unf, ucall) = if r.status == status and tv_uf_names(r.unf) == unf and tv_uf_names(r.ucall) == ucall then 1 else 0
+## the plain comparison is tried first and is the one reported when it validates
+fn test_tv_unfold_not_used_when_the_plain_comparison_validates() = if tv_t_is(tv_t_ur(tv_t_uok(), "k7"), "validated", "", "") == 1 and tv_t_is(tv_t_ur(tv_t_uok(), "sel"), "validated", "", "") == 1 and tv_t_is(tv_t_ur(tv_t_uok(), "chk"), "validated", "", "") == 1 then 1 else 0
+## usek has k7 inlined: validated only with k7 unfolded, and the proof terms hold no call
+fn test_tv_unfold_inlined_constant() = let r = tv_t_ur(tv_t_uok(), "usek") in if tv_t_is(r, "validated", "k7", "") == 1 and isnil(tv_all_calls(r.g)) == 1 and r.bc.nu == 0 and r.bc.na == 0 then 1 else 0
+## the unfolding decides nothing: the same code with 8 where the callee's body says 7 is rejected
+fn test_tv_unfold_wrong_inlined_constant_rejected() = let r = tv_t_ur(tv_t_uasm("16", "17", "jge", "jge", "sel"), "usek") in if r.status == "rejected" and tv_starts(r.why, "result differs") == 1 and isnil(r.unf) == 1 then 1 else 0
+## an inlined callee that traps: its ctfail and its condition are those of the caller's code
+fn test_tv_unfold_inlined_trap() = let r = tv_t_ur(tv_t_uok(), "usechk") in if tv_t_is(r, "validated", "chk", "") == 1 and r.bc.na == 0 and r.bc.nu == 2 and r.bc.nd == 2 and r.bc.ok == 1 then 1 else 0
+fn test_tv_unfold_inverted_inlined_trap_rejected() = let r = tv_t_ur(tv_t_uasm("14", "15", "jl", "jge", "sel"), "usechk") in if r.status == "rejected" and isnil(r.unf) == 1 then 1 else 0
+## one call inlined, one real: the real call is read as the callee's source body too, its condition is a condition of
+## the call (no instruction here), and its trap splits the path
+fn test_tv_unfold_real_call_of_an_unfolded_callee() = let r = tv_t_ur(tv_t_uok(), "two") in let q = tv_t_ur(tv_t_uok(), "mix") in if tv_t_is(r, "validated", "sel", "sel") == 1 and r.bc.nu == 1 and r.bc.nd == 1 and r.bc.na == 0 and tv_t_is(q, "validated", "ordc", "ordc") == 1 and q.bc.nu == 1 and q.bc.nd == 1 then 1 else 0
+## that reading rests on the callee's code: with sel's own jump inverted, `two` (its text unchanged) is rejected
+fn test_tv_unfold_real_call_needs_a_validated_callee() = let r = tv_t_ur(tv_t_uasm("14", "15", "jge", "jl", "sel"), "two") in if r.status == "rejected" and tv_contains_at(r.why, "'sel' itself is rejected", 0) == 1 and isnil(r.unf) == 1 then 1 else 0
+fn test_tv_unfold_call_of_another_function_rejected() = let r = tv_t_ur(tv_t_uasm("14", "15", "jge", "jge", "ordc"), "two") in if r.status == "rejected" and isnil(r.unf) == 1 then 1 else 0
+## never the function itself, never a function being unfolded, never one whose body calls the function, never one
+## outside the set
+fn test_tv_unfold_guards() = let m = tv_module(tv_t_usrc(), tv_t_uok(), "usek") in let cx = tv_cx(tv_t_first(m.sel), tv_cx0_with(m.cx, Cons("k7", Cons("usek", Cons("pong", Nil)))), 0, 0) in let m2 = tv_module(tv_t_usrc(), tv_t_uok(), "ping") in let cx2 = tv_cx(tv_t_first(m2.sel), tv_cx0_with(m2.cx, Cons("pong", Cons("k7", Nil))), 0, 0) in if isnil(tv_uf_fn("k7", cx)) == 0 and isnil(tv_uf_fn("usek", cx)) == 1 and isnil(tv_uf_fn("k7", tv_cx_in(cx, "k7"))) == 1 and isnil(tv_uf_fn("chk", cx)) == 1 and isnil(tv_uf_fn("pong", cx2)) == 1 and isnil(tv_uf_fn("k7", cx2)) == 0 and isnil(tv_uf_fn("k7", tv_cx(tv_t_first(m.sel), m.cx, 0, 0))) == 1 then 1 else 0
+## a formula splits a path condition into disjoint parts
+fn test_tv_dassume_partitions() = let a = tv_lt(tv_t_x()) in let b = tv_eq(tv_t_y()) in let d = Cons(Nil, Nil) in if len(tv_dassume(d, TfAnd(a, b), 1)) == 1 and len(tv_dassume(d, TfAnd(a, b), 0)) == 2 and len(tv_dassume(d, TfOr(a, b), 1)) == 2 and len(tv_dassume(d, TfOr(a, b), 0)) == 1 and isnil(tv_dassume(tv_dassume(d, a, 1), a, 0)) == 1 and isnil(tv_dassume(d, TfF, 1)) == 1 and len(tv_dassume(d, TfT, 1)) == 1 and isnil(tv_dassume(tv_dassume(d, TfOr(a, b), 1), TfOr(a, b), 0)) == 1 and isnil(tv_dassume(tv_dassume(d, TfAnd(a, b), 0), TfAnd(a, b), 1)) == 1 then 1 else 0
 
 print tv_main(readall())

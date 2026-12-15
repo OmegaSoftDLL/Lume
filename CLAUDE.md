@@ -65,11 +65,17 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     variants rejected. `__rt_idiv` / `__rt_imod` are DEAD asm in runtime_core (nothing calls them since rt_divi):
     still verified, out of `rg_reached()`; removing them is a runtime cut to do with rebuild_core.py.
     ltv executes `.p2align K` as the NOP padding it is. cli-parity 8 -> 1.
-  - STILL BROKEN: `smt-cert-gate` (and `lume tv` on any function that calls a SMALL function): the `rxq_` inliner
-    removes the call, ltv's AST side keeps it uninterpreted (`AST (+ (f_k7) x) vs x86-64 (+ 7 x)`). The fix is in
-    ltv: unfold a callee's own AST body on BOTH sides (the model already equates the result of an object call with
-    the AST symbol, so this adds no trust), retried only when the plain comparison differs. The gate needs
+  - ltv and the small-call inliner (commit after e0238e58): `lume tv` rejected every function calling a small
+    function (`AST (+ (f_k7) x) vs x86-64 (+ 7 x)`), so `smt-cert-gate` failed. ltv now retries a rejected
+    function with callees UNFOLDED on both sides (the callee's own source body: `tv_den_user`, `tv_call_user2`,
+    `tv_uf_*`; the inliner's table is only a hint; a callee the code still calls must itself validate). Report
+    fields `callees_unfolded`, `callees_unfolded_at_calls`; certificates hold the unfolded terms. ltv 92/0,
+    smt-cert-gate ok, cli-parity 0 MISMATCHES (was 38 two days of work ago). The gate needs
     `build/bin/lsmt.bundled.src` and `smt_cert_gate.bundled.src`, which only `lume build` leaves (not _tb.sh).
+  - FOUND, NOT FIXED: `lume tv-gate` fails at once (ltv has no model for codegen's inline `x / k`, `x % k` with a
+    literal k: `sarq, cqto, idivq`, "instruction outside the validated set: cqto"), so ltv's own mutation gate has
+    not run on the unfolding; `lume mcdc --exec` on a program whose inlined callee calls ctfail ("the interpreter
+    predicts a contract trap, the real binary exits 3 and prints low"). Neither is in run.sh or cli-parity.
   - `lume safety-envelope --split-run` answered the usage text for a complete command line: `ld_args_from` drops
     the build option `--manifest <m>`, which is an option of the vote too (`ld_args_raw`).
   - 28, forced exits: the stack trace names inlined functions, `at middle (f.src:2) [inlined here: inner]`

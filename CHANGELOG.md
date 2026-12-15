@@ -107,6 +107,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   routines, frames, the sign-bit and divide-back overflow tests and the new trap stubs (nothing relaxed: all 18
   helpers verified, three named arithmetic facts W1 / P1 / M1 in the report). `lume tv` executes the `.p2align`
   padding lumec writes under the source map.
+- **`lume tv` rejected every function that calls a small function** (the compiler inlines the call, the validator
+  expected it): a rejected function is compared again with those callees unfolded from their own source on both
+  sides; the report names them (`callees_unfolded`). `lume smt-cert-gate` passes again.
 - **`fs_path_exists` answered 0 for a path that exists and cannot be opened** (a file of another account, a
   SYSTEM-only file on Windows, mode 000 on Linux), and `fs_mkdir_private` could not take such a directory back.
   Both ask the file system for the entry now instead of opening it.
