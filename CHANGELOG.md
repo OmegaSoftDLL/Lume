@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the next arm) is the new `[R0206]`; a declared variant and a name some other code builds stay accepted.
 - **`use std/bits`**: `bits_shr_u(x, n)` (the right shift that opens zeros; `bit_shr` is arithmetic), `bits_rotl` /
   `bits_rotr` (64-bit rotations) and `bits_shr_u32`, `bits_rotl32`, `bits_rotr32` for 32-bit words.
+- **`buf_addr(f(...))` on a buffer `f` makes is the new `[R0207]`.** Nothing holds that buffer once its address is
+  taken, so the collector may free it while the address is in use (measured: 7 of 300000 calls). Refused when `f`
+  is `buf_new` / `buf_from_str` / `buf_slice` or a function whose result is a buffer it made; a function answering
+  the buffer it was given stays accepted. Fix-it: bind the buffer to a name first.
 - `LUME_GC_HEADROOM=<bytes>` (K/M/G suffixes) in a program's environment bounds how far its heap grows past the
   live bytes before the next collection; the first collection limit follows it too. Measured on a program that
   allocates 100 MB and keeps almost nothing: peak 8.7 MB without it, 392 KB with `64K`.

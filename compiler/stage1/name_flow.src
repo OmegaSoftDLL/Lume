@@ -124,6 +124,40 @@ fn nf_capq(xs) = match xs
 fn nf_capfin(xs, all) = match xs
     Nil        => Nil
     Cons(h, t) => if h.code == "capout" then nf_capfin(t, all) else if h.code == "capin" then (if nf_has("capout", h.name, all) == 1 then nf_capfin(t, all) else Cons({code: "R0206", name: h.name, msg: "pattern name '" + h.name + "' is a constructor, not a variable: the arm reads '" + h.name + "' and nothing else in the program builds it, so the arm never runs (fix-it: a variable starts with a lower-case letter, e.g. " + nf_cap_low(h.name) + "; or declare '" + h.name + "' in an enum)", fix: "rename '" + h.name + "' to " + nf_cap_low(h.name)}, nf_capfin(t, all))) else Cons(h, nf_capfin(t, all))
+## `buf_addr(f(...))`: the buffer `f` answers has no name, so nothing holds it once its address is taken and the
+## collector may free it at the next allocation. The walk leaves the fact `bufq` with the callee; only when one was
+## met the callee is looked at: a builtin that makes a buffer, or a function whose result is one it made (through
+## `let`, `if`, `match` and other functions, eight calls deep). A function answering a buffer it was given is fine.
+fn nf_bufarg(nm, args, acc) = if nm != "buf_addr" then acc else match args
+    Cons(Call(g, gargs), Nil) => nf_bad("bufq", g, "", "", acc)
+    _                         => acc
+fn nf_buf_maker(nm) = nm == "buf_new" or nm == "buf_from_str" or nm == "buf_slice"
+fn nf_buf_body(nm, prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => match h
+        Fn(fnm, ps, body) => if fnm == nm then Cons(body, Nil) else nf_buf_body(nm, t)
+        _                 => nf_buf_body(nm, t)
+fn nf_buf_fresh_fn(nm, prog, d) = if nf_buf_maker(nm) then 1 else if d == 0 then 0 else match nf_buf_body(nm, prog)
+    Nil        => 0
+    Cons(b, t) => nf_buf_fresh(b, Nil, prog, d - 1)
+fn nf_buf_drop(nm, xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h == nm then nf_buf_drop(nm, t) else Cons(h, nf_buf_drop(nm, t))
+fn nf_buf_let(nm, v, b, fr, prog, d) = if nf_buf_fresh(v, fr, prog, d) == 1 then nf_buf_fresh(b, Cons(nm, fr), prog, d) else nf_buf_fresh(b, nf_buf_drop(nm, fr), prog, d)
+fn nf_buf_fresh(e, fr, prog, d) = match e
+    Var(x)          => of_mem(x, fr)
+    LetIn(nm, v, b) => nf_buf_let(nm, v, b, fr, prog, d)
+    VarIn(nm, v, b) => nf_buf_let(nm, v, b, fr, prog, d)
+    If(c, t, e2)    => if nf_buf_fresh(t, fr, prog, d) == 1 then 1 else nf_buf_fresh(e2, fr, prog, d)
+    Match(sc, arms) => nf_buf_arms(arms, fr, prog, d)
+    Call(g, gargs)  => nf_buf_fresh_fn(g, prog, d)
+    _               => 0
+fn nf_buf_arms(arms, fr, prog, d) = match arms
+    Nil        => 0
+    Cons(h, t) => if nf_buf_fresh(h.body, fr, prog, d) == 1 then 1 else nf_buf_arms(t, fr, prog, d)
+fn nf_buffin(xs, prog) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.code == "bufq" then (if nf_buf_fresh_fn(h.name, prog, 8) == 1 then Cons({code: "R0207", name: h.name, msg: "buf_addr(" + h.name + "(...)) takes the address of a buffer that has no name: nothing holds the buffer '" + h.name + "' makes, so the collector may free it while the address is in use", fix: "bind it first: let b = " + h.name + "(...) in ... buf_addr(b)"}, nf_buffin(t, prog)) else nf_buffin(t, prog)) else Cons(h, nf_buffin(t, prog))
 fn nf_cap_low(nm) = nf_cap_low_go(nm, 0)
 fn nf_cap_low_go(nm, i) = if i < count(nm) and at(nm, i) >= "A" and at(nm, i) <= "Z" then chr(ord(at(nm, i)) + 32) + nf_cap_low_go(nm, i + 1) else slice(nm, i, count(nm))
 fn nf_arity(nm, defs) = match defs
@@ -248,7 +282,7 @@ fn nf_expr(e, bound, ctx, acc) = match e
     LetIn(nm, v, b)         => nf_expr(b, Cons(nm, bound), ctx, nf_expr(v, bound, ctx, acc))
     VarIn(nm, v, b)         => nf_expr(b, Cons(nm, bound), ctx, nf_expr(v, bound, ctx, acc))
     LambdaE(ps, tys, rt, b) => nf_expr(b, of_app(ps, bound), ctx, nf_repeats(nf_sort(ps), "D0002", "parameter", acc))
-    Call(nm, args)          => if nm == "forall_range" or nm == "exists_range" then nf_qargs(args, bound, ctx, acc) else if nm == "_call" then nf_exprs(args, bound, ctx, nf_bad("fnval", nm, "", "", acc)) else nf_exprs(args, bound, ctx, nf_call(nm, args, bound, ctx, acc))
+    Call(nm, args)          => if nm == "forall_range" or nm == "exists_range" then nf_qargs(args, bound, ctx, acc) else if nm == "_call" then nf_exprs(args, bound, ctx, nf_bad("fnval", nm, "", "", acc)) else nf_exprs(args, bound, ctx, nf_call(nm, args, bound, ctx, nf_bufarg(nm, args, acc)))
     Rec(items)              => nf_rec(items, bound, ctx, acc)
     RecT(tn, items)         => nf_rec(items, bound, ctx, acc)
     Field(o, fld)           => nf_expr(o, bound, ctx, acc)
@@ -350,7 +384,7 @@ fn nf_prog_pat_tags(prog, acc) = match prog
     Cons(h, t) => nf_prog_pat_tags(t, nf_pat_tags_s(h, acc))
 ## every name problem of the program, in source order: [{code, name, msg, fix}]
 fn nf_ctx_capq(c, cq) = {fns: c.fns, defs: c.defs, dm: c.dm, gens: c.gens, enums: c.enums, onames: c.onames, eops: c.eops, tynames: c.tynames, pat_tags: c.pat_tags, capq: cq}
-fn nf_check(prog) = let fns = nf_fnames(prog) in let defs = nf_defs(prog) in let ctx = {fns: fns, defs: defs, dm: nf_defmap(defs), gens: nf_generics(prog), enums: nf_enums(prog), onames: nf_sig_names(prog), eops: nf_eops(prog), tynames: nf_tynames(prog), pat_tags: nf_prog_pat_tags(prog, Nil), capq: Nil} in let a1 = nf_stmts(prog, ctx, nf_repeats(nf_sort(nf_type_names(prog)), "D0003", "type", nf_repeats(nf_sort(fns), "D0002", "name", nf_clash(fns, Nil)))) in let cq = nf_capq(a1) in let a2 = if of_nil(cq) == 1 then a1 else nf_stmts(prog, nf_ctx_capq(ctx, cq), a1) in nf_rev(nf_capfin(a2, a2), Nil)
+fn nf_check(prog) = let fns = nf_fnames(prog) in let defs = nf_defs(prog) in let ctx = {fns: fns, defs: defs, dm: nf_defmap(defs), gens: nf_generics(prog), enums: nf_enums(prog), onames: nf_sig_names(prog), eops: nf_eops(prog), tynames: nf_tynames(prog), pat_tags: nf_prog_pat_tags(prog, Nil), capq: Nil} in let a1 = nf_stmts(prog, ctx, nf_repeats(nf_sort(nf_type_names(prog)), "D0003", "type", nf_repeats(nf_sort(fns), "D0002", "name", nf_clash(fns, Nil)))) in let cq = nf_capq(a1) in let a2 = if of_nil(cq) == 1 then a1 else nf_stmts(prog, nf_ctx_capq(ctx, cq), a1) in nf_rev(nf_buffin(nf_capfin(a2, a2), prog), Nil)
 
 ## What is left after lowering is what the assembler will get, so every call here has to resolve now. The link step
 ## is the only other place that would notice, and by then `lume check` has said yes. The compiler rewrites the forms

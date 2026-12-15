@@ -56,7 +56,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     floor was already 8 MiB, under the 15 MB target. Measured: peak 8.7 MB -> 392 KB with 64K (1500 collections
     instead of 14, 68 -> 147 ms). `scripts/gc_headroom_selftest.src` (an output named `.exe` is a WINDOWS program
     on every system: the self-test names it by system; os_run_capture answers the wait status on Linux).
-  - STILL OPEN of the "easy" ones: the compiler diagnostic for an inline `buf_addr(f(..))` (22).
+  - 22, the diagnostic: `buf_addr(f(...))` where `f` makes the buffer is [R0207] (name_flow `nf_bufarg` leaves the
+    fact `bufq`; `nf_buffin` looks at the callee only then: buf_new / buf_from_str / buf_slice, or a function whose
+    result is a buffer it made, through let / if / match and eight calls deep; a function answering a buffer it
+    was given is accepted). Three tests wrote it and were rewritten (builtins_regress_ok, tests/runtime/
+    builtin_edges_ok and enotdir_ok). binder_selftest has the case (10 cases now).
 
 ## State on 2026-12-14 (newest first)
 

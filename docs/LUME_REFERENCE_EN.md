@@ -227,6 +227,7 @@ both checked by the examples gate on every release.
 | `R0204` | `f[...]` on a function | compiler | `R0204_index_a_function` |
 | `R0205` | a local named like a builtin is called (the call goes to the builtin) | compiler | `R0205_local_named_like_builtin` |
 | `R0206` | a capitalized name in a pattern is read as a variable (it is a constructor: the arm never runs) | compiler | `R0206_capitalized_pattern_name` |
+| `R0207` | `buf_addr(f(...))`: the address of a buffer nothing holds (the collector may free it) | compiler | `R0207_address_of_unnamed_buffer` |
 | `S0001` | spawn outside a scope, or capturing a non-Send or `var` value | compiler | `S0001_spawn_captures_var` |
 | `T0001` | type error (argument, branch or return of another type) | compiler | `T0001_type_error` |
 | `T0300` | tensor shapes that do not agree | compiler | `T0300_tensor_shape` |
