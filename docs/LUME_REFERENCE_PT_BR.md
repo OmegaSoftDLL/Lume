@@ -226,6 +226,7 @@ pelo gate dos exemplos a cada versao.
 | `R0203` | chamada a rotina interna do runtime | compilador | `R0203_internal_routine` |
 | `R0204` | `f[...]` sobre uma funcao | compilador | `R0204_index_a_function` |
 | `R0205` | local com nome de builtin e chamado (a chamada vai ao builtin) | compilador | `R0205_local_named_like_builtin` |
+| `R0206` | nome com inicial maiuscula num padrao e lido como variavel (e construtor: o braco nunca roda) | compilador | `R0206_capitalized_pattern_name` |
 | `S0001` | spawn fora de scope, ou capturando valor nao Send ou `var` | compilador | `S0001_spawn_captures_var` |
 | `T0001` | erro de tipo (argumento, ramo ou retorno de outro tipo) | compilador | `T0001_type_error` |
 | `T0300` | formas de tensor que nao concordam | compilador | `T0300_tensor_shape` |

@@ -86,6 +86,8 @@ Em um arquivo `.src`, tudo no nivel de topo deve ser uma das seguintes declaraco
 - Palavras-chave (nunca sao nomes): `if then else elif let in var mut match not and or own with spawn do defer errdefer`
   `comptime quote splice scope shard fn pub use as type const law print requires ensures true false`.
 - Nome com inicial maiuscula e construtor (`Nil`, `Cons`, as variantes do seu `type`), nunca funcao ou variavel.
+  Parametro ou `let` escrito com maiuscula e recusado ([P0002]); tambem o padrao que le um nome assim como
+  variavel, `Cons(H, t) => H` ([R0206]).
 - Builtins do runtime (`count`, `at`, `slice`, `ord`, `str`, `buf_get`, ... veja `lume manual --pt biblioteca`) e os prefixos
   `__rt_` e `__lume_` pertencem ao runtime: uma funcao com esse nome e recusada com [R0201].
 - `ct_` no inicio do nome de uma funcao torna todos os parametros segredos (so os `secret` / `secret_*`, se houver):

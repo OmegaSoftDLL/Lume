@@ -89,6 +89,8 @@ In `.src` files compiled by `lumec`, every top-level item must be one of:
 - Keywords (never a name): `if then else elif let in var mut match not and or own with spawn do defer errdefer`
   `comptime quote splice scope shard fn pub use as type const law print requires ensures true false`.
 - A capitalized name is a constructor (`Nil`, `Cons`, your `type` variants), never a function or a variable.
+  A parameter or a `let` written with a capital is refused ([P0002]); so is a pattern that reads such a name as a
+  variable, `Cons(H, t) => H` ([R0206]).
 - Runtime builtins (`count`, `at`, `slice`, `ord`, `str`, `buf_get`, ... see `lume manual stdlib`) and the prefixes
   `__rt_` and `__lume_` belong to the runtime: a function with such a name is refused with [R0201].
 - `ct_` at the start of a function name makes all its parameters secrets (only `secret` / `secret_*` ones when it

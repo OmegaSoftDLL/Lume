@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A capitalized binder is a compile error.** A capitalized name is a constructor, so `fn f(Total)`, `fn(Acc, v) => ...`,
+  `let Sum = ...` and `let (Left, right) = ...` were patterns or constructors, not variables: the program compiled and
+  stopped at run time with "no match arm accepts this value". They are now refused where they are written (`[P0002]`,
+  with the lower-case fix-it). A pattern that reads such a name as a variable (`Cons(H, t) => H`, which silently took
+  the next arm) is the new `[R0206]`; a declared variant and a name some other code builds stay accepted.
+- **`use std/bits`**: `bits_shr_u(x, n)` (the right shift that opens zeros; `bit_shr` is arithmetic), `bits_rotl` /
+  `bits_rotr` (64-bit rotations) and `bits_shr_u32`, `bits_rotl32`, `bits_rotr32` for 32-bit words.
+- **A function named like a linked runtime routine is a located compile error.** `fn rt_int(...)` or `fn buf_get(...)`
+  used to reach the assembler ("lasm: link error [L0010]: symbol ... is defined twice", no file, no line); the driver
+  now reports `[R0201]` at the definition. A name that only collides with a runtime group the program does not link
+  keeps building.
+- **The column of an error after a qualified call.** `let b = alias.f(a) + g(3)`: the bundle drops the alias, and the
+  column reported for `g` was the bundle's (12 too small for a 11-letter alias). The driver finds the word again in
+  the line of the file.
 - **`priv const` and `priv law`, module-private like `priv fn`.** A `priv const NAME: T = expr` or
   `priv law name(a) = expr` is hidden from other modules and renamed per module, so two modules can each define a
   constant or a law of the same name without a hand rename (previously only `priv fn` existed, so a `const`/`law`

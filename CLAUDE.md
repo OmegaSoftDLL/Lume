@@ -27,6 +27,32 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-15 (newest first)
+
+- EASY ITEMS OF THE 61-ITEM LIST (owner: "resolva os mais faceis"; the Acer was offline, so NO 438 battery yet):
+  - 17, capitalized binders: `fn f(Total)`, `fn(Acc, v) => ..`, `let Sum = ..`, `let (Left, r) = ..` compiled and
+    stopped at run time ("no match arm"). Now [P0002] where written (01_lexer `cap_check`, in `checknames`,
+    `parselet`, `parsevar`; `let Cons(h, t) = xs` stays). `Cons(H, t) => H` silently took the next arm: new [R0206]
+    (name_flow `nf_capuse`: the arm body walks with the mark `#H` in scope; only when one is met the program is
+    walked again to see whether anything outside builds the name; a declared variant is never suspect).
+  - 19, clash with a runtime routine: measured 925 of 1350 global runtime labels accepted as a user function name
+    (rt_*, rta_*, rtc_*, ep_*, es, buf_get, _start ...). Which collide depends on the runtime groups the program
+    links, so the driver turns lasm's [L0010] on a name the bundle defines into a located [R0201]
+    (`ld_link_clash`). `lume check` does not link, so it still says nothing for these.
+  - 24, column after a qualified call: the bundle drops the alias; `ld_true_col` finds the word again in the line of
+    the file (same occurrence from the left, also under the name before `__module`). Used by the three places that
+    print file:line:col (`ld_site_text`, `ld_locate_lcaas`, `ld_locate_lex`).
+  - 27, logical shift right: new module `bits.src` (`use std/bits`): `bits_shr_u`, `bits_rotl` / `bits_rotr`,
+    `bits_shr_u32`, `bits_rotl32` / `bits_rotr32`. A library on the bit_ builtins, not a new builtin.
+  - 22 / 23 (commit 4eefca6c): no `buf_addr(<call>)` left inline in pty / tun / netctl / keychain / process / cocoa;
+    lmod's priv rename stops at `#`. 25: `lume run --profile` already prints per-function self ms / calls / allocs.
+  - Tests: `scripts/binder_selftest.src` (9 cases through `lume build`; LUME_BIN names the driver), bits.src 6/0,
+    examples_gate with R0206. Old compiler (the home's) against the new one on 810 standalone sources: 808 identical,
+    the 2 others are the R0206 example and nat_mutual.lume (already failing, new message); the parser alone over
+    the 320 sources with `use`: no capitalized binder anywhere in the repository.
+  - STILL OPEN of the "easy" ones: 36 (GC limit by an environment variable: a runtime change), the compiler
+    diagnostic for an inline `buf_addr(f(..))` (22).
+
 ## State on 2026-12-14 (newest first)
 
 - LUMEDESK REQUEST 76 (night; a physical FIDO2 key of the client used on the remote machine). Three pieces, no asm, no
