@@ -79,7 +79,7 @@ print square(7)
 ## 2. Syntax
 
 - `fn name(a, b) = expr`, `pub fn` (exported), `priv fn` (private to its module), `const NAME: T = expr`,
-  `type T = A(x) | B(x, y)`, `use module`, `use module as alias`, `use std/NAME` (always the standard library's NAME, even when the project has a NAME.src), `## comment` (to the end of the line).
+  `type T = A(x) | B(x, y)`, `use module`, `use module as alias`, `use module (name, name)`, `use std/NAME` (always the standard library's NAME, even when the project has a NAME.src), `## comment` (to the end of the line).
 - Expressions: `let x = e in body`, `if c then a else b`, `match v` with one `Pattern => expr` per line,
   `fn(x) => expr` (a closure; captures variables), `{a: 1, b: 2}` (record), `r.a` (field), `{ r with a: 3 }`
   (a copy with a field changed), `[1, 2, 3]` (a list), `Cons(h, t)` / `Nil`.
@@ -228,6 +228,7 @@ both checked by the examples gate on every release.
 | `R0205` | a local named like a builtin is called (the call goes to the builtin) | compiler | `R0205_local_named_like_builtin` |
 | `R0206` | a capitalized name in a pattern is read as a variable (it is a constructor: the arm never runs) | compiler | `R0206_capitalized_pattern_name` |
 | `R0207` | `buf_addr(f(...))`: the address of a buffer nothing holds (the collector may free it) | compiler | `R0207_address_of_unnamed_buffer` |
+| `R0208` | a name of a module imported with a list, `use m (a, b)`, that is not in the list (or a listed name the module does not define) | bundler | `R0208_unlisted_import` |
 | `S0001` | spawn outside a scope, or capturing a non-Send or `var` value | compiler | `S0001_spawn_captures_var` |
 | `T0001` | type error (argument, branch or return of another type) | compiler | `T0001_type_error` |
 | `T0300` | tensor shapes that do not agree | compiler | `T0300_tensor_shape` |

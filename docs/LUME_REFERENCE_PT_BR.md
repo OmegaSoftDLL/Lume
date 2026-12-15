@@ -79,7 +79,7 @@ print square(7)
 ## 2. Sintaxe
 
 - `fn nome(a, b) = expr`, `pub fn` (exportada), `priv fn` (privada do modulo), `const NOME: T = expr`,
-  `type T = A(x) | B(x, y)`, `use modulo`, `use modulo as apelido`, `use std/NOME` (sempre o NOME da biblioteca padrao, mesmo que o projeto tenha um NOME.src), `## comentario` (ate o fim da linha).
+  `type T = A(x) | B(x, y)`, `use modulo`, `use modulo as apelido`, `use modulo (nome, nome)`, `use std/NOME` (sempre o NOME da biblioteca padrao, mesmo que o projeto tenha um NOME.src), `## comentario` (ate o fim da linha).
 - Expressoes: `let x = e in corpo`, `if c then a else b`, `match v` com um `Padrao => expr` por linha,
   `fn(x) => expr` (closure; captura variaveis), `{a: 1, b: 2}` (registro), `r.a` (campo), `{ r with a: 3 }`
   (copia com um campo trocado), `[1, 2, 3]` (lista), `Cons(h, t)` / `Nil`.
@@ -228,6 +228,7 @@ pelo gate dos exemplos a cada versao.
 | `R0205` | local com nome de builtin e chamado (a chamada vai ao builtin) | compilador | `R0205_local_named_like_builtin` |
 | `R0206` | nome com inicial maiuscula num padrao e lido como variavel (e construtor: o braco nunca roda) | compilador | `R0206_capitalized_pattern_name` |
 | `R0207` | `buf_addr(f(...))`: endereco de um buffer que nada segura (o coletor pode libera-lo) | compilador | `R0207_address_of_unnamed_buffer` |
+| `R0208` | nome de um modulo importado com lista, `use m (a, b)`, que nao esta na lista (ou nome listado que o modulo nao define) | bundler | `R0208_unlisted_import` |
 | `S0001` | spawn fora de scope, ou capturando valor nao Send ou `var` | compilador | `S0001_spawn_captures_var` |
 | `T0001` | erro de tipo (argumento, ramo ou retorno de outro tipo) | compilador | `T0001_type_error` |
 | `T0300` | formas de tensor que nao concordam | compilador | `T0300_tensor_shape` |

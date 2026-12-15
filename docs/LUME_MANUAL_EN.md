@@ -107,6 +107,9 @@ In `.src` files compiled by `lumec`, every top-level item must be one of:
 - Attributes: `@export("C")`, `@secret`, `@no_alloc`, `@bound(cycles: N)`, `@interrupt`, `@freestanding`, `@repr(c)`.
 - Modules: `use m as a` makes `a.name` refer to m's `name`; a name defined in two imported modules is kept apart
   as `name__m`, and an unqualified use of it is an ambiguity error with file:line:col.
+- `use m (a, b)` (also `use m as x (a, b)`): only the listed names of m are visible without a qualifier in this
+  file. A name of m that is not listed cannot make a use ambiguous, writing it unqualified is [R0208] at its
+  line, and `m.name` still reaches it. The [W0003] error lists the file and line of each definition and of the use.
 - `use std/NAME` names the standard library's module NAME even when the project has a NAME.src (`use std/h264`).
 
 ## 2.2 Expressions, Destructuring & Ergonomic Operators (10/10 DX)

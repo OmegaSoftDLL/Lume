@@ -104,6 +104,9 @@ Em um arquivo `.src`, tudo no nivel de topo deve ser uma das seguintes declaraco
 - Atributos: `@export("C")`, `@secret`, `@no_alloc`, `@bound(cycles: N)`, `@interrupt`, `@freestanding`, `@repr(c)`.
 - Modulos: `use m as a` faz `a.nome` ser o `nome` de m; um nome definido em dois modulos importados fica separado
   como `nome__m`, e o uso sem qualificar e erro de ambiguidade com arquivo:linha:coluna.
+- `use m (a, b)` (tambem `use m as x (a, b)`): so os nomes listados de m ficam visiveis sem qualificador neste
+  arquivo. Um nome de m fora da lista nao torna um uso ambiguo, escreve-lo sem qualificar e [R0208] na linha
+  dele, e `m.nome` continua alcancando-o. O erro [W0003] lista arquivo e linha de cada definicao e do uso.
 - `use std/NOME` nomeia o modulo NOME da biblioteca padrao mesmo quando o projeto tem um NOME.src (`use std/h264`).
 
 ## 2.2 Expressoes, Desestruturacao e Operadores Ergonomicos (DX 10/10)

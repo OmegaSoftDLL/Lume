@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Selective import: `use m (a, b)`.** Only the listed names of the module are visible without a qualifier in
+  the file that wrote the list (also `use m as x (a, b)`). A name left out cannot make a use ambiguous; writing it
+  unqualified is the new `[R0208]`, at its file and line; `m.name` still reaches it; a listed name the module does
+  not define is refused. `scripts/selimport_selftest.src` (8 cases).
+
 ### Changed
 - **Joining the modules of a large program is 2 to 6 times faster.** The private-name rename copied each line one
   character at a time and searched every line once per shared name, alias and segment; lines are now copied in
