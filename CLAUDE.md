@@ -29,6 +29,22 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- LUMEDESK REQUESTS 77-79 (evening; owner: no battery wait, regenerate, commit, install):
+  - Driver: `ld_use_fix` (R0200 fix-it from the real library, also the JSON `fixit` / `fix`; name_flow's `net_`
+    prefix guess removed), `ld_brace_warn` ([W0006], hooked BEFORE the build cache and in check; files under
+    compiler/stage1 and stdlib are not scanned), `lume exports` / `explain` / `manual ai` (`ld_ex_*`, `ld_xp_*`,
+    `ld_ai_*`; a library module = a .src of compiler/stage1 with no top-level `print`, not *_ok / *_gate),
+    `lume test --changed` (`lt_*`, cache kind `testok`), `--timings` (`ld_tm*`; the flag is dropped by
+    `ld_args_from` / `ld_args_raw`).
+  - lfmt: `lf_strinterp` keeps the raw text. Sweep of 796 repository sources: 0 not idempotent, 58 refused (NOT
+    looked at yet). 06_typecheck: `trf_scalar` (T2101 on a literal / operator result), `tchkfield_of` (T0001 names
+    the callee). lcaas: `rf_scalar`, int accepted where bool is declared (`cs_chk_ret3`). `lume` script: refuses
+    the Stage-0 fallback on MINGW / MSYS / CYGWIN.
+  - `scripts/devloop_selftest.src` (8 cases). NOT reproduced: request 77 (undefined function accepted by build)
+    and request 60 (fmt needing 2-3 passes): the developer's minimal repro is needed.
+  - OPEN from 78 / 79: selective import `use m (a, b)`, `--watch` / server mode, per-module incremental check and
+    build, `lume build --report` (size per module), dead code / test functions in the binary (not measured),
+    lumec / lasm memory, a lex error inside a module printed without file:line ([L0002] seen in lmanual.src).
 - EASY ITEMS OF THE 61-ITEM LIST (owner: "resolva os mais faceis"; the Acer was offline, so NO 438 battery yet):
   - 17, capitalized binders: `fn f(Total)`, `fn(Acc, v) => ..`, `let Sum = ..`, `let (Left, r) = ..` compiled and
     stopped at run time ("no match arm"). Now [P0002] where written (01_lexer `cap_check`, in `checknames`,

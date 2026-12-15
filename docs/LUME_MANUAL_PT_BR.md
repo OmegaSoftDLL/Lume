@@ -1082,6 +1082,12 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   lume test --jobs <n> <src.src>...      n processos ao mesmo tempo: os testes de um arquivo (teste i no
                                          processo i % n) ou varios arquivos (arquivo i no trabalhador i % n);
                                          o relatorio sai na ordem do fonte, igual ao de uma execucao serial
+  lume test --changed [<arquivo|pasta>...]  Roda os arquivos de teste cujo bundle nao e o que passou por ultimo
+                                         (como `check --changed`: editar um modulo roda de novo so quem o usa).
+                                         Teste que depende de arquivo, rede ou relogio nao e rodado de novo.
+  lume build|check|run|test --timings    O tempo de cada fase que rodou, no stderr ao terminar: modulos unidos
+                                         (lmod), checado (lcaas), compilado (lumec), montado (lasm).
+                                         LUME_TIMINGS=1 faz o mesmo.
   lume test --json <src.src>...          Um objeto JSON: ok, diagnostics, tests (file, name, status ok|fail,
                                          ms, message, output), passed, failed, files, jobs, filter, ms
   lume check <src.src> [--json]          Verifica tipos, ownership e efeitos
@@ -1091,6 +1097,18 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     status, cached, detail). Os diagnosticos sao os do proprio compilador (o parser e as checagens reais);
     `fix` e a correcao concreta da mensagem.
   lume check --lex <arquivo>...          Checagem lexica apenas (textos, escapes, comentarios), ARQ:LINHA:COL
+  lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
+                                         teste): a assinatura como escrita e o comentario `##` acima de cada uma.
+  lume manual ai [<modulo>]              A folha para um modelo: todo builtin (chamada, o que responde) e uma linha
+                                         por modulo da biblioteca; com um modulo, as funcoes dele.
+  lume explain <nome>                    Um nome: a linha da referencia quando e builtin e, para cada modulo da
+                                         biblioteca padrao que o define, o modulo do `use`, a assinatura e o
+                                         comentario. Lido dos fontes, entao nao envelhece. Uma funcao indefinida
+                                         ([R0200]) aponta do mesmo jeito o modulo que realmente a define
+                                         (fix-it: add `use std/netctl`).
+  [W0006] (aviso, no check e no build)   `}}` num texto sem `{` aberto antes escreve UMA `}`: escreva `}` para
+                                         uma chave e `}}}}` para duas (`"]}}"` fecha UM objeto JSON). Os arquivos
+                                         da biblioteca padrao nao sao varridos; LUME_W0006=off silencia.
   lume check --changed [<arquivo|pasta>...] [--json]  Checa toda fonte cujo bundle nao e o que passou por ultimo
                                          (os arquivos citados e os .src / .lume das pastas; a pasta atual por
                                          padrao; nomes iniciados por ponto, build, lume_modules e node_modules
@@ -1513,11 +1531,13 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)
   lume describe|--describe [--json]
   lume targets|--targets [--json]
-  lume build [--json] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
+  lume exports <source.src>
+  lume explain <name>
+  lume build [--json] [--timings] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
-  lume run [--json] [--memory] [--profile] <source.src> [program-arguments]
-  lume test [--json] [--filter <value>] [--jobs <value>] <source.src>...
-  lume check [--json] [--lex] [--changed] [--if-changed] <source.src>
+  lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]
+  lume test [--json] [--timings] [--changed] [--filter <value>] [--jobs <value>] <source.src>...
+  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] <source.src>
   lume compile [--json] [--run] <source.src>
   lume fmt [--check] [--stdout] <source.src>...
   lume doc [--json] <source.src>

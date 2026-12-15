@@ -8,6 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`[W0006]`: two closing braces that close nothing.** In a text `}}` writes one `}`, so `"]}}"`, written to end
+  two JSON objects, wrote one brace and nothing said so. `lume check` and `lume build` now warn with
+  file:line:col (the build goes on). Braces that close an open `{`, four in a row and one alone say nothing; the
+  standard library is not scanned; `LUME_W0006=off` silences it.
+- **`lume exports <file>`, `lume explain <name>`, `lume manual ai [<module>]`.** The functions another module can
+  call in a file (signature and comment); one name (the reference's row for a builtin, the module to `use` and the
+  signature for a library function); one sheet with every builtin and one line per library module. All three read
+  the sources, so they cannot go stale.
+- **`lume test --changed [<file|dir>...]`.** Runs the test files whose bundle is not the one that last passed.
+- **`--timings`** on build / check / run / test (or `LUME_TIMINGS=1`): the wall time of each phase that ran.
+
+### Fixed
+- **The fix-it of an undefined function names the module that defines it.** It was guessed from the name's prefix
+  (`net_local_port` said `use net`; the function is in `netctl`). The driver now looks the name up in the library.
+- **`lume fmt` leaves a text as written.** A text with holes was rewritten as `".." + str(x) + ".."`, which lost a
+  format spec's meaning for the reader and could leave a `}}` that closes nothing.
+- **A field read on what is not a record.** `r.ok == false.ok` compiled and stopped at run time: it is `[T2101]`
+  now. `(f(x)).ok` with `f` declared to answer bool said `record 'bool' has no field 'ok'` with no place: the
+  message names `f` and the driver prints file:line:col. `lume check` no longer blames `f` with a false `[T2002]`
+  (a comparison is a bool).
+- **Git Bash without the native driver** stops with a message instead of running the Stage-0 seed, whose `fmt`
+  rewrites what it does not know. `LUME_ALLOW_STAGE0=1` asks for the seed.
 - **The call stack names inlined functions.** A small function the compiler inlines leaves no frame, so a run-time
   error inside it named only its caller. The caller's line now says so:
   `at middle (file.src:2) [inlined here: inner]`.
