@@ -49,6 +49,14 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     on the pk_* / pj_* field code of lcrypto_tls, AES-256-CBC with the inverse cipher written here), Linux hidraw
     and Windows hid.dll / setupapi. 34/0 on both; vectors: RFC 8949 A, FIPS 197 C.3, SP 800-38A F.2.5.
     A name starting with `ct_` makes its parameters secrets (C0009): the helpers are `fk_*`.
+  - REAL REGISTRATION DONE ON THIS PC (21:20; the owner allowed Developer Mode, turned on through an elevated
+    `reg add ... AppModelUnlock AllowDevelopmentWithoutDevLicense`): `wps.exe install` registered the package and
+    `WebAuthNPluginAddAuthenticator` answered hr 0, state `disabled` until the user turns it on in Settings. The
+    operation key Windows returns is its ECC public blob `ECS3` = ECDSA P-384 (104 bytes):
+    `webauthn_plugin_verify(key, request, signature)` checks it through bcrypt.dll (raw r|s or DER, SHA-256 of the
+    request; tested with keys Windows itself generates). So the Dell's 0x80090029 was the RDP session or build
+    26300, not the manifest. STILL OPEN: a real request (the user must enable the authenticator and pick it in a
+    dialog): the request offsets, the hash the signature covers, the CTAP command byte.
   - MEASURED, NOT SOLVED: `WebAuthNPluginAddAuthenticator` answers 0x80073D54 without package identity (this PC)
     and 0x80090029 NTE_NOT_SUPPORTED with identity on the Dell G3 (build 26300, an RDP session, loose registration
     in Developer Mode). Which of the three is the cause is unknown: it needs a packaged run in a CONSOLE session on

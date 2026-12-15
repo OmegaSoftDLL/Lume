@@ -33,6 +33,10 @@
 ##   webauthn_plugin_state(clsid) -> "enabled" | "disabled" | "absent" | "unsupported"
 ##   webauthn_plugin_op_public_key(clsid) -> byte string ("" when the class is not registered)
 ##   webauthn_plugin_remove(clsid) -> {ok, err, hr}
+##   webauthn_plugin_verify(op_public_key, request, signature) -> 1/0
+##       Windows signs every request with the operation key it gave at registration (an ECDSA key, P-384 on the
+##       machines measured; the key is Windows' ECC public blob). 1 when the signature (raw r|s or DER) over
+##       SHA-256 of the request is that key's. Checked by Windows' own bcrypt.dll.
 ##   webauthn_plugin_add_credential(clsid, cred_id, rp_id, rp_name, user_id, user_name, display_name) -> {ok, err, hr}
 ##       tells Windows a credential the authenticator holds, so it is offered when a site names no credential
 ##   webauthn_plugin_remove_all_credentials(clsid) -> {ok, err, hr}
@@ -47,6 +51,7 @@
 ## clsid is the class id as text, "4C544955-4556-4A43-4C55-4D4550524232" (braces allowed). Binary values are byte
 ## strings. Everything answers ok 0 / "unsupported" outside Windows.
 use winsys
+use lcrypto_tls
 
 fn wp_dll() = "webauthn.dll"
 fn wp_hexd() = "0123456789abcdef"
@@ -144,6 +149,40 @@ fn webauthn_plugin_add_credential(clsid, cred_id, rp_id, rp_name, user_id, user_
         let ga = buf_addr(g) in
         let dd = buf_addr(d) in
         wp_res(ws_call(wp_dll(), "WebAuthNPluginAuthenticatorAddCredentials", ws_l3(ga, 1, dd)))
+
+## --- the operation signature ------------------------------------------------------------------------------------------
+## the blob: magic ECS1 / ECS3 / ECS5 (P-256 / P-384 / P-521), the coordinate size, then x and y
+fn wp_alg_of(key) = if count(key) < 8 or slice(key, 0, 3) != "ECS" then "" else let c = at(key, 3) in let n = ord(at(key, 4)) in if c == "1" and n == 32 then "ECDSA_P256" else if c == "3" and n == 48 then "ECDSA_P384" else if c == "5" and n == 66 then "ECDSA_P521" else ""
+## a DER ECDSA signature as r | s of n bytes each ("" when it is not one)
+fn wp_der_len(s, i) = if i >= count(s) then {ok: 0, n: 0, next: 0} else let b = ord(at(s, i)) in if b < 128 then {ok: 1, n: b, next: i + 1} else if b == 129 and i + 1 < count(s) then {ok: 1, n: ord(at(s, i + 1)), next: i + 2} else {ok: 0, n: 0, next: 0}
+fn wp_der_fix(v, n) = if count(v) > n then (if ord(at(v, 0)) == 0 then wp_der_fix(slice(v, 1, count(v)), n) else "") else if count(v) < n then wp_der_fix(chr(0) + v, n) else v
+fn wp_der_int(s, i, n) = if i >= count(s) or ord(at(s, i)) != 2 then {ok: 0, v: "", next: 0} else let l = wp_der_len(s, i + 1) in if l.ok == 0 or l.n == 0 or l.next + l.n > count(s) then {ok: 0, v: "", next: 0} else let v = wp_der_fix(slice(s, l.next, l.next + l.n), n) in if v == "" then {ok: 0, v: "", next: 0} else {ok: 1, v: v, next: l.next + l.n}
+fn wp_der_rs(sig, n) = if count(sig) < 8 or ord(at(sig, 0)) != 48 then "" else let l = wp_der_len(sig, 1) in if l.ok == 0 or l.next + l.n != count(sig) then "" else let r = wp_der_int(sig, l.next, n) in if r.ok == 0 then "" else let t = wp_der_int(sig, r.next, n) in if t.ok == 0 or t.next != count(sig) then "" else r.v + t.v
+fn wp_verify_hash(key, hash, sig) = let alg = wp_alg_of(key) in if ws_win() == false or alg == "" then 0 else
+    let n = ord(at(key, 4)) in
+    let rs = (if count(sig) == 2 * n then sig else wp_der_rs(sig, n)) in
+    if rs == "" or count(key) != 8 + 2 * n then 0 else
+        let an = ws_wstr(alg) in
+        let bn = ws_wstr("ECCPUBLICBLOB") in
+        let ha = buf_new(8) in
+        let hk = buf_new(8) in
+        let kb = buf_from_str(key) in
+        let hb = buf_from_str(hash) in
+        let sb = buf_from_str(rs) in
+        let ana = buf_addr(an) in
+        let bna = buf_addr(bn) in
+        let haa = buf_addr(ha) in
+        let hka = buf_addr(hk) in
+        let kba = buf_addr(kb) in
+        let hba = buf_addr(hb) in
+        let sba = buf_addr(sb) in
+        if ws_call("bcrypt.dll", "BCryptOpenAlgorithmProvider", ws_l4(haa, ana, 0, 0)) != 0 then 0 else
+            let i = ws_call("bcrypt.dll", "BCryptImportKeyPair", ws_l7(buf_get_u64le(ha, 0), 0, bna, hka, kba, count(key), 0)) in
+            let v = (if i != 0 then 1 else ws_call("bcrypt.dll", "BCryptVerifySignature", ws_l7(buf_get_u64le(hk, 0), 0, hba, count(hash), sba, count(rs), 0))) in
+            let d = (if i != 0 then 0 else ws_call("bcrypt.dll", "BCryptDestroyKey", ws_l1(buf_get_u64le(hk, 0)))) in
+            let c = ws_call("bcrypt.dll", "BCryptCloseAlgorithmProvider", ws_l2(buf_get_u64le(ha, 0), 0)) in
+            if i == 0 and v == 0 then 1 else 0
+fn webauthn_plugin_verify(op_public_key, request, signature) = wp_verify_hash(op_public_key, lcs_sha256(request), signature)
 
 ## --- the package ----------------------------------------------------------------------------------------------------
 fn wp_xml_ok(s, i) = if count(s) == 0 then 0 else if i >= count(s) then 1 else let c = at(s, i) in if c == "<" or c == ">" or c == "&" or c == chr(34) or ord(c) < 32 then 0 else wp_xml_ok(s, i + 1)
@@ -295,6 +334,31 @@ fn test_without_package_identity() = if webauthn_plugin_supported() == 0 then we
 fn wp_t_m(clsid, name) = {name: name, publisher: "CN=Lume Test", version: "1.0.0.0", display: "Lume plugin", app_exe: "app.exe", alias: "lume-passkeys.exe", plugin_exe: "plugin.exe", clsid: clsid, logo: "logo.png"}
 fn wp_t_has(s, part, i) = if i + count(part) > count(s) then false else if slice(s, i, i + count(part)) == part then true else wp_t_has(s, part, i + 1)
 fn test_manifest_text() = let x = webauthn_plugin_manifest(wp_t_m("{{D26BCF6F-B54C-43FF-9F06-D5BF148625F7}}", "Lume.Plugin")) in wp_t_has(x, "<Identity Name=" + chr(34) + "Lume.Plugin" + chr(34) + " Publisher=" + chr(34) + "CN=Lume Test" + chr(34), 0) and wp_t_has(x, "<com:Class Id=" + chr(34) + "D26BCF6F-B54C-43FF-9F06-D5BF148625F7" + chr(34), 0) and wp_t_has(x, "<com:ExeServer Executable=" + chr(34) + "plugin.exe" + chr(34), 0) and wp_t_has(x, "<desktop:ExecutionAlias Alias=" + chr(34) + "lume-passkeys.exe" + chr(34), 0) and wp_t_has(x, "<Application Id=" + chr(34) + "App" + chr(34) + " Executable=" + chr(34) + "app.exe" + chr(34), 0) and wp_t_has(x, "runFullTrust", 0) and webauthn_plugin_manifest(wp_t_m("nope", "Lume.Plugin")) == "" and webauthn_plugin_manifest(wp_t_m(wp_t_clsid(), "a<b")) == "" and webauthn_plugin_manifest(wp_t_m(wp_t_clsid(), "")) == ""
+## a key pair made by Windows signs; the function must accept its signature (raw and DER) and refuse a changed byte
+fn wp_t_keypair(alg, bits) =
+    let an = ws_wstr(alg) in
+    let bn = ws_wstr("ECCPUBLICBLOB") in
+    let ha = buf_new(8) in
+    let hk = buf_new(8) in
+    let out = buf_new(256) in
+    let got = buf_new(8) in
+    let ana = buf_addr(an) in
+    let bna = buf_addr(bn) in
+    let haa = buf_addr(ha) in
+    let hka = buf_addr(hk) in
+    let oa = buf_addr(out) in
+    let ga = buf_addr(got) in
+    let a = ws_call("bcrypt.dll", "BCryptOpenAlgorithmProvider", ws_l4(haa, ana, 0, 0)) in
+    let g = ws_call("bcrypt.dll", "BCryptGenerateKeyPair", ws_l4(buf_get_u64le(ha, 0), hka, bits, 0)) in
+    let f = ws_call("bcrypt.dll", "BCryptFinalizeKeyPair", ws_l2(buf_get_u64le(hk, 0), 0)) in
+    let e = ws_call("bcrypt.dll", "BCryptExportKey", ws_l7(buf_get_u64le(hk, 0), 0, bna, oa, 256, ga, 0)) in
+    {ok: if a == 0 and g == 0 and f == 0 and e == 0 then 1 else 0, key: buf_get_u64le(hk, 0), public: buf_to_str(out, 0, buf_get(got, 0) + 256 * buf_get(got, 1))}
+fn wp_t_sign(hkey, hash) = let hb = buf_from_str(hash) in let out = buf_new(256) in let got = buf_new(8) in let hba = buf_addr(hb) in let oa = buf_addr(out) in let ga = buf_addr(got) in if ws_call("bcrypt.dll", "BCryptSignHash", ws_l8(hkey, 0, hba, count(hash), oa, 256, ga, 0)) != 0 then "" else buf_to_str(out, 0, buf_get(got, 0))
+fn wp_t_dint(v) = let w = (if ord(at(v, 0)) >= 128 then chr(0) + v else v) in chr(2) + chr(count(w)) + w
+fn wp_t_der(rs) = let n = count(rs) / 2 in let body = wp_t_dint(slice(rs, 0, n)) + wp_t_dint(slice(rs, n, 2 * n)) in chr(48) + (if count(body) < 128 then chr(count(body)) else chr(129) + chr(count(body))) + body
+fn wp_t_flip(s, i) = slice(s, 0, i) + chr((ord(at(s, i)) + 1) % 256) + slice(s, i + 1, count(s))
+fn wp_t_verify_alg(alg, bits) = let k = wp_t_keypair(alg, bits) in let msg = "a request Windows signed" in let sig = wp_t_sign(k.key, lcs_sha256(msg)) in k.ok == 1 and count(sig) == 2 * ord(at(k.public, 4)) and webauthn_plugin_verify(k.public, msg, sig) == 1 and webauthn_plugin_verify(k.public, msg, wp_t_der(sig)) == 1 and webauthn_plugin_verify(k.public, msg + "x", sig) == 0 and webauthn_plugin_verify(k.public, msg, wp_t_flip(sig, 5)) == 0 and webauthn_plugin_verify(wp_t_flip(k.public, 20), msg, sig) == 0 and webauthn_plugin_verify(k.public, msg, slice(sig, 0, count(sig) - 1)) == 0
+fn test_verify_operation_signature() = if ws_win() == false then webauthn_plugin_verify("ECS3" + chr(48), "m", "s") == 0 else wp_t_verify_alg("ECDSA_P384", 384) and wp_t_verify_alg("ECDSA_P256", 256) and webauthn_plugin_verify("", "m", "s") == 0 and webauthn_plugin_verify("ECS9" + chr(48) + "xxx", "m", "s") == 0
 ## the methods called directly, as Windows calls them inside the plugin's own process
 fn wp_t_obj() = wp_object(wp_alloc(8), wp_cstr_new("lume-wap-no-such-pipe"), wp_iid_plugin())
 fn wp_t_qi(o, iid) = let pp = buf_set_u64le(buf_new(8), 0, 7) in let ia = buf_addr(iid) in let pa = buf_addr(pp) in let hr = lume_wap_qi(o, ia, pa) in {hr: hr, p: ws_u64(pp, 0)}
