@@ -8,6 +8,10 @@
 ##                                                the grpc-status (0 OK); data the first message of the answer, messages
 ##                                                all of them. USE THE conn OF THE ANSWER for the next call
 ##   grpc_call_many(conn, path, messages, metadata, ms)      the same sending a list of messages
+##   grpc_call_gzip(conn, path, message, metadata, ms) / grpc_call_many_gzip(...)   the same with every request message
+##                                                compressed (`grpc-encoding: gzip`). Every call accepts compressed
+##                                                answers (gzip, deflate) and opens them; one message never opens to
+##                                                more than grpc_max_message() bytes (64 MiB)
 ##   grpc_close(conn)
 ## HTTP/2 (RFC 9113; HPACK RFC 7541 with the Huffman code; flow control both ways; one request at a time per connection):
 ##   http2_open(url, ms) -> {ok, err, conn}
@@ -19,6 +23,7 @@
 ##   pb_decode(bytes) -> {ok, fields}             each field {num, wire, n, s}
 ##   pb_get_int(fields, num, default)  pb_get_bytes(fields, num)  pb_get_all(fields, num)  pb_unzigzag(n)
 use tls
+use deflate
 
 ## --- bytes ------------------------------------------------------------------------------------------------------------
 fn h2_b(v) = pki_byte(v)
@@ -489,16 +494,40 @@ fn grpc_close(conn) = http2_close(conn)
 fn grpc_frames(msgs, acc) = match msgs
     Nil        => acc
     Cons(m, t) => grpc_frames(t, acc + h2_b(0) + h2_u32(count(m)) + m)
-## the messages of an answer: {ok, err, msgs}; a compressed one is refused (this client asks for none)
-fn grpc_split(d, i, acc) =
+fn grpc_frames_gzip(msgs, acc) = match msgs
+    Nil        => acc
+    Cons(m, t) => let z = gzip_str(m) in grpc_frames_gzip(t, acc + h2_b(1) + h2_u32(count(z)) + z)
+## the largest size one compressed message of an answer may open to
+fn grpc_max_message() = 67108864
+## a compressed message of the answer: `gzip` is RFC 1952, `deflate` is the zlib stream of RFC 1950
+fn grpc_unpack(enc, m) =
+    let b = buf_from_str(m) in
+    let r = (if enc == "gzip" then gunzip_max(b, buf_len(b), grpc_max_message()) else zlib_decompress_max(b, buf_len(b), grpc_max_message())) in
+    if r.ok == 0 then
+        {ok: 0, err: "a compressed message of the answer does not open: " + r.err, s: ""}
+    else
+        {ok: 1, err: "", s: buf_to_str(r.buf, 0, r.n)}
+## the messages of an answer: {ok, err, msgs}; enc is the answer's grpc-encoding ("" when it names none)
+fn grpc_split(d, i, acc) = grpc_split_enc(d, i, acc, "")
+fn grpc_split_enc(d, i, acc, enc) =
     if i >= count(d) then
         {ok: 1, err: "", msgs: h2_rev(acc, Nil)}
     else if i + 5 > count(d) or i + 5 + h2_g32(d, i + 1) > count(d) then
         {ok: 0, err: "a message of the answer is cut short", msgs: Nil}
-    else if ord_at(d, i) != 0 then
-        {ok: 0, err: "the server compressed a message (this client asks for none)", msgs: Nil}
+    else if ord_at(d, i) == 0 then
+        grpc_split_enc(d, i + 5 + h2_g32(d, i + 1), Cons(slice(d, i + 5, i + 5 + h2_g32(d, i + 1)), acc), enc)
+    else if ord_at(d, i) != 1 then
+        {ok: 0, err: "a message of the answer has the unknown flag " + str(ord_at(d, i)), msgs: Nil}
+    else if enc == "" or enc == "identity" then
+        {ok: 0, err: "the server compressed a message and named no grpc-encoding", msgs: Nil}
+    else if enc != "gzip" and enc != "deflate" then
+        {ok: 0, err: "the server compressed a message with " + enc + " (this client reads gzip and deflate)", msgs: Nil}
     else
-        grpc_split(d, i + 5 + h2_g32(d, i + 1), Cons(slice(d, i + 5, i + 5 + h2_g32(d, i + 1)), acc))
+        let u = grpc_unpack(enc, slice(d, i + 5, i + 5 + h2_g32(d, i + 1))) in
+        if u.ok == 0 then
+            {ok: 0, err: u.err, msgs: Nil}
+        else
+            grpc_split_enc(d, i + 5 + h2_g32(d, i + 1), Cons(u.s, acc), enc)
 fn grpc_hex(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 65 and c <= 70 then c - 55 else if c >= 97 and c <= 102 then c - 87 else 0 - 1
 fn grpc_unpct(s, i, acc) = if i >= count(s) then acc else if ord_at(s, i) == 37 and i + 2 < count(s) and grpc_hex(ord_at(s, i + 1)) >= 0 and grpc_hex(ord_at(s, i + 2)) >= 0 then grpc_unpct(s, i + 3, acc + h2_b(grpc_hex(ord_at(s, i + 1)) * 16 + grpc_hex(ord_at(s, i + 2)))) else grpc_unpct(s, i + 1, acc + slice(s, i, i + 1))
 fn grpc_first(xs) = match xs
@@ -507,12 +536,15 @@ fn grpc_first(xs) = match xs
 fn grpc_result(ok, err, a, status, message, msgs) = {ok: ok, err: err, conn: a.conn, status: status, message: message, data: grpc_first(msgs), messages: msgs, headers: a.headers, trailers: a.trailers}
 fn grpc_either(a, name) = if h2_header(a.trailers, name) != "" then h2_header(a.trailers, name) else h2_header(a.headers, name)
 ## path is "/package.Service/Method"; messages are the bytes of each request message; metadata is a list of {k, v}
-fn grpc_call_many(conn, path, messages, metadata, ms) =
-    let hs = Cons({k: "content-type", v: "application/grpc"}, Cons({k: "te", v: "trailers"}, Cons({k: "grpc-timeout", v: str(if ms < 1 then 1 else ms) + "m"}, metadata))) in
-    let a = http2_request(conn, "POST", path, hs, grpc_frames(messages, ""), ms) in
+fn grpc_call_many(conn, path, messages, metadata, ms) = grpc_send(conn, path, messages, metadata, ms, 0)
+fn grpc_call_many_gzip(conn, path, messages, metadata, ms) = grpc_send(conn, path, messages, metadata, ms, 1)
+fn grpc_send(conn, path, messages, metadata, ms, gz) =
+    let h0 = Cons({k: "grpc-accept-encoding", v: "identity,gzip,deflate"}, metadata) in
+    let hs = Cons({k: "content-type", v: "application/grpc"}, Cons({k: "te", v: "trailers"}, Cons({k: "grpc-timeout", v: str(if ms < 1 then 1 else ms) + "m"}, if gz == 1 then Cons({k: "grpc-encoding", v: "gzip"}, h0) else h0))) in
+    let a = http2_request(conn, "POST", path, hs, (if gz == 1 then grpc_frames_gzip(messages, "") else grpc_frames(messages, "")), ms) in
     let st = grpc_either(a, "grpc-status") in
     let gm = grpc_unpct(grpc_either(a, "grpc-message"), 0, "") in
-    let sp = grpc_split(a.data, 0, Nil) in
+    let sp = grpc_split_enc(a.data, 0, Nil, h2_header(a.headers, "grpc-encoding")) in
     if a.ok != 1 then
         grpc_result(0, a.err, a, 2, "", Nil)
     else if a.status != 200 then
@@ -528,3 +560,4 @@ fn grpc_call_many(conn, path, messages, metadata, ms) =
     else
         grpc_result(1, "", a, 0, gm, sp.msgs)
 fn grpc_call(conn, path, message, metadata, ms) = grpc_call_many(conn, path, Cons(message, Nil), metadata, ms)
+fn grpc_call_gzip(conn, path, message, metadata, ms) = grpc_call_many_gzip(conn, path, Cons(message, Nil), metadata, ms)

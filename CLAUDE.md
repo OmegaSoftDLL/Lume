@@ -56,6 +56,22 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     floor was already 8 MiB, under the 15 MB target. Measured: peak 8.7 MB -> 392 KB with 64K (1500 collections
     instead of 14, 68 -> 147 ms). `scripts/gc_headroom_selftest.src` (an output named `.exe` is a WINDOWS program
     on every system: the self-test names it by system; os_run_capture answers the wait status on Linux).
+  - FOUND BROKEN, NOT FIXED YET (`lume cli-parity`, 8 smoke runs left): `lume tv`, `lume tv-rt`, `lume mcdc --exec`,
+    `lume safety-envelope` with ltv, `tv-rt-gate` and `smt-cert-gate` FAIL CLOSED on every program since 313f5754
+    (2026-11-21, the integer helpers became Lume: rt/rt_text.src mkint / addv / rt_addt / rt_subi / rt_muli /
+    rt_divi / cmpv / eqv, traps in rt_fail.src). ltv_rt.src still models the old hand asm: it rejects 15 of 18
+    helpers (trap stubs are now `__rt_die3(0, 0, 0, 0, msg)` calls; frames with %rbp; calls into rt_int / rt_addt /
+    rt_eqp; overflow found by sign xor and, for the product, by `s / y != x` instead of the OF flag). None of
+    these gates is in run.sh, which is why the 438 battery never saw it. The fix is a real extension of the
+    symbolic model (calls between runtime routines, frames, range splits, the xor / divide overflow idioms), not
+    a relaxation. cli-parity itself went 38 -> 8 (table rows, help, manual prose, R0206 / R0207 probes).
+  - 16, gRPC compressed messages: `grpc_call_gzip` / `grpc_call_many_gzip` send every request message in gzip
+    (`grpc-encoding: gzip`); every call sends `grpc-accept-encoding: identity,gzip,deflate` and opens compressed
+    answers (`grpc_split_enc`, deflate.src `gunzip_max` / `zlib_decompress_max`, 64 MiB per message =
+    `grpc_max_message()`). A message that does not open (no encoding named, an unknown one, broken bytes, past the
+    limit) is status 13 of that call and the connection goes on. grpc_ok.src against Node (gzip, deflate, mixed,
+    the four refusals, an 80 MiB bomb). grpcb.in has no gzip installed (answers status 12): the public test
+    accepts that.
   - 18, a function named like a builtin (`fn read`, `fn flush`, `fn count`): done in lmod, not in the compiler. A
     name of the builtins table with a runtime label is a shared name with one owner (`ns_groups`), always written
     `name__module` (`ns_target`, the entry too); a module that is not the owner gets it only through a DIRECT `use`
@@ -268,7 +284,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   SNI). Tests `grpc_ok.src`: RFC 7541 Appendix C, the protobuf specification's bytes, Node's `http2` server (h2c and
   TLS, 1.5 MiB each way, 20000-byte metadata) and, with LUME_TEST_NET=1, www.google.com (HTTP/2) and grpcb.in (a real
   gRPC service). Linux and Windows: 194/0. The test root/key inside grpc_ok.src are throwaway (nothing trusts them).
-  NOT there: compressed messages, bidirectional streaming (interleaved send/receive), a gRPC server.
+  NOT there: bidirectional streaming (interleaved send/receive), a gRPC server.
 
 ## State on 2026-12-12 (newest first)
 

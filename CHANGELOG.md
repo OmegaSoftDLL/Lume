@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **gRPC compressed messages** (`use std/grpc`). `grpc_call_gzip` / `grpc_call_many_gzip` send every request message
+  in gzip; every call now accepts answers compressed with `gzip` or `deflate` and opens them, one message never past
+  `grpc_max_message()` (64 MiB). A message that cannot be opened is status 13 of that call; the connection goes on.
 - **A capitalized binder is a compile error.** A capitalized name is a constructor, so `fn f(Total)`, `fn(Acc, v) => ...`,
   `let Sum = ...` and `let (Left, right) = ...` were patterns or constructors, not variables: the program compiled and
   stopped at run time with "no match arm accepts this value". They are now refused where they are written (`[P0002]`,
