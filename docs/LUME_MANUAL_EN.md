@@ -429,7 +429,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (seconds since boot),
             `cpu_times()` -> `{user, system, idle, total}` ms since boot over all CPUs (sample twice for a ratio),
             `process_names()` -> a list of `{pid, name}`; `fs_size(path)` -> bytes (0 if missing),
-            `fs_is_dir(path)` -> 1 / 0 (a `/tmp` or `/c/...` path is accepted on Windows). All of it on Linux,
+            `fs_is_dir(path)` -> 1 / 0 (a `/tmp` or `/c/...` path is accepted on Windows), `fs_mtime_ns(path)` ->
+            when it was last written, in nanoseconds since 1970 UTC (0 if missing). All of it on Linux,
             Windows and macOS (there: sysctl, and a Mach message to the host port for the CPU counters)
 - Apple system (`use cocoa`; macOS, a program built with `--link objc` or `[ffi] libs = ["objc"]`; elsewhere every
             answer is "absent"): `cocoa_open()` -> `{ok, err, ms, gc, sr, st, fp}`, `cocoa_class(c, name)`, `cocoa_sel(c, name)`,
@@ -1150,6 +1151,9 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   [W0006] (warning, check and build)     `}}` in a text with no open `{` before it writes ONE `}`: write `}` for
                                          one brace and `}}}}` for two (`"]}}"` ends ONE JSON object). The files of
                                          the standard library are not scanned; LUME_W0006=off silences it.
+  lume check <src.src> --watch           Run the command, then again whenever the file or a module it imports is
+                                         written (also: test, build, prove, certify, verify). The list of
+                                         files is made again before every run; Ctrl+C ends it.
   lume check --changed [<file|dir>...] [--json]  Check every source whose bundle is not the one that last passed
                                          (the files named and the .src / .lume files under the directories; the
                                          current directory by default; names starting with a dot, build,
@@ -1586,18 +1590,18 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume targets|--targets [--json]
   lume exports <source.src>
   lume explain <name>
-  lume build [--json] [--timings] [--report] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
+  lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
   lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]
-  lume test [--json] [--timings] [--changed] [--filter <value>] [--jobs <value>] <source.src>...
-  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] <source.src>
+  lume test [--json] [--timings] [--changed] [--watch] [--filter <value>] [--jobs <value>] <source.src>...
+  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>
   lume compile [--json] [--run] <source.src>
   lume fmt [--check] [--stdout] <source.src>...
   lume doc [--json] <source.src>
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]
-  lume prove [--json] [--diff] [--share] [--compositional] <source.src> [new.src]
-  lume certify [--json] <source.src>
-  lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] <source.src>...
+  lume prove [--json] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]
+  lume certify [--json] [--watch] <source.src>
+  lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--watch] <source.src>...
   lume verify-cert [--json] [--check-source] [source.src] <certificate.json>
   lume verify-binary [--rebuild] [--rebuild] <binary>
   lume run-verified <binary> [args]

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`--watch`** on `lume check`, `test`, `build`, `prove`, `certify` and `verify`: the command runs, then again
+  whenever the file or a module it imports is written. The files are the bundle's own module search, made again
+  before every run (a new `use` is followed); when the imports do not resolve, every source under the current
+  directory and the file's. `scripts/watch_selftest.src`.
+- **`fs_mtime_ns(path)`** (`use std/sysinfo`): when a file was last written, nanoseconds since 1970 UTC, on Linux,
+  Windows and macOS.
+
+### Fixed
+- The driver wrote its messages by opening `/dev/stderr` / `/dev/stdout`, which cut a redirected file back to
+  nothing at every message (`lume check f.src 2> log` kept only the last one). It writes to the descriptors now.
+
 ### Changed
 - **`lume check` stops before code generation.** To answer "OK" the check compiled the whole program to assembly,
   printed its AST and its expansion as text and evaluated it. It now runs the compiler's checks and the analyses

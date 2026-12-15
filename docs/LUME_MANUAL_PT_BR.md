@@ -411,7 +411,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   boot), `cpu_times()` -> `{user, system, idle, total}` em ms desde o boot somando todas as CPUs
                   (amostre duas vezes para uma taxa), `process_names()` -> lista de `{pid, name}`;
                   `fs_size(caminho)` -> bytes (0 se ausente),
-                  `fs_is_dir(caminho)` -> 1 / 0 (no Windows aceita um caminho `/tmp` ou `/c/...`). Tudo isso no
+                  `fs_is_dir(caminho)` -> 1 / 0 (no Windows aceita um caminho `/tmp` ou `/c/...`),
+                  `fs_mtime_ns(caminho)` -> quando foi gravado por ultimo, em nanossegundos desde 1970 UTC
+                  (0 se ausente). Tudo isso no
                   Linux, no Windows e no macOS (la: sysctl, e uma mensagem Mach a porta do host para a CPU)
 - Sistema Apple (`use cocoa`; macOS, programa construido com `--link objc` ou `[ffi] libs = ["objc"]`; nos outros
                   sistemas tudo responde "ausente"): `cocoa_open()`, `cocoa_class(c, nome)`, `cocoa_sel(c, nome)`,
@@ -1124,6 +1126,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   [W0006] (aviso, no check e no build)   `}}` num texto sem `{` aberto antes escreve UMA `}`: escreva `}` para
                                          uma chave e `}}}}` para duas (`"]}}"` fecha UM objeto JSON). Os arquivos
                                          da biblioteca padrao nao sao varridos; LUME_W0006=off silencia.
+  lume check <src.src> --watch           Roda o comando e de novo sempre que o arquivo ou um modulo que ele
+                                         importa e gravado (tambem: test, build, prove, certify, verify). A
+                                         lista de arquivos e refeita antes de cada rodada; Ctrl+C encerra.
   lume check --changed [<arquivo|pasta>...] [--json]  Checa toda fonte cujo bundle nao e o que passou por ultimo
                                          (os arquivos citados e os .src / .lume das pastas; a pasta atual por
                                          padrao; nomes iniciados por ponto, build, lume_modules e node_modules
@@ -1548,18 +1553,18 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume targets|--targets [--json]
   lume exports <source.src>
   lume explain <name>
-  lume build [--json] [--timings] [--report] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
+  lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
   lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]
-  lume test [--json] [--timings] [--changed] [--filter <value>] [--jobs <value>] <source.src>...
-  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] <source.src>
+  lume test [--json] [--timings] [--changed] [--watch] [--filter <value>] [--jobs <value>] <source.src>...
+  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>
   lume compile [--json] [--run] <source.src>
   lume fmt [--check] [--stdout] <source.src>...
   lume doc [--json] <source.src>
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]
-  lume prove [--json] [--diff] [--share] [--compositional] <source.src> [new.src]
-  lume certify [--json] <source.src>
-  lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] <source.src>...
+  lume prove [--json] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]
+  lume certify [--json] [--watch] <source.src>
+  lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--watch] <source.src>...
   lume verify-cert [--json] [--check-source] [source.src] <certificate.json>
   lume verify-binary [--rebuild] [--rebuild] <binary>
   lume run-verified <binary> [args]
