@@ -1,0 +1,290 @@
+# bench_vs.src -- the same seven kernels in Lume, C, Rust and Go, timed on this machine.
+#   Usage:  lume run scripts/bench_vs.src
+#           LUME_BENCH_LANGS="c rust"   the other languages to run (default: c rust go; one that is not installed
+#                                       is reported and left out)
+#           LUME_BENCH_SCALE=small      small sizes: a check that every language computes the same results
+#   Each program takes the sizes at run time, runs every kernel three times and keeps the best time; the clock is
+#   read inside the program, so compiling and starting are not counted. C is built with -O2, Rust with
+#   opt-level=3, Go as `go run` builds it. The other languages run through the chameleon (`use lchameleon`), under
+#   its rule for runtimes. The results must agree: a kernel whose result differs from Lume's fails the run.
+#
+#   fib        calls: fib(35) by plain recursion
+#   sieve      a byte buffer written and read in a loop: the primes up to 5,000,000
+#   collatz    integer arithmetic: the longest Collatz chain below 300,000
+#   list       allocation: a linked list of 1,000,000 cells built and summed, five times
+#   strings    200,000 numbers written into one text (Lume: the text builder of `use text`)
+#   checksum   8 MB filled and folded with multiply and remainder
+#   matmul     two 120 x 120 matrices of 64-bit integers multiplied
+use lchameleon
+use text
+
+fn bk_fib(n) = if n < 2 then n else bk_fib(n - 1) + bk_fib(n - 2)
+
+fn bk_mark(b, j, step, n) = if j > n then 0 else let z = buf_set(b, j, 1) in bk_mark(b, j + step, step, n)
+fn bk_sieve_go(b, i, n, found) = if i > n then found else if buf_get(b, i) == 0 then (let z = (if i * i <= n then bk_mark(b, i * i, i, n) else 0) in bk_sieve_go(b, i + 1, n, found + 1)) else bk_sieve_go(b, i + 1, n, found)
+fn bk_sieve(n) = bk_sieve_go(buf_new(n + 1), 2, n, 0)
+
+fn bk_chain(x, steps) = if x == 1 then steps else if x % 2 == 0 then bk_chain(x / 2, steps + 1) else bk_chain(3 * x + 1, steps + 1)
+fn bk_collatz_go(i, n, best) = if i >= n then best else let s = bk_chain(i, 0) in bk_collatz_go(i + 1, n, if s > best then s else best)
+fn bk_collatz(n) = bk_collatz_go(1, n, 0)
+
+fn bk_build(i, n, acc) = if i > n then acc else bk_build(i + 1, n, Cons(i, acc))
+fn bk_sum(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => bk_sum(t, acc + h)
+fn bk_list_go(rounds, n, acc) = if rounds == 0 then acc else bk_list_go(rounds - 1, n, acc + bk_sum(bk_build(1, n, Nil), 0))
+fn bk_list(n) = bk_list_go(5, n, 0)
+
+fn bk_write(b, i, n) = if i >= n then b else bk_write(strb_add(b, str(i)), i + 1, n)
+fn bk_strings(n) = count(strb_text(bk_write(strb_new(), 0, n)))
+
+fn bk_fill(b, i, n) = if i >= n then b else let z = buf_set(b, i, (i * 7 + 3) % 256) in bk_fill(b, i + 1, n)
+fn bk_fold(b, i, n, h) = if i >= n then h else bk_fold(b, i + 1, n, (h * 31 + buf_get(b, i)) % 1000000007)
+fn bk_checksum(n) = bk_fold(bk_fill(buf_new(n), 0, n), 0, n, 7)
+
+fn bk_ma(b, k, n) = if k >= n * n then b else let z = buf_set_u64le(b, 8 * k, (k / n + k % n) % 7) in bk_ma(b, k + 1, n)
+fn bk_mb(b, k, n) = if k >= n * n then b else let z = buf_set_u64le(b, 8 * k, ((k / n) * (k % n)) % 5) in bk_mb(b, k + 1, n)
+# m = {a, b, n}: the two matrices and their side
+fn bk_dot(m, pa, pb, left, acc) = if left == 0 then acc else bk_dot(m, pa + 8, pb + 8 * m.n, left - 1, acc + buf_get_u64le(m.a, pa) * buf_get_u64le(m.b, pb))
+fn bk_row(m, i, j, acc) = if j >= m.n then acc else bk_row(m, i, j + 1, acc + bk_dot(m, 8 * i * m.n, 8 * j, m.n, 0))
+fn bk_rows(m, i, acc) = if i >= m.n then acc else bk_rows(m, i + 1, acc + bk_row(m, i, 0, 0))
+fn bk_matmul(n) = bk_rows({a: bk_ma(buf_new(8 * n * n), 0, n), b: bk_mb(buf_new(8 * n * n), 0, n), n: n}, 0, 0)
+
+fn bv_names() = ["fib", "sieve", "collatz", "list", "strings", "checksum", "matmul"]
+fn bv_sizes() = if os_getenv("LUME_BENCH_SCALE") == "small" then [25, 100000, 10000, 20000, 5000, 200000, 30] else [35, 5000000, 300000, 1000000, 200000, 8000000, 120]
+fn bv_kernel(k, n) = if k == "fib" then bk_fib(n) else if k == "sieve" then bk_sieve(n) else if k == "collatz" then bk_collatz(n) else if k == "list" then bk_list(n) else if k == "strings" then bk_strings(n) else if k == "checksum" then bk_checksum(n) else bk_matmul(n)
+fn bv_best(k, n, left, best, r) = if left == 0 then {k: k, r: r, ns: best} else let t0 = os_monotonic_ns() in let v = bv_kernel(k, n) in let d = os_monotonic_ns() - t0 in bv_best(k, n, left - 1, (if best < 0 or d < best then d else best), v)
+fn bv_lume(ks, ns) = match ks
+    Nil        => Nil
+    Cons(k, kt) => match ns
+        Nil        => Nil
+        Cons(n, nt) => Cons(bv_best(k, n, 3, 0 - 1, 0), bv_lume(kt, nt))
+
+fn bv_c() =
+    "#include <stdio.h>\n" +
+    "#include <stdlib.h>\n" +
+    "#include <stdint.h>\n" +
+    "#include <string.h>\n" +
+    "#include <time.h>\n" +
+    "static int64_t now_ns(void) {{ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec; }}\n" +
+    "static int64_t k_fib(int64_t n) {{ return n < 2 ? n : k_fib(n - 1) + k_fib(n - 2); }}\n" +
+    "static int64_t k_sieve(int64_t n) {{ unsigned char *b = calloc(n + 1, 1); int64_t c = 0; for (int64_t i = 2; i <= n; i++) if (!b[i]) {{ c++; if (i * i <= n) for (int64_t j = i * i; j <= n; j += i) b[j] = 1; }} free(b); return c; }}\n" +
+    "static int64_t k_collatz(int64_t n) {{ int64_t best = 0; for (int64_t i = 1; i < n; i++) {{ int64_t x = i, s = 0; while (x != 1) {{ x = (x % 2 == 0) ? x / 2 : 3 * x + 1; s++; }} if (s > best) best = s; }} return best; }}\n" +
+    "struct node {{ int64_t v; struct node *next; }};\n" +
+    "static int64_t k_list(int64_t n) {{ int64_t total = 0; for (int r = 0; r < 5; r++) {{ struct node *h = 0; for (int64_t i = 1; i <= n; i++) {{ struct node *p = malloc(sizeof *p); p->v = i; p->next = h; h = p; }} while (h) {{ struct node *t = h->next; total += h->v; free(h); h = t; }} }} return total; }}\n" +
+    "static int64_t k_strings(int64_t n) {{ size_t cap = 64, len = 0; char *s = malloc(cap); char tmp[32]; for (int64_t i = 0; i < n; i++) {{ int k = snprintf(tmp, sizeof tmp, \"%lld\", (long long)i); if (len + k > cap) {{ while (len + k > cap) cap *= 2; s = realloc(s, cap); }} memcpy(s + len, tmp, k); len += k; }} free(s); return (int64_t)len; }}\n" +
+    "static int64_t k_checksum(int64_t n) {{ unsigned char *b = malloc(n); for (int64_t i = 0; i < n; i++) b[i] = (unsigned char)((i * 7 + 3) % 256); int64_t h = 7; for (int64_t i = 0; i < n; i++) h = (h * 31 + b[i]) % 1000000007; free(b); return h; }}\n" +
+    "static int64_t k_matmul(int64_t n) {{ int64_t *a = malloc(8 * n * n), *b = malloc(8 * n * n); for (int64_t k = 0; k < n * n; k++) {{ a[k] = (k / n + k % n) % 7; b[k] = ((k / n) * (k % n)) % 5; }} int64_t t = 0; for (int64_t i = 0; i < n; i++) for (int64_t j = 0; j < n; j++) {{ int64_t d = 0; for (int64_t k = 0; k < n; k++) d += a[i * n + k] * b[k * n + j]; t += d; }} free(a); free(b); return t; }}\n" +
+    "static void measure(const char *name, int64_t (*f)(int64_t), int64_t n) {{ int64_t best = -1, r = 0; for (int q = 0; q < 3; q++) {{ int64_t t0 = now_ns(); r = f(n); int64_t d = now_ns() - t0; if (best < 0 || d < best) best = d; }} printf(\"%s %lld %lld\\n\", name, (long long)r, (long long)best); }}\n" +
+    "int main(void) {{ long long p[7]; for (int i = 0; i < 7; i++) if (scanf(\"%lld\", &p[i]) != 1) return 2; measure(\"fib\", k_fib, p[0]); measure(\"sieve\", k_sieve, p[1]); measure(\"collatz\", k_collatz, p[2]); measure(\"list\", k_list, p[3]); measure(\"strings\", k_strings, p[4]); measure(\"checksum\", k_checksum, p[5]); measure(\"matmul\", k_matmul, p[6]); return 0; }}\n"
+fn bv_rust() =
+    "use std::io::Read;\n" +
+    "use std::time::Instant;\n" +
+    "fn k_fib(n: i64) -> i64 {{ if n < 2 {{ n }} else {{ k_fib(n - 1) + k_fib(n - 2) }} }}\n" +
+    "fn k_sieve(m: i64) -> i64 {{ let n = m as usize; let mut b = vec![0u8; n + 1]; let mut c = 0i64; let mut i = 2; while i <= n {{ if b[i] == 0 {{ c += 1; if i * i <= n {{ let mut j = i * i; while j <= n {{ b[j] = 1; j += i; }} }} }} i += 1; }} c }}\n" +
+    "fn k_collatz(n: i64) -> i64 {{ let mut best = 0; for i in 1..n {{ let mut x = i; let mut s = 0; while x != 1 {{ x = if x % 2 == 0 {{ x / 2 }} else {{ 3 * x + 1 }}; s += 1; }} if s > best {{ best = s; }} }} best }}\n" +
+    "struct Node {{ v: i64, next: Option<Box<Node>> }}\n" +
+    "fn k_list(n: i64) -> i64 {{ let mut total = 0i64; for _ in 0..5 {{ let mut h: Option<Box<Node>> = None; for i in 1..=n {{ h = Some(Box::new(Node {{ v: i, next: h }})); }} while let Some(node) = h {{ total += node.v; h = node.next; }} }} total }}\n" +
+    "fn k_strings(n: i64) -> i64 {{ let mut s = String::new(); for i in 0..n {{ s.push_str(&i.to_string()); }} s.len() as i64 }}\n" +
+    "fn k_checksum(m: i64) -> i64 {{ let n = m as usize; let mut b = vec![0u8; n]; for i in 0..n {{ b[i] = ((i * 7 + 3) % 256) as u8; }} let mut h: i64 = 7; for i in 0..n {{ h = (h * 31 + b[i] as i64) % 1000000007; }} h }}\n" +
+    "fn k_matmul(m: i64) -> i64 {{ let n = m as usize; let mut a = vec![0i64; n * n]; let mut b = vec![0i64; n * n]; for k in 0..n * n {{ a[k] = ((k / n + k % n) % 7) as i64; b[k] = (((k / n) * (k % n)) % 5) as i64; }} let mut t = 0i64; for i in 0..n {{ for j in 0..n {{ let mut d = 0i64; for k in 0..n {{ d += a[i * n + k] * b[k * n + j]; }} t += d; }} }} t }}\n" +
+    "fn measure(name: &str, f: fn(i64) -> i64, n: i64) {{ let mut best = u128::MAX; let mut r = 0; for _ in 0..3 {{ let t0 = Instant::now(); r = std::hint::black_box(f(std::hint::black_box(n))); let d = t0.elapsed().as_nanos(); if d < best {{ best = d; }} }} println!(\"{{}} {{}} {{}}\", name, r, best); }}\n" +
+    "fn main() {{ let mut s = String::new(); std::io::stdin().read_to_string(&mut s).unwrap(); let p: Vec<i64> = s.split_whitespace().map(|x| x.parse().unwrap()).collect(); measure(\"fib\", k_fib, p[0]); measure(\"sieve\", k_sieve, p[1]); measure(\"collatz\", k_collatz, p[2]); measure(\"list\", k_list, p[3]); measure(\"strings\", k_strings, p[4]); measure(\"checksum\", k_checksum, p[5]); measure(\"matmul\", k_matmul, p[6]); }}\n"
+fn bv_go() =
+    "package main\n" +
+    "\n" +
+    "import (\n" +
+    "\t\"fmt\"\n" +
+    "\t\"strconv\"\n" +
+    "\t\"strings\"\n" +
+    "\t\"time\"\n" +
+    ")\n" +
+    "\n" +
+    "type node struct {{\n" +
+    "\tv    int64\n" +
+    "\tnext *node\n" +
+    "}\n" +
+    "\n" +
+    "func kFib(n int64) int64 {{\n" +
+    "\tif n < 2 {{\n" +
+    "\t\treturn n\n" +
+    "\t}\n" +
+    "\treturn kFib(n-1) + kFib(n-2)\n" +
+    "}\n" +
+    "func kSieve(n int64) int64 {{\n" +
+    "\tb := make([]byte, n+1)\n" +
+    "\tvar c int64\n" +
+    "\tfor i := int64(2); i <= n; i++ {{\n" +
+    "\t\tif b[i] == 0 {{\n" +
+    "\t\t\tc++\n" +
+    "\t\t\tif i*i <= n {{\n" +
+    "\t\t\t\tfor j := i * i; j <= n; j += i {{\n" +
+    "\t\t\t\t\tb[j] = 1\n" +
+    "\t\t\t\t}\n" +
+    "\t\t\t}\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\treturn c\n" +
+    "}\n" +
+    "func kCollatz(n int64) int64 {{\n" +
+    "\tvar best int64\n" +
+    "\tfor i := int64(1); i < n; i++ {{\n" +
+    "\t\tx := i\n" +
+    "\t\tvar s int64\n" +
+    "\t\tfor x != 1 {{\n" +
+    "\t\t\tif x%2 == 0 {{\n" +
+    "\t\t\t\tx = x / 2\n" +
+    "\t\t\t} else {{\n" +
+    "\t\t\t\tx = 3*x + 1\n" +
+    "\t\t\t}\n" +
+    "\t\t\ts++\n" +
+    "\t\t}\n" +
+    "\t\tif s > best {{\n" +
+    "\t\t\tbest = s\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\treturn best\n" +
+    "}\n" +
+    "func kList(n int64) int64 {{\n" +
+    "\tvar total int64\n" +
+    "\tfor r := 0; r < 5; r++ {{\n" +
+    "\t\tvar h *node\n" +
+    "\t\tfor i := int64(1); i <= n; i++ {{\n" +
+    "\t\t\th = &node{{v: i, next: h}}\n" +
+    "\t\t}\n" +
+    "\t\tfor h != nil {{\n" +
+    "\t\t\ttotal += h.v\n" +
+    "\t\t\th = h.next\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\treturn total\n" +
+    "}\n" +
+    "func kStrings(n int64) int64 {{\n" +
+    "\tvar sb strings.Builder\n" +
+    "\tfor i := int64(0); i < n; i++ {{\n" +
+    "\t\tsb.WriteString(strconv.FormatInt(i, 10))\n" +
+    "\t}\n" +
+    "\treturn int64(sb.Len())\n" +
+    "}\n" +
+    "func kChecksum(n int64) int64 {{\n" +
+    "\tb := make([]byte, n)\n" +
+    "\tfor i := int64(0); i < n; i++ {{\n" +
+    "\t\tb[i] = byte((i*7 + 3) % 256)\n" +
+    "\t}\n" +
+    "\th := int64(7)\n" +
+    "\tfor i := int64(0); i < n; i++ {{\n" +
+    "\t\th = (h*31 + int64(b[i])) % 1000000007\n" +
+    "\t}\n" +
+    "\treturn h\n" +
+    "}\n" +
+    "func kMatmul(n int64) int64 {{\n" +
+    "\ta := make([]int64, n*n)\n" +
+    "\tb := make([]int64, n*n)\n" +
+    "\tfor k := int64(0); k < n*n; k++ {{\n" +
+    "\t\ta[k] = (k/n + k%n) % 7\n" +
+    "\t\tb[k] = ((k / n) * (k % n)) % 5\n" +
+    "\t}\n" +
+    "\tvar t int64\n" +
+    "\tfor i := int64(0); i < n; i++ {{\n" +
+    "\t\tfor j := int64(0); j < n; j++ {{\n" +
+    "\t\t\tvar d int64\n" +
+    "\t\t\tfor k := int64(0); k < n; k++ {{\n" +
+    "\t\t\t\td += a[i*n+k] * b[k*n+j]\n" +
+    "\t\t\t}\n" +
+    "\t\t\tt += d\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\treturn t\n" +
+    "}\n" +
+    "func measure(name string, f func(int64) int64, n int64) {{\n" +
+    "\tbest := int64(-1)\n" +
+    "\tvar r int64\n" +
+    "\tfor q := 0; q < 3; q++ {{\n" +
+    "\t\tt0 := time.Now()\n" +
+    "\t\tr = f(n)\n" +
+    "\t\td := time.Since(t0).Nanoseconds()\n" +
+    "\t\tif best < 0 || d < best {{\n" +
+    "\t\t\tbest = d\n" +
+    "\t\t}\n" +
+    "\t}\n" +
+    "\tfmt.Println(name, r, best)\n" +
+    "}\n" +
+    "func main() {{\n" +
+    "\tp := make([]int64, 7)\n" +
+    "\tfor i := range p {{\n" +
+    "\t\tfmt.Scan(&p[i])\n" +
+    "\t}\n" +
+    "\tmeasure(\"fib\", kFib, p[0])\n" +
+    "\tmeasure(\"sieve\", kSieve, p[1])\n" +
+    "\tmeasure(\"collatz\", kCollatz, p[2])\n" +
+    "\tmeasure(\"list\", kList, p[3])\n" +
+    "\tmeasure(\"strings\", kStrings, p[4])\n" +
+    "\tmeasure(\"checksum\", kChecksum, p[5])\n" +
+    "\tmeasure(\"matmul\", kMatmul, p[6])\n" +
+    "}\n"
+
+fn bv_words(s, i, start, acc) = if i >= count(s) then bv_rev((if start < i then Cons(slice(s, start, i), acc) else acc), Nil) else if at(s, i) == " " or at(s, i) == "\n" or at(s, i) == "\r" or at(s, i) == "\t" then bv_words(s, i + 1, i + 1, (if start < i then Cons(slice(s, start, i), acc) else acc)) else bv_words(s, i + 1, start, acc)
+fn bv_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => bv_rev(t, Cons(h, acc))
+fn bv_strs(ns) = match ns
+    Nil        => Nil
+    Cons(h, t) => Cons(str(h), bv_strs(t))
+# the rows `name result ns` another language printed
+fn bv_rows(ws) = match ws
+    Nil        => Nil
+    Cons(k, t1) => match t1
+        Nil        => Nil
+        Cons(r, t2) => match t2
+            Nil        => Nil
+            Cons(ns, t3) => Cons({k: k, r: toint(r), ns: toint(ns)}, bv_rows(t3))
+fn bv_row(rows, k) = match rows
+    Nil        => {k: "", r: 0, ns: 0 - 1}
+    Cons(h, t) => if h.k == k then h else bv_row(t, k)
+fn bv_source(lang) = if lang == "c" then bv_c() else if lang == "rust" then bv_rust() else if lang == "go" then bv_go() else ""
+fn bv_flags(lang) = if lang == "c" then ["-O2"] else if lang == "rust" then ["-C", "opt-level=3"] else Nil
+fn bv_first(s) = let p = str_find(s, "\n", 0) in if p < 0 then s else slice(s, 0, p)
+# one language: {lang, rows, note}; note says why it has no rows
+fn bv_other(lang, sizes) = if bv_source(lang) == "" then {lang: lang, rows: Nil, note: "no program for this language"} else if chameleon_runtime(lang) == "" then {lang: lang, rows: Nil, note: "not installed"} else let r = chameleon_run_flags(lang, bv_flags(lang), bv_source(lang), str_join(bv_strs(sizes), " ") + "\n", 900000) in if r.ok != 1 then {lang: lang, rows: Nil, note: "did not run: " + bv_first(r.err)} else {lang: lang, rows: bv_rows(bv_words(r.out, 0, 0, Nil)), note: ""}
+fn bv_others(langs, sizes) = match langs
+    Nil        => Nil
+    Cons(h, t) => Cons(bv_other(h, sizes), bv_others(t, sizes))
+
+fn bv_pad(s, w) = if count(s) >= w then s else bv_pad(" " + s, w)
+fn bv_padr(s, w) = if count(s) >= w then s else bv_padr(s + " ", w)
+fn bv_ms(ns) = if ns < 0 then "-" else str(ns / 1000000) + "." + str(ns / 100000 % 10)
+fn bv_ratio(a, b) = if a < 0 or b <= 0 then "-" else let x = a * 10 / b in str(x / 10) + "." + str(x % 10) + "x"
+fn bv_head(os) = match os
+    Nil        => ""
+    Cons(o, t) => bv_pad(o.lang + " ms", 11) + bv_head(t)
+fn bv_cells(os, k) = match os
+    Nil        => ""
+    Cons(o, t) => bv_pad(bv_ms(bv_row(o.rows, k).ns), 11) + bv_cells(t, k)
+fn bv_ratios(os, k, mine) = match os
+    Nil        => ""
+    Cons(o, t) => bv_pad(bv_ratio(mine, bv_row(o.rows, k).ns), 11) + bv_ratios(t, k, mine)
+fn bv_rhead(os) = match os
+    Nil        => ""
+    Cons(o, t) => bv_pad("lume/" + o.lang, 11) + bv_rhead(t)
+fn bv_table(ls, os) = match ls
+    Nil        => ""
+    Cons(l, t) => bv_padr(l.k, 10) + bv_pad(str(l.r), 16) + bv_pad(bv_ms(l.ns), 11) + bv_cells(os, l.k) + bv_ratios(os, l.k, l.ns) + "\n" + bv_table(t, os)
+# a kernel another language answered differently
+fn bv_diff1(ls, o) = match ls
+    Nil        => ""
+    Cons(l, t) => let x = bv_row(o.rows, l.k) in (if x.ns >= 0 and x.r != l.r then "DIFFERENT: " + l.k + ": lume " + str(l.r) + ", " + o.lang + " " + str(x.r) + "\n" else if x.ns < 0 and o.note == "" then "MISSING: " + l.k + " from " + o.lang + "\n" else "") + bv_diff1(t, o)
+fn bv_diffs(ls, os) = match os
+    Nil        => ""
+    Cons(o, t) => bv_diff1(ls, o) + bv_diffs(ls, t)
+fn bv_notes(os) = match os
+    Nil        => ""
+    Cons(o, t) => (if o.note == "" then "" else o.lang + ": " + o.note + "\n") + bv_notes(t)
+fn bv_main() =
+  let sizes = bv_sizes() in
+  let e = os_getenv("LUME_BENCH_LANGS") in
+  let ls = bv_lume(bv_names(), sizes) in
+  let os = bv_others(bv_words((if e == "" then "c rust go" else e), 0, 0, Nil), sizes) in
+  let bad = bv_diffs(ls, os) in
+  bv_padr("kernel", 10) + bv_pad("result", 16) + bv_pad("lume ms", 11) + bv_head(os) + bv_rhead(os) + "\n" + bv_table(ls, os) + bv_notes(os) + bad + (if bad == "" then "BENCH: OK (best of 3; every language that ran gives Lume's results)\n" else "BENCH: FAILED\n")
+
+print bv_main()

@@ -555,7 +555,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                        `str_find_last`, `str_contains`, `str_after(s, rotulo)`, `str_before`, `str_between`,
                        `str_trim`, `str_lines` / `str_line(s, n)` (so "\n" quebra linha, como sed e awk),
                        `str_line_with`, `str_hex_tokens(s)` (palavras hex, sem 0x, `00 10` / `00:10` unidos),
-                       `str_hex_after(linha, "quic key:")` para vetores de teste lidos do texto de RFCs
+                       `str_hex_after(linha, "quic key:")` para vetores de teste lidos do texto de RFCs;
+                       `str_join(xs, sep)` e o construtor de texto `strb_new()`, `strb_add(b, s)` (devolve o
+                       construtor), `strb_len(b)`, `strb_text(b)`: `acc + pedaco` num laco copia o texto todo
+                       a cada passo, o construtor custa o tamanho do texto
 - Profundidade de recursao: o runtime reserva uma pilha grande ao iniciar (Linux e Windows): recursao comum
                        de um milhao de niveis roda, dezenas de milhoes de quadros pequenos tambem; alem disso o programa
                        para com `lume: stack overflow (recursion too deep)` (saida 12), nunca em silencio
@@ -778,6 +781,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      nomes)`) compila todas num programa que fica vivo; nome errado e a mensagem do compilador Go, na abertura.
      `julia`: o alvo e `-` (Base e Main), um arquivo `.jl` (incluido uma vez) ou um modulo
      (`chameleon_call("julia", "Statistics", "mean", "[[1, 2, 3]]", 60000)`); matriz volta como linhas.
+     `chameleon_run_flags(ling, flags, fonte, entrada, limite_ms)` e o chameleon_run com flags para o
+     compilador ou runtime antes da fonte (`["-O2"]` para C, `["-C", "opt-level=3"]` para Rust);
+     `scripts/bench_vs.src` usa: os mesmos sete nucleos em Lume, C, Rust e Go, medidos na sua maquina.
      `chameleon_run(ling, fonte, entrada, limite_ms)` ->
      `ok, status, out, err, timed_out` roda um programa inteiro. Os 50 nomes de `chameleon_languages()` e o
      programa que cada um precisa no PATH: `python` (python3, python), `node` = `javascript`, `typescript` (node

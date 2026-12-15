@@ -588,7 +588,10 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                        `str_contains`, `str_after(s, label)`, `str_before`, `str_between`, `str_trim`,
                        `str_lines` / `str_line(s, n)` (only "\n" breaks a line, as sed and awk count),
                        `str_line_with`, `str_hex_tokens(s)` (hex words, 0x dropped, `00 10` / `00:10` joined),
-                       `str_hex_after(line, "quic key:")` for test vectors read from RFC text
+                       `str_hex_after(line, "quic key:")` for test vectors read from RFC text;
+                       `str_join(xs, sep)` and the text builder `strb_new()`, `strb_add(b, s)` (answers the
+                       builder), `strb_len(b)`, `strb_text(b)`: `acc + piece` in a loop copies the whole text
+                       at every step, the builder costs the length of the text
 - `use fs`             Safe file handles (`sfile_with` close-on-all-paths, `[O0001]` safety)
 - `use bytes`          Bounds-checked byte buffers (`bnew`, `bpush`, `bget`, `bslice`, `bto_str`)
 - `use vec`            Formally verified generic collection & numeric invariants (`vec.src`, `decimal.src`,
@@ -806,6 +809,9 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      a function up by name while it runs, so its session is opened with the functions it may call:
      `chameleon_session_open_go(["strings.ToUpper", "encoding/json.Valid"])` (or `..._go_pinned(pin, names)`)
      compiles them into one program that stays alive; a wrong name is the Go compiler's message, at open.
+     `chameleon_run_flags(lang, flags, source, stdin_text, timeout_ms)` is chameleon_run with flags for the
+     compiler or runtime before the source (`["-O2"]` for C, `["-C", "opt-level=3"]` for Rust);
+     `scripts/bench_vs.src` uses it: the same seven kernels in Lume, C, Rust and Go, timed on your machine.
      `chameleon_run(lang, source, stdin_text, timeout_ms)` -> `ok, status, out,
      err, timed_out` runs a whole program. The 50 names of `chameleon_languages()` and the program each needs
      on PATH: `python` (python3, python), `node` = `javascript`, `typescript` (node 22.6 or newer, else deno or

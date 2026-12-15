@@ -29,6 +29,13 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- REQUEST 80, FIRST PIECES: text builder in text.src (`str_join`, `strb_new` / `strb_add` / `strb_len` / `strb_text`:
+  a {buf, len} that doubles; `sb_*` is taken by lcert.src) and `scripts/bench_vs.src` (seven kernels in Lume, C,
+  Rust, Go; the foreign sources are Lume strings GENERATED from files, one string per line, a lone `}` written
+  single so W0006 stays quiet; `chameleon_run_flags` in lchameleon.src builds them with -O2 / opt-level=3).
+  Small-scale run here (gcc only): results agree; lume/c fib 5.8x, sieve 2.6x, collatz 4.3x, list 0.8x, strings
+  2.2x, checksum 2.7x, matmul 21x (buf_get_u64le is not inline). FULL SCALE NOT RUN YET (Acer: gcc rustc go).
+  `check --watch` checks a written module alone first (`lw_first`).
 - WATCH (request 78): `lume check|test|build|prove|certify|verify FILE --watch` (lume_driver `lw_*`, hooked in
   `ld_entry` before the handler): the command runs as a child, then the driver polls `fs_mtime_ns` (new in
   sysinfo.src: stat st_mtim on Linux / macOS through the Darwin layer, GetFileAttributesExW on Windows) of the

@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whenever the file or a module it imports is written. The files are the bundle's own module search, made again
   before every run (a new `use` is followed); when the imports do not resolve, every source under the current
   directory and the file's. `scripts/watch_selftest.src`.
+- **Text builder** (`use text`): `str_join(xs, sep)`, `strb_new()`, `strb_add(b, s)`, `strb_len(b)`,
+  `strb_text(b)`. `acc + piece` in a loop copies the whole text at every step; the builder costs its length.
+- **`scripts/bench_vs.src`**: the same seven kernels (calls, buffer loop, integer arithmetic, allocation, text
+  building, multiply and remainder, matrices) in Lume, C, Rust and Go, timed inside each program, results
+  compared. `chameleon_run_flags(lang, flags, ...)` builds the other languages with optimisation.
 - **`fs_mtime_ns(path)`** (`use std/sysinfo`): when a file was last written, nanoseconds since 1970 UTC, on Linux,
   Windows and macOS.
 
