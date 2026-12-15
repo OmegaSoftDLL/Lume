@@ -72,6 +72,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     limit) is status 13 of that call and the connection goes on. grpc_ok.src against Node (gzip, deflate, mixed,
     the four refusals, an 80 MiB bomb). grpcb.in has no gzip installed (answers status 12): the public test
     accepts that.
+  - 43, `pty_spawn_as` on Windows started the shell as the CALLING user (SYSTEM in a service) when asked for
+    another one. It refuses now (`ok` 0, no process; `pty_run_as` opens no pty), as `pty_spawn_as_session` /
+    `pty_run_as_session` do on Linux (that one leaked an open pty). 42 (`fs_is_private` on a SYSTEM +
+    Administrators file) was already fixed in the layer (`.Lws_fip_wk`): measured 1 on a `fs_write_service` file
+    and directory, 0 on a plain file; winsys.src has the test now.
   - 18, a function named like a builtin (`fn read`, `fn flush`, `fn count`): done in lmod, not in the compiler. A
     name of the builtins table with a runtime label is a shared name with one owner (`ns_groups`), always written
     `name__module` (`ns_target`, the entry too); a module that is not the owner gets it only through a DIRECT `use`

@@ -95,6 +95,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before, the line showed only the last ~600 characters — often the expanded-code dump — hiding the diagnostic.
 
 ### Fixed
+- **`pty_spawn_as` on Windows no longer starts a shell of the calling user.** Asked to run as another user it used to
+  fall back to a normal spawn (SYSTEM inside a service). It refuses now (`ok` 0); `pty_run_as_session` on Linux
+  refuses without leaving a pty open.
 - **`[W0003]` (duplicate name) warns only on a real ambiguity.** It now fires only where a shared name is used
   *unqualified* with two of its definitions visible — the one case that is otherwise an ambiguity error. Fully
   qualified uses (`a.parse(…)`, `b.parse(…)`) and two unrelated modules that merely happen to share a name no longer
