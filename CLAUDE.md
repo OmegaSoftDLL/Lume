@@ -29,6 +29,18 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- BUNDLING SPEED + W0003 PLACES (night; the dev measured 125 s of "modules joined" in `lume check` of LumeDesk):
+  - lmod: `pv_go` / `pv_str` / `pv_id` copy a line in whole pieces (`st.k` = start of the piece not yet copied) and
+    look names up by first character (`pv_bk`); `ns_lines` reads a line once against the set of shared names,
+    aliases and segments (`ns_pre`, off when a name is not one plain word); `cx.um` = the module's plain imports,
+    listed once. Synthetic 250 modules / 14 MB: lmod 9.3 s -> 4.2 s (private names 10.7 -> 0.9 s); bundles
+    byte-identical on 31 sources. The dev's 125 s was NOT reproduced here (2-10 s on three synthetic shapes): the
+    per-step and per-module lines of `--timings` (`lm_ph`, `lm_tm`, LUME_TIMINGS) are what will show it on his tree.
+  - `[W0003]` lists `defined at <module>.src:<line>` for each owner and `used at ... (sees a and b)`.
+  - Battery on 05e926ee (Acer): 437/2, both expectations: F4 (`f4_core.src` now holds the interpolated text, fmt
+    keeps a text as written) and M1 (28 of 28 proven and kernel_verified true since request 75's kernel pass).
+  - TRAP: an outer `timeout N lume_driver build` kills the driver and leaves lumec running: use
+    `--build-timeout-ms`. Heavy measurements belong on the Acer.
 - LUMEDESK REQUESTS 77-79 (evening; owner: no battery wait, regenerate, commit, install):
   - Driver: `ld_use_fix` (R0200 fix-it from the real library, also the JSON `fixit` / `fix`; name_flow's `net_`
     prefix guess removed), `ld_brace_warn` ([W0006], hooked BEFORE the build cache and in check; files under

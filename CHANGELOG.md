@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Joining the modules of a large program is 2 to 6 times faster.** The private-name rename copied each line one
+  character at a time and searched every line once per shared name, alias and segment; lines are now copied in
+  whole pieces and read once against a set of the names. The bundles are the same bytes (31 sources compared, old
+  against new).
+- **`[W0003]` says where.** The error for a name defined in two visible modules lists the file and line of each
+  definition and of the first unqualified use that sees both.
+- **`--timings` goes inside the joining.** `modules read (driver)` and `modules joined (lmod)` are separate lines,
+  followed by one line per step of lmod and one per module that took 20 ms or more in a step.
+- `lume fmt` keeps a text with holes as written, so `f4_core.src` (the canonical form of the front-end unification
+  test) carries the interpolated text; the M1 prover test expects the 28 of 28 obligations the kernel now verifies.
+
 ### Added
 - **`[W0006]`: two closing braces that close nothing.** In a text `}}` writes one `}`, so `"]}}"`, written to end
   two JSON objects, wrote one brace and nothing said so. `lume check` and `lume build` now warn with

@@ -1089,7 +1089,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                                          fatia, funcoes) e as 15 maiores funcoes, no stderr. Lido da tabela de
                                          funcoes do proprio arquivo: medido, nao estimado.
   lume build|check|run|test --timings    O tempo de cada fase que rodou, no stderr ao terminar: modulos unidos
-                                         (lmod), checado (lcaas), compilado (lumec), montado (lasm).
+                                         (lmod), checado (lcaas), compilado (lumec), montado (lasm), e
+                                         modulos lidos (driver). Sob a uniao: uma linha por etapa do lmod
+                                         e uma por modulo que levou 20 ms ou mais numa etapa.
                                          LUME_TIMINGS=1 faz o mesmo.
   lume test --json <src.src>...          Um objeto JSON: ok, diagnostics, tests (file, name, status ok|fail,
                                          ms, message, output), passed, failed, files, jobs, filter, ms

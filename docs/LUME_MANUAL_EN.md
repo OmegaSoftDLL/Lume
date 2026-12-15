@@ -1115,7 +1115,9 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                                          share, functions) and the 15 largest functions, on stderr. Read from
                                          the function table of the file itself: measured, not estimated.
   lume build|check|run|test --timings    The wall time of each phase that ran, on stderr as it ends: modules
-                                         joined (lmod), checked (lcaas), compiled (lumec), assembled (lasm).
+                                         read (driver), joined (lmod), checked (lcaas), compiled (lumec),
+                                         assembled (lasm). Under the joining: one line per step of lmod and
+                                         one per module that took 20 ms or more in a step.
                                          LUME_TIMINGS=1 does the same.
   lume test --json <src.src>...          One JSON object: ok, diagnostics, tests (file, name, status ok|fail,
                                          ms, message, output), passed, failed, files, jobs, filter, ms
