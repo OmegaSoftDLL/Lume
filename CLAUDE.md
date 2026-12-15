@@ -56,6 +56,16 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     floor was already 8 MiB, under the 15 MB target. Measured: peak 8.7 MB -> 392 KB with 64K (1500 collections
     instead of 14, 68 -> 147 ms). `scripts/gc_headroom_selftest.src` (an output named `.exe` is a WINDOWS program
     on every system: the self-test names it by system; os_run_capture answers the wait status on Linux).
+  - 18, a function named like a builtin (`fn read`, `fn flush`, `fn count`): done in lmod, not in the compiler. A
+    name of the builtins table with a runtime label is a shared name with one owner (`ns_groups`), always written
+    `name__module` (`ns_target`, the entry too); a module that is not the owner gets it only through a DIRECT `use`
+    (`ns_to`), every other module keeps the builtin. `lm_builtin` (lmod.src) and `ld_builtin` (lume_driver.src: a
+    file without `use` goes to lmod only when it defines such a function) are WRITTEN BY THE BUILTINS GATE
+    (`@mode gen`, tests/harness/builtins_sync.src which = lm / ld; the check mode reports a hand edit). lmod now
+    rewrites the words inside the holes of a string (`ns_str`, the compiler's own hole rule copied from 02_parser
+    isvalidhole): shared names in `"{f(x)}"` were left alone before. `lumec` alone still answers [R0201] for
+    `fn count` (run.sh and the ownership gate rely on it). The R0201 example and the driver_gate case now use
+    `__rt_count`. `scripts/shadow_selftest.src` (6 cases, builds and runs).
   - 22, the diagnostic: `buf_addr(f(...))` where `f` makes the buffer is [R0207] (name_flow `nf_bufarg` leaves the
     fact `bufq`; `nf_buffin` looks at the callee only then: buf_new / buf_from_str / buf_slice, or a function whose
     result is a buffer it made, through let / if / match and eight calls deep; a function answering a buffer it

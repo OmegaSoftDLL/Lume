@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the next arm) is the new `[R0206]`; a declared variant and a name some other code builds stay accepted.
 - **`use std/bits`**: `bits_shr_u(x, n)` (the right shift that opens zeros; `bit_shr` is arithmetic), `bits_rotl` /
   `bits_rotr` (64-bit rotations) and `bits_shr_u32`, `bits_rotl32`, `bits_rotr32` for 32-bit words.
+- **A function may carry the name of a runtime builtin** (`read`, `flush`, `emit`, `count` ...). In the file that
+  defines it and in the files that `use` that file directly the name means the function, also inside the holes of a
+  string; every other module keeps the builtin. lmod writes it `name__module` in the bundle (a file without `use`
+  goes through lmod when it has such a function). `[R0201]` stays for the runtime's prefixes and for an internal
+  routine the program links. Also fixed on the way: a name shared by two modules was not rewritten inside the hole
+  of a string (`"{helper(x)}"`). `scripts/shadow_selftest.src`.
 - **`buf_addr(f(...))` on a buffer `f` makes is the new `[R0207]`.** Nothing holds that buffer once its address is
   taken, so the collector may free it while the address is in use (measured: 7 of 300000 calls). Refused when `f`
   is `buf_new` / `buf_from_str` / `buf_slice` or a function whose result is a buffer it made; a function answering

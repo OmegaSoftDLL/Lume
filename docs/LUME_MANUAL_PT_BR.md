@@ -88,8 +88,11 @@ Em um arquivo `.src`, tudo no nivel de topo deve ser uma das seguintes declaraco
 - Nome com inicial maiuscula e construtor (`Nil`, `Cons`, as variantes do seu `type`), nunca funcao ou variavel.
   Parametro ou `let` escrito com maiuscula e recusado ([P0002]); tambem o padrao que le um nome assim como
   variavel, `Cons(H, t) => H` ([R0206]).
-- Builtins do runtime (`count`, `at`, `slice`, `ord`, `str`, `buf_get`, ... veja `lume manual --pt biblioteca`) e os prefixos
-  `__rt_` e `__lume_` pertencem ao runtime: uma funcao com esse nome e recusada com [R0201].
+- Uma funcao sua pode ter o nome de um builtin do runtime (`read`, `flush`, `count`, ... veja `lume manual --pt biblioteca`):
+  no arquivo que a define, e nos arquivos que dao `use` nele diretamente, o nome e a sua funcao (tambem dentro
+  das lacunas de uma string); os outros modulos continuam com o builtin. Em rastros de pilha e perfis ela
+  aparece como `nome__modulo`. Os prefixos `__rt_` e `__lume_` pertencem ao runtime: funcao com esse nome e
+  recusada com [R0201], assim como uma com o nome de uma rotina interna que o programa liga (`rt_int`).
 - `ct_` no inicio do nome de uma funcao torna todos os parametros segredos (so os `secret` / `secret_*`, se houver):
   `if`, `match`, `/`, `%`, `and` / `or` ou indice de tabela sobre eles da [C0009]. Parametros chamados `secret` ou
   `secret_*` sao segredos em qualquer funcao.
@@ -1463,7 +1466,7 @@ print run_lumeputer_demo()
 |-----------|----------------------|-----------------------|
 | `[P0002]` | Sintaxe / Parser     | Token inesperado, `let` solto no topo de `.src`, ou `match` sem chaves aninhado. Mova o `match` para `fn aux(x) = match x ...` ou use `match x { ... }`, e garanta quebras de linha LF (`\n`). |
 | `[R0200]` | Escopo / Nomes       | Funcao ou variavel nao declarada. Verifique a grafia ou adicione `use <modulo>` no topo do arquivo. |
-| `[R0201]` | Escopo / Nomes       | Funcao com o nome de uma rotina do runtime (`count`, `at`, ...) ou com um prefixo reservado a ele (`__rt_`, `__gc_`, `__lume_`, `__c_`, `__k_`, `__r_`, `__isr_`, `__cpu_`, `__krn_`, `__net_`). Renomeie. |
+| `[R0201]` | Escopo / Nomes       | Funcao com o nome de uma rotina interna do runtime que o programa liga (`rt_int`) ou com um prefixo reservado ao runtime (`__rt_`, `__gc_`, `__lume_`, `__c_`, `__k_`, `__r_`, `__isr_`, `__cpu_`, `__krn_`, `__net_`). Renomeie. |
 | `[T0300]` | Forma de Tensor      | Dimensoes incompativeis em `tensor[...]`: a dimensao de um argumento difere da do parametro, ou os ramos de um `if` divergem. |
 | `[T2001]` | Tipos                | Operador aplicado a tipos incompativeis (`int + str`, `money[BRL] + money[USD]`). Converta os dois operandos para o mesmo tipo. |
 | `[T2002]` | Tipos                | A funcao retorna um tipo diferente do declarado. Corrija o corpo ou o tipo de retorno. |

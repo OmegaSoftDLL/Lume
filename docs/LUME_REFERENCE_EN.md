@@ -221,7 +221,7 @@ both checked by the examples gate on every release.
 | `R0004` | target other than x86_64-linux-elf | lume registry | - |
 | `R0005` | other registry error (message says which) | lume registry | - |
 | `R0200` | call to a function that does not exist | compiler | `R0200_undefined_function` |
-| `R0201` | a function named like a runtime builtin | compiler | `R0201_builtin_clash` |
+| `R0201` | a function named with a prefix of the runtime, or like an internal routine it links | compiler | `R0201_builtin_clash` |
 | `R0202` | a builtin called with the wrong number of arguments | compiler | `R0202_builtin_arguments` |
 | `R0203` | call to an internal routine of the runtime | compiler | `R0203_internal_routine` |
 | `R0204` | `f[...]` on a function | compiler | `R0204_index_a_function` |
@@ -1020,7 +1020,7 @@ print put3(buf_new(4), 0, 5)
 
 Keywords: `if then else elif let in var mut match not and or own with spawn do defer errdefer comptime quote
 splice scope shard fn pub priv use as type const law print requires ensures true false`. A capitalized name is a
-constructor. Runtime builtins and the prefixes `__rt_` / `__lume_` cannot name a function ([R0201]). `ct_` at the
+constructor. The prefixes `__rt_` / `__lume_` cannot name a function ([R0201]); a builtin's name can (it then means your function in that file and in the files that `use` it). `ct_` at the
 start of a function name makes its parameters secrets ([C0009] on a branch over them); parameters named `secret`
 / `secret_*` are secrets anywhere. `test_*` functions are what `lume test` runs. A comment
 `## Deprecated: <message>` directly above a function marks it: a call from another module warns [W0005] with the

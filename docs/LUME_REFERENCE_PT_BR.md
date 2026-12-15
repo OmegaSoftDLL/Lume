@@ -221,7 +221,7 @@ pelo gate dos exemplos a cada versao.
 | `R0004` | alvo diferente de x86_64-linux-elf | lume registry | - |
 | `R0005` | outro erro do registro (a mensagem diz qual) | lume registry | - |
 | `R0200` | chamada a funcao inexistente | compilador | `R0200_undefined_function` |
-| `R0201` | funcao com nome de builtin do runtime | compilador | `R0201_builtin_clash` |
+| `R0201` | funcao com prefixo do runtime no nome, ou com o nome de uma rotina interna ligada | compilador | `R0201_builtin_clash` |
 | `R0202` | builtin chamado com numero errado de argumentos | compilador | `R0202_builtin_arguments` |
 | `R0203` | chamada a rotina interna do runtime | compilador | `R0203_internal_routine` |
 | `R0204` | `f[...]` sobre uma funcao | compilador | `R0204_index_a_function` |
@@ -1028,7 +1028,7 @@ print put3(buf_new(4), 0, 5)
 
 Palavras-chave: `if then else elif let in var mut match not and or own with spawn do defer errdefer comptime
 quote splice scope shard fn pub priv use as type const law print requires ensures true false`. Nome com inicial
-maiuscula e construtor. Builtins do runtime e os prefixos `__rt_` / `__lume_` nao podem nomear funcao ([R0201]).
+maiuscula e construtor. Os prefixos `__rt_` / `__lume_` nao podem nomear funcao ([R0201]); o nome de um builtin pode (passa a ser a sua funcao nesse arquivo e nos que dao `use` nele).
 `ct_` no inicio do nome de uma funcao torna os parametros segredos ([C0009] num desvio sobre eles); parametros
 `secret` / `secret_*` sao segredos em qualquer funcao. Funcoes `test_*` sao as que o `lume test` roda. Um
 comentario `## Deprecated: <mensagem>` logo acima de uma funcao a marca: uma chamada de outro modulo avisa [W0005]

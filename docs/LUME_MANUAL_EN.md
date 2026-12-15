@@ -91,8 +91,11 @@ In `.src` files compiled by `lumec`, every top-level item must be one of:
 - A capitalized name is a constructor (`Nil`, `Cons`, your `type` variants), never a function or a variable.
   A parameter or a `let` written with a capital is refused ([P0002]); so is a pattern that reads such a name as a
   variable, `Cons(H, t) => H` ([R0206]).
-- Runtime builtins (`count`, `at`, `slice`, `ord`, `str`, `buf_get`, ... see `lume manual stdlib`) and the prefixes
-  `__rt_` and `__lume_` belong to the runtime: a function with such a name is refused with [R0201].
+- A function of yours may carry the name of a runtime builtin (`read`, `flush`, `count`, ... see `lume manual stdlib`):
+  in the file that defines it, and in the files that `use` that file directly, the name means your function
+  (also inside the holes of a string); every other module keeps the builtin. In stack traces and profiles
+  it shows as `name__module`. The prefixes `__rt_` and `__lume_` belong to the runtime: a function named so is
+  refused with [R0201], and so is one named like an internal routine the program links (`rt_int`).
 - `ct_` at the start of a function name makes all its parameters secrets (only `secret` / `secret_*` ones when it
   has some): an `if`, `match`, `/`, `%`, `and` / `or` or table index on them is [C0009]. Parameters named `secret` or
   `secret_*` are secrets in any function.
@@ -1501,7 +1504,7 @@ print run_lumeputer_demo()
 |-----------|----------------------|----------------------|
 | `[P0002]` | Parser / Syntax      | Unexpected token or nested unbraced `match`. Move `match` to top-level helper `fn f(x) = match x ...` or wrap in braces `match x { ... }`, and verify pure LF (`\n`) line endings. |
 | `[R0200]` | Name Resolution      | Call to undefined function or variable. Check spelling or add `use <module>` at top of file. |
-| `[R0201]` | Name Resolution      | A function reuses the name of a runtime routine (`count`, `at`, ...) or a prefix reserved for it (`__rt_`, `__gc_`, `__lume_`, `__c_`, `__k_`, `__r_`, `__isr_`, `__cpu_`, `__krn_`, `__net_`). Rename it. |
+| `[R0201]` | Name Resolution      | A function reuses the name of an internal runtime routine the program links (`rt_int`) or a prefix reserved for the runtime (`__rt_`, `__gc_`, `__lume_`, `__c_`, `__k_`, `__r_`, `__isr_`, `__cpu_`, `__krn_`, `__net_`). Rename it. |
 | `[T0300]` | Tensor Shape         | Tensor shape mismatch: an argument dimension differs from the parameter's, or the branches of an `if` disagree. Reshape the tensor. |
 | `[T2001]` | Type Check           | An operator applied to incompatible types (`int + str`, `money[BRL] + money[USD]`). Convert both operands to the same type. |
 | `[T2002]` | Type Check           | A function returns a type other than the one it declares. Fix the body or the declared return type. |
