@@ -304,7 +304,11 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - `heap_stats()`               Retorna estatisticas do heap em tempo real
 - `gc_collect()` / `gc_count()` Forca uma coleta / conta as coletas
 - `lume run --memory <arq.src>` Mede o pico de memoria fisica (RSS em KB)
-- `LUME_HEAP_CAP=<bytes>` (ou `512M`, `6G`, `6GB`), `LUME_GC=on|off`, `LUME_GC_STRESS=<n>` Controlam o heap
+- Ambiente do programa: `LUME_HEAP_CAP=<bytes>` (ou `512M`, `6G`, `6GB`) para o programa com saida 12
+  quando o heap passaria desse tamanho; `LUME_GC_HEADROOM=<bytes>` (mesmos sufixos) limita quanto o heap
+  cresce alem dos bytes vivos antes da proxima coleta (por padrao ela vem em tres vezes os bytes vivos,
+  nunca abaixo de 8 MiB: uma folga menor troca tempo por memoria; abaixo de 64 KiB conta como 64 KiB);
+  `LUME_GC=on|off`; `LUME_GC_STRESS=<n>` coleta a cada n alocacoes.
 
 ## 5.3 E-Capsules Reprodutiveis (`std.capsule`)
 - `lume capsule seal <arq.src> -o <saida.lcaps>` Sela codigo, entradas, saidas e SHA-256.

@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the next arm) is the new `[R0206]`; a declared variant and a name some other code builds stay accepted.
 - **`use std/bits`**: `bits_shr_u(x, n)` (the right shift that opens zeros; `bit_shr` is arithmetic), `bits_rotl` /
   `bits_rotr` (64-bit rotations) and `bits_shr_u32`, `bits_rotl32`, `bits_rotr32` for 32-bit words.
+- `LUME_GC_HEADROOM=<bytes>` (K/M/G suffixes) in a program's environment bounds how far its heap grows past the
+  live bytes before the next collection; the first collection limit follows it too. Measured on a program that
+  allocates 100 MB and keeps almost nothing: peak 8.7 MB without it, 392 KB with `64K`.
+  `scripts/gc_headroom_selftest.src`.
 - **A function named like a linked runtime routine is a located compile error.** `fn rt_int(...)` or `fn buf_get(...)`
   used to reach the assembler ("lasm: link error [L0010]: symbol ... is defined twice", no file, no line); the driver
   now reports `[R0201]` at the definition. A name that only collides with a runtime group the program does not link

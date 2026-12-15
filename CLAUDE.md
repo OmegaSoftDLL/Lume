@@ -50,8 +50,13 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     examples_gate with R0206. Old compiler (the home's) against the new one on 810 standalone sources: 808 identical,
     the 2 others are the R0206 example and nat_mutual.lume (already failing, new message); the parser alone over
     the 320 sources with `use`: no capitalized binder anywhere in the repository.
-  - STILL OPEN of the "easy" ones: 36 (GC limit by an environment variable: a runtime change), the compiler
-    diagnostic for an inline `buf_addr(f(..))` (22).
+  - 36, GC limit by the environment: `LUME_GC_HEADROOM=<bytes>[K|M|G]` (rt_fail.src `__rt_env_cap` reads it into
+    `__gc_step`; rt_gc.src `__gc_sweep` never sets the next limit further than that past the live bytes). The first
+    limit (8 MiB) is now stored by `__rt_env_cap` too, not by the asm of `__gc_init` (one asm line removed). The
+    floor was already 8 MiB, under the 15 MB target. Measured: peak 8.7 MB -> 392 KB with 64K (1500 collections
+    instead of 14, 68 -> 147 ms). `scripts/gc_headroom_selftest.src` (an output named `.exe` is a WINDOWS program
+    on every system: the self-test names it by system; os_run_capture answers the wait status on Linux).
+  - STILL OPEN of the "easy" ones: the compiler diagnostic for an inline `buf_addr(f(..))` (22).
 
 ## State on 2026-12-14 (newest first)
 

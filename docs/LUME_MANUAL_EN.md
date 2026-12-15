@@ -324,6 +324,11 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   - `arena_reset(a)` / `arena_destroy(a)`
   - `heap_stats()`               Query live heap allocations and bytes
   - `lume run --memory <file.src>` Measure peak RSS memory in KB
+  - Environment of the program: `LUME_HEAP_CAP=<bytes>` (or `512M`, `6G`, `6GB`) stops it with exit 12
+    once the heap would pass that size; `LUME_GC_HEADROOM=<bytes>` (same suffixes) bounds how far the
+    heap grows past the live bytes before the next collection (by default the next one comes at three
+    times the live bytes, never under 8 MiB: a smaller headroom trades time for memory; under 64 KiB
+    counts as 64 KiB); `LUME_GC=on|off`; `LUME_GC_STRESS=<n>` collects on every n-th allocation.
 
 ## 5.3 Tamper-Evident E-Capsules (`std.capsule` & `lume capsule`)
 - Seal execution traces, inputs, outputs, and SHA-256 digests into reproducible capsules:
