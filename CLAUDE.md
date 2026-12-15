@@ -29,6 +29,15 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- LEAN CHECK (request 78/79, check speed): `lume check` (no --json, no --full) asks lcaas `@mode check-lean`: the
+  real compiler stops before code generation (`cs_front_steps` = the passes of lumec_expand + nf_late + lkonly_chk;
+  K0007 was raised only inside lgen_analysis), no AST text, expansion, assembly or evaluation in the reply. Cache
+  kind `oracle-lean-v1`. MEASURED: tls.src 9.6 s -> 6.7 s only. `--timings` now shows the phases of lcaas and of
+  the compiler under it (`cs_tm`; the driver forwards the timing lines of a tool`s captured stderr, `ld_tm_fwd`),
+  `LUME_TIMINGS=deep` takes ocheck apart. FINDING: the check is roughly LINEAR, about 8 s per MB of bundle, half of
+  it in `ocheck` (ochkstmts 0.9 s of 3.4 s, lowering 0.3, tcheck runs TWICE when the program has a lambda). No
+  quadratic left to cut: seconds on a 5.5 MB bundle needs the per-module analysis cache (interface hash), not done.
+  lumec cannot call os_monotonic_ns (the seed-safe gate: it pulls the port I/O group).
 - DEAD-FUNCTION ELIMINATION (request 79, smaller executable): 07_driver.src `dfe_*`, between `nf_late` and `lgen_src`
   in `lumec_compile`, only when LUME_DCE=on (the driver sets it around the lumec call in `ld_compile_assembly0`;
   `LUME_DCE=off` in the user's environment keeps every function; cache tag `_dfe1`). Roots: Print / ExprS, every Fn

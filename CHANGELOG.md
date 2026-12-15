@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **`lume check` stops before code generation.** To answer "OK" the check compiled the whole program to assembly,
+  printed its AST and its expansion as text and evaluated it. It now runs the compiler's checks and the analyses
+  and stops (`@mode check-lean` of lcaas). `--full` and `--json` keep the complete reply. The diagnostics are the
+  same except the few only code generation raises, which `lume build` reports.
+
 ### Added
 - **Dead-function elimination.** A program built by `lume build`, `run` or `test` no longer carries the functions
   nothing reaches: after every check has passed, the compiler leaves them out of code generation, so there is less

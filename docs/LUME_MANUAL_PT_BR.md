@@ -1102,6 +1102,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   lume test --json <src.src>...          Um objeto JSON: ok, diagnostics, tests (file, name, status ok|fail,
                                          ms, message, output), passed, failed, files, jobs, filter, ms
   lume check <src.src> [--json]          Verifica tipos, ownership e efeitos
+  lume check <src.src> --full            A checagem tambem roda o gerador de codigo. Sem ela (e sem --json)
+                                         a checagem para depois das checagens do compilador: os mesmos
+                                         diagnosticos, menos os poucos que so a geracao de codigo levanta
+                                         (C0001), que o `lume build` relata; programa grande checa bem mais rapido.
   --json em check, prove, build, run, test e verify: um formato so para todos os comandos, {"ok":bool,
     "diagnostics":[{"code","severity","file","line","col","message","fix"}], ...} mais os campos
     do comando (build: source, output, exit, ms, log; run: exit, ms, stdout, stderr; verify: files com
@@ -1548,7 +1552,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
   lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]
   lume test [--json] [--timings] [--changed] [--filter <value>] [--jobs <value>] <source.src>...
-  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] <source.src>
+  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] <source.src>
   lume compile [--json] [--run] <source.src>
   lume fmt [--check] [--stdout] <source.src>...
   lume doc [--json] <source.src>

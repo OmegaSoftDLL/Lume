@@ -1128,6 +1128,10 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   lume test --json <src.src>...          One JSON object: ok, diagnostics, tests (file, name, status ok|fail,
                                          ms, message, output), passed, failed, files, jobs, filter, ms
   lume check <src.src> [--json]          Typecheck, borrow-check, and effect-check
+  lume check <src.src> --full            The check also runs the code generator. Without it (and without
+                                         --json) the check stops after the compiler's checks: the same
+                                         diagnostics except the few only code generation raises (C0001),
+                                         which `lume build` reports; a large program checks much faster.
   --json on check, prove, build, run, test and verify: one shape for every command, {"ok":bool,
     "diagnostics":[{"code","severity","file","line","col","message","fix"}], ...} plus the
     command's own fields (build: source, output, exit, ms, log; run: exit, ms, stdout, stderr; verify:
@@ -1586,7 +1590,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
   lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]
   lume test [--json] [--timings] [--changed] [--filter <value>] [--jobs <value>] <source.src>...
-  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] <source.src>
+  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] <source.src>
   lume compile [--json] [--run] <source.src>
   lume fmt [--check] [--stdout] <source.src>...
   lume doc [--json] <source.src>
