@@ -1117,6 +1117,15 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     files with status, cached, detail). The diagnostics are the compiler's own (the real parser and
     checks); `fix` is the concrete fix-it of the message.
   lume check --lex <file>...             Lexical check only (strings, escapes, comments), FILE:LINE:COL
+  lume check --changed [<file|dir>...] [--json]  Check every source whose bundle is not the one that last passed
+                                         (the files named and the .src / .lume files under the directories; the
+                                         current directory by default; names starting with a dot, build,
+                                         lume_modules and node_modules are not entered). The bundle is the file
+                                         plus every module it imports: an edit in a module rechecks the files
+                                         that use it and nothing else. Prints `ok` / `FAIL` per checked file and
+                                         `N sources: a checked, b unchanged, c failed`; exit 1 when one fails
+  lume check --if-changed <file>         The same test for one file: prints `unchanged` and runs nothing when
+                                         this exact bundle already passed
   lume fmt <src.src> [--check|--stdout]  Canonical code formatter (a function wider than 120 columns
                                          is written one let / if branch / argument per line)
   lume doc <src.src> [--json]            Generate module documentation & run doctests
@@ -1546,7 +1555,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
   lume run [--json] [--memory] [--profile] <source.src> [program-arguments]
   lume test [--json] [--filter <value>] [--jobs <value>] <source.src>...
-  lume check [--json] [--lex] <source.src>
+  lume check [--json] [--lex] [--changed] [--if-changed] <source.src>
   lume compile [--json] [--run] <source.src>
   lume fmt [--check] [--stdout] <source.src>...
   lume doc [--json] <source.src>

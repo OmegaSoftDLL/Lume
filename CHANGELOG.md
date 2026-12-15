@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`lume check --changed`.** Checks every source (the files named, the `.src` / `.lume` files under the directories,
+  the current one by default) whose bundle is not the one that last passed: an edit in a module rechecks the files
+  that use it and nothing else. `lume check --if-changed FILE` is the same test for one file.
 - **gRPC compressed messages** (`use std/grpc`). `grpc_call_gzip` / `grpc_call_many_gzip` send every request message
   in gzip; every call now accepts answers compressed with `gzip` or `deflate` and opens them, one message never past
   `grpc_max_message()` (64 MiB). A message that cannot be opened is status 13 of that call; the connection goes on.

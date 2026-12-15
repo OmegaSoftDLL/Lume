@@ -77,6 +77,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     `pty_run_as_session` do on Linux (that one leaked an open pty). 42 (`fs_is_private` on a SYSTEM +
     Administrators file) was already fixed in the layer (`.Lws_fip_wk`): measured 1 on a `fs_write_service` file
     and directory, 0 on a plain file; winsys.src has the test now.
+  - 28 (one of its five): `lume check --changed [<file|dir>...] [--json]` checks every source whose BUNDLE is not
+    the one that last passed (driver `lg_*`, one child `lume check FILE --if-changed` per source; the oracle cache
+    of `ld_check` already keyed a passing check by the bundle hash). An edit in a module rechecks the files that
+    use it and nothing else; a failing file is never remembered; names starting with a dot, build, lume_modules
+    and node_modules are not entered. `scripts/check_changed_selftest.src` (6 cases, Linux and Windows).
   - 18, a function named like a builtin (`fn read`, `fn flush`, `fn count`): done in lmod, not in the compiler. A
     name of the builtins table with a runtime label is a shared name with one owner (`ns_groups`), always written
     `name__module` (`ns_target`, the entry too); a module that is not the owner gets it only through a DIRECT `use`
