@@ -1153,7 +1153,9 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                                          the standard library are not scanned; LUME_W0006=off silences it.
   lume check <src.src> --watch           Run the command, then again whenever the file or a module it imports is
                                          written (also: test, build, prove, certify, verify). The list of
-                                         files is made again before every run; Ctrl+C ends it.
+                                         files is made again before every run; Ctrl+C ends it. With check, a
+                                         module that was written is checked alone first (its mistakes show in
+                                         the time of one module); the whole file follows when it passes.
   lume check --changed [<file|dir>...] [--json]  Check every source whose bundle is not the one that last passed
                                          (the files named and the .src / .lume files under the directories; the
                                          current directory by default; names starting with a dot, build,

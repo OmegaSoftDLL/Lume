@@ -1128,7 +1128,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                                          da biblioteca padrao nao sao varridos; LUME_W0006=off silencia.
   lume check <src.src> --watch           Roda o comando e de novo sempre que o arquivo ou um modulo que ele
                                          importa e gravado (tambem: test, build, prove, certify, verify). A
-                                         lista de arquivos e refeita antes de cada rodada; Ctrl+C encerra.
+                                         lista de arquivos e refeita antes de cada rodada; Ctrl+C encerra. No
+                                         check, o modulo gravado e checado sozinho primeiro (os erros dele
+                                         aparecem no tempo de um modulo); o arquivo todo vem quando ele passa.
   lume check --changed [<arquivo|pasta>...] [--json]  Checa toda fonte cujo bundle nao e o que passou por ultimo
                                          (os arquivos citados e os .src / .lume das pastas; a pasta atual por
                                          padrao; nomes iniciados por ponto, build, lume_modules e node_modules
