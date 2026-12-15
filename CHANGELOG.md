@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The call stack names inlined functions.** A small function the compiler inlines leaves no frame, so a run-time
+  error inside it named only its caller. The caller's line now says so:
+  `at middle (file.src:2) [inlined here: inner]`.
 - **`lume check --changed`.** Checks every source (the files named, the `.src` / `.lume` files under the directories,
   the current one by default) whose bundle is not the one that last passed: an edit in a module rechecks the files
   that use it and nothing else. `lume check --if-changed FILE` is the same test for one file.
@@ -98,6 +101,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before, the line showed only the last ~600 characters — often the expanded-code dump — hiding the diagnostic.
 
 ### Fixed
+- **`lume tv`, `lume tv-rt`, `lume mcdc --exec`, `lume safety-envelope` and `tv-rt-gate` failed closed on every
+  program** since the integer helpers of the runtime became Lume code (2026-11-21): `ltv_rt` still modelled the old
+  hand-written assembly and rejected 15 of the 18 helpers. Its symbolic model now follows calls between runtime
+  routines, frames, the sign-bit and divide-back overflow tests and the new trap stubs (nothing relaxed: all 18
+  helpers verified, three named arithmetic facts W1 / P1 / M1 in the report). `lume tv` executes the `.p2align`
+  padding lumec writes under the source map.
+- **`fs_path_exists` answered 0 for a path that exists and cannot be opened** (a file of another account, a
+  SYSTEM-only file on Windows, mode 000 on Linux), and `fs_mkdir_private` could not take such a directory back.
+  Both ask the file system for the entry now instead of opening it.
+- **`lume adapt <ecosystem>` / `lume chameleon` invented a bound symbol** (`rust_crate_compute`, `py_tensor_bridge`
+  ...) when no source was given. `bound_symbol` is now what the given text or file declares or `""`, `bound_from`
+  says which (`file`, `text`, `none`), `ecosystems_verified` is the number of checks that passed, every flag of
+  an ecosystem is the result of its check, and each row names the toolchain found on this machine.
 - **`pty_spawn_as` on Windows no longer starts a shell of the calling user.** Asked to run as another user it used to
   fall back to a normal spawn (SYSTEM inside a service). It refuses now (`ok` 0); `pty_run_as_session` on Linux
   refuses without leaving a pty open.

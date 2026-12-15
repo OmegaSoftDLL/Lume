@@ -56,15 +56,32 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     floor was already 8 MiB, under the 15 MB target. Measured: peak 8.7 MB -> 392 KB with 64K (1500 collections
     instead of 14, 68 -> 147 ms). `scripts/gc_headroom_selftest.src` (an output named `.exe` is a WINDOWS program
     on every system: the self-test names it by system; os_run_capture answers the wait status on Linux).
-  - FOUND BROKEN, NOT FIXED YET (`lume cli-parity`, 8 smoke runs left): `lume tv`, `lume tv-rt`, `lume mcdc --exec`,
-    `lume safety-envelope` with ltv, `tv-rt-gate` and `smt-cert-gate` FAIL CLOSED on every program since 313f5754
-    (2026-11-21, the integer helpers became Lume: rt/rt_text.src mkint / addv / rt_addt / rt_subi / rt_muli /
-    rt_divi / cmpv / eqv, traps in rt_fail.src). ltv_rt.src still models the old hand asm: it rejects 15 of 18
-    helpers (trap stubs are now `__rt_die3(0, 0, 0, 0, msg)` calls; frames with %rbp; calls into rt_int / rt_addt /
-    rt_eqp; overflow found by sign xor and, for the product, by `s / y != x` instead of the OF flag). None of
-    these gates is in run.sh, which is why the 438 battery never saw it. The fix is a real extension of the
-    symbolic model (calls between runtime routines, frames, range splits, the xor / divide overflow idioms), not
-    a relaxation. cli-parity itself went 38 -> 8 (table rows, help, manual prose, R0206 / R0207 probes).
+  - ltv_rt FIXED (it failed closed on every program since 313f5754, 2026-11-21, when the integer helpers became
+    Lume: `lume tv`, `tv-rt`, `mcdc --exec`, `safety-envelope` with ltv, `tv-rt-gate`; none of them is in run.sh).
+    The symbolic model now follows calls and tail jumps between runtime routines, %rbp frames, case splits on a
+    word known modulo 2^64, the sign-xor and divide-back overflow tests, the `__rt_die3` trap stubs. Nothing
+    relaxed: 18 of 18 helpers verified (was 3), named arithmetic facts W1 / P1 / M1 and CPU fact X10 in the report.
+    tv_rt_gate at stride 1: 3524 mutants, 2026 behaviour-changing, all rejected, 0 unsound acceptances; 33 wrong
+    variants rejected. `__rt_idiv` / `__rt_imod` are DEAD asm in runtime_core (nothing calls them since rt_divi):
+    still verified, out of `rg_reached()`; removing them is a runtime cut to do with rebuild_core.py.
+    ltv executes `.p2align K` as the NOP padding it is. cli-parity 8 -> 1.
+  - STILL BROKEN: `smt-cert-gate` (and `lume tv` on any function that calls a SMALL function): the `rxq_` inliner
+    removes the call, ltv's AST side keeps it uninterpreted (`AST (+ (f_k7) x) vs x86-64 (+ 7 x)`). The fix is in
+    ltv: unfold a callee's own AST body on BOTH sides (the model already equates the result of an object call with
+    the AST symbol, so this adds no trust), retried only when the plain comparison differs. The gate needs
+    `build/bin/lsmt.bundled.src` and `smt_cert_gate.bundled.src`, which only `lume build` leaves (not _tb.sh).
+  - `lume safety-envelope --split-run` answered the usage text for a complete command line: `ld_args_from` drops
+    the build option `--manifest <m>`, which is an option of the vote too (`ld_args_raw`).
+  - 28, forced exits: the stack trace names inlined functions, `at middle (f.src:2) [inlined here: inner]`
+    (05_codegen `rxq_in` answers the names it inlined in `nl`; `rxq_notes` only under LUME_SRC_MAP; the table has a
+    second string after each name; rt_trace `rtt_entry`). run.sh has the case: THE BATTERY IS NOW 439.
+  - `fs_path_exists` answered 0 for a path that exists and cannot be opened; `fs_mkdir_private` could not take
+    such a directory back (rt_fs.src `__rt_fs_kind`: the layer's 1006 on Windows, stat on Linux). Consequence
+    found and fixed: chameleon's PATH search met `WindowsApps\python3.exe` (an app execution alias: exists, cannot
+    be read) before the real Python; `cham_which_in` wants a readable file on Windows. Any other code that read
+    "exists" as "can be opened" has the same exposure. `C:/pagefile.sys` (sharing violation) still answers 0.
+  - 12, `lume adapt <ecosystem>` / `lume chameleon`: no invented `bound_symbol` (the text's or ""), `bound_from`,
+    `ecosystems_verified` counted from the checks, each flag is its check, `toolchain` found on this machine.
   - 16, gRPC compressed messages: `grpc_call_gzip` / `grpc_call_many_gzip` send every request message in gzip
     (`grpc-encoding: gzip`); every call sends `grpc-accept-encoding: identity,gzip,deflate` and opens compressed
     answers (`grpc_split_enc`, deflate.src `gunzip_max` / `zlib_decompress_max`, 64 MiB per message =

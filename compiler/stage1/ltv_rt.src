@@ -5,10 +5,14 @@
 ## and calls tvr_verify_asm on the SAME assembly text it validates, on every run: when the runtime is present every
 ## helper below has to verify or the ltv run fails (the exact rule, including an absent or a freestanding runtime, is
 ## in the header of ltv.src; tests/harness/tv_rt_gate.src part 5 measures it). It takes the assembly text `lumec` printed
-## for a program (the runtime of compiler/stage1/runtime_core.lume is appended to every program, so the helper text
-## that is checked is the text that is assembled), extracts each helper with the internal labels and shared tails it
-## reaches, and VERIFIES it against the specification below by symbolic execution over ALL inputs of the modelled
-## cases. Nothing is run. Everything outside the model is a rejection (fail-closed): an instruction or operand form
+## for a program (the runtime is appended to every program, so the helper text that is checked is the text that is
+## assembled), extracts each helper with the internal labels and shared tails it reaches, and VERIFIES it against the
+## specification below by symbolic execution over ALL inputs of the modelled cases. Nothing is run.
+## Since 2026-11-21 most helpers are Lume source (compiler/stage1/rt/rt_text.src, rt_fail.src, rt_f64.src) compiled
+## by `lumec --raw`; the rest is the assembly text of runtime_core.lume. The verifier sees only the emitted text: a
+## helper that calls or tail-jumps to another runtime routine (rt_int, rt_addt, rt_addi2, rt_muli2, rt_divi, mkint,
+## __rt_mkbox ...; the list is tvr_span_labels2) is FOLLOWED into that routine, instruction by instruction, with the
+## return address on the modelled stack; no routine is taken on trust except the allocator (A1) and the trap tail (A2). Everything outside the model is a rejection (fail-closed): an instruction or operand form
 ## that is not listed, a branch on flags the model does not define, a jump out of the extracted code, a path that
 ## does not close within the step budget, a possible #DE at `idivq`.
 ##
@@ -28,8 +32,9 @@
 ##
 ## Specification. (R) = returns to the caller with the stack restored and %rbx %rbp %r12 %r13 %r14 %r15 unchanged.
 ## W(m) = the canonical word of m: the immediate 2m+1 when m fits 63 bits, else a cell [3][m] (and then m does not
-## fit 63 bits). (T ovf) = control reaches __rt_ovf, (T div0) = control reaches __rt_div0; both are checked to be the
-## stubs `leaq <message>(%rip), %r8; jmp __rt_die3` with the documented message text.
+## fit 63 bits). (T ovf) = control reaches __rt_ovf, (T div0) = control reaches __rt_div0 (by a jump or a call); both
+## are checked to be the stubs that load the address of THEIR message (the documented text) into %r8 and jump to
+## __rt_die3 (tvr_stub_ok1: the text `fn __rt_ovf() = __rt_die3(0, 0, 0, 0, sym_addr("__rt_ovf_msg"))` compiles to).
 ##   mkint       RAW a in %rdi               (R) %rax = W(a)                                            never traps
 ##   addv        words a, b in %rdi, %rsi    (R) %rax = W(a+b) | (T ovf) exactly when a+b is not in [-2^63, 2^63)
 ##   __rt_sub    words a, b in %rdi, %rsi    (R) %rax = W(a-b) | (T ovf) exactly when a-b is not in [-2^63, 2^63)
@@ -65,13 +70,38 @@
 ##   X4  test x, x sets ZF exactly when x == 0, SF exactly when x < 0 and clears OF; test $k, x sets ZF exactly when
 ##       (x and k) == 0. The byte forms (testb / cmpb on %al, %cl or a memory byte) do the same on the low byte.
 ##   X5  sar $1, x computes floor(x / 2) and sets CF to bit 0 of x.
-##   X6  and / or compute the bitwise operation; bit 0 of the result is the and / or of the bits 0; xor x, x gives 0.
+##   X6  and / or / xor compute the bitwise operation: bit 0 of the result is the and / or / xor of the bits 0 and
+##       bit 63 (the sign bit: set exactly when the signed value is negative) is the and / or / xor of the bits 63;
+##       x and 1 is bit 0 of x; xor x, x gives 0.
 ##   X7  cqto sets %rdx to the sign extension of %rax. idivq r with %rdx:%rax the sign extension of n and r = d, when
 ##       d != 0 and not (n == -2^63 and d == -1), sets %rax = tdiv(n, d) and %rdx = tmod(n, d) and leaves the flags
 ##       undefined; in the two excluded cases it raises #DE (so the verifier must PROVE they are excluded).
-##   X8  sete / setne / setl / ... write 1 or 0 into %al under the same condition as the jump; movzbq %al, %rax zero-extends.
-##   X9  little-endian memory: the low byte of the word [3] of an integer cell is 3 (cmpb $3, (p)).
-##   The stack is a list of 64-bit slots; a slot that holds a return address is never read into a register or written.
+##   X8  sete / setne / setl / ... write 1 or 0 into %al under the same condition as the jump; movzbq %al, %rax
+##       zero-extends; movzbq (m), r loads the byte at m zero-extended.
+##   X9  little-endian memory: the byte at the address of a word is its low byte, so the low byte of the header
+##       word [3] of an integer cell is 3 (cmpb $3, (p); movzbq (p), r).
+##   X10 The stack is a list of 64-bit slots; a slot that holds a return address is never read into a register or
+##   written. push / pop / call / ret move the stack pointer by one slot; `subq $8n, %rsp` adds n slots of unknown content and
+##   `addq $8n, %rsp` drops n slots (never a return address). `movq %rsp, r` gives r the frame address TrF(h) of the
+##   top slot; d(r) with such an r is the slot d / 8 places above it (below it for a negative d), inside the modelled
+##   stack only; `movq r, %rsp` drops the stack back to that slot. So the frames of `lumec --raw` (pushq %rbp; movq
+##   %rsp, %rbp; subq $N, %rsp; callee-saved registers in -8(%rbp) ...; movq %rbp, %rsp; popq %rbp) are executed, not
+##   assumed: a register that is not reloaded from the slot it was saved in is a rejection.
+## Arithmetic used beyond linear ranges (each is a theorem about integers, not about the CPU; listed in the report):
+##   W1  wrap64 (the value X2 calls "modulo 2^64", read as signed): wrap64(l) = l when l fits 64 bits, l - 2^64 when
+##       2^63 <= l < 2^64, l + 2^64 when -2^64 <= l < -2^63. A word known only as wrap64(l) (TrW) is used by an
+##       instruction that needs its signed value (sar, cmp, cqto, a sign test) through a CASE SPLIT of the path on
+##       "l fits" and then on the side of the overflow; outside these three windows nothing is derived.
+##       This is how the value tests of the Lume routines are proven: (x + x) sar 1 != x in mkint, and the sign tests
+##       ((x xor s) and (y xor s)) < 0 with s = wrap64(x + y) (rt_addt, rt_addi2), ((x xor y) and (x xor d)) < 0 with
+##       d = wrap64(x - y) (rt_subi2): the sign bit of each operand is decided on each half of a split (X6).
+##   P1  a product a*b whose factor b is fixed by the path to a constant k IS k*a; the exact product a*b divided by a
+##       factor proven non-zero gives the other factor, remainder 0.
+##   M1  for signed 64-bit x, y with y != 0 and y != -1: if x*y does NOT fit 64 bits then idivq does not fault on
+##       (wrap64(x*y), y) and tdiv(wrap64(x*y), y) != x. [wrap64(x*y) = x*y - k*2^64 with k != 0; were the quotient
+##       x, the remainder would be -k*2^64, of magnitude >= 2^64 > |y|. y != -1 keeps the dividend -2^63 from
+##       faulting.] With P1 (the product fits: the quotient IS x) this proves the check of rt_muli2,
+##       `p / y == x` on p = wrap64(x*y), exact: it passes exactly when x*y fits 64 bits.
 ## Pointer facts used: a cell pointer is even, 8-aligned and non-null; (p sar 1) + (p sar 1) == p; pointers to
 ## distinct cells differ; an odd word never equals a pointer.
 ##
@@ -84,11 +114,12 @@
 ##       (__gc_pop .. __gc_refill) writes no register but %rax, %r10 and %r11 between `pushq %r11` / `popq %r11`.
 ##       The slow path (__gc_slow, the collector) is not examined.
 ##   A2  the trap tail __rt_die3 does not return (it prints the message in %r8 and exits with status 3, or unwinds to
-##       the innermost __lume_try_begin).
-##   A3  the CPU facts X1..X9, and the assembler's encoding of the text (tests/harness/lasm_gate covers encodings).
+##       the innermost __lume_try_begin). Its code is Lume source too (rt_fail.src) and is not examined here.
+##   A3  the CPU facts X1..X10, and the assembler's encoding of the text (tests/harness/lasm_gate covers encodings).
 ##
 ## The verifier's own arithmetic cannot overflow: bounds are "wide" integers h*2^31 + l with -inf / +inf, coefficients
-## are bounded, and every sum of constants is checked in wide arithmetic before it is used.
+## are bounded, and every sum of constants is computed in wide arithmetic; a constant part beyond 64 bits (a - (-2^63),
+## 2a - 2^64) is carried as a multiple of 2^63 next to a 63-bit rest (atom 6), never as a native integer.
 ##
 ## Library: `use ltv_rt`, then tvr_verify_asm(asm_text) -> {ok, n_helpers, n_paths, n_obl, report_json, err}.
 ## Tool:    stdin `@asm <file.s>` (or `@root <repo>` + `@src <file.src>` to compile with build/bin/lumec first),
@@ -152,7 +183,10 @@ fn tvr_wint(a) = a.h * 2147483648 + a.l
 fn tvr_wstr(a) = if a.k < 0 then "-inf" else if a.k > 0 then "+inf" else if tvr_wfit(a) == 1 then str(tvr_wint(a)) else str(a.h) + "*2^31+" + str(a.l)
 
 ## --- linear forms over the atoms: {c: constant, ts: terms {a: atom, k: coefficient} sorted by atom, no zero k} ---
-## atoms: 0 = a, 1 = b, 2 = a*b, 3 = tdiv(a,b), 4 = tmod(a,b), 5 = wrap64 of the helper's wrapping result
+## atoms: 0 = a, 1 = b, 2 = a*b, 3 = tdiv(a,b), 4 = tmod(a,b), 5 = wrap64 of the helper's wrapping result,
+##        6 = the constant 2^63. The constant part of a form is c + k6 * 2^63 and is kept canonical: k6 is 0
+##        whenever the constant part fits 64 bits, else 0 <= c < 2^63. Atom 6 is never looked up in the store:
+##        every consumer folds it into a wide constant (tvr_lwc), so a - (-2^63) or 2a - 2^64 are exact forms.
 fn tvr_lc(c) = {c: c, ts: Nil}
 fn tvr_la(i) = {c: 0, ts: Cons({a: i, k: 1}, Nil)}
 fn tvr_lbad() = {ok: 0, v: {c: 0, ts: Nil}}
@@ -185,9 +219,22 @@ fn tvr_tskey(ts) = match ts
     Nil        => ""
     Cons(h, t) => str(h.k) + "*" + str(h.a) + ";" + tvr_tskey(t)
 fn tvr_lkey(l) = str(l.c) + "+" + tvr_tskey(l.ts)
-fn tvr_cadd(x, y) = let s = tvr_wadd(tvr_w(x), tvr_w(y)) in if tvr_wfit(s) == 1 then {ok: 1, v: tvr_wint(s)} else {ok: 0, v: 0}
-fn tvr_ladd(x, y) = let c = tvr_cadd(x.c, y.c) in let ts = tvr_ts_add(x.ts, y.ts) in if c.ok == 0 or tvr_ts_big(ts) == 1 then tvr_lbad() else tvr_lok({c: c.v, ts: ts})
-fn tvr_lscale(x, c) = if c > 4096 or c < 0 - 4096 then tvr_lbad() else let s = tvr_wmuls(tvr_w(x.c), c) in let ts = if c == 0 then Nil else tvr_ts_scale(x.ts, c) in if tvr_wfit(s) == 0 or tvr_ts_big(ts) == 1 then tvr_lbad() else tvr_lok({c: tvr_wint(s), ts: ts})
+fn tvr_wk63() = tvr_wn(4294967296, 0)
+fn tvr_coef(ts, atom) = match ts
+    Nil        => 0
+    Cons(h, t) => if h.a == atom then h.k else tvr_coef(t, atom)
+fn tvr_nok(ts) = match ts
+    Nil        => Nil
+    Cons(h, t) => if h.a == 6 then tvr_nok(t) else Cons(h, tvr_nok(t))
+## the constant part of a form, wide
+fn tvr_lwc(l) = tvr_wadd(tvr_w(l.c), tvr_wmuls(tvr_wk63(), tvr_coef(l.ts, 6)))
+fn tvr_ts_k(ts, k) = match ts
+    Nil        => Cons({a: 6, k: k}, Nil)
+    Cons(h, t) => Cons(h, tvr_ts_k(t, k))
+## the canonical form with the wide constant part wc and the terms ts (no atom 6 among them)
+fn tvr_lmk(wc, ts) = if wc.k != 0 or tvr_ts_big(ts) == 1 then tvr_lbad() else if tvr_wfit(wc) == 1 then tvr_lok({c: tvr_wint(wc), ts: ts}) else let k = tvr_fdiv(wc.h, 4294967296) in if k > 4096 or k < 0 - 4096 then tvr_lbad() else tvr_lok({c: (wc.h - k * 4294967296) * 2147483648 + wc.l, ts: tvr_ts_k(ts, k)})
+fn tvr_ladd(x, y) = tvr_lmk(tvr_wadd(tvr_lwc(x), tvr_lwc(y)), tvr_ts_add(tvr_nok(x.ts), tvr_nok(y.ts)))
+fn tvr_lscale(x, c) = if c > 4096 or c < 0 - 4096 then tvr_lbad() else tvr_lmk(tvr_wmuls(tvr_lwc(x), c), if c == 0 then Nil else tvr_ts_scale(tvr_nok(x.ts), c))
 fn tvr_lsub(x, y) = let n = tvr_lscale(y, 0 - 1) in if n.ok == 0 then tvr_lbad() else tvr_ladd(x, n.v)
 ## k when l is exactly k * atom, else 0
 fn tvr_mono(l, atom) = if l.c != 0 then 0 else tvr_mono1(l.ts, atom)
@@ -216,9 +263,9 @@ fn tvr_pfit63(l) = tvr_pin(l, tvr_w(0 - tvr_p62()), tvr_w(tvr_p62() - 1))
 fn tvr_cs_find(cs, key) = match cs
     Nil        => {ok: 0, lo: tvr_winf(0 - 1), hi: tvr_winf(1), ex: Nil}
     Cons(h, t) => if h.key == key then {ok: 1, lo: h.lo, hi: h.hi, ex: h.ex} else tvr_cs_find(t, key)
-fn tvr_cs_put(cs, key, lo, hi, ex) = match cs
-    Nil        => Cons({key: key, lo: lo, hi: hi, ex: ex}, Nil)
-    Cons(h, t) => if h.key == key then Cons({key: key, lo: lo, hi: hi, ex: ex}, t) else Cons(h, tvr_cs_put(t, key, lo, hi, ex))
+fn tvr_cs_put(cs, key, ts, lo, hi, ex) = match cs
+    Nil        => Cons({key: key, ts: ts, lo: lo, hi: hi, ex: ex}, Nil)
+    Cons(h, t) => if h.key == key then Cons({key: key, ts: ts, lo: lo, hi: hi, ex: ex}, t) else Cons(h, tvr_cs_put(t, key, ts, lo, hi, ex))
 fn tvr_single(ts) = match ts
     Nil        => 0
     Cons(h, t) => if h.k == 1 and tvr_isnil(t) == 1 then 1 else 0
@@ -230,12 +277,18 @@ fn tvr_trim(lo, hi, all, cur, n) = match cur
     Cons(x, t) => let lo2 = if tvr_wcmp(x.lo, lo) <= 0 and tvr_wcmp(lo, x.hi) <= 0 then tvr_wadd(x.hi, tvr_w(1)) else lo in let hi2 = if tvr_wcmp(x.lo, hi) <= 0 and tvr_wcmp(hi, x.hi) <= 0 then tvr_wsub(x.lo, tvr_w(1)) else hi in tvr_trim(lo2, hi2, all, t, n)
 fn tvr_empty(lo, hi) = if tvr_wcmp(lo, hi) > 0 or lo.k == 1 or hi.k == 0 - 1 then 1 else 0
 fn tvr_range0(cs, ts) = let e = tvr_cs_find(cs, tvr_tskey(ts)) in if tvr_single(ts) == 1 then {lo: e.lo, hi: e.hi, ex: e.ex} else let b = tvr_ts_range(ts, cs, tvr_w(0), tvr_w(0)) in tvr_trim(tvr_wmax(b.lo, e.lo), tvr_wmin(b.hi, e.hi), e.ex, e.ex, tvr_len(e.ex) + 1)
-fn tvr_cs_in(cs, ts, lo, hi) = let r = tvr_range0(cs, ts) in let t = tvr_trim(tvr_wmax(r.lo, lo), tvr_wmin(r.hi, hi), r.ex, r.ex, tvr_len(r.ex) + 1) in if tvr_empty(t.lo, t.hi) == 1 then {ok: 0, cs: cs} else {ok: 1, cs: tvr_cs_put(cs, tvr_tskey(ts), t.lo, t.hi, r.ex)}
-fn tvr_cs_out(cs, ts, lo, hi) = if tvr_wcmp(lo, hi) > 0 then {ok: 1, cs: cs} else let r = tvr_range0(cs, ts) in let ex = Cons({lo: lo, hi: hi}, r.ex) in let t = tvr_trim(r.lo, r.hi, ex, ex, tvr_len(ex) + 1) in if tvr_empty(t.lo, t.hi) == 1 then {ok: 0, cs: cs} else {ok: 1, cs: tvr_cs_put(cs, tvr_tskey(ts), t.lo, t.hi, ex)}
+fn tvr_cs_in(cs, ts, lo, hi) = let r = tvr_range0(cs, ts) in let t = tvr_trim(tvr_wmax(r.lo, lo), tvr_wmin(r.hi, hi), r.ex, r.ex, tvr_len(r.ex) + 1) in if tvr_empty(t.lo, t.hi) == 1 then {ok: 0, cs: cs} else {ok: 1, cs: tvr_cs_put(cs, tvr_tskey(ts), ts, t.lo, t.hi, r.ex)}
+fn tvr_cs_out(cs, ts, lo, hi) = if tvr_wcmp(lo, hi) > 0 then {ok: 1, cs: cs} else let r = tvr_range0(cs, ts) in let ex = Cons({lo: lo, hi: hi}, r.ex) in let t = tvr_trim(r.lo, r.hi, ex, ex, tvr_len(ex) + 1) in if tvr_empty(t.lo, t.hi) == 1 then {ok: 0, cs: cs} else {ok: 1, cs: tvr_cs_put(cs, tvr_tskey(ts), ts, t.lo, t.hi, ex)}
 ## c + s*g*l0 in [lo, hi]  <=>  l0 in [ceil((lo-c)/g), floor((hi-c)/g)] (s > 0), mirrored for s < 0: exact over the integers
-fn tvr_assert(cs, p, want) = let inside = if p.neg == want then 0 else 1 in if tvr_isnil(p.l.ts) == 1 then (let v = tvr_w(p.l.c) in let isin = if tvr_wcmp(p.lo, v) <= 0 and tvr_wcmp(v, p.hi) <= 0 then 1 else 0 in {ok: if isin == inside then 1 else 0, cs: cs}) else let n = tvr_norm(p.l.ts) in let lo2 = tvr_wsub(p.lo, tvr_w(p.l.c)) in let hi2 = tvr_wsub(p.hi, tvr_w(p.l.c)) in let lo3 = if n.s > 0 then tvr_wcdiv(lo2, n.g) else tvr_wcdiv(tvr_wneg(hi2), n.g) in let hi3 = if n.s > 0 then tvr_wfdiv(hi2, n.g) else tvr_wfdiv(tvr_wneg(lo2), n.g) in if inside == 1 then tvr_cs_in(cs, n.ts, lo3, hi3) else tvr_cs_out(cs, n.ts, lo3, hi3)
+## every fact of the store is re-read after an assertion: a form whose atoms can no longer reach its own interval
+## makes the path infeasible (the facts are conjoined, so this only removes paths no input takes)
+fn tvr_cs_ok(es, cs) = match es
+    Nil        => 1
+    Cons(e, t) => if tvr_single(e.ts) == 1 then tvr_cs_ok(t, cs) else let r = tvr_range0(cs, e.ts) in if tvr_empty(r.lo, r.hi) == 1 then 0 else tvr_cs_ok(t, cs)
+fn tvr_assert(cs, p, want) = let r = tvr_assert0(cs, p, want) in if r.ok == 1 and tvr_cs_ok(r.cs, r.cs) == 0 then {ok: 0, cs: cs} else r
+fn tvr_assert0(cs, p, want) = let inside = if p.neg == want then 0 else 1 in let ts0 = tvr_nok(p.l.ts) in let cw = tvr_lwc(p.l) in if tvr_isnil(ts0) == 1 then (let isin = if tvr_wcmp(p.lo, cw) <= 0 and tvr_wcmp(cw, p.hi) <= 0 then 1 else 0 in {ok: if isin == inside then 1 else 0, cs: cs}) else let n = tvr_norm(ts0) in let lo2 = tvr_wsub(p.lo, cw) in let hi2 = tvr_wsub(p.hi, cw) in let lo3 = if n.s > 0 then tvr_wcdiv(lo2, n.g) else tvr_wcdiv(tvr_wneg(hi2), n.g) in let hi3 = if n.s > 0 then tvr_wfdiv(hi2, n.g) else tvr_wfdiv(tvr_wneg(lo2), n.g) in if inside == 1 then tvr_cs_in(cs, n.ts, lo3, hi3) else tvr_cs_out(cs, n.ts, lo3, hi3)
 fn tvr_implied(cs, p) = if tvr_assert(cs, p, 0).ok == 0 then 1 else 0
-fn tvr_lrange(cs, l) = if tvr_isnil(l.ts) == 1 then {lo: tvr_w(l.c), hi: tvr_w(l.c)} else let n = tvr_norm(l.ts) in let r = tvr_range0(cs, n.ts) in let c = tvr_w(l.c) in if n.s > 0 then {lo: tvr_wadd(tvr_wmuls(r.lo, n.g), c), hi: tvr_wadd(tvr_wmuls(r.hi, n.g), c)} else {lo: tvr_wadd(tvr_wmuls(r.hi, 0 - n.g), c), hi: tvr_wadd(tvr_wmuls(r.lo, 0 - n.g), c)}
+fn tvr_lrange(cs, l) = let ts0 = tvr_nok(l.ts) in let c = tvr_lwc(l) in if tvr_isnil(ts0) == 1 then {lo: c, hi: c} else let n = tvr_norm(ts0) in let r = tvr_range0(cs, n.ts) in if n.s > 0 then {lo: tvr_wadd(tvr_wmuls(r.lo, n.g), c), hi: tvr_wadd(tvr_wmuls(r.hi, n.g), c)} else {lo: tvr_wadd(tvr_wmuls(r.hi, 0 - n.g), c), hi: tvr_wadd(tvr_wmuls(r.lo, 0 - n.g), c)}
 fn tvr_fits(cs, l) = let r = tvr_lrange(cs, l) in if tvr_wcmp(tvr_w(tvr_min64()), r.lo) <= 0 and tvr_wcmp(r.hi, tvr_w(tvr_max64())) <= 0 then 1 else 0
 
 ## --- machine words:
@@ -246,6 +299,10 @@ fn tvr_fits(cs, l) = let r = tvr_lrange(cs, l) in if tvr_wcmp(tvr_w(tvr_min64())
 ##     TrS(p)   %al holds 1 iff p, the upper bytes are unknown    TrB(p)  the whole word is 1 iff p, else 0
 ##     TrX(l)   the sign extension of l (after cqto)    TrI(r)  the value register r had on entry
 ##     TrR(pc)  a return address pushed by a modelled call    TrT  the caller's return address    TrU  unknown
+##     TrQ(id)  the pointer to the cell id plus 8 (the address of its payload word)
+##     TrF(h)   the address of the stack slot that was the top when the modelled stack held h slots (a frame pointer)
+##     TrXr(x,y) x xor y (only bit 0 and the sign bit are derived)
+##     TrN(l)   a 64-bit value proven DIFFERENT from the form l (fact M1)    TrXw(l)  the sign extension of wrap64(l)
 ##     TrE(msg) an operand outside the model ---
 fn tvr_verr(v) = match v
     TrE(m) => m
@@ -255,18 +312,22 @@ fn tvr_constof(v) = match v
     TrL(l) => if tvr_isnil(l.ts) == 1 then {ok: 1, v: l.c} else {ok: 0, v: 0}
     _      => {ok: 0, v: 0}
 fn tvr_bit0(v) = match v
-    TrL(l)    => if tvr_ts_even(l.ts) == 1 then tvr_mod2(l.c) else 0 - 1
-    TrW(l)    => if tvr_ts_even(l.ts) == 1 then tvr_mod2(l.c) else 0 - 1
+    TrL(l)    => if tvr_ts_even(tvr_nok(l.ts)) == 1 then tvr_mod2(l.c) else 0 - 1
+    TrW(l)    => if tvr_ts_even(tvr_nok(l.ts)) == 1 then tvr_mod2(l.c) else 0 - 1
     TrP(i)    => 0
+    TrQ(i)    => 0
+    TrXr(x, y) => tvr_xor01(tvr_bit0(x), tvr_bit0(y))
     TrA(x, y) => tvr_and01(tvr_bit0(x), tvr_bit0(y))
     TrO(x, y) => tvr_or01(tvr_bit0(x), tvr_bit0(y))
     TrM(x, k) => if tvr_mod2(k) == 0 then 0 else tvr_bit0(x)
     _         => 0 - 1
 fn tvr_and01(a, b) = if a == 0 or b == 0 then 0 else if a == 1 and b == 1 then 1 else 0 - 1
 fn tvr_or01(a, b) = if a == 1 or b == 1 then 1 else if a == 0 and b == 0 then 0 else 0 - 1
+fn tvr_xor01(a, b) = if a < 0 or b < 0 then 0 - 1 else if a == b then 0 else 1
 fn tvr_low3(v) = match v
     TrL(l)    => if tvr_isnil(l.ts) == 1 then ((l.c % 8) + 8) % 8 else 0 - 1
     TrP(i)    => 0
+    TrQ(i)    => 0
     TrA(x, y) => let a = tvr_low3(x) in let b = tvr_low3(y) in if a == 0 or b == 0 then 0 else if a > 0 and b > 0 then bit_and(a, b) else 0 - 1
     TrO(x, y) => let a = tvr_low3(x) in let b = tvr_low3(y) in if a >= 0 and b >= 0 then bit_or(a, b) else 0 - 1
     _         => 0 - 1
@@ -283,7 +344,7 @@ fn tvr_islin(v, l) = match v
 
 ## --- flags: TrfU unknown | TrfA(l) of an add/sub/imul/inc/dec with mathematical result l | TrfC(d) of a cmp with
 ##     mathematical difference d = destination - source | TrfT(l) of test l, l | TrfZ(z) only ZF is known |
-##     TrfY(c) only CF is known ---
+##     TrfY(c) only CF is known | TrfS(g) of `cmp $0, x`: the sign bit g of x is known (x < 0 exactly when g == 1) ---
 fn tvr_cbad() = {k: 0, v: 0, p: tvr_peq(tvr_lc(0), 0)}
 fn tvr_cconst(v) = {k: 1, v: v, p: tvr_peq(tvr_lc(0), 0)}
 fn tvr_cpred(p) = {k: 2, v: 0, p: p}
@@ -296,6 +357,7 @@ fn tvr_cond0(b, f) = match f
     TrfT(l) => if b == "e" then tvr_cpred(tvr_peq(l, 0)) else if b == "l" or b == "s" then tvr_cpred(tvr_plt0(l)) else if b == "g" then tvr_cpred(tvr_pgt0(l)) else tvr_cbad()
     TrfZ(z) => if b == "e" then tvr_cconst(z) else tvr_cbad()
     TrfY(c) => if b == "c" then tvr_cconst(c) else tvr_cbad()
+    TrfS(g) => if b == "l" or b == "s" then tvr_cconst(g) else if g == 1 and (b == "e" or b == "g") then tvr_cconst(0) else tvr_cbad()
     _       => tvr_cbad()
 ## {k: 0 not modelled | 1 constant v | 2 predicate p; inv: the condition code is the negated one}
 fn tvr_cond(cc, f) = let r = tvr_cond0(tvr_ccbase(cc), f) in {k: r.k, v: r.v, p: r.p, inv: tvr_ccinv(cc)}
@@ -327,11 +389,19 @@ fn tvr_cell(cells, id) = match cells
 fn tvr_cell_put(cells, c) = match cells
     Nil        => Nil
     Cons(h, t) => if h.id == c.id then Cons(c, t) else Cons(h, tvr_cell_put(t, c))
+fn tvr_load_c(c, d) = if d == 0 and c.sz >= 8 then c.f0 else if d == 8 and c.sz >= 16 then c.f8 else TrE("load outside the two words of an integer cell")
+## a slot that holds a return address is never read
+fn tvr_stk_rd(stk, ix) = let v = tvr_nth(stk, ix) in if tvr_isret(v) == 1 then TrE("read of a stack slot that holds a return address") else v
+## the list index of the slot d bytes above the frame address TrF(h); -1 outside the modelled stack
+fn tvr_fidx(h, d, s) = if d % 8 != 0 then 0 - 1 else let j = h - d / 8 in let n = tvr_len(s.stk) in if j < 1 or j > n then 0 - 1 else n - j
+fn tvr_load_f(ix, s) = if ix < 0 then TrE("stack access outside the modelled frame") else tvr_stk_rd(s.stk, ix)
 fn tvr_load_cell(pv, d, s) = match pv
-    TrP(id) => let c = tvr_cell(s.cells, id) in if d == 0 and c.sz >= 8 then c.f0 else if d == 8 and c.sz >= 16 then c.f8 else TrE("load outside the two words of an integer cell")
+    TrP(id) => tvr_load_c(tvr_cell(s.cells, id), d)
+    TrQ(id) => tvr_load_c(tvr_cell(s.cells, id), d + 8)
+    TrF(h)  => tvr_load_f(tvr_fidx(h, d, s), s)
     TrE(m)  => TrE(m)
     _       => TrE("load through a register that is not a modelled cell pointer")
-fn tvr_load(d, b, s) = if b == "%rsp" then (if d < 0 or d % 8 != 0 then TrE("stack access outside the modelled frame") else tvr_nth(s.stk, d / 8)) else tvr_load_cell(tvr_rget(s.rg, b), d, s)
+fn tvr_load(d, b, s) = if b == "%rsp" then (if d < 0 or d % 8 != 0 then TrE("stack access outside the modelled frame") else tvr_stk_rd(s.stk, d / 8)) else tvr_load_cell(tvr_rget(s.rg, b), d, s)
 fn tvr_rd(o, s) = match o
     TroN       => TrE("missing operand")
     TroX       => TrE("operand form outside the model")
@@ -346,17 +416,57 @@ fn tvr_rd8(o, s) = match o
     _          => TrE("operand form outside the model")
 fn tvr_werr(m, s) = {err: m, s: s}
 fn tvr_wr_stk(d, v, s) = if d < 0 or d % 8 != 0 or d / 8 >= tvr_len(s.stk) then tvr_werr("stack write outside the modelled frame", s) else if tvr_isret(tvr_nth(s.stk, d / 8)) == 1 then tvr_werr("write over a return address", s) else {err: "", s: tvr_sstk(s, tvr_lset(s.stk, d / 8, v))}
+fn tvr_wr_f(ix, v, s) = if ix < 0 then tvr_werr("stack write outside the modelled frame", s) else tvr_wr_stk(ix * 8, v, s)
 fn tvr_wr_cell(pv, d, v, s) = match pv
-    TrP(id) => let c = tvr_cell(s.cells, id) in if c.fresh == 0 then tvr_werr("store into a cell the helper did not allocate", s) else if d == 0 and c.sz >= 8 then {err: "", s: tvr_s(s.pc, s.rg, s.stk, tvr_cell_put(s.cells, {id: c.id, sz: c.sz, f0: v, f8: c.f8, fresh: 1}), s.fl, s.cs, s.nob)} else if d == 8 and c.sz >= 16 then {err: "", s: tvr_s(s.pc, s.rg, s.stk, tvr_cell_put(s.cells, {id: c.id, sz: c.sz, f0: c.f0, f8: v, fresh: 1}), s.fl, s.cs, s.nob)} else tvr_werr("store outside the two words of the allocated cell", s)
+    TrP(id) => tvr_wr_c(tvr_cell(s.cells, id), d, v, s)
+    TrQ(id) => tvr_wr_c(tvr_cell(s.cells, id), d + 8, v, s)
+    TrF(h)  => tvr_wr_f(tvr_fidx(h, d, s), v, s)
     _       => tvr_werr("store through a register that is not a modelled cell pointer", s)
+fn tvr_wr_c(c, d, v, s) = if c.fresh == 0 then tvr_werr("store into a cell the helper did not allocate", s) else if d == 0 and c.sz >= 8 then {err: "", s: tvr_s(s.pc, s.rg, s.stk, tvr_cell_put(s.cells, {id: c.id, sz: c.sz, f0: v, f8: c.f8, fresh: 1}), s.fl, s.cs, s.nob)} else if d == 8 and c.sz >= 16 then {err: "", s: tvr_s(s.pc, s.rg, s.stk, tvr_cell_put(s.cells, {id: c.id, sz: c.sz, f0: c.f0, f8: v, fresh: 1}), s.fl, s.cs, s.nob)} else tvr_werr("store outside the two words of the allocated cell", s)
 fn tvr_wr1(o, v, s) = match o
     TroR(r)    => if tvr_rhas(s.rg, r) == 1 then {err: "", s: tvr_srg(s, tvr_rset(s.rg, r, v))} else tvr_werr("write to a register outside the model: " + r, s)
     TroM(d, b) => if b == "%rsp" then tvr_wr_stk(d, v, s) else tvr_wr_cell(tvr_rget(s.rg, b), d, v, s)
     _          => tvr_werr("destination operand form outside the model", s)
 fn tvr_wr(o, v, s) = let e = tvr_verr(v) in if e != "" then tvr_werr(e, s) else tvr_wr1(o, v, s)
 
+## --- on-demand case splits. A word that is only known modulo 2^64 (TrW), or a sign bit that the facts of the path do
+##     not decide, makes the instruction answer TrsQ(p, state): the walk splits the path on p and on not p and
+##     executes the SAME instruction again in each feasible half, so the paths still partition the inputs. ---
+fn tvr_xk(k, v, p) = {k: k, v: v, p: p}
+fn tvr_p0() = tvr_peq(tvr_lc(0), 0)
+fn tvr_k2(sg) = {c: 0, ts: Cons({a: 6, k: 2 * sg}, Nil)}
+## W1 (the definition of wrapping, no CPU fact): wrap64(l) is l when l fits 64 bits, l - 2^64 when
+## 2^63 <= l < 2^64 and l + 2^64 when -2^64 <= l < -2^63. {k: 0 the exact word v | 2 split on p first | 3 not derivable}
+fn tvr_xw(l, cs) = if tvr_fits(cs, l) == 1 then tvr_xk(0, TrL(l), tvr_p0()) else if tvr_implied(cs, tvr_pof(l)) == 0 then tvr_xk(2, TrU, tvr_pof(l)) else tvr_xw1(l, tvr_lrange(cs, l))
+fn tvr_xw1(l, r) = let hi_ok = if tvr_wcmp(r.hi, tvr_wsub(tvr_wmuls(tvr_wk63(), 2), tvr_w(1))) <= 0 then 1 else 0 in let lo_ok = if tvr_wcmp(tvr_wmuls(tvr_wk63(), 0 - 2), r.lo) <= 0 then 1 else 0 in if hi_ok == 1 and tvr_wcmp(tvr_wk63(), r.lo) <= 0 then tvr_xw2(tvr_ladd(l, tvr_k2(0 - 1))) else if lo_ok == 1 and tvr_wcmp(r.hi, tvr_wneg(tvr_wk63())) < 0 then tvr_xw2(tvr_ladd(l, tvr_k2(1))) else if hi_ok == 1 and lo_ok == 1 then tvr_xk(2, TrU, tvr_pin(l, tvr_wk63(), tvr_winf(1))) else tvr_xk(3, TrU, tvr_p0())
+fn tvr_xw2(r) = if r.ok == 1 then tvr_xk(0, TrL(r.v), tvr_p0()) else tvr_xk(3, TrU, tvr_p0())
+## an operand read for an instruction that needs the signed value: a TrW is made exact when the path allows it
+fn tvr_rdx1(v, s) = match v
+    TrW(l) => let e = tvr_xw(l, s.cs) in if e.k == 3 then tvr_xk(0, v, tvr_p0()) else e
+    _      => tvr_xk(0, v, tvr_p0())
+fn tvr_rdx(o, s) = tvr_rdx1(tvr_rd(o, s), s)
+## the sign bit (bit 63) of a word: {k: 0 clear | 1 set | 2 split on p first | 3 not derivable}. The sign bit of a
+## signed value is set exactly when the value is negative; and / or / xor act on it as on every bit (X6).
+fn tvr_sgn_l(l, cs) = if tvr_implied(cs, tvr_plt0(l)) == 1 then tvr_xk(1, TrU, tvr_p0()) else if tvr_implied(cs, tvr_pnot(tvr_plt0(l))) == 1 then tvr_xk(0, TrU, tvr_p0()) else tvr_xk(2, TrU, tvr_plt0(l))
+fn tvr_sgn_e(e, cs) = if e.k == 0 then tvr_sgn(e.v, cs) else e
+fn tvr_sgn(v, cs) = match v
+    TrL(l)     => tvr_sgn_l(l, cs)
+    TrW(l)     => tvr_sgn_e(tvr_xw(l, cs), cs)
+    TrXr(x, y) => tvr_sgn_xor(tvr_sgn(x, cs), y, cs)
+    TrA(x, y)  => tvr_sgn_and(tvr_sgn(x, cs), y, cs)
+    TrO(x, y)  => tvr_sgn_or(tvr_sgn(x, cs), y, cs)
+    _          => tvr_xk(3, TrU, tvr_p0())
+fn tvr_sgn_xor(a, y, cs) = if a.k >= 2 then a else let b = tvr_sgn(y, cs) in if b.k >= 2 then b else tvr_xk(if a.k == b.k then 0 else 1, TrU, tvr_p0())
+fn tvr_sgn_and(a, y, cs) = if a.k == 2 or a.k == 0 then a else let b = tvr_sgn(y, cs) in if a.k == 1 then b else if b.k == 0 or b.k == 2 then b else a
+fn tvr_sgn_or(a, y, cs) = if a.k == 2 or a.k == 1 then a else let b = tvr_sgn(y, cs) in if a.k == 0 then b else if b.k == 1 or b.k == 2 then b else a
+fn tvr_isbits(v) = match v
+    TrXr(x, y) => 1
+    TrA(x, y)  => 1
+    TrO(x, y)  => 1
+    _          => 0
+
 ## --- instruction semantics. A step returns TrsN(state) | TrsJ(label, state) | TrsB(pred, inv, label, state) |
-##     TrsC(taken, label, state) | TrsRet(state) | TrsE(reason) ---
+##     TrsC(taken, label, state) | TrsRet(state) | TrsQ(pred, state: split first, see above) | TrsE(reason) ---
 fn tvr_done(w, fl) = if w.err != "" then TrsE(w.err) else TrsN(tvr_sfl(w.s, fl))
 fn tvr_done0(w) = if w.err != "" then TrsE(w.err) else TrsN(w.s)
 ## an arithmetic result: the helper's wrapping result is the atom 5 by definition; otherwise the exact value when the
@@ -369,11 +479,29 @@ fn tvr_arith2(lx, y, k, s, cx) = match y
 fn tvr_arith_h(a, y, k) = match y
     TrH(b) => if k == 0 and a == b then {v: TrP(a), f: TrfU} else {v: TrU, f: TrfU}
     _      => {v: TrU, f: TrfU}
+## a cell pointer plus 8 is the address of the payload word
+fn tvr_arith_p(a, y, k) = if k == 0 and tvr_islin(y, tvr_lc(8)) == 1 then {v: TrQ(a), f: TrfU} else {v: TrU, f: TrfU}
 fn tvr_arith(x, y, k, s, cx) = match x
     TrL(lx) => tvr_arith2(lx, y, k, s, cx)
     TrH(a)  => tvr_arith_h(a, y, k)
+    TrP(a)  => tvr_arith_p(a, y, k)
     _       => {v: TrU, f: TrfU}
-fn tvr_x_arith(i, s, cx, k) = let x = tvr_rd(i.b, s) in let y = tvr_rd(i.a, s) in if tvr_verr(x) != "" then TrsE(tvr_verr(x)) else if tvr_verr(y) != "" then TrsE(tvr_verr(y)) else let r = tvr_arith(x, y, k, s, cx) in tvr_done(tvr_wr(i.b, r.v, s), r.f)
+## the stack pointer: `subq $8n, %rsp` pushes n slots of unknown content, `addq $8n, %rsp` drops n slots (never a
+## return address), `movq %rsp, r` gives the frame address TrF and `movq r, %rsp` with r = TrF(h) drops back to h slots
+fn tvr_pushn(stk, n) = if n <= 0 then stk else tvr_pushn(Cons(TrU, stk), n - 1)
+fn tvr_dropn(s, n) = if n <= 0 then {err: "", s: s} else tvr_dropn1(s.stk, s, n)
+fn tvr_dropn1(stk, s, n) = match stk
+    Nil           => tvr_werr("stack pointer moved above the modelled frame", s)
+    Cons(v, rest) => if tvr_isret(v) == 1 then tvr_werr("stack pointer moved above a return address", s) else tvr_dropn(tvr_sstk(s, rest), n - 1)
+fn tvr_x_spadj(o, s, k) = match o
+    TroI(n) => if n <= 0 or n % 8 != 0 or n > 4096 or k == 2 then TrsE("stack adjustment outside the model") else if k == 1 then TrsN(tvr_sfl(tvr_sstk(s, tvr_pushn(s.stk, n / 8)), TrfU)) else tvr_done(tvr_dropn(s, n / 8), TrfU)
+    _       => TrsE("stack adjustment outside the model")
+fn tvr_x_setsp(v, s) = match v
+    TrF(h) => let n = tvr_len(s.stk) in if h < 1 or h > n then TrsE("stack pointer set outside the modelled frame") else tvr_done0(tvr_dropn(s, n - h))
+    TrE(m) => TrsE(m)
+    _      => TrsE("stack pointer set to a value that is not a modelled frame address")
+fn tvr_x_mov(i, s) = if i.ta == "%rsp" then tvr_done0(tvr_wr(i.b, TrF(tvr_len(s.stk)), s)) else if i.tb == "%rsp" then tvr_x_setsp(tvr_rd(i.a, s), s) else tvr_done0(tvr_wr(i.b, tvr_rd(i.a, s), s))
+fn tvr_x_arith(i, s, cx, k) = if i.tb == "%rsp" then tvr_x_spadj(i.a, s, k) else let x = tvr_rd(i.b, s) in let y = tvr_rd(i.a, s) in if tvr_verr(x) != "" then TrsE(tvr_verr(x)) else if tvr_verr(y) != "" then TrsE(tvr_verr(y)) else let r = tvr_arith(x, y, k, s, cx) in tvr_done(tvr_wr(i.b, r.v, s), r.f)
 fn tvr_x_incdec(i, s, cx, d) = let x = tvr_rd(i.a, s) in if tvr_verr(x) != "" then TrsE(tvr_verr(x)) else let r = tvr_arith(x, TrL(tvr_lc(d)), 0, s, cx) in tvr_done(tvr_wr(i.a, r.v, s), r.f)
 fn tvr_lea1(v, d, s, cx) = match v
     TrL(l) => tvr_mk(tvr_ladd(l, tvr_lc(d)), s, cx)
@@ -383,13 +511,13 @@ fn tvr_lea_val(o, s, cx) = match o
     TroM(d, b) => tvr_lea1(tvr_rget(s.rg, b), d, s, cx)
     _          => TrE("leaq operand form outside the model")
 fn tvr_sar1(x) = match x
-    TrL(l) => if tvr_ts_even(l.ts) == 0 then {v: TrU, f: TrfU} else if tvr_mod2(l.c) == 0 then {v: TrL({c: l.c / 2, ts: tvr_ts_div(l.ts, 2)}), f: TrfY(0)} else {v: TrL({c: (l.c - 1) / 2, ts: tvr_ts_div(l.ts, 2)}), f: TrfY(1)}
+    TrL(l) => let ts = tvr_nok(l.ts) in if tvr_ts_even(ts) == 0 then {v: TrU, f: TrfU} else let r = tvr_lmk(tvr_wfdiv(tvr_lwc(l), 2), tvr_ts_div(ts, 2)) in if r.ok == 0 then {v: TrU, f: TrfU} else {v: TrL(r.v), f: TrfY(tvr_mod2(l.c))}
     TrP(a) => {v: TrH(a), f: TrfY(0)}
     _      => {v: TrU, f: TrfU}
 fn tvr_x_sar(i, s) = match i.a
-    TroI(k) => if k != 1 then TrsE("shift count outside the model") else let x = tvr_rd(i.b, s) in if tvr_verr(x) != "" then TrsE(tvr_verr(x)) else let r = tvr_sar1(x) in tvr_done(tvr_wr(i.b, r.v, s), r.f)
+    TroI(k) => if k != 1 then TrsE("shift count outside the model") else let x = tvr_rdx(i.b, s) in if tvr_verr(x.v) != "" then TrsE(tvr_verr(x.v)) else if x.k == 2 then TrsQ(x.p, s) else let r = tvr_sar1(x.v) in tvr_done(tvr_wr(i.b, r.v, s), r.f)
     _       => TrsE("shift operand form outside the model")
-fn tvr_mask(x, k) = let l3 = tvr_low3(x) in let c = tvr_constof(x) in if k >= 0 and k <= 7 and l3 >= 0 then TrL(tvr_lc(bit_and(l3, k))) else if c.ok == 1 then TrL(tvr_lc(bit_and(c.v, k))) else TrM(x, k)
+fn tvr_mask(x, k) = let l3 = tvr_low3(x) in let c = tvr_constof(x) in if k >= 0 and k <= 7 and l3 >= 0 then TrL(tvr_lc(bit_and(l3, k))) else if c.ok == 1 then TrL(tvr_lc(bit_and(c.v, k))) else if k == 1 and tvr_bit0(x) >= 0 then TrL(tvr_lc(tvr_bit0(x))) else TrM(x, k)
 fn tvr_x_and(i, s) = let x = tvr_rd(i.b, s) in if tvr_verr(x) != "" then TrsE(tvr_verr(x)) else tvr_x_and1(i, x, s)
 fn tvr_x_and1(i, x, s) = match i.a
     TroI(k) => tvr_done(tvr_wr(i.b, tvr_mask(x, k), s), TrfU)
@@ -398,7 +526,7 @@ fn tvr_x_and1(i, x, s) = match i.a
 fn tvr_x_or(i, s) = match i.a
     TroR(r) => let x = tvr_rd(i.b, s) in let y = tvr_rd(i.a, s) in if tvr_verr(x) != "" then TrsE(tvr_verr(x)) else if tvr_verr(y) != "" then TrsE(tvr_verr(y)) else tvr_done(tvr_wr(i.b, TrO(y, x), s), TrfU)
     _       => TrsE("orq operand form outside the model")
-fn tvr_x_xor(i, s) = if i.ta == i.tb and tvr_starts(i.ta, "%") == 1 then tvr_done(tvr_wr(i.b, TrL(tvr_lc(0)), s), TrfT(tvr_lc(0))) else tvr_done(tvr_wr(i.b, TrU, s), TrfU)
+fn tvr_x_xor(i, s) = if i.ta == i.tb and tvr_starts(i.ta, "%") == 1 then tvr_done(tvr_wr(i.b, TrL(tvr_lc(0)), s), TrfT(tvr_lc(0))) else let x = tvr_rd(i.b, s) in let y = tvr_rd(i.a, s) in if tvr_verr(x) != "" then TrsE(tvr_verr(x)) else if tvr_verr(y) != "" then TrsE(tvr_verr(y)) else tvr_done(tvr_wr(i.b, TrXr(y, x), s), TrfU)
 fn tvr_masktest(v, k) = let c = tvr_constof(v) in if c.ok == 1 and k >= 0 then TrfZ(if bit_and(c.v, k) == 0 then 1 else 0) else if k == 1 then (let b = tvr_bit0(v) in if b < 0 then TrfU else TrfZ(1 - b)) else if k == 7 then (let l3 = tvr_low3(v) in if l3 >= 0 then TrfZ(if l3 == 0 then 1 else 0) else if tvr_bit0(v) == 1 then TrfZ(0) else TrfU) else TrfU
 fn tvr_selftest(v) = match v
     TrL(l)    => TrfT(l)
@@ -415,7 +543,11 @@ fn tvr_cmp_l(lx, y, x) = match y
     TrL(ly)   => let d = tvr_lsub(lx, ly) in if d.ok == 1 then TrfC(d.v) else TrfU
     TrP(b)    => tvr_cmp_pl(x)
     TrM(v, k) => tvr_cmp_m(y, x)
+    TrN(ln)   => if tvr_lkey(ln) == tvr_lkey(lx) then TrfZ(0) else TrfU
     _         => TrfU
+fn tvr_cmp_n(ln, y) = match y
+    TrL(ly) => if tvr_lkey(ln) == tvr_lkey(ly) then TrfZ(0) else TrfU
+    _       => TrfU
 fn tvr_cmp_p(a, y) = match y
     TrP(b) => TrfZ(if a == b then 1 else 0)
     TrL(l) => tvr_cmp_pl(y)
@@ -425,26 +557,46 @@ fn tvr_cmp(x, y) = match x
     TrL(lx)   => tvr_cmp_l(lx, y, x)
     TrP(a)    => tvr_cmp_p(a, y)
     TrM(v, k) => tvr_cmp_m(x, y)
+    TrN(ln)   => tvr_cmp_n(ln, y)
     _         => TrfU
 fn tvr_byte(c) = ((c % 256) + 256) % 256
 fn tvr_cmpb(v, k) = let c = tvr_constof(v) in if c.ok == 1 then TrfZ(if tvr_byte(c.v) == tvr_byte(k) then 1 else 0) else let b = tvr_bit0(v) in if b >= 0 and b != tvr_mod2(k) then TrfZ(0) else TrfU
-fn tvr_x_cmp(i, s) = let x = tvr_rd(i.b, s) in let y = tvr_rd(i.a, s) in if tvr_verr(x) != "" then TrsE(tvr_verr(x)) else if tvr_verr(y) != "" then TrsE(tvr_verr(y)) else TrsN(tvr_sfl(s, tvr_cmp(x, y)))
+## `cmp $0, x` on a word built by and / or / xor decides only the sign bit (TrfS)
+fn tvr_x_cmp0(g, s) = if g.k == 2 then TrsQ(g.p, s) else TrsN(tvr_sfl(s, if g.k == 3 then TrfU else TrfS(g.k)))
+fn tvr_x_cmp(i, s) = let x = tvr_rdx(i.b, s) in let y = tvr_rdx(i.a, s) in if tvr_verr(x.v) != "" then TrsE(tvr_verr(x.v)) else if tvr_verr(y.v) != "" then TrsE(tvr_verr(y.v)) else if x.k == 2 then TrsQ(x.p, s) else if y.k == 2 then TrsQ(y.p, s) else if tvr_isbits(x.v) == 1 and tvr_islin(y.v, tvr_lc(0)) == 1 then tvr_x_cmp0(tvr_sgn(x.v, s.cs), s) else TrsN(tvr_sfl(s, tvr_cmp(x.v, y.v)))
 fn tvr_x_cmpb(i, s) = match i.a
     TroI(k) => let v = tvr_rd8(i.b, s) in if tvr_verr(v) != "" then TrsE(tvr_verr(v)) else TrsN(tvr_sfl(s, tvr_cmpb(v, k)))
     _       => TrsE("cmpb operand form outside the model")
-fn tvr_cqto1(v) = match v
-    TrL(l) => TrX(l)
-    _      => TrU
-fn tvr_x_cqto(s) = TrsN(tvr_srg(s, tvr_rset(s.rg, "%rdx", tvr_cqto1(tvr_rget(s.rg, "%rax")))))
-## idivq: the two #DE cases must be excluded by the path; the quotient / remainder of (a, b) are the atoms 3 / 4
+fn tvr_x_cqto1(v, s) = match v
+    TrL(l) => TrsN(tvr_srg(s, tvr_rset(s.rg, "%rdx", TrX(l))))
+    TrW(l) => tvr_x_cqto2(l, tvr_xw(l, s.cs), s)
+    _      => TrsN(tvr_srg(s, tvr_rset(s.rg, "%rdx", TrU)))
+fn tvr_x_cqto2(l, e, s) = if e.k == 2 then TrsQ(e.p, s) else if e.k == 0 then tvr_x_cqto1(e.v, tvr_srg(s, tvr_rset(s.rg, "%rax", e.v))) else TrsN(tvr_srg(s, tvr_rset(s.rg, "%rdx", TrXw(l))))
+fn tvr_x_cqto(s) = tvr_x_cqto1(tvr_rget(s.rg, "%rax"), s)
+## idivq: the two #DE cases must be excluded by the path; the quotient / remainder of (a, b) are the atoms 3 / 4.
+## A dividend that is exactly the product a*b divided by one of its factors (proven non-zero) gives the other factor
+## and the remainder 0 (arithmetic). Fact M1, for a dividend only known as wrap64(a*b): when a*b does NOT fit 64
+## bits and the divisor y (one of the factors) is neither 0 nor -1, idivq does not fault and its quotient
+## tdiv(wrap64(x*y), y) is different from the other factor x (TrN). [x*y = wrap + k*2^64 with k != 0; a quotient
+## equal to x would need a remainder of magnitude k*2^64 >= 2^64 > |y|.]
+fn tvr_ab() = {c: 0, ts: Cons({a: 2, k: 1}, Nil)}
+fn tvr_cofactor(ln, ld, cx) = if tvr_lkey(ln) != tvr_lkey(tvr_ab()) then {ok: 0, v: ld} else if tvr_lkey(ld) == tvr_lkey(tvr_la(tvr_bi(cx))) then {ok: 1, v: tvr_la(0)} else if tvr_lkey(ld) == tvr_lkey(tvr_la(0)) then {ok: 1, v: tvr_la(tvr_bi(cx))} else {ok: 0, v: ld}
+fn tvr_idiv_res(ln, ld, cx) = if tvr_lkey(ln) == tvr_lkey(cx.al) and tvr_lkey(ld) == tvr_lkey(cx.bl) then {q: TrL(tvr_la(3)), r: TrL(tvr_la(4))} else let o = tvr_cofactor(ln, ld, cx) in if o.ok == 1 then {q: TrL(o.v), r: TrL(tvr_lc(0))} else {q: TrU, r: TrU}
+fn tvr_idiv_w2(ln, d, s, cx) = match d
+    TrL(ld) => let o = tvr_cofactor(ln, ld, cx) in if o.ok == 0 then TrsE("idivq: the dividend is not a known signed value") else if tvr_implied(s.cs, tvr_pnot(tvr_peq(ld, 0))) == 0 then TrsE("idivq: the divisor is not proven non-zero (#DE)") else if tvr_implied(s.cs, tvr_pnot(tvr_peq(ld, 0 - 1))) == 0 then TrsE("idivq: INT64_MIN / -1 is not excluded (#DE)") else if tvr_implied(s.cs, tvr_pof(ln)) == 0 then TrsE("idivq: a dividend known modulo 2^64 is not proven to have wrapped") else TrsN(tvr_s(s.pc, tvr_rset(tvr_rset(s.rg, "%rax", TrN(o.v)), "%rdx", TrU), s.stk, s.cells, TrfU, s.cs, s.nob + 3))
+    _       => TrsE("idivq: the divisor is not a known signed value")
+fn tvr_idiv_w(ln, x, d, s, cx) = match x
+    TrXw(lx) => if tvr_lkey(lx) != tvr_lkey(ln) then TrsE("idivq: %rdx is not the sign extension of %rax") else tvr_idiv_w2(ln, d, s, cx)
+    _        => TrsE("idivq: %rdx is not the sign extension of %rax")
 fn tvr_idiv3(ln, d, s, cx) = match d
-    TrL(ld) => if tvr_implied(s.cs, tvr_pnot(tvr_peq(ld, 0))) == 0 then TrsE("idivq: the divisor is not proven non-zero (#DE)") else if tvr_implied(s.cs, tvr_pnot(tvr_peq(ld, 0 - 1))) == 0 and tvr_implied(s.cs, tvr_pnot(tvr_peq(ln, tvr_min64()))) == 0 then TrsE("idivq: INT64_MIN / -1 is not excluded (#DE)") else let isab = if tvr_lkey(ln) == tvr_lkey(cx.al) and tvr_lkey(ld) == tvr_lkey(cx.bl) then 1 else 0 in TrsN(tvr_s(s.pc, tvr_rset(tvr_rset(s.rg, "%rax", if isab == 1 then TrL(tvr_la(3)) else TrU), "%rdx", if isab == 1 then TrL(tvr_la(4)) else TrU), s.stk, s.cells, TrfU, s.cs, s.nob + 2))
+    TrL(ld) => if tvr_implied(s.cs, tvr_pnot(tvr_peq(ld, 0))) == 0 then TrsE("idivq: the divisor is not proven non-zero (#DE)") else if tvr_implied(s.cs, tvr_pnot(tvr_peq(ld, 0 - 1))) == 0 and tvr_implied(s.cs, tvr_pnot(tvr_peq(ln, tvr_min64()))) == 0 then TrsE("idivq: INT64_MIN / -1 is not excluded (#DE)") else let q = tvr_idiv_res(ln, ld, cx) in TrsN(tvr_s(s.pc, tvr_rset(tvr_rset(s.rg, "%rax", q.q), "%rdx", q.r), s.stk, s.cells, TrfU, s.cs, s.nob + 2))
     _       => TrsE("idivq: the divisor is not a known signed value")
 fn tvr_idiv2(ln, x, d, s, cx) = match x
     TrX(lx) => if tvr_lkey(lx) != tvr_lkey(ln) then TrsE("idivq: %rdx is not the sign extension of %rax") else tvr_idiv3(ln, d, s, cx)
     _       => TrsE("idivq: %rdx is not the sign extension of %rax")
 fn tvr_idiv1(n, x, d, s, cx) = match n
     TrL(ln) => tvr_idiv2(ln, x, d, s, cx)
+    TrW(ln) => tvr_idiv_w(ln, x, d, s, cx)
     _       => TrsE("idivq: the dividend is not a known signed value")
 fn tvr_x_idiv(i, s, cx) = match i.a
     TroR(r) => if r == "%rax" or r == "%rdx" or i.tb != "" then TrsE("idivq operand form outside the model") else tvr_idiv1(tvr_rget(s.rg, "%rax"), tvr_rget(s.rg, "%rdx"), tvr_rget(s.rg, r), s, cx)
@@ -476,8 +628,12 @@ fn tvr_movzb1(v) = match v
     TrS(p) => TrB(p)
     TrL(l) => if tvr_isnil(l.ts) == 1 and l.c >= 0 and l.c <= 255 then v else TrU
     _      => TrU
-fn tvr_x_movzb(i, s) = if i.ta != "%al" or i.tb != "%rax" then TrsE("movzbq operand form outside the model") else TrsN(tvr_srg(s, tvr_rset(s.rg, "%rax", tvr_movzb1(tvr_rget(s.rg, "%rax")))))
-fn tvr_step(i, s, cx) = let op = i.op in if op == "movq" then tvr_done0(tvr_wr(i.b, tvr_rd(i.a, s), s)) else if op == "leaq" then tvr_done0(tvr_wr(i.b, tvr_lea_val(i.a, s, cx), s)) else if op == "addq" then tvr_x_arith(i, s, cx, 0) else if op == "subq" then tvr_x_arith(i, s, cx, 1) else if op == "imulq" then tvr_x_arith(i, s, cx, 2) else if op == "incq" then tvr_x_incdec(i, s, cx, 1) else if op == "decq" then tvr_x_incdec(i, s, cx, 0 - 1) else if op == "sarq" then tvr_x_sar(i, s) else if op == "andq" then tvr_x_and(i, s) else if op == "orq" then tvr_x_or(i, s) else if op == "xorq" then tvr_x_xor(i, s) else if op == "testq" then tvr_x_test(i, s, 0) else if op == "testb" then tvr_x_test(i, s, 1) else if op == "cmpq" then tvr_x_cmp(i, s) else if op == "cmpb" then tvr_x_cmpb(i, s) else if op == "cqto" then tvr_x_cqto(s) else if op == "idivq" then tvr_x_idiv(i, s, cx) else if op == "pushq" then tvr_x_push(i, s) else if op == "popq" then tvr_x_pop(i, s) else if op == "call" then tvr_x_call(i, s) else if op == "ret" then tvr_x_ret(s) else if op == "jmp" then tvr_x_jmp(i, s) else if op == "movzbq" then tvr_x_movzb(i, s) else if tvr_starts(op, "set") == 1 then tvr_x_set(i, s, slice(op, 3, count(op))) else if tvr_starts(op, "j") == 1 then tvr_x_jcc(i, s, slice(op, 1, count(op))) else if op == "<end>" then TrsE("control leaves the extracted helper code") else TrsE("instruction outside the model")
+fn tvr_lowbyte(v) = let c = tvr_constof(v) in if c.ok == 1 then TrL(tvr_lc(tvr_byte(c.v))) else TrU
+fn tvr_x_movzbm(o, i, s) = match o
+    TroM(d, b) => let v = tvr_load(d, b, s) in if tvr_verr(v) != "" then TrsE(tvr_verr(v)) else tvr_done0(tvr_wr(i.b, tvr_lowbyte(v), s))
+    _          => TrsE("movzbq operand form outside the model")
+fn tvr_x_movzb(i, s) = if i.ta != "%al" then tvr_x_movzbm(i.a, i, s) else if i.tb != "%rax" then TrsE("movzbq operand form outside the model") else TrsN(tvr_srg(s, tvr_rset(s.rg, "%rax", tvr_movzb1(tvr_rget(s.rg, "%rax")))))
+fn tvr_step(i, s, cx) = let op = i.op in if op == "movq" then tvr_x_mov(i, s) else if op == "leaq" then tvr_done0(tvr_wr(i.b, tvr_lea_val(i.a, s, cx), s)) else if op == "addq" then tvr_x_arith(i, s, cx, 0) else if op == "subq" then tvr_x_arith(i, s, cx, 1) else if op == "imulq" then tvr_x_arith(i, s, cx, 2) else if op == "incq" then tvr_x_incdec(i, s, cx, 1) else if op == "decq" then tvr_x_incdec(i, s, cx, 0 - 1) else if op == "sarq" then tvr_x_sar(i, s) else if op == "andq" then tvr_x_and(i, s) else if op == "orq" then tvr_x_or(i, s) else if op == "xorq" then tvr_x_xor(i, s) else if op == "testq" then tvr_x_test(i, s, 0) else if op == "testb" then tvr_x_test(i, s, 1) else if op == "cmpq" then tvr_x_cmp(i, s) else if op == "cmpb" then tvr_x_cmpb(i, s) else if op == "cqto" then tvr_x_cqto(s) else if op == "idivq" then tvr_x_idiv(i, s, cx) else if op == "pushq" then tvr_x_push(i, s) else if op == "popq" then tvr_x_pop(i, s) else if op == "call" then tvr_x_call(i, s) else if op == "ret" then tvr_x_ret(s) else if op == "jmp" then tvr_x_jmp(i, s) else if op == "movzbq" then tvr_x_movzb(i, s) else if tvr_starts(op, "set") == 1 then tvr_x_set(i, s, slice(op, 3, count(op))) else if tvr_starts(op, "j") == 1 then tvr_x_jcc(i, s, slice(op, 1, count(op))) else if op == "<end>" then TrsE("control leaves the extracted helper code") else TrsE("instruction outside the model")
 
 ## --- specification checks at the end of a path ---
 fn tvr_res0() = {np: 0, nob: 0, err: ""}
@@ -489,12 +645,21 @@ fn tvr_cand(a, b) = if a.why != "" then a else if b.why != "" then b else {why: 
 fn tvr_need(s, p, msg) = if tvr_implied(s.cs, p) == 1 then tvr_cok(1) else tvr_cno(msg)
 ## the mathematical result of the helper as a form; ok == 0 when the operation has none (cmp, eq, ...)
 fn tvr_math(cx) = let op = cx.op in if op == "add" then tvr_ladd(cx.al, cx.bl) else if op == "sub" then tvr_lsub(cx.al, cx.bl) else if op == "mul" then tvr_lok({c: 0, ts: Cons({a: 2, k: 1}, Nil)}) else if op == "div" or op == "idiv" then tvr_lok(tvr_la(3)) else if op == "mod" or op == "imod" then tvr_lok(tvr_la(4)) else if op == "wadd" or op == "wsub" or op == "wmul" then tvr_lok(tvr_la(5)) else if op == "mkint" then tvr_lok(cx.al) else if op == "qnext" then tvr_ladd(cx.al, tvr_lc(1)) else tvr_lbad()
+## a*b when the path fixes one factor to a small constant k: a*b IS k times the other factor (arithmetic), so the
+## product atom is rewritten before a result is compared with the specification
+fn tvr_single_val(cs, atom) = let e = tvr_cs_find(cs, "1*" + str(atom) + ";") in if e.lo.k != 0 or e.hi.k != 0 then {ok: 0, v: 0} else if tvr_wcmp(e.lo, e.hi) != 0 or tvr_wfit(e.lo) == 0 then {ok: 0, v: 0} else let v = tvr_wint(e.lo) in if v > 4096 or v < 0 - 4096 then {ok: 0, v: 0} else {ok: 1, v: v}
+fn tvr_canon2r(l, k2, v, other) = let a1 = tvr_ladd(l, {c: 0, ts: Cons({a: 2, k: 0 - k2}, Nil)}) in let a2 = tvr_lscale(tvr_la(other), k2 * v) in if a1.ok == 0 or a2.ok == 0 then l else let r = tvr_ladd(a1.v, a2.v) in if r.ok == 1 then r.v else l
+fn tvr_canon2(cs, l, cx) = let k2 = tvr_coef(l.ts, 2) in if k2 == 0 then l else let sb = tvr_single_val(cs, tvr_bi(cx)) in if sb.ok == 1 then tvr_canon2r(l, k2, sb.v, 0) else let sa = tvr_single_val(cs, 0) in if sa.ok == 1 then tvr_canon2r(l, k2, sa.v, tvr_bi(cx)) else l
+fn tvr_islin_c(v, l, s, cx) = match v
+    TrL(x) => if tvr_lkey(tvr_canon2(s.cs, x, cx)) == tvr_lkey(l) then 1 else 0
+    _      => 0
+fn tvr_math_c(s, cx) = let m = tvr_math(cx) in if m.ok == 1 then tvr_lok(tvr_canon2(s.cs, m.v, cx)) else m
 fn tvr_word2(m) = let d = tvr_lscale(m, 2) in if d.ok == 0 then tvr_lbad() else tvr_ladd(d.v, tvr_lc(1))
-fn tvr_chk_box(c, m, s) = if tvr_islin(c.f0, tvr_lc(3)) == 0 then tvr_cno("boxed result: the header word is not 3") else if c.sz < 16 or tvr_islin(c.f8, m) == 0 then tvr_cno("boxed result: the payload is not the specified result") else tvr_need(s, tvr_pnot(tvr_pfit63(m)), "boxed result is not proven to need 64 bits (non-canonical box)")
+fn tvr_chk_box(c, m, s, cx) = if tvr_islin(c.f0, tvr_lc(3)) == 0 then tvr_cno("boxed result: the header word is not 3") else if c.sz < 16 or tvr_islin_c(c.f8, m, s, cx) == 0 then tvr_cno("boxed result: the payload is not the specified result") else tvr_need(s, tvr_pnot(tvr_pfit63(m)), "boxed result is not proven to need 64 bits (non-canonical box)")
 ## %rax is W(m)
-fn tvr_chk_word(v, m, s) = match v
-    TrL(l)  => let e = tvr_word2(m) in if e.ok == 1 and tvr_lkey(l) == tvr_lkey(e.v) then tvr_need(s, tvr_pfit63(m), "immediate result is not proven to fit 63 bits") else tvr_cno("%rax is not the immediate word 2m+1 of the specified result")
-    TrP(id) => tvr_chk_box(tvr_cell(s.cells, id), m, s)
+fn tvr_chk_word(v, m, s, cx) = match v
+    TrL(l)  => let e = tvr_word2(m) in if e.ok == 1 and tvr_lkey(tvr_canon2(s.cs, l, cx)) == tvr_lkey(e.v) then tvr_need(s, tvr_pfit63(m), "immediate result is not proven to fit 63 bits") else tvr_cno("%rax is not the immediate word 2m+1 of the specified result")
+    TrP(id) => tvr_chk_box(tvr_cell(s.cells, id), m, s, cx)
     _       => tvr_cno("%rax is not proven to be the canonical word of the specified result")
 fn tvr_chk_cmp(v, d, s) = let c = tvr_constof(v) in if c.ok == 0 then tvr_cno("%rax is not a constant comparison result") else if c.v == 0 - 1 then tvr_need(s, tvr_plt0(d), "returns -1 on a path where a < b is not proven") else if c.v == 0 then tvr_need(s, tvr_peq(d, 0), "returns 0 on a path where a == b is not proven") else if c.v == 1 then tvr_need(s, tvr_pgt0(d), "returns 1 on a path where a > b is not proven") else tvr_cno("%rax is not -1, 0 or 1")
 fn tvr_same_zero(pl, d) = if tvr_isnil(pl.ts) == 1 or tvr_isnil(d.ts) == 1 or pl.c != 0 or d.c != 0 then 0 else if tvr_tskey(tvr_norm(pl.ts).ts) == tvr_tskey(tvr_norm(d.ts).ts) then 1 else 0
@@ -502,7 +667,7 @@ fn tvr_chk_eq(v, d, s) = match v
     TrB(p) => if p.neg == 0 and tvr_wcmp(p.lo, tvr_w(0)) == 0 and tvr_wcmp(p.hi, tvr_w(0)) == 0 and tvr_same_zero(p.l, d) == 1 then tvr_cok(1) else tvr_cno("%rax is a flag of another comparison than a == b")
     _      => let c = tvr_constof(v) in if c.ok == 0 then tvr_cno("%rax is not a 0/1 equality result") else if c.v == 1 then tvr_need(s, tvr_peq(d, 0), "returns 1 on a path where a == b is not proven") else if c.v == 0 then tvr_need(s, tvr_pnot(tvr_peq(d, 0)), "returns 0 on a path where a != b is not proven") else tvr_cno("%rax is not 0 or 1")
 fn tvr_chk_lin(v, l, what) = if tvr_islin(v, l) == 1 then tvr_cok(1) else tvr_cno(what)
-fn tvr_ret_val(s, cx) = let op = cx.op in let rax = tvr_rget(s.rg, "%rax") in let m = tvr_math(cx) in let d = tvr_lsub(cx.al, cx.bl) in if op == "add" or op == "sub" or op == "mul" or op == "wadd" or op == "wsub" or op == "wmul" or op == "mkint" then (if m.ok == 0 then tvr_cno("the specified result is not representable") else tvr_chk_word(rax, m.v, s)) else if op == "div" or op == "mod" then tvr_cand(tvr_need(s, tvr_pnot(tvr_peq(cx.bl, 0)), "returns on a path where b != 0 is not proven"), tvr_chk_word(rax, m.v, s)) else if op == "idiv" or op == "imod" then tvr_cand(tvr_need(s, tvr_pnot(tvr_peq(cx.bl, 0)), "returns on a path where b != 0 is not proven"), tvr_chk_lin(rax, m.v, "%rax is not the specified quotient / remainder")) else if op == "cmp" then (if d.ok == 0 then tvr_cno("a - b is not representable") else tvr_chk_cmp(rax, d.v, s)) else if op == "eq" then (if d.ok == 0 then tvr_cno("a - b is not representable") else tvr_chk_eq(rax, d.v, s)) else if op == "uint" then tvr_chk_lin(rax, cx.al, "%rax is not the raw value of the operand") else if op == "un2" then tvr_cand(tvr_chk_lin(rax, cx.al, "%rax is not the raw value of the first operand"), tvr_chk_lin(tvr_rget(s.rg, "%rcx"), cx.bl, "%rcx is not the raw value of the second operand")) else if op == "ustk" then tvr_cok(1) else if op == "cond" then (if cx.ka == 0 then tvr_cno("returns for an immediate integer (the specification is the __rt_not_bool trap)") else tvr_chk_lin(rax, tvr_lc(3), "%rax is not the word of true (3)")) else if op == "qnext" then (if tvr_islin(rax, tvr_lc(0)) == 1 then tvr_need(s, tvr_peq(cx.al, tvr_max64()), "returns 0 on a path where a == 2^63-1 is not proven") else if m.ok == 0 then tvr_cno("the specified result is not representable") else tvr_chk_word(rax, m.v, s)) else tvr_cno("no specification for this helper")
+fn tvr_ret_val(s, cx) = let op = cx.op in let rax = tvr_rget(s.rg, "%rax") in let m = tvr_math_c(s, cx) in let d = tvr_lsub(cx.al, cx.bl) in if op == "add" or op == "sub" or op == "mul" or op == "wadd" or op == "wsub" or op == "wmul" or op == "mkint" then (if m.ok == 0 then tvr_cno("the specified result is not representable") else tvr_chk_word(rax, m.v, s, cx)) else if op == "div" or op == "mod" then tvr_cand(tvr_need(s, tvr_pnot(tvr_peq(cx.bl, 0)), "returns on a path where b != 0 is not proven"), tvr_chk_word(rax, m.v, s, cx)) else if op == "idiv" or op == "imod" then tvr_cand(tvr_need(s, tvr_pnot(tvr_peq(cx.bl, 0)), "returns on a path where b != 0 is not proven"), tvr_chk_lin(rax, m.v, "%rax is not the specified quotient / remainder")) else if op == "cmp" then (if d.ok == 0 then tvr_cno("a - b is not representable") else tvr_chk_cmp(rax, d.v, s)) else if op == "eq" then (if d.ok == 0 then tvr_cno("a - b is not representable") else tvr_chk_eq(rax, d.v, s)) else if op == "uint" then tvr_chk_lin(rax, cx.al, "%rax is not the raw value of the operand") else if op == "un2" then tvr_cand(tvr_chk_lin(rax, cx.al, "%rax is not the raw value of the first operand"), tvr_chk_lin(tvr_rget(s.rg, "%rcx"), cx.bl, "%rcx is not the raw value of the second operand")) else if op == "ustk" then tvr_cok(1) else if op == "cond" then (if cx.ka == 0 then tvr_cno("returns for an immediate integer (the specification is the __rt_not_bool trap)") else tvr_chk_lin(rax, tvr_lc(3), "%rax is not the word of true (3)")) else if op == "qnext" then (if tvr_islin(rax, tvr_lc(0)) == 1 then tvr_need(s, tvr_peq(cx.al, tvr_max64()), "returns 0 on a path where a == 2^63-1 is not proven") else if m.ok == 0 then tvr_cno("the specified result is not representable") else tvr_chk_word(rax, m.v, s, cx)) else tvr_cno("no specification for this helper")
 fn tvr_all_regs() = Cons("%rax", Cons("%rcx", Cons("%rdx", Cons("%rbx", Cons("%rbp", Cons("%rsi", Cons("%rdi", Cons("%r8", Cons("%r9", Cons("%r10", Cons("%r11", Cons("%r12", Cons("%r13", Cons("%r14", Cons("%r15", Nil)))))))))))))))
 fn tvr_drop(xs, x) = match xs
     Nil        => Nil
@@ -517,8 +682,8 @@ fn tvr_stack_ok(stk, cx) = match stk
 fn tvr_ret_check(s, cx) = if tvr_stack_ok(s.stk, cx) == 0 then tvr_rerr(if cx.op == "ustk" then "returns without the raw value in the caller's stack slot" else "returns with an unbalanced stack") else let k = tvr_kept(s.rg, tvr_keep(cx.op)) in if k != "" then tvr_rerr("returns with " + k + " changed") else let r = tvr_ret_val(s, cx) in if r.why != "" then tvr_rerr(r.why) else {np: 1, nob: s.nob + r.n, err: ""}
 fn tvr_trap_names() = Cons("__rt_ovf", Cons("__rt_div0", Cons("__rt_not_int", Cons("__rt_not_bool", Cons("__rt_need_int", Nil)))))
 fn tvr_isdivop(op) = if op == "div" or op == "mod" or op == "idiv" or op == "imod" then 1 else 0
-fn tvr_trap_val(l, s, cx) = let op = cx.op in let m = tvr_math(cx) in if l == "__rt_ovf" and (op == "add" or op == "sub" or op == "mul") then (if m.ok == 0 then tvr_cno("the specified result is not representable") else tvr_need(s, tvr_pof(m.v), "reaches __rt_ovf on a path where the result is not proven to overflow 64 bits")) else if l == "__rt_ovf" and tvr_isdivop(op) == 1 then tvr_cand(tvr_need(s, tvr_peq(cx.al, tvr_min64()), "reaches __rt_ovf on a path where a == -2^63 is not proven"), tvr_need(s, tvr_peq(cx.bl, 0 - 1), "reaches __rt_ovf on a path where b == -1 is not proven")) else if l == "__rt_div0" and tvr_isdivop(op) == 1 then tvr_need(s, tvr_peq(cx.bl, 0), "reaches __rt_div0 on a path where b == 0 is not proven") else if l == "__rt_not_bool" and op == "cond" and cx.ka == 0 then tvr_cok(0) else tvr_cno("reaches the trap " + l + ", which the specification does not allow for these inputs")
-fn tvr_trap_check(l, s, cx) = if tvr_has(cx.bad, l) == 1 then tvr_rerr("the trap stub " + l + " is not `leaq <its message>(%rip), %r8; jmp __rt_die3` with the documented text") else let r = tvr_trap_val(l, s, cx) in if r.why != "" then tvr_rerr(r.why) else {np: 1, nob: s.nob + r.n, err: ""}
+fn tvr_trap_val(l, s, cx) = let op = cx.op in let m = tvr_math_c(s, cx) in if l == "__rt_ovf" and (op == "add" or op == "sub" or op == "mul") then (if m.ok == 0 then tvr_cno("the specified result is not representable") else tvr_need(s, tvr_pof(m.v), "reaches __rt_ovf on a path where the result is not proven to overflow 64 bits")) else if l == "__rt_ovf" and tvr_isdivop(op) == 1 then tvr_cand(tvr_need(s, tvr_peq(cx.al, tvr_min64()), "reaches __rt_ovf on a path where a == -2^63 is not proven"), tvr_need(s, tvr_peq(cx.bl, 0 - 1), "reaches __rt_ovf on a path where b == -1 is not proven")) else if l == "__rt_div0" and tvr_isdivop(op) == 1 then tvr_need(s, tvr_peq(cx.bl, 0), "reaches __rt_div0 on a path where b == 0 is not proven") else if l == "__rt_not_bool" and op == "cond" and cx.ka == 0 then tvr_cok(0) else tvr_cno("reaches the trap " + l + ", which the specification does not allow for these inputs")
+fn tvr_trap_check(l, s, cx) = if tvr_has(cx.bad, l) == 1 then tvr_rerr(tvr_stub_why(l)) else let r = tvr_trap_val(l, s, cx) in if r.why != "" then tvr_rerr(r.why) else {np: 1, nob: s.nob + r.n, err: ""}
 
 ## --- the walk: depth-first over the feasible branches ---
 fn tvr_lab_find(labs, l) = match labs
@@ -541,17 +706,23 @@ fn tvr_run1(pc, s, fuel, cx) = match pc
     Cons(i, rest) => if i.lab != "" then (if tvr_has(tvr_trap_names(), i.lab) == 1 then tvr_trap_check(i.lab, s, cx) else tvr_run(tvr_spc(s, rest), fuel, cx)) else tvr_after(tvr_step(i, tvr_spc(s, rest), cx), i, fuel - 1, cx)
 fn tvr_goto(l, s, fuel, cx) = if tvr_has(tvr_trap_names(), l) == 1 then tvr_trap_check(l, s, cx) else let t = tvr_lab_find(cx.labs, l) in if t.ok == 0 then tvr_rerr("jump to " + l + ", which is outside the extracted integer code") else tvr_run(tvr_spc(s, t.pc), fuel, cx)
 fn tvr_branch(p, inv, l, s, fuel, cx) = let a = tvr_assert(s.cs, p, 1) in let b = tvr_assert(s.cs, p, 0) in let ra = if a.ok == 0 then tvr_res0() else if inv == 0 then tvr_goto(l, tvr_refine(s, a.cs, p, 1), fuel, cx) else tvr_run(tvr_refine(s, a.cs, p, 1), fuel, cx) in if ra.err != "" then ra else let rb = if b.ok == 0 then tvr_res0() else if inv == 0 then tvr_run(tvr_refine(s, b.cs, p, 0), fuel, cx) else tvr_goto(l, tvr_refine(s, b.cs, p, 0), fuel, cx) in tvr_radd(ra, rb)
+## the on-demand split: the instruction i is executed again under p and under not p (s is the state before it)
+fn tvr_split(p, i, s, fuel, cx) = if fuel <= 0 then tvr_rerr("a path does not close within the step budget") else let a = tvr_assert(s.cs, p, 1) in let b = tvr_assert(s.cs, p, 0) in let ra = if a.ok == 0 then tvr_res0() else tvr_after(tvr_step(i, tvr_refine(s, a.cs, p, 1), cx), i, fuel - 1, cx) in if ra.err != "" then ra else let rb = if b.ok == 0 then tvr_res0() else tvr_after(tvr_step(i, tvr_refine(s, b.cs, p, 0), cx), i, fuel - 1, cx) in tvr_radd(ra, rb)
 fn tvr_after(r, i, fuel, cx) = match r
     TrsN(s)            => tvr_run(s, fuel, cx)
     TrsJ(l, s)         => tvr_goto(l, s, fuel, cx)
     TrsC(c, l, s)      => if c == 1 then tvr_goto(l, s, fuel, cx) else tvr_run(s, fuel, cx)
     TrsB(p, inv, l, s) => tvr_branch(p, inv, l, s, fuel, cx)
     TrsRet(s)          => tvr_ret_check(s, cx)
+    TrsQ(p, s)         => tvr_split(p, i, s, fuel, cx)
     TrsE(m)            => tvr_rerr(m + ": `" + i.txt + "`")
 
 ## --- assembly text: the spans of the helper code, parsed. A span starts at one of the labels below, runs through
 ##     local `.L` labels and ends (with an <end> marker) at any other label or directive. ---
-fn tvr_span_labels() = Cons("mkint", Cons("__rt_uint", Cons("__rt_uint1", Cons("__rt_cond", Cons("__rt_ustk", Cons("__rt_ustk1", Cons("__rt_un2", Cons("__rt_isstr", Cons("__rt_is1", Cons("__rt_is0", Cons(".Lrt_anyf", Cons(".Lrt_anyf1", Cons(".Lrt_isf1", Cons(".Lrt_isf0", Cons(".Lrt_anyd", Cons(".Lrt_anyd1", Cons(".Lrt_isd1", Cons(".Lrt_isd0", Cons("__rt_idiv", Cons("__rt_imod", Cons("cmpv", Cons("cmpvi", Cons("cmpvlt", Cons("cmpvgt", Cons("addv", Cons("__rt_sub", Cons("__rt_mul", Cons("__rt_div", Cons("__rt_mod", Cons("__rt_wadd", Cons("__rt_wsub", Cons("__rt_wmul", Cons("__rt_qnext", Cons("eqv", Cons("eqvi", Cons("eqv0", Cons("__rt_need_int", Cons("__rt_div0", Cons("__rt_ovf", Cons("__rt_not_int", Cons("__rt_not_bool", Cons("__gc_pop", Cons("__lume_alloc_a", Cons("__gc_miss_a", Cons("__gc_miss_s", Cons("__gc_refill", Nil))))))))))))))))))))))))))))))))))))))))))))))
+fn tvr_span_labels() = Cons("mkint", Cons("__rt_uint", Cons("__rt_uint1", Cons("__rt_cond", Cons("__rt_ustk", Cons("__rt_ustk1", Cons("__rt_un2", Cons("__rt_isstr", Cons("__rt_is1", Cons("__rt_is0", Cons(".Lrt_anyf", Cons(".Lrt_anyf1", Cons(".Lrt_isf1", Cons(".Lrt_isf0", Cons(".Lrt_anyd", Cons(".Lrt_anyd1", Cons(".Lrt_isd1", Cons(".Lrt_isd0", Cons("__rt_idiv", Cons("__rt_imod", Cons("cmpv", Cons("cmpvi", Cons("cmpvlt", Cons("cmpvgt", Cons("addv", Cons("__rt_sub", Cons("__rt_mul", Cons("__rt_div", Cons("__rt_mod", Cons("__rt_wadd", Cons("__rt_wsub", Cons("__rt_wmul", Cons("__rt_qnext", Cons("eqv", Cons("eqvi", Cons("eqv0", Cons("__rt_need_int", Cons("__rt_div0", Cons("__rt_ovf", Cons("__rt_not_int", Cons("__rt_not_bool", Cons("__gc_pop", Cons("__lume_alloc_a", Cons("__gc_miss_a", Cons("__gc_miss_s", Cons("__gc_refill", tvr_span_labels2()))))))))))))))))))))))))))))))))))))))))))))))
+## the routines the helpers call or jump to since the integer runtime is Lume source compiled by `lumec --raw`
+## (compiler/stage1/rt/rt_text.src, rt_fail.src, rt_f64.src): each is followed instruction by instruction
+fn tvr_span_labels2() = Cons("__rt_mkbox", Cons("rt_int", Cons("rt_isstrv", Cons("__rt_anyf", Cons("rtf_isf", Cons("__rt_anyd", Cons("rt_addt", Cons("rt_addv2", Cons("rt_addi", Cons("rt_addi2", Cons("rt_subi", Cons("rt_subi2", Cons("rt_muli", Cons("rt_muli2", Cons("rt_divi", Cons("rt_cmpi", Cons("rt_cmpv2", Cons("rt_eqp", Cons("rt_eqw1", Nil)))))))))))))))))))
 fn tvr_msg_labels() = Cons("__rt_ovf_msg", Cons("__rt_dzero_msg", Cons("__rt_nint_msg", Cons("__rt_nbool_msg", Cons("__rt_nneed_msg", Nil)))))
 fn tvr_opnd_mem(t) = let p = tvr_find(t, "(", 0) in if p < 0 then TroX else let inner = slice(t, p + 1, count(t) - 1) in let d = slice(t, 0, p) in if count(inner) < 2 or at(inner, 0) != "%" or tvr_find(inner, ",", 0) >= 0 then TroX else if d == "" then TroM(0, inner) else if tvr_isint(d) == 1 then TroM(tvr_int(d), inner) else TroX
 fn tvr_opnd(t) = if t == "" then TroN else if at(t, 0) == "%" then TroR(t) else if at(t, 0) == "$" then (if tvr_isint(slice(t, 1, count(t))) == 1 then TroI(tvr_int(slice(t, 1, count(t)))) else TroX) else if tvr_ends(t, ")") == 1 then tvr_opnd_mem(t) else TroS(t)
@@ -577,12 +748,30 @@ fn tvr_stubs() = Cons({l: "__rt_ovf", m: "__rt_ovf_msg", t: "lume: integer overf
 fn tvr_msg_get(msgs, n) = match msgs
     Nil        => ""
     Cons(h, t) => if h.n == n then h.t else tvr_msg_get(t, n)
-fn tvr_stub_ok2(pc, st) = match pc
-    Cons(j, r) => if j.txt == "jmp __rt_die3" then 1 else 0
-    _          => 0
-fn tvr_stub_ok1(pc, st) = match pc
-    Cons(i, r) => if i.txt == "leaq " + st.m + "(%rip), %r8" then tvr_stub_ok2(r, st) else 0
-    _          => 0
+## the stub of a trap: n (0..4) zero arguments pushed (`movq $0, %rax; pushq %rax`), the address of ITS message into
+## %r8 (`leaq <message>(%rip), %r8`, or through %rax), the n arguments popped into distinct registers among
+## %rdi %rsi %rdx %rcx, then `jmp __rt_die3`: exactly the text `fn __rt_ovf() = __rt_die3(0, 0, 0, 0, <message>)` compiles to
+fn tvr_stub_why(l) = "the trap stub " + l + " is not `[zero arguments;] leaq <its message>(%rip) into %r8; jmp __rt_die3` with the documented text"
+fn tvr_stub_skip(pc) = match pc
+    Nil        => Nil
+    Cons(i, r) => if i.lab != "" then tvr_stub_skip(r) else pc
+fn tvr_stub_zeros(pc, n) = match pc
+    Nil        => {n: n, pc: pc}
+    Cons(i, r) => if i.txt == "movq $0, %rax" then tvr_stub_zeros1(r, n) else {n: n, pc: pc}
+fn tvr_stub_zeros1(pc, n) = match pc
+    Nil        => {n: 0 - 1, pc: pc}
+    Cons(j, r) => if j.txt == "pushq %rax" then tvr_stub_zeros(r, n + 1) else {n: 0 - 1, pc: pc}
+fn tvr_stub_msg1(pc) = match pc
+    Nil        => {ok: 0, pc: pc}
+    Cons(i, r) => if i.txt == "movq %rax, %r8" then {ok: 1, pc: r} else {ok: 0, pc: pc}
+fn tvr_stub_msg(pc, st) = match pc
+    Nil        => {ok: 0, pc: pc}
+    Cons(i, r) => if i.txt == "leaq " + st.m + "(%rip), %r8" then {ok: 1, pc: r} else if i.txt == "leaq " + st.m + "(%rip), %rax" then tvr_stub_msg1(r) else {ok: 0, pc: pc}
+fn tvr_stub_argreg(r) = if r == "%rdi" or r == "%rsi" or r == "%rdx" or r == "%rcx" then 1 else 0
+fn tvr_stub_pops(pc, n, seen) = match pc
+    Nil        => 0
+    Cons(i, r) => if n == 0 then (if i.txt == "jmp __rt_die3" then 1 else 0) else if i.op == "popq" and i.tb == "" and tvr_stub_argreg(i.ta) == 1 and tvr_has(seen, i.ta) == 0 then tvr_stub_pops(r, n - 1, Cons(i.ta, seen)) else 0
+fn tvr_stub_ok1(pc, st) = let z = tvr_stub_zeros(tvr_stub_skip(pc), 0) in if z.n < 0 or z.n > 4 then 0 else let m = tvr_stub_msg(z.pc, st) in if m.ok == 0 then 0 else tvr_stub_pops(m.pc, z.n, Nil)
 fn tvr_stub_ok(st, labs, msgs) = let t = tvr_lab_find(labs, st.l) in if t.ok == 0 then 0 else if tvr_msg_get(msgs, st.m) != ".asciz \"" + st.t + "\\n\"" then 0 else tvr_stub_ok1(t.pc, st)
 fn tvr_bad_stubs(sts, labs, msgs) = match sts
     Nil        => Nil
@@ -622,7 +811,8 @@ fn tvr_cases(ins, canon) = if ins == "r1di" then Cons(tvr_case(3, 3, 0), Nil) el
 fn tvr_rg0(names) = match names
     Nil        => Nil
     Cons(n, t) => Cons({n: n, v: TrI(n)}, tvr_rg0(t))
-fn tvr_cs0(c) = let ra = tvr_krange(c.ka) in let rb = tvr_krange(c.kb) in let full = tvr_krange(3) in Cons({key: "1*0;", lo: ra.lo, hi: ra.hi, ex: Nil}, Cons({key: "1*1;", lo: rb.lo, hi: rb.hi, ex: Nil}, Cons({key: "1*2;", lo: tvr_winf(0 - 1), hi: tvr_winf(1), ex: Nil}, Cons({key: "1*3;", lo: full.lo, hi: full.hi, ex: Nil}, Cons({key: "1*4;", lo: full.lo, hi: full.hi, ex: Nil}, Cons({key: "1*5;", lo: full.lo, hi: full.hi, ex: Nil}, Nil))))))
+fn tvr_cse(atom, lo, hi) = {key: "1*" + str(atom) + ";", ts: Cons({a: atom, k: 1}, Nil), lo: lo, hi: hi, ex: Nil}
+fn tvr_cs0(c) = let ra = tvr_krange(c.ka) in let rb = tvr_krange(c.kb) in let full = tvr_krange(3) in Cons(tvr_cse(0, ra.lo, ra.hi), Cons(tvr_cse(1, rb.lo, rb.hi), Cons(tvr_cse(2, tvr_winf(0 - 1), tvr_winf(1)), Cons(tvr_cse(3, full.lo, full.hi), Cons(tvr_cse(4, full.lo, full.hi), Cons(tvr_cse(5, full.lo, full.hi), Nil))))))
 fn tvr_cellof(atom, id) = {id: id, sz: 16, f0: TrL(tvr_lc(3)), f8: TrL(tvr_la(atom)), fresh: 0}
 fn tvr_cells0(c, two) = let ca = if tvr_isbox(c.ka) == 1 then Cons(tvr_cellof(0, 1), Nil) else Nil in if two == 1 and c.alias == 0 and tvr_isbox(c.kb) == 1 then Cons(tvr_cellof(1, 2), ca) else ca
 fn tvr_state0(h, c, pc) = let rg = tvr_rg0(tvr_all_regs()) in let wa = tvr_word(c.ka, 0, 1) in let wb = if c.alias == 1 then wa else tvr_word(c.kb, 1, 2) in let ins = h.ins in let two = if ins == "w2" or ins == "w2ac" or ins == "r2ac" then 1 else 0 in let rg1 = if ins == "w2" then tvr_rset(tvr_rset(rg, "%rdi", wa), "%rsi", wb) else if ins == "w2ac" or ins == "r2ac" then tvr_rset(tvr_rset(rg, "%rax", wa), "%rcx", wb) else if ins == "w1ax" then tvr_rset(rg, "%rax", wa) else if ins == "w1di" or ins == "r1di" then tvr_rset(rg, "%rdi", wa) else rg in tvr_s(pc, rg1, if ins == "stk" then Cons(TrT, Cons(wa, Nil)) else Cons(TrT, Nil), tvr_cells0(c, two), TrfU, tvr_cs0(c), 0)
@@ -631,7 +821,7 @@ fn tvr_cx(g, h, c) = let al = tvr_la(0) in let bl = if c.alias == 1 then tvr_la(
 fn tvr_case_name(h, c) = if h.ins == "w2" or h.ins == "w2ac" or h.ins == "r2ac" then tvr_kname(c.ka) + "," + tvr_kname(c.kb) + (if c.alias == 1 then " (same cell)" else "") else tvr_kname(c.ka)
 fn tvr_run_cases(g, h, cs, pc, acc) = match cs
     Nil        => acc
-    Cons(c, t) => if acc.err != "" then acc else let r = tvr_run(tvr_state0(h, c, pc), 400, tvr_cx(g, h, c)) in tvr_run_cases(g, h, t, pc, {nc: acc.nc + 1, np: acc.np + r.np, nob: acc.nob + r.nob, err: if r.err != "" then "case " + tvr_case_name(h, c) + ": " + r.err else ""})
+    Cons(c, t) => if acc.err != "" then acc else let r = tvr_run(tvr_state0(h, c, pc), 4000, tvr_cx(g, h, c)) in tvr_run_cases(g, h, t, pc, {nc: acc.nc + 1, np: acc.np + r.np, nob: acc.nob + r.nob, err: if r.err != "" then "case " + tvr_case_name(h, c) + ": " + r.err else ""})
 ## one helper: {nm, spec, ok, nc: cases, np: paths, nob: obligations, why}
 fn tvr_helper(g, h, canon) = let t = tvr_lab_find(g.labs, h.nm) in if t.ok == 0 then {nm: h.nm, spec: h.spec, ok: 0, nc: 0, np: 0, nob: 0, why: "the helper is missing from the assembly"} else let r = tvr_run_cases(g, h, tvr_cases(h.ins, canon), t.pc, {nc: 0, np: 0, nob: 0, err: ""}) in {nm: h.nm, spec: h.spec, ok: if r.err == "" then 1 else 0, nc: r.nc, np: r.np, nob: r.nob, why: r.err}
 fn tvr_helpers_run(g, hs, canon) = match hs
@@ -641,7 +831,7 @@ fn tvr_global(asm) = let p = tvr_scan(asm, count(asm), 0, 0, "", Nil, Nil) in le
 
 ## --- report ---
 ## what rejects the whole text: an ambiguous label, a trap stub that is not the documented one, an allocator fast path that writes other registers
-fn tvr_gerr(g) = if g.dup != "" then "label defined twice in the helper code: " + g.dup else if tvr_isnil(g.bad) == 0 then "the trap stub " + tvr_first(g.bad) + " is not `leaq <its message>(%rip), %r8; jmp __rt_die3` with the documented text" else g.fp
+fn tvr_gerr(g) = if g.dup != "" then "label defined twice in the helper code: " + g.dup else if tvr_isnil(g.bad) == 0 then tvr_stub_why(tvr_first(g.bad)) else g.fp
 fn tvr_first(xs) = match xs
     Nil        => ""
     Cons(h, t) => h
@@ -660,9 +850,11 @@ fn tvr_json_rej(rs, first) = match rs
 fn tvr_json_strs(xs) = match xs
     Nil        => ""
     Cons(h, t) => "\"" + tvr_jesc(h) + "\"" + (if tvr_isnil(t) == 1 then "" else ",") + tvr_json_strs(t)
-fn tvr_axioms() = Cons("A1 allocator: call __lume_alloc_a with a constant size >= 16 returns a fresh cell pointer in %rax and changes only %rax, %r10 and the flags (the fast path's register writes are checked syntactically; the slow path and the collector are not examined)", Cons("A2 __rt_die3 (the tail of every trap stub) does not return", Cons("A3 the x86-64 facts X1..X9 listed under x86_facts, and the assembler's encoding of the text (covered by lasm_gate, not here)", Cons("A4 inputs: an integer operand is an immediate word 2a+1 or a pointer to a cell [3][a] whose a does not fit 63 bits; non-integer operands are outside the specification", Nil))))
-fn tvr_x86_facts() = Cons("X1 mov/lea/push/pop/call/ret/jmp/jcc/setcc/movzbq/cqto leave the flags unchanged; lea adds modulo 2^64 and sets no flag", Cons("X2 add/sub/imul(2-operand)/inc/dec compute modulo 2^64 and set OF exactly when the signed mathematical result does not fit 64 bits", Cons("X3 cmp s,d: ZF iff d == s; jl/jge/jg/jle decide the signed order of d and s for all 64-bit operands", Cons("X4 test x,x: ZF iff x == 0, SF iff x < 0, OF = 0; test $k,x: ZF iff (x and k) == 0; byte forms act on the low byte", Cons("X5 sar $1,x computes floor(x/2) and sets CF to bit 0 of x", Cons("X6 and/or are bitwise (bit 0 of the result is the and/or of the bits 0); xor x,x gives 0", Cons("X7 cqto sign-extends %rax into %rdx; idivq d with that dividend n gives %rax = tdiv(n,d), %rdx = tmod(n,d) unless d == 0 or (n == -2^63 and d == -1), which raise #DE", Cons("X8 setcc writes 1/0 into %al under the condition of the matching jcc; movzbq %al,%rax zero-extends", Cons("X9 little-endian: the low byte of the header word 3 of an integer cell is 3", Nil)))))))))
-fn tvr_json(rs, g, extra) = let nbad = tvr_len(rs) - tvr_sum(rs, 0) in let gerr = tvr_gerr(g) in "{\"ok\":" + (if nbad == 0 and gerr == "" then "true" else "false") + ",\"tool\":\"ltv_rt\",\"helpers\":" + str(tvr_len(rs)) + ",\"helpers_verified\":" + str(tvr_sum(rs, 0)) + ",\"helpers_rejected\":" + str(nbad) + ",\"cases\":" + str(tvr_sum(rs, 3)) + ",\"paths\":" + str(tvr_sum(rs, 1)) + ",\"obligations\":" + str(tvr_sum(rs, 2)) + ",\"allocator_fast_path\":\"" + (if g.fp == "" then "register writes checked" else tvr_jesc(g.fp)) + "\",\"global_error\":\"" + tvr_jesc(gerr) + "\",\"rejections\":[" + tvr_json_rej(rs, 1) + "],\"results\":[" + tvr_json_helpers(rs) + "]" + extra + ",\"axioms\":[" + tvr_json_strs(tvr_axioms()) + "],\"x86_facts\":[" + tvr_json_strs(tvr_x86_facts()) + "]}"
+fn tvr_axioms() = Cons("A1 allocator: call __lume_alloc_a with a constant size >= 16 returns a fresh cell pointer in %rax and changes only %rax, %r10 and the flags (the fast path's register writes are checked syntactically; the slow path and the collector are not examined)", Cons("A2 __rt_die3 (the tail of every trap stub) does not return; its code is not examined", Cons("A3 the x86-64 facts X1..X10 listed under x86_facts, and the assembler's encoding of the text (covered by lasm_gate, not here)", Cons("A4 inputs: an integer operand is an immediate word 2a+1 or a pointer to a cell [3][a] whose a does not fit 63 bits; non-integer operands are outside the specification", Nil))))
+## the arithmetic the proofs use beyond linear ranges: theorems about integers (proof sketches in the header), no assumption about the machine
+fn tvr_arith_facts() = Cons("W1 wrap64(l) = l when l fits 64 bits, l - 2^64 when 2^63 <= l < 2^64, l + 2^64 when -2^64 <= l < -2^63; a word known modulo 2^64 is used as a signed value only after a case split of the path on these windows", Cons("P1 a*b with the factor b fixed to a constant k is k*a; the exact product a*b divided by a factor proven non-zero gives the other factor and the remainder 0", Cons("M1 for signed 64-bit x, y with y != 0 and y != -1: when x*y does not fit 64 bits, idivq does not fault on (wrap64(x*y), y) and tdiv(wrap64(x*y), y) != x", Nil)))
+fn tvr_x86_facts() = Cons("X1 mov/lea/push/pop/call/ret/jmp/jcc/setcc/movzbq/cqto leave the flags unchanged; lea adds modulo 2^64 and sets no flag", Cons("X2 add/sub/imul(2-operand)/inc/dec compute modulo 2^64 and set OF exactly when the signed mathematical result does not fit 64 bits", Cons("X3 cmp s,d: ZF iff d == s; jl/jge/jg/jle decide the signed order of d and s for all 64-bit operands", Cons("X4 test x,x: ZF iff x == 0, SF iff x < 0, OF = 0; test $k,x: ZF iff (x and k) == 0; byte forms act on the low byte", Cons("X5 sar $1,x computes floor(x/2) and sets CF to bit 0 of x", Cons("X6 and/or/xor are bitwise (bit 0 and the sign bit 63 of the result are the and/or/xor of those bits of the operands; x and 1 is bit 0 of x); xor x,x gives 0", Cons("X7 cqto sign-extends %rax into %rdx; idivq d with that dividend n gives %rax = tdiv(n,d), %rdx = tmod(n,d) unless d == 0 or (n == -2^63 and d == -1), which raise #DE", Cons("X8 setcc writes 1/0 into %al under the condition of the matching jcc; movzbq %al,%rax zero-extends; movzbq (m),r loads the byte at m zero-extended", Cons("X9 little-endian: the byte at the address of a word is its low byte (the low byte of the header word 3 of an integer cell is 3)", Cons("X10 the stack: push/pop/call/ret move %rsp by one 64-bit slot, sub/add $8n,%rsp by n slots; movq %rsp,r gives the address of the top slot, d(r) addresses the slot d/8 places from it, movq r,%rsp returns to it", Nil))))))))))
+fn tvr_json(rs, g, extra) = let nbad = tvr_len(rs) - tvr_sum(rs, 0) in let gerr = tvr_gerr(g) in "{\"ok\":" + (if nbad == 0 and gerr == "" then "true" else "false") + ",\"tool\":\"ltv_rt\",\"helpers\":" + str(tvr_len(rs)) + ",\"helpers_verified\":" + str(tvr_sum(rs, 0)) + ",\"helpers_rejected\":" + str(nbad) + ",\"cases\":" + str(tvr_sum(rs, 3)) + ",\"paths\":" + str(tvr_sum(rs, 1)) + ",\"obligations\":" + str(tvr_sum(rs, 2)) + ",\"allocator_fast_path\":\"" + (if g.fp == "" then "register writes checked" else tvr_jesc(g.fp)) + "\",\"global_error\":\"" + tvr_jesc(gerr) + "\",\"rejections\":[" + tvr_json_rej(rs, 1) + "],\"results\":[" + tvr_json_helpers(rs) + "]" + extra + ",\"axioms\":[" + tvr_json_strs(tvr_axioms()) + "],\"x86_facts\":[" + tvr_json_strs(tvr_x86_facts()) + "],\"arithmetic_facts\":[" + tvr_json_strs(tvr_arith_facts()) + "]}"
 fn tvr_result(rs, g, extra) = let gerr = tvr_gerr(g) in let bad = tvr_first_bad(rs) in {ok: if bad == "" and gerr == "" then 1 else 0, n_helpers: tvr_sum(rs, 0), n_paths: tvr_sum(rs, 1), n_obl: tvr_sum(rs, 2), report_json: tvr_json(rs, g, extra), err: if gerr != "" then gerr else bad, results: rs}
 
 ## --- entry points ---
@@ -691,8 +883,20 @@ fn tvr_main(input) = let asmp = tvr_get(input, "asm") in let root = tvr_get(inpu
 
 ## --- self-tests (`./lume test compiler/stage1/ltv_rt.src`): the wide arithmetic, the constraint store, and the
 ##     verifier on hand-written helper text, with a wrong variant next to every accepted one ---
-fn tvr_t_stubs() = "__rt_dzero_msg:\n    .asciz \"lume: division by zero\\n\"\n__rt_ovf_msg:\n    .asciz \"lume: integer overflow\\n\"\n    .section .text\n__rt_div0:\n    leaq __rt_dzero_msg(%rip), %r8\n    jmp __rt_die3\n__rt_ovf:\n    leaq __rt_ovf_msg(%rip), %r8\n    jmp __rt_die3\n__rt_die3:\n    ret\n"
-fn tvr_t_mkint(jcc) = "mkint:\n    movq %rdi, %rax\n    addq %rax, %rax\n    " + jcc + " .Lrt_mkint_box\n    incq %rax\n    ret\n.Lrt_mkint_box:\n    movq %rdi, %r11\n    movq $16, %rdi\n    call __lume_alloc_a\n    movq $3, (%rax)\n    movq %r11, 8(%rax)\n    ret\n"
+## the trap stubs as `lumec --raw` emits them (msg: the message label the overflow stub loads)
+fn tvr_t_stubs_m(msg) = "__rt_dzero_msg:\n    .asciz \"lume: division by zero\\n\"\n__rt_ovf_msg:\n    .asciz \"lume: integer overflow\\n\"\n__rt_nint_msg:\n    .asciz \"lume: type error: arithmetic needs integers\\n\"\n    .section .text\n" + "__rt_div0:\n.Lrw___rt_div0__lf_top:\n    movq $0, %rax\n    pushq %rax\n    movq $0, %rax\n    pushq %rax\n    movq $0, %rax\n    pushq %rax\n    movq $0, %rax\n    pushq %rax\n    leaq __rt_dzero_msg(%rip), %rax\n    movq %rax, %r8\n    popq %rcx\n    popq %rdx\n    popq %rsi\n    popq %rdi\n    jmp __rt_die3\n    ret\n    #p2align\n" + "__rt_ovf:\n.Lrw___rt_ovf__lf_top:\n    movq $0, %rax\n    pushq %rax\n    movq $0, %rax\n    pushq %rax\n    movq $0, %rax\n    pushq %rax\n    movq $0, %rax\n    pushq %rax\n    " + "leaq " + msg + "(%rip), %rax\n" + "    movq %rax, %r8\n    popq %rcx\n    popq %rdx\n    popq %rsi\n    popq %rdi\n    jmp __rt_die3\n    ret\n    #p2align\n" + "__rt_not_int:\n.Lrw___rt_not_int__lf_top:\n    movq $0, %rax\n    pushq %rax\n    movq $0, %rax\n    pushq %rax\n    movq $0, %rax\n    pushq %rax\n    movq $0, %rax\n    pushq %rax\n    leaq __rt_nint_msg(%rip), %rax\n    movq %rax, %r8\n    popq %rcx\n    popq %rdx\n    popq %rsi\n    popq %rdi\n    jmp __rt_die3\n    ret\n    #p2align\n" + "__rt_die3:\n    ret\n"
+fn tvr_t_stubs() = tvr_t_stubs_m("__rt_ovf_msg")
+## mkint and __rt_mkbox as emitted; jcc is the branch after `cmpq %rdi, %rax` (`jne .Lrw_mkint__lf_0c` in the real text)
+fn tvr_t_mkint(jcc) = "mkint:\n.Lrw_mkint__lf_top:\n    movq %rdi, %rax\n    addq %rdi, %rax\n    sarq $1, %rax\n    cmpq %rdi, %rax\n" + "    " + jcc + " .Lrw_mkint__lf_0c\n" + "    movq %rdi, %rax\n    addq %rdi, %rax\n    addq $1, %rax\n    ret\n.Lrw_mkint__lf_0c:\n    movq %rdi, %rax\n    movq %rax, %rdi\n    jmp __rt_mkbox\n    ret\n    #p2align\n" + "__rt_mkbox:\n.Lrw___rt_mkbox__lf_top:\n    pushq %rdi\n    movq $16, %rax\n    movq %rax, %rdi\n    call __lume_alloc_a\n    popq %rdi\n    movq %rax, %r11\n    movq %r11, %rax\n    movq %rax, %r10\n    movq $3, %rax\n    movq %rax, %rcx\n    movq %r10, %rax\n    movq %rcx, (%rax)\n    xorq %rax, %rax\n    movq %r11, %rax\n    addq $8, %rax\n    movq %rax, %r9\n    movq %rdi, %rax\n    movq %rax, %rcx\n    movq %r9, %rax\n    movq %rcx, (%rax)\n    xorq %rax, %rax\n    movq %r11, %rax\n    ret\n    #p2align\n"
+fn tvr_t_int() = "rt_int:\n.Lrw_rt_int__lf_top:\n    movq %rdi, %rax\n    andq $1, %rax\n    cmpq $1, %rax\n    jne .Lrw_rt_int__lf_0e\n    movq %rdi, %rax\n    sarq $1, %rax\n    ret\n.Lrw_rt_int__lf_0e:\n    testq $7, %rdi\n    jne .Lrw_rt_int__lf_1c\n    cmpq $0, %rdi\n    je .Lrw_rt_int__lf_1c\n    movzbq (%rdi), %rax\n    cmpq $3, %rax\n    jne .Lrw_rt_int__lf_2c\n    movq %rdi, %rax\n    addq $8, %rax\n    movq (%rax), %rax\n    ret\n.Lrw_rt_int__lf_2c:\n    jmp __rt_not_int\n.Lrw_rt_int__lf_1c:\n    jmp __rt_not_int\n    ret\n    #p2align\n"
+## rt_subi and rt_subi2 as emitted; jcc is the branch on the sign idiom ((x ^ y) & (x ^ d)) < 0 (`jl` in the real text)
+fn tvr_t_subi(jcc) = "rt_subi:\n.Lrw_rt_subi__lf_top:\n    movq %rdi, %rax\n    pushq %rax\n    movq %rsi, %rax\n    pushq %rax\n    movq %rdi, %rax\n    subq %rsi, %rax\n    movq %rax, %rdx\n    popq %rsi\n    popq %rdi\n    jmp rt_subi2\n    ret\n    #p2align\n" + "rt_subi2:\n.Lrw_rt_subi2__lf_top:\n    movq %rdi, %rax\n    xorq %rsi, %rax\n    movq %rax, %r11\n    movq %rdi, %rax\n    xorq %rdx, %rax\n    movq %rax, %rcx\n    movq %r11, %rax\n    andq %rcx, %rax\n    cmpq $0, %rax\n" + "    " + jcc + " .Lrw_rt_subi2__lf_0c\n" + "    movq %rdx, %rax\n    movq %rax, %rcx\n    addq %rax, %rax\n    jo .Lrw_rt_subi2__lf_1m\n    incq %rax\n    jmp .Lrw_rt_subi2__lf_1k\n.Lrw_rt_subi2__lf_1m:\n    pushq %rdi\n    pushq %rsi\n    pushq %rdx\n    pushq %r8\n    pushq %r9\n    pushq %r10\n    pushq %r11\n    movq %rcx, %rdi\n    call mkint\n    popq %r11\n    popq %r10\n    popq %r9\n    popq %r8\n    popq %rdx\n    popq %rsi\n    popq %rdi\n.Lrw_rt_subi2__lf_1k:\n    ret\n.Lrw_rt_subi2__lf_0c:\n    jmp __rt_ovf\n    ret\n    #p2align\n"
+## rt_muli and rt_muli2 as emitted; jcc is the branch after the division check (`je`), restore the reload of %rbx
+fn tvr_t_muli(jcc, restore) = "rt_muli:\n.Lrw_rt_muli__lf_top:\n    movq %rsi, %rax\n    movq %rax, %rcx\n    movq $0, %rax\n    subq $1, %rax\n    cmpq %rax, %rcx\n    jne .Lrw_rt_muli__lf_0e\n    movq %rdi, %rax\n    movq %rax, %r11\n    movq $0, %rax\n    movq %rax, %rcx\n    movq $9223372036854775807, %rax\n    subq %rax, %rcx\n    movq %rcx, %rax\n    subq $1, %rax\n    cmpq %rax, %r11\n    je .Lrw_rt_muli__lf_2c\n    movq $0, %rax\n    subq %rdi, %rax\n    movq %rax, %rcx\n    addq %rax, %rax\n    jo .Lrw_rt_muli__lf_5m\n    incq %rax\n    jmp .Lrw_rt_muli__lf_5k\n.Lrw_rt_muli__lf_5m:\n    pushq %rdi\n    pushq %rsi\n    pushq %rdx\n    pushq %r8\n    pushq %r9\n    pushq %r10\n    pushq %r11\n    movq %rcx, %rdi\n    call mkint\n    popq %r11\n    popq %r10\n    popq %r9\n    popq %r8\n    popq %rdx\n    popq %rsi\n    popq %rdi\n.Lrw_rt_muli__lf_5k:\n    ret\n.Lrw_rt_muli__lf_2c:\n    jmp __rt_ovf\n.Lrw_rt_muli__lf_0e:\n    cmpq $0, %rsi\n    jne .Lrw_rt_muli__lf_7e\n    movq $1, %rax\n    ret\n.Lrw_rt_muli__lf_7e:\n    movq %rdi, %rax\n    pushq %rax\n    movq %rsi, %rax\n    pushq %rax\n    movq %rdi, %rax\n    movq %rsi, %rcx\n    imulq %rcx, %rax\n    movq %rax, %rdx\n    popq %rsi\n    popq %rdi\n    jmp rt_muli2\n    ret\n    #p2align\n" + "rt_muli2:\n    pushq %rbp\n    movq %rsp, %rbp\n    subq $96, %rsp\n    movq %rbx, -8(%rbp)\n    movq %r12, -16(%rbp)\n    movq %r13, -24(%rbp)\n    movq %rdi, %rbx\n    movq %rsi, %r12\n    movq %rdx, %r13\n.Lrw_rt_muli2_top:\n    movq %r13, %rax\n    movq %r12, %rcx\n    cqto\n    idivq %rcx\n    cmpq %rbx, %rax\n" + "    " + jcc + " .Lrw_rt_muli2_0e\n" + "    call __rt_ovf\n    jmp .Lrw_rt_muli2_0d\n.Lrw_rt_muli2_0e:\n    movq %r13, %rax\n    movq %rax, %rdi\n    addq %rax, %rax\n    jo .Lrw_rt_muli2_2m\n    incq %rax\n    jmp .Lrw_rt_muli2_2k\n.Lrw_rt_muli2_2m:\n    call mkint\n.Lrw_rt_muli2_2k:\n.Lrw_rt_muli2_0d:\n" + restore + "    movq -16(%rbp), %r12\n    movq -24(%rbp), %r13\n    movq %rbp, %rsp\n    popq %rbp\n    ret\n    #p2align\n"
+## the entry of a two-operand helper, written for these tests: both words are unboxed by rt_int, then the tail call
+fn tvr_t_entry(nm, tail) = nm + ":\n    pushq %rsi\n    call rt_int\n    popq %rsi\n    pushq %rax\n    movq %rsi, %rdi\n    call rt_int\n    movq %rax, %rsi\n    popq %rdi\n    jmp " + tail + "\n"
+fn tvr_t_sub(jcc) = tvr_t_stubs() + tvr_t_mkint("jne") + tvr_t_int() + tvr_t_subi(jcc) + tvr_t_entry("__rt_sub", "rt_subi")
+fn tvr_t_mul(jcc, restore) = tvr_t_stubs() + tvr_t_mkint("jne") + tvr_t_int() + tvr_t_muli(jcc, restore) + tvr_t_entry("__rt_mul", "rt_muli")
 fn tvr_t_idiv(guard) = "__rt_idiv:\n    testq %rcx, %rcx\n    je __rt_div0\n" + guard + ".Lrt_rdv1:\n    cqto\n    idivq %rcx\n    ret\n"
 fn tvr_t_guard() = "    cmpq $-1, %rcx\n    jne .Lrt_rdv1\n    movq %rax, %rdx\n    subq $1, %rdx\n    jo __rt_ovf\n"
 fn tvr_t_pick(hs, nm) = match hs
@@ -705,10 +909,27 @@ fn tvr_t_run(text, nm) = tvr_t_one(tvr_helpers_run(tvr_global(text), tvr_t_pick(
 fn test_tvr_wide_arithmetic() = let lo = tvr_wsub(tvr_w(tvr_min64()), tvr_w(1)) in let hi = tvr_wadd(tvr_w(tvr_max64()), tvr_w(1)) in if tvr_wfit(lo) == 0 and tvr_wfit(hi) == 0 and tvr_wint(tvr_wcdiv(lo, 2)) == 0 - tvr_p62() and tvr_wint(tvr_wfdiv(tvr_wsub(tvr_w(tvr_max64()), tvr_w(1)), 2)) == tvr_p62() - 1 and tvr_wint(tvr_wfdiv(tvr_w(0 - 7), 2)) == 0 - 4 and tvr_wint(tvr_wcdiv(tvr_w(0 - 7), 2)) == 0 - 3 and tvr_wint(tvr_wadd(tvr_wadd(tvr_wmuls(tvr_w(tvr_min64()), 2), tvr_w(tvr_max64())), tvr_w(1))) == tvr_min64() and tvr_wfit(tvr_wmuls(tvr_w(tvr_min64()), 2)) == 0 and tvr_wcmp(tvr_winf(0 - 1), lo) < 0 and tvr_wcmp(hi, tvr_winf(1)) < 0 then 1 else 0
 ## two immediates: "2a + 2b + 1 does not overflow" must give exactly "a + b fits 63 bits", and nothing stronger
 fn test_tvr_store_overflow_is_fit63() = let cs = tvr_cs0(tvr_case(0, 0, 0)) in let sum = tvr_ladd(tvr_la(0), tvr_la(1)).v in let w = tvr_ladd(tvr_lscale(sum, 2).v, tvr_lc(1)).v in let no = tvr_assert(cs, tvr_pof(w), 0) in let yes = tvr_assert(cs, tvr_pof(w), 1) in if no.ok == 1 and yes.ok == 1 and tvr_implied(no.cs, tvr_pfit63(sum)) == 1 and tvr_implied(yes.cs, tvr_pnot(tvr_pfit63(sum))) == 1 and tvr_implied(cs, tvr_pfit63(sum)) == 0 and tvr_implied(no.cs, tvr_peq(sum, 0)) == 0 and tvr_implied(yes.cs, tvr_pof(sum)) == 0 then 1 else 0
-fn test_tvr_mkint_verified() = let r = tvr_t_run(tvr_t_mkint("jo"), "mkint") in if r.ok == 1 and r.np == 2 then 1 else 0
-fn test_tvr_mkint_wrong_branch_rejected() = if tvr_t_run(tvr_t_mkint("jno"), "mkint").ok == 0 then 1 else 0
+## a - (-2^63) has the constant part 2^63: it is the form a + 1 * 2^63, adding -2^63 gives a back, and a == -2^63 follows from it being 0
+fn test_tvr_constant_part_beyond_64_bits_is_exact() = let cs = tvr_cs0(tvr_case(3, 3, 0)) in let d = tvr_lsub(tvr_la(0), tvr_lc(tvr_min64())) in let back = tvr_ladd(d.v, tvr_lc(tvr_min64())) in let n = tvr_lscale(tvr_lc(tvr_min64()), 0 - 1) in let eq = tvr_assert(cs, tvr_peq(d.v, 0), 1) in if d.ok == 1 and d.v.c == 0 and tvr_coef(d.v.ts, 6) == 1 and back.ok == 1 and tvr_lkey(back.v) == tvr_lkey(tvr_la(0)) and n.ok == 1 and n.v.c == 0 and tvr_coef(n.v.ts, 6) == 1 and tvr_fits(cs, d.v) == 0 and eq.ok == 1 and tvr_implied(eq.cs, tvr_peq(tvr_la(0), tvr_min64())) == 1 and tvr_implied(cs, tvr_peq(tvr_la(0), tvr_min64())) == 0 then 1 else 0
+## wrap64(2a) for a raw a: undecided -> split on "2a fits"; fits -> 2a; overflow -> split on the side, then 2a - 2^64 / 2a + 2^64
+## and the sign bit follows; the wrapped product a*b has no window, so nothing is derived for it
+fn test_tvr_wrapped_word_splits_then_is_exact() = let cs = tvr_cs0(tvr_case(3, 3, 0)) in let l = tvr_lscale(tvr_la(0), 2).v in let q = tvr_xw(l, cs) in let fit = tvr_assert(cs, tvr_pof(l), 0) in let ovf = tvr_assert(cs, tvr_pof(l), 1) in let dq = tvr_xw(l, ovf.cs) in let hi = tvr_assert(ovf.cs, dq.p, 1) in let lo = tvr_assert(ovf.cs, dq.p, 0) in let pv = tvr_assert(cs, tvr_pof(tvr_ab()), 1) in if q.k == 2 and q.p.of == 1 and tvr_islin(tvr_xw(l, fit.cs).v, l) == 1 and dq.k == 2 and dq.p.of == 0 and hi.ok == 1 and lo.ok == 1 and tvr_islin(tvr_xw(l, hi.cs).v, tvr_ladd(l, tvr_k2(0 - 1)).v) == 1 and tvr_islin(tvr_xw(l, lo.cs).v, tvr_ladd(l, tvr_k2(1)).v) == 1 and tvr_sgn(TrW(l), hi.cs).k == 1 and tvr_sgn(TrW(l), lo.cs).k == 0 and tvr_sgn(TrW(l), cs).k == 2 and pv.ok == 1 and tvr_xw(tvr_ab(), pv.cs).k == 3 then 1 else 0
+## a fact on a + b and facts on a and on b that cannot hold together make the path infeasible
+fn test_tvr_store_contradiction_is_infeasible() = let cs = tvr_cs0(tvr_case(3, 3, 0)) in let sum = tvr_ladd(tvr_la(0), tvr_la(1)).v in let s1 = tvr_assert(cs, tvr_plt0(sum), 1) in let s2 = tvr_assert(s1.cs, tvr_plt0(tvr_la(0)), 0) in let s3 = tvr_assert(s2.cs, tvr_plt0(tvr_la(1)), 0) in let s4 = tvr_assert(s2.cs, tvr_plt0(tvr_la(1)), 1) in if s1.ok == 1 and s2.ok == 1 and s3.ok == 0 and s4.ok == 1 and tvr_implied(s2.cs, tvr_plt0(tvr_la(1))) == 1 then 1 else 0
+fn test_tvr_mkint_verified() = let r = tvr_t_run(tvr_t_mkint("jne"), "mkint") in if r.ok == 1 and r.np == 3 then 1 else 0
+fn test_tvr_mkint_wrong_branch_rejected() = if tvr_t_run(tvr_t_mkint("je"), "mkint").ok == 0 then 1 else 0
+fn test_tvr_mkint_that_always_boxes_rejected() = if tvr_t_run(tvr_t_mkint("jmp"), "mkint").ok == 0 then 1 else 0
 fn test_tvr_idiv_verified() = let r = tvr_t_run(tvr_t_stubs() + tvr_t_idiv(tvr_t_guard()), "__rt_idiv") in if r.ok == 1 and r.np == 4 then 1 else 0
 fn test_tvr_idiv_without_min_guard_rejected() = if tvr_t_run(tvr_t_stubs() + tvr_t_idiv(""), "__rt_idiv").ok == 0 then 1 else 0
-fn test_tvr_missing_helpers_rejected() = let r = tvr_verify_asm(tvr_t_stubs() + tvr_t_mkint("jo")) in if r.ok == 0 and r.n_helpers == 1 then 1 else 0
+fn test_tvr_stub_with_another_message_rejected() = if tvr_t_run(tvr_t_stubs_m("__rt_dzero_msg") + tvr_t_idiv(tvr_t_guard()), "__rt_idiv").ok == 0 then 1 else 0
+## the sign idiom of rt_subi2, ((x ^ y) & (x ^ d)) < 0 with d = wrap64(x - y), decides the overflow of x - y
+fn test_tvr_sub_sign_idiom_verified() = let r = tvr_t_run(tvr_t_sub("jl"), "__rt_sub") in if r.ok == 1 and r.np == 28 then 1 else 0
+fn test_tvr_sub_sign_idiom_inverted_rejected() = if tvr_t_run(tvr_t_sub("jge"), "__rt_sub").ok == 0 and tvr_t_run(tvr_t_sub("jle"), "__rt_sub").ok == 0 then 1 else 0
+## rt_muli2: a frame on %rbp, the product checked by a division (fact M1), callee-saved registers reloaded
+fn test_tvr_mul_division_check_verified() = let r = tvr_t_run(tvr_t_mul("je", "    movq -8(%rbp), %rbx\n"), "__rt_mul") in if r.ok == 1 and r.np == 53 then 1 else 0
+fn test_tvr_mul_division_check_inverted_rejected() = if tvr_t_run(tvr_t_mul("jne", "    movq -8(%rbp), %rbx\n"), "__rt_mul").ok == 0 then 1 else 0
+fn test_tvr_frame_that_loses_rbx_rejected() = let r = tvr_t_run(tvr_t_mul("je", ""), "__rt_mul") in if r.ok == 0 and tvr_ends(r.why, "returns with %rbx changed") == 1 then 1 else 0
+fn test_tvr_frame_reload_from_another_slot_rejected() = if tvr_t_run(tvr_t_mul("je", "    movq -16(%rbp), %rbx\n"), "__rt_mul").ok == 0 then 1 else 0
+fn test_tvr_missing_helpers_rejected() = let r = tvr_verify_asm(tvr_t_stubs() + tvr_t_mkint("jne")) in if r.ok == 0 and r.n_helpers == 1 then 1 else 0
 
 print tvr_main(readall())
