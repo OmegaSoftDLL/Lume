@@ -858,7 +858,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   true e false sao 1 e 0; texto + numero nao e convertido (para). O que fica de fora (ponto flutuante, aritmetica
   sem sinal, colecoes, objetos, entrada / saida, chamadas a outras bibliotecas) nunca e adivinhado: a funcao e
   deixada de fora e o modulo a cita com o motivo; toda funcao escrita passou pela checagem de tipos de Lume. Um
-  `.sql` ou OpenAPI da o modulo do `lume adapt`. Para biblioteca que deve continuar na linguagem dela, use `lume adapt`.
+  `.sql` ou OpenAPI da o modulo de `lume adapt sql` / `lume adapt openapi`. Biblioteca que deve continuar na linguagem dela e ligada com `lume adapt <linguagem>`.
 - **O que esta maquina tem:** `lume chameleon` relata, em
   `doors`, o que as portas encontram nesta maquina (`chameleon_doors_json()`): para cada linguagem o runtime ou
   compilador no PATH, se o sistema o garante, se tem ponte de chamada e sessao. Os itens abaixo descrevem as leis
@@ -1519,13 +1519,13 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume verify-binary [--rebuild] [--rebuild] <binary>
   lume run-verified <binary> [args]
   lume verify-tree <dir>
-  lume cert-attach <binary> <source.src>
+  lume cert-attach [--thin] <binary> <source.src>
   lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]
   lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [dir]
   lume pkg <audit> (served by the POSIX shim, scripts/lume_legacy.sh)
   lume registry <publish|resolve|discover> [--json] [--store <value>] [--target <value>] [--adapter <value>] [--source <value>] [--proof <value>] [--tests <value>] [--cid <value>] [--capability <value>] [--contract-signature <value>]
   lume agent <check|compile|fill|prove|ast|expand|symbols|eval|witness|repair|impact|hashes|grammar|project|bind|skeleton|cegis|synthesize|trace|heal|morph|kernel|c-export|replay|lineage|patch|patch-fn|diff-semver|equiv|check-rot> [--json] <source.src> [arguments] (the name of any `sentience` command is accepted in place of the subcommand)
-  lume adapt <c|c-raw|rust|python|js|ts|node|go|java|csharp|dotnet|sql|openapi|polyglot|all> [--json] [--preprocess] [-o <value>] [--output <value>] [file]
+  lume adapt <c|c-raw|cpp|rust|python|js|javascript|ts|typescript|node|go|java|csharp|cs|dotnet|sql|openapi|swagger|polyglot|all> [--json] [--preprocess] [--door] [-o <value>] [--output <value>] [file]
   lume lsp [--stdio] [--json] [source.src]
   lume dap [--stdio] [--json] [source.src]
   lume repl [--json] [--kernel] [source.src]

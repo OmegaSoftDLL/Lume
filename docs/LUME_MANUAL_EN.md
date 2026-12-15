@@ -884,7 +884,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   number is not converted (it stops). What is outside (floating point, unsigned arithmetic, collections, objects,
   input / output, calls to other libraries) is never guessed: the function is left out and the module names it
   with the reason; every function written has passed the Lume type check. A `.sql` or OpenAPI file gives the
-  `lume adapt` module. For a library that must keep running in its own language, use `lume adapt` instead.
+  module of `lume adapt sql` / `lume adapt openapi`. A library that must keep running in its own language is bound with `lume adapt <language>`.
 - **What this machine has:** `lume chameleon` reports, under `doors`, what
   the doors find on this machine (`chameleon_doors_json()`): for each language the runtime or compiler on PATH,
   whether the system vouches for it, whether it has a call bridge and a session. The items below describe the
@@ -1148,7 +1148,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   lume heal <src.src>                    Counterexample-driven contract self-healer
   lume equiv <spec.src> <fast.src>       Formal algorithmic equivalence prover
   lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <file> [-o out.src] [--json] Write a Lume module with one function per foreign function (6.2.1); without a file: the ecosystem's boundary report
-  lume morph <file> [-o out.src] [--json]  Translate the functions of a Python, JavaScript / TypeScript, C, Rust, Go, Java, C#, Pascal or Clipper file to Lume (6.2.1); a .sql or OpenAPI file gives its `lume adapt` module (`lume morph <legacy_file>`)
+  lume morph <file> [-o out.src] [--json]  Translate the functions of a Python, JavaScript / TypeScript, C, Rust, Go, Java, C#, Pascal or Clipper file to Lume (6.2.1); a .sql or OpenAPI file gives the module that `lume adapt sql` / `lume adapt openapi` writes (`lume morph <legacy_file>`)
   lume neural-kernel <src.src>           GPU/NPU/FPGA RTL differentiable synthesizer
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|dir|bundle] Cryptographically governed self-evolution
 
@@ -1557,13 +1557,13 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume verify-binary [--rebuild] [--rebuild] <binary>
   lume run-verified <binary> [args]
   lume verify-tree <dir>
-  lume cert-attach <binary> <source.src>
+  lume cert-attach [--thin] <binary> <source.src>
   lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]
   lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [dir]
   lume pkg <audit> (served by the POSIX shim, scripts/lume_legacy.sh)
   lume registry <publish|resolve|discover> [--json] [--store <value>] [--target <value>] [--adapter <value>] [--source <value>] [--proof <value>] [--tests <value>] [--cid <value>] [--capability <value>] [--contract-signature <value>]
   lume agent <check|compile|fill|prove|ast|expand|symbols|eval|witness|repair|impact|hashes|grammar|project|bind|skeleton|cegis|synthesize|trace|heal|morph|kernel|c-export|replay|lineage|patch|patch-fn|diff-semver|equiv|check-rot> [--json] <source.src> [arguments] (the name of any `sentience` command is accepted in place of the subcommand)
-  lume adapt <c|c-raw|rust|python|js|ts|node|go|java|csharp|dotnet|sql|openapi|polyglot|all> [--json] [--preprocess] [-o <value>] [--output <value>] [file]
+  lume adapt <c|c-raw|cpp|rust|python|js|javascript|ts|typescript|node|go|java|csharp|cs|dotnet|sql|openapi|swagger|polyglot|all> [--json] [--preprocess] [--door] [-o <value>] [--output <value>] [file]
   lume lsp [--stdio] [--json] [source.src]
   lume dap [--stdio] [--json] [source.src]
   lume repl [--json] [--kernel] [source.src]
