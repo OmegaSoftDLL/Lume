@@ -1085,6 +1085,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   lume test --changed [<arquivo|pasta>...]  Roda os arquivos de teste cujo bundle nao e o que passou por ultimo
                                          (como `check --changed`: editar um modulo roda de novo so quem o usa).
                                          Teste que depende de arquivo, rede ou relogio nao e rodado de novo.
+  lume build <fonte> -o <saida> --report Quantos bytes do arquivo gerado cada arquivo fonte ocupa (bytes,
+                                         fatia, funcoes) e as 15 maiores funcoes, no stderr. Lido da tabela de
+                                         funcoes do proprio arquivo: medido, nao estimado.
   lume build|check|run|test --timings    O tempo de cada fase que rodou, no stderr ao terminar: modulos unidos
                                          (lmod), checado (lcaas), compilado (lumec), montado (lasm).
                                          LUME_TIMINGS=1 faz o mesmo.
@@ -1533,7 +1536,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume targets|--targets [--json]
   lume exports <source.src>
   lume explain <name>
-  lume build [--json] [--timings] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
+  lume build [--json] [--timings] [--report] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
   lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]
   lume test [--json] [--timings] [--changed] [--filter <value>] [--jobs <value>] <source.src>...

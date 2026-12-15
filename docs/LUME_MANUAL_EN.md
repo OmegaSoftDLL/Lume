@@ -1111,6 +1111,9 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   lume test --changed [<file|dir>...]    Run the test files whose bundle is not the one that last passed (as
                                          `check --changed`: an edit in a module reruns the files that use it).
                                          A test that depends on a file, the network or the clock is not rerun.
+  lume build <src> -o <out> --report     How many bytes of the built file each source file occupies (bytes,
+                                         share, functions) and the 15 largest functions, on stderr. Read from
+                                         the function table of the file itself: measured, not estimated.
   lume build|check|run|test --timings    The wall time of each phase that ran, on stderr as it ends: modules
                                          joined (lmod), checked (lcaas), compiled (lumec), assembled (lasm).
                                          LUME_TIMINGS=1 does the same.
@@ -1571,7 +1574,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume targets|--targets [--json]
   lume exports <source.src>
   lume explain <name>
-  lume build [--json] [--timings] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
+  lume build [--json] [--timings] [--report] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
   lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]
   lume test [--json] [--timings] [--changed] [--filter <value>] [--jobs <value>] <source.src>...

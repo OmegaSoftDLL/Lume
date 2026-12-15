@@ -42,6 +42,10 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     the Stage-0 fallback on MINGW / MSYS / CYGWIN.
   - `scripts/devloop_selftest.src` (8 cases). NOT reproduced: request 77 (undefined function accepted by build)
     and request 60 (fmt needing 2-3 passes): the developer's minimal repro is needed.
+  - `lume build --report` (`ld_rp_*`, commit after bdeb35c5): the driver appends a mark and two addresses to the
+    assembly, finds the mark in the built file and reads `__lume_fntab`; no cache when it is on. FIRST FINDING:
+    lfmt carries all of lumec.src (2.37 MB of 2.5 MB of functions): there is NO dead-function elimination; that is
+    the cut for LumeDesk's 21 MB. `--timings` does not print the lmod phase of a build yet.
   - OPEN from 78 / 79: selective import `use m (a, b)`, `--watch` / server mode, per-module incremental check and
     build, `lume build --report` (size per module), dead code / test functions in the binary (not measured),
     lumec / lasm memory. A lex error inside a module IS located (measured); the one seen without a place was the

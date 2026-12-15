@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signature for a library function); one sheet with every builtin and one line per library module. All three read
   the sources, so they cannot go stale.
 - **`lume test --changed [<file|dir>...]`.** Runs the test files whose bundle is not the one that last passed.
+- **`lume build ... --report`.** The bytes of the built file by source file (bytes, share, functions) and its 15
+  largest functions, read from the function table of the file itself (ELF and PE).
 - **`--timings`** on build / check / run / test (or `LUME_TIMINGS=1`): the wall time of each phase that ran.
 
 ### Fixed
