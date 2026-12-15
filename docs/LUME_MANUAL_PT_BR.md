@@ -1096,6 +1096,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                                          modulos lidos (driver). Sob a uniao: uma linha por etapa do lmod
                                          e uma por modulo que levou 20 ms ou mais numa etapa.
                                          LUME_TIMINGS=1 faz o mesmo.
+  LUME_DCE=off lume build ...            Mantem todas as funcoes. Por padrao o programa construido deixa de
+                                         fora as funcoes que nada alcanca (depois de todas as checagens):
+                                         arquivo menor, menos a compilar. Funcoes de teste nao entram.
   lume test --json <src.src>...          Um objeto JSON: ok, diagnostics, tests (file, name, status ok|fail,
                                          ms, message, output), passed, failed, files, jobs, filter, ms
   lume check <src.src> [--json]          Verifica tipos, ownership e efeitos

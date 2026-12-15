@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Dead-function elimination.** A program built by `lume build`, `run` or `test` no longer carries the functions
+  nothing reaches: after every check has passed, the compiler leaves them out of code generation, so there is less
+  to compile, to assemble and to ship (the formatter, which imports the whole compiler for its parser, went from
+  4.74 MB to 478 KB, same output). Reached = the top-level statements, every function with an attribute or an
+  `extern` signature, the closures created in reached code. `LUME_DCE=off` keeps every function; `lumec` on its own
+  is unchanged. A build still refuses everything it refused before: the checks run on the whole program first.
 - **Selective import: `use m (a, b)`.** Only the listed names of the module are visible without a qualifier in
   the file that wrote the list (also `use m as x (a, b)`). A name left out cannot make a use ambiguous; writing it
   unqualified is the new `[R0208]`, at its file and line; `m.name` still reaches it; a listed name the module does

@@ -29,6 +29,14 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- DEAD-FUNCTION ELIMINATION (request 79, smaller executable): 07_driver.src `dfe_*`, between `nf_late` and `lgen_src`
+  in `lumec_compile`, only when LUME_DCE=on (the driver sets it around the lumec call in `ld_compile_assembly0`;
+  `LUME_DCE=off` in the user's environment keeps every function; cache tag `_dfe1`). Roots: Print / ExprS, every Fn
+  with an OSig whose freef > 0 or fromp != "", every `__` function that is not `__lambda_` / `__fnval_` /
+  `__closure_call_`. References: Var, Call, a Str of 96 characters or less, a Rec with `__fn_id` (the closure where
+  it is created). Dispatchers are not walked and their arms are cut to the live closures (`dfe_disp_arms`). A Sig
+  goes with its Fn (lstmt_sig takes the NEXT Fn by position). `lumec` alone (run.sh, bootstrap, `--module`,
+  `--raw`) is unchanged. lfmt 4.74 MB -> 478 KB. The tools of both trees are built with it.
 - SELECTIVE IMPORT (request 78): `use m (a, b)` / `use m as x (a, b)` in lmod (`sel_line`, `extractsel`, the record field
   `sel`, `sel_vis` in `ns_to` and `dup_visible`, `sel_check` = [R0208] for an unlisted name written unqualified or a
   listed name the module does not define). The driver already cut the module word at `(` (`ld_delim`). Holes of a

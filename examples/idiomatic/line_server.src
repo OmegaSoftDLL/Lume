@@ -1,0 +1,67 @@
+## line_server.src -- an idiomatic network server: a line protocol over TCP.
+##   lume check examples/idiomatic/line_server.src     lume test ...     lume prove ...
+##   lume run examples/idiomatic/line_server.src 7070  serves one client on port 7070 (try: printf 'PING\nADD 2 3\nQUIT\n' | nc 127.0.0.1 7070)
+## The shape to copy: the protocol is a PURE function from a request line to a reply (tested and proven without a
+## socket); the socket loop only cuts the stream into lines and writes what the pure part answers; a named record
+## type says what a reply is; every loop is a tail call.
+
+type Reply = {text: str, close: int}
+
+## --- the protocol (pure) ---------------------------------------------------------------------------------------
+fn ls_space(s, i, n) = if i >= n then n else if at(s, i) == " " then i else ls_space(s, i + 1, n)
+fn ls_trim_cr(s: str) -> str = if count(s) > 0 and at(s, count(s) - 1) == "\r" then slice(s, 0, count(s) - 1) else s
+fn ls_word(s: str) -> str = slice(s, 0, ls_space(s, 0, count(s)))
+fn ls_rest(s: str) -> str = let p = ls_space(s, 0, count(s)) in if p >= count(s) then "" else slice(s, p + 1, count(s))
+fn ls_digits(s, i, n) = if i >= n then 1 else if at(s, i) >= "0" and at(s, i) <= "9" then ls_digits(s, i + 1, n) else 0
+## a number of at most 9 digits: the sum of two of them cannot overflow
+fn ls_is_num(s: str) -> int = if count(s) == 0 or count(s) > 9 then 0 else ls_digits(s, 0, count(s))
+
+## the limit a reply is cut to: whatever the client sends, a reply never passes `max` characters
+fn ls_cap(n: int, max: int) -> int
+    requires max >= 0
+    ensures result >= 0 and result <= max
+    = if n < 0 then 0 else if n > max then max else n
+
+fn ls_add(arg: str) -> Reply = let a = ls_word(arg) in let b = ls_rest(arg) in if ls_is_num(a) == 1 and ls_is_num(b) == 1 then {text: str(toint(a) + toint(b)), close: 0} else {text: "ERR ADD takes two numbers", close: 0}
+
+fn ls_reply(line: str) -> Reply =
+    let l = ls_trim_cr(line) in
+    let cmd = ls_word(l) in
+    let arg = ls_rest(l) in
+    if cmd == "PING" then {text: "PONG", close: 0} else if cmd == "ECHO" then {text: slice(arg, 0, ls_cap(count(arg), 200)), close: 0} else if cmd == "ADD" then ls_add(arg) else if cmd == "QUIT" then {text: "BYE", close: 1} else {text: "ERR unknown command", close: 0}
+
+law ls_cap_never_passes_the_limit(n: int, max: int) = if max >= 0 then ls_cap(n, max) <= max else 1 == 1
+law ls_cap_keeps_what_fits(n: int, max: int) = if n >= 0 and n <= max then ls_cap(n, max) == n else 1 == 1
+
+## --- the stream: bytes in, whole lines out -----------------------------------------------------------------------
+fn ls_newline(s, i, n) = if i >= n then n else if at(s, i) == "\n" then i else ls_newline(s, i + 1, n)
+## answer every whole line of `pending`; what is left (a line still arriving) goes back to the caller
+fn ls_feed(fd, pending) = let n = count(pending) in let p = ls_newline(pending, 0, n) in if p >= n then {rest: pending, close: 0} else let r = ls_reply(slice(pending, 0, p)) in let sent = net_send_str(fd, r.text + "\n") in if r.close == 1 then {rest: "", close: 1} else ls_feed(fd, slice(pending, p + 1, n))
+fn ls_conn(fd, pending) = let chunk = net_recv_str(fd, 4096) in if chunk == "" then net_close(fd) else let st = ls_feed(fd, pending + chunk) in if st.close == 1 then net_close(fd) else ls_conn(fd, st.rest)
+fn ls_serve_one(port) = let sfd = net_tcp_listen(port) in if sfd < 0 then "cannot listen on port " + str(port) else let fd = net_tcp_accept(sfd) in let done = ls_conn(fd, "") in let closed = net_close(sfd) in "served one client on port " + str(port)
+
+## --- tests: the protocol alone, then one real connection on the loopback ----------------------------------------
+fn test_ping() = (ls_reply("PING")).text == "PONG" and (ls_reply("PING\r")).text == "PONG"
+fn test_echo_is_cut_at_the_limit() = (ls_reply("ECHO hello world")).text == "hello world" and count((ls_reply("ECHO " + ls_many("x", 500, ""))).text) == 200
+fn test_add() = (ls_reply("ADD 2 40")).text == "42" and (ls_reply("ADD 2 x")).text == "ERR ADD takes two numbers" and (ls_reply("ADD 2")).text == "ERR ADD takes two numbers"
+fn test_quit_closes() = (ls_reply("QUIT")).close == 1 and (ls_reply("PING")).close == 0
+fn test_unknown() = (ls_reply("NOPE 1")).text == "ERR unknown command" and (ls_reply("")).text == "ERR unknown command"
+fn ls_many(s, n, acc) = if n <= 0 then acc else ls_many(s, n - 1, acc + s)
+fn ls_read_all(fd, acc) = let chunk = net_recv_str(fd, 256) in if chunk == "" then acc else ls_read_all(fd, acc + chunk)
+fn ls_test_port() = 21000 + (os_getpid() * 7) % 20000
+## one process, both ends: the listen queue holds the connection until the server side accepts it
+fn test_one_connection_on_the_loopback() =
+    let port = ls_test_port() in
+    let sfd = net_tcp_listen(port) in
+    let cfd = net_tcp_connect(port) in
+    let afd = net_tcp_accept(sfd) in
+    let sent = net_send_str(cfd, "PING\nADD 2 3\nECHO a b\nQUIT\nPING\n") in
+    let served = ls_conn(afd, "") in
+    let got = ls_read_all(cfd, "") in
+    let c1 = net_close(cfd) in
+    let c2 = net_close(sfd) in
+    sfd >= 0 and got == "PONG\n5\na b\nBYE\n"
+
+fn ls_main() = if os_arg_count() >= 2 and ls_is_num(os_arg_at(1)) == 1 then ls_serve_one(toint(os_arg_at(1))) else "usage: lume run examples/idiomatic/line_server.src <port>   (lume test runs the protocol and one loopback connection)"
+
+print ls_main()

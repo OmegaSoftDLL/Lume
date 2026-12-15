@@ -8,7 +8,89 @@ fn lumec_parse(src) / pure = parseprogram(src)
 ## Each pass calls the one before it, so each row is checked against its own part of the compiler only.
 fn lumec_check(src) / {io, fs} = tcheck(ocheck(trf_gate(tpl_gate(tsx_gate(lumec_parse(src))))))
 fn lumec_expand(src) / {io, fs} = cfold(own gerase(own lumec_check(src)))
-fn lumec_compile(src) / {io, fs} = lgen_src(nf_late(lumec_expand(src)), src)
+## --- dead-function elimination (LUME_DCE=on; `lume build`, `run` and `test` turn it on) -------------------------
+## After every check has passed (a build refuses what it refused before), the functions nothing reaches are left
+## out of the code generator: less to compile, to assemble and to ship. What is reached starts at the top-level
+## statements, at every function with an attribute or an `extern` / `from` signature (exports, kernels, interrupt
+## handlers) and at the compiler's own `__` helpers. A reference is a call, a name used as a value, a text equal to
+## a function's name (forms that name a function by text), and a closure where it is CREATED (the record with
+## `__fn_id` reaches `__lambda_N` / `__fnval_N`). A `__closure_call_N` dispatcher is not walked: it names every
+## closure of the program, so its arms are cut down to the closures that are created in reached code.
+## A function wrongly left out would be an undefined label at assembly, never a silently different program.
+fn dfe_on() = os_getenv("LUME_DCE") == "on"
+fn dfe_pre(nm, p) = count(nm) >= count(p) and slice(nm, 0, count(p)) == p
+fn dfe_disp(nm) = dfe_pre(nm, "__closure_call_")
+fn dfe_lifted(nm) = dfe_pre(nm, "__lambda_") or dfe_pre(nm, "__fnval_")
+fn dfe_fn1(st, m) = match st
+    Fn(nm, ps, body) => sm_put(m, nm, body)
+    _                => m
+fn dfe_fns(prog, m) = match prog
+    Nil        => m
+    Cons(h, t) => dfe_fns(t, dfe_fn1(h, m))
+fn dfe_attr1(st, m) = match st
+    OSig(nm, pubf, freef, pl, rty, fromp) => if freef > 0 or fromp != "" then sm_put(m, nm, 1) else m
+    _                                     => m
+fn dfe_attr(prog, m) = match prog
+    Nil        => m
+    Cons(h, t) => dfe_attr(t, dfe_attr1(h, m))
+fn dfe_es(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => dfe_es(t, dfe_e(h, acc))
+fn dfe_items(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => dfe_items(t, dfe_e(h.val, acc))
+fn dfe_arms(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => dfe_arms(t, dfe_e(h.body, acc))
+fn dfe_closure(items, acc) = let fid = afn_rec_fnid(items) in if fid >= 0 then Cons("__fnval_" + str(fid), Cons("__lambda_" + str(fid), acc)) else acc
+fn dfe_e(e, acc) = match e
+    Var(x)          => Cons(x, acc)
+    Str(v)          => if count(v) > 0 and count(v) <= 96 then Cons(v, acc) else acc
+    Call(nm, args)  => dfe_es(args, Cons(nm, acc))
+    Bin(op, l, r)   => dfe_e(l, dfe_e(r, acc))
+    If(c, t, x)     => dfe_e(x, dfe_e(t, dfe_e(c, acc)))
+    LetIn(nm, v, b) => dfe_e(b, dfe_e(v, acc))
+    Rec(items)      => dfe_items(items, dfe_closure(items, acc))
+    RecT(tn, items) => dfe_items(items, dfe_closure(items, acc))
+    Field(o, k)     => dfe_e(o, acc)
+    Match(sc, arms) => dfe_arms(arms, dfe_e(sc, acc))
+    _               => acc
+fn dfe_root1(st, osm, acc) = match st
+    Print(v)         => dfe_e(v, acc)
+    ExprS(v)         => dfe_e(v, acc)
+    Fn(nm, ps, body) => if sm_has(osm, nm) == 1 or (dfe_pre(nm, "__") and dfe_lifted(nm) == false and dfe_disp(nm) == false) then Cons(nm, acc) else acc
+    _                => acc
+fn dfe_roots(prog, osm, acc) = match prog
+    Nil        => acc
+    Cons(h, t) => dfe_roots(t, osm, dfe_root1(h, osm, acc))
+fn dfe_step(nm, got, t, fm, seen) = match got
+    Nil           => dfe_reach(t, fm, seen)
+    Cons(body, r) => dfe_reach(if dfe_disp(nm) then t else dfe_e(body, t), fm, sm_put(seen, nm, 1))
+fn dfe_reach(todo, fm, seen) = match todo
+    Nil         => seen
+    Cons(nm, t) => if sm_has(seen, nm) == 1 then dfe_reach(t, fm, seen) else dfe_step(nm, sm_get(fm, nm), t, fm, seen)
+fn dfe_call_live(t, live) = match t
+    Call(nm, args) => sm_has(live, nm)
+    _              => 1
+fn dfe_disp_arms(e, live) = match e
+    If(c, t, x) => if dfe_call_live(t, live) == 1 then If(c, t, dfe_disp_arms(x, live)) else dfe_disp_arms(x, live)
+    _           => e
+fn dfe_keep1(st, t, live) = match st
+    Fn(nm, ps, body)     => if sm_has(live, nm) == 0 then dfe_keep(t, live) else Cons(if dfe_disp(nm) then Fn(nm, ps, dfe_disp_arms(body, live)) else st, dfe_keep(t, live))
+    Sig(nm, ps, tys, rt) => if sm_has(live, nm) == 0 then dfe_keep(t, live) else Cons(st, dfe_keep(t, live))
+    _                    => Cons(st, dfe_keep(t, live))
+fn dfe_keep(prog, live) = match prog
+    Nil        => Nil
+    Cons(h, t) => dfe_keep1(h, t, live)
+fn dfe_nfn1(st) = match st
+    Fn(nm, ps, body) => 1
+    _                => 0
+fn dfe_nfn(prog, n) = match prog
+    Nil        => n
+    Cons(h, t) => dfe_nfn(t, n + dfe_nfn1(h))
+fn dfe_note(prog, out) = if os_getenv("LUME_TIMINGS") == "" or os_getenv("LUME_TIMINGS") == "0" then out else let z = fs_append_sync("/dev/stderr", "lume: timing:   functions compiled: " + str(dfe_nfn(out, 0)) + " of " + str(dfe_nfn(prog, 0)) + " (the others are reached by nothing)\n") in out
+fn dfe_prog(prog) = if dfe_on() == false then prog else let live = dfe_reach(dfe_roots(prog, dfe_attr(prog, Nil), Nil), dfe_fns(prog, Nil), Nil) in dfe_note(prog, dfe_keep(prog, live))
+fn lumec_compile(src) / {io, fs} = lgen_src(dfe_prog(nf_late(lumec_expand(src))), src)
 fn lumec_drive() / {CompilerIO, io, fs} = lumec_compile(read_source())
 
 ## ============================================================================================================

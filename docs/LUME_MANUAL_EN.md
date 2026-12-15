@@ -1122,6 +1122,9 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                                          assembled (lasm). Under the joining: one line per step of lmod and
                                          one per module that took 20 ms or more in a step.
                                          LUME_TIMINGS=1 does the same.
+  LUME_DCE=off lume build ...            Keep every function. By default a built program leaves out the
+                                         functions nothing reaches (after all checks passed): smaller file,
+                                         less to compile. Test functions are not in a built program.
   lume test --json <src.src>...          One JSON object: ok, diagnostics, tests (file, name, status ok|fail,
                                          ms, message, output), passed, failed, files, jobs, filter, ms
   lume check <src.src> [--json]          Typecheck, borrow-check, and effect-check

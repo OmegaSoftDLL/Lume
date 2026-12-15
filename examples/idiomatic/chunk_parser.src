@@ -1,0 +1,71 @@
+## chunk_parser.src -- an idiomatic binary parser: a container of tagged chunks read from a byte buffer.
+##   lume check examples/idiomatic/chunk_parser.src     lume test ...     lume prove ...
+## The format: the four bytes "LMB1", then chunks of  tag (1 byte) | length (2 bytes, big endian) | payload.
+## The shape to copy: untrusted bytes are never read past the buffer (one function decides whether a read fits, and
+## its contract is proven for every input); the parser answers a value that says ok or names the error and its
+## offset, never a half result; the writer is the inverse of the reader and a test holds them together.
+
+type Chunk = {tag: int, off: int, len: int}
+
+## --- arithmetic the prover checks for every input ------------------------------------------------------------
+fn cp_u16(hi: int, lo: int) -> int
+    requires hi >= 0 and hi <= 255 and lo >= 0 and lo <= 255
+    ensures result >= 0 and result <= 65535
+    = hi * 256 + lo
+
+## 1 exactly when `need` bytes at `off` lie inside a buffer of `total` bytes; written without `off + need`, which
+## could overflow for a hostile length
+fn cp_fits(off: int, need: int, total: int) -> int
+    requires off >= 0 and need >= 0 and total >= 0
+    ensures result == 0 or result == 1
+    = if need > total then 0 else if off > total - need then 0 else 1
+
+law cp_fits_means_inside(off: int, need: int, total: int) = if off >= 0 and need >= 0 and total >= 0 and cp_fits(off, need, total) == 1 then off + need <= total else 1 == 1
+law cp_u16_takes_both_bytes(hi: int, lo: int) = if hi >= 0 and hi <= 255 and lo >= 0 and lo <= 255 then cp_u16(hi, lo) / 256 == hi else 1 == 1
+
+## --- the reader ------------------------------------------------------------------------------------------------
+fn cp_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cp_rev(t, Cons(h, acc))
+fn cp_fail(what, off) = {ok: 0, err: what + " at byte " + str(off), chunks: Nil}
+fn cp_magic(b: buf) -> int = if buf_len(b) < 4 then 0 else if buf_get(b, 0) == 76 and buf_get(b, 1) == 77 and buf_get(b, 2) == 66 and buf_get(b, 3) == 49 then 1 else 0
+fn cp_chunks(b, off, total, acc) = if off == total then {ok: 1, err: "", chunks: cp_rev(acc, Nil)} else if cp_fits(off, 3, total) == 0 then cp_fail("a chunk header is cut short", off) else let len = cp_u16(buf_get(b, off + 1), buf_get(b, off + 2)) in if cp_fits(off + 3, len, total) == 0 then cp_fail("a chunk says " + str(len) + " bytes and the file ends first", off) else cp_chunks(b, off + 3 + len, total, Cons({tag: buf_get(b, off), off: off + 3, len: len}, acc))
+fn cp_parse(b: buf) = if cp_magic(b) == 0 then cp_fail("not an LMB1 file", 0) else cp_chunks(b, 4, buf_len(b), Nil)
+
+fn cp_text_go(b, i, e, acc) = if i >= e then acc else cp_text_go(b, i + 1, e, acc + chr(buf_get(b, i)))
+fn cp_text(b: buf, c: Chunk) -> str = cp_text_go(b, c.off, c.off + c.len, "")
+fn cp_count(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => cp_count(t, n + 1)
+fn cp_find(xs, tag) = match xs
+    Nil        => {tag: 0 - 1, off: 0, len: 0}
+    Cons(h, t) => if h.tag == tag then h else cp_find(t, tag)
+
+## --- the writer: a list of {tag, text} to bytes ------------------------------------------------------------------
+fn cp_size(items, n) = match items
+    Nil        => n
+    Cons(h, t) => cp_size(t, n + 3 + count(h.text))
+fn cp_put_text(b, off, s, i, n) = if i >= n then off + n else let w = buf_set(b, off + i, ord(at(s, i))) in cp_put_text(b, off, s, i + 1, n)
+fn cp_put(b, off, items) = match items
+    Nil        => off
+    Cons(h, t) => let n = count(h.text) in let w0 = buf_set(b, off, h.tag) in let w1 = buf_set(b, off + 1, n / 256) in let w2 = buf_set(b, off + 2, n % 256) in cp_put(b, cp_put_text(b, off + 3, h.text, 0, n), t)
+fn cp_write(items) = let b = buf_new(cp_size(items, 4)) in let m = cp_put_text(b, 0, "LMB1", 0, 4) in let e = cp_put(b, 4, items) in b
+
+## --- tests -----------------------------------------------------------------------------------------------------
+fn cp_sample() = cp_write(Cons({tag: 1, text: "title"}, Cons({tag: 7, text: ""}, Cons({tag: 2, text: "the body of the file"}, Nil))))
+fn test_round_trip() = let b = cp_sample() in let r = cp_parse(b) in r.ok == 1 and cp_count(r.chunks, 0) == 3 and cp_text(b, cp_find(r.chunks, 1)) == "title" and cp_text(b, cp_find(r.chunks, 2)) == "the body of the file" and (cp_find(r.chunks, 7)).len == 0
+fn test_wrong_magic() = let r = cp_parse(buf_new(8)) in r.ok == 0 and r.err == "not an LMB1 file at byte 0"
+fn test_short_file() = (cp_parse(buf_new(2))).ok == 0
+## the last chunk claims more bytes than the file has: the error names the chunk, nothing is read past the end
+fn test_length_past_the_end() = let b = cp_sample() in let w = buf_set(b, 5, 255) in let r = cp_parse(b) in r.ok == 0 and r.err == "a chunk says 65285 bytes and the file ends first at byte 4"
+fn cp_copy(src, dst, i, n) = if i >= n then dst else let w = buf_set(dst, i, buf_get(src, i)) in cp_copy(src, dst, i + 1, n)
+fn test_header_cut_short() = let b = cp_sample() in let n = buf_len(b) in let r = cp_parse(cp_copy(b, buf_new(n - 21), 0, n - 21)) in r.ok == 0 and r.err == "a chunk header is cut short at byte 15"
+fn test_empty_container() = let r = cp_parse(cp_write(Nil)) in r.ok == 1 and cp_count(r.chunks, 0) == 0
+fn test_u16() = cp_u16(1, 2) == 258 and cp_u16(255, 255) == 65535 and cp_fits(4, 3, 7) == 1 and cp_fits(5, 3, 7) == 0 and cp_fits(0, 9223372036854775807, 7) == 0
+
+fn cp_show(b, cs, acc) = match cs
+    Nil        => acc
+    Cons(c, t) => cp_show(b, t, acc + "chunk " + str(c.tag) + ": " + str(c.len) + " bytes at " + str(c.off) + "\n")
+fn cp_main() = let b = cp_sample() in let r = cp_parse(b) in if r.ok == 1 then cp_show(b, r.chunks, "") else r.err
+
+print cp_main()

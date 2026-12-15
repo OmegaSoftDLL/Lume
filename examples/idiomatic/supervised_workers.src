@@ -1,0 +1,43 @@
+## supervised_workers.src -- idiomatic supervised actors: two workers, one supervisor, a restart budget.
+##   lume check examples/idiomatic/supervised_workers.src     lume test ...     lume prove ...
+## Built on `use std/actor` (mailbox actors and Erlang-style supervisors as plain values). The shape to copy: an
+## actor is a value and a step is a function from the old world to the new one, so a whole run is deterministic and
+## a test replays it; a crash is data (a status), handled by the supervisor in one place; the restart budget is
+## arithmetic with a proven contract; the loop that drives the system is a tail call with an explicit round limit.
+use std/actor (actor_new, actor_send, actor_step, actor_state, actor_status, actor_restarts, actor_processed, actor_mbox_len, supervisor_new, supervisor_heal2)
+
+## --- the budget: how many more crashes the supervisor will absorb ----------------------------------------------
+fn sw_left(max: int, used: int) -> int
+    requires max >= 0 and used >= 0
+    ensures result >= 0 and result <= max
+    = if used >= max then 0 else max - used
+
+law sw_left_never_grows(max: int, used: int) = if max >= 0 and used >= 0 then sw_left(max, used + 1) <= sw_left(max, used) else 1 == 1
+law sw_left_ends(max: int) = if max >= 0 then sw_left(max, max) == 0 else 1 == 1
+
+## --- the system: a supervisor and its two workers ----------------------------------------------------------------
+## a job is a number added to the worker's total; a negative job is a poisoned message that crashes the worker
+fn sw_start(strategy, max_restarts) = {sup: supervisor_new(strategy, max_restarts), a1: actor_new(1, 0), a2: actor_new(2, 0)}
+## jobs go to the two workers in turn
+fn sw_deal(w, jobs, turn) = match jobs
+    Nil        => w
+    Cons(j, t) => sw_deal(if turn == 0 then {sup: w.sup, a1: actor_send(w.a1, j), a2: w.a2} else {sup: w.sup, a1: w.a1, a2: actor_send(w.a2, j)}, t, 1 - turn)
+## one round: each worker takes one message, then the supervisor heals what crashed
+fn sw_round(w) = supervisor_heal2(w.sup, actor_step(w.a1), actor_step(w.a2))
+fn sw_idle(w) = actor_mbox_len(w.a1) == 0 and actor_mbox_len(w.a2) == 0
+## run until the mailboxes are empty, the supervisor gives up, or the round limit is reached
+fn sw_run(w, rounds) = if rounds <= 0 or w.sup.escalated == 1 or sw_idle(w) then w else sw_run(sw_round(w), rounds - 1)
+fn sw_total(w) = actor_state(w.a1) + actor_state(w.a2)
+fn sw_report(w) = "worker 1: total " + str(actor_state(w.a1)) + ", " + str(actor_processed(w.a1)) + " jobs, " + str(actor_restarts(w.a1)) + " restarts, " + actor_status(w.a1) + "\nworker 2: total " + str(actor_state(w.a2)) + ", " + str(actor_processed(w.a2)) + " jobs, " + str(actor_restarts(w.a2)) + " restarts, " + actor_status(w.a2) + "\nsupervisor: " + str(sw_left(w.sup.max_restarts, w.sup.total_restarts)) + " restarts left" + (if w.sup.escalated == 1 then ", gave up" else "")
+
+## --- tests -----------------------------------------------------------------------------------------------------
+fn test_all_jobs_done_without_a_crash() = let w = sw_run(sw_deal(sw_start("one_for_one", 2), [5, 7, 11, 13], 0), 100) in sw_total(w) == 36 and actor_processed(w.a1) == 2 and actor_processed(w.a2) == 2 and w.sup.total_restarts == 0
+## worker 1 gets 5, the poisoned job, 11: it restarts from its first state and goes on; worker 2 never notices
+fn test_one_for_one_restarts_only_the_crashed_worker() = let w = sw_run(sw_deal(sw_start("one_for_one", 2), [5, 7, 0 - 1, 13, 11], 0), 100) in actor_state(w.a1) == 11 and actor_state(w.a2) == 20 and actor_restarts(w.a1) == 1 and actor_restarts(w.a2) == 0 and sw_left(w.sup.max_restarts, w.sup.total_restarts) == 1
+fn test_one_for_all_restarts_both() = let w = sw_run(sw_deal(sw_start("one_for_all", 2), [5, 7, 0 - 1, 13, 11], 0), 100) in actor_restarts(w.a1) == 1 and actor_restarts(w.a2) == 1 and actor_state(w.a2) == 0 and actor_state(w.a1) == 11
+## two poisoned jobs and a budget of one: the supervisor stops both workers and says so
+fn test_the_budget_ends_and_the_supervisor_gives_up() = let w = sw_run(sw_deal(sw_start("one_for_one", 1), [0 - 1, 1, 0 - 1, 1], 0), 100) in w.sup.escalated == 1 and actor_status(w.a1) == "stopped" and actor_status(w.a2) == "stopped"
+fn test_a_run_is_replayed_exactly() = sw_report(sw_run(sw_deal(sw_start("one_for_one", 3), [3, 0 - 1, 4, 1, 5], 0), 100)) == sw_report(sw_run(sw_deal(sw_start("one_for_one", 3), [3, 0 - 1, 4, 1, 5], 0), 100))
+fn test_the_round_limit_stops_a_run() = let w = sw_run(sw_deal(sw_start("one_for_one", 2), [1, 2, 3, 4, 5, 6], 0), 1) in actor_processed(w.a1) == 1 and actor_mbox_len(w.a1) == 2
+
+print sw_report(sw_run(sw_deal(sw_start("one_for_one", 2), [5, 7, 0 - 1, 13, 11], 0), 100))
