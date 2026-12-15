@@ -44,7 +44,9 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
     and request 60 (fmt needing 2-3 passes): the developer's minimal repro is needed.
   - OPEN from 78 / 79: selective import `use m (a, b)`, `--watch` / server mode, per-module incremental check and
     build, `lume build --report` (size per module), dead code / test functions in the binary (not measured),
-    lumec / lasm memory, a lex error inside a module printed without file:line ([L0002] seen in lmanual.src).
+    lumec / lasm memory. A lex error inside a module IS located (measured); the one seen without a place was the
+    driver building itself (lmanual.src), not reproduced in a small case. `check` printed JSON escapes raw and cut a
+    message at its first quote (`ld_jsv_text`, commit after 05e926ee).
 - EASY ITEMS OF THE 61-ITEM LIST (owner: "resolva os mais faceis"; the Acer was offline, so NO 438 battery yet):
   - 17, capitalized binders: `fn f(Total)`, `fn(Acc, v) => ..`, `let Sum = ..`, `let (Left, r) = ..` compiled and
     stopped at run time ("no match arm"). Now [P0002] where written (01_lexer `cap_check`, in `checknames`,
