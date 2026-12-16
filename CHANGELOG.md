@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`x / k` and `x % k` with a literal power of two (up to 2^30) are generated without a division**: shifts and a
   mask, the same truncating answers (`-7 / 2` is `-3`, `-7 % 2` is `-1`). The Collatz kernel of `bench_vs` went from
   4.1 to 1.9 times the C time. `tests/runtime/divmod_pow2_ok.src` compares every case with the runtime routine.
+- **Division by a literal that is not a power of two is a multiplication by a reciprocal** (`x / 7`, `x % 1000000007`;
+  divisors 3 to 2^31 - 1), no `idivq`. Same answers as the runtime division for every sign, at the edges of the
+  small integers and past them (tests/runtime/divmod_const_ok.src).
 - **Every command on a large program lost seconds in the driver.** Its cache keys are SHA-256 of the bundle, worked
   out with integer arithmetic at 250 KB a second; they go through the runtime's block routine now (`lc_sha256`,
   `fs_sha256_file`, same digests). Joining a module's lines copied the rest of the text once per line: "modules

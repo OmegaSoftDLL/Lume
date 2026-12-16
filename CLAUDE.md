@@ -47,6 +47,12 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   assembling the whole program (object cache per module): NOT done. An incremental executable is 9 % larger (no
   dead-function elimination across modules).
   Mac universe at ac3588db: 170 files clean, 4981 tests, 0 failed.
+- CONSTANT DIVISORS (request 80, item 3 of the code-speed list): 05_codegen `ldq_*` (`ldm_core` calls it for a
+  literal 3 <= k < 2^31 that is not a power of two): |x| times M = ceil(2^(63+l) / k), high half shifted by l - 1,
+  sign put back, remainder = x - q * k. Only `mulq %rcx`, `shrq`, two-operand `imulq`, push / pop: the seed
+  assembler knows them (seed check and fixpoint pass; the compiler itself divides by such literals). M is built in
+  16-bit pieces (`ldq_div`) and written as a signed number. Measured on this PC: 10 % on a loop of divisions only
+  (this CPU divides fast). tests/runtime/divmod_const_ok.src 7/0 on Linux and Windows.
 - LASM PROFILED (this PC, a 9.4 MB assembly, `lume run --profile compiler/stage1/lasm.src --strict FILE`; arguments after
   the source go to the program): 1.5 s, 557 MB peak, and the profile is FLAT (the first function, `sy_ins`, is 6 %;
   parse, layout and encode share the rest; GC 10 %). There is no hot spot left to cut: about 6 MB of assembly a second

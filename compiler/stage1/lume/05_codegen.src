@@ -407,7 +407,19 @@ fn lsub_imm(lab, l, k, ctx, s) = if ctx.gp != "" then ifp_addsub_imm(lab, 0, l, 
 ## 40 cycles), the same truncating answers: the quotient is (x + bias) >> m with bias = k - 1 for a negative x and 0
 ## otherwise, the remainder x - (quotient << m), so -7 / 2 is -3 and -7 % 2 is -1 as idivq gives them
 fn ldm_pow2(k, m) = if k == 1 then m else if k % 2 != 0 then 0 - 1 else ldm_pow2(k / 2, m + 1)
-fn ldm_core(op, k) = let m = ldm_pow2(k, 0) in if m < 1 or m > 30 then "    cqto\n    movq $" + str(k) + ", %rcx\n    idivq %rcx\n" + (if op == "%" then "    leaq 1(%rdx,%rdx), %rax\n" else "    leaq 1(%rax,%rax), %rax\n") else "    movq %rax, %rcx\n    sarq $63, %rax\n    andq $" + str(k - 1) + ", %rax\n    addq %rcx, %rax\n    sarq $" + str(m) + ", %rax\n" + (if op == "%" then "    salq $" + str(m) + ", %rax\n    subq %rax, %rcx\n    movq %rcx, %rax\n" else "") + "    leaq 1(%rax,%rax), %rax\n"
+## A literal divisor k that is not a power of two, 3 <= k < 2^31: the quotient is the high half of a multiplication
+## by a reciprocal, no division. The value in %rax is an untagged small integer, so n = |x| <= 2^62 < 2^63. With
+## l = the smallest l that has 2^l >= k and M = ceil(2^(63 + l) / k) (M < 2^64), floor(n / k) is the high 64 bits
+## of M * n shifted right by l - 1 (Granlund and Montgomery, N = 63: 2^(63+l) <= M * k <= 2^(63+l) + 2^l). The sign
+## goes back on afterwards (the quotient truncates, as idivq does) and the remainder is x - q * k. M is worked out
+## in 16-bit pieces (it does not fit a signed word) and written as the signed number with the same 64 bits.
+fn ldq_p2(n) = if n <= 0 then 1 else 2 * ldq_p2(n - 1)
+fn ldq_log(k, l, p) = if p >= k then l else ldq_log(k, l + 1, p * 2)
+fn ldq_div(k, e, i, r, hi, lo) = if i < 0 then {hh: hi, ll: lo, rr: r} else let cur = r * 65536 + (if i == e / 16 then ldq_p2(e % 16) else 0) in let q = cur / k in ldq_div(k, e, i - 1, cur % k, (if i == 3 then q else hi), (if i < 3 then lo * 65536 + q else lo))
+fn ldq_magic(k, l) = let d = ldq_div(k, 63 + l, 5, 0, 0, 0) in let lo1 = d.ll + (if d.rr == 0 then 0 else 1) in let hi1 = if lo1 >= 281474976710656 then d.hh + 1 else d.hh in let lo2 = if lo1 >= 281474976710656 then lo1 - 281474976710656 else lo1 in (if hi1 >= 32768 then hi1 - 65536 else hi1) * 281474976710656 + lo2
+fn ldq_quot(k, l) = "    movq %rax, %rcx\n    sarq $63, %rcx\n    xorq %rcx, %rax\n    subq %rcx, %rax\n    pushq %rcx\n    movq $" + str(ldq_magic(k, l)) + ", %rcx\n    mulq %rcx\n    movq %rdx, %rax\n    shrq $" + str(l - 1) + ", %rax\n    popq %rcx\n    xorq %rcx, %rax\n    subq %rcx, %rax\n"
+fn ldq_core(op, k) = let q = ldq_quot(k, ldq_log(k, 0, 1)) in if op == "%" then "    pushq %rax\n" + q + "    movq $" + str(k) + ", %rcx\n    imulq %rcx, %rax\n    popq %rcx\n    subq %rax, %rcx\n    movq %rcx, %rax\n    leaq 1(%rax,%rax), %rax\n" else q + "    leaq 1(%rax,%rax), %rax\n"
+fn ldm_core(op, k) = let m = ldm_pow2(k, 0) in if m < 0 and k >= 3 and k < 2147483648 then ldq_core(op, k) else if m < 1 or m > 30 then "    cqto\n    movq $" + str(k) + ", %rcx\n    idivq %rcx\n" + (if op == "%" then "    leaq 1(%rdx,%rdx), %rax\n" else "    leaq 1(%rax,%rax), %rax\n") else "    movq %rax, %rcx\n    sarq $63, %rax\n    andq $" + str(k - 1) + ", %rax\n    addq %rcx, %rax\n    sarq $" + str(m) + ", %rax\n" + (if op == "%" then "    salq $" + str(m) + ", %rax\n    subq %rax, %rcx\n    movq %rcx, %rax\n" else "") + "    leaq 1(%rax,%rax), %rax\n"
 ## x % k and x / k for a literal k >= 2: a small x is divided in place (truncating, as __rt_imod / __rt_idiv; no zero
 ## divisor, no overflow); a boxed or non-integer x goes to the runtime
 fn ldivmod_imm(lab, op, l, k, ctx, s) = if ctx.gp != "" then ifp_divmod(lab, op, l, k, ctx, s) else let a = lax(l, ctx, s) in lres(a.code + "    testb $1, %al\n    jz .Lb" + lab + "\n    sarq $1, %rax\n" + ldm_core(op, k) + "    jmp .Lc" + lab + "\n.Lb" + lab + ":\n    movq %rax, %rdi\n    movq $" + str(lintword(k)) + ", %rsi\n    call " + lbin_rt(op) + "\n.Lc" + lab + ":\n", a)
