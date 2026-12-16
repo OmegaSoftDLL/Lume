@@ -46,7 +46,19 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   and the test files with LUME_DCE on / off), then `lume run scripts/bench_vs.src` (gcc, rustc, go). On the Mac:
   `fs_mtime_ns` / `--watch` were NOT run (the Darwin layer's stat answers st_mtim at +88 / +96, the call fs_size
   uses; read, not executed).
-- CHECK IN SECONDS, THE DESIGN NOT BUILT (the one large item left of requests 78 / 79): the check is linear (about 8 s
+- THE SLICED CHECK BELOW DOES NOT PAY (worked through before building it, 2026-12-15 night): the slice must hold
+  every function a dirty function REACHES, because types are inferred from bodies and the prover unfolds them. An
+  edit in application code makes its callers dirty up to the entry function, and the entry function reaches the
+  whole program: the slice is the bundle again. It only shrinks for an edit nothing above the test functions calls.
+  What gives seconds is the other half: for a function that is neither changed nor dirty, keep its BODY out and
+  give the checker what it learned last time (the inferred type scheme, the effect set, the contract, and for the
+  prover the unfolded body or a refusal to unfold). That needs (1) lcaas to write these facts per function with the
+  hash of the function and of everything it reaches, (2) a body-less declaration the passes accept (today a Sig
+  goes with its Fn; there is none), (3) every pass taught what to do at such a declaration: ocheck, tcheck, the
+  record-field pass, ownership, effects, name_flow, P35, the prover. It is a compiler project of weeks with a
+  soundness argument per pass, not a driver change. Until then the fast paths are the ones delivered: the module
+  alone first (`check --watch`), `check --changed`, the lean check, the oracle cache by bundle hash.
+- CHECK IN SECONDS, THE FIRST DESIGN (superseded by the note above; the one large item left of requests 78 / 79): the check is linear (about 8 s
   per MB of bundle, no pass above 26 %), so only checking LESS helps. Per-module checking is unsound as the passes
   stand (HM types and the prover's unfolding read the bodies of other modules; `--incremental` builds check the whole
   bundle for that reason, `ld_inc_contract_gate`). Sound plan: keep, per entry, the hash of every top-level function
