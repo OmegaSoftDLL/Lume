@@ -539,13 +539,159 @@ fn cs_real_parse(src) = if __lume_try_begin() == 0 then let p = parseprogram(src
 ## LUME_TIMINGS (`--timings`): one line per phase of the check, on stderr
 fn cs_tm(what, t0) = if os_getenv("LUME_TIMINGS") == "" or os_getenv("LUME_TIMINGS") == "0" then 0 else fs_append_sync("/dev/stderr", "lume: timing:   lcaas " + what + " " + str((os_monotonic_ns() - t0) / 1000000) + " ms\n")
 fn cs_lean() = os_getenv("LUME_CHECK_LEAN") == "1"
+## --- check by difference (`lume check` only): what the compiler's own checks found in a function holds while its text
+## and the text of everything it reaches are the same -------------------------------------------------------------
+## The driver names a state file in LUME_CHECK_STATE (one per entry file). It holds the
+## bundle of the last check the compiler passed, and the proofs of that run. The next run compares the two bundles
+## function by function; a function is `clean` when
+##   - its text is the same, and so is the text of every function it names, directly or through others (a name is a
+##     word of the text: one inside a string or a comment counts, so more is checked, never less);
+##   - nothing that is not a function changed: types, constants, effects, traits, `use` lines, attributes. A change
+##     there, or in a function such a declaration names, makes every function dirty;
+##   - the functions kept their order (inference reads the program from top to bottom).
+## Every pass still receives the whole program and builds the tables of the whole program. The per-function checks
+## (ochkstmts, tchkstmts) run on the dirty functions, on the laws and on the top-level statements only, and the
+## contracts of a clean function keep the proofs of the last run. Any doubt about how the text splits into functions
+## (a name met twice, a function the parser did not see, a statement that is not where it seems) turns it off.
+##
+## Entries: 0 = function, 1 = law, 2 = any other declaration, 3 = top-level statement; us / ue = where its text starts
+## and ends, ls = where its own line starts (after its attributes), no / nl = its name.
+fn cs_dl_off() = {on: 0, p2: 0, pf: Nil, caps: 0}
+fn cs_dl_g(b, i) = buf_get_u64le(b, 8 * i)
+fn cs_dl_s(b, i, v) = buf_set_u64le(b, 8 * i, v)
+fn cs_dl_letter(c) = c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95
+fn cs_dl_idc(c) = c >= 97 and c <= 122 or c >= 48 and c <= 57 or c >= 65 and c <= 90 or c == 95
+fn cs_dl_ide(t, n, i) = if i < n and cs_dl_idc(ord_at(t, i)) then cs_dl_ide(t, n, i + 1) else i
+fn cs_dl_sp(t, n, i) = if i < n and ord_at(t, i) == 32 then cs_dl_sp(t, n, i + 1) else i
+fn cs_dl_eol(t, n, i) = if i >= n then n else if ord_at(t, i) == 10 then i + 1 else cs_dl_eol(t, n, i + 1)
+fn cs_dl_lines(t, n, i, k) = if i >= n then k + 1 else if ord_at(t, i) == 10 then cs_dl_lines(t, n, i + 1, k + 1) else cs_dl_lines(t, n, i + 1, k)
+fn cs_dl_split(t) = let n = count(t) in let m = cs_dl_lines(t, n, 0, 1) + 1 in let u = {t: t, us: buf_new(8 * m), ue: buf_new(8 * m), ls: buf_new(8 * m), no: buf_new(8 * m), nl: buf_new(8 * m), kd: buf_new(8 * m)} in {u: u, n: cs_dl_walk(u, n, 0, 0, 0 - 1)}
+fn cs_dl_put(u, k, us, ls, no, nl) = let a = cs_dl_s(u.us, k, us) in let b = cs_dl_s(u.ls, k, ls) in let c = cs_dl_s(u.no, k, no) in cs_dl_s(u.nl, k, nl)
+fn cs_dl_kind(u, k, kd, e) = let a = cs_dl_s(u.kd, k, kd) in cs_dl_s(u.ue, k, e)
+## one line at a time: pre = where the attributes waiting for their declaration start (-1 = none). A line that starts
+## with a blank or a sign continues entry k - 1; after an attribute, or before any entry, it belongs to nothing known: -1
+fn cs_dl_walk(u, n, i, k, pre) = if i >= n then (if pre < 0 then k else let a = cs_dl_put(u, k, pre, pre, pre, 0) in let b = cs_dl_kind(u, k, 2, n) in k + 1) else let e = cs_dl_eol(u.t, n, i) in let c = ord_at(u.t, i) in if c == 10 or c == 13 then cs_dl_walk(u, n, e, k, pre) else if c == 35 then cs_dl_walk(u, n, e, k, if pre < 0 and cs_dl_mark(u.t, i, e) then i else pre) else if c == 64 then cs_dl_walk(u, n, e, k, if pre < 0 then i else pre) else if cs_dl_letter(c) then (let z = cs_dl_decl(u, k, if pre < 0 then i else pre, i, e) in cs_dl_walk(u, n, e, k + 1, 0 - 1)) else if pre >= 0 or k == 0 then 0 - 1 else let z = cs_dl_s(u.ue, k - 1, e) in cs_dl_walk(u, n, e, k, 0 - 1)
+## a comment that may mean something to a tool or to the compiler (`## @link`, `## Deprecated:`) stays with the text
+fn cs_dl_mark(t, i, e) = if i >= e then false else let c = ord_at(t, i) in if c == 64 then true else if c == 101 and i + 8 < e and slice(t, i, i + 8) == "eprecate" then true else cs_dl_mark(t, i + 1, e)
+fn cs_dl_decl(u, k, us, i, e) = let j = cs_dl_ide(u.t, e, i) in let w = slice(u.t, i, j) in if w == "pub" or w == "priv" or w == "async" or w == "total" then cs_dl_decl2(u, k, us, {ls: i, i: cs_dl_sp(u.t, e, j)}, e) else cs_dl_decl1(u, k, us, {ls: i, i: i}, e)
+fn cs_dl_decl2(u, k, us, p, e) = let j = cs_dl_ide(u.t, e, p.i) in let w = slice(u.t, p.i, j) in if w == "pub" or w == "priv" or w == "async" or w == "total" then cs_dl_decl2(u, k, us, {ls: p.ls, i: cs_dl_sp(u.t, e, j)}, e) else cs_dl_decl1(u, k, us, p, e)
+fn cs_dl_decl1(u, k, us, p, e) = let j = cs_dl_ide(u.t, e, p.i) in let w = slice(u.t, p.i, j) in if w == "fn" or w == "law" then (let no = cs_dl_sp(u.t, e, j) in let ne = cs_dl_ide(u.t, e, no) in let a = cs_dl_put(u, k, us, p.ls, no, ne - no) in cs_dl_kind(u, k, if ne == no then 2 else if w == "fn" then 0 else 1, e)) else (let a = cs_dl_put(u, k, us, p.ls, p.ls, 0) in cs_dl_kind(u, k, if w == "print" or j < e and ord_at(u.t, j) == 40 then 3 else 2, e))
+## the text that concerns every function: the declarations, and each attribute with the name it stands before
+fn cs_dl_glob(u, i, n, acc) = if i >= n then joinall(own cs_rev(acc)) else let kd = cs_dl_g(u.kd, i) in if kd == 2 then cs_dl_glob(u, i + 1, n, Cons(slice(u.t, cs_dl_g(u.us, i), cs_dl_g(u.ue, i)), acc)) else if cs_dl_g(u.us, i) < cs_dl_g(u.ls, i) then cs_dl_glob(u, i + 1, n, Cons(cs_dl_nm(u, i) + "\n", Cons(slice(u.t, cs_dl_g(u.us, i), cs_dl_g(u.ls, i)), acc))) else cs_dl_glob(u, i + 1, n, acc)
+fn cs_dl_nm(u, i) = let no = cs_dl_g(u.no, i) in slice(u.t, no, no + cs_dl_g(u.nl, i))
+fn cs_dl_tx(u, i) = slice(u.t, cs_dl_g(u.us, i), cs_dl_g(u.ue, i))
+## names by hash, open addressing; a slot holds the entry + 1 of x.u, or cnt + 1 + the entry of the old bundle x.v
+fn cs_dl_h(t, i, e, h) = if i >= e then h else cs_dl_h(t, i + 1, e, bit_and(h * 33 + ord_at(t, i), 1073741823))
+fn cs_dl_cap(n, c) = if c >= 3 * n then c else cs_dl_cap(n, c * 2)
+fn cs_dl_eqs(a, i, b, j, n) = if n == 0 then true else if ord_at(a, i) == ord_at(b, j) then cs_dl_eqs(a, i + 1, b, j + 1, n - 1) else false
+fn cs_dl_is(x, id, kd, t, p) = let u = (if id < x.cnt then x.u else x.v) in let k = (if id < x.cnt then id else id - x.cnt) in cs_dl_g(u.nl, k) == p.n and cs_dl_g(u.kd, k) == kd and cs_dl_eqs(u.t, cs_dl_g(u.no, k), t, p.i, p.n)
+fn cs_dl_find(x, kd, t, p, s) = let v = cs_dl_g(x.tab, s) in if v == 0 then 0 - 1 - s else if cs_dl_is(x, v - 1, kd, t, p) then v - 1 else cs_dl_find(x, kd, t, p, bit_and(s + 1, x.cap - 1))
+fn cs_dl_look(x, kd, t, i, n) = cs_dl_find(x, kd, t, {i: i, n: n}, bit_and(cs_dl_h(t, i, i + n, 7 + kd), x.cap - 1))
+fn cs_dl_fill(x, i, n) = if i >= n then 1 else let kd = cs_dl_g((x.u).kd, i) in if kd > 1 then cs_dl_fill(x, i + 1, n) else let s = cs_dl_look(x, kd, (x.u).t, cs_dl_g((x.u).no, i), cs_dl_g((x.u).nl, i)) in if s >= 0 then 0 else let z = cs_dl_s(x.tab, 0 - 1 - s, i + 1) in cs_dl_fill(x, i + 1, n)
+## the old entries against the new ones: x.d[i] = 1 stays on a function that is new or different; a name that is gone
+## is entered as a changed one. 0 = the order of the functions changed (or a name was there twice)
+fn cs_dl_cmp(x, j, m, last) = if j >= m then 1 else let v = x.v in let kd = cs_dl_g(v.kd, j) in if kd > 1 then cs_dl_cmp(x, j + 1, m, last) else let s = cs_dl_look(x, kd, v.t, cs_dl_g(v.no, j), cs_dl_g(v.nl, j)) in if s >= x.cnt then 0 else if s >= 0 then (if s <= last then 0 else if cs_dl_tx(x.u, s) == cs_dl_tx(v, j) then (let z = cs_dl_s(x.d, s, 0) in cs_dl_cmp(x, j + 1, m, s)) else cs_dl_cmp(x, j + 1, m, s)) else let z = cs_dl_s(x.tab, 0 - 1 - s, x.cnt + j + 1) in cs_dl_cmp(x, j + 1, m, last)
+## the functions each entry names: x.e holds them one after the other, entry i from x.es[i] to x.es[i + 1]
+fn cs_dl_refs(x, i, n, k) = let z = cs_dl_s(x.es, i, k) in if i >= n then k else if cs_dl_g((x.u).kd, i) == 3 then cs_dl_refs(x, i + 1, n, k) else let k2 = cs_dl_words(x, (x.u).t, cs_dl_g((x.u).us, i), cs_dl_g((x.u).ue, i), k) in if k2 < 0 then 0 - 1 else cs_dl_refs(x, i + 1, n, k2)
+fn cs_dl_words(x, t, i, e, k) = if i >= e then k else let c = ord_at(t, i) in if cs_dl_letter(c) then cs_dl_word(x, t, {i: i, h: 7}, {i: i, e: e}, k) else if c >= 48 and c <= 57 then cs_dl_words(x, t, cs_dl_ide(t, e, i), e, k) else cs_dl_words(x, t, i + 1, e, k)
+fn cs_dl_word(x, t, w, p, k) = let j = cs_dl_ide(t, p.e, p.i) in let id = cs_dl_look(x, 0, t, w.i, j - w.i) in if id < 0 then cs_dl_words(x, t, j, p.e, k) else if k + 1 >= x.ecap then 0 - 1 else let z = cs_dl_s(x.e, k, id) in cs_dl_words(x, t, j, p.e, k + 1)
+fn cs_dl_hit(x, k, e) = if k >= e then false else if cs_dl_g(x.d, cs_dl_g(x.e, k)) == 1 then true else cs_dl_hit(x, k + 1, e)
+## a function that names a dirty one is dirty, until nothing changes; -1 = a declaration names a dirty function
+fn cs_dl_round(x, i, n, ch) = if i >= n then ch else if cs_dl_g(x.d, i) == 1 then cs_dl_round(x, i + 1, n, ch) else if cs_dl_hit(x, cs_dl_g(x.es, i), cs_dl_g(x.es, i + 1)) then (if cs_dl_g((x.u).kd, i) == 2 then 0 - 1 else let z = cs_dl_s(x.d, i, 1) in cs_dl_round(x, i + 1, n, 1)) else cs_dl_round(x, i + 1, n, ch)
+fn cs_dl_fix(x, n) = let r = cs_dl_round(x, 0, n, 0) in if r == 1 then cs_dl_fix(x, n) else r
+fn cs_dl_ones(b, i, e, v) = if i >= e then 1 else let z = cs_dl_s(b, i, v) in cs_dl_ones(b, i + 1, e, v)
+fn cs_dl_dirt0(x, i, n) = if i >= n then 1 else let z = (if cs_dl_g((x.u).kd, i) > 1 then cs_dl_s(x.d, i, 0) else 0) in cs_dl_dirt0(x, i + 1, n)
+## a decimal operator calls the functions decimal_* without naming them: a change in one concerns every function
+fn cs_dl_dec(x, i, n) = if i >= n then false else if cs_dl_g(x.d, i) == 1 and cs_dl_g((x.u).nl, i) >= 7 and cs_startswith(cs_dl_nm(x.u, i), "decimal") then true else cs_dl_dec(x, i + 1, n)
+fn cs_dl_nd(x, i, n, k) = if i >= n then k else cs_dl_nd(x, i + 1, n, k + cs_dl_g(x.d, i))
+## what the parser saw: every function and law of the text is one of the program, and the statements are as many
+fn cs_dl_ast(prog, m, k) = match prog
+    Nil        => {m: m, k: k}
+    Cons(h, t) => cs_dl_ast1(h, t, m, k)
+fn cs_dl_ast1(h, t, m, k) = match h
+    Fn(nm, ps, body)       => cs_dl_ast(t, sm_put(m, "0" + nm, 1), k)
+    VLawDecl(nm, ps, body) => cs_dl_ast(t, sm_put(m, "1" + nm, 1), k)
+    Print(v)               => cs_dl_ast(t, m, k + 1)
+    ExprS(v)               => cs_dl_ast(t, m, k + 1)
+    _                      => cs_dl_ast(t, m, k)
+fn cs_dl_seen(u, i, n, a, k) = if i >= n then k == a.k else let kd = cs_dl_g(u.kd, i) in if kd == 3 then cs_dl_seen(u, i + 1, n, a, k + 1) else if kd == 2 then cs_dl_seen(u, i + 1, n, a, k) else if sm_has(a.m, str(kd) + cs_dl_nm(u, i)) == 1 then cs_dl_seen(u, i + 1, n, a, k) else false
+fn cs_dl_path() = if cs_lean() then os_getenv("LUME_CHECK_STATE") else ""
+fn cs_dl_open(src, prog) = if cs_dl_path() == "" or fs_path_exists(cs_dl_path()) != 1 then cs_dl_off() else cs_dl_open1(src, prog, cs_dl_load(fs_read_file(cs_dl_path())))
+fn cs_dl_open1(src, prog, st) = if st.ok == 0 then cs_dl_off() else let a = cs_dl_split(src) in if a.n < 0 or cs_dl_seen(a.u, 0, a.n, cs_dl_ast(prog, Nil, 0), 0) == false then cs_dl_off() else let b = cs_dl_split(st.t) in if b.n < 0 or cs_dl_glob(a.u, 0, a.n, Nil) != cs_dl_glob(b.u, 0, b.n, Nil) then cs_dl_off() else cs_dl_open2(a, b, st)
+fn cs_dl_open2(a, b, st) = let tot = a.n + b.n + 1 in let cap = cs_dl_cap(tot, 1024) in let ec = count((a.u).t) / 4 + 64 in let x = {u: a.u, v: b.u, cnt: a.n, cap: cap, ecap: ec, tab: buf_new(8 * cap), d: buf_new(8 * tot), es: buf_new(8 * tot), e: buf_new(8 * ec)} in let z0 = cs_dl_ones(x.d, 0, tot, 1) in let z1 = cs_dl_dirt0(x, 0, a.n) in if cs_dl_fill(x, 0, a.n) == 0 or cs_dl_cmp(x, 0, b.n, 0 - 1) == 0 then cs_dl_off() else let caps = cs_dl_caps(x, a.n, b.n) in if cs_dl_refs(x, 0, a.n, 0) < 0 or cs_dl_fix(x, a.n) < 0 or cs_dl_dec(x, 0, a.n) then cs_dl_off() else let zt = cs_dl_note(cs_dl_nd(x, 0, a.n, 0), a.n) in {on: 1, p2: st.p2, pf: st.pf, caps: caps, x: x}
+fn cs_dl_note(d, n) = if os_getenv("LUME_TIMINGS") == "" then 0 else fs_append_sync("/dev/stderr", "lume: timing:   lcaas to check again: " + str(d) + " of " + str(n) + " declarations\n")
+fn cs_dl_clean(dl, kd, nm) = if dl.on == 0 then false else let id = cs_dl_look(dl.x, kd, nm, 0, count(nm)) in id >= 0 and id < (dl.x).cnt and cs_dl_g((dl.x).d, id) == 0
+## the statements a per-function pass has to look at
+fn cs_dl_some(dl, prog) = if dl.on == 0 then prog else cs_dl_some1(dl, prog)
+fn cs_dl_some1(dl, prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => if cs_dl_skip(dl, h) then cs_dl_some1(dl, t) else Cons(h, cs_dl_some1(dl, t))
+fn cs_dl_skip(dl, h) = match h
+    Fn(nm, ps, body)       => cs_dl_clean(dl, 0, nm)
+    VLawDecl(nm, ps, body) => cs_dl_clean(dl, 1, nm)
+    _                      => false
+## for the name check: a constructor is known when some function of the program matches it, so a function can be left
+## out only while the functions that changed hold the same capitalized words as before
+fn cs_dl_some_nf(dl, prog) = if dl.on == 0 then prog else if dl.caps == 0 then prog else cs_dl_some1(dl, prog)
+fn cs_dl_capw(t, i, e, m) = if i >= e then m else let c = ord_at(t, i) in if cs_dl_letter(c) then (let j = cs_dl_ide(t, e, i) in cs_dl_capw(t, j, e, if c >= 65 and c <= 90 then sm_put(m, slice(t, i, j), 1) else m)) else if c >= 48 and c <= 57 then cs_dl_capw(t, cs_dl_ide(t, e, i), e, m) else cs_dl_capw(t, i + 1, e, m)
+fn cs_dl_capn(x, i, n, m) = if i >= n then m else cs_dl_capn(x, i + 1, n, if cs_dl_g(x.d, i) == 1 then cs_dl_capw((x.u).t, cs_dl_g((x.u).us, i), cs_dl_g((x.u).ue, i), m) else m)
+fn cs_dl_capo(x, j, n, m) = if j >= n then m else let v = x.v in let kd = cs_dl_g(v.kd, j) in if kd > 1 then cs_dl_capo(x, j + 1, n, m) else let s = cs_dl_look(x, kd, v.t, cs_dl_g(v.no, j), cs_dl_g(v.nl, j)) in cs_dl_capo(x, j + 1, n, if s < 0 or cs_dl_g(x.d, s) == 1 then cs_dl_capw(v.t, cs_dl_g(v.us, j), cs_dl_g(v.ue, j), m) else m)
+fn cs_dl_sub(a, b) = match a
+    SmLeaf(xs)   => cs_dl_subl(xs, b)
+    SmNode(l, r) => if cs_dl_sub(l, b) then cs_dl_sub(r, b) else false
+    _            => true
+fn cs_dl_subl(xs, b) = match xs
+    Nil        => true
+    Cons(h, t) => if sm_has(b, h.k) == 1 then cs_dl_subl(t, b) else false
+fn cs_dl_caps(x, n, m) = let a = cs_dl_capn(x, 0, n, Nil) in let b = cs_dl_capo(x, 0, m, Nil) in if cs_dl_sub(a, b) and cs_dl_sub(b, a) then 1 else 0
+## what a pass writes into the functions (tcoerce): a clean function is left as it is, nothing after it looks at it
+fn cs_dl_coerce(dl, prog, sigs) = match prog
+    Nil        => Nil
+    Cons(h, t) => if cs_dl_skip(dl, h) then Cons(h, cs_dl_coerce(dl, t, sigs)) else cs_app(tcoerce_stmt(h, Nil, sigs), cs_dl_coerce(dl, t, sigs))
+## the diagnostics of a per-function pass: a clean function that had none is left out (`X` under the key says it had)
+fn cs_dl_quiet(dl, pass, h) = match h
+    Fn(nm, ps, body) => if cs_dl_clean(dl, 0, nm) then isnil(sm_get(dl.pf, str(pass) + "0" + nm)) == 1 else false
+    _                => false
+fn cs_dl_loud(pass, h) = match h
+    Fn(nm, ps, body) => Cons(cs_pf_w(str(pass) + "0" + nm) + cs_pf_w("X"), Nil)
+    _                => Nil
+fn cs_dl_types(dl, prog, tt, ctcx, acc) = match prog
+    Nil        => {d: cs_dl_flat(acc.d, Nil), k: acc.k}
+    Cons(h, t) => if cs_dl_quiet(dl, 3, h) then cs_dl_types(dl, t, tt, ctcx, acc) else let d = cs_diagnose_stmt(h, tt, ctcx) in if cs_isnil(d) == 1 then cs_dl_types(dl, t, tt, ctcx, acc) else cs_dl_types(dl, t, tt, ctcx, {d: Cons(d, acc.d), k: cs_app(cs_dl_loud(3, h), acc.k)})
+fn cs_dl_flat(ds, acc) = match ds
+    Nil        => acc
+    Cons(h, t) => cs_dl_flat(t, cs_app(h, acc))
+fn cs_dl_owns(prog, cx, moved, acc) = match prog
+    Nil        => {d: cs_dl_flat(acc.d, Nil), k: acc.k}
+    Cons(h, t) => if cs_dl_quiet(cx.dl, 4, h) then cs_dl_owns(t, cx, moved, acc) else let r = cs_odiag1(h, cx, moved) in if cs_isnil(r.d) == 1 then cs_dl_owns(t, cx, r.moved, acc) else cs_dl_owns(t, cx, r.moved, {d: Cons(r.d, acc.d), k: cs_app(cs_dl_loud(4, h), acc.k)})
+## the state file: a line with the two lengths, the bundle, the proofs (key and value, each with its length in front)
+## (the first line names the version of the tool that wrote it: LUME_CHECK_STATE_ID)
+fn cs_dl_head() = "lume-check-state-v1:" + os_getenv("LUME_CHECK_STATE_ID") + " "
+fn cs_dl_load(s) = let h = cs_dl_head() in if cs_startswith(s, h) == 0 then {ok: 0} else let n = cs_real_num(s, count(h), 0) in let i = count(h) + count(str(n)) + 1 in let m = cs_real_num(s, i, 0) in let j = i + count(str(m)) + 1 in let p2 = cs_real_num(s, j, 0) in let b = j + 2 in if count(s) != b + n + m then {ok: 0} else {ok: 1, t: slice(s, b, b + n), p2: p2, pf: cs_pf_map(slice(s, b + n, b + n + m), 0, Nil)}
+## the pieces of a list as one text (joinall consumes its list)
+fn cs_join(xs) = joinall(own cs_app(xs, Nil))
+fn cs_dl_save(src, vr) = if cs_dl_path() == "" then 0 else let pf = cs_join(vr.ck) in let tmp = cs_dl_path() + "." + str(os_getpid()) in let w = fs_write_sync(tmp, joinall(own Cons(cs_dl_head() + str(count(src)) + " " + str(count(pf)) + " " + str(vr.p2) + "\n", Cons(src, Cons(pf, Nil))))) in if w == 1 then fs_rename(tmp, cs_dl_path()) else 0
+fn cs_pf_w(s) = str(count(s)) + ":" + s
+fn cs_pf_r(s, i) = let n = cs_real_num(s, i, 0) in let j = i + count(str(n)) + 1 in {s: slice(s, j, j + n), i: j + n}
+fn cs_pf_map(s, i, m) = if i >= count(s) then m else let k = cs_pf_r(s, i) in let v = cs_pf_r(s, k.i) in cs_pf_map(s, v.i, sm_put(m, k.s, v.s))
+fn cs_pf_out(pfs) = match pfs
+    Nil        => ""
+    Cons(h, t) => cs_pf_w(h.name) + cs_pf_w(h.kind) + cs_pf_w(h.status) + cs_pf_w(h.obligation) + cs_pf_w(h.term) + cs_pf_w(h.counterexample) + cs_pf_out(t)
+fn cs_pf_in(s, i) = if i >= count(s) then Nil else let a = cs_pf_r(s, i) in let b = cs_pf_r(s, a.i) in let c = cs_pf_r(s, b.i) in let d = cs_pf_r(s, c.i) in let e = cs_pf_r(s, d.i) in let f = cs_pf_r(s, e.i) in Cons({name: a.s, kind: b.s, status: c.s, obligation: d.s, term: e.s, counterexample: f.s}, cs_pf_in(s, f.i))
+## the proofs of a clean function or law: those of the last run. No entry = it had none; `X` = it had a diagnostic,
+## which is made again
+fn cs_pf_hit(wc, kd, nm) = let dl = wc.dl in if dl.on == 0 or wc.pass == 2 and dl.p2 == 0 or cs_dl_clean(dl, kd, nm) == false then {ok: 0, proofs: Nil, diags: Nil, ck: Nil} else let key = str(wc.pass) + str(kd) + nm in match sm_get(dl.pf, key)
+    Nil        => {ok: 1, proofs: Nil, diags: Nil, ck: Nil}
+    Cons(v, r) => if v == "X" then {ok: 0, proofs: Nil, diags: Nil, ck: Nil} else {ok: 1, proofs: cs_pf_in(v, 0), diags: Nil, ck: Cons(cs_pf_w(key) + cs_pf_w(v), Nil)}
+fn cs_pf_new(wc, kd, nm, r) = if cs_dl_path() == "" or cs_isnil(r.proofs) == 1 and cs_isnil(r.diags) == 1 then Nil else Cons(cs_pf_w(str(wc.pass) + str(kd) + nm) + cs_pf_w(if cs_isnil(r.diags) == 0 then "X" else cs_pf_out(r.proofs)), Nil)
 ## the passes of lumec_expand + nf_late, one by one, so that `--timings` says which one costs (the compiler cannot
-## read a clock itself: the frozen seed does not assemble that runtime group)
-fn cs_front_steps(src) = let t0 = os_monotonic_ns() in let p0 = lumec_parse(src) in let z0 = cs_tm("  compiler: parsed", t0) in let t1 = os_monotonic_ns() in let p1 = trf_gate(tpl_gate(tsx_gate(p0))) in let z1 = cs_tm("  compiler: syntax, text and record-field gates", t1) in let t2 = os_monotonic_ns() in let p2 = (if os_getenv("LUME_TIMINGS") == "deep" then cs_ocheck_steps(p1) else ocheck(p1)) in let z2 = cs_tm("  compiler: ownership, effects, contracts (ocheck)", t2) in let t3 = os_monotonic_ns() in let p3 = tcheck(p2) in let z3 = cs_tm("  compiler: types (tcheck)", t3) in let t4 = os_monotonic_ns() in let p4 = gerase(own p3) in let z4 = cs_tm("  compiler: generics erased", t4) in let t5 = os_monotonic_ns() in let p5 = cfold(own p4) in let z5 = cs_tm("  compiler: constants folded", t5) in let t6 = os_monotonic_ns() in let p6 = nf_late(p5) in let zk = (if lhas_free_osig(p6) == 1 or lfind_isr_fn(p6) != "" then 0 else lkonly_chk(p6)) in let z6 = cs_tm("  compiler: late name check, kernel-only builtins", t6) in p6
-## LUME_TIMINGS=deep: ocheck (06b_phase3 `ocheck` / `ocheckforce2`) taken apart with a clock between its steps.
-## Only for measuring: the ordinary check calls ocheck itself.
-fn cs_ocheck_steps(prog0) = let ta = os_monotonic_ns() in let zcz = cz_prog(prog0) in let zw12 = w12_conc_prog(prog0) in let za = cs_tm("    ocheck: constant-time and concurrency gates", ta) in let tb = os_monotonic_ns() in let z0 = orscheck(prog0) in let zb = cs_tm("    ocheck: names (nf_check)", tb) in let tc = os_monotonic_ns() in let traits = t4_collect_traits(prog0) in let impls = t4_collect_impls(prog0) in let ztr = t4_chk_impls(impls, traits) in let prog_tr = if isnil(traits) == 1 then prog0 else t4_resolve_prog(prog0, traits, impls, tcollects(prog0), tcollectc(prog0)) in let zc = cs_tm("    ocheck: traits", tc) in let td = os_monotonic_ns() in let zhm = if cl_has_lambda_prog(prog_tr) == 1 then let p_hm = tcheck(prog_tr) in 1 else 0 in let zd = cs_tm("    ocheck: types before closures (tcheck, when the program has a lambda)", td) in let te = os_monotonic_ns() in let prog = cl_convert_prog(prog_tr) in let ze = cs_tm("    ocheck: closures converted", te) in let tf = os_monotonic_ns() in let raw_osigs = ocollects(prog) in let raw_fns0 = ocollectf(prog) in let grad_fns = n4_synth_grad_fns(n4_collect_grads_prog(prog, Nil), raw_fns0) in let prog1 = app(grad_fns, prog) in let raw_fns = ocollectf(prog1) in let otypes = ocollectt(prog1) in let osigs = oinfer_priv_osigs(raw_fns, raw_osigs, otypes) in let recs = tcollectr(prog1) in let sigs = tcollects(prog1) in let ksigs = kcollect_effsigs(prog1) in let edecls = kcollect_effdecls(prog1) in let caps = kcollect_caps(prog1) in let vsigs = vcollect_vsigs(prog1) in let invs = vcollect_invs(prog1) in let laws = vcollect_laws(prog1) in let wcets = vcollect_wcets(prog1) in let zf = cs_tm("    ocheck: tables", tf) in let tg = os_monotonic_ns() in let prog2 = afill_prog_holes(prog1, sigs, osigs, vsigs, laws, raw_fns) in let fns = vty_attach(prog2, ocollectf(prog2)) in let ufns = ocollectfnms(prog2) in let zg = cs_tm("    ocheck: holes filled, types attached", tg) in let th = os_monotonic_ns() in let z = ochkstmts(prog2, {osigs: osigs, otypes: otypes, recs: recs, sigs: sigs, fns: fns, fm: vfn_map(fns), ksigs: ksigs, edecls: edecls, caps: caps, vsigs: vsigs, invs: invs, laws: laws, wcets: wcets, tsigs: tm_collect(prog1)}, Nil) in let zh = cs_tm("    ocheck: every statement checked (ochkstmts)", th) in let ti = os_monotonic_ns() in let out = olowerprog(prog2, ufns, osigs, {vsigs: vsigs, fns: fns, uniq: pu_unique(prog2, osigs), tsigs: tm_collect(prog1)}) in let zi = cs_tm("    ocheck: lowered", ti) in out
-fn cs_real_front(src) = if __lume_try_begin() == 0 then let p = cs_front_steps(src) in let z = __lume_try_end() in {ok: 1, asm: "", msg: ""} else {ok: 0, asm: "", msg: __lume_try_msg()}
+## read a clock itself: the frozen seed does not assemble that runtime group). p0 = the parsed program
+fn cs_front_steps(p0, dl) = let t1 = os_monotonic_ns() in let p1 = trf_gate(tpl_gate(tsx_gate(p0))) in let z1 = cs_tm("  compiler: syntax, text and record-field gates", t1) in let t2 = os_monotonic_ns() in let p2 = cs_ocheck(p1, dl) in let z2 = cs_tm("  compiler: ownership, effects, contracts (ocheck)", t2) in let t3 = os_monotonic_ns() in let p3 = cs_tcheck(p2, dl) in let z3 = cs_tm("  compiler: types (tcheck)", t3) in let t4 = os_monotonic_ns() in let p4 = gerase(own p3) in let z4 = cs_tm("  compiler: generics erased", t4) in let t5 = os_monotonic_ns() in let p5 = cfold(own p4) in let z5 = cs_tm("  compiler: constants folded", t5) in let t6 = os_monotonic_ns() in let p6 = nf_late(p5) in let zk = (if lhas_free_osig(p6) == 1 or lfind_isr_fn(p6) != "" then 0 else lkonly_chk(p6)) in let z6 = cs_tm("  compiler: late name check, kernel-only builtins", t6) in p6
+fn cs_tcheck(prog, dl) = if tanydecl(prog) == 0 and tanysig(prog) == 0 then prog else let z = tchkstmts(cs_dl_some(dl, prog), tcollect(prog)) in if dl.on == 0 then tforced(z, prog) else cs_dl_coerce(dl, prog, Cons({fname: "__invs__", pn: Nil, pt: tcollect_invs(prog), rt: TyAny}, tcollects(prog)))
+## ocheck of the compiler (06b_phase3 `ocheck`, `ocheckforce`, `ocheckforce2`: the same steps in the same order)
+fn cs_ocheck(prog, dl) = let ta = os_monotonic_ns() in let zcz = cz_prog(prog) in let zw12 = w12_conc_prog(prog) in let za = cs_tm("    ocheck: constant-time and concurrency gates", ta) in if oany(prog) == 0 and nf_has_fnval(nf_check(prog)) == 0 then orscheck(prog) else cs_ocheck2(prog, dl)
+fn cs_ocheck2(prog0, dl) = let tb = os_monotonic_ns() in let z0 = orscheck_some(cs_dl_some_nf(dl, prog0), prog0) in let zb = cs_tm("    ocheck: names (nf_check)", tb) in let td = os_monotonic_ns() in let prog_tr = ock_traits(prog0) in let zhm = (if cl_has_lambda_prog(prog_tr) == 1 then tcheck_only(cs_dl_some(dl, prog_tr), prog_tr) else 0) in let zd = cs_tm("    ocheck: types before closures (when the program has a lambda)", td) in let tf = os_monotonic_ns() in let tb1 = ock_tables(prog_tr) in let zf = cs_tm("    ocheck: closures converted, tables", tf) in let th = os_monotonic_ns() in let z = ochkstmts(cs_dl_some(dl, tb1.prog), tb1.ot, Nil) in let zh = cs_tm("    ocheck: every statement checked (ochkstmts)", th) in let ti = os_monotonic_ns() in let out = ock_lower(tb1) in let zi = cs_tm("    ocheck: lowered", ti) in out
+fn cs_real_front(prog, dl) = if __lume_try_begin() == 0 then let p = cs_front_steps(prog, dl) in let z = __lume_try_end() in {ok: 1, asm: "", msg: ""} else {ok: 0, asm: "", msg: __lume_try_msg()}
 fn cs_real_compile(src) = if __lume_try_begin() == 0 then let a = lumec_compile(src) in let z = __lume_try_end() in {ok: 1, asm: a, msg: ""} else {ok: 0, asm: "", msg: __lume_try_msg()}
 fn cs_parse_tolerant(src) = if __lume_try_begin() == 0 then let lr = cs_lexsp(src, 0, 1, 1, Nil) in let p = cs_expand_prog_sugar(cs_pprog(lr.tokens)) in let z = __lume_try_end() in {prog: p, diags: lr.diags, fail: ""} else {prog: Nil, diags: Nil, fail: ""}
 fn cs_parse_full(src) = let f = cs_real_parse(src) in if f.ok == 1 then {prog: f.prog, diags: Nil, fail: ""} else let t = cs_parse_tolerant(src) in {prog: t.prog, diags: t.diags, fail: f.msg}
@@ -682,6 +828,7 @@ fn cs_hasfield(fnm, fs) = match fs
 fn cs_siglookup(nm, sigs) = match sigs
     Nil        => Nil
     Cons(h, t) => if h.fname == nm then Cons(h, Nil) else cs_siglookup(nm, t)
+    _          => sm_get(sigs, nm)
 fn cs_gsiglookup(nm, gsigs) = match gsigs
     Nil        => Nil
     Cons(h, t) => if h.fname == nm then Cons(h, Nil) else cs_gsiglookup(nm, t)
@@ -715,10 +862,15 @@ fn cs_field_ty_rec(nm, m) = match m
 fn cs_tshadow_lenv(names, lenv) = match names
     Nil        => lenv
     Cons(h, t) => Cons({k: h, v: ""}, cs_tshadow_lenv(t, lenv))
+## the tables with the signatures as a map by name (tsig_map): the type pass asks for one at every call
+fn cs_tt_sgm(tt) = {ctors: tt.ctors, recs: tt.recs, sigs: tsig_map(tt.sigs), gsigs: tt.gsigs, decl: tt.decl, ft: tt.ft, lenv: tt.lenv}
 fn cs_tt_shadow(tt, names) = {ctors: tt.ctors, recs: tt.recs, sigs: tt.sigs, gsigs: tt.gsigs, decl: tt.decl, ft: tt.ft, lenv: cs_tshadow_lenv(names, tt.lenv)}
 fn cs_exprty_arms(arms, tt) = match arms
     Nil        => ""
     Cons(h, t) => let th = cs_exprty(h.body, cs_tt_shadow(tt, oa_pat_names(h.pat))) in if cs_isnil(t) == 1 then th else let tr = cs_exprty_arms(t, tt) in if th != "" and th == tr then th else if th != "" and tr == "" then th else if tr != "" and th == "" then tr else ""
+## A comparison is an int and `x + <text>` is a text whatever the other side is: the answer is given before the
+## other operand is looked at. A text written as thousands of pieces joined by `+` is a chain as deep as its pieces,
+## and every node of it asks for the type of the chain under it (cs_chk_bin_op): 72 million calls for the manual.
 fn cs_exprty(e, tt) = match e
     Num(n)                  => "int"
     Str(v)                  => "str"
@@ -733,7 +885,7 @@ fn cs_exprty(e, tt) = match e
     WithHandlerE(en, hs, b) => cs_exprty(b, tt)
     ScopeE(snm, b)          => cs_exprty(b, tt)
     Field(o, nm)            => let oty = cs_exprty(o, tt) in if oty != "" then cs_field_ty_rec(nm, cs_rlookup(oty, tt.recs)) else ""
-    Bin(op, a, b)           => let ta = cs_exprty(a, tt) in let tb = cs_exprty(b, tt) in if op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">=" or op == "and" or op == "or" then "int" else if op == "+" and (ta == "str" or tb == "str") then "str" else if ta == "int" and tb == "int" then "int" else if cs_f64_pair(ta, tb) == 1 then "f64" else ""
+    Bin(op, a, b)           => if op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">=" or op == "and" or op == "or" then "int" else let tb = cs_exprty(b, tt) in if op == "+" and tb == "str" then "str" else let ta = cs_exprty(a, tt) in if op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">=" or op == "and" or op == "or" then "int" else if op == "+" and (ta == "str" or tb == "str") then "str" else if ta == "int" and tb == "int" then "int" else if cs_f64_pair(ta, tb) == 1 then "f64" else ""
     If(c, t, e2)            => let tt1 = cs_exprty(t, tt) in let te = cs_exprty(e2, tt) in if tt1 != "" and tt1 == te then tt1 else if tt1 != "" and te == "" then tt1 else if te != "" and tt1 == "" then te else ""
     LetIn(nm, v, b)         => let vty = cs_exprty(v, tt) in let tt2 = {ctors: tt.ctors, recs: tt.recs, sigs: tt.sigs, gsigs: tt.gsigs, decl: tt.decl, ft: tt.ft, lenv: Cons({k: nm, v: vty}, tt.lenv)} in cs_exprty(b, tt2)
     VarIn(nm, v, b)         => let vty = cs_exprty(v, tt) in let tt2 = {ctors: tt.ctors, recs: tt.recs, sigs: tt.sigs, gsigs: tt.gsigs, decl: tt.decl, ft: tt.ft, lenv: Cons({k: nm, v: vty}, tt.lenv)} in cs_exprty(b, tt2)
@@ -779,7 +931,7 @@ fn cs_span_scan(s, sub, i) = cs_span_go(s, sub, i, count(s), count(sub))
 fn cs_span_go(s, sub, i, n, m) = if i + m > n then 0 - 1 else let c = at(s, i) in if c == "#" then cs_span_go(s, sub, cs_sp_eol(s, i, n), n, m) else if c == "\"" then cs_span_go(s, sub, cs_sp_str(s, i + 1, n), n, m) else if at(s, i) == at(sub, 0) and slice(s, i, i + m) == sub and (i == 0 or cs_isalnum(at(s, i - 1)) == 0) and (i + m >= n or cs_isalnum(at(s, i + m)) == 0) then i else cs_span_go(s, sub, i + 1, n, m)
 fn cs_sp_eol(s, i, n) = if i >= n or at(s, i) == "\n" then i else cs_sp_eol(s, i + 1, n)
 fn cs_sp_str(s, i, n) = if i >= n then n else if at(s, i) == "\\" then cs_sp_str(s, i + 2, n) else if at(s, i) == "\"" then i + 1 else if at(s, i) == "\n" then i else cs_sp_str(s, i + 1, n)
-fn cs_lc_at(s, i, line, col, j) = if j >= i then {line: line, col: col} else if at(s, j) == "\n" then cs_lc_at(s, i, line + 1, 1, j + 1) else cs_lc_at(s, i, line, col + 1, j + 1)
+fn cs_lc_at(s, i, line, col, j) = if j >= i then {line: line, col: col} else if ord_at(s, j) == 10 then cs_lc_at(s, i, line + 1, 1, j + 1) else cs_lc_at(s, i, line, col + 1, j + 1)
 fn cs_eofpos(s) = cs_lc_at(s, count(s), 1, 1, 0)
 ## the number after "passes " in a message, -1 when none
 fn cs_passes_n(msg) = let p = cs_find_substr(msg, "passes ", 0, count(msg), 7) in if p >= count(msg) then 0 - 1 else cs_num_at(msg, p + 7, 0, 0)
@@ -1467,7 +1619,7 @@ fn cs_check_cand_laws(laws, ft) = match laws
 ## cs_vprove_plus_term does: the candidate is proved by the engine of the compiler, which may use a declared `int`
 ## parameter. Without them `fn f(x: int) -> int ensures result > x = _` had no proven candidate `x + 1` once a clause
 ## had to be shown to evaluate (an untyped `x + 1 > x` orders two strings just as well).
-fn cs_ft_decls(ft, prog) = cs_app(ft, vty_decls(prog))
+fn cs_ft_decls(ft, prog) = cs_ft_seal(cs_app(ft, vty_decls(prog)))
 fn cs_score_cand_vsig(ps, nbody, mvs, ft2) = match mvs
     Nil          => 1
     Cons(vsg, r) => let pr0 = cs_vprove_envs(cs_vgen_envs_hyps(ps, 0, cs_len(ps), Nil), vsg.reqs, vsg.enss, nbody, ft2, 0) in if pr0.status == "refuted" then 0 - 1 else if cs_vqflia_prove_fn(ps, vsg.reqs, vsg.enss, nbody, ft2) == 1 then 2 else 1
@@ -2607,7 +2759,18 @@ fn cs_vuser_shadows1(cnm, h, ft) = match h
     _                => vuser_shadows(cnm, cs_ft_fns0(ft))
 ## The function list the prover receives carries the declarations of the program (vty_attach, 06b_phase3.src): a proof
 ## may use a declared `int` parameter only as its second attempt, and the compiler then guards that parameter.
-fn cs_ft_fns(ft) = vty_attach(ft, cs_ft_fnsx(ft))
+## A table whose declarations are all in (cs_ft_seal) keeps that list, with its maps, in the index node: every
+## question of the prover gets the same list instead of a new one without maps.
+fn cs_ft_fns(ft) = let fns = cs_ft_fnsx(ft) in if cs_ft_sealed(fns) == 1 then fns else vty_attach0(ft, fns)
+fn cs_ft_sealed(fns) = match fns
+    Nil        => 0
+    Cons(h, t) => if h.nm == "?ev" then 1 else 0
+fn cs_ft_seal(ft) = match ft
+    Nil        => Nil
+    Cons(h, t) => cs_ft_seal1(h, t, ft)
+fn cs_ft_seal1(h, t, ft) = match h
+    FtX(nt, fm, fns) => if cs_ft_sealed(fns) == 1 then ft else Cons(FtX(nt, fm, vty_attach(ft, fns)), t)
+    _                => ft
 fn cs_vprove_goal(g, hyps, lenv, ft, d) = vprove_goal(g, hyps, lenv, cs_ft_fns(ft), d)
 fn cs_vprove_goals_all(enss, hyps, lenv, ft, d) = match enss
     Nil        => 1
@@ -3352,7 +3515,7 @@ fn cs_term_stmts(prog, tc, ft) = match prog
 fn cs_term_stmt1(st, rest, tc, ft) = match st
     Fn(nm, ps, body) => let rr = cs_term_stmts(rest, tc, ft) in if ais_fn_marked_total(nm, tc.osigs) == 0 and isnil(tm_lookup(nm, tc.tsigs)) == 1 then rr else let r = tot_result(nm, ps, body, tc) in if r.kind == "measure" and cs_isnil(r.obls) == 1 then rr else {proofs: Cons(cs_term_proof(nm, ps, r, tot_reqs(vsiglookup(nm, tc.vsigs)), ft), rr.proofs), diags: if r.err != "" then Cons(cs_mkdiag("A0002", "totality", "totality error: cannot prove termination of '" + nm + "': " + r.err, "state a well-founded measure with 'terminates (m1, m2, ...)' whose deciding component is >= 0 and strictly decreases at every recursive call"), rr.diags) else rr.diags}
     _                => cs_term_stmts(rest, tc, ft)
-fn cs_term_all(prog) = cs_term_stmts(prog, {fns: ocollectf(prog), osigs: ocollects(prog), vsigs: vcollect_vsigs(prog), tsigs: tm_collect(prog)}, cs_buildft(prog))
+fn cs_term_all(prog) = cs_term_stmts(prog, {fns: vfn_fast(ocollectf(prog)), osigs: ocollects(prog), vsigs: vcollect_vsigs(prog), tsigs: tm_collect(prog)}, cs_ft_seal(cs_buildft(prog)))
 
 ## A law `if H then G else E` that the direct proof leaves open is tried again with each call f(args) of G replaced by a
 ## fresh variable r carrying f's `ensures` (params := args, result := r), when f's contract is proven and H implies f's
@@ -3429,22 +3592,23 @@ fn cs_lw_try2(nm, ps, body, vsigs, ft, r1) = match body
     _            => r1
 
 fn cs_vprove_stmts(prog, vsigs, invs, wcets, osigs, ft) = match prog
-    Nil        => {proofs: Nil, diags: Nil}
+    Nil        => {proofs: Nil, diags: Nil, ck: Nil}
     Cons(h, t) => cs_vprove_stmt1(h, t, vsigs, invs, wcets, osigs, ft)
 fn cs_vprove_stmt1(st, rest, vsigs, invs, wcets, osigs, ft) = match st
-    VLawDecl(nm, ps, body)      => let r1 = cs_lw_try(nm, ps, body, vsigs, ft, cs_vprove_law_decl(nm, ps, body, ft, cs_law_ty(nm, rest, wcets.rts))) in let rr = cs_vprove_stmts(rest, vsigs, invs, wcets, osigs, ft) in {proofs: cs_app(r1.proofs, rr.proofs), diags: cs_app(r1.diags, rr.diags)}
-    VTypeInvariant(nm, fs, inv) => let pf = Cons({name: nm, kind: "invariant", status: "runtime_checked", obligation: cs_expr_sexpr(inv), term: "(implies (and) " + cs_expr_sexpr(cs_cert_clean_top(inv, ft)) + ")", counterexample: ""}, Nil) in let rr = cs_vprove_stmts(rest, vsigs, invs, wcets, osigs, ft) in {proofs: cs_app(pf, rr.proofs), diags: rr.diags}
-    Fn(nm, ps, body)            => let r1 = cs_vprove_fn(nm, ps, body, cs_vsiglookup(nm, vsigs), ft) in let rw = cs_vwcet_prove_fn(nm, ps, body, wcets) in let r2 = cs_vchk_expr_e(body, nm, vsigs, invs, ft) in let rr = cs_vprove_stmts(rest, vsigs, invs, wcets, osigs, ft) in {proofs: cs_app(r1.proofs, cs_app(rw.proofs, cs_app(r2.proofs, rr.proofs))), diags: cs_app(r1.diags, cs_app(rw.diags, cs_app(r2.diags, rr.diags)))}
-    Print(v)                    => let r1 = cs_vchk_expr_e(v, "<main>", vsigs, invs, ft) in let rr = cs_vprove_stmts(rest, vsigs, invs, wcets, osigs, ft) in {proofs: cs_app(r1.proofs, rr.proofs), diags: cs_app(r1.diags, rr.diags)}
-    ExprS(v)                    => let r1 = cs_vchk_expr_e(v, "<main>", vsigs, invs, ft) in let rr = cs_vprove_stmts(rest, vsigs, invs, wcets, osigs, ft) in {proofs: cs_app(r1.proofs, rr.proofs), diags: cs_app(r1.diags, rr.diags)}
+    VLawDecl(nm, ps, body)      => let h1 = cs_pf_hit(wcets, 1, nm) in let r1 = (if h1.ok == 1 then h1 else cs_lw_try(nm, ps, body, vsigs, ft, cs_vprove_law_decl(nm, ps, body, ft, cs_law_ty(nm, rest, wcets.rts)))) in let k1 = (if h1.ok == 1 then h1.ck else cs_pf_new(wcets, 1, nm, r1)) in let rr = cs_vprove_stmts(rest, vsigs, invs, wcets, osigs, ft) in {proofs: cs_app(r1.proofs, rr.proofs), diags: cs_app(r1.diags, rr.diags), ck: cs_app(k1, rr.ck)}
+    VTypeInvariant(nm, fs, inv) => let pf = Cons({name: nm, kind: "invariant", status: "runtime_checked", obligation: cs_expr_sexpr(inv), term: "(implies (and) " + cs_expr_sexpr(cs_cert_clean_top(inv, ft)) + ")", counterexample: ""}, Nil) in let rr = cs_vprove_stmts(rest, vsigs, invs, wcets, osigs, ft) in {proofs: cs_app(pf, rr.proofs), diags: rr.diags, ck: rr.ck}
+    Fn(nm, ps, body)            => let h1 = cs_pf_hit(wcets, 0, nm) in let r1 = (if h1.ok == 1 then h1 else cs_vprove_fn_stmt(nm, ps, body, {vsigs: vsigs, invs: invs, wc: wcets}, ft)) in let k1 = (if h1.ok == 1 then h1.ck else cs_pf_new(wcets, 0, nm, r1)) in let rr = cs_vprove_stmts(rest, vsigs, invs, wcets, osigs, ft) in {proofs: cs_app(r1.proofs, rr.proofs), diags: cs_app(r1.diags, rr.diags), ck: cs_app(k1, rr.ck)}
+    Print(v)                    => let r1 = cs_vchk_expr_e(v, "<main>", vsigs, invs, ft) in let rr = cs_vprove_stmts(rest, vsigs, invs, wcets, osigs, ft) in {proofs: cs_app(r1.proofs, rr.proofs), diags: cs_app(r1.diags, rr.diags), ck: rr.ck}
+    ExprS(v)                    => let r1 = cs_vchk_expr_e(v, "<main>", vsigs, invs, ft) in let rr = cs_vprove_stmts(rest, vsigs, invs, wcets, osigs, ft) in {proofs: cs_app(r1.proofs, rr.proofs), diags: cs_app(r1.diags, rr.diags), ck: rr.ck}
     _                           => cs_vprove_stmts(rest, vsigs, invs, wcets, osigs, ft)
+fn cs_vprove_fn_stmt(nm, ps, body, cx, ft) = let r1 = cs_vprove_fn(nm, ps, body, cs_vsiglookup(nm, cx.vsigs), ft) in let rw = cs_vwcet_prove_fn(nm, ps, body, cx.wc) in let r2 = cs_vchk_expr_e(body, nm, cx.vsigs, cx.invs, ft) in {proofs: cs_app(r1.proofs, cs_app(rw.proofs, r2.proofs)), diags: cs_app(r1.diags, cs_app(rw.diags, r2.diags))}
 fn cs_bv_vsigs(vs) = match vs
     Nil        => Nil
     Cons(h, t) => Cons({nm: h.nm, ps: h.ps, reqs: cs_bv_cs(h.reqs), enss: cs_bv_cs(h.enss)}, cs_bv_vsigs(t))
 ## the proofs of the program as written (status and certificate terms), then the obligations left runtime_checked
 ## are proved again on the boolean reading (cs_bv_prog) and take a proven or refuted status from it; the terms stay
 ## those of the source, so `lcert --check-source` binds them as before
-fn cs_vprove_plus_term(prog, vsigs, invs, wcets, osigs) = let r = cs_vprove_plus_term1(prog, vsigs, invs, wcets, osigs) in if cs_bv_any_open(r.proofs) == 0 then r else let r2 = cs_vprove_plus_term1(cs_bv_prog(prog), cs_bv_vsigs(vsigs), invs, wcets, osigs) in {proofs: cs_kp_all(cs_bv_merge(r.proofs, r2.proofs)), diags: cs_app(r.diags, cs_bv_newdiags(r2.diags, r.diags))}
+fn cs_vprove_plus_term(prog, vsigs, invs, wd, osigs) = let r = cs_vprove_plus_term1(prog, vsigs, invs, wd, osigs, 1) in if cs_bv_any_open(r.proofs) == 0 then {proofs: r.proofs, diags: r.diags, ck: r.ck, p2: 0} else let r2 = cs_vprove_plus_term1(cs_bv_prog(prog), cs_bv_vsigs(vsigs), invs, wd, osigs, 2) in {proofs: cs_kp_all(cs_bv_merge(r.proofs, r2.proofs)), diags: cs_app(r.diags, cs_bv_newdiags(r2.diags, r.diags)), ck: cs_app(r.ck, r2.ck), p2: 1}
 ## last attempt for a contract or a law still open (no counterexample, no proof): the certificate kernel itself
 ## (lcert.src) is asked about the certificate term. The kernel knows shapes this prover gives up on (a `let` whose
 ## value is an `if`, the range of a `bit_and` with a constant mask over an argument that is not linear); what it
@@ -3480,7 +3644,7 @@ fn cs_typedecls(prog) = match prog {
         _                   => cs_typedecls(t)
     }
 }
-fn cs_vprove_plus_term1(prog, vsigs, invs, wcets, osigs) = let wc = {ws: wcets, rts: tcollectrt(prog), ot: {fns: vty_attach(prog, ocollectf(prog)), vsigs: vcollect_vsigs(prog), tsigs: tm_collect(prog)}} in let r = cs_vprove_stmts(prog, vsigs, invs, wc, osigs, cs_app(cs_app(cs_buildft(prog), vty_decls(prog)), cs_typedecls(prog))) in let t = cs_term_all(prog) in {proofs: cs_app(r.proofs, t.proofs), diags: cs_app(r.diags, t.diags)}
+fn cs_vprove_plus_term1(prog, vsigs, invs, wd, osigs, pass) = let wc = {ws: wd.ws, dl: wd.dl, pass: pass, rts: tcollectrt(prog), ot: {fns: vty_attach(prog, ocollectf(prog)), vsigs: vcollect_vsigs(prog), tsigs: tm_collect(prog)}} in let r = cs_vprove_stmts(prog, vsigs, invs, wc, osigs, cs_ft_seal(cs_app(cs_app(cs_buildft(prog), vty_decls(prog)), cs_typedecls(prog)))) in let t = cs_term_all(prog) in {proofs: cs_app(r.proofs, t.proofs), diags: cs_app(r.diags, t.diags), ck: r.ck}
 ## A comparison used as a VALUE (a function that returns `a + n <= 1000`, `ensures result == (x > 0)`, `not f(n)` on
 ## such a function) is read by the prover as `if c then 1 else 0`, the 0/1 form it already proves; a comparison used as
 ## a CONDITION (if, and/or, requires, ensures, law) stays as written. Only the copy of the program given to the prover
@@ -3511,7 +3675,7 @@ fn cs_bv_st(st) = match st
 fn cs_bv_prog(prog) = match prog
     Nil        => Nil
     Cons(h, t) => Cons(cs_bv_st(h), cs_bv_prog(t))
-fn cs_vprove_all(prog) = cs_vprove_plus_term(prog, cs_vcollect_vsigs(prog), cs_vcollect_invs(prog), cs_vcollect_wcets(prog), cs_ocollects(prog))
+fn cs_vprove_all(prog) = cs_vprove_plus_term(prog, cs_vcollect_vsigs(prog), cs_vcollect_invs(prog), {ws: cs_vcollect_wcets(prog), dl: cs_dl_off()}, cs_ocollects(prog))
 
 fn cs_n4_ty_dims(ty) = match ty
     TyTensor(e, ds) => ds
@@ -3628,16 +3792,16 @@ fn cs_n4_synth_grad_fn2(fnm, fn0, rest) = match fn0
     _                => rest
 
 fn cs_ochk_fn(nm, ps, body, msig, osigs, sigs, kt) = match msig
-    Nil          => let dt = cs_n4_chk_fn_tensors(nm, body, cs_siglookup(nm, sigs), kt.recs) in let dk = cs_kchk_fn(nm, 0, body, kt) in let ds = cs_schk_conc_e(body, nm, 0, cs_sinit_ns_sig(cs_siglookup(nm, sigs)), Nil) in let rp = cs_achk_prov_e(body, nm, cs_uinit_sig(cs_siglookup(nm, sigs)), osigs, sigs, kt.vsigs) in let ctx = {fnm: nm, pubf: 0, freef: 0, halloc: 0, bparams: ps, mvars: Nil, origins: cs_oinit_orgs(ps), osigs: osigs, oa: oa_new(osigs, kt.otypes, sigs, body)} in let rb = cs_ochke(body, ctx, Nil) in cs_app(dt, cs_app(dk, cs_app(ds, cs_app(rp.diags, cs_app(rb.diags, cs_app(cs_odiag_msg("O0002", "ownership", "ownership error", "take it as 'own'", oa_res_ret(nm, body, ps, ctx.oa)), cs_ochk_ret(nm, 0, "", rb.origin)))))))
-    Cons(sg, sr) => let dsec = if sg.pubf == 1 or cs_ois_protect(sg.freef) == 1 then cs_w33_chk_sec_e(body, nm) else Nil in let dt = cs_n4_chk_fn_tensors(nm, body, cs_siglookup(nm, sigs), kt.recs) in let dkern = cs_n4_chk_kernel_fn(nm, sg.freef, body, kt) in let dk = cs_kchk_fn(nm, sg.pubf, body, kt) in let mvars = cs_omvars(sg.pl) in let ds = cs_schk_conc_e(body, nm, 0, cs_sinit_ns_sig(cs_siglookup(nm, sigs)), mvars) in let dtot = Nil in let rp = cs_achk_prov_e(body, nm, cs_uinit_sig(cs_siglookup(nm, sigs)), osigs, sigs, kt.vsigs) in let dret = if sg.pubf == 1 and cs_ois_llm(sg.freef) == 0 and cs_is_unv_ty(sg.rty) == 0 and rp.taint == 1 then Cons(cs_mkdiag("A0003", "provenance", "provenance error: unverified AI/probabilistic value cannot be returned from trusted 'pub fn " + nm + "' without verification", "wrap the return value in 'verify(val, <contract>)'"), Nil) else Nil in let dfree = if cs_ois_free(sg.freef) == 1 then cs_ochk_free_e(body, nm, 0, kt.ft) else Nil in let bparams = if cs_isnil(sg.pl) == 1 then ps else cs_obparams(sg.pl) in let ctx = {fnm: nm, pubf: sg.pubf, freef: sg.freef, halloc: 0, bparams: bparams, mvars: mvars, origins: cs_oinit_orgs(ps), osigs: osigs, oa: oa_new(osigs, kt.otypes, sigs, body)} in let rb = cs_ochke(body, ctx, Nil) in cs_app(dsec, cs_app(dt, cs_app(dkern, cs_app(dk, cs_app(ds, cs_app(dtot, cs_app(rp.diags, cs_app(dret, cs_app(dfree, cs_app(rb.diags, cs_app(cs_odiag_msg("O0002", "ownership", "ownership error", "take it as 'own'", oa_res_ret(nm, body, bparams, ctx.oa)), cs_ochk_ret(nm, sg.pubf, sg.fromp, rb.origin))))))))))))
-fn cs_odiagnose_stmts(prog, osigs, sigs, kt, moved) = match prog
-    Nil        => Nil
-    Cons(h, t) => cs_odiagnose_stmt1(h, t, osigs, sigs, kt, moved)
-fn cs_odiagnose_stmt1(s0, rest, osigs, sigs, kt, moved) = match s0
-    Fn(nm, ps, body) => cs_app(cs_ochk_fn(nm, ps, body, cs_osiglookup(nm, osigs), osigs, sigs, kt), cs_odiagnose_stmts(rest, osigs, sigs, kt, moved))
-    Print(v)         => let dk = cs_kchk_fn("<main>", 0, v, kt) in let ds = cs_schk_conc_e(v, "<main>", 0, Nil, Nil) in let r = cs_ochke(v, {fnm: "<main>", pubf: 0, freef: 0, halloc: 0, bparams: Nil, mvars: Nil, origins: Nil, osigs: osigs, oa: oa_new(osigs, kt.otypes, sigs, v)}, moved) in cs_app(dk, cs_app(ds, cs_app(r.diags, cs_odiagnose_stmts(rest, osigs, sigs, kt, r.moved))))
-    ExprS(v)         => let dk = cs_kchk_fn("<main>", 0, v, kt) in let ds = cs_schk_conc_e(v, "<main>", 0, Nil, Nil) in let r = cs_ochke(v, {fnm: "<main>", pubf: 0, freef: 0, halloc: 0, bparams: Nil, mvars: Nil, origins: Nil, osigs: osigs, oa: oa_new(osigs, kt.otypes, sigs, v)}, moved) in cs_app(dk, cs_app(ds, cs_app(r.diags, cs_odiagnose_stmts(rest, osigs, sigs, kt, r.moved))))
-    _                => cs_odiagnose_stmts(rest, osigs, sigs, kt, moved)
+    Nil          => let dt = cs_n4_chk_fn_tensors(nm, body, cs_siglookup(nm, kt.sgm), kt.recs) in let dk = cs_kchk_fn(nm, 0, body, kt) in let ds = cs_schk_conc_e(body, nm, 0, cs_sinit_ns_sig(cs_siglookup(nm, kt.sgm)), Nil) in let rp = cs_achk_prov_e(body, nm, cs_uinit_sig(cs_siglookup(nm, kt.sgm)), osigs, kt.sgm, kt.vsigs) in let ctx = {fnm: nm, pubf: 0, freef: 0, halloc: 0, bparams: ps, mvars: Nil, origins: cs_oinit_orgs(ps), osigs: osigs, oa: oa_new(osigs, kt.otypes, sigs, body)} in let rb = cs_ochke(body, ctx, Nil) in cs_app(dt, cs_app(dk, cs_app(ds, cs_app(rp.diags, cs_app(rb.diags, cs_app(cs_odiag_msg("O0002", "ownership", "ownership error", "take it as 'own'", oa_res_ret(nm, body, ps, ctx.oa)), cs_ochk_ret(nm, 0, "", rb.origin)))))))
+    Cons(sg, sr) => let dsec = if sg.pubf == 1 or cs_ois_protect(sg.freef) == 1 then cs_w33_chk_sec_e(body, nm) else Nil in let dt = cs_n4_chk_fn_tensors(nm, body, cs_siglookup(nm, kt.sgm), kt.recs) in let dkern = cs_n4_chk_kernel_fn(nm, sg.freef, body, kt) in let dk = cs_kchk_fn(nm, sg.pubf, body, kt) in let mvars = cs_omvars(sg.pl) in let ds = cs_schk_conc_e(body, nm, 0, cs_sinit_ns_sig(cs_siglookup(nm, kt.sgm)), mvars) in let dtot = Nil in let rp = cs_achk_prov_e(body, nm, cs_uinit_sig(cs_siglookup(nm, kt.sgm)), osigs, kt.sgm, kt.vsigs) in let dret = if sg.pubf == 1 and cs_ois_llm(sg.freef) == 0 and cs_is_unv_ty(sg.rty) == 0 and rp.taint == 1 then Cons(cs_mkdiag("A0003", "provenance", "provenance error: unverified AI/probabilistic value cannot be returned from trusted 'pub fn " + nm + "' without verification", "wrap the return value in 'verify(val, <contract>)'"), Nil) else Nil in let dfree = if cs_ois_free(sg.freef) == 1 then cs_ochk_free_e(body, nm, 0, kt.ft) else Nil in let bparams = if cs_isnil(sg.pl) == 1 then ps else cs_obparams(sg.pl) in let ctx = {fnm: nm, pubf: sg.pubf, freef: sg.freef, halloc: 0, bparams: bparams, mvars: mvars, origins: cs_oinit_orgs(ps), osigs: osigs, oa: oa_new(osigs, kt.otypes, sigs, body)} in let rb = cs_ochke(body, ctx, Nil) in cs_app(dsec, cs_app(dt, cs_app(dkern, cs_app(dk, cs_app(ds, cs_app(dtot, cs_app(rp.diags, cs_app(dret, cs_app(dfree, cs_app(rb.diags, cs_app(cs_odiag_msg("O0002", "ownership", "ownership error", "take it as 'own'", oa_res_ret(nm, body, bparams, ctx.oa)), cs_ochk_ret(nm, sg.pubf, sg.fromp, rb.origin))))))))))))
+fn cs_odiagnose_stmts(prog, osigs, sigs, kt, moved) = (cs_dl_owns(prog, {osigs: osigs, sigs: sigs, kt: kt, dl: cs_dl_off()}, moved, {d: Nil, k: Nil})).d
+## one statement: its diagnostics, and the values moved so far at the top level
+fn cs_odiag1(s0, cx, moved) = match s0
+    Fn(nm, ps, body) => {d: cs_ochk_fn(nm, ps, body, cs_osiglookup(nm, cx.osigs), cx.osigs, cx.sigs, cx.kt), moved: moved}
+    Print(v)         => cs_odiag_top(v, cx, moved)
+    ExprS(v)         => cs_odiag_top(v, cx, moved)
+    _                => {d: Nil, moved: moved}
+fn cs_odiag_top(v, cx, moved) = let dk = cs_kchk_fn("<main>", 0, v, cx.kt) in let ds = cs_schk_conc_e(v, "<main>", 0, Nil, Nil) in let r = cs_ochke(v, {fnm: "<main>", pubf: 0, freef: 0, halloc: 0, bparams: Nil, mvars: Nil, origins: Nil, osigs: cx.osigs, oa: oa_new(cx.osigs, (cx.kt).otypes, cx.sigs, v)}, moved) in {d: cs_app(dk, cs_app(ds, r.diags)), moved: r.moved}
 
 fn cs_diagnose_stmts(prog, tt, ctcx) = match prog
     Nil        => Nil
@@ -3851,7 +4015,7 @@ fn cs_diagnose_stmt(s0, tt, ctcx) = match s0
     Print(v)         => cs_app(cs_c9_chk_ct_e(v, Nil, "<main>", ctcx, Nil), cs_chk_expr(v, tt))
     ExprS(v)         => cs_app(cs_c9_chk_ct_e(v, Nil, "<main>", ctcx, Nil), cs_chk_expr(v, tt))
     _                => Nil
-fn cs_diagnose(prog0) = let ft0 = cs_buildft(prog0) in let gnms = cs_n4_collect_grads_prog(prog0, Nil) in let d_ad = cs_n4_chk_grad_fns(gnms, ft0) in let gfns = cs_n4_synth_grad_fns(gnms, ft0) in let prog = cs_app(gfns, prog0) in let tt = cs_tcollect(prog) in let osigs = cs_ocollects(prog) in let ctcx = cs_mk_ctcx(osigs, tt.ft) in let vsigs = cs_vcollect_vsigs(prog) in let laws = cs_vcollect_laws(prog) in let kb = cs_kmemo_build(prog, cs_kcollect_effdecls(prog), tt.ft, cs_kcollect_effsigs(prog)) in let kt = {ksigs: cs_kcollect_effsigs(prog), kmemo: kb.kmemo, kx: kb.kx, kx0: kb.kx0, edecls: cs_kcollect_effdecls(prog), caps: cs_kcollect_caps(prog), recs: tt.recs, vsigs: vsigs, osigs: osigs, otypes: oa_collect_types(prog), ft: tt.ft} in let hr = cs_collect_holes_stmts(prog, tt.sigs, osigs, vsigs, laws, cs_ft_decls(tt.ft, prog)) in let prog2 = cs_fill_prog_holes(prog, tt.sigs, osigs, vsigs, laws, cs_ft_decls(tt.ft, prog)) in let vr = cs_vprove_all(prog2) in cs_app(cs_p35_diags(osigs, prog0), cs_app(cs_rf_diags(prog2), cs_app(d_ad, cs_app(cs_app(cs_diagnose_stmts(prog2, tt, ctcx), cs_k5_top(prog2, Nil)), cs_app(hr.diags, cs_app(vr.diags, cs_odiagnose_stmts(prog2, osigs, tt.sigs, kt, Nil)))))))
+fn cs_diagnose(prog0) = let ft0 = cs_buildft(prog0) in let gnms = cs_n4_collect_grads_prog(prog0, Nil) in let d_ad = cs_n4_chk_grad_fns(gnms, ft0) in let gfns = cs_n4_synth_grad_fns(gnms, ft0) in let prog = cs_app(gfns, prog0) in let tt = cs_tcollect(prog) in let osigs = cs_ocollects(prog) in let ctcx = cs_mk_ctcx(osigs, tt.ft) in let vsigs = cs_vcollect_vsigs(prog) in let laws = cs_vcollect_laws(prog) in let kb = cs_kmemo_build(prog, cs_kcollect_effdecls(prog), tt.ft, cs_kcollect_effsigs(prog)) in let kt = {ksigs: cs_kcollect_effsigs(prog), kmemo: kb.kmemo, kx: kb.kx, kx0: kb.kx0, edecls: cs_kcollect_effdecls(prog), caps: cs_kcollect_caps(prog), recs: tt.recs, sgm: tsig_map(tt.sigs), vsigs: vsigs, osigs: osigs, otypes: oa_collect_types(prog), ft: tt.ft} in let hr = cs_collect_holes_stmts(prog, tt.sigs, osigs, vsigs, laws, cs_ft_decls(tt.ft, prog)) in let prog2 = cs_fill_prog_holes(prog, tt.sigs, osigs, vsigs, laws, cs_ft_decls(tt.ft, prog)) in let vr = cs_vprove_all(prog2) in cs_app(cs_p35_diags(osigs, prog0), cs_app(cs_rf_diags(prog2), cs_app(d_ad, cs_app(cs_app(cs_diagnose_stmts(prog2, cs_tt_sgm(tt), ctcx), cs_k5_top(prog2, Nil)), cs_app(hr.diags, cs_app(vr.diags, cs_odiagnose_stmts(prog2, osigs, tt.sigs, kt, Nil)))))))
 
 ## --- C3 generic erasure & C1/C2/M1/M2 comptime + hygienic macro expansion ---
 fn cs_gcfs(pl) = match pl
@@ -4091,7 +4255,7 @@ fn caas_compile(src) = caas_compile_in(src, src)
 ## an analysis that stops is reported, never a reply cut short
 fn caas_compile_in(src, whole) = if __lume_try_begin() == 0 then let r = caas_compile_run(src, whole) in let z = __lume_try_end() in r else caas_compile_stopped(__lume_try_msg())
 fn caas_compile_stopped(msg) = {ok: 0, diagnostics: Cons(cs_mkdiag("E0002", "oracle", "an analysis stopped: " + cs_real_text(msg), "report this with the program that caused it"), Nil), holes: Nil, proofs: Nil, symbols: Nil, ast: Nil, ast_sexpr: "", expanded: Nil, expanded_sexpr: "", asm: "", result: ""}
-fn caas_compile_run(src, whole) = let t0 = os_monotonic_ns() in let pf = cs_parse_full(src) in let ast0 = pf.prog in let z0 = cs_tm("parsed", t0) in let t1 = os_monotonic_ns() in let syntax_diags = cs_syntax_merge(pf.fail, cs_app(pf.diags, cs_unclosed_param_diags(ast0))) in let real = if pf.fail == "" then (if cs_lean() then cs_real_front(whole) else cs_real_compile(whole)) else {ok: 1, asm: "", msg: ""} in let z1 = cs_tm("the compiler's own checks", t1) in let t2 = os_monotonic_ns() in let syms = (if cs_lean() then Nil else cs_symbols(ast0)) in let ft0 = cs_buildft(ast0) in let gnms = cs_n4_collect_grads_prog(ast0, Nil) in let d_ad = cs_n4_chk_grad_fns(gnms, ft0) in let gfns = cs_n4_synth_grad_fns(gnms, ft0) in let ast = cs_app(gfns, ast0) in let tt = cs_tcollect(ast) in let osigs = cs_ocollects(ast) in let vsigs = cs_vcollect_vsigs(ast) in let invs = cs_vcollect_invs(ast) in let laws = cs_vcollect_laws(ast) in let wcets = cs_vcollect_wcets(ast) in let kb = cs_kmemo_build(ast, cs_kcollect_effdecls(ast), tt.ft, cs_kcollect_effsigs(ast)) in let kt = {ksigs: cs_kcollect_effsigs(ast), kmemo: kb.kmemo, kx: kb.kx, kx0: kb.kx0, edecls: cs_kcollect_effdecls(ast), caps: cs_kcollect_caps(ast), recs: tt.recs, vsigs: vsigs, osigs: osigs, otypes: oa_collect_types(ast), ft: tt.ft} in let z2 = cs_tm("tables (types, effects, signatures)", t2) in let t3 = os_monotonic_ns() in let hr = cs_collect_holes_stmts(ast0, tt.sigs, osigs, vsigs, laws, cs_ft_decls(tt.ft, ast0)) in let ast_filled = cs_fill_prog_holes(ast, tt.sigs, osigs, vsigs, laws, cs_ft_decls(tt.ft, ast)) in let z3 = cs_tm("holes", t3) in let t4 = os_monotonic_ns() in let vr = cs_vprove_plus_term(ast_filled, vsigs, invs, wcets, osigs) in let z4 = cs_tm("contracts, laws and termination proved", t4) in let t5 = os_monotonic_ns() in let np = cs_name_phase(real, whole) in let d_p35 = cs_p35_diags_mode(osigs, ast0, cs_startswith(src, "## @strict_p35"), cs_p35_entry_names(src)) in let z5 = cs_tm("names and test coverage", t5) in let t6 = os_monotonic_ns() in let d_rf = cs_rf_diags(ast_filled) in let z6 = cs_tm("record fields", t6) in let t7 = os_monotonic_ns() in let d_ty = (if cs_has_error_diags(np) == 1 then Nil else cs_diagnose_stmts(ast_filled, tt, cs_mk_ctcx(osigs, tt.ft))) in let z7 = cs_tm("types", t7) in let t8 = os_monotonic_ns() in let d_ow = cs_odiagnose_stmts(ast_filled, osigs, tt.sigs, kt, Nil) in let z8 = cs_tm("ownership and effects", t8) in let t9 = os_monotonic_ns() in let diags = cs_diags_spanned(src, cs_real_verdict(real, cs_app(syntax_diags, cs_app(np, cs_app(d_p35, cs_app(d_ad, cs_app(cs_app(d_rf, d_ty), cs_app(hr.diags, cs_app(vr.diags, d_ow))))))), if src == whole then 1 else 0)) in let z9 = cs_tm("diagnostics placed", t9) in let raw_sexpr = (if cs_lean() then "" else cs_prog_sexpr(ast0)) in if cs_has_error_diags(diags) == 1 then {ok: 0, diagnostics: diags, holes: hr.holes, proofs: vr.proofs, symbols: syms, ast: ast0, ast_sexpr: raw_sexpr, expanded: Nil, expanded_sexpr: "", asm: "", result: ""} else if cs_lean() then {ok: 1, diagnostics: diags, holes: hr.holes, proofs: vr.proofs, symbols: syms, ast: Nil, ast_sexpr: "", expanded: Nil, expanded_sexpr: "", asm: "", result: ""} else let exp = cs_expand(ast_filled) in {ok: 1, diagnostics: diags, holes: hr.holes, proofs: vr.proofs, symbols: syms, ast: ast0, ast_sexpr: raw_sexpr, expanded: exp, expanded_sexpr: cs_prog_sexpr(exp), asm: cs_asm_gen(exp), result: cs_eval_prog(exp)}
+fn caas_compile_run(src, whole) = let t0 = os_monotonic_ns() in let pf = cs_parse_full(src) in let ast0 = pf.prog in let z0 = cs_tm("parsed", t0) in let td = os_monotonic_ns() in let dl = (if pf.fail == "" and src == whole then cs_dl_open(src, ast0) else cs_dl_off()) in let zd = cs_tm("compared with the last check that passed", td) in let t1 = os_monotonic_ns() in let syntax_diags = cs_syntax_merge(pf.fail, cs_app(pf.diags, cs_unclosed_param_diags(ast0))) in let real = if pf.fail == "" then (if cs_lean() then cs_real_front(if src == whole then ast0 else parseprogram(whole), dl) else cs_real_compile(whole)) else {ok: 1, asm: "", msg: ""} in let z1 = cs_tm("the compiler's own checks", t1) in let t2 = os_monotonic_ns() in let syms = (if cs_lean() then Nil else cs_symbols(ast0)) in let ft0 = cs_buildft(ast0) in let gnms = cs_n4_collect_grads_prog(ast0, Nil) in let d_ad = cs_n4_chk_grad_fns(gnms, ft0) in let gfns = cs_n4_synth_grad_fns(gnms, ft0) in let ast = cs_app(gfns, ast0) in let tt = cs_tcollect(ast) in let osigs = cs_ocollects(ast) in let vsigs = cs_vcollect_vsigs(ast) in let invs = cs_vcollect_invs(ast) in let laws = cs_vcollect_laws(ast) in let wcets = cs_vcollect_wcets(ast) in let kb = cs_kmemo_build(ast, cs_kcollect_effdecls(ast), tt.ft, cs_kcollect_effsigs(ast)) in let kt = {ksigs: cs_kcollect_effsigs(ast), kmemo: kb.kmemo, kx: kb.kx, kx0: kb.kx0, edecls: cs_kcollect_effdecls(ast), caps: cs_kcollect_caps(ast), recs: tt.recs, sgm: tsig_map(tt.sigs), vsigs: vsigs, osigs: osigs, otypes: oa_collect_types(ast), ft: tt.ft} in let z2 = cs_tm("tables (types, effects, signatures)", t2) in let t3 = os_monotonic_ns() in let hr = cs_collect_holes_stmts(ast0, tt.sigs, osigs, vsigs, laws, cs_ft_decls(tt.ft, ast0)) in let ast_filled = cs_fill_prog_holes(ast, tt.sigs, osigs, vsigs, laws, cs_ft_decls(tt.ft, ast)) in let z3 = cs_tm("holes", t3) in let t4 = os_monotonic_ns() in let vr = cs_vprove_plus_term(ast_filled, vsigs, invs, {ws: wcets, dl: dl}, osigs) in let z4 = cs_tm("contracts, laws and termination proved", t4) in let t5 = os_monotonic_ns() in let np = cs_name_phase(real, whole) in let d_p35 = cs_p35_diags_mode(osigs, ast0, cs_startswith(src, "## @strict_p35"), cs_p35_entry_names(src)) in let z5 = cs_tm("names and test coverage", t5) in let t6 = os_monotonic_ns() in let d_rf = cs_rf_diags(ast_filled) in let z6 = cs_tm("record fields", t6) in let t7 = os_monotonic_ns() in let r_ty = (if cs_has_error_diags(np) == 1 then {d: Nil, k: Nil} else cs_dl_types(dl, ast_filled, cs_tt_sgm(tt), cs_mk_ctcx(osigs, tt.ft), {d: Nil, k: Nil})) in let d_ty = r_ty.d in let z7 = cs_tm("types", t7) in let t8 = os_monotonic_ns() in let r_ow = cs_dl_owns(ast_filled, {osigs: osigs, sigs: tt.sigs, kt: kt, dl: dl}, Nil, {d: Nil, k: Nil}) in let d_ow = r_ow.d in let zsv = (if real.ok == 1 and pf.fail == "" and src == whole then cs_dl_save(src, {p2: vr.p2, ck: cs_app(r_ty.k, cs_app(r_ow.k, vr.ck))}) else 0) in let z8 = cs_tm("ownership and effects", t8) in let t9 = os_monotonic_ns() in let diags = cs_diags_spanned(src, cs_real_verdict(real, cs_app(syntax_diags, cs_app(np, cs_app(d_p35, cs_app(d_ad, cs_app(cs_app(d_rf, d_ty), cs_app(hr.diags, cs_app(vr.diags, d_ow))))))), if src == whole then 1 else 0)) in let z9 = cs_tm("diagnostics placed", t9) in let raw_sexpr = (if cs_lean() then "" else cs_prog_sexpr(ast0)) in if cs_has_error_diags(diags) == 1 then {ok: 0, diagnostics: diags, holes: hr.holes, proofs: vr.proofs, symbols: syms, ast: ast0, ast_sexpr: raw_sexpr, expanded: Nil, expanded_sexpr: "", asm: "", result: ""} else if cs_lean() then {ok: 1, diagnostics: diags, holes: hr.holes, proofs: vr.proofs, symbols: syms, ast: Nil, ast_sexpr: "", expanded: Nil, expanded_sexpr: "", asm: "", result: ""} else let exp = cs_expand(ast_filled) in {ok: 1, diagnostics: diags, holes: hr.holes, proofs: vr.proofs, symbols: syms, ast: ast0, ast_sexpr: raw_sexpr, expanded: exp, expanded_sexpr: cs_prog_sexpr(exp), asm: cs_asm_gen(exp), result: cs_eval_prog(exp)}
 
 fn caas_check(src) = caas_compile(src)
 fn caas_fill(src) = (caas_compile(src)).holes

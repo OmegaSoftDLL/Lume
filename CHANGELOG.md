@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`lume check` checks what changed**: it keeps the last program that passed (`build/cache/check`) and runs the
+  per-function passes and the prover on the functions that changed and on those that reach them, directly or
+  through others. A change in a type, a constant, an attribute or any other declaration checks everything. On a
+  5.5 MB program of 15134 declarations: 17.6 s in full, 6.5 s after a leaf edit; the answer is the same, byte for
+  byte, as the full check's on more than 70 seeded edits. `LUME_CHECK_STATE=off` checks everything every time.
+  `lume check --full` and `--json` never use it. `scripts/check_delta_selftest.src`.
 - **`--watch`** on `lume check`, `test`, `build`, `prove`, `certify` and `verify`: the command runs, then again
   whenever the file or a module it imports is written. The files are the bundle's own module search, made again
   before every run (a new `use` is followed); when the imports do not resolve, every source under the current
@@ -21,12 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Windows and macOS.
 
 ### Fixed
+- The proof cache reused a proof after a `requires` was added to a function the proof calls: the key did not say
+  which reached functions have a contract.
 - The driver wrote its messages by opening `/dev/stderr` / `/dev/stdout`, which cut a redirected file back to
   nothing at every message (`lume check f.src 2> log` kept only the last one). It writes to the descriptors now.
   The verification tools (safety-envelope, qualify, mcdc, smt, stack, tv, tv-rt, x509, registry) did the same with
   their reply on standard output: `lume x509 ... >> log` emptied the log. Fixed the same way.
 
 ### Changed
+- **A cold `lume check` takes half the time on a large program** (33 s -> 17 s on the one above): the program is
+  parsed once, the types of a long `else if` chain are asked once, names and signatures are looked up in maps.
 - **`x / k` and `x % k` with a literal power of two (up to 2^30) are generated without a division**: shifts and a
   mask, the same truncating answers (`-7 / 2` is `-3`, `-7 % 2` is `-1`). The Collatz kernel of `bench_vs` went from
   4.1 to 1.9 times the C time. `tests/runtime/divmod_pow2_ok.src` compares every case with the runtime routine.

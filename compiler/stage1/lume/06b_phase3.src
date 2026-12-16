@@ -1003,6 +1003,28 @@ fn abin_expty(op, other_e, expty, lenv, sigs) = if op == "+" then let ot = aquic
 
 fn achk_hole_var(hnm, expty, lenv, hctx) = let best = aexpr_str(abest_hole_expr(expty, lenv, hnm, hctx)) in if hctx.pubf == 1 or tystr(expty) == "?" then ctfail("lume: hole error [A0001]: unfilled typed hole '" + hnm + "' of expected type " + tystr(expty) + " in '" + hctx.fnm + "' (fix-it: replace '" + hnm + "' with '" + best + "')\n") else 1
 
+## 1 when achk_holes_e would meet a hole in e: the same places it walks. A function without one is not walked at
+## all: the walk asks, at every `+`, for the type of the other operand, which on a text joined from thousands of
+## pieces is the whole chain under it (72 million calls of aquick_ty for a 4 MB program).
+fn ahk_has(e) = match e
+    Var(nm)          => ais_hole_name(nm)
+    Bin(op, a, b)    => if ahk_has(a) == 1 then 1 else ahk_has(b)
+    If(c, t, e2)     => if ahk_has(c) == 1 then 1 else if ahk_has(t) == 1 then 1 else ahk_has(e2)
+    LetIn(nm, v, b)  => if ahk_has(v) == 1 then 1 else ahk_has(b)
+    VarIn(nm, v, b)  => if ahk_has(v) == 1 then 1 else ahk_has(b)
+    DeferE(c, b)     => if ahk_has(c) == 1 then 1 else ahk_has(b)
+    ErrDeferE(c, b)  => if ahk_has(c) == 1 then 1 else ahk_has(b)
+    WithAllocE(a, b) => if ahk_has(a) == 1 then 1 else ahk_has(b)
+    Call(nm, args)   => ahk_has_l(args)
+    Match(sc, arms)  => if ahk_has(sc) == 1 then 1 else ahk_has_a(arms)
+    _                => 0
+fn ahk_has_l(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if ahk_has(h) == 1 then 1 else ahk_has_l(t)
+fn ahk_has_a(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if ahk_has(h.body) == 1 then 1 else ahk_has_a(t)
+fn achk_holes_top(body, rty, lenv, hctx) = if ahk_has(body) == 0 then 0 else achk_holes_e(body, rty, lenv, hctx)
 fn achk_holes_e(e, expty, lenv, hctx) = match e
     Var(nm)          => if ais_hole_name(nm) == 1 then achk_hole_var(nm, expty, lenv, hctx) else 0
     Bin(op, a, b)    => achk_holes_e(a, abin_expty(op, b, expty, lenv, hctx.sigs), lenv, hctx) + achk_holes_e(b, abin_expty(op, a, expty, lenv, hctx.sigs), lenv, hctx)
@@ -1383,9 +1405,15 @@ fn vinvlookup(nm, invs) = match invs
 ## effect inference asks for a callee at every call, and walking the list made a large program quadratic
 fn vfnlookup(nm, fns) = match fns
     Nil        => Nil
-    Cons(h, t) => if h.nm == nm then Cons(h, Nil) else vfnlookup(nm, t)
+    Cons(h, t) => if h.nm == nm then Cons(h, Nil) else if h.nm == "?ev" then vfn_ev(nm, h, t) else vfnlookup(nm, t)
     _          => sm_get(fns, nm)
+fn vfn_ev(nm, h, t) = match h.fm
+    Nil => vfnlookup(nm, t)
+    _   => sm_get(h.fm, nm)
 fn vfn_map(fns) = sm_by_nm(fns)
+## the list itself, with its map by name in front (the entry "?ev", which is not a name): for a list no declaration
+## is read from (vty_prog answers Nil, as for the plain list)
+fn vfn_fast(fns) = if isnil(fns) == 1 then Nil else Cons({nm: "?ev", ps: Nil, body: Num(0), prog: Nil, fm: vfn_map(fns)}, fns)
 
 fn vv_int(n) = {ok: 1, i: n, is_str: 0, s: "", fields: Nil}
 fn vv_str(s) = {ok: 1, i: 0, is_str: 1, s: s, fields: Nil}
@@ -1985,7 +2013,47 @@ fn vev_ft(e, pol, cx, sh, acc) = match e
 ## every function whose verdict needed a declared type gets `let _vty_ok = p - 0` on entry (vty_wrap), which traps
 ## on anything that is not an integer. The program the declarations are read from travels as the entry "?ev" of the
 ## function list (vty_attach) and of the termination signatures (tm_collect).
-fn vty_attach(prog, fns) = Cons({nm: "?ev", ps: Nil, body: Num(0), prog: prog}, fns)
+fn vty_attach(prog, fns) = Cons({nm: "?ev", ps: Nil, body: Num(0), prog: vtx_prog(prog), fm: vfn_map(fns)}, fns)
+## the same without the two maps: for a list that is asked a few times and dropped
+fn vty_attach0(prog, fns) = Cons({nm: "?ev", ps: Nil, body: Num(0), prog: prog, fm: Nil}, fns)
+## The attached program carries an index as its first statement, VtyIx(px, sx, vx, rts): px = the functions and the
+## laws by their parameter names (in program order), sx = the signatures by name (the first one wins), vx = the names
+## that have a contract, rts = the refinement types. Every proof asks for the declarations of its parameters and body:
+## without the index each question walked the whole program, a quarter of the check of 15 thousand functions.
+fn vtx_key(ps) = match ps
+    Nil        => ""
+    Cons(h, t) => h + "," + vtx_key(t)
+fn vtx_hd(m) = match m
+    Nil        => Nil
+    Cons(h, t) => h
+fn vtx_push(m, k, st) = sm_put(m, k, Cons(st, vtx_hd(sm_get(m, k))))
+fn vtx_px(prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => vtx_px1(h, vtx_px(t))
+fn vtx_px1(st, m) = match st
+    Fn(nm, ps, body)       => if isnil(ps) == 1 then m else vtx_push(m, vtx_key(ps), st)
+    VLawDecl(nm, ps, body) => if isnil(ps) == 1 then m else vtx_push(m, vtx_key(ps), st)
+    _                      => m
+fn vtx_sx(prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => vtx_sx1(h, vtx_sx(t))
+fn vtx_sx1(st, m) = match st
+    Sig(n, ps, ts, rt) => sm_put(m, n, st)
+    _                  => m
+fn vtx_vx(prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => vtx_vx1(h, vtx_vx(t))
+fn vtx_vx1(st, m) = match st
+    VContractSig(n, ps, reqs, enss) => sm_put(m, n, 1)
+    _                               => m
+fn vtx_prog(prog) = if isnil(prog) == 1 then Nil else Cons(VtyIx(vtx_px(prog), vtx_sx(prog), vtx_vx(prog), tcollectrt(prog)), prog)
+## the statements that can be (ps, _): those of the index, or the whole program when it has none
+fn vtx_cands(prog, ps) = match prog
+    Nil        => Nil
+    Cons(h, t) => vtx_cands1(h, ps, prog)
+fn vtx_cands1(h, ps, prog) = match h
+    VtyIx(px, sx, vx, rts) => vtx_hd(sm_get(px, vtx_key(ps)))
+    _                      => prog
 ## the declarations a function list built outside the compiler has to carry along (lcaas keeps only the `Fn` nodes)
 fn vty_decls(prog) = match prog
     Nil        => Nil
@@ -2017,7 +2085,18 @@ fn vty_sig1(st, nm, t, prog) = match st
     Sig(n, ps, ts, rt) => if n == nm then vty_zip(ps, ts, tcollectrt(prog)) else vty_sig(nm, t, prog)
     _                  => vty_sig(nm, t, prog)
 ## the parameters of `nm` that its signature declares `int` (or `bool`, or a refinement of them)
-fn vty_ev(nm, prog) = vty_sig(nm, prog, prog)
+fn vty_ev(nm, prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => vty_ev1(h, nm, prog)
+fn vty_ev1(h, nm, prog) = match h
+    VtyIx(px, sx, vx, rts) => vty_ev2(sm_get(sx, nm), rts)
+    _                      => vty_sig(nm, prog, prog)
+fn vty_ev2(m, rts) = match m
+    Nil         => Nil
+    Cons(st, r) => vty_ev3(st, rts)
+fn vty_ev3(st, rts) = match st
+    Sig(n, ps, ts, rt) => vty_zip(ps, ts, rts)
+    _                  => Nil
 fn vty_inter(xs, ys) = match xs
     Nil        => Nil
     Cons(h, t) => if omem(h, ys) == 1 then Cons(h, vty_inter(t, ys)) else vty_inter(t, ys)
@@ -2031,7 +2110,7 @@ fn vty_match1(st, t, q, n, acc) = match st
     VLawDecl(nm, ps2, b2) => if ps2 == q.ps and b2 == q.body then vty_match2(vty_ev("law_" + nm, q.prog), t, q, n, acc) else vty_match(t, q.ps, q.body, q.prog, n, acc)
     _                     => vty_match(t, q.ps, q.body, q.prog, n, acc)
 fn vty_match2(ty, t, q, n, acc) = if isnil(ty) == 1 then Nil else vty_match(t, q.ps, q.body, q.prog, n + 1, if n == 0 then ty else vty_inter(ty, acc))
-fn vty_find(ps, body, fns) = let prog = vty_prog(fns) in if isnil(prog) == 1 or isnil(ps) == 1 then Nil else vty_match(prog, ps, body, prog, 0, Nil)
+fn vty_find(ps, body, fns) = let prog = vty_prog(fns) in if isnil(prog) == 1 or isnil(ps) == 1 then Nil else vty_match(vtx_cands(prog, ps), ps, body, prog, 0, Nil)
 fn vty_wrap(body, ps) = match ps
     Nil        => body
     Cons(q, r) => LetIn("_vty_ok", Bin("-", Var(q), Num(0)), vty_wrap(body, r))
@@ -2429,7 +2508,10 @@ fn vdf_contract1(st, nm) = match st
     _                               => 0
 fn vdf_has_contract(nm, sts) = match sts
     Nil        => 0
-    Cons(h, t) => if vdf_contract1(h, nm) == 1 then 1 else vdf_has_contract(nm, t)
+    Cons(h, t) => vdf_has_contract1(h, nm, t)
+fn vdf_has_contract1(h, nm, t) = match h
+    VtyIx(px, sx, vx, rts) => sm_has(vx, nm)
+    _                      => if vdf_contract1(h, nm) == 1 then 1 else vdf_has_contract(nm, t)
 fn vdf_args_ok(args, cx) = match args
     Nil        => 1
     Cons(h, t) => if vdf(h, cx) == 1 then vdf_args_ok(t, cx) else 0
@@ -2584,56 +2666,62 @@ fn vqflia_prove_fn_k0(ps, reqs, enss, body, fns) = if isnil(enss) == 1 then 0 el
 ## --- proof cache: the result of vqflia_prove_fn_k kept on disk under LUME_PROOF_CACHE (set by the driver) --------------
 ## The key is the whole input of the proof, written out: parameters, requires, ensures, body, the int-typed
 ## parameters vty_find names, and every function the body or the clauses reach (name, parameters, body: the prover inlines them).
+## A reached function that has a contract is written `g`, one without `f`: a call to the first is not taken as one that
+## always evaluates (vdf_call), so a `requires` added to a callee is a new question.
 ## A construct the writer does not know (lambdas, quote / splice, handlers, unknown types) makes the key "" and the
 ## proof runs uncached. The file holds the key and the result, and a read compares the whole key, so a hash collision
 ## can never hand back another function's result.
 fn vpc_bad() = "#BAD#"
-fn vpc_s(s) = str(count(s)) + ":" + s
-fn vpc_e(e) = match e
-    Num(n)                     => "N" + str(n) + ";"
-    Str(s)                     => "S" + vpc_s(s)
-    Var(nm)                    => "V" + vpc_s(nm)
-    Bin(op, a, b)              => "B" + vpc_s(op) + "(" + vpc_e(a) + vpc_e(b) + ")"
-    If(c, t, e2)               => "I(" + vpc_e(c) + vpc_e(t) + vpc_e(e2) + ")"
-    Call(nm, xs)               => "C" + vpc_s(nm) + "(" + vpc_es(xs) + ")"
-    LetIn(nm, v, b)            => "L" + vpc_s(nm) + "(" + vpc_e(v) + vpc_e(b) + ")"
-    VarIn(nm, v, b)            => "W" + vpc_s(nm) + "(" + vpc_e(v) + vpc_e(b) + ")"
-    Rec(items)                 => "R(" + vpc_items(items) + ")"
-    RecT(tn, items)            => "T" + vpc_s(tn) + "(" + vpc_items(items) + ")"
-    Field(o, nm)               => "F" + vpc_s(nm) + "(" + vpc_e(o) + ")"
-    Match(sc, arms)            => "M(" + vpc_e(sc) + vpc_arms(arms) + ")"
-    DeferE(c, b)               => "D(" + vpc_e(c) + vpc_e(b) + ")"
-    ErrDeferE(c, b)            => "E(" + vpc_e(c) + vpc_e(b) + ")"
-    OwnE(i)                    => "O(" + vpc_e(i) + ")"
-    MutE(i)                    => "U(" + vpc_e(i) + ")"
-    CT(i)                      => "K(" + vpc_e(i) + ")"
-    AwaitE(i)                  => "A(" + vpc_e(i) + ")"
-    SpawnE(i)                  => "P(" + vpc_e(i) + ")"
-    ScopeE(snm, b)             => "Z" + vpc_s(snm) + "(" + vpc_e(b) + ")"
-    ShardE(v, l, h, b)         => "H" + vpc_s(v) + "(" + vpc_e(l) + vpc_e(h) + vpc_e(b) + ")"
-    WithAllocE(a, b)           => "X(" + vpc_e(a) + vpc_e(b) + ")"
-    _                          => vpc_bad()
-fn vpc_es(xs) = match xs
-    Nil        => ""
-    Cons(h, t) => vpc_e(h) + "," + vpc_es(t)
-fn vpc_items(xs) = match xs
-    Nil        => ""
-    Cons(h, t) => vpc_s(h.key) + "=" + vpc_e(h.val) + "," + vpc_items(t)
-fn vpc_arms(xs) = match xs
-    Nil        => ""
-    Cons(h, t) => "a(" + vpc_p(h.pat) + vpc_e(h.body) + ")" + vpc_arms(t)
-fn vpc_p(p) = match p
-    PCons(tag, subs) => "c" + vpc_s(tag) + "(" + vpc_ps(subs) + ")"
-    PInt(n)          => "i" + str(n) + ";"
-    PStr(s)          => "s" + vpc_s(s)
-    PBind(nm)        => "b" + vpc_s(nm)
-    _                => vpc_bad()
-fn vpc_ps(xs) = match xs
-    Nil        => ""
-    Cons(h, t) => vpc_p(h) + "," + vpc_ps(t)
-fn vpc_names(xs) = match xs
-    Nil        => ""
-    Cons(h, t) => vpc_s(h) + "," + vpc_names(t)
+## The key is collected as a list of pieces, last one first, and joined once (vpc_text): joining the text of every
+## node to that of its parent copied a function as many times as it is deep, and the whole key at every function.
+fn vpc_s(p, s, acc) = Cons(s, Cons(p + str(count(s)) + ":", acc))
+fn vpc_open(p, s, acc) = Cons("(", vpc_s(p, s, acc))
+fn vpc_e(e, acc) = match e
+    Num(n)                     => Cons("N" + str(n) + ";", acc)
+    Str(s)                     => vpc_s("S", s, acc)
+    Var(nm)                    => vpc_s("V", nm, acc)
+    Bin(op, a, b)              => Cons(")", vpc_e(b, vpc_e(a, vpc_open("B", op, acc))))
+    If(c, t, e2)               => Cons(")", vpc_e(e2, vpc_e(t, vpc_e(c, Cons("I(", acc)))))
+    Call(nm, xs)               => Cons(")", vpc_es(xs, vpc_open("C", nm, acc)))
+    LetIn(nm, v, b)            => Cons(")", vpc_e(b, vpc_e(v, vpc_open("L", nm, acc))))
+    VarIn(nm, v, b)            => Cons(")", vpc_e(b, vpc_e(v, vpc_open("W", nm, acc))))
+    Rec(items)                 => Cons(")", vpc_items(items, Cons("R(", acc)))
+    RecT(tn, items)            => Cons(")", vpc_items(items, vpc_open("T", tn, acc)))
+    Field(o, nm)               => Cons(")", vpc_e(o, vpc_open("F", nm, acc)))
+    Match(sc, arms)            => Cons(")", vpc_arms(arms, vpc_e(sc, Cons("M(", acc))))
+    DeferE(c, b)               => Cons(")", vpc_e(b, vpc_e(c, Cons("D(", acc))))
+    ErrDeferE(c, b)            => Cons(")", vpc_e(b, vpc_e(c, Cons("E(", acc))))
+    OwnE(i)                    => Cons(")", vpc_e(i, Cons("O(", acc)))
+    MutE(i)                    => Cons(")", vpc_e(i, Cons("U(", acc)))
+    CT(i)                      => Cons(")", vpc_e(i, Cons("K(", acc)))
+    AwaitE(i)                  => Cons(")", vpc_e(i, Cons("A(", acc)))
+    SpawnE(i)                  => Cons(")", vpc_e(i, Cons("P(", acc)))
+    ScopeE(snm, b)             => Cons(")", vpc_e(b, vpc_open("Z", snm, acc)))
+    ShardE(v, l, h, b)         => Cons(")", vpc_e(b, vpc_e(h, vpc_e(l, vpc_open("H", v, acc)))))
+    WithAllocE(a, b)           => Cons(")", vpc_e(b, vpc_e(a, Cons("X(", acc))))
+    _                          => Cons(vpc_bad(), acc)
+fn vpc_es(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vpc_es(t, Cons(",", vpc_e(h, acc)))
+fn vpc_items(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vpc_items(t, Cons(",", vpc_e(h.val, Cons("=", vpc_s("", h.key, acc)))))
+fn vpc_arms(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vpc_arms(t, Cons(")", vpc_e(h.body, vpc_p(h.pat, Cons("a(", acc)))))
+fn vpc_p(p, acc) = match p
+    PCons(tag, subs) => Cons(")", vpc_ps(subs, vpc_open("c", tag, acc)))
+    PInt(n)          => Cons("i" + str(n) + ";", acc)
+    PStr(s)          => vpc_s("s", s, acc)
+    PBind(nm)        => vpc_s("b", nm, acc)
+    _                => Cons(vpc_bad(), acc)
+fn vpc_ps(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vpc_ps(t, Cons(",", vpc_p(h, acc)))
+fn vpc_names(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vpc_names(t, Cons(",", vpc_s("", h, acc)))
+fn vpc_text(acc) = joinall(own rev(acc))
 ## the functions reached from a list of expressions, each once: their names in visit order
 fn vpc_calls(e, acc) = match e
     Call(nm, xs)       => vpc_callsl(xs, if omem(nm, acc) == 1 then acc else Cons(nm, acc))
@@ -2668,12 +2756,12 @@ fn vpc_callsa(xs, acc) = match xs
 ## the closure: every reachable function of fns, written once (depth-limited; too deep means uncached)
 fn vpc_close(todo, st) = match todo
     Nil        => st.acc
-    Cons(nm, t) => if st.k > 400 then vpc_bad() else if omem(nm, st.seen) == 1 then vpc_close(t, st) else vpc_close1(nm, t, st, vfnlookup(nm, st.fns))
+    Cons(nm, t) => if st.k > 400 then Cons(vpc_bad(), st.acc) else if omem(nm, st.seen) == 1 then vpc_close(t, st) else vpc_close1(nm, t, st, vfnlookup(nm, st.fns))
 fn vpc_close1(nm, t, st, mf) = match mf
     Nil        => vpc_close(t, {seen: Cons(nm, st.seen), fns: st.fns, k: st.k + 1, acc: st.acc})
-    Cons(f, r) => vpc_close(vpc_calls(f.body, t), {seen: Cons(nm, st.seen), fns: st.fns, k: st.k + 1, acc: st.acc + "f" + vpc_s(nm) + "(" + vpc_names(f.ps) + ")" + vpc_e(f.body)})
-fn vpc_key(ps, reqs, enss, body, fns) = let roots = vpc_callsl(enss, vpc_callsl(reqs, vpc_calls(body, Nil))) in let k = "lume-proof-v1|" + vpc_names(ps) + "|" + vpc_es(reqs) + "|" + vpc_es(enss) + "|" + vpc_e(body) + "|" + vpc_names(vty_find(ps, body, fns)) + "|" + vpc_close(roots, {seen: Nil, fns: fns, k: 0, acc: ""}) in if vpc_has(k, vpc_bad(), 0) then "" else k
-fn vpc_has(s, w, i) = if i + count(w) > count(s) then false else if slice(s, i, i + count(w)) == w then true else vpc_has(s, w, i + 1)
+    Cons(f, r) => vpc_close(vpc_calls(f.body, t), {seen: Cons(nm, st.seen), fns: st.fns, k: st.k + 1, acc: vpc_e(f.body, Cons(")", vpc_names(f.ps, vpc_open(if vdf_has_contract(nm, vty_prog(st.fns)) == 1 then "g" else "f", nm, st.acc))))})
+fn vpc_key(ps, reqs, enss, body, fns) = let roots = vpc_callsl(enss, vpc_callsl(reqs, vpc_calls(body, Nil))) in let p0 = vpc_e(body, Cons("|", vpc_es(enss, Cons("|", vpc_es(reqs, Cons("|", vpc_names(ps, Cons("lume-proof-v2|", Nil)))))))) in let k = vpc_text(vpc_close(roots, {seen: Nil, fns: fns, k: 0, acc: Cons("|", vpc_names(vty_find(ps, body, fns), Cons("|", p0)))})) in if vpc_has(k, vpc_bad(), 0) then "" else k
+fn vpc_has(s, w, i) = if i + count(w) > count(s) then false else if at(s, i) == at(w, 0) and slice(s, i, i + count(w)) == w then true else vpc_has(s, w, i + 1)
 ## two polynomial hashes of the key (different multipliers, prime moduli below 2^32) -> 16 hex digits for the file
 ## name; plain arithmetic only, so the seed's code generator compiles it too
 fn vpc_fnv(s, i, h, m, p) = if i >= count(s) then h else vpc_fnv(s, i + 1, (h * m + ord_at(s, i)) % p, m, p)
@@ -3330,8 +3418,8 @@ fn vwcet_chk_fn(nm, ps, body, ot) = let bound = vwcet_lookup(nm, ot.wcets) in if
 fn ochkfn(nm, ps, body, ot) = ochkfn2(nm, ps, body, osiglookup(nm, ot.osigs), tsiglookup(nm, ot.sigs), ot)
 
 fn ochkfn2(nm, ps, body, mosig, msig, ot) = match mosig
-    Nil          => let zwc = vwcet_chk_fn(nm, ps, body, ot) in let ztm = tot_enforce(nm, ps, body, 0, {fns: ot.fns, osigs: ot.osigs, vsigs: ot.vsigs, tsigs: ot.tsigs}) in let ztn = n4_chk_fn_tensors(nm, body, msig, ot) in let zv = vprove_fn_status(nm, ps, body, ot.vsigs, ot.fns) + (if isnil(ot.vsigs) == 1 and isnil(ot.invs) == 1 then 0 else vchk_expr_e(body, nm, ot)) in let zk = kchk_fn_effs(nm, 0, body, ot) in if oanye(body) == 0 and isnil(ot.osigs) == 1 and isnil(ot.otypes) == 1 and isnil(auinit_from_sig(msig)) == 1 then 1 else let rty = aget_sig_rty(msig) in let lenv = aget_fn_lenv(msig) in let zs = schk_conc_e(body, nm, 0, sinit_nonsend_sig(msig), Nil) in let zh = achk_holes_e(body, rty, lenv, {fnm: nm, pubf: 0, ps: ps, body: body, sigs: ot.sigs, vsigs: ot.vsigs, laws: ot.laws, fns: ot.fns}) in let zp = achk_prov_e(body, nm, auinit_from_sig(msig), ot) in let ctx = {fnm: nm, pubf: 0, freef: 0, halloc: 0, bparams: ps, mvars: Nil, pnames: ps, locals: Nil, origins: oinit_origins(ps), osigs: ot.osigs, otypes: ot.otypes, oa: oa_new(ot.osigs, ot.otypes, ot.sigs, body)} in let rb = ochke(body, ctx, Nil) in let zrr = oerr_if("ownership error [O0002]", oa_res_ret(nm, body, ps, ctx.oa)) in ochk_ret_origin(nm, 0, "", rty, ps, rb.origin)
-    Cons(sg, sr) => if sg.pubf == 1 and oisgctype(sg.rty, ot.otypes) == 1 then ctfail("lume: ownership error [O0030]: public function '" + nm + "' cannot expose '@gc' region type across a public module boundary\n") else let zsec = if sg.pubf == 1 or ois_protect(sg.freef) == 1 then w33_chk_sec_e(body, nm) else 0 in let zwc = vwcet_chk_fn(nm, ps, body, ot) in let zna = if ois_noalloc(sg.freef) == 1 then na_chk_fn(nm, ps, body, msig, ot) else 0 in let ztn = n4_chk_fn_tensors(nm, body, msig, ot) in let zkn = n4_chk_kernel_fn(nm, sg.freef, body, ot) in let rty = aget_fn_rty(msig, mosig) in let lenv = aget_fn_lenv(msig) in let mvars = omvars_pl(sg.pl) in let zv = vprove_fn_status(nm, ps, body, ot.vsigs, ot.fns) + vchk_expr_e(body, nm, ot) in let zk = kchk_fn_effs(nm, sg.pubf, body, ot) in let zs = schk_conc_e(body, nm, 0, sinit_nonsend_sig(msig), mvars) in let zh = achk_holes_e(body, rty, lenv, {fnm: nm, pubf: sg.pubf, ps: ps, body: body, sigs: ot.sigs, vsigs: ot.vsigs, laws: ot.laws, fns: ot.fns}) in let zt = tot_enforce(nm, ps, body, ois_total(sg.freef), {fns: ot.fns, osigs: ot.osigs, vsigs: ot.vsigs, tsigs: ot.tsigs}) in let tret = achk_prov_e(body, nm, auinit_from_sig(msig), ot) in if sg.pubf == 1 and ois_llm(sg.freef) == 0 and ois_unverified_ty(rty) == 0 and tret == 1 then ctfail("lume: provenance error [A0003]: unverified AI/probabilistic value cannot be returned from trusted 'pub fn " + nm + "' without verification (fix-it: wrap the return value in 'verify(val, <contract>)' or validate with a contract guard before returning)\n") else let zfr = if ois_free(sg.freef) == 1 then ochk_free_e(body, nm, 0, ot.fns) else 0 in let bparams = if isnil(sg.pl) == 1 then ps else obparams_pl(sg.pl) in let ctx = {fnm: nm, pubf: sg.pubf, freef: sg.freef, halloc: 0, bparams: bparams, mvars: mvars, pnames: ps, locals: Nil, origins: oinit_origins(ps), osigs: ot.osigs, otypes: ot.otypes, oa: oa_new(ot.osigs, ot.otypes, ot.sigs, body)} in let rb = ochke(body, ctx, Nil) in let zrr = oerr_if("ownership error [O0002]", oa_res_ret(nm, body, bparams, ctx.oa)) in ochk_ret_origin(nm, sg.pubf, sg.fromp, rty, ps, rb.origin)
+    Nil          => let zwc = vwcet_chk_fn(nm, ps, body, ot) in let ztm = tot_enforce(nm, ps, body, 0, {fns: ot.fns, osigs: ot.osigs, vsigs: ot.vsigs, tsigs: ot.tsigs}) in let ztn = n4_chk_fn_tensors(nm, body, msig, ot) in let zv = vprove_fn_status(nm, ps, body, ot.vsigs, ot.fns) + (if isnil(ot.vsigs) == 1 and isnil(ot.invs) == 1 then 0 else vchk_expr_e(body, nm, ot)) in let zk = kchk_fn_effs(nm, 0, body, ot) in if oanye(body) == 0 and isnil(ot.osigs) == 1 and isnil(ot.otypes) == 1 and isnil(auinit_from_sig(msig)) == 1 then 1 else let rty = aget_sig_rty(msig) in let lenv = aget_fn_lenv(msig) in let zs = schk_conc_e(body, nm, 0, sinit_nonsend_sig(msig), Nil) in let zh = achk_holes_top(body, rty, lenv, {fnm: nm, pubf: 0, ps: ps, body: body, sigs: ot.sgl, vsigs: ot.vsigs, laws: ot.laws, fns: ot.fns}) in let zp = achk_prov_e(body, nm, auinit_from_sig(msig), ot) in let ctx = {fnm: nm, pubf: 0, freef: 0, halloc: 0, bparams: ps, mvars: Nil, pnames: ps, locals: Nil, origins: oinit_origins(ps), osigs: ot.osigs, otypes: ot.otypes, oa: oa_new(ot.osigs, ot.otypes, ot.sgl, body)} in let rb = ochke(body, ctx, Nil) in let zrr = oerr_if("ownership error [O0002]", oa_res_ret(nm, body, ps, ctx.oa)) in ochk_ret_origin(nm, 0, "", rty, ps, rb.origin)
+    Cons(sg, sr) => if sg.pubf == 1 and oisgctype(sg.rty, ot.otypes) == 1 then ctfail("lume: ownership error [O0030]: public function '" + nm + "' cannot expose '@gc' region type across a public module boundary\n") else let zsec = if sg.pubf == 1 or ois_protect(sg.freef) == 1 then w33_chk_sec_e(body, nm) else 0 in let zwc = vwcet_chk_fn(nm, ps, body, ot) in let zna = if ois_noalloc(sg.freef) == 1 then na_chk_fn(nm, ps, body, msig, ot) else 0 in let ztn = n4_chk_fn_tensors(nm, body, msig, ot) in let zkn = n4_chk_kernel_fn(nm, sg.freef, body, ot) in let rty = aget_fn_rty(msig, mosig) in let lenv = aget_fn_lenv(msig) in let mvars = omvars_pl(sg.pl) in let zv = vprove_fn_status(nm, ps, body, ot.vsigs, ot.fns) + vchk_expr_e(body, nm, ot) in let zk = kchk_fn_effs(nm, sg.pubf, body, ot) in let zs = schk_conc_e(body, nm, 0, sinit_nonsend_sig(msig), mvars) in let zh = achk_holes_top(body, rty, lenv, {fnm: nm, pubf: sg.pubf, ps: ps, body: body, sigs: ot.sgl, vsigs: ot.vsigs, laws: ot.laws, fns: ot.fns}) in let zt = tot_enforce(nm, ps, body, ois_total(sg.freef), {fns: ot.fns, osigs: ot.osigs, vsigs: ot.vsigs, tsigs: ot.tsigs}) in let tret = achk_prov_e(body, nm, auinit_from_sig(msig), ot) in if sg.pubf == 1 and ois_llm(sg.freef) == 0 and ois_unverified_ty(rty) == 0 and tret == 1 then ctfail("lume: provenance error [A0003]: unverified AI/probabilistic value cannot be returned from trusted 'pub fn " + nm + "' without verification (fix-it: wrap the return value in 'verify(val, <contract>)' or validate with a contract guard before returning)\n") else let zfr = if ois_free(sg.freef) == 1 then ochk_free_e(body, nm, 0, ot.fns) else 0 in let bparams = if isnil(sg.pl) == 1 then ps else obparams_pl(sg.pl) in let ctx = {fnm: nm, pubf: sg.pubf, freef: sg.freef, halloc: 0, bparams: bparams, mvars: mvars, pnames: ps, locals: Nil, origins: oinit_origins(ps), osigs: ot.osigs, otypes: ot.otypes, oa: oa_new(ot.osigs, ot.otypes, ot.sgl, body)} in let rb = ochke(body, ctx, Nil) in let zrr = oerr_if("ownership error [O0002]", oa_res_ret(nm, body, bparams, ctx.oa)) in ochk_ret_origin(nm, sg.pubf, sg.fromp, rty, ps, rb.origin)
 
 fn ochkstmts(prog, ot, moved) = match prog
     Nil        => 1
@@ -3340,8 +3428,8 @@ fn ochkstmts(prog, ot, moved) = match prog
 fn ochkstmt1(st, rest, ot, moved) = match st
     VLawDecl(nm, ps, body) => let zl = vchk_law(nm, ps, body, ot.fns) in ochkstmts(rest, ot, moved)
     Fn(nm, ps, body)       => let z = if ostarts(nm, "__fnval_") == 1 then 0 else ochkfn(nm, ps, body, ot) in ochkstmts(rest, ot, moved)
-    Print(v)               => let zv = vchk_expr_e(v, "<main>", ot) in let zk = kchk_fn_effs("<main>", 0, v, ot) in let zs = schk_conc_e(v, "<main>", 0, Nil, Nil) in let zp = achk_prov_e(v, "<main>", Nil, ot) in let ctx = {fnm: "<main>", pubf: 0, freef: 0, halloc: 0, bparams: Nil, mvars: Nil, pnames: Nil, locals: Nil, origins: Nil, osigs: ot.osigs, otypes: ot.otypes, oa: oa_new(ot.osigs, ot.otypes, ot.sigs, v)} in let r = ochke(v, ctx, moved) in ochkstmts(rest, ot, r.moved)
-    ExprS(v)               => let zv = vchk_expr_e(v, "<main>", ot) in let zk = kchk_fn_effs("<main>", 0, v, ot) in let zs = schk_conc_e(v, "<main>", 0, Nil, Nil) in let zp = achk_prov_e(v, "<main>", Nil, ot) in let ctx = {fnm: "<main>", pubf: 0, freef: 0, halloc: 0, bparams: Nil, mvars: Nil, pnames: Nil, locals: Nil, origins: Nil, osigs: ot.osigs, otypes: ot.otypes, oa: oa_new(ot.osigs, ot.otypes, ot.sigs, v)} in let r = ochke(v, ctx, moved) in ochkstmts(rest, ot, r.moved)
+    Print(v)               => let zv = vchk_expr_e(v, "<main>", ot) in let zk = kchk_fn_effs("<main>", 0, v, ot) in let zs = schk_conc_e(v, "<main>", 0, Nil, Nil) in let zp = achk_prov_e(v, "<main>", Nil, ot) in let ctx = {fnm: "<main>", pubf: 0, freef: 0, halloc: 0, bparams: Nil, mvars: Nil, pnames: Nil, locals: Nil, origins: Nil, osigs: ot.osigs, otypes: ot.otypes, oa: oa_new(ot.osigs, ot.otypes, ot.sgl, v)} in let r = ochke(v, ctx, moved) in ochkstmts(rest, ot, r.moved)
+    ExprS(v)               => let zv = vchk_expr_e(v, "<main>", ot) in let zk = kchk_fn_effs("<main>", 0, v, ot) in let zs = schk_conc_e(v, "<main>", 0, Nil, Nil) in let zp = achk_prov_e(v, "<main>", Nil, ot) in let ctx = {fnm: "<main>", pubf: 0, freef: 0, halloc: 0, bparams: Nil, mvars: Nil, pnames: Nil, locals: Nil, origins: Nil, osigs: ot.osigs, otypes: ot.otypes, oa: oa_new(ot.osigs, ot.otypes, ot.sgl, v)} in let r = ochke(v, ctx, moved) in ochkstmts(rest, ot, r.moved)
     _                      => ochkstmts(rest, ot, moved)
 
 ## --- lower Track O, Track A, Track K, Track S & Track V surface AST nodes into canonical Lume-Core (`LetIn`/`If`) ---
@@ -4531,7 +4619,8 @@ fn k5_top_stmt(st, env) = match st
     ExprS(v)          => let z = k5_chk_wx_e(v, env, "<main>") in env
     ConstDecl(nm, v)  => let z = k5_chk_wx_e(v, env, "<main>") in let rv = k5_eval_addr(v, env) in if rv.ok == 1 then Cons({k: nm, v: rv.v}, env) else env
     _                 => env
-fn orscheck(prog) = match nf_errors(nf_check(prog))
+fn orscheck(prog) = orscheck_some(prog, prog)
+fn orscheck_some(some, prog) = match nf_errors(nf_check_some(some, prog))
     Cons(h, t) => ctfail("lume: " + nf_kind(h.code) + " error [" + h.code + "]: " + h.msg + "\n")
     Nil        => orscheck2(prog)
 fn orscheck2(prog) = let fns = ocollectfnms(prog) in let cx = cz_mk_cx(prog) in let fn_defs = if omem("kernel_boot_entry", fns) == 1 then cx.fns else Nil in let z = orsk5(prog, cx, fn_defs) in let zt = k5_top(prog, Nil) in prog
@@ -4540,7 +4629,12 @@ fn ocheck(prog) = let zcz = cz_prog(prog) in let zw12 = w12_conc_prog(prog) in i
 fn ocheckforce(prog0) = let z0 = orscheck(prog0) in ocheckforce2(prog0)
 ## a separately compiled module: its calls into other modules are resolved by the link step (lil_link_resolve)
 fn ocheck_mod(prog) = let zcz = cz_prog(prog) in let zw12 = w12_conc_prog(prog) in if oany(prog) == 0 and nf_has_fnval(nf_check(prog)) == 0 then orscheck2(prog) else ocheckforce2(prog)
-fn ocheckforce2(prog0) = let traits = t4_collect_traits(prog0) in let impls = t4_collect_impls(prog0) in let ztr = t4_chk_impls(impls, traits) in let prog_tr = if isnil(traits) == 1 then prog0 else t4_resolve_prog(prog0, traits, impls, tcollects(prog0), tcollectc(prog0)) in let zhm = if cl_has_lambda_prog(prog_tr) == 1 then let p_hm = tcheck(prog_tr) in 1 else 0 in let prog = cl_convert_prog(prog_tr) in let raw_osigs = ocollects(prog) in let raw_fns0 = ocollectf(prog) in let grad_fns = n4_synth_grad_fns(n4_collect_grads_prog(prog, Nil), raw_fns0) in let prog1 = app(grad_fns, prog) in let raw_fns = ocollectf(prog1) in let otypes = ocollectt(prog1) in let osigs = oinfer_priv_osigs(raw_fns, raw_osigs, otypes) in let recs = tcollectr(prog1) in let sigs = tcollects(prog1) in let ksigs = kcollect_effsigs(prog1) in let edecls = kcollect_effdecls(prog1) in let caps = kcollect_caps(prog1) in let vsigs = vcollect_vsigs(prog1) in let invs = vcollect_invs(prog1) in let laws = vcollect_laws(prog1) in let wcets = vcollect_wcets(prog1) in let prog2 = afill_prog_holes(prog1, sigs, osigs, vsigs, laws, raw_fns) in let fns = vty_attach(prog2, ocollectf(prog2)) in let ufns = ocollectfnms(prog2) in let z = ochkstmts(prog2, {osigs: osigs, otypes: otypes, recs: recs, sigs: sigs, fns: fns, fm: vfn_map(fns), ksigs: ksigs, edecls: edecls, caps: caps, vsigs: vsigs, invs: invs, laws: laws, wcets: wcets, tsigs: tm_collect(prog1)}, Nil) in olowerprog(prog2, ufns, osigs, {vsigs: vsigs, fns: fns, uniq: pu_unique(prog2, osigs), tsigs: tm_collect(prog1)})
+## The steps of the check, apart: lcaas runs the same ones and puts its own choice of statements between them (a function
+## whose text, and the text of all it reaches, did not change since a check that passed is not checked again).
+fn ock_traits(prog0) = let traits = t4_collect_traits(prog0) in let impls = t4_collect_impls(prog0) in let ztr = t4_chk_impls(impls, traits) in let prog_tr = if isnil(traits) == 1 then prog0 else t4_resolve_prog(prog0, traits, impls, tcollects(prog0), tcollectc(prog0)) in prog_tr
+fn ock_tables(prog_tr) = let prog = cl_convert_prog(prog_tr) in let raw_osigs = ocollects(prog) in let raw_fns0 = ocollectf(prog) in let grad_fns = n4_synth_grad_fns(n4_collect_grads_prog(prog, Nil), raw_fns0) in let prog1 = app(grad_fns, prog) in let raw_fns = ocollectf(prog1) in let otypes = ocollectt(prog1) in let osigs = oinfer_priv_osigs(raw_fns, raw_osigs, otypes) in let recs = tcollectr(prog1) in let sigs = tcollects(prog1) in let ksigs = kcollect_effsigs(prog1) in let edecls = kcollect_effdecls(prog1) in let caps = kcollect_caps(prog1) in let vsigs = vcollect_vsigs(prog1) in let invs = vcollect_invs(prog1) in let laws = vcollect_laws(prog1) in let wcets = vcollect_wcets(prog1) in let prog2 = afill_prog_holes(prog1, sigs, osigs, vsigs, laws, raw_fns) in let fns = vty_attach(prog2, ocollectf(prog2)) in let ufns = ocollectfnms(prog2) in let ot = {osigs: osigs, otypes: otypes, recs: recs, sigs: tsig_map(sigs), sgl: sigs, fns: fns, fm: vfn_map(fns), ksigs: ksigs, edecls: edecls, caps: caps, vsigs: vsigs, invs: invs, laws: laws, wcets: wcets, tsigs: tm_collect(prog1)} in {prog: prog2, ot: ot, ufns: ufns, prog1: prog1}
+fn ock_lower(tb) = olowerprog(tb.prog, tb.ufns, (tb.ot).osigs, {vsigs: (tb.ot).vsigs, fns: (tb.ot).fns, uniq: pu_unique(tb.prog, (tb.ot).osigs), tsigs: tm_collect(tb.prog1)})
+fn ocheckforce2(prog0) = let prog_tr = ock_traits(prog0) in let zhm = (if cl_has_lambda_prog(prog_tr) == 1 then tcheck_only(prog_tr, prog_tr) else 0) in let tb = ock_tables(prog_tr) in let z = ochkstmts(tb.prog, tb.ot, Nil) in ock_lower(tb)
 
 ## ============================================================================================================
 ## Wave 12 (1/3): critical-build switch and real termination proofs
