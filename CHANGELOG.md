@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lume check`: a function whose body goes on in the first column no longer makes every later check a full one, and
   `--timings` says why when everything is checked again.
 - Manual: the list of reserved words is the compiler's own.
+- `lume verify`: the prove step uses what the check step just proved for the same text (`lume prove --lean`); it proved
+  and compiled the whole program a second time.
 - `--timings`: every phase of the driver is timed and the last line gives the whole command and what no phase accounts
   for, on a refused command too.
 - A postcondition that fails ([V0001]) is reported in the file of its function, not at the first `ensures` of the program.

@@ -132,7 +132,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 70 | `lume test --timings`: compiling apart from running | done: "tests run (the program itself)" |
 | 71 | Reuse of unchanged imported modules between the files of one run, in test and verify | part: each module is tested once per run (`scripts/testonce_selftest.src`); each file still compiles its imports |
 | 72 | Tests of several files in one executable | open |
-| 73 | Per-function cache in prove and certify | open |
+| 73 | Per-function cache in prove and certify | part: in verify, prove uses the answer of check; certify still proves the whole program |
 | 74 | Memory per file in verify, so that `--jobs` helps; which phase uses most | open |
 | 75 | verify proportional to the change | open |
 | 76 | Check after a leaf change under 5 s, cold under 60 s | part: cold 33.6 s; leaf 9 to 17 s |
