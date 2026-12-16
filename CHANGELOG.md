@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing at every message (`lume check f.src 2> log` kept only the last one). It writes to the descriptors now.
 
 ### Changed
+- **`x / k` and `x % k` with a literal power of two (up to 2^30) are generated without a division**: shifts and a
+  mask, the same truncating answers (`-7 / 2` is `-3`, `-7 % 2` is `-1`). The Collatz kernel of `bench_vs` went from
+  4.1 to 1.9 times the C time. `tests/runtime/divmod_pow2_ok.src` compares every case with the runtime routine.
 - **`lume check` stops before code generation.** To answer "OK" the check compiled the whole program to assembly,
   printed its AST and its expansion as text and evaluated it. It now runs the compiler's checks and the analyses
   and stops (`@mode check-lean` of lcaas). `--full` and `--json` keep the complete reply. The diagnostics are the

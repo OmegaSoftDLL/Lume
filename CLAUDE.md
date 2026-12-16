@@ -29,6 +29,17 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- CODE SPEED (request 80), measured with scripts/bench_vs.src on this PC against gcc -O2 (full scale): fib 3.7-5.7x,
+  sieve 2.0-2.9x, collatz 4.1x -> 1.9x, list 1.1x, strings 2.7-3.3x, checksum 2.9-3.3x, matmul 20-23x.
+  DONE: 05_codegen `ldm_core` / `ldm_pow2`: a literal power-of-two divisor (2^1..2^30) is shifts and a mask (only
+  instruction forms the seed assembler already met: movq rax/rcx, sarq / salq $n %rax, andq $imm %rax, addq / subq
+  with rcx). FOUND, NOT DONE: (1) the integer fast path (`ifp_ok`) refuses a function with more than 6 parameters,
+  and the record split (`__rsr_NAME`) turns `f(m, pa, pb, left, acc)` with m = {a, b, n} into 7: the whole loop
+  then runs on addv / __rt_mul / __rt_cond calls (the matmul 20x); `ifp_elig` also refuses Field, Match and Str.
+  (2) parameters live in stack slots (reloaded at every use). (3) a literal divisor that is not a power of two is
+  still idivq (C multiplies by a reciprocal): the checksum kernel. The Acer was UNREACHABLE from 20:55 (Tailscale
+  502): the battery started there on 383514a6 at 20:14 was not read, the DFE differential and the full-scale
+  bench with rustc and go were not run.
 - REQUEST 80, FIRST PIECES: text builder in text.src (`str_join`, `strb_new` / `strb_add` / `strb_len` / `strb_text`:
   a {buf, len} that doubles; `sb_*` is taken by lcert.src) and `scripts/bench_vs.src` (seven kernels in Lume, C,
   Rust, Go; the foreign sources are Lume strings GENERATED from files, one string per line, a lone `}` written
