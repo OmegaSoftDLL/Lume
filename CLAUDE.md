@@ -73,6 +73,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   argument that is the parameter of its own position in a self tail call with more than 6 parameters (no measured
   gain: fewer instructions). What is left in that loop: every value lives in a stack slot and is tagged / untagged
   around each operation (about 40 instructions a turn; gcc vectorizes it). loop_many_params_ok 10/0.
+  Mac at ee729bc4: universe 172 files clean; matmul 11.7 ms, 14.9x clang (26.3x at the start of the night).
 - LASM PROFILED (this PC, a 9.4 MB assembly, `lume run --profile compiler/stage1/lasm.src --strict FILE`; arguments after
   the source go to the program): 1.5 s, 557 MB peak, and the profile is FLAT (the first function, `sy_ins`, is 6 %;
   parse, layout and encode share the rest; GC 10 %). There is no hot spot left to cut: about 6 MB of assembly a second
