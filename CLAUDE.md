@@ -29,6 +29,10 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- VALIDATION OF 01f38ea5 (the last code commit of the night): the whole universe on the Mac again, 170 files clean,
+  4921 tests, 0 failed (it covers the one-pass macOS form, which every Mac program goes through); the incremental
+  gate on Linux and on the Mac; the self-tests on Linux; C:\Lume installed at 1ac4c21d. The Acer never answered: NO
+  439 battery on anything after 9dd66fd2.
 - SCALE MEASUREMENT ON THE MAC (night into 2026-12-16; `build/macos-native/mac_big.sh M F` writes M modules of F
   functions and builds them plain, incremental cold, incremental warm; `mac_chk.sh` times the check). 250 x 80 =
   20 thousand functions, a 4.1 MB bundle, executable 16.7 MB:
