@@ -50,7 +50,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   Quadratics removed (lumec too): nested-if types, `tsx_look`, `tsiglookup` in tcoerce / tcollecti, `ps_fn_lrecs`,
   closure conversion's `nf_arity`; `sm_ins` no longer copies the entry at each level. Proof-cache key v2 (a callee's
   contract is in it) and the folder is named by the tools that wrote it.
-  NOT DONE: an old-vs-new comparison of the assembly over all standalone sources (refused on this PC), battery 439.
+  Old (739e64d9) against new (d9885f69) lumec on the Mac: 826 standalone sources x plain / map / debug, 0 different.
+  SECOND PROCESS (`cs_fr_*`, `caas_front`): the driver names the request file (LUME_CHECK_REQ); for a lean check over
+  400 KB lcaas starts itself as `@front FILE` for the compiler's own checks and takes its verdict at the end; no valid
+  answer = the checks run in the one process. Whole command on Windows after an edit, synthetic: 11-13 s -> 8.2 s.
+  OPEN: a T2001 of an edited module is also reported at `m0.src:2:39`, a file nobody touched (older than this work).
 - UNIX DOMAIN SOCKETS are in netctl (see below).
 - DRIVER TIME PER COMMAND (2026-12-16): `lc_sha256` / `fs_sha256_file` (fs_sha256_file.src) use `crypto_sha256_blocks`
   (the arithmetic one stays as `lc_sha256_ref`, the test compares them at every padding edge; run.sh expects 4
