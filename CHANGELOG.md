@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`x / k` and `x % k` with a literal power of two (up to 2^30) are generated without a division**: shifts and a
   mask, the same truncating answers (`-7 / 2` is `-3`, `-7 % 2` is `-1`). The Collatz kernel of `bench_vs` went from
   4.1 to 1.9 times the C time. `tests/runtime/divmod_pow2_ok.src` compares every case with the runtime routine.
+- **`lume build --incremental` was broken in three ways.** On Windows the program it built died at start (the link
+  step never got the Win64 target: the executable had no system layer). A module that imports another module
+  failed with [P0003] at its `use` line. Two modules with a `priv fn` of one name were one symbol defined twice
+  ([L0010]). All fixed; `tests/cli/incremental_gate.src` passes again and has the private-name case.
 - **`lume run --profile` prints the longest GC pause** besides the runs and the total time.
 - **A loop with seven to twelve parameters takes the integer fast path** (it stopped at six, and a record parameter
   is split into its fields, so `f(m, i, j, left, acc)` easily passed that). **`buf_get_u64le` is read in place**

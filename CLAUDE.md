@@ -29,6 +29,13 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- `--incremental` WAS BROKEN (found measuring its memory, night of 2026-12-15): (1) Windows: `lumec --link` never got
+  `--win64`, the executable had no layer and died at start (0xC0000045); `lumec --link` takes `--win64` / `--darwin`
+  now and the driver passes `ld_cflags_for`. (2) `ld_irw_apply` took lmod's rewritten text, which comes from the
+  module FILE and still holds its `use` lines: [P0003]; it goes through `ld_istrip_text` now. (3) lmod `ns_rewrite`
+  did not rename private names (`pv_mods`): [L0010]. `tests/cli/incremental_gate.src` is NOT in run.sh; three of
+  its expectations were stale (an enum type no longer falls back: the fixture is an `effect` now; R0200 / R0202
+  come located, without brackets). It needs `LUME_BIN_DIR=build/bin`.
 - LATE EVENING (HEAD 6391be58, C:\Lume installed there): the Mac answered at 22:28 and is at 6391be58 (rebuilt:
   fixpoint, 26 tools). ON THE MAC, run for the first time: sysinfo 25/0 (`fs_mtime_ns`), the watch, selimport,
   devloop, binder, shadow, check_changed, locate and gc_headroom self-tests, the examples gate, loop_many_params 8/0,
