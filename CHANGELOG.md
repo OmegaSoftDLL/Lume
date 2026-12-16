@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Division by a literal that is not a power of two is a multiplication by a reciprocal** (`x / 7`, `x % 1000000007`;
   divisors 3 to 2^31 - 1), no `idivq`. Same answers as the runtime division for every sign, at the edges of the
   small integers and past them (tests/runtime/divmod_const_ok.src).
+  A literal divisor above 1000000 was not taken inline at all: `x % 1000000007` in a loop called the runtime routine
+  at every turn. Every divisor from 2 to 2^31 - 1 is inline now (the checksum kernel: 99 ms -> 77 ms).
 - **Every command on a large program lost seconds in the driver.** Its cache keys are SHA-256 of the bundle, worked
   out with integer arithmetic at 250 KB a second; they go through the runtime's block routine now (`lc_sha256`,
   `fs_sha256_file`, same digests). Joining a module's lines copied the rest of the text once per line: "modules

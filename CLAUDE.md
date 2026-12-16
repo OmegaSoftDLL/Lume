@@ -56,6 +56,10 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   Mac at 31b5283f: universe 171 files clean (the new test 7/0). The checksum kernel did NOT move there (192 ms, 5.2x
   clang; it was 4.9x): the division was not its cost. What is left in that kernel is the loop itself (values in
   stack slots, the tag checks around `buf_get` and `*`): the register-parameter work.
+- THE REAL COST IN THE CHECKSUM KERNEL was `lsmallnum`: `lbin_arith` sent `/` and `%` inline only for a literal up to
+  1000000, so `% 1000000007` was `call __rt_mod` in the fast loop. `ldm_lit` takes 2 .. 2^31 - 1. This PC: checksum
+  99.5 -> 76.7 ms (3.5x -> 2.6x gcc). READ THE GENERATED CODE of a kernel before guessing (`lumec < f.src`, the
+  function between its label and `.Lgen_NAME`): `ladd_imm` / `lsub_imm` still have the 1000000 limit.
 - LASM PROFILED (this PC, a 9.4 MB assembly, `lume run --profile compiler/stage1/lasm.src --strict FILE`; arguments after
   the source go to the program): 1.5 s, 557 MB peak, and the profile is FLAT (the first function, `sy_ins`, is 6 %;
   parse, layout and encode share the rest; GC 10 %). There is no hot spot left to cut: about 6 MB of assembly a second
