@@ -29,6 +29,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- DRIVER TIME PER COMMAND (2026-12-16): `lc_sha256` / `fs_sha256_file` (fs_sha256_file.src) use `crypto_sha256_blocks`
+  (the arithmetic one stays as `lc_sha256_ref`, the test compares them at every padding edge; run.sh expects 4
+  tests there); `ld_join_nl` joins in pairs, `ld_contains_at` / `ld_line_end` read bytes. `check lcaas.src`:
+  "modules read" 6.1 s -> 0.3 s on this PC. Real bundles on the Mac (driver, lcaas, grpc_ok) show a LINEAR check,
+  ocheck first (6 s of 17 s for the driver): no other quadratic pass found.
 - VALIDATION OF 01f38ea5 (the last code commit of the night): the whole universe on the Mac again, 170 files clean,
   4921 tests, 0 failed (it covers the one-pass macOS form, which every Mac program goes through); the incremental
   gate on Linux and on the Mac; the self-tests on Linux; C:\Lume installed at 1ac4c21d. The Acer never answered: NO

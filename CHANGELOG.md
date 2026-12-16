@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`x / k` and `x % k` with a literal power of two (up to 2^30) are generated without a division**: shifts and a
   mask, the same truncating answers (`-7 / 2` is `-3`, `-7 % 2` is `-1`). The Collatz kernel of `bench_vs` went from
   4.1 to 1.9 times the C time. `tests/runtime/divmod_pow2_ok.src` compares every case with the runtime routine.
+- **Every command on a large program lost seconds in the driver.** Its cache keys are SHA-256 of the bundle, worked
+  out with integer arithmetic at 250 KB a second; they go through the runtime's block routine now (`lc_sha256`,
+  `fs_sha256_file`, same digests). Joining a module's lines copied the rest of the text once per line: "modules
+  read" for a source that imports a 2.4 MB module went from 6.1 s to 0.3 s.
 - **`lume check` on a large program: the record-field pass was quadratic.** It looked every callee up by walking
   every statement of the program. On 250 modules / 20 thousand functions: 28.5 s -> 0.5 s of that pass, the whole
   check 38 s -> 12 s.
