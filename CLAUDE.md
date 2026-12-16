@@ -29,6 +29,22 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- REQUEST LEDGER: `docs/47-request-ledger.md`, one numbered table of everything asked for (160 items, status per
+  item). Update the status in the same commit that closes an item.
+- TESTS ONCE PER RUN: ltest used to run every `fn test_` of the whole bundle, so `lume verify` ran a module's tests
+  again for each file that imports it. The driver (`lts_*`) names the modules another file of the run covers
+  (LUME_TEST_COVERED = a file of normalized paths; `@skip-tests` in the ltest request); library modules are always
+  left out; a module covered by nobody keeps its tests. `lume test --own` = the file's own tests only. Keys:
+  `lume-verify-v2`, `test-ok-v2`. `scripts/testonce_selftest.src`.
+- CHECK PROCESSES: LUME_CHECK_PROCS 1 | 2 | 3 (`ld_check_procs`: by free memory, 360 / 240 MB per process).
+- TWO STATES of the check by difference (`state`, `state.1`, `cs_dl_prev`): an edit taken back no longer spoils the
+  next one. A body that goes on in the first column belongs to its function (`cs_dl_open_line`); `--timings` says
+  "checks everything: <reason>" (`cs_dl_all`).
+- TYPE ERRORS WITHOUT ANNOTATIONS (request 85): `tpl_*` in 06_typecheck, [T0604]. Places inside a function:
+  `ld_locate_inside`. Coefficients up to 10^15 in lcaas / lcert (request 84).
+- TARGETS: `print` of a text is [T0900] where the target prints integers only (`tg_text_ok`, ltarget). SEEN, NOT
+  FIXED: the `qasm3` target writes one fixed circuit whatever the program is.
+- RESERVED WORDS: the 21 of `kw_reserved` (01_lexer) and no other; every other word of the old list is a legal name.
 - CHECK BY DIFFERENCE (request 82 item 1.3, 2026-12-16; it supersedes the "sliced check" notes below): lcaas `cs_dl_*`.
   The driver names a state file (LUME_CHECK_STATE, `ld_check_state`, plain `lume check` only; not --json / --full /
   build / certify) holding the last bundle the compiler PASSED and the proofs. Old and new text are cut at column 0;

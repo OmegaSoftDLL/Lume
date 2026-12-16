@@ -116,11 +116,11 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 62 | 85: operators on types known without annotation (literals, builtins, function results) | part: written, the reported cases are refused; not delivered |
+| 62 | 85: operators on types known without annotation (literals, builtins, function results) | done: T0604, seven cases in `scripts/locate_selftest.src`; 1191 repository sources checked on the Acer, none newly refused |
 | 63 | 85: optional warning where the check could not decide (`any`) | open |
-| 64 | 86: V0001 in the file of the function | part: written, not delivered |
-| 65 | 86: false C1001 of `embed` beside a real error | part: written, not delivered |
-| 66 | 84: certify refuses `hi * 2147483648 + lo` | part: written in the kernel; the developer's file to be certified again |
+| 64 | 86: V0001 in the file of the function | done: `scripts/locate_selftest.src` |
+| 65 | 86: false C1001 of `embed` beside a real error | done: `scripts/locate_selftest.src` |
+| 66 | 84: certify refuses `hi * 2147483648 + lo` | done: coefficients up to 10^15; the false variant stays refused |
 | 67 | Warn before an installation, never in the middle of a run | open |
 | 68 | Every delivery says whether the 439 tests ran, and the result | open |
 | 69 | Previous version installable side by side, and how to go back in the three folders | open |
@@ -129,16 +129,16 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 70 | `lume test --timings`: compiling apart from running | open |
-| 71 | Reuse of unchanged imported modules between the files of one run, in test and verify | open |
+| 70 | `lume test --timings`: compiling apart from running | done: "tests run (the program itself)" |
+| 71 | Reuse of unchanged imported modules between the files of one run, in test and verify | part: each module is tested once per run (`scripts/testonce_selftest.src`); each file still compiles its imports |
 | 72 | Tests of several files in one executable | open |
 | 73 | Per-function cache in prove and certify | open |
 | 74 | Memory per file in verify, so that `--jobs` helps; which phase uses most | open |
 | 75 | verify proportional to the change | open |
 | 76 | Check after a leaf change under 5 s, cold under 60 s | part: cold 33.6 s; leaf 9 to 17 s |
-| 77 | An edit taken back keeps the shortcut | part: written, not delivered |
+| 77 | An edit taken back keeps the shortcut | done: two states kept; `scripts/check_delta_selftest.src` |
 | 78 | Phases of `--timings` add up to the total | open |
-| 79 | A broken contract in one function should not redo everything | open |
+| 79 | A broken contract in one function should not redo everything | done: a body in the first column was taken for a declaration; `--timings` gives the reason when everything is checked |
 | 80 | Incremental build under 15 s: object cache per module in lumec and lasm | open |
 | 81 | Resident checker (server mode) | open: `--watch` exists |
 | 82 | Compiler memory of 2 to 4 GB | open |
@@ -182,7 +182,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 105 | Selective import, also inside string holes | done |
 | 106 | `lume fix --imports` | part: `std/` rewriting done; selective form and prefixes open |
 | 107 | Named record types; T0001 with place and the fields the record has | confirm |
-| 108 | One complete list of reserved words in `lume manual ref` | open |
+| 108 | One complete list of reserved words in `lume manual ref` | done: every word tried against the compiler |
 
 ## N. Documentation (requests 81, 82 section 5)
 
@@ -215,7 +215,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | N | Item | Status |
 |---|---|---|
 | 125 | The whole language on `wasm32-web-dom`: records, lists, match, strings. Today integers only | open |
-| 126 | DEFECT: `print "text"` on that target compiles and prints 0; it must be a compile error until it works | open |
+| 126 | DEFECT: `print "text"` on that target compiles and prints 0; it must be a compile error until it works | done: [T0900] on every target that prints integers only |
 | 127 | `.wasm` plus the generated HTML loader with `-o site/`; `lume targets` must not say shipped before it is | open |
 | 128 | DOM elements, attributes, classes, text; events; animation frame. Acceptance: a button that shows "Cliques: N" | open |
 | 129 | Declarative `view(state)` with a DOM diff | open |
@@ -269,3 +269,4 @@ verify), 125 to 127 (the web target), then the rest by impact.
 |---|---|---|
 | 158 | `lume new saas`: login, PostgreSQL, panel, deployment; under 10 minutes to deploy | open |
 | 159 | The official multi-tenant SaaS example, checked, tested and proved | open |
+| 160 | Found here: the `qasm3` target writes one fixed circuit whatever the program is | open |
