@@ -53,6 +53,9 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   assembler knows them (seed check and fixpoint pass; the compiler itself divides by such literals). M is built in
   16-bit pieces (`ldq_div`) and written as a signed number. Measured on this PC: 10 % on a loop of divisions only
   (this CPU divides fast). tests/runtime/divmod_const_ok.src 7/0 on Linux and Windows.
+  Mac at 31b5283f: universe 171 files clean (the new test 7/0). The checksum kernel did NOT move there (192 ms, 5.2x
+  clang; it was 4.9x): the division was not its cost. What is left in that kernel is the loop itself (values in
+  stack slots, the tag checks around `buf_get` and `*`): the register-parameter work.
 - LASM PROFILED (this PC, a 9.4 MB assembly, `lume run --profile compiler/stage1/lasm.src --strict FILE`; arguments after
   the source go to the program): 1.5 s, 557 MB peak, and the profile is FLAT (the first function, `sy_ins`, is 6 %;
   parse, layout and encode share the rest; GC 10 %). There is no hot spot left to cut: about 6 MB of assembly a second
