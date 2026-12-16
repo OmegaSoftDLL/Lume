@@ -74,6 +74,12 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   gain: fewer instructions). What is left in that loop: every value lives in a stack slot and is tagged / untagged
   around each operation (about 40 instructions a turn; gcc vectorizes it). loop_many_params_ok 10/0.
   Mac at ee729bc4: universe 172 files clean; matmul 11.7 ms, 14.9x clang (26.3x at the start of the night).
+- SELF TAIL CALL, UP TO 6 PARAMETERS (`ltl_slots` / `lcall_tail6`): when an argument is the parameter of its own
+  position, the others are written into their slots and the jump goes to `.Lloop_NAME` (after the parameter store;
+  `.Lgloop_NAME` in the general body of a specialized function). RULE FOUND: the specialized body and the general
+  one must leave the same stack shape at every twin label, so the choice cannot depend on what only the fast body
+  knows; an argument it cannot show small goes through `.Lreload_NAME` (registers loaded back, then the guard).
+  loop_many_params_ok 14/0. This PC is too noisy to time it (fib, byte-identical, moved 50 -> 77 ms).
 - `ifp_bset_lit`: buf_set of a literal 0..255 in a specialized body stores the byte without the value checks (sieve
   30 -> 27 ms here). The sieve loop still stores its 4 parameters and loads them back at every turn (a self tail call
   of up to 6 parameters jumps to the label that stores the registers): on the Mac that is most of its 5x.
