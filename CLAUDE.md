@@ -68,6 +68,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   split and with LUME_RSR=off, Linux and Windows.
   Mac at 4ef63da0: universe 172 files clean; against clang -O2 fib 3.1x, sieve 4.6x, list 0.5x, strings 2.5x,
   checksum 3.1x (was 5.2x), matmul 19.5x (15.3 ms; was 26.3x, 20.8 ms).
+- MATMUL 19x -> 9x gcc on this PC (5.9 ms): `ifp_buse` knows `buf_get_u64le` (its buffer becomes a guarded B
+  parameter) and `ifp_u64(lab, ism, isb)` leaves out the checks the guard made; `ltl_args` / `ltl_pops` skip an
+  argument that is the parameter of its own position in a self tail call with more than 6 parameters (no measured
+  gain: fewer instructions). What is left in that loop: every value lives in a stack slot and is tagged / untagged
+  around each operation (about 40 instructions a turn; gcc vectorizes it). loop_many_params_ok 10/0.
 - LASM PROFILED (this PC, a 9.4 MB assembly, `lume run --profile compiler/stage1/lasm.src --strict FILE`; arguments after
   the source go to the program): 1.5 s, 557 MB peak, and the profile is FLAT (the first function, `sy_ins`, is 6 %;
   parse, layout and encode share the rest; GC 10 %). There is no hot spot left to cut: about 6 MB of assembly a second

@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A record handed down a chain of loops is split into its fields in every loop**, not only the first (`rows(m)` ->
   `row(m)` -> `dot(m)`): the inner loops, the hot ones, no longer read fields of a record rebuilt at every call and
   run on the integer fast path. The matmul kernel: 12.5 ms -> 8.4 ms. tests/runtime/record_chain_ok.src.
+- **`buf_get_u64le` in a loop that carries its buffer along** keeps only the range check: the loop checks once, on
+  entry, that the parameter is a buffer (as `buf_get` already did). The matmul kernel: 8.4 ms -> 5.9 ms. A self tail
+  call of a function with more than 6 parameters no longer stores the arguments it passes on unchanged.
 - **Division by a literal that is not a power of two is a multiplication by a reciprocal** (`x / 7`, `x % 1000000007`;
   divisors 3 to 2^31 - 1), no `idivq`. Same answers as the runtime division for every sign, at the edges of the
   small integers and past them (tests/runtime/divmod_const_ok.src).
