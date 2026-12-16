@@ -34,6 +34,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   tests there); `ld_join_nl` joins in pairs, `ld_contains_at` / `ld_line_end` read bytes. `check lcaas.src`:
   "modules read" 6.1 s -> 0.3 s on this PC. Real bundles on the Mac (driver, lcaas, grpc_ok) show a LINEAR check,
   ocheck first (6 s of 17 s for the driver): no other quadratic pass found.
+  Mac at 5bb4f748: universe 170 files clean, 4981 tests, 0 failed; `lume check` of the 250-module program 12 s -> 6-7 s
+  (driver 0.4 s, lmod 1.1 s, lcaas 4.7 s), peak 0.5 GB. It was 38 s at the start of the night.
 - VALIDATION OF 01f38ea5 (the last code commit of the night): the whole universe on the Mac again, 170 files clean,
   4921 tests, 0 failed (it covers the one-pass macOS form, which every Mac program goes through); the incremental
   gate on Linux and on the Mac; the self-tests on Linux; C:\Lume installed at 1ac4c21d. The Acer never answered: NO
