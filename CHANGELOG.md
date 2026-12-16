@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the last two programs that passed, so that an edit taken back does not make the next check a full one.
 
 ### Fixed
+- `lume build --target`: a `print` of a text is refused ([T0900]) on the targets that print integers only (web, wasi,
+  riscv64, PTX, SPIR-V, HDL, microcontrollers); it compiled and printed 0.
+- `lume check`: a function whose body goes on in the first column no longer makes every later check a full one, and
+  `--timings` says why when everything is checked again.
+- Manual: the list of reserved words is the compiler's own.
 - A postcondition that fails ([V0001]) is reported in the file of its function, not at the first `ensures` of the program.
 - A real error no longer brings a false [C1001] about `comptime embed` in a module that is right.
 - `lume certify` proves linear facts with large weights (`hi * 2147483648 + lo >= 0`): coefficients up to 10^15.
