@@ -30,6 +30,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`x / k` and `x % k` with a literal power of two (up to 2^30) are generated without a division**: shifts and a
   mask, the same truncating answers (`-7 / 2` is `-3`, `-7 % 2` is `-1`). The Collatz kernel of `bench_vs` went from
   4.1 to 1.9 times the C time. `tests/runtime/divmod_pow2_ok.src` compares every case with the runtime routine.
+- **`lume check` on a large program: the record-field pass was quadratic.** It looked every callee up by walking
+  every statement of the program. On 250 modules / 20 thousand functions: 28.5 s -> 0.5 s of that pass, the whole
+  check 38 s -> 12 s.
+- **A build on macOS is faster**: the macOS form of the assembly is made in one pass over its lines instead of
+  seven whole-text replacements (the same program: lumec 32 s -> 21 s).
+- **`lume build --incremental` on a large program ended** (it did not: 250 modules never left the link step). The
+  fragments are joined once, cut by position, hashed with a fast sum, the peephole pass runs when a module is
+  compiled and not again at every link, a bundle that passed its check is not checked again, modules that share
+  constructors link ([C0001] on `__c_Nil_0`). `--timings` shows its phases. Measured on that program, nothing
+  changed since the last build: 68 s against 56 s for a plain build; the assembler, which assembles the whole
+  program either way, is half of both.
 - **`lume build --incremental` was broken in three ways.** On Windows the program it built died at start (the link
   step never got the Win64 target: the executable had no system layer). A module that imports another module
   failed with [P0003] at its `use` line. Two modules with a `priv fn` of one name were one symbol defined twice

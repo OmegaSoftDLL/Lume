@@ -29,6 +29,21 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- SCALE MEASUREMENT ON THE MAC (night into 2026-12-16; `build/macos-native/mac_big.sh M F` writes M modules of F
+  functions and builds them plain, incremental cold, incremental warm; `mac_chk.sh` times the check). 250 x 80 =
+  20 thousand functions, a 4.1 MB bundle, executable 16.7 MB:
+  - plain build 71 s -> 56 s, peak 3.7 GB (lumec 21 s, lasm 31 s). The 11 s were `lw_darwin`: seven `lw_replace`
+    passes over the whole assembly; now one pass over the lines (`lw_dl`), byte-identical output on 10 programs.
+  - `lume check` 38 s -> 12 s, peak 0.5 GB: lcaas `rf_lookup` / `rf_tget` walked every statement per call site
+    (28.5 s -> 0.5 s; `rf_fnmap`, `rf_tab_go` on `sm_*`). THE SAME SHAPE of defect may sit in other lcaas passes
+    that the synthetic program does not exercise (no contracts, no laws, no closures): measure on a real bundle.
+  - `--incremental`: never ended -> 98 s cold, 68 s warm. What it was: `lil_joinlines_end` (h + rest per line),
+    the arithmetic SHA-256 over every fragment (3 times) and over every module's tree, `lpeep` at every link, the
+    fragments parsed twice and split into 2 million lines, [C0001] when two modules share constructors (the
+    `.lcomm __icm_*` lines rode inside the last table entry). Warm it is hash 3 s + link 16 s + lasm 34 s: IT DOES
+    NOT BEAT THE PLAIN BUILD, and cannot while lasm assembles the whole program (an object cache per module in
+    lasm is the next step). Left in the link: `lil_fsum` over 81 MB, seven `lil_has` scans per fragment (move them
+    to the module's compile, into `@flags`).
 - `--incremental` WAS BROKEN (found measuring its memory, night of 2026-12-15): (1) Windows: `lumec --link` never got
   `--win64`, the executable had no layer and died at start (0xC0000045); `lumec --link` takes `--win64` / `--darwin`
   now and the driver passes `ld_cflags_for`. (2) `ld_irw_apply` took lmod's rewritten text, which comes from the
