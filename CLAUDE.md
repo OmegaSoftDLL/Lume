@@ -84,6 +84,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - `lsmallnum` takes a literal up to 2^30 - 1 either way (2n and 2n + 1 fit imm32); `ifp_smbin` uses `ldm_lit` (the
   result of `x % 1000000007` is known small in the fast body). tests/runtime/imm_range_ok.src 5/0, in tests_all.
   Mac at 1ad9fce6: universe 173 files clean; sieve 61.6 ms (3.9x clang), checksum 106.5 ms (2.9x), fib 81 ms (2.8x).
+- UNIX DOMAIN SOCKETS (owner request 2026-12-16): netctl.src `net_unix_listen` / `net_unix_connect` /
+  `net_unix_connect_timeout` (`nc_un_*`). sockaddr_un in the Linux layout (family 1, path at 2), length path + 3
+  (110 on Windows); the Darwin layer converts it as any sockaddr. Windows: the layer`s socket call refuses every
+  family but 2 and 10, so `nc_un_wsock` calls ws2_32 `socket(1, 1, 0)` through 1010 / 1011 (after one internet
+  socket, which starts Winsock) and wraps the handle with 1012 kind 5: no asm added. netctl_ok 28/0 Linux, Windows.
 - BRANCH PADDING, OPT-IN (`LUME_BP=on`): lumec writes the label `.Llume_branch_pad` before `__lume_uf_begin`
   (`lbp_mark`, only with the table on), lasm `bpd_*` turns a jump / call / ret into `IJ(r, b, x)` and pads it off the
   32-byte boundaries (x = 6 for a compare followed by a jcc). Without the label the bytes are unchanged (bootstrap,

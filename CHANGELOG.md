@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `buf_set(b, i, 1)` with a literal byte in such a loop checks nothing about the value (the sieve kernel: 30 -> 27 ms).
 - **A loop of up to 6 parameters that passes some of them on unchanged** writes only the ones that change, straight
   into their slots (before, every parameter was loaded into a register and stored again at every turn).
+- **Unix domain sockets.** `use std/netctl`: `net_unix_listen(path)`, `net_unix_connect(path)`,
+  `net_unix_connect_timeout(path, ms)`; accept with `net_tcp_accept`, talk with `net_send_str` / `net_recv_str`.
+  Written in Lume; on Windows the socket is made by ws2_32 and handed to the layer as a descriptor.
 - **`LUME_BP=on`: jumps kept inside one 32-byte window.** The assembler pads with NOPs before a jump, a call or a
   return that would cross a 32-byte boundary or end at one, and before a compare fused with the conditional jump
   after it. Off by default: the program is 4 % larger and the benchmark on the Skylake Mac showed no gain.

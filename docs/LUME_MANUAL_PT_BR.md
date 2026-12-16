@@ -382,6 +382,12 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    Windows; gateway "0.0.0.0" e rota on-link, resolvida ao device pelo ifindex), e tambem
                    `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 no Linux e Windows; gateway
                    "::" e on-link), `route_list()` -> `{dest, mask, prefix, gateway, ifindex, metric}`
+- Sockets Unix: `use netctl` -> `net_unix_listen(caminho)` (um socket de escuta preso a um caminho do sistema de
+                   arquivos, ou -1: vazio ou com mais de 103 bytes, ja existe, pasta ausente),
+                   `net_unix_connect(caminho)`, `net_unix_connect_timeout(caminho, ms)` (o socket, ou -1 se ninguem
+                   escuta). Aceite com `net_tcp_accept`, fale com `net_send_str` / `net_recv_str`, encerre com
+                   `net_close`; o arquivo fica: remova com `fs_remove`. Escrito em Lume; Linux, macOS e Windows
+                   (10 1803 em diante).
 - Controle de rede: `use netctl` -> `net_tcp_connect_addr_timeout(ip, porta, ms)` (o socket, ou -1 se recusado,
                    inalcancavel ou calado alem de ms), `net_tcp_nodelay(fd, ligado)` (1 se aplicado); `use dns` ->
                    `dns_tcp_connect_timeout(host, porta, ms)`. Escritos em Lume sobre as duas primitivas abaixo.

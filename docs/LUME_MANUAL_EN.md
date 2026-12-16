@@ -400,6 +400,11 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             Windows; a gateway of "0.0.0.0" is an on-link route, resolved to the device by its ifindex), plus
             `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 on Linux and Windows; a
             gateway of "::" is on-link), `route_list()` -> {dest, mask, prefix, gateway, ifindex, metric}
+- Unix domain sockets: `use netctl` -> `net_unix_listen(path)` (a listening socket bound to a path of the file
+            system, or -1: empty or longer than 103 bytes, already there, folder missing), `net_unix_connect(path)`,
+            `net_unix_connect_timeout(path, ms)` (the socket, or -1 when nothing listens). Accept with
+            `net_tcp_accept`, talk with `net_send_str` / `net_recv_str`, end with `net_close`; the file stays:
+            `fs_remove` it. Written in Lume; Linux, macOS and Windows (10 1803 and later).
 - Network control: `use netctl` -> `net_tcp_connect_addr_timeout(ip, port, ms)` (the socket, or -1 when refused,
             unreachable or silent past ms), `net_tcp_nodelay(fd, on)` (1 when set); `use dns` ->
             `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.
