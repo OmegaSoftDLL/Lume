@@ -84,6 +84,12 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - `lsmallnum` takes a literal up to 2^30 - 1 either way (2n and 2n + 1 fit imm32); `ifp_smbin` uses `ldm_lit` (the
   result of `x % 1000000007` is known small in the fast body). tests/runtime/imm_range_ok.src 5/0, in tests_all.
   Mac at 1ad9fce6: universe 173 files clean; sieve 61.6 ms (3.9x clang), checksum 106.5 ms (2.9x), fib 81 ms (2.8x).
+- CLOSURE DISPATCHER (LumeDesk: 740 KB of `__closure_call_1/2/3`): 05_codegen `cdt_*`, first thing in
+  `lgen_analysis` (after every check and after DFE cut the arms): `let __cid = __cl.__fn_id in let __cenv = __cl.__env
+  in` a balanced tree of `<` with up to four `==` at a leaf. `rxq_stmt` no longer inlines into a dispatcher and a
+  leaf call is `lsibcall` (`cdt_leafcall`; not under LUME_DEBUG). SEED TRAP: `fail` is a reserved word of the
+  Stage-0 checker (as `as` was). 2000 lambdas: 714 KB -> 114 KB, 22.5 s -> 0.11 s. A jump table would be smaller
+  still; it needs `.quad label` relocations in PE / Mach-O and the seed assembler: not done.
 - "MODULES READ" (LumeDesk: 124 s through WSL, 10 s native) was `ld_find_in_base`: 15 eager `ld_srcpath2` lets (each
   a file probe = an `open`) per base, up to 5 bases per `use`, and `ld_mod_path` ran twice per import. Now
   `ld_fib_go` (lazy), `ld_rc_*` (name + folder -> path, for the run) and `ld_bs_*` (base -> which of the 14 places

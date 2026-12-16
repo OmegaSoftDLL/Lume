@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `buf_set(b, i, 1)` with a literal byte in such a loop checks nothing about the value (the sieve kernel: 30 -> 27 ms).
 - **A loop of up to 6 parameters that passes some of them on unchanged** writes only the ones that change, straight
   into their slots (before, every parameter was loaded into a register and stored again at every turn).
+- **The closure dispatcher is a search, not a chain.** `__closure_call_N` was one `if` per lambda of N parameters, with
+  the body of every small lambda copied into it. It now reads the closure once, finds the id by halving, and jumps
+  to the lambda. A program of 2000 lambdas: the dispatcher 714 KB -> 114 KB, 9 million closure calls 22.5 s -> 0.11 s,
+  and its frame (32 KB, paid at every closure call) is gone. tests/runtime/closure_dispatch_ok.src.
 - **Reading the modules of a large program** was slow because of how each `use` was located, not because of the
   reads: about thirty places were probed per base folder (five bases), all of them before the first was looked at,
   and every import was located twice. The places are tried one at a time, each `use` is located once per folder
