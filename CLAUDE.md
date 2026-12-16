@@ -84,6 +84,19 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - `lsmallnum` takes a literal up to 2^30 - 1 either way (2n and 2n + 1 fit imm32); `ifp_smbin` uses `ldm_lit` (the
   result of `x % 1000000007` is known small in the fast body). tests/runtime/imm_range_ok.src 5/0, in tests_all.
   Mac at 1ad9fce6: universe 173 files clean; sieve 61.6 ms (3.9x clang), checksum 106.5 ms (2.9x), fib 81 ms (2.8x).
+- LOOP PARAMETERS IN REGISTERS (request 82 item 2.2, first step): 05_codegen `lrp_*`, called by `ifp_fn2`. A text
+  pass over the specialized body of a function with a jump back to its start: up to five parameter slots (the most
+  loaded) are mirrored in %rbx / %r12 .. %r15; `movq -K(%rbp), %R` becomes a register move, `movq %R, -K(%rbp)` keeps
+  the store and adds the move (the slot stays the truth for the general body, cold paths, the collector, the
+  trace). Saved after the locals (`subq` of 16 / 32 / 48 more), put back before every `movq %rbp, %rsp` of both
+  bodies. It bails out when the body names one of the five registers, touches a parameter slot in another form, or
+  the general body jumps to a `Zq` label. `__lume_try_begin` is wrapped (`lrp_try`): the registers go to the try's
+  row of `__rt_try_regs` (new bss, 17 rows of 40 bytes) and come back after the call whichever way it returns.
+  `LUME_RP=off` (in the driver's cache tag). MEASURED ON THIS PC (noisy): collatz 115 -> 101 ms, checksum 66 -> 59,
+  strings 15 -> 13.5 in one pair of runs, nothing in the other: the loads were cheap (store forwarding). What is
+  left per turn is `movq %rbx, %rdi / movq %r14, %rsi / cmpq %rsi, %rdi`: operands must come straight from the
+  registers (fold in `lrp_rw`, the cold stub of an add reloads %rdi / %rsi) -- NOT done. FIRST RUN AFTER A REBUILD
+  on Windows: grpc_ok and winsys failed one test each, then passed 9 times (Defender holds new executables).
 - TRACE AT THE TOP LEVEL (LumeDesk: `print pick([1, 2, 3], 7)` printed the message alone): with the table on, the top
   level sits at the end of the user code (`_start` = heap init + `jmp .Lmain_top`; `lst_wrap` / `lst_tail`), each
   statement has a label `.Lmain_p<pfx>_<k>` / `.Lmain_e..` (`lst_mlab`, in `lgen_analysis`) and a row named

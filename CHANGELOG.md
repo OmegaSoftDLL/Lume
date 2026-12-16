@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `buf_set(b, i, 1)` with a literal byte in such a loop checks nothing about the value (the sieve kernel: 30 -> 27 ms).
 - **A loop of up to 6 parameters that passes some of them on unchanged** writes only the ones that change, straight
   into their slots (before, every parameter was loaded into a register and stored again at every turn).
+- **The parameters of a loop live in registers.** In the specialized body of a function that loops on itself, up to
+  five parameters are also kept in `%rbx`, `%r12` .. `%r15`: a use reads the register, a change writes the slot and
+  the register. The registers are saved in the frame and put back wherever the function leaves; a `try` gives them
+  back after a caught failure. `LUME_RP=off` turns it off. tests/runtime/loop_regs_ok.src (7 tests).
 - **The stack of a run-time error ends at the top level.** An error met by a top-level statement (or by a function
   inlined into it) printed the message alone. The trace now ends with `  at <top level> (file.src:LINE)`, the line
   of the `print` that was running, and names the functions inlined there. scripts/trace_selftest.src (8 cases).
