@@ -1069,7 +1069,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                                          um teste declara ## @library libX.so = X.src)
   lume run [--memory] <src> [args...]    Compila e executa imediatamente
   lume run --profile <src> [args]   Executa com contadores; na saida o stderr mostra, por funcao, ms proprio /
-                                    % proprio / ms total / chamadas / alocacoes, e as coletas e o tempo do GC
+                                    % proprio / ms total / chamadas / alocacoes, e as coletas, o tempo e a
+                                    maior pausa do GC
                                     (ordenado pelo tempo proprio; LUME_PROFILE_TOP=N linhas). Funcoes que o
                                     compilador expandiu contam no chamador (LUME_FL=off as mantem); um laco de
                                     cauda e uma chamada.

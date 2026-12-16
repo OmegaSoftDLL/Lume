@@ -1095,7 +1095,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                                          a test says ## @library libX.so = X.src)
   lume run [--memory] <src> [args...]    Compile and run source immediately
   lume run --profile <src> [args]   Run with counters; on exit stderr gets, per function, self ms / self % /
-                                    total ms / calls / allocations, and the GC runs and time (sorted by self
+                                    total ms / calls / allocations, and the GC runs, time and longest
+                                    pause (sorted by self
                                     time; LUME_PROFILE_TOP=N rows). Functions the compiler inlined count in
                                     their caller (LUME_FL=off keeps them); a tail loop is one call.
   lume debug [--commands <file>] [-x <cmd>]... <src> [args]

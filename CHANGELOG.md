@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`x / k` and `x % k` with a literal power of two (up to 2^30) are generated without a division**: shifts and a
   mask, the same truncating answers (`-7 / 2` is `-3`, `-7 % 2` is `-1`). The Collatz kernel of `bench_vs` went from
   4.1 to 1.9 times the C time. `tests/runtime/divmod_pow2_ok.src` compares every case with the runtime routine.
+- **`lume run --profile` prints the longest GC pause** besides the runs and the total time.
 - **A loop with seven to twelve parameters takes the integer fast path** (it stopped at six, and a record parameter
   is split into its fields, so `f(m, i, j, left, acc)` easily passed that). **`buf_get_u64le` is read in place**
   instead of called. `tests/runtime/loop_many_params_ok.src`.
