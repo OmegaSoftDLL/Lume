@@ -52,7 +52,10 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   sieve 2.0-2.9x, collatz 4.1x -> 1.9x, list 1.1x, strings 2.7-3.3x, checksum 2.9-3.3x, matmul 20-23x.
   DONE: 05_codegen `ldm_core` / `ldm_pow2`: a literal power-of-two divisor (2^1..2^30) is shifts and a mask (only
   instruction forms the seed assembler already met: movq rax/rcx, sarq / salq $n %rax, andq $imm %rax, addq / subq
-  with rcx). FOUND, NOT DONE: (1) the integer fast path (`ifp_ok`) refuses a function with more than 6 parameters,
+  with rcx). DONE AFTER (commit after 3901aaf4): `ifp_ok` takes up to 12 parameters. With more than 6 a self tail call writes
+  the SLOTS and jumps past the parameter store, so `ifp_fn2` stores the parameters before the guard and the guard
+  reads the slots (`ifp_src`); the first attempt read the registers and crashed crypto tests. `buf_get_u64le` is
+  inline (`lbuf_u64`). matmul 15 -> 11 ms only: what is left is (2). WAS: (1) the integer fast path (`ifp_ok`) refuses a function with more than 6 parameters,
   and the record split (`__rsr_NAME`) turns `f(m, pa, pb, left, acc)` with m = {a, b, n} into 7: the whole loop
   then runs on addv / __rt_mul / __rt_cond calls (the matmul 20x); `ifp_elig` also refuses Field, Match and Str.
   (2) parameters live in stack slots (reloaded at every use). (3) a literal divisor that is not a power of two is

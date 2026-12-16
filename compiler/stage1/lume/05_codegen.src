@@ -273,10 +273,14 @@ fn lregs2(args, ctx, a) = let b = lregs_leaf(args, 0, ctx, a) in lres(a.code + l
 ## buf_get / buf_set inline: a small non-negative index below the length of a real buffer (header (len << 8) | 15,
 ## bytes from offset 8) and, for buf_set, a small value 0..255 take the fast path; anything else calls the runtime
 ## routine, which gives the same answer or the same diagnosed stop
-fn lbuf_inline(nm, n) = if nm == "buf_get" and n == 2 then 1 else if nm == "buf_set" and n == 3 then 1 else 0
+fn lbuf_inline(nm, n) = if (nm == "buf_get" or nm == "buf_get_u64le") and n == 2 then 1 else if nm == "buf_set" and n == 3 then 1 else 0
+## buf_get_u64le inline: a small offset with 8 bytes inside a real buffer and a word that fits a small int; anything
+## else (also a word past 63 bits, which the routine boxes) calls the routine with the same two arguments, untouched.
+## cold 1 (a specialized loop body): the call is laid out after the function, as its other slow paths
+fn lbuf_u64(lab, cold) = "    movq %rsi, %rax\n    testb $1, %al\n    jz .Lb" + lab + "\n    sarq $1, %rax\n    js .Lb" + lab + "\n    testq %rdi, %rdi\n    jz .Lb" + lab + "\n    testq $7, %rdi\n    jnz .Lb" + lab + "\n    cmpb $15, (%rdi)\n    jne .Lb" + lab + "\n    movq (%rdi), %rcx\n    shrq $8, %rcx\n    subq $8, %rcx\n    cmpq %rcx, %rax\n    jg .Lb" + lab + "\n    movq 8(%rdi,%rax), %rax\n    addq %rax, %rax\n    jo .Lb" + lab + "\n    incq %rax\n" + (if cold == 1 then ".Lc" + lab + ":\n~.Lb" + lab + ":\n~    call buf_get_u64le\n~    jmp .Lc" + lab + "\n" else "    jmp .Lc" + lab + "\n.Lb" + lab + ":\n    call buf_get_u64le\n.Lc" + lab + ":\n")
 fn lbuf_chk(lab) = "    movq %rsi, %rax\n    testb $1, %al\n    jz .Lb" + lab + "\n    sarq $1, %rax\n    js .Lb" + lab + "\n    testq %rdi, %rdi\n    jz .Lb" + lab + "\n    testq $7, %rdi\n    jnz .Lb" + lab + "\n    cmpb $15, (%rdi)\n    jne .Lb" + lab + "\n    movq (%rdi), %rcx\n    shrq $8, %rcx\n    cmpq %rcx, %rax\n    jge .Lb" + lab + "\n"
-fn lbuf_fast(nm, lab) = if nm == "buf_get" then lbuf_chk(lab) + "    movzbq 8(%rdi,%rax), %rax\n    leaq 1(%rax,%rax), %rax\n    jmp .Lc" + lab + "\n.Lb" + lab + ":\n    call buf_get\n.Lc" + lab + ":\n" else lbuf_chk(lab) + "    movq %rdx, %r11\n    sarq $1, %r11\n    jnc .Lb" + lab + "\n    testq %r11, %r11\n    js .Lb" + lab + "\n    cmpq $255, %r11\n    jg .Lb" + lab + "\n    movq %rax, %rcx\n    movq %r11, %rax\n    movb %al, 8(%rdi,%rcx)\n    movq %rdi, %rax\n    jmp .Lc" + lab + "\n.Lb" + lab + ":\n    call buf_set\n.Lc" + lab + ":\n"
-fn lcall(nm, args, ctx, s) = let n = len(args) in if n <= 6 then (let rg = lregs(args, ctx, s) in if lbuf_inline(nm, n) == 1 then lres(rg.code + (if ctx.gp != "" then ifp_bufsel(nm, args, ctx, rg.pfx + str(rg.nl)) else lbuf_fast(nm, rg.pfx + str(rg.nl))), lnext(rg)) else lres(rg.code + "    call " + nm + "\n", rg)) else (let nst = n - 6 in let spad = if nst % 2 == 1 then (nst + 1) * 8 else nst * 8 in let rg = lregargs(args, 0, 6, ctx, s) in let st = lstackltr(drop(args, 6), 0, ctx, rg) in lres("    subq $" + str(spad) + ", %rsp\n" + rg.code + st.code + lpops(5) + "    call " + nm + "\n    addq $" + str(spad) + ", %rsp\n", st))
+fn lbuf_fast(nm, lab) = if nm == "buf_get_u64le" then lbuf_u64(lab, 0) else if nm == "buf_get" then lbuf_chk(lab) + "    movzbq 8(%rdi,%rax), %rax\n    leaq 1(%rax,%rax), %rax\n    jmp .Lc" + lab + "\n.Lb" + lab + ":\n    call buf_get\n.Lc" + lab + ":\n" else lbuf_chk(lab) + "    movq %rdx, %r11\n    sarq $1, %r11\n    jnc .Lb" + lab + "\n    testq %r11, %r11\n    js .Lb" + lab + "\n    cmpq $255, %r11\n    jg .Lb" + lab + "\n    movq %rax, %rcx\n    movq %r11, %rax\n    movb %al, 8(%rdi,%rcx)\n    movq %rdi, %rax\n    jmp .Lc" + lab + "\n.Lb" + lab + ":\n    call buf_set\n.Lc" + lab + ":\n"
+fn lcall(nm, args, ctx, s) = let n = len(args) in if n <= 6 then (let rg = lregs(args, ctx, s) in if lbuf_inline(nm, n) == 1 then lres(rg.code + (if ctx.gp != "" then (if nm == "buf_get_u64le" then lbuf_u64(rg.pfx + str(rg.nl), 1) else ifp_bufsel(nm, args, ctx, rg.pfx + str(rg.nl))) else lbuf_fast(nm, rg.pfx + str(rg.nl))), lnext(rg)) else lres(rg.code + "    call " + nm + "\n", rg)) else (let nst = n - 6 in let spad = if nst % 2 == 1 then (nst + 1) * 8 else nst * 8 in let rg = lregargs(args, 0, 6, ctx, s) in let st = lstackltr(drop(args, 6), 0, ctx, rg) in lres("    subq $" + str(spad) + ", %rsp\n" + rg.code + st.code + lpops(5) + "    call " + nm + "\n    addq $" + str(spad) + ", %rsp\n", st))
 
 ## --- constructors and records: args evaluated in order, then popped into a fresh k*8-byte block ---
 fn lcell(lab, vals, n, ctx, s) = let a = lregs_eval(vals, ctx, s) in let b = lfields_leaf(vals, 8, ctx, a) in lres(a.code + "    movq $" + str((n + 1) * 8) + ", %rdi\n    call alloc\n    leaq " + lab + "(%rip), %rcx\n    movq %rcx, (%rax)\n" + lfields_pop(vals, 8) + b.code, b)
@@ -892,7 +896,7 @@ fn lafn_gen(nm, params, body, dvars, s, fr) = let locals = fr.locals in let fram
 ## A self tail call of the specialized body goes back to .Ltail_nm when every K argument is known small, else to the
 ## guard. ctx.gp is "" outside a specialized body, else "@" + the ordinary label prefix; ctx.sm lists the known-small
 ## names and, as "#k:" + name, the K parameters.
-fn ifp_ok(nm, params, body, dvars, locals) = if ldbg_on() then 0 else if len(params) < 1 or len(params) > 6 or isnil(dvars) == 0 then 0 else if ifp_elig(body, locals) == 0 or ifp_size(body) > 400 then 0 else if ifp_tself(body, nm, len(params)) == 0 then 0 else if isnil(ifp_kparams(params, body)) == 1 then 0 else 1
+fn ifp_ok(nm, params, body, dvars, locals) = if ldbg_on() then 0 else if len(params) < 1 or len(params) > 12 or isnil(dvars) == 0 then 0 else if ifp_elig(body, locals) == 0 or ifp_size(body) > 400 then 0 else if ifp_tself(body, nm, len(params)) == 0 then 0 else if isnil(ifp_kparams(params, body)) == 1 then 0 else 1
 fn ifp_mem(xs, x) = match xs
     Nil        => 0
     Cons(h, t) => if h == x then 1 else ifp_mem(t, x)
@@ -945,7 +949,7 @@ fn ifp_iuse(p, e) = match e
     Bin(op, l, r)   => if ifp_iop(op, l) == 1 and (ifp_isv(l, p) == 1 or ifp_isv(r, p) == 1) then 1 else if ifp_iuse(p, l) == 1 then 1 else ifp_iuse(p, r)
     If(c, t, e2)    => if ifp_iuse(p, c) == 1 or ifp_iuse(p, t) == 1 then 1 else ifp_iuse(p, e2)
     LetIn(x, v, b)  => if ifp_iuse(p, v) == 1 then 1 else ifp_iuse(p, b)
-    Call(f, args)   => if (f == "buf_get" or f == "buf_set") and ifp_isv(ifp_nth1(args), p) == 1 then 1 else ifp_iuses(p, args)
+    Call(f, args)   => if (f == "buf_get" or f == "buf_set" or f == "buf_get_u64le") and ifp_isv(ifp_nth1(args), p) == 1 then 1 else ifp_iuses(p, args)
     _               => 0
 fn ifp_iuses(p, xs) = match xs
     Nil        => 0
@@ -996,7 +1000,7 @@ fn ifp_keepb(e, p) = match e
     _             => 0
 fn ifp_bguard(ps, bs, i, gl) = match ps
     Nil        => ""
-    Cons(h, t) => (if ifp_mem(bs, h) == 1 then "    movq " + areg(i) + ", %rax\n    testq %rax, %rax\n    jz " + gl + "\n    testb $7, %al\n    jnz " + gl + "\n    cmpb $15, (%rax)\n    jne " + gl + "\n" else "") + ifp_bguard(t, bs, i + 1, gl)
+    Cons(h, t) => (if ifp_mem(bs, h) == 1 then "    movq " + ifp_src(i, i + len(ps)) + ", %rax\n    testq %rax, %rax\n    jz " + gl + "\n    testb $7, %al\n    jnz " + gl + "\n    cmpb $15, (%rax)\n    jne " + gl + "\n" else "") + ifp_bguard(t, bs, i + 1, gl)
 ## is the value of e known small here (only inside a specialized body)
 fn ifp_small(e, ctx) = if ctx.gp == "" then 0 else ifp_sm2(e, ctx)
 fn ifp_sm2(e, ctx) = match e
@@ -1011,14 +1015,19 @@ fn ifp_letsm(nm, v, ctx) = if ctx.gp == "" then ctx.sm else if ifp_sm2(v, ctx) =
 ## the ordinary twin of a specialized label (prefix + "Zq" + number -> prefix + number)
 fn ifp_gpfx(ctx) = slice(ctx.gp, 1, count(ctx.gp))
 fn ifp_glab(lab, ctx) = ifp_gpfx(ctx) + slice(lab, count(ctx.gp) + 1, count(lab))
-fn ifp_guard(ps, ks, i, acc) = match ps
+## where parameter i is when the guard runs. Up to six parameters: its register (a self tail call loads the registers
+## and jumps to the loop head, which stores them). More than six: its slot, because a self tail call then writes the
+## slots themselves and jumps past the store, so the function stores its parameters BEFORE the guard (ifp_fn2)
+fn ifp_src(i, n) = if n > 6 then lslot(i) + "(%rbp)" else areg(i)
+fn ifp_guard(ps, ks, i, acc) = ifp_guard2(ps, ks, i, acc, i + len(ps))
+fn ifp_guard2(ps, ks, i, acc, n) = match ps
     Nil        => acc + "    testb $1, %al\n"
-    Cons(h, t) => if ifp_mem(ks, h) == 1 then ifp_guard(t, ks, i + 1, acc + "    " + (if acc == "" then "movq " else "andq ") + areg(i) + ", %rax\n") else ifp_guard(t, ks, i + 1, acc)
+    Cons(h, t) => if ifp_mem(ks, h) == 1 then ifp_guard2(t, ks, i + 1, acc + (if acc == "" then "    movq " + ifp_src(i, n) + ", %rax\n" else if n <= 6 then "    andq " + areg(i) + ", %rax\n" else "    movq " + ifp_src(i, n) + ", %r11\n    andq %r11, %rax\n"), n) else ifp_guard2(t, ks, i + 1, acc, n)
 fn ifp_part(ls, hot, cold) = match ls
     Nil        => {hot: lp_join(rev(hot)), cold: lp_join(rev(cold))}
     Cons(h, t) => if lp_starts(h, "~") then ifp_part(t, hot, Cons(slice(h, 1, count(h)), cold)) else ifp_part(t, Cons(h, hot), cold)
 fn ifp_fn(nm, params, body, dvars, s, fr) = let ks = ifp_kparams(params, body) in let bs = ifp_bparams(params, 0, body, {ks: ks, nm: nm, n: len(params)}) in let q = laexpr_tail(body, {locals: fr.locals, bound: params, dvars: dvars, depth: 0, fnm: nm, nparams: len(params), tlbl: fr.tlbl, sm: app(ks, app(ifp_kmarks(ks), ifp_bmarks(bs))), gp: "@" + s.pfx}, {nl: s.nl, ns: s.ns, dt: s.dt, pfx: s.pfx + "Zq", cts: s.cts}) in let g = laexpr_tail(body, {locals: fr.locals, bound: params, dvars: dvars, depth: 0, fnm: nm, nparams: len(params), tlbl: s.pfx + ".Lgen_" + nm, sm: Nil, gp: ""}, {nl: s.nl, ns: q.ns, dt: q.dt, pfx: s.pfx, cts: q.cts}) in if q.nl != g.nl then lafn_gen(nm, params, body, dvars, s, fr) else ifp_fn2(nm, params, {ks: ks, bs: bs, pfx: s.pfx}, fr, ifp_part(lp_lines(q.code, 0, count(q.code), Nil), Nil, Nil), g)
-fn ifp_fn2(nm, params, k, fr, parts, g) = let sub = if fr.frame > 0 then "    subq $" + str(fr.frame) + ", %rsp\n" else "" in let epi = "    movq %rbp, %rsp\n    popq %rbp\n    ret\n" in let gl = k.pfx + ".Lgen_" + nm in lres(lcode_al() + nm + ":\n    pushq %rbp\n    movq %rsp, %rbp\n" + sub + k.pfx + ".Lguard_" + nm + ":\n" + ifp_guard(params, k.ks, 0, "") + "    jz " + gl + "\n" + ifp_bguard(params, k.bs, 0, gl) + lcode_al() + fr.tlbl + ":\n" + lparams(params, 0) + parts.hot + epi + parts.cold + lcode_al() + gl + ":\n" + lparams(params, 0) + g.code + epi, g)
+fn ifp_fn2(nm, params, k, fr, parts, g) = let sub = if fr.frame > 0 then "    subq $" + str(fr.frame) + ", %rsp\n" else "" in let epi = "    movq %rbp, %rsp\n    popq %rbp\n    ret\n" in let gl = k.pfx + ".Lgen_" + nm in let big = len(params) > 6 in let pin = lparams(params, 0) in lres(lcode_al() + nm + ":\n    pushq %rbp\n    movq %rsp, %rbp\n" + sub + (if big then pin else "") + k.pfx + ".Lguard_" + nm + ":\n" + ifp_guard(params, k.ks, 0, "") + "    jz " + gl + "\n" + ifp_bguard(params, k.bs, 0, gl) + lcode_al() + fr.tlbl + ":\n" + (if big then "" else pin) + parts.hot + epi + parts.cold + lcode_al() + gl + ":\n" + (if big then "" else pin) + g.code + epi, g)
 ## the target of a self tail call: the specialized loop head when every K argument is known small, else the guard
 fn ifp_tgt(args, ctx) = if ctx.gp == "" then ctx.tlbl else if ifp_argsok(args, ctx.locals, ctx) == 1 then ctx.tlbl else ifp_gpfx(ctx) + ".Lguard_" + ctx.fnm
 fn ifp_argsok(args, ps, ctx) = match args
