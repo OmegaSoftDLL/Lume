@@ -66,6 +66,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   collatz 1.9x, list 0.8x, strings 2.1x, checksum 2.1x, matmul 12.7x gcc (8.4 ms). Fixpoint and seed check pass, every
   tool of both trees rebuilt with it, self-tests and gates pass; tests/runtime/record_chain_ok.src 6/0 with the
   split and with LUME_RSR=off, Linux and Windows.
+  Mac at 4ef63da0: universe 172 files clean; against clang -O2 fib 3.1x, sieve 4.6x, list 0.5x, strings 2.5x,
+  checksum 3.1x (was 5.2x), matmul 19.5x (15.3 ms; was 26.3x, 20.8 ms).
 - LASM PROFILED (this PC, a 9.4 MB assembly, `lume run --profile compiler/stage1/lasm.src --strict FILE`; arguments after
   the source go to the program): 1.5 s, 557 MB peak, and the profile is FLAT (the first function, `sy_ins`, is 6 %;
   parse, layout and encode share the rest; GC 10 %). There is no hot spot left to cut: about 6 MB of assembly a second
