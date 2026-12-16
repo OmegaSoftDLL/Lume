@@ -90,8 +90,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   `<top level>`; a print takes the line of the k-th `print` at column 0 when the counts agree (`lst_plines`), inlined
   names come from `rxq_tnotes` (`#_k`, `#n`). rt_trace takes `fp == top` (the top frame IS the stack top). The
   build cache key now holds the hash of the bundle map (same text at another path reused the binary with the old
-  file name). `scripts/trace_selftest.src` 8 cases, Linux and Windows. OPEN: `--incremental` traces show mangled
-  names (`m_p_.Lloop_go`), no lines; the line is the function's, not the failing operation's (the AST has no positions).
+  file name). `scripts/trace_selftest.src` 8 cases, Linux and Windows. `--incremental`: a module-prefixed local label (`m_p_.Lloop_go`) is no row of the table
+  (`lst_dotl`); OPEN there: no lines (the link has no source); the line is the function's, not the failing operation's (the AST has no positions).
 - CLOSURE DISPATCHER (LumeDesk: 740 KB of `__closure_call_1/2/3`): 05_codegen `cdt_*`, first thing in
   `lgen_analysis` (after every check and after DFE cut the arms): `let __cid = __cl.__fn_id in let __cenv = __cl.__env
   in` a balanced tree of `<` with up to four `==` at a leaf. `rxq_stmt` no longer inlines into a dispatcher and a
