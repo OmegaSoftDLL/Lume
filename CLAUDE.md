@@ -29,6 +29,14 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- LATE EVENING (HEAD 6391be58, C:\Lume installed there): the Mac answered at 22:28 and is at 6391be58 (rebuilt:
+  fixpoint, 26 tools). ON THE MAC, run for the first time: sysinfo 25/0 (`fs_mtime_ns`), the watch, selimport,
+  devloop, binder, shadow, check_changed, locate and gc_headroom self-tests, the examples gate, loop_many_params 8/0,
+  divmod_pow2 5/0, crypto_str / aes / p256, builtins_regress 62/0; bench_vs against clang -O2 (fib 3.3x, sieve 4.4x,
+  list 0.7x, strings 2.7x, checksum 4.9x, matmul 25x; clang folds the collatz kernel away). The whole universe
+  (`tall.sh`, 170 files) was started there at 22:45: read `build/macos-native/ta_m/_summary.txt`. The Acer is still
+  unreachable. `lume run --profile` already printed GC runs and time; it prints the longest pause now (header word
+  104 of `__prof_data`, `lpf_gcwrap`).
 - PENDING AT THE END OF 2026-12-15 (HEAD 964e64ff, C:\Lume installed there; the two ~/.lume homes are at 2e6a0f6f and
   wait for the owner's `!` run of mem/_reinstall_homes2.sh): the Acer AND the Mac were unreachable all evening, so
   NO battery has run on anything after 9dd66fd2 (439/0): dead-function elimination, lean check, --watch, the
