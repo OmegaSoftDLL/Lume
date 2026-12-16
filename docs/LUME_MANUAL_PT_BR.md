@@ -1123,6 +1123,11 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                                          modulos lidos (driver). Sob a uniao: uma linha por etapa do lmod
                                          e uma por modulo que levou 20 ms ou mais numa etapa.
                                          LUME_TIMINGS=1 faz o mesmo.
+  lume check <fonte>                     Checa o que mudou: o ultimo programa deste arquivo que passou fica
+                                         guardado (build/cache/check) e as funcoes que mudaram, com as que chegam
+                                         nelas, sao checadas de novo; um tipo, constante ou atributo que mudou
+                                         checa tudo. A resposta e a de uma checagem completa. `--full` e `--json`
+                                         checam tudo, e LUME_CHECK_STATE=off no ambiente tambem.
   LUME_DCE=off lume build ...            Mantem todas as funcoes. Por padrao o programa construido deixa de
                                          fora as funcoes que nada alcanca (depois de todas as checagens):
                                          arquivo menor, menos a compilar. Funcoes de teste nao entram.

@@ -1146,6 +1146,11 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                                          assembled (lasm). Under the joining: one line per step of lmod and
                                          one per module that took 20 ms or more in a step.
                                          LUME_TIMINGS=1 does the same.
+  lume check <src>                       Checks what changed: the last program of this file that passed is kept
+                                         (build/cache/check) and the functions that changed, with those that reach
+                                         them, are checked again; a changed type, constant or attribute checks
+                                         everything. The answer is the one of a full check. `--full` and `--json`
+                                         check everything, and so does LUME_CHECK_STATE=off in the environment.
   LUME_DCE=off lume build ...            Keep every function. By default a built program leaves out the
                                          functions nothing reaches (after all checks passed): smaller file,
                                          less to compile. Test functions are not in a built program.

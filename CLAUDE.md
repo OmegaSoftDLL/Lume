@@ -29,6 +29,25 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- CHECK BY DIFFERENCE (request 82 item 1.3, 2026-12-16; it supersedes the "sliced check" notes below): lcaas `cs_dl_*`.
+  The driver names a state file (LUME_CHECK_STATE, `ld_check_state`, plain `lume check` only; not --json / --full /
+  build / certify) holding the last bundle the compiler PASSED and the proofs. Old and new text are cut at column 0;
+  dirty = changed functions + all that reach them by words of their text; a change in any other declaration, or any
+  doubt, = full check. Tables are ALWAYS built from the whole program; only the per-function passes take the
+  filtered statements (`ochkstmts`, `tchkstmts`, `trf_gate_some`, `cz_prog_some`, `orscheck_some`, `nf_check_some`).
+  Closures: `cs_dl_some2` keeps `__lambda_N` of the functions left in; its walk is `cs_kx_kids` (dfe_e does NOT know
+  VarIn / OwnE / DeferE: never use it before lowering). ADDING A PER-FUNCTION CHECK to the compiler: if it depends on
+  something other than the function and what it reaches, give it the whole program.
+  Validate with `mem/_e203.sh REQ FROM TO` (seeded edits, KIND=0..14) against the full check: about 150 edits, 0
+  different. Desk-size bundle (5.5 MB, 15134 declarations), lcaas on this PC: 33 s -> 12.5 s cold, 3.9 s after a leaf
+  edit. The whole command natively, synthetic 250 modules / 34501 declarations: 28-31 s -> about 9-10 s after an edit
+  (read 0.4-1 s, lmod 2.1 s, lcaas 5.7-6.1 s), 1 s when nothing changed. THE < 5 s GOAL FOR THE WHOLE COMMAND IS NOT
+  MET there: next cuts are lmod (1.4 s alone), the files written between the tools, parsing, the signature tables.
+  Quadratics removed (lumec too): nested-if types, `tsx_look`, `tsiglookup` in tcoerce / tcollecti, `ps_fn_lrecs`,
+  closure conversion's `nf_arity`; `sm_ins` no longer copies the entry at each level. Proof-cache key v2 (a callee's
+  contract is in it) and the folder is named by the tools that wrote it.
+  NOT DONE: an old-vs-new comparison of the assembly over all standalone sources (refused on this PC), battery 439.
+- UNIX DOMAIN SOCKETS are in netctl (see below).
 - DRIVER TIME PER COMMAND (2026-12-16): `lc_sha256` / `fs_sha256_file` (fs_sha256_file.src) use `crypto_sha256_blocks`
   (the arithmetic one stays as `lc_sha256_ref`, the test compares them at every padding edge; run.sh expects 4
   tests there); `ld_join_nl` joins in pairs, `ld_contains_at` / `ld_line_end` read bytes. `check lcaas.src`:
