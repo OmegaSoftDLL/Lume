@@ -1,0 +1,271 @@
+# 47. Request ledger
+
+Every open or delivered request on the language, in one numbered list. Rules: a request that arrives gets a number the
+same day; a number is never reused or removed; an item is `done` only when it ran on a real machine, and the line says
+where; what was not run says so. Sources: the 61-item list of 2026-12-14 (items 1 to 61, same numbers) and the LumeDesk
+requests 73 and 78 to 86.
+
+Status: `done`, `part` (some of it delivered, the rest is named), `open`, `outside` (needs hardware, a server, a machine or a
+decision that is not in the repository), `confirm` (believed delivered, to be checked again before it is closed).
+
+Order of work: 62 to 69 (errors the check lets through, places of errors, deliveries), 70 to 76 (the same cache in test and
+verify), 125 to 127 (the web target), then the rest by impact.
+
+## A. Validation
+
+| N | Item | Status |
+|---|---|---|
+| 1 | The battery on the Acer | part: 439/0 on d9885f69; to run again on every delivered version |
+| 2 | The test universe on the Mac | done: 175 files clean on db16c1c2 |
+| 3 | PostgreSQL client library on Linux and Windows | outside: no server there; runs on the Mac |
+| 4 | DuckDB on Linux and Windows | outside: no library there; runs on the Mac |
+| 5 | Go session on Linux and Windows | confirm: only the Acer has Go |
+| 6 | F#, Octave, MATLAB, Swift through the isolated door | outside: never ran on any machine |
+| 7 | Every installed language on the Acer | done: lchameleon 135/0 |
+| 8 | Windows Hello, WebAuthn prompt, XInput pad, Wintun adapter, elevated NRPT | outside: hardware or an elevated session |
+| 9 | Check of the large LumeDesk modules | done: the developer checks the whole application |
+
+## B. Chameleon
+
+| N | Item | Status |
+|---|---|---|
+| 10 | In-process hosts (CPython, JNI, N-API, .NET) | confirm |
+| 11 | `lume bind` from a C header or an export table | confirm |
+| 12 | The nine ecosystems of manual 6.2.1 | done: nothing invented, each flag is its check |
+| 13 | Virtual game pad (requests 68, 71) | outside: no pad to test; ViGEmBus is the owner's decision |
+| 14 | USB redirection | outside: third-party driver, the owner's decision |
+| 15 | A Lume library called by C never collects memory | open |
+| 16 | gRPC compression, bidirectional streaming, server | part: compression done |
+
+## C. Compiler and language
+
+| N | Item | Status |
+|---|---|---|
+| 17 | Capitalized local or parameter | done: P0002, R0206 |
+| 18 | Builtin names as function names | done |
+| 19 | Clash with a runtime routine | done: R0201 at build; `check` does not link and is silent |
+| 20 | `@capability` with comptime `embed` scoped by reach | open |
+| 21 | Line at column 0 inside a function accepted in silence | open: needs the exact repro |
+| 22 | `buf_addr(f(...))` in an argument list | done: R0207 |
+| 23 | `priv` renaming inside comments | done |
+| 24 | Column of an error after a qualified call | done |
+| 25 | `lume run --profile` | done |
+| 26 | `for i in 0..n` sugar | open |
+| 27 | Logical shift right | done: `std/bits` |
+| 28 | Named arguments, early return, errors that name the fix, every exit with its cause, `check --changed` | part: the last two done |
+
+## D. Prover and scale
+
+| N | Item | Status |
+|---|---|---|
+| 29 | Analysis cache for check and verify | part: check by difference delivered; prove, certify and test open (71 to 73) |
+| 30 | Linear lists in the prover | open |
+| 31 | Wider decidable fragment | open |
+| 32 | Proof-carrying binaries, next slices | part: build, verify and rebuild done |
+
+## E. Performance
+
+| N | Item | Status |
+|---|---|---|
+| 33 | `bn_modexp` over buffers | open |
+| 34 | P-256 field multiplication allocates per limb | open |
+| 35 | Hot builtins at 1.5x of the assembly | open |
+| 36 | Collection floor and its limit by the environment | done: `LUME_GC_HEADROOM` |
+| 37 | SIMD and unboxed loops | open |
+| 38 | lasm peak memory | open |
+| 39 | epoll on Windows polls | open |
+
+## F. Runtime and Windows
+
+| N | Item | Status |
+|---|---|---|
+| 40 | Stack intrinsics for `ctfail`, `__lume_try_*`, `__rt_die*` | open |
+| 41 | Value-model builtins and `printval` / `showval` in Lume | open |
+| 42 | `fs_is_private` on a service file | done |
+| 43 | `pty_spawn_as` on Windows | done: refuses instead of running as the caller |
+| 44 | UDP `::ffff` on Windows | open |
+| 45 | Viewer window stops during a drag | open |
+| 46 | `lume` in Git Bash falls to Stage-0 | done: the script refuses; the developer's version is older |
+| 47 | Doc 42 section 9, items 4 and 8 to 12 | part |
+| 48 | Library output and io_uring with mapped rings | part |
+| 49 | Older LumeDesk items: UDP multicast, sysinfo, 14, 15, 23 | part |
+
+## G. macOS and other targets
+
+| N | Item | Status |
+|---|---|---|
+| 50 | Swift import through a generated shim | confirm |
+| 51 | Mach-O, cocoa, Darwin layer, Apple Silicon, universal binary | part: Intel done; Apple Silicon open |
+| 52 | Battery, universe and performance on macOS | part: universe and benchmark done |
+| 53 | Complete runtime on aarch64, riscv64, wasm, bare metal, GPU | open (wasm: 125) |
+
+## H. Depth and house rules
+
+| N | Item | Status |
+|---|---|---|
+| 54 | 39 model-only and 10 mixed domains into real computation | open |
+| 55 | Gate: the documentation cannot claim what the code does not do | open |
+| 56 | False claims of the plan, section 6: build what is missing | open |
+| 57 | `.lume` extension everywhere | open |
+| 58 | Development scripts in Lume | open |
+| 59 | Orphan lcaas processes | done: confirmed by the developer |
+| 60 | `unix_ms` in `term_bcast.src` | done: confirmed by the developer |
+| 61 | Wintun on a real adapter | outside |
+
+## I. Errors the check lets through, places, deliveries (requests 84, 85, 86)
+
+| N | Item | Status |
+|---|---|---|
+| 62 | 85: operators on types known without annotation (literals, builtins, function results) | part: written, the reported cases are refused; not delivered |
+| 63 | 85: optional warning where the check could not decide (`any`) | open |
+| 64 | 86: V0001 in the file of the function | part: written, not delivered |
+| 65 | 86: false C1001 of `embed` beside a real error | part: written, not delivered |
+| 66 | 84: certify refuses `hi * 2147483648 + lo` | part: written in the kernel; the developer's file to be certified again |
+| 67 | Warn before an installation, never in the middle of a run | open |
+| 68 | Every delivery says whether the 439 tests ran, and the result | open |
+| 69 | Previous version installable side by side, and how to go back in the three folders | open |
+
+## J. Cycle time (requests 79, 82 section 1, and the measurements)
+
+| N | Item | Status |
+|---|---|---|
+| 70 | `lume test --timings`: compiling apart from running | open |
+| 71 | Reuse of unchanged imported modules between the files of one run, in test and verify | open |
+| 72 | Tests of several files in one executable | open |
+| 73 | Per-function cache in prove and certify | open |
+| 74 | Memory per file in verify, so that `--jobs` helps; which phase uses most | open |
+| 75 | verify proportional to the change | open |
+| 76 | Check after a leaf change under 5 s, cold under 60 s | part: cold 33.6 s; leaf 9 to 17 s |
+| 77 | An edit taken back keeps the shortcut | part: written, not delivered |
+| 78 | Phases of `--timings` add up to the total | open |
+| 79 | A broken contract in one function should not redo everything | open |
+| 80 | Incremental build under 15 s: object cache per module in lumec and lasm | open |
+| 81 | Resident checker (server mode) | open: `--watch` exists |
+| 82 | Compiler memory of 2 to 4 GB | open |
+| 83 | Hot reload of a server | open |
+
+## K. Generated code (requests 80, 82 section 2)
+
+| N | Item | Status |
+|---|---|---|
+| 84 | Registers in hot loops | part: first step done |
+| 85 | Bounds and overflow checks removed where a proof covers them | open |
+| 86 | Inlining and specialization of higher-order functions | part: small calls are inlined |
+| 87 | SIMD for copy, XOR, ChaCha20, SHA-256, colour, DCT; AES-NI and SHA-NI | open |
+| 88 | Collector with a known longest pause; arena per request or frame | open |
+| 89 | Public benchmark against C, Rust and Go, table per version | part: seven kernels; no table, no server, no crypto |
+| 90 | Buffer loops of the H.264 encoder in the benchmark (DCT, quantization, SAD, deblocking) | open |
+| 91 | Crypto and binary parser at 1.5x of C; TCP server at 1.2x of Go | open |
+| 92 | Profile-guided optimization | open |
+| 93 | Optimize for size; LumeDesk executable of 10 MB or less | part: 21.5 to 12.4 MB |
+| 94 | Closure dispatcher | done |
+
+## L. Debugging (request 82 section 3)
+
+| N | Item | Status |
+|---|---|---|
+| 95 | Debug symbols: DWARF in ELF, CodeView / PDB in PE, with source lines | open |
+| 96 | `lume debug`: breakpoints, steps, readable lists and ADTs; VS Code | open |
+| 97 | Name and line in every runtime stop | part: function and its line; not the line of the operation |
+| 98 | Sampling profiler, flame graph, memory profile | open |
+| 99 | Race and deadlock detector for actors | open |
+| 100 | `--sanitize` | open |
+| 101 | Readable crash dump | open |
+
+## M. Large code and traps for who writes (requests 78, 82 section 4)
+
+| N | Item | Status |
+|---|---|---|
+| 102 | Name collision is a compile error | done |
+| 103 | `priv` by default, `pub` exports | open: plan to be agreed with the developer (about 260 files) |
+| 104 | A module is its own namespace, no prefixes | open: same plan |
+| 105 | Selective import, also inside string holes | done |
+| 106 | `lume fix --imports` | part: `std/` rewriting done; selective form and prefixes open |
+| 107 | Named record types; T0001 with place and the fields the record has | confirm |
+| 108 | One complete list of reserved words in `lume manual ref` | open |
+
+## N. Documentation (requests 81, 82 section 5)
+
+| N | Item | Status |
+|---|---|---|
+| 109 | Maturity labels | part: commands done; modules, builtins and the skill open |
+| 110 | Production apart from research in the manual | part: labels only |
+| 111 | Every example of a stable feature runs in CI | part |
+| 112 | Standard library comments checked against behaviour | open |
+| 113 | Written language specification | open |
+| 114 | Catalogue of what the chameleon already offers | open |
+
+## O. Ecosystem and project (requests 79, 82 sections 6 and 7)
+
+| N | Item | Status |
+|---|---|---|
+| 115 | Package registry: semver, lockfile with hash, signatures | confirm |
+| 116 | Complete LSP | open |
+| 117 | More idiomatic examples (TLS server, QUIC client, vault, backpressure, fuzzed parser) | open |
+| 118 | `lume fuzz`, coverage guided | open |
+| 119 | `lume test --coverage` | open |
+| 120 | Compiler architecture and contributing guide; a second maintainer | open; the person is the owner's decision |
+| 121 | Reproducible build and documented bootstrap | confirm: doc 43 |
+| 122 | Compatibility and deprecation policy | open |
+| 123 | Public CI on Windows and Linux | outside: the billing of the account, the owner's decision |
+| 124 | A physical FIDO2 key with `std/ctap` and `std/webauthn_plugin` | outside: no key |
+
+## P. Web front end (requests 73, 83 section 1)
+
+| N | Item | Status |
+|---|---|---|
+| 125 | The whole language on `wasm32-web-dom`: records, lists, match, strings. Today integers only | open |
+| 126 | DEFECT: `print "text"` on that target compiles and prints 0; it must be a compile error until it works | open |
+| 127 | `.wasm` plus the generated HTML loader with `-o site/`; `lume targets` must not say shipped before it is | open |
+| 128 | DOM elements, attributes, classes, text; events; animation frame. Acceptance: a button that shows "Cliques: N" | open |
+| 129 | Declarative `view(state)` with a DOM diff | open |
+| 130 | fetch, WebSocket, SSE | open |
+| 131 | canvas / WebGL, WebCodecs, clipboard, storage, WebAuthn, notifications, service worker | open |
+| 132 | Client routes; server rendering with hydration | open |
+| 133 | Scoped styles and accessible components | open |
+| 134 | Hot reload in the browser | open |
+| 135 | A simple application under 200 KB compressed | open |
+| 136 | Counter, login and table examples on Chrome, Edge and Firefox | open |
+| 137 | 73: the LumeDesk web client (WebSocket, video, keyboard) | open |
+
+## Q. Databases (request 83 section 2)
+
+| N | Item | Status |
+|---|---|---|
+| 138 | PostgreSQL protocol in Lume over TLS: parameters, pool, transactions, LISTEN / NOTIFY | open |
+| 139 | MySQL, embedded SQLite, Redis | open |
+| 140 | Queries checked against the schema | open |
+| 141 | `lume db migrate` with a way back | open |
+| 142 | `persist table` documented with an example, and how it lives beside PostgreSQL | open |
+| 143 | Tenant isolation proved | open |
+
+## R. Integrations (request 83 section 3)
+
+| N | Item | Status |
+|---|---|---|
+| 144 | Official SDKs through the chameleon, running examples: Stripe, S3, Twilio, mail, OpenAI / Anthropic | open; live calls need accounts |
+| 145 | "For X use Y" in `lume manual ai`, with what goes along in the deployment | open |
+| 146 | Foreign code with least permissions, time limits, no access to Lume secrets | confirm |
+| 147 | Native signed webhook, S3 SigV4, SMTP | open |
+
+## S. Production server and operation (request 83 sections 4 and 5)
+
+| N | Item | Status |
+|---|---|---|
+| 148 | HTTP framework: typed routes, middlewares, typed JSON, streamed upload, compression | open |
+| 149 | HTTP/2 and HTTP/3 server, ACME certificates | open |
+| 150 | Sessions, cookies, OAuth2 / OIDC, JWT in the library | open |
+| 151 | Queues, scheduled jobs, distributed supervised actors | open |
+| 152 | Typed HTML templates with escaping by construction | open |
+| 153 | Shared cache and session, NATS / Kafka / RabbitMQ, distributed lock | open |
+| 154 | Prometheus, OpenTelemetry, JSON logs that redact secrets, `/health`, `/ready` | open |
+| 155 | `lume package docker`, graceful stop on SIGTERM | open |
+| 156 | Typed configuration, Vault / KMS | open |
+| 157 | Requests per second at least those of Go net/http | open |
+
+## T. Proof by use (request 83 sections 6 and 7)
+
+| N | Item | Status |
+|---|---|---|
+| 158 | `lume new saas`: login, PostgreSQL, panel, deployment; under 10 minutes to deploy | open |
+| 159 | The official multi-tenant SaaS example, checked, tested and proved | open |
