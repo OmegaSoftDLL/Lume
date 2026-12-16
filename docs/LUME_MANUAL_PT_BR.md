@@ -93,8 +93,12 @@ Em um arquivo `.src`, tudo no nivel de topo deve ser uma das seguintes declaraco
 - `print <expr>`               Ponto de entrada executavel do programa.
 
 ## 2.1.1 Palavras Reservadas e Nomes com Significado Especial
-- Palavras-chave (nunca sao nomes): `if then else elif let in var mut match not and or own with spawn do defer errdefer`
-  `comptime quote splice scope shard fn pub use as type const law print requires ensures true false`.
+- Palavras reservadas, a lista completa; nenhuma pode nomear variavel, parametro ou funcao ([P0002]):
+  `if then else let in var mut match not own with spawn do defer errdefer comptime quote splice scope`
+  `shard fn`.
+- Nao reservadas, mas melhor nao usar como nome: `pub priv use as type const law print requires ensures effect handle`
+  `enum extern and or elif true false result` tem significado onde a gramatica as espera e sao nomes comuns no
+  resto; `old` pode nomear um valor, nao uma funcao.
 - Nome com inicial maiuscula e construtor (`Nil`, `Cons`, as variantes do seu `type`), nunca funcao ou variavel.
   Parametro ou `let` escrito com maiuscula e recusado ([P0002]); tambem o padrao que le um nome assim como
   variavel, `Cons(H, t) => H` ([R0206]).
@@ -1107,6 +1111,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                                     configurationDone, stackTrace, scopes, variables, evaluate, continue, next,
                                     stepIn, stepOut, disconnect; eventos stopped, output, exited, terminated.
   lume test <src.src>...                 Executa todos os testes `fn test_*()`
+  lume test --own <src.src>...           So os testes dos arquivos citados, sem os dos modulos que eles importam
   lume test --filter <texto> <src.src>.. So os testes cujo nome contem <texto> (tambem `--filter=<texto>`);
                                          um filtro que nao casa nenhum teste e erro
   lume test --jobs <n> <src.src>...      n processos ao mesmo tempo: os testes de um arquivo (teste i no
@@ -1122,12 +1127,16 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                                          (lmod), checado (lcaas), compilado (lumec), montado (lasm), e
                                          modulos lidos (driver). Sob a uniao: uma linha por etapa do lmod
                                          e uma por modulo que levou 20 ms ou mais numa etapa.
+                                         A ultima linha e o comando inteiro e o que nenhuma fase explica.
                                          LUME_TIMINGS=1 faz o mesmo.
   lume check <fonte>                     Checa o que mudou: o ultimo programa deste arquivo que passou fica
                                          guardado (build/cache/check) e as funcoes que mudaram, com as que chegam
                                          nelas, sao checadas de novo; um tipo, constante ou atributo que mudou
                                          checa tudo. A resposta e a de uma checagem completa. `--full` e `--json`
                                          checam tudo, e LUME_CHECK_STATE=off no ambiente tambem.
+                                         Um programa grande e checado por ate tres processos, conforme a memoria livre;
+                                         LUME_CHECK_PROCS=1, 2 ou 3 decide no lugar. --timings diz o motivo quando tudo
+                                         precisou ser checado de novo.
   LUME_DCE=off lume build ...            Mantem todas as funcoes. Por padrao o programa construido deixa de
                                          fora as funcoes que nada alcanca (depois de todas as checagens):
                                          arquivo menor, menos a compilar. Funcoes de teste nao entram.
@@ -1193,6 +1202,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 
 ## 8.2 Verificacao Formal, Superpoderes IA e Evolucao (Ondas 1-8)
   lume prove <src.src>                   Prover matematico `QF_LIA` / Logica de Separacao
+  lume prove --lean <src.src>            So o veredicto e as provas (sem AST nem codigo gerado). O que o
+                                         `lume check` acabou de provar para o mesmo texto nao e provado de novo.
   lume certify <src.src>                 Emite um certificado de prova formal (JSON na saida padrao)
   lume verify-cert <certificate.json>    Audita um certificado com o nucleo minimo de provas
   lume build --cert <src.src>            Binario que carrega prova: grava tambem <out>.lcert (sha256 do binario + prova + fonte) para verificar-antes-de-executar
@@ -1595,13 +1606,13 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]    [stable]
-  lume test [--json] [--timings] [--changed] [--watch] [--filter <value>] [--jobs <value>] <source.src>...    [stable]
+  lume test [--json] [--timings] [--changed] [--watch] [--own] [--filter <value>] [--jobs <value>] <source.src>...    [stable]
   lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]
   lume doc [--json] <source.src>    [experimental]
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]    [experimental]
-  lume prove [--json] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
+  lume prove [--json] [--lean] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
   lume certify [--json] [--watch] <source.src>    [stable]
   lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--watch] <source.src>...    [stable]
   lume verify-cert [--json] [--check-source] [source.src] <certificate.json>    [experimental]

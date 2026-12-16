@@ -95,8 +95,12 @@ In `.src` files compiled by `lumec`, every top-level item must be one of:
 - `print <expr>`               Top-level program entrypoint expression.
 
 ## 2.1.1 Reserved Words and Names With a Special Meaning
-- Keywords (never a name): `if then else elif let in var mut match not and or own with spawn do defer errdefer`
-  `comptime quote splice scope shard fn pub use as type const law print requires ensures true false`.
+- Reserved words, the complete list; none can name a variable, a parameter or a function ([P0002]):
+  `if then else let in var mut match not own with spawn do defer errdefer comptime quote splice scope`
+  `shard fn`.
+- Not reserved, better not used as names: `pub priv use as type const law print requires ensures effect handle`
+  `enum extern and or elif true false result` have a meaning where the grammar expects them and are ordinary names
+  elsewhere; `old` can name a value, not a function.
 - A capitalized name is a constructor (`Nil`, `Cons`, your `type` variants), never a function or a variable.
   A parameter or a `let` written with a capital is refused ([P0002]); so is a pattern that reads such a name as a
   variable, `Cons(H, t) => H` ([R0206]).
@@ -1130,6 +1134,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                                     configurationDone, stackTrace, scopes, variables, evaluate, continue, next,
                                     stepIn, stepOut, disconnect; events stopped, output, exited, terminated.
   lume test <src.src>...                 Run all `fn test_*()` unit tests
+  lume test --own <src.src>...           Only the tests of the files named, not those of the modules they import
   lume test --filter <text> <src.src>... Only the tests whose name contains <text> (`--filter=<text>` too);
                                          a filter that matches no test is an error
   lume test --jobs <n> <src.src>...      n processes at once: the tests of one file (test i in process
@@ -1145,12 +1150,16 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                                          read (driver), joined (lmod), checked (lcaas), compiled (lumec),
                                          assembled (lasm). Under the joining: one line per step of lmod and
                                          one per module that took 20 ms or more in a step.
+                                         The last line is the whole command and what no phase accounts for.
                                          LUME_TIMINGS=1 does the same.
   lume check <src>                       Checks what changed: the last program of this file that passed is kept
                                          (build/cache/check) and the functions that changed, with those that reach
                                          them, are checked again; a changed type, constant or attribute checks
                                          everything. The answer is the one of a full check. `--full` and `--json`
                                          check everything, and so does LUME_CHECK_STATE=off in the environment.
+                                         A large program is checked by up to three processes, as many as the free memory
+                                         allows; LUME_CHECK_PROCS=1, 2 or 3 decides instead. --timings says why when
+                                         everything had to be checked again.
   LUME_DCE=off lume build ...            Keep every function. By default a built program leaves out the
                                          functions nothing reaches (after all checks passed): smaller file,
                                          less to compile. Test functions are not in a built program.
@@ -1216,6 +1225,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
 
 ## 8.2 Formal Verification, AI Agent & Evolution Commands (Waves 1-8)
   lume prove [--diff|--share] <src.src>  Run `QF_LIA` / Separation Logic theorem prover
+  lume prove --lean <src.src>            The verdict and the proofs only (no AST, no generated code). What
+                                         `lume check` just proved for the same text is not proved again.
   lume certify <src.src>                 Emit a standalone proof certificate (JSON on stdout)
   lume verify-cert <certificate.json>    Verify a certificate with the minimal proof kernel
   lume build --cert <src.src>            Proof-carrying binary: also write <out>.lcert (binary sha256 + proof + source)
@@ -1630,13 +1641,13 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]    [stable]
-  lume test [--json] [--timings] [--changed] [--watch] [--filter <value>] [--jobs <value>] <source.src>...    [stable]
+  lume test [--json] [--timings] [--changed] [--watch] [--own] [--filter <value>] [--jobs <value>] <source.src>...    [stable]
   lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]
   lume doc [--json] <source.src>    [experimental]
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]    [experimental]
-  lume prove [--json] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
+  lume prove [--json] [--lean] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
   lume certify [--json] [--watch] <source.src>    [stable]
   lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--watch] <source.src>...    [stable]
   lume verify-cert [--json] [--check-source] [source.src] <certificate.json>    [experimental]
