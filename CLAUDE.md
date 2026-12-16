@@ -40,7 +40,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   something other than the function and what it reaches, give it the whole program.
   Validate with `mem/_e203.sh REQ FROM TO` (seeded edits, KIND=0..14) against the full check: about 150 edits, 0
   different. Desk-size bundle (5.5 MB, 15134 declarations), lcaas on this PC: 33 s -> 12.5 s cold, 3.9 s after a leaf
-  edit. The whole command natively, synthetic 250 modules / 34501 declarations: 28-31 s -> about 9-10 s after an edit
+  edit at a quiet moment; 4.0 .. 5.8 s over five runs under load (compare binaries alternated, `mem/_e222.sh A B`, never
+  across hours). WINDOWS TIMES: Defender holds a NEW .exe 1 .. 13 s per launch, so the first checks after an install
+  or a rebuild are slow and the phases do not add up; `lume.exe` and `lume_driver.exe` are the same bytes and differ.
+  The driver keeps a tool's hash by path, size and mtime (`ld_tool_sha`): two launches less per command. `sm_ins`
+  copies a leaf only for a name it holds; lcaas builds one function table when there is no grad and no hole. The whole command natively, synthetic 250 modules / 34501 declarations: 28-31 s -> about 9-10 s after an edit
   (read 0.4-1 s, lmod 2.1 s, lcaas 5.7-6.1 s), 1 s when nothing changed. THE < 5 s GOAL FOR THE WHOLE COMMAND IS NOT
   MET there: next cuts are lmod (1.4 s alone), the files written between the tools, parsing, the signature tables.
   Quadratics removed (lumec too): nested-if types, `tsx_look`, `tsiglookup` in tcoerce / tcollecti, `ps_fn_lrecs`,

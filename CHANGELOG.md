@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`lume check` checks what changed**: it keeps the last program that passed (`build/cache/check`) and runs the
   per-function passes and the prover on the functions that changed and on those that reach them, directly or
   through others. A change in a type, a constant, an attribute or any other declaration checks everything. On a
-  5.5 MB program of 15134 declarations the checker takes 12.5 s in full and 3.9 s after a leaf edit; the answer is
-  the same, byte for byte, as the full one on about 150 seeded edits. `LUME_CHECK_STATE=off` checks everything every time.
+  5.5 MB program of 15134 declarations the checker takes 12.5 to 18 s in full and 4 to 5.8 s after a leaf edit, by
+  the load of the machine (33 s before, at its quietest); the answer is the same, byte for byte, as the full one on about 150 seeded edits. `LUME_CHECK_STATE=off` checks everything every time.
   `lume check --full` and `--json` never use it. `scripts/check_delta_selftest.src`.
 - **`--watch`** on `lume check`, `test`, `build`, `prove`, `certify` and `verify`: the command runs, then again
   whenever the file or a module it imports is written. The files are the bundle's own module search, made again
