@@ -29,6 +29,25 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- PENDING AT THE END OF 2026-12-15 (HEAD 964e64ff, C:\Lume installed there; the two ~/.lume homes are at 2e6a0f6f and
+  wait for the owner's `!` run of mem/_reinstall_homes2.sh): the Acer AND the Mac were unreachable all evening, so
+  NO battery has run on anything after 9dd66fd2 (439/0): dead-function elimination, lean check, --watch, the
+  power-of-two division. To run when the Acer answers: the battery on HEAD, then `%TEMP%\e2\acer_dfe.sh` (205 programs
+  and the test files with LUME_DCE on / off), then `lume run scripts/bench_vs.src` (gcc, rustc, go). On the Mac:
+  `fs_mtime_ns` / `--watch` were NOT run (the Darwin layer's stat answers st_mtim at +88 / +96, the call fs_size
+  uses; read, not executed).
+- CHECK IN SECONDS, THE DESIGN NOT BUILT (the one large item left of requests 78 / 79): the check is linear (about 8 s
+  per MB of bundle, no pass above 26 %), so only checking LESS helps. Per-module checking is unsound as the passes
+  stand (HM types and the prover's unfolding read the bodies of other modules; `--incremental` builds check the whole
+  bundle for that reason, `ld_inc_contract_gate`). Sound plan: keep, per entry, the hash of every top-level function
+  of the last bundle that PASSED; changed = functions whose text differs or that name a removed function; dirty =
+  changed plus every function that reaches one (word references, strings included: over-approximation); the slice
+  = dirty + everything dirty reaches + every declaration that is not a function; functions outside the slice become
+  blank lines (line numbers and the bundle map stay). A slice that fails is checked again in full before anything
+  is reported; a function defined twice, a change in a non-function declaration, `comptime` / `splice` / `quote` in
+  the bundle = full check. Open points: names the compiler calls by itself (decimal_add, seq_*, __lume_*), the
+  diagnostics that depend on what is ABSENT (P35 coverage when a test stops calling a function), attribute and
+  comment lines that belong to the next function, triple-quoted texts that hold lines starting with `fn`.
 - CODE SPEED (request 80), measured with scripts/bench_vs.src on this PC against gcc -O2 (full scale): fib 3.7-5.7x,
   sieve 2.0-2.9x, collatz 4.1x -> 1.9x, list 1.1x, strings 2.7-3.3x, checksum 2.9-3.3x, matmul 20-23x.
   DONE: 05_codegen `ldm_core` / `ldm_pow2`: a literal power-of-two divisor (2^1..2^30) is shifts and a mask (only
