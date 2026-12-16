@@ -208,8 +208,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   `--raw`) is unchanged. lfmt 4.74 MB -> 478 KB. The tools of both trees are built with it.
 - SELECTIVE IMPORT (request 78): `use m (a, b)` / `use m as x (a, b)` in lmod (`sel_line`, `extractsel`, the record field
   `sel`, `sel_vis` in `ns_to` and `dup_visible`, `sel_check` = [R0208] for an unlisted name written unqualified or a
-  listed name the module does not define). The driver already cut the module word at `(` (`ld_delim`). Holes of a
-  string are NOT looked at by the R0208 check. `scripts/selimport_selftest.src` (8 cases, Linux and Windows),
+  listed name the module does not define). The driver already cut the module word at `(` (`ld_delim`). The holes of
+  a text ARE looked at since 2026-12-16 (`sel_sw`, and `dup_use_str` for W0003; 11 cases in the self-test). `scripts/selimport_selftest.src` (8 cases, Linux and Windows),
   examples/diagnostics/R0208_unlisted_import, examples_gate 72 diagnostics. Bundles of 30 sources unchanged.
 - BUNDLING SPEED + W0003 PLACES (night; the dev measured 125 s of "modules joined" in `lume check` of LumeDesk):
   - lmod: `pv_go` / `pv_str` / `pv_id` copy a line in whole pieces (`st.k` = start of the piece not yet copied) and

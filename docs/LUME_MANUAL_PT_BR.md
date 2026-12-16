@@ -107,6 +107,7 @@ Em um arquivo `.src`, tudo no nivel de topo deve ser uma das seguintes declaraco
 - `use m (a, b)` (tambem `use m as x (a, b)`): so os nomes listados de m ficam visiveis sem qualificador neste
   arquivo. Um nome de m fora da lista nao torna um uso ambiguo, escreve-lo sem qualificar e [R0208] na linha
   dele, e `m.nome` continua alcancando-o. O erro [W0003] lista arquivo e linha de cada definicao e do uso.
+  As duas verificacoes tambem olham dentro dos furos de um texto interpolado.
 - `use std/NOME` nomeia o modulo NOME da biblioteca padrao mesmo quando o projeto tem um NOME.src (`use std/h264`).
 
 ## 2.2 Expressoes, Desestruturacao e Operadores Ergonomicos (DX 10/10)
