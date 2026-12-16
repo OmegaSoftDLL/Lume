@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `buf_set(b, i, 1)` with a literal byte in such a loop checks nothing about the value (the sieve kernel: 30 -> 27 ms).
 - **A loop of up to 6 parameters that passes some of them on unchanged** writes only the ones that change, straight
   into their slots (before, every parameter was loaded into a register and stored again at every turn).
+- **`+`, `-` and the comparisons take a literal up to 2^30 - 1 as an immediate operand** (it was 1000000: `x + 5000000`
+  or `i < 100000000` went through the general path). tests/runtime/imm_range_ok.src.
 - **Division by a literal that is not a power of two is a multiplication by a reciprocal** (`x / 7`, `x % 1000000007`;
   divisors 3 to 2^31 - 1), no `idivq`. Same answers as the runtime division for every sign, at the edges of the
   small integers and past them (tests/runtime/divmod_const_ok.src).

@@ -80,6 +80,9 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   one must leave the same stack shape at every twin label, so the choice cannot depend on what only the fast body
   knows; an argument it cannot show small goes through `.Lreload_NAME` (registers loaded back, then the guard).
   loop_many_params_ok 14/0. This PC is too noisy to time it (fib, byte-identical, moved 50 -> 77 ms).
+  Mac at 81c9ca2d: universe 172 files clean; sieve 65 ms, 4.1x clang (was 72 ms); fib 82 ms, 2.9x (was 90 ms).
+- `lsmallnum` takes a literal up to 2^30 - 1 either way (2n and 2n + 1 fit imm32); `ifp_smbin` uses `ldm_lit` (the
+  result of `x % 1000000007` is known small in the fast body). tests/runtime/imm_range_ok.src 5/0, in tests_all.
 - `ifp_bset_lit`: buf_set of a literal 0..255 in a specialized body stores the byte without the value checks (sieve
   30 -> 27 ms here). The sieve loop still stores its 4 parameters and loads them back at every turn (a self tail call
   of up to 6 parameters jumps to the label that stores the registers): on the Mac that is most of its 5x.
