@@ -47,6 +47,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   assembling the whole program (object cache per module): NOT done. An incremental executable is 9 % larger (no
   dead-function elimination across modules).
   Mac universe at ac3588db: 170 files clean, 4981 tests, 0 failed.
+- LASM PROFILED (this PC, a 9.4 MB assembly, `lume run --profile compiler/stage1/lasm.src --strict FILE`; arguments after
+  the source go to the program): 1.5 s, 557 MB peak, and the profile is FLAT (the first function, `sy_ins`, is 6 %;
+  parse, layout and encode share the rest; GC 10 %). There is no hot spot left to cut: about 6 MB of assembly a second
+  is what the design gives. Faster needs the object cache per module (a chunk encoded once into bytes + relocations
+  + defined labels, and a link step for ELF / PE / Mach-O): a design of its own, NOT started.
 - VALIDATION OF 01f38ea5 (the last code commit of the night): the whole universe on the Mac again, 170 files clean,
   4921 tests, 0 failed (it covers the one-pass macOS form, which every Mac program goes through); the incremental
   gate on Linux and on the Mac; the self-tests on Linux; C:\Lume installed at 1ac4c21d. The Acer never answered: NO
