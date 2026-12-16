@@ -46,6 +46,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   module fragment flags" as soon as the format changed). To beat the plain build by much, lasm must stop
   assembling the whole program (object cache per module): NOT done. An incremental executable is 9 % larger (no
   dead-function elimination across modules).
+  Mac universe at ac3588db: 170 files clean, 4981 tests, 0 failed.
 - VALIDATION OF 01f38ea5 (the last code commit of the night): the whole universe on the Mac again, 170 files clean,
   4921 tests, 0 failed (it covers the one-pass macOS form, which every Mac program goes through); the incremental
   gate on Linux and on the Mac; the self-tests on Linux; C:\Lume installed at 1ac4c21d. The Acer never answered: NO
