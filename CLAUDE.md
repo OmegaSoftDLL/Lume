@@ -53,8 +53,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   files of `ld_collect_mem` every 300 ms; the list is made again before every run. `run` is NOT watched (a
   long-running program would need to be stopped). FOUND AND FIXED: 24 driver messages were written by opening
   `/dev/stderr` / `/dev/stdout` with fs_write_sync, which TRUNCATES a redirected file at every message; they go
-  through `os_fd_write` / `ld_out` now. Other tools still do it (lsafety_envelope 7, lqualify 2, lmcdc, lsmt,
-  lstack, ltv, ltv_rt, lx509, lregistry: one each). `scripts/watch_selftest.src` (5 cases, Linux and Windows).
+  through `os_fd_write` / `ld_out` now, and so do the replies of lsafety_envelope, lqualify, lmcdc, lsmt, lstack,
+  ltv, ltv_rt, lx509, lregistry and the quantum engine (commit after 5583b1a1); process_probe keeps its own. `scripts/watch_selftest.src` (5 cases, Linux and Windows).
 - LEAN CHECK (request 78/79, check speed): `lume check` (no --json, no --full) asks lcaas `@mode check-lean`: the
   real compiler stops before code generation (`cs_front_steps` = the passes of lumec_expand + nf_late + lkonly_chk;
   K0007 was raised only inside lgen_analysis), no AST text, expansion, assembly or evaluation in the reply. Cache

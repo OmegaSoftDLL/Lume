@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - The driver wrote its messages by opening `/dev/stderr` / `/dev/stdout`, which cut a redirected file back to
   nothing at every message (`lume check f.src 2> log` kept only the last one). It writes to the descriptors now.
+  The verification tools (safety-envelope, qualify, mcdc, smt, stack, tv, tv-rt, x509, registry) did the same with
+  their reply on standard output: `lume x509 ... >> log` emptied the log. Fixed the same way.
 
 ### Changed
 - **`x / k` and `x % k` with a literal power of two (up to 2^30) are generated without a division**: shifts and a
