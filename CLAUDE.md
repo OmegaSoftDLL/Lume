@@ -54,7 +54,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   SECOND PROCESS (`cs_fr_*`, `caas_front`): the driver names the request file (LUME_CHECK_REQ); for a lean check over
   400 KB lcaas starts itself as `@front FILE` for the compiler's own checks and takes its verdict at the end; no valid
   answer = the checks run in the one process. Whole command on Windows after an edit, synthetic: 11-13 s -> 8.2 s.
-  OPEN: a T2001 of an edited module is also reported at `m0.src:2:39`, a file nobody touched (older than this work).
+  PLACE OF AN ERROR: the per-function passes (`cs_dl_types`, `cs_dl_owns`) leave the function's name in span.file
+  (`cs_pl_tag`, a tab in front) and `cs_pl_place` looks for the subject in that function's text only.
 - UNIX DOMAIN SOCKETS are in netctl (see below).
 - DRIVER TIME PER COMMAND (2026-12-16): `lc_sha256` / `fs_sha256_file` (fs_sha256_file.src) use `crypto_sha256_blocks`
   (the arithmetic one stays as `lc_sha256_ref`, the test compares them at every padding edge; run.sh expects 4

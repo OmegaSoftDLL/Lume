@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   5.5 MB program of 15134 declarations the checker takes 12.5 to 18 s in full and 4 to 5.8 s after a leaf edit, by
   the load of the machine (33 s before, at its quietest); the answer is the same, byte for byte, as the full one on about 150 seeded edits. `LUME_CHECK_STATE=off` checks everything every time.
   `lume check --full` and `--json` never use it. `scripts/check_delta_selftest.src`.
+- **An error is placed inside the function that has it**: an error about an operator was reported at the first such
+  operator of the whole program, in a module nobody touched; a missing variant or a moved value could land on another
+  function. `scripts/locate_selftest.src`.
 - **`lume check` of a large program uses two processors**: the compiler's own checks run in a second process beside the
   tables and the proofs (requests over 400 KB). Same answer; on the program above a check in full goes from 14.4 s to
   9.1 s and one after a leaf edit from 3.8 s to 3.2 s (the checker alone), for about twice the memory.
