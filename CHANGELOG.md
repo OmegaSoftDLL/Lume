@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`buf_get_u64le` in a loop that carries its buffer along** keeps only the range check: the loop checks once, on
   entry, that the parameter is a buffer (as `buf_get` already did). The matmul kernel: 8.4 ms -> 5.9 ms. A self tail
   call of a function with more than 6 parameters no longer stores the arguments it passes on unchanged.
+  `buf_set(b, i, 1)` with a literal byte in such a loop checks nothing about the value (the sieve kernel: 30 -> 27 ms).
 - **Division by a literal that is not a power of two is a multiplication by a reciprocal** (`x / 7`, `x % 1000000007`;
   divisors 3 to 2^31 - 1), no `idivq`. Same answers as the runtime division for every sign, at the edges of the
   small integers and past them (tests/runtime/divmod_const_ok.src).
