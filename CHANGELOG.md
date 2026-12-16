@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Each module is tested once in a run over many files**: `lume verify` and `lume test --changed` ran (and compiled)
+  the tests of a module again for every file that imports it. They run with the module's own file now; a module that
+  is not in the list keeps its tests in the file that uses it, and those of the library come with the toolchain.
+  `lume test --own <file>` does the same for the files named. `scripts/testonce_selftest.src`.
+- `lume test --timings` shows the time of the tests themselves apart from the build.
+- `lume check`: the operators of a function without annotations are checked where the types are known from a literal,
+  a builtin or the result of another function (`print 8 / "2"`, `bit_and(b, 255) + "x"`): [T0604].
+- A large check uses up to three processes, by the memory that is free (`LUME_CHECK_PROCS=1|2|3` decides instead), and
+  keeps the last two programs that passed, so that an edit taken back does not make the next check a full one.
+
+### Fixed
+- A postcondition that fails ([V0001]) is reported in the file of its function, not at the first `ensures` of the program.
+- A real error no longer brings a false [C1001] about `comptime embed` in a module that is right.
+- `lume certify` proves linear facts with large weights (`hi * 2147483648 + lo >= 0`): coefficients up to 10^15.
+
+### Also added
 - **`lume check` checks what changed**: it keeps the last program that passed (`build/cache/check`) and runs the
   per-function passes and the prover on the functions that changed and on those that reach them, directly or
   through others. A change in a type, a constant, an attribute or any other declaration checks everything. On a
