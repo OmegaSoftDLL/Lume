@@ -34,7 +34,9 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   devloop, binder, shadow, check_changed, locate and gc_headroom self-tests, the examples gate, loop_many_params 8/0,
   divmod_pow2 5/0, crypto_str / aes / p256, builtins_regress 62/0; bench_vs against clang -O2 (fib 3.3x, sieve 4.4x,
   list 0.7x, strings 2.7x, checksum 4.9x, matmul 25x; clang folds the collatz kernel away). The whole universe
-  (`tall.sh`) on the Mac at 6391be58: 170 files, all clean, 4921 tests passed, 0 failed. The Acer is still
+  (`tall.sh`) on the Mac at 6391be58: 170 files, all clean, 4921 tests passed, 0 failed. The dead-function differential ran there too
+  (`build/macos-native/mac_dfe.sh`, the 205 programs of progs_all.txt built with LUME_DCE on and off, build
+  messages, output and exit status compared): 205 same, 0 different; 18.6 MB of executables with it, 42.0 MB without. The Acer is still
   unreachable. `lume run --profile` already printed GC runs and time; it prints the longest pause now (header word
   104 of `__prof_data`, `lpf_gcwrap`).
 - PENDING AT THE END OF 2026-12-15 (HEAD 964e64ff, C:\Lume installed there; the two ~/.lume homes are at 2e6a0f6f and
