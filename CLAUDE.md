@@ -84,6 +84,12 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - `lsmallnum` takes a literal up to 2^30 - 1 either way (2n and 2n + 1 fit imm32); `ifp_smbin` uses `ldm_lit` (the
   result of `x % 1000000007` is known small in the fast body). tests/runtime/imm_range_ok.src 5/0, in tests_all.
   Mac at 1ad9fce6: universe 173 files clean; sieve 61.6 ms (3.9x clang), checksum 106.5 ms (2.9x), fib 81 ms (2.8x).
+- "MODULES READ" (LumeDesk: 124 s through WSL, 10 s native) was `ld_find_in_base`: 15 eager `ld_srcpath2` lets (each
+  a file probe = an `open`) per base, up to 5 bases per `use`, and `ld_mod_path` ran twice per import. Now
+  `ld_fib_go` (lazy), `ld_rc_*` (name + folder -> path, for the run) and `ld_bs_*` (base -> which of the 14 places
+  exist); the state rides in `sr = {seen, rc, bs}` through `ld_collect_mem_in`. A name with ".." keeps the plain
+  search (`base/src/../x` exists on Windows and not on Linux when `base/src` is missing). The file read itself
+  was already one read. Measure with `strace -f -c -e trace=open` (build/tmp_rd2, script mem/_e165.sh).
 - `ifp_bset_lit`: buf_set of a literal 0..255 in a specialized body stores the byte without the value checks (sieve
   30 -> 27 ms here). The sieve loop still stores its 4 parameters and loads them back at every turn (a self tail call
   of up to 6 parameters jumps to the label that stores the registers): on the Mac that is most of its 5x.

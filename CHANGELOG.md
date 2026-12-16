@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `buf_set(b, i, 1)` with a literal byte in such a loop checks nothing about the value (the sieve kernel: 30 -> 27 ms).
 - **A loop of up to 6 parameters that passes some of them on unchanged** writes only the ones that change, straight
   into their slots (before, every parameter was loaded into a register and stored again at every turn).
+- **Reading the modules of a large program** was slow because of how each `use` was located, not because of the
+  reads: about thirty places were probed per base folder (five bases), all of them before the first was looked at,
+  and every import was located twice. The places are tried one at a time, each `use` is located once per folder
+  that writes it, and a folder that does not exist is asked about once in the run. A project of 80 modules in three
+  folders: 82 186 file probes -> 873; `modules read` 70 s -> 1.1 s through WSL on a Windows drive, 13.1 s -> 0.1 s
+  native on Windows.
 - **A name used inside the hole of a text** (`"{f(x)}"`) is seen by the import checks: an
   unlisted name of `use m (a, b)` is [R0208] there, a name two visible modules define is [W0003] there. Both
   passed silently before.
