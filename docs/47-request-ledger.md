@@ -122,7 +122,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 65 | 86: false C1001 of `embed` beside a real error | done: `scripts/locate_selftest.src` |
 | 66 | 84: certify refuses `hi * 2147483648 + lo` | done: coefficients up to 10^15; the false variant stays refused |
 | 67 | Warn before an installation, never in the middle of a run | open |
-| 68 | Every delivery says whether the 439 tests ran, and the result | open |
+| 68 | Every delivery says whether the 439 tests ran, and the result | part: 0e7609ff: Acer 439 passed, 0 failed, plus the chameleon extras; Mac 175 files, 5039 tests, 0 failed. Every delivery has to repeat it |
 | 69 | Previous version installable side by side, and how to go back in the three folders | part: the install keeps the whole previous version runnable in `<folder>/previous` |
 
 ## J. Cycle time (requests 79, 82 section 1, and the measurements)
@@ -132,7 +132,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 70 | `lume test --timings`: compiling apart from running | done: "tests run (the program itself)" |
 | 71 | Reuse of unchanged imported modules between the files of one run, in test and verify | done: 21 real modules on the Acer 408 s -> 141 s, 21 passed with both (`scripts/testonce_selftest.src`); each file still compiles its imports: 72 |
 | 72 | Tests of several files in one executable | open |
-| 73 | Per-function cache in prove and certify | part: in verify, prove uses the answer of check; certify still proves the whole program |
+| 73 | Per-function cache in prove and certify | part: in verify, prove uses the answer of check; certify generates no code any more, but proves the whole program |
 | 74 | Memory per file in verify, so that `--jobs` helps; which phase uses most | open |
 | 75 | verify proportional to the change | open |
 | 76 | Check after a leaf change under 5 s, cold under 60 s | part: cold 33.6 s; leaf 9 to 17 s |

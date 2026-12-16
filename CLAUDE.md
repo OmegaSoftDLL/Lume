@@ -29,6 +29,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- VALIDATION OF 0e7609ff (2026-12-16 evening): Acer 439 passed, 0 failed, and every chameleon extra clean; Mac 175 files,
+  5039 tests, 0 failed. C:\Lume is at it; C:\Lume\previous holds db16c1c2 (runnable; `<prefix>/DELIVERY.txt` names the
+  version).
+- VERIFY: 21 real modules on the Acer, `--jobs=1`: 408 s -> 141 s; 52 s of what is left is lchameleon.src running the
+  installed languages. `certify` asks for the lean check (LUME_CHECK_LEAN in `lcert_certify`): same certificates.
 - REQUEST LEDGER: `docs/47-request-ledger.md`, one numbered table of everything asked for (160 items, status per
   item). Update the status in the same commit that closes an item.
 - TESTS ONCE PER RUN: ltest used to run every `fn test_` of the whole bundle, so `lume verify` ran a module's tests
