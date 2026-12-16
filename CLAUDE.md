@@ -54,6 +54,9 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   SECOND PROCESS (`cs_fr_*`, `caas_front`): the driver names the request file (LUME_CHECK_REQ); for a lean check over
   400 KB lcaas starts itself as `@front FILE` for the compiler's own checks and takes its verdict at the end; no valid
   answer = the checks run in the one process. Whole command on Windows after an edit, synthetic: 11-13 s -> 8.2 s.
+  LMOD (2026-12-16): 1.0 s -> 0.5 s on the synthetic program: the loops over the text test bytes (`idc_any`, ord_at)
+  and the shared names are worked out once (`ns_shared`). Old and new agree on the 251 requests the driver sends for
+  the repository's sources with `use` (mem/_e234.sh).
   PLACE OF AN ERROR: the per-function passes (`cs_dl_types`, `cs_dl_owns`) leave the function's name in span.file
   (`cs_pl_tag`, a tab in front) and `cs_pl_place` looks for the subject in that function's text only.
 - UNIX DOMAIN SOCKETS are in netctl (see below).
