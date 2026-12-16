@@ -60,6 +60,12 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   1000000, so `% 1000000007` was `call __rt_mod` in the fast loop. `ldm_lit` takes 2 .. 2^31 - 1. This PC: checksum
   99.5 -> 76.7 ms (3.5x -> 2.6x gcc). READ THE GENERATED CODE of a kernel before guessing (`lumec < f.src`, the
   function between its label and `.Lgen_NAME`): `ladd_imm` / `lsub_imm` still have the 1000000 limit.
+- RECORD SPLIT DOWN A CHAIN: `rsr_prog` -> `rsr_iter(prog, cts, 4)`: the pass runs again on its result while it makes
+  clones. Before, only the first function that received the literal was split (bk_rows), its clone rebuilt the
+  record for the next (bk_row, bk_dot), and those stayed on the general path. This PC after it: fib 4.4x, sieve 2.1x,
+  collatz 1.9x, list 0.8x, strings 2.1x, checksum 2.1x, matmul 12.7x gcc (8.4 ms). Fixpoint and seed check pass, every
+  tool of both trees rebuilt with it, self-tests and gates pass; tests/runtime/record_chain_ok.src 6/0 with the
+  split and with LUME_RSR=off, Linux and Windows.
 - LASM PROFILED (this PC, a 9.4 MB assembly, `lume run --profile compiler/stage1/lasm.src --strict FILE`; arguments after
   the source go to the program): 1.5 s, 557 MB peak, and the profile is FLAT (the first function, `sy_ins`, is 6 %;
   parse, layout and encode share the rest; GC 10 %). There is no hot spot left to cut: about 6 MB of assembly a second

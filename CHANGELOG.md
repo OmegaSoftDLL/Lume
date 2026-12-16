@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`x / k` and `x % k` with a literal power of two (up to 2^30) are generated without a division**: shifts and a
   mask, the same truncating answers (`-7 / 2` is `-3`, `-7 % 2` is `-1`). The Collatz kernel of `bench_vs` went from
   4.1 to 1.9 times the C time. `tests/runtime/divmod_pow2_ok.src` compares every case with the runtime routine.
+- **A record handed down a chain of loops is split into its fields in every loop**, not only the first (`rows(m)` ->
+  `row(m)` -> `dot(m)`): the inner loops, the hot ones, no longer read fields of a record rebuilt at every call and
+  run on the integer fast path. The matmul kernel: 12.5 ms -> 8.4 ms. tests/runtime/record_chain_ok.src.
 - **Division by a literal that is not a power of two is a multiplication by a reciprocal** (`x / 7`, `x % 1000000007`;
   divisors 3 to 2^31 - 1), no `idivq`. Same answers as the runtime division for every sign, at the edges of the
   small integers and past them (tests/runtime/divmod_const_ok.src).
