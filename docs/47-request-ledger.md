@@ -123,7 +123,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 66 | 84: certify refuses `hi * 2147483648 + lo` | done: coefficients up to 10^15; the false variant stays refused |
 | 67 | Warn before an installation, never in the middle of a run | open |
 | 68 | Every delivery says whether the 439 tests ran, and the result | open |
-| 69 | Previous version installable side by side, and how to go back in the three folders | open |
+| 69 | Previous version installable side by side, and how to go back in the three folders | part: the install keeps the whole previous version runnable in `<folder>/previous` |
 
 ## J. Cycle time (requests 79, 82 section 1, and the measurements)
 
@@ -137,7 +137,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 75 | verify proportional to the change | open |
 | 76 | Check after a leaf change under 5 s, cold under 60 s | part: cold 33.6 s; leaf 9 to 17 s |
 | 77 | An edit taken back keeps the shortcut | done: two states kept; `scripts/check_delta_selftest.src` |
-| 78 | Phases of `--timings` add up to the total | open |
+| 78 | Phases of `--timings` add up to the total | done: the last line gives the whole command and the rest no phase accounts for |
 | 79 | A broken contract in one function should not redo everything | done: a body in the first column was taken for a declaration; `--timings` gives the reason when everything is checked |
 | 80 | Incremental build under 15 s: object cache per module in lumec and lasm | open |
 | 81 | Resident checker (server mode) | open: `--watch` exists |
