@@ -39,6 +39,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `buf_set(b, i, 1)` with a literal byte in such a loop checks nothing about the value (the sieve kernel: 30 -> 27 ms).
 - **A loop of up to 6 parameters that passes some of them on unchanged** writes only the ones that change, straight
   into their slots (before, every parameter was loaded into a register and stored again at every turn).
+- **The stack of a run-time error ends at the top level.** An error met by a top-level statement (or by a function
+  inlined into it) printed the message alone. The trace now ends with `  at <top level> (file.src:LINE)`, the line
+  of the `print` that was running, and names the functions inlined there. scripts/trace_selftest.src (8 cases).
+- **The build cache knows the file names.** A program with the same text at another path took the cached executable
+  of the first one, whose stack trace named the first file.
 - **The closure dispatcher is a search, not a chain.** `__closure_call_N` was one `if` per lambda of N parameters, with
   the body of every small lambda copied into it. It now reads the closure once, finds the id by halving, and jumps
   to the lambda. A program of 2000 lambdas: the dispatcher 714 KB -> 114 KB, 9 million closure calls 22.5 s -> 0.11 s,

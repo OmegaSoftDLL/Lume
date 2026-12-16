@@ -273,7 +273,8 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   resultado tem nome num `let` ou e devolvido); limite no `requires` os operandos de uma clausula para ela nao estourar.
 - Exemplos oficiais: `examples/topics/*.src` (rode cada um com `lume test`) e `examples/diagnostics/` (por codigo, o
   programa `.bad` que falha e o `.fixed.src` corrigido).
-- Um erro em tempo de execucao (exit 3) mostra a pilha depois da mensagem: `  at NOME (arquivo.src:LINHA)`, da mais interna para fora.
+- Um erro em tempo de execucao (exit 3) mostra a pilha depois da mensagem: `  at NOME (arquivo.src:LINHA)`, da mais interna para fora. A
+  ultima linha e o nivel superior do programa, `  at <top level> (arquivo.src:LINHA)`, com a linha do `print` que estava rodando.
 - `lume certify <arquivo.src> --json`  Gera certificado criptografico de prova.
 - `lume heal <arquivo.src>`            Repara automaticamente contratos violados!
 - `lume equiv <spec.src> <rapido.src>` Prova que duas funcoes fazem a mesma coisa.

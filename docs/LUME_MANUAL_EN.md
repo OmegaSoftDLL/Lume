@@ -285,7 +285,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   result is named with `let` or returned); bound the operands of a clause in `requires` so the clause cannot overflow.
 - Official examples: `examples/topics/*.src` (run each with `lume test`) and `examples/diagnostics/` (per code, the
   failing `.bad` program and the corrected `.fixed.src`).
-- A run-time error (exit 3) prints the call stack after its message: `  at NAME (file.src:LINE)`, innermost first.
+- A run-time error (exit 3) prints the call stack after its message: `  at NAME (file.src:LINE)`, innermost first. The
+  last line is the program's top level, `  at <top level> (file.src:LINE)`, with the line of the `print` that was running.
 - `lume certify <file.src> --json`     Emit standalone cryptographic proof certificate.
 - `lume verify-cert <file.src>`        Replay proof certificate in standalone `lcert` kernel.
 - `lume build --cert <file.src>`       Proof-carrying binary: write `<out>.lcert` beside the binary (binary sha256 + certificate + embedded self-contained source).

@@ -84,6 +84,14 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - `lsmallnum` takes a literal up to 2^30 - 1 either way (2n and 2n + 1 fit imm32); `ifp_smbin` uses `ldm_lit` (the
   result of `x % 1000000007` is known small in the fast body). tests/runtime/imm_range_ok.src 5/0, in tests_all.
   Mac at 1ad9fce6: universe 173 files clean; sieve 61.6 ms (3.9x clang), checksum 106.5 ms (2.9x), fib 81 ms (2.8x).
+- TRACE AT THE TOP LEVEL (LumeDesk: `print pick([1, 2, 3], 7)` printed the message alone): with the table on, the top
+  level sits at the end of the user code (`_start` = heap init + `jmp .Lmain_top`; `lst_wrap` / `lst_tail`), each
+  statement has a label `.Lmain_p<pfx>_<k>` / `.Lmain_e..` (`lst_mlab`, in `lgen_analysis`) and a row named
+  `<top level>`; a print takes the line of the k-th `print` at column 0 when the counts agree (`lst_plines`), inlined
+  names come from `rxq_tnotes` (`#_k`, `#n`). rt_trace takes `fp == top` (the top frame IS the stack top). The
+  build cache key now holds the hash of the bundle map (same text at another path reused the binary with the old
+  file name). `scripts/trace_selftest.src` 8 cases, Linux and Windows. OPEN: `--incremental` traces show mangled
+  names (`m_p_.Lloop_go`), no lines; the line is the function's, not the failing operation's (the AST has no positions).
 - CLOSURE DISPATCHER (LumeDesk: 740 KB of `__closure_call_1/2/3`): 05_codegen `cdt_*`, first thing in
   `lgen_analysis` (after every check and after DFE cut the arms): `let __cid = __cl.__fn_id in let __cenv = __cl.__env
   in` a balanced tree of `<` with up to four `==` at a leaf. `rxq_stmt` no longer inlines into a dispatcher and a
