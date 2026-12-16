@@ -77,6 +77,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - `ifp_bset_lit`: buf_set of a literal 0..255 in a specialized body stores the byte without the value checks (sieve
   30 -> 27 ms here). The sieve loop still stores its 4 parameters and loads them back at every turn (a self tail call
   of up to 6 parameters jumps to the label that stores the registers): on the Mac that is most of its 5x.
+  Mac at 60d2f18d: universe 172 files clean; sieve 72 ms, 4.7x clang (was 79 ms, 5.0x).
 - LASM PROFILED (this PC, a 9.4 MB assembly, `lume run --profile compiler/stage1/lasm.src --strict FILE`; arguments after
   the source go to the program): 1.5 s, 557 MB peak, and the profile is FLAT (the first function, `sy_ins`, is 6 %;
   parse, layout and encode share the rest; GC 10 %). There is no hot spot left to cut: about 6 MB of assembly a second
