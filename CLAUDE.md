@@ -36,6 +36,16 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   ocheck first (6 s of 17 s for the driver): no other quadratic pass found.
   Mac at 5bb4f748: universe 170 files clean, 4981 tests, 0 failed; `lume check` of the 250-module program 12 s -> 6-7 s
   (driver 0.4 s, lmod 1.1 s, lcaas 4.7 s), peak 0.5 GB. It was 38 s at the start of the night.
+- INCREMENTAL AT PARITY (Mac, 250 x 80, aeda40a1): plain 56 -> 43 s (lumec 18 s, lasm 23 s), incremental with nothing
+  changed 68 -> 42 s (check 1 s cached, lmod 2 s, hash 2.8 s, link 8.8 s, lasm 25 s), cold about 72 s. What went:
+  `lst_table` listed every line of the program (now `lst_lpos`, by position: the plain build gains too), the link
+  scanned every fragment for runtime groups (now `has_f64` / `has_dec` / `has_crypto` in `@flags`, written at the
+  module's compile), `ld_ilink_stream` / `ld_ihash_stream` / `ld_ins_stream` / `ld_unuse` were `piece + rest`. The dead
+  line-based fragment parser is removed. WINDOWS DEFECT FIXED: the toolchain key of a fragment was the hash of
+  `build/bin/lumec` without `.exe` (no such file: a constant), so a new compiler reused old fragments ("malformed
+  module fragment flags" as soon as the format changed). To beat the plain build by much, lasm must stop
+  assembling the whole program (object cache per module): NOT done. An incremental executable is 9 % larger (no
+  dead-function elimination across modules).
 - VALIDATION OF 01f38ea5 (the last code commit of the night): the whole universe on the Mac again, 170 files clean,
   4921 tests, 0 failed (it covers the one-pass macOS form, which every Mac program goes through); the incremental
   gate on Linux and on the Mac; the self-tests on Linux; C:\Lume installed at 1ac4c21d. The Acer never answered: NO

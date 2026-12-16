@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constructors link ([C0001] on `__c_Nil_0`). `--timings` shows its phases. Measured on that program, nothing
   changed since the last build: 68 s against 56 s for a plain build; the assembler, which assembles the whole
   program either way, is half of both.
+  Later the same night: 42 s against 43 s (the plain build gained too: 56 s -> 43 s). On Windows a new compiler
+  reused the fragments an older one had cached (the cache key hashed a path without `.exe`): fixed.
 - **`lume build --incremental` was broken in three ways.** On Windows the program it built died at start (the link
   step never got the Win64 target: the executable had no system layer). A module that imports another module
   failed with [P0003] at its `use` line. Two modules with a `priv fn` of one name were one symbol defined twice
