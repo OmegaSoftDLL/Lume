@@ -84,6 +84,13 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - `lsmallnum` takes a literal up to 2^30 - 1 either way (2n and 2n + 1 fit imm32); `ifp_smbin` uses `ldm_lit` (the
   result of `x % 1000000007` is known small in the fast body). tests/runtime/imm_range_ok.src 5/0, in tests_all.
   Mac at 1ad9fce6: universe 173 files clean; sieve 61.6 ms (3.9x clang), checksum 106.5 ms (2.9x), fib 81 ms (2.8x).
+- BRANCH PADDING, OPT-IN (`LUME_BP=on`): lumec writes the label `.Llume_branch_pad` before `__lume_uf_begin`
+  (`lbp_mark`, only with the table on), lasm `bpd_*` turns a jump / call / ret into `IJ(r, b, x)` and pads it off the
+  32-byte boundaries (x = 6 for a compare followed by a jcc). Without the label the bytes are unchanged (bootstrap,
+  lasm_gate). MEASURED ON THE MAC (i7-6820HQ): one loop alone ran 263 .. 360 ms by a shift of 0 .. 31 bytes, but
+  bench_vs showed NO difference with the padding (matmul 11.9 .. 12.5 ms in the four BP x RP settings), and the
+  14.8 ms of matmul with LUME_RP=on did NOT repeat: treat single bench runs there as +- 20 %. Size + 4 %.
+  Mac at 8daffc8c (padding on by default then): universe 175 files clean. In the driver`s cache tag.
 - `lume fix --imports` (request 82 item 4.5): lume_driver `lfx_*` + `ld_fix_entry`, row `fix` of the command table.
   A line is rewritten only when `lfx_islib` (root/compiler/stage1/NAME), not `lfx_found` (the four bases of
   `ld_find_module0`) and NAME is not the stem of any source under the roots (`lg_all`); the file is copied in whole
