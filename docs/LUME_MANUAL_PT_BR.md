@@ -22,6 +22,16 @@ seguranca matematica e controle total da maquina.
                                 cada exemplo executado pela bateria de testes (comece por aqui)
   lume manual --pt visao        Material de visao e pesquisa (os capitulos 1-10 o misturam com a referencia)
 
+## MATURIDADE DE UM COMANDO
+  `lume <comando> --help`, `lume help --json` (campo `maturity`) e `lume manual commands` dizem ate onde
+  cada comando pode ser confiado:
+  stable        a ferramenta do dia a dia, executada pela bateria de testes em Linux, Windows e macOS: build,
+                run, test, check, fmt, prove, certify, verify, verify-binary, cert-attach, exports, explain,
+                manual, help
+  experimental  funciona e tem um teste ou um gate proprio, em menos sistemas ou com uso mais restrito
+  research      demonstracoes e material de pesquisa (os comandos `sentience`, autoevolucao, o agente):
+                nao e para producao
+
 ## CAPITULOS DO MANUAL (10 CAPITULOS)
   1. visao-geral (overview)   Arquitetura (.lume vs .src), Inicio Rapido e Fluxo
   2. sintaxe     (syntax)     Gramatica Completa, fn/type/match/let e Regras do Compilador

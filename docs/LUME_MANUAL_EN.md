@@ -22,6 +22,15 @@ hardware/OS targets without a C toolchain, and inspected interactively.
                                 every example run by the test suite (start here)
   lume manual vision            Vision and research material (chapters 1-10 mix it with the reference)
 
+## MATURITY OF A COMMAND
+  `lume <command> --help`, `lume help --json` (field `maturity`) and `lume manual commands` say how far each
+  command can be trusted:
+  stable        the everyday toolchain, run by the test suite on Linux, Windows and macOS: build, run, test,
+                check, fmt, prove, certify, verify, verify-binary, cert-attach, exports, explain, manual, help
+  experimental  works and has a test or a gate of its own, on fewer systems or with a narrower use
+  research      demonstrations and research material (the `sentience` commands, self-evolution, the agent):
+                not for production
+
 ## MANUAL CHAPTERS (10 CHAPTERS)
   1. overview   (visao-geral)  Architecture (.lume vs .src), Quickstart & Workflow
   2. syntax     (sintaxe)      Complete Grammar, fn/type/match/let & Compiler Rules

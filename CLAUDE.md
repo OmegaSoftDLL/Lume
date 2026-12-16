@@ -84,6 +84,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - `lsmallnum` takes a literal up to 2^30 - 1 either way (2n and 2n + 1 fit imm32); `ifp_smbin` uses `ldm_lit` (the
   result of `x % 1000000007` is known small in the fast body). tests/runtime/imm_range_ok.src 5/0, in tests_all.
   Mac at 1ad9fce6: universe 173 files clean; sieve 61.6 ms (3.9x clang), checksum 106.5 ms (2.9x), fib 81 ms (2.8x).
+- MATURITY LABELS (request 81 / 82 item 5.1, the commands): lume_driver `ld_mt_of(row)` (lists `ld_mt_stable`,
+  `ld_mt_research`; handler `sentience` = research; the rest experimental), shown by `ld_tusage`, `ld_tjson_row`,
+  `ld_tab_reference`. 124 rows: 15 stable, 54 experimental, 55 research. RULE: a command moves to stable only with a
+  test that runs on the three systems. NOT labelled yet: the library modules and builtins (`lume manual ref` has a
+  status per builtin and module already), the skill file. cli-parity was NOT run with the new `--help` line (Acer).
 - LOOP PARAMETERS IN REGISTERS (request 82 item 2.2, first step): 05_codegen `lrp_*`, called by `ifp_fn2`. A text
   pass over the specialized body of a function with a jump back to its start: up to five parameter slots (the most
   loaded) are mirrored in %rbx / %r12 .. %r15; `movq -K(%rbp), %R` becomes a register move, `movq %R, -K(%rbp)` keeps
