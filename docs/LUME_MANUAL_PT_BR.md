@@ -1133,6 +1133,12 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     status, cached, detail). Os diagnosticos sao os do proprio compilador (o parser e as checagens reais);
     `fix` e a correcao concreta da mensagem.
   lume check --lex <arquivo>...          Checagem lexica apenas (textos, escapes, comentarios), ARQ:LINHA:COL
+  lume fix --imports [--check] [<arquivo|pasta>...]  Escreve `use NOME` como `use std/NOME` onde NOME so pode ser
+                                         a biblioteca padrao: a biblioteca tem o modulo, a busca a partir da pasta
+                                         do arquivo nao acha modulo NOME no projeto e nenhum fonte das pastas dadas
+                                         (a atual por padrao) se chama NOME. `use std/NOME` vai direto a
+                                         biblioteca. Um nome que o projeto tambem tem e mantido e listado.
+                                         `--check` nao grava nada e termina com status 1 se algum fonte mudaria.
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
   lume manual ai [<modulo>]              A folha para um modelo: todo builtin (chamada, o que responde) e uma linha
@@ -1567,128 +1573,129 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
 `[--x <value>]` recebe um valor (`--x v` ou `--x=v`). `lume <comando> --help` imprime a linha do comando e
 `lume help --json` imprime a tabela completa em JSON.
 
-  lume --version|version
-  lume --help|-h|help [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)
-  lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)
-  lume describe|--describe [--json]
-  lume targets|--targets [--json]
-  lume exports <source.src>
-  lume explain <name>
-  lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)
-  lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]
-  lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]
-  lume test [--json] [--timings] [--changed] [--watch] [--filter <value>] [--jobs <value>] <source.src>...
-  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>
-  lume compile [--json] [--run] <source.src>
-  lume fmt [--check] [--stdout] <source.src>...
-  lume doc [--json] <source.src>
-  lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]
-  lume prove [--json] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]
-  lume certify [--json] [--watch] <source.src>
-  lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--watch] <source.src>...
-  lume verify-cert [--json] [--check-source] [source.src] <certificate.json>
-  lume verify-binary [--rebuild] [--rebuild] <binary>
-  lume run-verified <binary> [args]
-  lume verify-tree <dir>
-  lume cert-attach [--thin] <binary> <source.src>
-  lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]
-  lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [dir]
+  lume --version|version    [stable]
+  lume --help|-h|help [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
+  lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
+  lume describe|--describe [--json]    [experimental]
+  lume targets|--targets [--json]    [experimental]
+  lume exports <source.src>    [stable]
+  lume explain <name>    [stable]
+  lume fix [--imports] [--check] [file|dir]...    [experimental]
+  lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
+  lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
+  lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]    [stable]
+  lume test [--json] [--timings] [--changed] [--watch] [--filter <value>] [--jobs <value>] <source.src>...    [stable]
+  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
+  lume compile [--json] [--run] <source.src>    [experimental]
+  lume fmt [--check] [--stdout] <source.src>...    [stable]
+  lume doc [--json] <source.src>    [experimental]
+  lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]    [experimental]
+  lume prove [--json] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
+  lume certify [--json] [--watch] <source.src>    [stable]
+  lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--watch] <source.src>...    [stable]
+  lume verify-cert [--json] [--check-source] [source.src] <certificate.json>    [experimental]
+  lume verify-binary [--rebuild] [--rebuild] <binary>    [stable]
+  lume run-verified <binary> [args]    [experimental]
+  lume verify-tree <dir>    [experimental]
+  lume cert-attach [--thin] <binary> <source.src>    [stable]
+  lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]    [experimental]
+  lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [dir]    [experimental]
   lume pkg <audit> (served by the POSIX shim, scripts/lume_legacy.sh)
-  lume registry <publish|resolve|discover> [--json] [--store <value>] [--target <value>] [--adapter <value>] [--source <value>] [--proof <value>] [--tests <value>] [--cid <value>] [--capability <value>] [--contract-signature <value>]
-  lume agent <check|compile|fill|prove|ast|expand|symbols|eval|witness|repair|impact|hashes|grammar|project|bind|skeleton|cegis|synthesize|trace|heal|morph|kernel|c-export|replay|lineage|patch|patch-fn|diff-semver|equiv|check-rot> [--json] <source.src> [arguments] (the name of any `sentience` command is accepted in place of the subcommand)
-  lume adapt <c|c-raw|cpp|rust|python|js|javascript|ts|typescript|node|go|java|csharp|cs|dotnet|sql|openapi|swagger|polyglot|all> [--json] [--preprocess] [--door] [-o <value>] [--output <value>] [file]
-  lume lsp [--stdio] [--json] [source.src]
-  lume dap [--stdio] [--json] [source.src]
-  lume repl [--json] [--kernel] [source.src]
-  lume mcp [--json] <source.src>
-  lume intent <build|run|verify|status|clean> [--json] [--cache <value>] [-o <value>] [--output <value>] <file.intent>
-  lume mesh [--json] <request.mesh>
-  lume economy [--output <value>] [--artifacts <value>] [--self-test]
-  lume evolve <list|goals|budgets|propose|apply|grow|verify|status|check|approve> [--json] [--domain <value>] [--by <value>] [--sig <value>] [--target <value>] [--root <value>] [goal-or-proposal]
-  lume self <status|verify|update|prove|prove-all> [--json] [--prefix <value>] [--from <value>]
-  lume self-prove|prove-all|verify-all [--json]
-  lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]
-  lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]
-  lume pack|unpack [-o <value>] <in>
-  lume package <apk|ipa|iso|uefi> [-o <value>] <source.src>
-  lume mir <target> <source.src>
-  lume genesis <app-name> [domain]
-  lume neural-kernel [--json] <source.src>
-  lume symbolize <file.lsym> <query>
-  lume patch-fn <source.src> <fn-name> <patch.src>
-  lume trace <source.src>
-  lume diff-semver <old.src> <new.src>
-  lume heal <source.src>
-  lume equiv <spec.src> <fast.src>
-  lume morph [--json] [-o <value>] [--output <value>] <legacy-file> [-o <out.src>]
-  lume tv|translation-validate [--fn <value>] [--exec] [--json] <source.src>
-  lume mcdc [--fn <value>] [--budget <value>] [--exec] [--json] <source.src>
-  lume bundle <source.src>
-  lume safety-envelope|lockstep [--fn <value>] [--args <value>] [--budget <value>] [--timeout-ms <value>] [--ltv <value>] [--ltv-timeout-ms <value>] [--log <value>] [--work <value>] [--inject <value>] [--reset] [--gate] [--split <value>] [--split-run] [--manifest <value>] [--seq <value>] [--cmd-a <value>] [--cmd-b <value>] [--cmd-c <value>] [--frame-timeout-ms <value>] [--split-verify <value>] [kernel.src]
-  lume stack [--fn <value>] [--asm <value>] [--critical] [--json] [source.src]
-  lume smt-check [--dir <value>] [--raw] [--budget <value>] [--verbose] [--json] [certificate.smt2]...
-  lume tv-rt [--asm <value>] [--canon] [--json] [source.src]
-  lume x509 <verify|show> [--chain <value>] [--anchor <value>] [--now <value>] [--json] [certificate]
-  lume entropy [--bytes <value>] [--source <value>] [--json]
-  lume tv-gate [--stride <value>]
-  lume soak|soak-battle|battle [--rounds <value>] [--procs <value>] [--seed <value>]
-  lume prover-fuzz [--n <value>] [--seed <value>]
-  lume qualify|qualification [--quick] [--sign-key <value>] [--verify]
-  lume realtime-gate
-  lume concurrency-gate
-  lume crypto-gate
-  lume multi-arch-gate
-  lume safetensors-gate
-  lume dwarf-cache-gate
-  lume cert-source-gate
-  lume tv-rt-gate [--stride <value>]
-  lume smt-cert-gate [--require-z3] [--solver <value>] [--chameleon] [--sites <value>] [--corpus <value>]
-  lume lcaas-scale-gate [--full] [--modes <value>] [--fams <value>] [--reps <value>] [--timeout <value>] [--lcaas <value>]
-  lume cli-parity
-  lume synergy-gate
-  lume bootstrap|zero-c|amalgamate|seed|clean
-  lume qwenputer|lumeputer|lumepu|weight-vm|in-weights-npu [exec|run] [--json] [--fn <value>] [--args <value>] [--budget <value>] [kernel.src] (values: sync|status)
-  lume ui-layout|@ui-layout [--json] [file] (values: sync|status)
-  lume unified-field|ufe|singularity|ote|transition-engine|net-sentinel|iec62443|conduite|omega-mesh|subsea [--json] [target] (values: sync|status)
-  lume consult [--json] [file] (values: sync|status)
-  lume laws|constitution|sanctuary [--json] [file] (values: sync|status)
-  lume replicate|swarm-evolve [--json] [file] (values: sync|status)
-  lume bios-core|firmware|kernel-core [--json] [file] (values: sync|status)
-  lume daemon-triad [--json] [file] (values: sync|status)
-  lume hot-evolve [--json] [file] (values: sync|status)
-  lume live-cockpit [--json] [file] (values: sync|status)
-  lume self-build [--json] [file] (values: sync|status)
-  lume reverse-engineer|reveng|decompile|reversa [--json] [target] (values: sync|status)
-  lume pingora|proxy|cdn|load-balancer [--json] [target] (values: sync|status)
-  lume egm|elephant-goldfish|goldfish-review|drift-report|heilmeier [--json] [target] (values: sync|status)
-  lume ncm|next-concept|ncm-quantize|ncm-generate|ncm-solve [--json] [target] (values: sync|status)
-  lume opentpu|tpu|otpu-asm|k-smooth|stream-se|tpu-scoreboard [--json] [target] (values: sync|status)
-  lume continuum|nexus|billion-context|acp|ecc-shield|agentshield|bend-laws|ai-memory|notebook|podcast|doory|canvas-crdt [--json] [target] (values: sync|status)
-  lume quantum-nexus|quantum-zx|quantum-stabilizer|quantum-qec|quantum-vqe|quantum-uncompute|silq|quizx|stim [--json] [target] (values: sync|status)
-  lume chameleon|camaleao|polyglot|ffi-bridge [--json] [target] (values: sync|status)
-  lume interface|portal|chat [--json] [text] (values: sync|status)
-  lume crypto-engine|cripto|blockchain [--json] [file] (values: sync|status)
-  lume sensory-cortex|peripherals [--json] [file] (values: sync|status)
-  lume file-indexer|pc-master|omni-reader [--json] [path] (values: sync|status)
-  lume wireshark|packet-dissect|switch-fabric|scada-ics|modbus|dnp3|iec104|iec61850 [--json] [file] (values: sync|status)
-  lume gfx|render-3d|scada-hmi|ied-protection [--json] [file] (values: sync|status)
-  lume memory [--json] [file] (values: sync|status)
-  lume recall [--json] [file-or-query] (values: sync|status)
-  lume synapse|orchestrate [--json] [source.src] (values: sync|status)
-  lume os-control|optimize|doctor|net-omni|network [--json] [file] (values: sync|status)
-  lume web-research|internet|search [--json] [query-or-url] (values: sync|status)
-  lume hive|central-core|ventral-core [--json] [file] (values: sync|status)
-  lume saturate-contracts [--json] [file] (values: sync|status)
-  lume fuse-mir-neural [--json] [file] (values: sync|status)
-  lume triad-orchestrate [--json] [file] (values: sync|status)
-  lume evolve-all [--json] [file] (values: sync|status)
-  lume multimodal|talk|voice|listen|vision [--json] [file] (values: sync|status)
-  lume awaken [--json] <source.src>
-  lume morph-ast [--json] <source.src>
-  lume quantum [--json] <source.src>
-  lume bio-dna [--json] <source.src>
-  lume cosmic-tmr [--json] <source.src>
-  lume hologram [--json] <source.src>
-  lume chronos [--json] <source.src>
-  lume omega-net [--json] <source.src>
-  lume llm-forge [--json] <source.src>
+  lume registry <publish|resolve|discover> [--json] [--store <value>] [--target <value>] [--adapter <value>] [--source <value>] [--proof <value>] [--tests <value>] [--cid <value>] [--capability <value>] [--contract-signature <value>]    [experimental]
+  lume agent <check|compile|fill|prove|ast|expand|symbols|eval|witness|repair|impact|hashes|grammar|project|bind|skeleton|cegis|synthesize|trace|heal|morph|kernel|c-export|replay|lineage|patch|patch-fn|diff-semver|equiv|check-rot> [--json] <source.src> [arguments] (the name of any `sentience` command is accepted in place of the subcommand)    [research]
+  lume adapt <c|c-raw|cpp|rust|python|js|javascript|ts|typescript|node|go|java|csharp|cs|dotnet|sql|openapi|swagger|polyglot|all> [--json] [--preprocess] [--door] [-o <value>] [--output <value>] [file]    [experimental]
+  lume lsp [--stdio] [--json] [source.src]    [experimental]
+  lume dap [--stdio] [--json] [source.src]    [experimental]
+  lume repl [--json] [--kernel] [source.src]    [experimental]
+  lume mcp [--json] <source.src>    [experimental]
+  lume intent <build|run|verify|status|clean> [--json] [--cache <value>] [-o <value>] [--output <value>] <file.intent>    [research]
+  lume mesh [--json] <request.mesh>    [research]
+  lume economy [--output <value>] [--artifacts <value>] [--self-test]    [research]
+  lume evolve <list|goals|budgets|propose|apply|grow|verify|status|check|approve> [--json] [--domain <value>] [--by <value>] [--sig <value>] [--target <value>] [--root <value>] [goal-or-proposal]    [research]
+  lume self <status|verify|update|prove|prove-all> [--json] [--prefix <value>] [--from <value>]    [research]
+  lume self-prove|prove-all|verify-all [--json]    [research]
+  lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [experimental]
+  lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [experimental]
+  lume pack|unpack [-o <value>] <in>    [experimental]
+  lume package <apk|ipa|iso|uefi> [-o <value>] <source.src>    [experimental]
+  lume mir <target> <source.src>    [experimental]
+  lume genesis <app-name> [domain]    [research]
+  lume neural-kernel [--json] <source.src>    [research]
+  lume symbolize <file.lsym> <query>    [experimental]
+  lume patch-fn <source.src> <fn-name> <patch.src>    [experimental]
+  lume trace <source.src>    [experimental]
+  lume diff-semver <old.src> <new.src>    [experimental]
+  lume heal <source.src>    [research]
+  lume equiv <spec.src> <fast.src>    [experimental]
+  lume morph [--json] [-o <value>] [--output <value>] <legacy-file> [-o <out.src>]    [experimental]
+  lume tv|translation-validate [--fn <value>] [--exec] [--json] <source.src>    [experimental]
+  lume mcdc [--fn <value>] [--budget <value>] [--exec] [--json] <source.src>    [experimental]
+  lume bundle <source.src>    [experimental]
+  lume safety-envelope|lockstep [--fn <value>] [--args <value>] [--budget <value>] [--timeout-ms <value>] [--ltv <value>] [--ltv-timeout-ms <value>] [--log <value>] [--work <value>] [--inject <value>] [--reset] [--gate] [--split <value>] [--split-run] [--manifest <value>] [--seq <value>] [--cmd-a <value>] [--cmd-b <value>] [--cmd-c <value>] [--frame-timeout-ms <value>] [--split-verify <value>] [kernel.src]    [experimental]
+  lume stack [--fn <value>] [--asm <value>] [--critical] [--json] [source.src]    [experimental]
+  lume smt-check [--dir <value>] [--raw] [--budget <value>] [--verbose] [--json] [certificate.smt2]...    [experimental]
+  lume tv-rt [--asm <value>] [--canon] [--json] [source.src]    [experimental]
+  lume x509 <verify|show> [--chain <value>] [--anchor <value>] [--now <value>] [--json] [certificate]    [experimental]
+  lume entropy [--bytes <value>] [--source <value>] [--json]    [experimental]
+  lume tv-gate [--stride <value>]    [experimental]
+  lume soak|soak-battle|battle [--rounds <value>] [--procs <value>] [--seed <value>]    [experimental]
+  lume prover-fuzz [--n <value>] [--seed <value>]    [experimental]
+  lume qualify|qualification [--quick] [--sign-key <value>] [--verify]    [experimental]
+  lume realtime-gate    [experimental]
+  lume concurrency-gate    [experimental]
+  lume crypto-gate    [experimental]
+  lume multi-arch-gate    [experimental]
+  lume safetensors-gate    [experimental]
+  lume dwarf-cache-gate    [experimental]
+  lume cert-source-gate    [experimental]
+  lume tv-rt-gate [--stride <value>]    [experimental]
+  lume smt-cert-gate [--require-z3] [--solver <value>] [--chameleon] [--sites <value>] [--corpus <value>]    [experimental]
+  lume lcaas-scale-gate [--full] [--modes <value>] [--fams <value>] [--reps <value>] [--timeout <value>] [--lcaas <value>]    [experimental]
+  lume cli-parity    [experimental]
+  lume synergy-gate    [experimental]
+  lume bootstrap|zero-c|amalgamate|seed|clean    [experimental]
+  lume qwenputer|lumeputer|lumepu|weight-vm|in-weights-npu [exec|run] [--json] [--fn <value>] [--args <value>] [--budget <value>] [kernel.src] (values: sync|status)    [research]
+  lume ui-layout|@ui-layout [--json] [file] (values: sync|status)    [research]
+  lume unified-field|ufe|singularity|ote|transition-engine|net-sentinel|iec62443|conduite|omega-mesh|subsea [--json] [target] (values: sync|status)    [research]
+  lume consult [--json] [file] (values: sync|status)    [research]
+  lume laws|constitution|sanctuary [--json] [file] (values: sync|status)    [research]
+  lume replicate|swarm-evolve [--json] [file] (values: sync|status)    [research]
+  lume bios-core|firmware|kernel-core [--json] [file] (values: sync|status)    [research]
+  lume daemon-triad [--json] [file] (values: sync|status)    [research]
+  lume hot-evolve [--json] [file] (values: sync|status)    [research]
+  lume live-cockpit [--json] [file] (values: sync|status)    [research]
+  lume self-build [--json] [file] (values: sync|status)    [research]
+  lume reverse-engineer|reveng|decompile|reversa [--json] [target] (values: sync|status)    [research]
+  lume pingora|proxy|cdn|load-balancer [--json] [target] (values: sync|status)    [research]
+  lume egm|elephant-goldfish|goldfish-review|drift-report|heilmeier [--json] [target] (values: sync|status)    [research]
+  lume ncm|next-concept|ncm-quantize|ncm-generate|ncm-solve [--json] [target] (values: sync|status)    [research]
+  lume opentpu|tpu|otpu-asm|k-smooth|stream-se|tpu-scoreboard [--json] [target] (values: sync|status)    [research]
+  lume continuum|nexus|billion-context|acp|ecc-shield|agentshield|bend-laws|ai-memory|notebook|podcast|doory|canvas-crdt [--json] [target] (values: sync|status)    [research]
+  lume quantum-nexus|quantum-zx|quantum-stabilizer|quantum-qec|quantum-vqe|quantum-uncompute|silq|quizx|stim [--json] [target] (values: sync|status)    [research]
+  lume chameleon|camaleao|polyglot|ffi-bridge [--json] [target] (values: sync|status)    [research]
+  lume interface|portal|chat [--json] [text] (values: sync|status)    [research]
+  lume crypto-engine|cripto|blockchain [--json] [file] (values: sync|status)    [research]
+  lume sensory-cortex|peripherals [--json] [file] (values: sync|status)    [research]
+  lume file-indexer|pc-master|omni-reader [--json] [path] (values: sync|status)    [research]
+  lume wireshark|packet-dissect|switch-fabric|scada-ics|modbus|dnp3|iec104|iec61850 [--json] [file] (values: sync|status)    [research]
+  lume gfx|render-3d|scada-hmi|ied-protection [--json] [file] (values: sync|status)    [research]
+  lume memory [--json] [file] (values: sync|status)    [research]
+  lume recall [--json] [file-or-query] (values: sync|status)    [research]
+  lume synapse|orchestrate [--json] [source.src] (values: sync|status)    [research]
+  lume os-control|optimize|doctor|net-omni|network [--json] [file] (values: sync|status)    [research]
+  lume web-research|internet|search [--json] [query-or-url] (values: sync|status)    [research]
+  lume hive|central-core|ventral-core [--json] [file] (values: sync|status)    [research]
+  lume saturate-contracts [--json] [file] (values: sync|status)    [research]
+  lume fuse-mir-neural [--json] [file] (values: sync|status)    [research]
+  lume triad-orchestrate [--json] [file] (values: sync|status)    [research]
+  lume evolve-all [--json] [file] (values: sync|status)    [research]
+  lume multimodal|talk|voice|listen|vision [--json] [file] (values: sync|status)    [research]
+  lume awaken [--json] <source.src>    [research]
+  lume morph-ast [--json] <source.src>    [research]
+  lume quantum [--json] <source.src>    [research]
+  lume bio-dna [--json] <source.src>    [research]
+  lume cosmic-tmr [--json] <source.src>    [research]
+  lume hologram [--json] <source.src>    [research]
+  lume chronos [--json] <source.src>    [research]
+  lume omega-net [--json] <source.src>    [research]
+  lume llm-forge [--json] <source.src>    [research]

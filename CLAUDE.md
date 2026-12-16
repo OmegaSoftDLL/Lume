@@ -84,6 +84,12 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - `lsmallnum` takes a literal up to 2^30 - 1 either way (2n and 2n + 1 fit imm32); `ifp_smbin` uses `ldm_lit` (the
   result of `x % 1000000007` is known small in the fast body). tests/runtime/imm_range_ok.src 5/0, in tests_all.
   Mac at 1ad9fce6: universe 173 files clean; sieve 61.6 ms (3.9x clang), checksum 106.5 ms (2.9x), fib 81 ms (2.8x).
+- `lume fix --imports` (request 82 item 4.5): lume_driver `lfx_*` + `ld_fix_entry`, row `fix` of the command table.
+  A line is rewritten only when `lfx_islib` (root/compiler/stage1/NAME), not `lfx_found` (the four bases of
+  `ld_find_module0`) and NAME is not the stem of any source under the roots (`lg_all`); the file is copied in whole
+  pieces around the inserted `std/`. devloop_selftest case 10 (os_run_capture answers the WAIT STATUS on Linux:
+  compare with `!= 0`, never `== 1`). docs/LUME_MANUAL_*.md ARE `lume manual [--pt] --export`: regenerate them
+  after a change to the command table (the appendix lists every row).
 - MATURITY LABELS (request 81 / 82 item 5.1, the commands): lume_driver `ld_mt_of(row)` (lists `ld_mt_stable`,
   `ld_mt_research`; handler `sentience` = research; the rest experimental), shown by `ld_tusage`, `ld_tjson_row`,
   `ld_tab_reference`. 124 rows: 15 stable, 54 experimental, 55 research. RULE: a command moves to stable only with a
