@@ -1,0 +1,140 @@
+## napi.src -- Lume inside a Node.js process (`use std/napi`): a native addon written in Lume. Node (or Electron, Bun,
+## Deno: whatever implements Node-API) loads a Lume library and calls its functions as JavaScript functions, in the same
+## process: no copy of the program, no pipe, no C++ and no node-gyp.
+##
+##     use std/cabi                      Windows: use std/lchameleon, and chameleon_door() below
+##     use std/napi
+##     pub extern "c" fn area(env: int, info: int) -> int / {ffi, fs, io, sys, time} =
+##         let n = node_open(cabi_door(), env) in
+##         let a = node_args(n, info) in
+##         node_int(n, node_to_int(n, node_arg(a, 0)) * node_to_int(n, node_arg(a, 1)))
+##     pub extern "c" fn napi_register_module_v1(env: int, exports: int) -> int / {ffi, fs, io, sys, time} =
+##         node_export(node_open(cabi_door(), env), exports, ["area"])
+##
+##     lume build shapes.src -o shapes.node.so        (Windows: -o shapes.node.dll)
+##     copy it as shapes.node, then in JavaScript:    const s = require('./shapes.node'); s.area(6, 7)
+##
+##   node_open(door, env) -> n                  the environment of this call; every function below takes it first
+##   node_export(n, exports, names) -> exports  the library's own `pub extern "c"` functions become properties of exports
+##   node_args(n, info) -> [value]              the arguments of the call; node_arg(args, i): undefined (0) past the end
+##   values in:   node_to_int  node_to_double  node_to_str  node_to_bool  node_to_bytes (Buffer or Uint8Array, a copy)
+##                node_len(n, array)  node_item(n, array, i)  node_get(n, object, name)  node_type(n, v) -> "number" ...
+##                node_memory(n, v) -> {addr, len}: the bytes of a Buffer in place, for `use std/cmem`
+##   values out:  node_int (a BigInt past 2^53)  node_double  node_str  node_bool  node_bytes  node_null  node_undefined
+##                node_array(n, values)  node_object(n)  node_set(n, object, name, value) -> object
+##   node_call(n, function, args) -> value      calls a JavaScript function; 0 when it threw (the error goes on to the
+##                                              caller when the Lume function returns)
+##   node_throw(n, message) -> 0                throws an Error; return 0 right after it
+## A value of the wrong type throws a TypeError in JavaScript and the function here answers 0, "" or an empty buffer. A
+## value is valid until the Lume function returns: keep data, not values.
+use winsys
+fn nd_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => nd_rev(t, Cons(h, acc))
+fn nd_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => nd_len(t, n + 1)
+## the process itself as a library: its symbols are Node-API (RTLD_DEFAULT is 0 on Linux, -2 on macOS; on Windows the
+## program that started the process, node.exe)
+fn node_open(door, env) =
+    let h = (if door.os == "windows" then ws_callq("kernel32.dll", "GetModuleHandleW", [0]) else if door.os == "macos" then 0 - 2 else 0) in
+    {ok: door.ok, door: door, host: {ok: 1, h: h, err: ""}, env: env}
+fn nd_api(n, name, sig, args) = let f = (n.door.sym)(n.host, name) in if f == 0 then 0 - 1 else (n.door.call)(f, "wi" + sig, Cons(n.env, args))
+## a function of Node-API whose last parameter receives the value made
+fn nd_make(n, name, sig, args) = let r = buf_new(8) in let s = nd_api(n, name, sig + "i", nd_rev(Cons(buf_addr(r), nd_rev(args, Nil)), Nil)) in if s == 0 then buf_get_u64le(r, 0) else 0
+fn nd_type_error(n, msg) = let b = (n.door.cstr)(msg) in let s = nd_api(n, "napi_throw_type_error", "ii", [0, buf_addr(b)]) in buf_len(b) * 0
+fn node_throw(n, msg) = let b = (n.door.cstr)(msg) in let s = nd_api(n, "napi_throw_error", "ii", [0, buf_addr(b)]) in buf_len(b) * 0
+## --- the library's own functions: Node says which file it loaded (a file: address), the loader gives its handle back
+fn nd_hex(c) = if c >= 97 then c - 87 else if c >= 65 then c - 55 else c - 48
+fn nd_unurl(s, i, acc) = if i >= count(s) then acc else if at(s, i) == "%" and i + 2 < count(s) then nd_unurl(s, i + 3, acc + chr(16 * nd_hex(ord_at(s, i + 1)) + nd_hex(ord_at(s, i + 2)))) else nd_unurl(s, i + 1, acc + at(s, i))
+fn nd_backslash(s, i, acc) = if i >= count(s) then acc else nd_backslash(s, i + 1, acc + (if at(s, i) == "/" then chr(92) else at(s, i)))
+## file:///tmp/a.node -> /tmp/a.node; file:///C:/x/a.node -> C:\x\a.node
+fn nd_path(url, win) = if slice(url, 0, 7) != "file://" then url else let p = nd_unurl(slice(url, 7, count(url)), 0, "") in if win then nd_backslash(slice(p, 1, count(p)), 0, "") else p
+fn nd_self(n) =
+    let r = nd_make(n, "node_api_get_module_file_name", "", Nil) in
+    let p = nd_path((n.door.str_at)(r, 8000), n.door.os == "windows") in
+    let b = (n.door.cstr)(p) in
+    let h = (if p == "" then 0 else if n.door.os == "windows" then nd_module(p) else (n.door.call)((n.door.sym)(n.host, "dlopen"), "iiw", [buf_addr(b), if n.door.os == "macos" then 17 else 5])) in
+    {ok: (if h == 0 or buf_len(b) == 0 then 0 else 1), h: h, err: ""}
+## LoadLibraryW of a file that is already loaded answers the same module: it compares the file, while GetModuleHandleW
+## compares the path as written (Node loads by the \\?\ form)
+fn nd_module(p) = let w = ws_wstr(p) in let h = ws_callq("kernel32.dll", "LoadLibraryW", [buf_addr(w)]) in if buf_len(w) > 0 then h else 0
+fn node_set(n, obj, name, v) = let b = (n.door.cstr)(name) in let s = nd_api(n, "napi_set_named_property", "iii", [obj, buf_addr(b), v]) in if buf_len(b) > 0 then obj else 0
+fn nd_export_one(n, me, exports, name) =
+    let f = (n.door.sym)(me, name) in
+    let b = (n.door.cstr)(name) in
+    let v = (if f == 0 then 0 else nd_make(n, "napi_create_function", "iiii", [buf_addr(b), buf_len(b) - 1, f, 0])) in
+    if v == 0 then nd_type_error(n, "the Lume library does not export " + name) else let z = node_set(n, exports, name, v) in 1
+fn nd_export_all(n, me, exports, names) = match names
+    Nil        => exports
+    Cons(h, t) => if nd_export_one(n, me, exports, h) == 1 then nd_export_all(n, me, exports, t) else exports
+fn node_export(n, exports, names) = let me = nd_self(n) in if me.ok != 1 then let z = node_throw(n, "load a Lume addon with require('./name.node') on Node-API 9 (Node 18.17 or newer): the library learns its own path from it") in exports else nd_export_all(n, me, exports, names)
+## --- the arguments
+fn nd_list(b, i, acc) = if i < 0 then acc else nd_list(b, i - 1, Cons(buf_get_u64le(b, 8 * i), acc))
+fn node_args(n, info) =
+    let c = buf_set_u64le(buf_new(8), 0, 0) in
+    let s = nd_api(n, "napi_get_cb_info", "iiiii", [info, buf_addr(c), 0, 0, 0]) in
+    let k = buf_get_u64le(c, 0) in
+    let v = buf_new(8 * k + 8) in
+    let t = nd_api(n, "napi_get_cb_info", "iiiii", [info, buf_addr(c), buf_addr(v), 0, 0]) in
+    if s != 0 or t != 0 then Nil else nd_list(v, k - 1, Nil)
+fn node_arg(args, i) = match args
+    Nil        => 0
+    Cons(h, t) => if i == 0 then h else node_arg(t, i - 1)
+## --- values in
+fn nd_kind(n, v) = if v == 0 then 0 else let r = buf_new(8) in let s = nd_api(n, "napi_typeof", "ii", [v, buf_addr(r)]) in if s != 0 then 0 else buf_get(r, 0)
+fn nd_pick(xs, i) = match xs
+    Nil        => "undefined"
+    Cons(h, t) => if i == 0 then h else nd_pick(t, i - 1)
+fn node_type(n, v) = nd_pick(["undefined", "null", "boolean", "number", "string", "symbol", "object", "function", "external", "bigint"], nd_kind(n, v))
+fn nd_expected(n, what, v) = nd_type_error(n, "expected " + what + ", got " + node_type(n, v))
+fn node_to_int(n, v) =
+    let k = nd_kind(n, v) in
+    let r = buf_new(8) in
+    let l = buf_new(8) in
+    if k == 3 then
+        (let s = nd_api(n, "napi_get_value_int64", "ii", [v, buf_addr(r)]) in buf_get_u64le(r, 0))
+    else if k == 9 then
+        (let s = nd_api(n, "napi_get_value_bigint_int64", "iii", [v, buf_addr(r), buf_addr(l)]) in if buf_get(l, 0) == 1 then buf_get_u64le(r, 0) else nd_type_error(n, "a BigInt past 64 bits"))
+    else
+        nd_expected(n, "a number", v)
+fn node_to_double(n, v) = if nd_kind(n, v) != 3 then f64(nd_expected(n, "a number", v)) else let r = buf_new(8) in let s = nd_api(n, "napi_get_value_double", "ii", [v, buf_addr(r)]) in f64_from_bits(buf_get_u64le(r, 0))
+fn node_to_bool(n, v) = if nd_kind(n, v) != 2 then nd_expected(n, "a boolean", v) == 1 else let r = buf_new(8) in let s = nd_api(n, "napi_get_value_bool", "ii", [v, buf_addr(r)]) in buf_get(r, 0) == 1
+fn node_to_str(n, v) =
+    if nd_kind(n, v) != 4 then
+        let z = nd_expected(n, "a string", v) in
+        ""
+    else
+        let r = buf_new(8) in
+        let s = nd_api(n, "napi_get_value_string_utf8", "iiii", [v, 0, 0, buf_addr(r)]) in
+        let k = buf_get_u64le(r, 0) in
+        let b = buf_new(k + 1) in
+        let t = nd_api(n, "napi_get_value_string_utf8", "iiii", [v, buf_addr(b), k + 1, buf_addr(r)]) in
+        buf_to_str(b, 0, buf_get_u64le(r, 0))
+fn node_memory(n, v) =
+    let a = buf_new(8) in
+    let l = buf_new(8) in
+    let s = (if nd_kind(n, v) != 6 then 1 else nd_api(n, "napi_get_buffer_info", "iii", [v, buf_addr(a), buf_addr(l)])) in
+    if s != 0 then let z = nd_expected(n, "a Buffer", v) in {addr: 0, len: 0} else {addr: buf_get_u64le(a, 0), len: buf_get_u64le(l, 0)}
+fn node_to_bytes(n, v) = let m = node_memory(n, v) in if m.len == 0 then buf_new(0) else (n.door.bytes_at)(m.addr, m.len)
+fn node_len(n, v) = let r = buf_new(8) in let s = (if nd_kind(n, v) != 6 then 1 else nd_api(n, "napi_get_array_length", "ii", [v, buf_addr(r)])) in if s != 0 then nd_expected(n, "an array", v) else buf_get_u64le(r, 0)
+fn node_item(n, v, i) = nd_make(n, "napi_get_element", "iu", [v, i])
+fn node_get(n, obj, name) = let b = (n.door.cstr)(name) in let r = nd_make(n, "napi_get_named_property", "ii", [obj, buf_addr(b)]) in if buf_len(b) > 0 then r else 0
+## --- values out
+fn node_int(n, v) = if v >= 0 - 9007199254740991 and v <= 9007199254740991 then nd_make(n, "napi_create_int64", "i", [v]) else nd_make(n, "napi_create_bigint_int64", "i", [v])
+fn node_double(n, x) = nd_make(n, "napi_create_double", "d", [f64_bits(x)])
+fn node_str(n, s) = let b = buf_from_str(s + " ") in nd_make(n, "napi_create_string_utf8", "ii", [buf_addr(b), count(s)])
+fn node_bool(n, b) = nd_make(n, "napi_get_boolean", "w", [if b then 1 else 0])
+fn node_null(n) = nd_make(n, "napi_get_null", "", Nil)
+fn node_undefined(n) = nd_make(n, "napi_get_undefined", "", Nil)
+fn node_object(n) = nd_make(n, "napi_create_object", "", Nil)
+fn node_bytes(n, b) = let d = (if buf_len(b) == 0 then buf_new(1) else b) in nd_make(n, "napi_create_buffer_copy", "iii", [buf_len(b), buf_addr(d), 0])
+fn nd_fill(n, a, xs, i) = match xs
+    Nil        => a
+    Cons(h, t) => let s = nd_api(n, "napi_set_element", "iui", [a, i, h]) in nd_fill(n, a, t, i + 1)
+fn node_array(n, xs) = nd_fill(n, nd_make(n, "napi_create_array", "", Nil), xs, 0)
+fn nd_put(b, xs, i) = match xs
+    Nil        => b
+    Cons(h, t) => nd_put(buf_set_u64le(b, 8 * i, h), t, i + 1)
+fn node_call(n, f, args) = if nd_kind(n, f) != 7 then nd_expected(n, "a function", f) else let k = nd_len(args, 0) in let a = nd_put(buf_new(8 * k + 8), args, 0) in nd_make(n, "napi_call_function", "iiii", [node_undefined(n), f, k, buf_addr(a)])
+fn test_module_address_becomes_a_path() = nd_path("file:///tmp/a%20b/x.node", false) == "/tmp/a b/x.node" and nd_path("file:///C:/x/a%C3%A7.node", true) == "C:" + chr(92) + "x" + chr(92) + "aç.node"

@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **.NET inside the process** (`use std/clr`): the CoreCLR of an installed .NET 8 or newer, any public type of the base
+  library or of a .dll, exceptions as text. No SDK, no helper file.
+- **Lume inside Node.js** (`use std/napi`): a native addon written in Lume. Node-API, no C++ and no node-gyp.
+- **A shared library written in Lume may import functions of other libraries on Linux and macOS** (`extern "c" fn`,
+  `## @link`, `use std/cabi`), as on Windows.
 - **Foreign programs with the least permissions** (`use std/confine`, `chameleon_run_confined`,
   `chameleon_call_confined`, `chameleon_session_open_confined` and their `_pinned` forms): no file, environment variable, network or process of yours unless it is granted by
   name, and at the time limit everything the program started is killed. Enforced by the system (Linux: Landlock and
@@ -23,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the last two programs that passed, so that an edit taken back does not make the next check a full one.
 
 ### Fixed
+- Windows: a Lume library loaded by a program took that program's own memory faults for errors and ended it, and a Lume
+  program that hosts Java or .NET ended at a division by zero inside them. The fault handler answers for its own code only.
+- Linux: libraries and dynamically linked programs no longer ask for an executable stack (Node and others refused them).
+- `lume build -o X.dll` on Linux wrote a file Windows could not load.
+- A pinned library opened twice is one library.
+- An error about a function that the program never calls was placed at a comment of another module that mentions it.
+- [A0003] names a C function's result as one of its causes.
 - `lume build --target`: a `print` of a text is refused ([T0900]) on the targets that print integers only (web, wasi,
   riscv64, PTX, SPIR-V, HDL, microcontrollers); it compiled and printed 0.
 - `lume check`: a function whose body goes on in the first column no longer makes every later check a full one, and

@@ -29,7 +29,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 10 | In-process hosts (CPython, JNI, N-API, .NET) | confirm |
+| 10 | In-process hosts (CPython, JNI, N-API, .NET) | done |
 | 11 | `lume bind` from a C header or an export table | done: `lbind.src` 17/0 and the modules of `lume adapt` built and called on the Acer (`adapt_ok.src`) |
 | 12 | The nine ecosystems of manual 6.2.1 | done: nothing invented, each flag is its check |
 | 13 | Virtual game pad (requests 68, 71) | outside: no pad to test; ViGEmBus is the owner's decision |

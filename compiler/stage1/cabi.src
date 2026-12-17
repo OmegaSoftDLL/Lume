@@ -186,14 +186,15 @@ fn cabi_pump(m, fd, total) =
         total
     else
         0 - 1
-fn cabi_private_copy(path) =
+## The copy is named by its hash and closed in a program this one starts (MFD_CLOEXEC 1).
+fn cabi_private_copy(path, sha) =
     let p = cabi_cstr(path) in
     let fd = sys_call(2, buf_addr(p), 0, 0, 0, 0) in
     if fd < 0 or buf_len(p) == 0 then
         0 - 1
     else
-        let nm = cabi_cstr("lume-chameleon") in
-        let m = sys_call(319, buf_addr(nm), 0, 0, 0, 0) in
+        let nm = cabi_cstr("lume-chameleon-" + cabi_copy_name(sha)) in
+        let m = sys_call(319, buf_addr(nm), 1, 0, 0, 0) in
         if m < 0 or buf_len(nm) == 0 then
             let c = sys_call(3, fd, 0, 0, 0, 0) in
             0 - 1
@@ -219,8 +220,8 @@ fn cabi_copy_loop(src, dst, b, total) =
         else
             cabi_copy_loop(src, dst, b, total + n)
 fn cabi_mac_nocopy() = {fd: 0 - 1, dir: "", file: ""}
-fn cabi_mac_copy_to(fd, d) =
-    let f = d + "/lib" in
+fn cabi_mac_copy_to(fd, d, name) =
+    let f = d + "/" + name in
     let t = cabi_cstr(f) in
     let m = sys_call(2, buf_addr(t), 194, 384, 0, 0) in
     if m < 0 or buf_len(t) == 0 then
@@ -233,24 +234,39 @@ fn cabi_mac_copy_to(fd, d) =
             cabi_mac_nocopy()
         else
             {fd: m, dir: d, file: f}
-fn cabi_private_copy_mac(path) =
+## the copy carries its hash as its name (a pin that is no hash at all is refused later: it must not become a path)
+fn cabi_copy_name(sha) = if count(sha) == 64 and cabi_all_hex(sha, 0) then sha else "lib"
+fn cabi_all_hex(s, i) = i >= count(s) or ((ord_at(s, i) >= 48 and ord_at(s, i) <= 57) or (ord_at(s, i) >= 97 and ord_at(s, i) <= 102)) and cabi_all_hex(s, i + 1)
+## a library pinned twice is ONE library, with one state, as on Linux and Windows: dyld would load every new copy as
+## another one (a second hostfxr does not know the .NET the first one started). The name of a loaded copy is
+## /private/tmp/lume-chameleon-PID-TIME/HASH, and RTLD_NOLOAD (16) gives its handle although the file is gone.
+fn cabi_mac_loaded(tail, i) =
+    if i < 0 then
+        ""
+    else
+        let p = cabi_str_at(cabi_call(dlsym(0 - 2, "_dyld_get_image_name"), "iw", [i]), 1024) in
+        let pre = "/private/tmp/lume-chameleon-" + str(os_getpid()) + "-" in
+        if slice(p, 0, count(pre)) == pre and count(p) > count(tail) and slice(p, count(p) - count(tail), count(p)) == tail then p else cabi_mac_loaded(tail, i - 1)
+fn cabi_mac_load(k, tail, path) = let p = cabi_mac_loaded(tail, cabi_call(dlsym(0 - 2, "_dyld_image_count"), "w", Nil) - 1) in if p != "" then cabi_load(p, 18, path) else cabi_load(cabi_fd_path(k.fd), 2, path)
+fn cabi_private_copy_mac(path, sha) =
     let p = cabi_cstr(path) in
     let fd = sys_call(2, buf_addr(p), 0, 0, 0, 0) in
     if fd < 0 or buf_len(p) == 0 then
         cabi_mac_nocopy()
     else
         let d = "/tmp/lume-chameleon-" + str(os_getpid()) + "-" + str(os_monotonic_ns()) in
-        let k = if fs_mkdir_private(d) != 1 then cabi_mac_nocopy() else cabi_mac_copy_to(fd, d) in
+        let k = if fs_mkdir_private(d) != 1 then cabi_mac_nocopy() else cabi_mac_copy_to(fd, d, cabi_copy_name(sha)) in
         let c = sys_call(3, fd, 0, 0, 0, 0) in
         k
 fn cabi_mac_copy_done(k) = if k.fd < 0 then 0 else fs_remove(k.file) + fs_rmdir(k.dir) + sys_call(3, k.fd, 0, 0, 0, 0)
 fn cabi_open_pinned_mac(path, sha256_hex) =
-    let k = cabi_private_copy_mac(path) in
+    let want = cabi_hex_low(sha256_hex, 0, "") in
+    let k = cabi_private_copy_mac(path, want) in
     if k.fd < 0 then
         cabi_fail("refused: " + path + " cannot be read")
     else
         let got = fs_sha256_file(cabi_fd_path(k.fd)) in
-        let lib = if got != cabi_hex_low(sha256_hex, 0, "") then cabi_fail("refused: " + path + " has SHA-256 " + got + ", not the pinned one") else cabi_load(cabi_fd_path(k.fd), 2, path) in
+        let lib = if got != want then cabi_fail("refused: " + path + " has SHA-256 " + got + ", not the pinned one") else cabi_mac_load(k, "/" + want, path) in
         let c = cabi_mac_copy_done(k) in
         lib
 ## the path of an open descriptor; on macOS /dev/fd/N shares the file position, so it is set back to the start
@@ -260,6 +276,26 @@ fn cabi_fd_path(m) =
         "/dev/fd/" + str(m)
     else
         "/proc/self/fd/" + str(m)
+## Linux: a pinned library opened again is the same library. The memory file of a loaded copy stays open under its name
+## (/proc/self/fd/N is also the name the loader knows it by), so the copy just made is dropped for it: without a SONAME
+## the loader would take the second copy for another library. RTLD_NOLOAD is 4 here.
+fn cabi_linux_link(fd) = let p = cabi_cstr("/proc/self/fd/" + fd) in let b = buf_new(300) in let n = sys_call(89, buf_addr(p), buf_addr(b), 299, 0, 0) in if n <= 0 or buf_len(p) == 0 then "" else buf_to_str(b, 0, n)
+fn cabi_linux_fds(s, start, i, want, m) =
+    if i >= count(s) and start >= i then
+        0
+    else if i >= count(s) or at(s, i) == chr(10) then
+        (let fd = slice(s, start, i) in
+        let h = (if fd == "" or fd == str(m) or cabi_linux_link(fd) != want then 0 else dlopen("/proc/self/fd/" + fd, 6)) in
+        if h != 0 then h else cabi_linux_fds(s, i + 1, i + 1, want, m))
+    else
+        cabi_linux_fds(s, start, i + 1, want, m)
+fn cabi_linux_load(m, sha, path) =
+    let h = cabi_linux_fds(fs_read_dir("/proc/self/fd"), 0, 0, "/memfd:lume-chameleon-" + cabi_copy_name(sha) + " (deleted)", m) in
+    if h == 0 then
+        cabi_load(cabi_fd_path(m), 2, path)
+    else
+        let c = sys_call(3, m, 0, 0, 0, 0) in
+        {ok: 1, h: h, err: ""}
 fn cabi_open_pinned(path, sha256_hex) =
     if count(sha256_hex) != 64 then
         cabi_fail("refused: the pin must be the 64 hexadecimal digits of the file's SHA-256")
@@ -268,19 +304,18 @@ fn cabi_open_pinned(path, sha256_hex) =
     else if fs_path_exists(path) == 0 then
         cabi_fail("not found: " + path)
     else
-        let m = if cabi_mac() then 0 - 2 else cabi_private_copy(path) in
+        let m = if cabi_mac() then 0 - 2 else cabi_private_copy(path, cabi_hex_low(sha256_hex, 0, "")) in
         if m == 0 - 2 then
             cabi_open_pinned_mac(path, sha256_hex)
         else if m < 0 then
             cabi_fail("refused: " + path + " cannot be read")
         else
             let got = fs_sha256_file(cabi_fd_path(m)) in
-            let mp = cabi_fd_path(m) in
             if got != cabi_hex_low(sha256_hex, 0, "") then
                 let c = sys_call(3, m, 0, 0, 0, 0) in
                 cabi_fail("refused: " + path + " has SHA-256 " + got + ", not the pinned one")
             else
-                cabi_load(mp, 2, path)
+                cabi_linux_load(m, got, path)
 ## --- a pinned library with dependencies of its own ----------------------------------------------------------------
 ## A library outside the system often needs its neighbours (libpq needs the libssl and libcrypto beside it). Each one
 ## enters under its own pin. Linux: they are loaded one by one, dependencies first; the loader satisfies a later
@@ -339,14 +374,21 @@ fn cabi_set_put(dir, pins, acc) = match pins
 fn cabi_set_clean(items) = match items
     Nil        => 0
     Cons(k, t) => let c = fs_remove(k.file) + sys_call(3, k.fd, 0, 0, 0, 0) in cabi_set_clean(t)
-fn cabi_set_load(items, shown) = match items
+fn cabi_set_load(items, key, shown) = match items
     Nil        => cabi_fail("no library named")
-    Cons(k, t) => cabi_load(cabi_fd_path(k.fd), 2, shown)
+    Cons(k, t) => if key == "" then cabi_load(cabi_fd_path(k.fd), 2, shown) else cabi_mac_load(k, "-" + key + "/lib/" + cabi_base(k.file, count(k.file) - 1), shown)
+## the same set opened again is the same library: its folder is named by the pins ("" when the name would be too long:
+## such a set is loaded anew each time)
+fn cabi_set_key(pins, acc) = match pins
+    Nil        => if count(acc) > 180 then "" else acc
+    Cons(p, t) => cabi_set_key(t, acc + (if t == Nil then cabi_hex_low(p.sha, 0, "") else slice(cabi_hex_low(p.sha, 0, ""), 0, 16)))
 fn cabi_set_last(pins, last) = match pins
     Nil        => last
     Cons(p, t) => cabi_set_last(t, p.path)
 fn cabi_set_mac(pins) =
-    let d = "/tmp/lume-chameleon-" + str(os_getpid()) + "-" + str(os_monotonic_ns()) in
+    let k0 = cabi_set_key(pins, "") in
+    let key = (if cabi_all_hex(k0, 0) then k0 else "") in
+    let d = "/tmp/lume-chameleon-" + str(os_getpid()) + "-" + str(os_monotonic_ns()) + "-" + key in
     let dl = d + "/lib" in
     if fs_mkdir_private(d) != 1 then
         cabi_fail("refused: no private folder for the pinned copies")
@@ -355,7 +397,7 @@ fn cabi_set_mac(pins) =
         cabi_fail("refused: no private folder for the pinned copies")
     else
         let s = cabi_set_put(dl, pins, Nil) in
-        let lib = if s.err != "" then cabi_fail(s.err) else cabi_set_load(s.items, cabi_set_last(pins, "")) in
+        let lib = if s.err != "" then cabi_fail(s.err) else cabi_set_load(s.items, key, cabi_set_last(pins, "")) in
         let c = cabi_set_clean(s.items) + fs_rmdir(dl) + fs_rmdir(d) in
         lib
 fn cabi_open_pinned_set(pins) =
@@ -667,10 +709,13 @@ fn cabi_t_pinned_mac() =
         let plain = cabi_open(p) in
         let ok = cabi_open_pinned(p, good) in
         let bad = cabi_open_pinned(p, "0000000000000000000000000000000000000000000000000000000000000000") in
+        let again = cabi_open_pinned(p, good) in
+        let set1 = cabi_open_pinned_set([cabi_pin(p, good)]) in
+        let set2 = cabi_open_pinned_set([cabi_pin(p, good)]) in
         let ap = fs_append_sync(p, "x") in
         let changed = cabi_open_pinned(p, good) in
         let rm = fs_remove(p) in
-        plain.ok == 0 and ok.ok == 1 and bad.ok == 0 and changed.ok == 0 and (cabi_open_pinned("libz.1.dylib", good)).ok == 0 and (cabi_open_pinned(p, "abc")).ok == 0
+        plain.ok == 0 and ok.ok == 1 and again.h == ok.h and set1.ok == 1 and set2.h == set1.h and bad.ok == 0 and changed.ok == 0 and (cabi_open_pinned("libz.1.dylib", good)).ok == 0 and (cabi_open_pinned(p, "abc")).ok == 0
 fn test_pinned() =
     if cabi_mac() then
         cabi_t_pinned_mac()
@@ -685,11 +730,12 @@ fn test_pinned() =
             let ok = cabi_open_pinned(p, good) in
             let dz = cabi_cstr("123456789") in
             let crc = cabi_call(cabi_sym(ok, "crc32"), "iiiu", [0, buf_addr(dz), 9]) in
+            let again = cabi_open_pinned(p, good) in
             let bad = cabi_open_pinned(p, "0000000000000000000000000000000000000000000000000000000000000000") in
             let ap = fs_append_sync(p, "x") in
             let changed = cabi_open_pinned(p, good) in
             let rm = fs_remove(p) in
-            plain.ok == 0 and ok.ok == 1 and crc == 3421780262 and bad.ok == 0 and changed.ok == 0 and (cabi_open_pinned("libz.so.1", good)).ok == 0 and (cabi_open_pinned(p, "abc")).ok == 0
+            plain.ok == 0 and ok.ok == 1 and again.h == ok.h and crc == 3421780262 and bad.ok == 0 and changed.ok == 0 and (cabi_open_pinned("libz.so.1", good)).ok == 0 and (cabi_open_pinned(p, "abc")).ok == 0
 ## a library with a neighbour it needs, both outside the system: copies of the system's libssl and libcrypto. Only
 ## the pinned copies are loaded -- no file named libcrypto is mapped (the copies are anonymous memory files)
 fn cabi_t_zero() = "0000000000000000000000000000000000000000000000000000000000000000"

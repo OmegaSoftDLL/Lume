@@ -29,6 +29,15 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- IN-PROCESS HOSTS (request 10, 2026-12-17): `clr.src` (.NET 8+ through hostfxr; the bridge assembly is PE/CLI bytes made
+  in Lume) and `napi.src` (a Node addon written in Lume; loaded with `require`, never process.dlopen with a bare object).
+  Tests: clr_ok (LUME_TEST_DOTNET = the root of a user-installed .NET), clr_win_ok, napi_ok (LUME_TEST_NAPI, LUME_TEST_RT_node).
+  lasm writes shared libraries WITH imports on ELF and Mach-O (`asmso`, `asmmacho_so`: stubs after the code, GLOB_DAT /
+  bind opcodes); PT_GNU_STACK in every dynamic ELF (headers are 288 / 232 bytes now: `cbias` must follow).
+- WINDOWS FAULT HANDLER (`__win_veh`): it answers only for faults of its own image (`.Lws_base`). Before, a Lume DLL loaded by
+  a Lume program took the program's lazy-memory faults for errors, and a division by zero inside the JVM or .NET ended
+  the process. `-o X.dll` works from Linux too. sync_win64_layer moves rt_win64_layer to the end of
+  runtime_core.lume: put the two lines back in their place (`%TEMP%\e2\splice.pl`) to keep the diff small.
 - VALIDATION OF 1f294c2e (2026-12-16 night): Acer 439 passed, 0 failed, every chameleon extra with exit status 0.
 - VALIDATION OF 0e7609ff (2026-12-16 evening): Acer 439 passed, 0 failed, and every chameleon extra clean; Mac 175 files,
   5039 tests, 0 failed. C:\Lume is at it; C:\Lume\previous holds db16c1c2 (runnable; `<prefix>/DELIVERY.txt` names the
