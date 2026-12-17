@@ -75,7 +75,8 @@ The middlewares of these routes run before the body is read: a client that may n
 
 SIGTERM (what Docker, Kubernetes and systemd send) and Ctrl-C ask the server to stop: it takes no new connection, gives the open
 requests their answers within `drain`, ends its processes, and `httpd_run` returns `"stopped"`; the program then ends with status 0. On
-Windows the same happens with Ctrl-C, when the window closes and when the machine shuts down. Kubernetes waits 30 s and Docker 10 s
+Windows the same happens with Ctrl-C and when the window closes; the events of a log off and of a shutdown take the same path, but those
+two were not run in a test. Kubernetes waits 30 s and Docker 10 s
 before they kill: keep `drain` below that.
 
 Another program that stays running does it with `os_stop_catch()` once and `os_stop_asked()` in its loop (0, 2 or 15).
