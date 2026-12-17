@@ -1281,6 +1281,14 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          (a atual por padrao) se chama NOME. `use std/NOME` vai direto a
                                          biblioteca. Um nome que o projeto tambem tem e mantido e listado.
                                          `--check` nao grava nada e termina com status 1 se algum fonte mudaria.
+  lume db new <nome>                     Grava o proximo arquivo da pasta `migrations` (--dir=): NNNN_nome.sql com
+                                         as partes `-- up` e `-- down` (`-- down: none`: sem volta).
+  lume db up [N] | down [N] | status     Aplica o que falta, desfaz a ultima (ou N), mostra o estado. O banco
+                                         PostgreSQL e o que DATABASE_URL nomeia.
+  lume db check                          Tenta cada arquivo ainda nao aplicado: up, down e up de novo, compara o
+                                         esquema e desfaz tudo: status 1 quando `down` nao o traz de volta.
+  lume db queries [<arquivo|pasta>]...   Da ao servidor cada comando escrito nos fontes para entender e mostra
+                                         ARQUIVO:LINHA:COL dos errados, antes de o programa rodar.
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
   lume manual ai [<modulo>]              A folha para um modelo: todo builtin (chamada, o que responde) e uma linha
@@ -1726,6 +1734,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume explain <name>    [stable]
   lume fix [--imports] [--check] [file|dir]...    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
+  lume db [--dir <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]...    [experimental]
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]

@@ -234,8 +234,8 @@ verify), 125 to 127 (the web target), then the rest by impact.
 |---|---|---|
 | 138 | PostgreSQL protocol in Lume over TLS: parameters, pool, transactions, LISTEN / NOTIFY | done: `use std/pgsql` (docs/49); `pgsql_ok.src` against PostgreSQL 17 with five ways in (unix socket, trust, MD5, SCRAM, SCRAM tied to TLS) and nine connections that must be refused |
 | 139 | MySQL, embedded SQLite, Redis | open |
-| 140 | Queries checked against the schema | open |
-| 141 | `lume db migrate` with a way back | open |
+| 140 | Queries checked against the schema | done for PostgreSQL: `lume db queries` (`pgschema_queries`, docs/49): the server itself understands each statement written in the sources, with the migrations not applied yet; a text put together while the program runs is listed as not checked |
+| 141 | `lume db migrate` with a way back | done for PostgreSQL: `lume db new`, `up`, `down`, `status`, `check` (`std/pgschema`, docs/49); `check` applies, undoes and applies each file again and compares the schema; `pgschema_ok.src`, `scripts/db_selftest.src` |
 | 142 | `persist table` documented with an example, and how it lives beside PostgreSQL | open |
 | 143 | Tenant isolation proved | open |
 

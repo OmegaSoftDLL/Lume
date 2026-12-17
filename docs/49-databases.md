@@ -34,3 +34,43 @@ libpq. A server with a certificate of a private authority (Amazon RDS, a company
 
 Tests: `compiler/stage1/pgsql_ok.src`, with the servers named by LUME_TEST_PGSQL and, for connections that must be
 refused, LUME_TEST_PGSQL_REFUSED.
+
+## Migrations: `lume db`
+
+```
+export DATABASE_URL=postgres://user:password@host/name
+lume db new person          # migrations/0001_person.sql
+lume db check               # up, down, up: does `down` bring the schema back? Nothing stays
+lume db up
+lume db status
+lume db down
+```
+
+```sql
+-- up
+create table person (id serial primary key, name text not null);
+-- down
+drop table person;
+```
+
+- A file that has no way back says `-- down: none`. A file that says nothing is refused.
+- Each file and its record (table `lume_migrations`) are one transaction, so a file may not hold `commit` or `rollback`. What
+  PostgreSQL refuses inside a transaction (`create index concurrently`) goes in a file of one statement that starts with
+  `-- up: no transaction`. If such a file fails half way, nothing undoes it.
+- Programs that start together wait for one another (a lock of the server); each file is applied once. The lock belongs to the
+  session, so do not point DATABASE_URL at a pooler in transaction mode.
+- A file that changed after it was applied, and one that comes before another already applied, are refused.
+- `down` uses the text kept in the database when the file was applied. An older version of the program can therefore be put
+  back after `lume db down` ran with the newer one.
+- `check` compares schemas, tables, columns, constraints, indexes, views, sequences, triggers, policies, functions, types,
+  extensions, permissions and comments of tables. It does not compare the rows: a `down` that brings a column back does not
+  bring its values back. It takes the same locks as the migration, so run it on a copy and not on the database in use.
+- From a program: `pgschema_up(db, "migrations", 0)` when it starts.
+
+## Queries checked before the program runs: `lume db queries`
+
+Each text given to `pgsql_query`, `pgsql_query_typed`, `pgsql_query_args`, `pgsql_prepared`, `pgsql_each`, `pgsql_many`,
+`pgsql_copy_out` or `pgsql_exec` in the sources goes to the server, which says whether it understands it; the statement does
+not run. The migrations not applied yet are applied first and undone after. The check finds tables and columns that do not
+exist, syntax errors, a wrong number of values, and values whose type cannot go in their place. A text with a hole or joined
+with a name is known only while the program runs: it is listed as `not checked`, and so is what changes the schema.

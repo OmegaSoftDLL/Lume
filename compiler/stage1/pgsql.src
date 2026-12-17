@@ -410,14 +410,14 @@ fn pq_notes(s, i, acc) =
         let e = i + 4 + n in
         let c = pq_cstr(s, i + 8, e) in
         pq_notes(s, e, Cons({channel: c.v, text: (pq_cstr(s, c.i2, e)).v, pid: pq_g32(s, i + 4)}, acc))
-fn pq_noerr() = {err: "", code: "", detail: "", hint: "", constraint: ""}
+fn pq_noerr() = {err: "", code: "", detail: "", hint: "", constraint: "", at: 0}
 fn pq_errof(s, i, e, a) =
     if i >= e or ord_at(s, i) == 0 then
         {a with err: a.err + (if a.detail == "" then "" else " (" + a.detail + ")") + (if a.hint == "" then "" else " [hint: " + a.hint + "]")}
     else
         let c = pq_cstr(s, i + 1, e) in
         let k = at(s, i) in
-        pq_errof(s, c.i2, e, if k == "M" then {a with err: c.v} else if k == "C" then {a with code: c.v} else if k == "D" then {a with detail: c.v} else if k == "H" then {a with hint: c.v} else if k == "n" then {a with constraint: c.v} else a)
+        pq_errof(s, c.i2, e, if k == "M" then {a with err: c.v} else if k == "C" then {a with code: c.v} else if k == "D" then {a with detail: c.v} else if k == "H" then {a with hint: c.v} else if k == "n" then {a with constraint: c.v} else if k == "P" then {a with at: pq_number(c.v)} else a)
 
 ## --- login -------------------------------------------------------------------------------------------------------------
 fn pq_socket(c, ms) =
@@ -721,7 +721,7 @@ fn pq_changed(tag) =
             n
     else
         0
-fn pq_w0() = {cols: Nil, changed: 0, tag: "", err: "", code: "", constraint: "", parsed: 0, data: Nil, copy: 0}
+fn pq_w0() = {cols: Nil, changed: 0, tag: "", err: "", code: "", constraint: "", at: 0, parsed: 0, data: Nil, copy: 0, params: Nil}
 ## everything up to ReadyForQuery. `f(acc, row)` for each row. After an error the rest of the answers is read too
 fn pq_loop(db, r, ext, cell, f, acc, w) =
     let m = pq_next(db, r) in
@@ -740,11 +740,13 @@ fn pq_loop(db, r, ext, cell, f, acc, w) =
     else if m.t == 67 then
         (let tag = (pq_cstr(m.s, m.i, m.e)).v in pq_loop(db, m.r, ext, cell, f, acc, {w with tag: tag, changed: w.changed + pq_changed(tag)}))
     else if m.t == 69 then
-        (let x = pq_errof(m.s, m.i, m.e, pq_noerr()) in let z = (if w.err == "" then pq_fault(db, x.err, x.code) else 0) in pq_loop(db, m.r, ext, cell, f, acc, if w.err != "" then w else {w with err: x.err, code: x.code, constraint: x.constraint}))
+        (let x = pq_errof(m.s, m.i, m.e, pq_noerr()) in let z = (if w.err == "" then pq_fault(db, x.err, x.code) else 0) in pq_loop(db, m.r, ext, cell, f, acc, if w.err != "" then w else {w with err: x.err, code: x.code, constraint: x.constraint, at: x.at}))
     else if m.t == 90 then
         (let z = pq_s(db, 16, ord_at(m.s, m.i)) + pq_keep(db, m.r) in {ok: (if w.err == "" then 1 else 0), acc: acc, w: w})
     else if m.t == 49 then
         pq_loop(db, m.r, ext, cell, f, acc, {w with parsed: 1})
+    else if m.t == 116 and m.e - m.i >= 2 then
+        pq_loop(db, m.r, ext, cell, f, acc, {w with params: pq_oids(m.s, m.i + 2, m.e)})
     else if m.t == 71 then
         ## data is asked for and there is none to give here; the Sync that followed the statement was spent by the copy
         (let s = pq_send(db, pq_m("f", pq_z("COPY FROM STDIN needs pgsql_copy_in")) + (if ext == 1 then pq_m("S", "") else "")) in pq_loop(db, m.r, ext, cell, f, acc, w))
@@ -753,6 +755,7 @@ fn pq_loop(db, r, ext, cell, f, acc, w) =
     else
         pq_loop(db, m.r, ext, cell, f, acc, w)
 fn pq_drop(acc, row) = acc
+fn pq_oids(s, i, e) = if i + 4 > e then Nil else Cons(pq_type(pq_g32(s, i)), pq_oids(s, i + 4, e))
 fn pq_gather(acc, row) = Cons(row, acc)
 fn pq_off(db, e, code) = {ok: 0, acc: Nil, w: {pq_w0() with err: e, code: code}}
 fn pq_simple(db, sql, w) =
@@ -760,7 +763,16 @@ fn pq_simple(db, sql, w) =
     else if pq_has0(sql) then pq_off(db, "a zero byte in the statement", "22021")
     else if not pq_send(db, pq_m("Q", pq_z(sql))) then (let z = pq_down(db, "the server ended the connection") in pq_off(db, pq_why(db), "08006"))
     else pq_loop(db, pq_start(db), 0, pq_plain, pq_drop, Nil, w)
-fn pgsql_exec(db, sql) = let o = pq_simple(db, sql, pq_w0()) in {ok: o.ok, err: o.w.err, code: o.w.code}
+fn pgsql_exec(db, sql) = let o = pq_simple(db, sql, pq_w0()) in {ok: o.ok, err: o.w.err, code: o.w.code, constraint: o.w.constraint, at: o.w.at}
+## what the server makes of a statement, which does not run
+fn pgsql_describe(db, sql) =
+    if not pq_up(db) or pq_has0(sql) then
+        {ok: 0, params: Nil, cols: Nil, err: (if pq_has0(sql) then "a zero byte in the statement" else pq_why(db)), code: "08003", at: 0}
+    else if not pq_send(db, pq_parse("", sql) + pq_m("D", "S" + chr(0)) + pq_m("S", "")) then
+        (let z = pq_down(db, "the server ended the connection") in {ok: 0, params: Nil, cols: Nil, err: pq_why(db), code: "08006", at: 0})
+    else
+        let o = pq_loop(db, pq_start(db), 1, pq_plain, pq_drop, Nil, pq_w0()) in
+        {ok: o.ok, params: o.w.params, cols: o.w.cols, err: o.w.err, code: o.w.code, at: o.w.at}
 
 fn pq_argbytes(xs, acc) = match xs
     Nil        => pq_join(pq_rev(acc, Nil))
@@ -800,7 +812,7 @@ fn pq_kept(db, sql, args, cell, f, acc) =
         (let z = pq_s(db, 24, 0) in let d = pgsql_exec(db, "deallocate all") in pq_run1(db, "", 1, sql, args, cell, f, acc))
     else
         o
-fn pq_rows(o) = {ok: o.ok, cols: pq_names(o.w.cols), rows: if o.ok == 1 then pq_rev(o.acc, Nil) else Nil, changed: o.w.changed, err: o.w.err, code: o.w.code}
+fn pq_rows(o) = {ok: o.ok, cols: pq_names(o.w.cols), rows: if o.ok == 1 then pq_rev(o.acc, Nil) else Nil, changed: o.w.changed, err: o.w.err, code: o.w.code, constraint: o.w.constraint, at: o.w.at}
 fn pgsql_query(db, sql, params) = pq_rows(pq_fold(db, sql, pq_args(params), 0, pq_plain, pq_gather, Nil))
 fn pgsql_query_typed(db, sql, params) = pq_rows(pq_fold(db, sql, pq_args(params), 0, pq_typed, pq_gather, Nil))
 fn pgsql_query_args(db, sql, args) = pq_rows(pq_fold(db, sql, args, 0, pq_typed, pq_gather, Nil))
