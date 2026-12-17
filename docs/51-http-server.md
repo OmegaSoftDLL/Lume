@@ -68,8 +68,46 @@ The middlewares of these routes run before the body is read: a client that may n
 | `wait` | ms for a request to arrive or an answer to be taken; a body must also come at 1 KB a second | 20000 |
 | `idle`, `conns` | ms a connection may stay silent; connections of each process | 60000, 10000 |
 | `drain` | ms the open requests have when the server is asked to stop | 10000 |
-| `gzip`, `log` | compress the answers; a line for each request on the standard output | 1, 1 |
+| `linger` | ms the server still takes connections after it was asked to stop, while `/readyz` answers 503 | 0 |
+| `gzip`, `log` | compress the answers; a line for each request on the standard output (2: JSON) | 1, 1 |
+| `obs` | `[otlp(obs_new("shop"))]`: metrics, traces and the log of `observe` | none |
 | `setup`, `ready` | `fn(k) => value` once in each process (a connection to the database: `q.env`); `fn(port) => 0` when it listens | |
+
+## Being watched
+
+```
+use std/httpd
+use std/observe
+use std/otlp
+
+fn buy(q) =
+    let o = httpd_obs(q) in
+    let id = obs_span(o, "db.insert", [obs_s("db.system.name", "postgresql")], fn(o2) => insert(q.env, q.body)) in
+    let c = obs_count(o, "orders.made", [obs_s("kind", "new")], 1) in
+    let l = obs_log(o, "info", "order made", [obs_n("id", id)]) in
+    httpd_json(201, order_json(id))
+let routes = [httpd_route("POST", "/orders", buy),
+              httpd_health("/healthz"),
+              httpd_ready("/readyz", fn(q) => if database_answers(q.env) then "" else "no database"),
+              httpd_metrics("/metrics", os_getenv("METRICS_KEY"))]
+print httpd_run({httpd_options("0.0.0.0", 8080) with log: 2, linger: 5000, obs: [otlp(obs_new("shop"))]}, httpd_app(routes, Nil))
+```
+
+- **Health**: `/healthz` is 200 while the process answers; `/readyz` is 200, or 503 with the reason. Asked to stop, the server says 503 there
+  and takes connections for `linger` ms more: the time a balancer needs to see it. Neither writes a line in the log when all is well.
+- **Prometheus**: one page for all the processes, whichever of them answers it. Every request is in
+  `http_server_request_duration_seconds` by method, route (the pattern, never the address) and status; your own are `obs_count`,
+  `obs_gauge`, `obs_time`. The page is not for everyone: give it a key (Prometheus sends it with `authorization: {credentials: ..}`).
+- **OpenTelemetry**: with `OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318` traces and metrics go to the collector from a process of
+  their own, so that a slow collector never holds a request; without the variable nothing is sent. A request goes on with the trace of
+  who called (`traceparent`), `obs_span` measures a part, `obs_header(o)` is the header for the next service. The other variables are at
+  the head of `otlp.src`. It is OTLP over HTTP with JSON bodies, not gRPC.
+- **Logs**: `log: 2` and `obs_log` write one line of JSON each, with `trace_id` and `span_id`.
+- **Secrets**: what goes to the log, to a span or to the text of an error loses passwords, tokens, keys, cookies, cards and the passwords
+  inside addresses (`use std/redact`), by their names and by their forms; `obs_hide(o, ["cpf"])` adds names. A secret with no name beside it
+  and no known form cannot be recognized: do not write it.
+
+`scripts/observe_selftest.src` runs all of it: three processes, a collector that is busy at first, a server that is asked to stop.
 
 ## Stopping
 

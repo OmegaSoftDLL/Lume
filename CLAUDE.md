@@ -29,6 +29,12 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- WHAT A SERVER TELLS (request 154, 2026-12-17): `observe.src` (`obs_*`, inside `ob_*`): one shared table (buf_shared, atomic_xadd64; 4096
+  places of 512 bytes) for the metrics of all the processes, a shared ring of 2048 records for spans and logs; `otlp.src` gives it the
+  sender, which under `httpd` is a process of its own (number -1 in `hd_watch`); `redact.src` (`rdc_*`). The httpd option `obs: [..]`;
+  a program without it carries neither the table nor the HTTP client. `buf_to_str(b, off, n)`: the third argument is a LENGTH.
+  `scripts/observe_selftest.src`. The messages were read strictly with opentelemetry-proto and prometheus_client (Python, scratch folder).
+
 - `lume package docker` AND THE GRACEFUL STOP (request 155, 2026-12-17): `ocimage.src` (`oci_*`) writes an image as OCI layout + docker-save
   in one tar; driver `ldk_*` (lumec `--linux`, lasm `--elf`: on macOS both default to the Mac form). `os_stop_catch` / `os_stop_asked`
   (rt_fs.src, raw handler `__rt_on_stop`); on Windows the layer turns Ctrl-C / Ctrl-Break / close / shutdown into 2 / 15, and

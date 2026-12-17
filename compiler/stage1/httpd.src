@@ -29,6 +29,14 @@
 ##                                      str int num bool list obj), or 415, 400 or 422 with {"error": ..}
 ##   q: {method, path, query, body, file, size, files, env, ..}; httpd_param(q, name), httpd_int(q, name): the parts of the address;
 ##   httpd_query(q, name), httpd_form(q, name): "" when missing; httpd_header(q, name), in any case; httpd_peer(q): the address it came from
+##   httpd_health(pattern)              200 while the process answers: the liveness of Kubernetes
+##   httpd_ready(pattern, fn(q) => why) 200, or 503 with why ("" when all is well: the database answers); 503 too once the server was asked
+##                                      to stop: with the option linger (ms, 0) it still takes connections that long, so that the balancer
+##                                      sees it. httpd_stopping(q): the same, for a long answer
+##   httpd_metrics(pattern, key)        the page for Prometheus; key "": for everyone, else only with "Authorization: Bearer <key>"
+##   obs: [obs_new("shop")] or [otlp(obs_new("shop"))] (option; `observe`, `otlp`)     each request is measured by route and status, and is a
+##                                      span of the trace its header traceparent names; httpd_obs(q) is the handle for obs_count, obs_log,
+##                                      obs_span. log: 2 writes JSON. Health, ready and metrics write no line when all is well
 ##   answers: httpd_text(status, s), httpd_html(status, s), httpd_json(status, s), httpd_answer(status, type, bytes),
 ##            httpd_redirect(status, to); httpd_with(answer, name, value) adds a header
 ##
@@ -43,6 +51,8 @@ use deflate
 use datetime
 use lcrypto_tls
 use sysinfo
+use redact
+use observe
 
 ## --- small things -----------------------------------------------------------------------------------------------------------
 fn hd_rev(xs, acc) = match xs
@@ -233,11 +243,24 @@ fn hd_find(rs, m, ps, allow) = match rs
             hd_find(t, m, ps, allow + (if allow == "" then "" else ", ") + r.method + (if r.method == "GET" then ", HEAD" else ""))
 
 ## --- what a program builds ----------------------------------------------------------------------------------------------------
-fn hd_mkroute(method, pattern, run, stream, max) = if count(pattern) == 0 or at(pattern, 0) != "/" then ctfail("httpd: the address '" + pattern + "' does not begin with /\n") else {method: method, pattern: pattern, segs: hd_segs(pattern, 1, Nil), run: run, stream: stream, max: max}
+fn hd_mkroute(method, pattern, run, stream, max) = if count(pattern) == 0 or at(pattern, 0) != "/" then ctfail("httpd: the address '" + pattern + "' does not begin with /\n") else {method: method, pattern: pattern, segs: hd_segs(pattern, 1, Nil), run: run, stream: stream, max: max, quiet: false}
 fn httpd_route(method, pattern, run) = hd_mkroute(method, pattern, run, Nil, 0 - 1)
 fn httpd_stream(method, pattern, max, h) = hd_mkroute(method, pattern, fn(q) => httpd_text(500, ""), [h], max)
+## --- what a machine asks the server: is it alive, may it have requests, its numbers ---
+fn httpd_health(pattern) = {httpd_route("GET", pattern, fn(q) => httpd_with(httpd_text(200, "ok\n"), "Cache-Control", "no-store")) with quiet: true}
+fn httpd_stopping(q) = buf_get(q.down, 0) == 1
+fn hd_ready(q, f) =
+    let a = (if httpd_stopping(q) then {v: ["it is stopping"], err: ""} else hd_try(fn(u) => f(q))) in
+    let why = (if a.v == Nil then redact(str_trim(a.err)) else a.v[0]) in
+    httpd_with(if why == "" and a.v != Nil then httpd_text(200, "ready\n") else httpd_text(503, "not ready: " + why + "\n"), "Cache-Control", "no-store")
+fn httpd_ready(pattern, f) = {httpd_route("GET", pattern, fn(q) => hd_ready(q, f)) with quiet: true}
+fn httpd_metrics(pattern, key) = {httpd_route("GET", pattern, fn(q) => if key != "" and not hd_same(httpd_header(q, "authorization"), "Bearer " + key) then httpd_with(httpd_text(401, "who are you?\n"), "WWW-Authenticate", "Bearer") else httpd_with(httpd_answer(200, "text/plain; version=0.0.4; charset=utf-8", obs_metrics(httpd_obs(q))), "Cache-Control", "no-store")) with quiet: true}
+fn hd_same(a, b) = count(a) == count(b) and lcs_ct_diff(a, b, 0, 0) == 0
+fn httpd_obs(q) = match q.ob
+    Nil        => ctfail("httpd: the options have no obs: [obs_new(name)]\n")
+    Cons(h, t) => h
 fn httpd_app(routes, uses) = {routes: routes, uses: uses}
-fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, drain: 10000, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0}
+fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, drain: 10000, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0, obs: Nil, linger: 0, down: buf_new(1)}
 fn httpd_answer(status, type, body) = {status: status, type: type, heads: "", body: body}
 fn httpd_text(status, s) = httpd_answer(status, "text/plain; charset=utf-8", s)
 fn httpd_html(status, s) = httpd_answer(status, "text/html; charset=utf-8", s)
@@ -442,7 +465,7 @@ fn hd_bytes(a, h, keep, gzip, date) =
 ## c: {fd, buf (not read yet), look, st (0 a head, 1 a body with a length, 2 a body in chunks, 3 an answer going out, 4 waiting for the
 ## other side to end), until, h, q, r, got, parts, sst, ck (2: the size line, 1: the line end after the data, 0: data, 3: what comes after
 ## the last), left, out, pos, keep, armed (what epoll looks for), from}
-fn hd_conn(fd, until) = {fd: fd, buf: "", look: 0, st: 0, until: until, h: hd_bad(0), q: Nil, r: Nil, got: 0, parts: Nil, sst: Nil, ck: 2, left: 0, out: "", pos: 0, keep: true, armed: 1, from: 0}
+fn hd_conn(fd, until) = {fd: fd, buf: "", look: 0, st: 0, until: until, h: hd_bad(0), q: Nil, r: Nil, got: 0, parts: Nil, sst: Nil, ck: 2, left: 0, out: "", pos: 0, keep: true, armed: 1, from: 0, ob: Nil}
 fn hd_keepc(s, c) = {s with cs: hd_mset(s.cs, c.fd, [c])}
 fn hd_recv(s, fd) = let n = sys_call(45, fd, buf_addr(s.rb), 65536, 0, 0) in if n > 0 then {n: n, data: buf_to_str(s.rb, 0, n)} else if n == 0 - 11 or n == 0 - 4 then {n: 0 - 2, data: ""} else {n: 0, data: ""}
 fn hd_route1(c) = c.r[0]
@@ -477,11 +500,47 @@ fn hd_say(s, what) = os_fd_write(2, s.date + " httpd: " + what + (if count(what)
 ## an answer begins to go out
 fn hd_send(s, c, a) =
     let keep = c.keep and not s.stop in
-    let y = (if s.o.log == 1 then hd_log(s, c, a) else 0) in
+    let ns = (if c.from == 0 then 0 else os_monotonic_ns() - c.from) in
+    let quiet = a.status == 200 and hd_quietr(c.r) in
+    let y = (if s.o.log == 0 or quiet then 0 else hd_log(s, c, a, ns / 1000)) in
+    let x = hd_seen(if c.ob != Nil then c.ob else s.o.obs, c, a.status, ns, quiet) in
     hd_flush(s, {c with st: 3, out: hd_bytes(a, c.h, keep, s.o.gzip, s.date), pos: 0, keep: keep, until: s.now + s.o.wait, parts: Nil, sst: Nil, q: Nil})
-fn hd_log(s, c, a) =
-    let us = (if c.from == 0 then 0 else (os_monotonic_ns() - c.from) / 1000) in
-    let what = (if c.h.method == "" then "-" else c.h.method + " " + c.h.target) in
+fn hd_quietr(r) = match r
+    Nil        => false
+    Cons(x, t) => x.quiet
+fn hd_rpat(r) = match r
+    Nil        => ""
+    Cons(x, t) => x.pattern
+fn hd_traced(obs, parent) = match obs
+    Nil        => Nil
+    Cons(o, t) => [obs_trace(o, parent)]
+fn hd_known(m) = if m == "GET" or m == "POST" or m == "PUT" or m == "PATCH" or m == "DELETE" or m == "HEAD" or m == "OPTIONS" or m == "TRACE" or m == "CONNECT" then m else "_OTHER"
+## what `observe` has to know of a request, with the names of OpenTelemetry. The route is the pattern, never the address: few values
+fn hd_seen(obs, c, status, ns, quiet) = match obs
+    Nil        => 0
+    Cons(o, t) =>
+        let m = obs_s("http.request.method", hd_known(c.h.method)) in
+        let st = obs_n("http.response.status_code", status) in
+        let p = hd_rpat(c.r) in
+        let fs = (if p == "" then [m, st] else [m, obs_s("http.route", p), st]) in
+        let a = obs_time(o, "http.server.request.duration", fs, ns / 1000) in
+        if quiet or o.out == Nil or not o.on then
+            a
+        else
+            let f2 = Cons(obs_s("url.path", hd_path(redact_url(c.h.target))), Cons(obs_s("client.address", (net_peer_addr(c.fd)).ip), fs)) in
+            ob_ended(o, hd_known(c.h.method) + (if p == "" then "" else " " + p), 2, ns, f2, if status >= 500 then " " else "")
+fn hd_path(t) = let i = hd_chr(t, 63, 0) in if i < 0 then t else slice(t, 0, i)
+## log 2: JSON, with the trace when there is one. A secret in the address is not written in either form
+fn hd_log(s, c, a, us) =
+    if s.o.log == 2 then
+        hd_jlog(c.ob, if a.status >= 500 then "error" else "info", "request", [obs_s("method", c.h.method), obs_s("path", redact_url(c.h.target)), obs_s("route", hd_rpat(c.r)), obs_n("status", a.status), obs_n("bytes", count(a.body)), obs_n("us", us), obs_s("ip", (net_peer_addr(c.fd)).ip)])
+    else
+        hd_tlog(s, c, a, us)
+fn hd_jlog(obs, level, msg, fields) = match obs
+    Nil        => os_fd_write(1, ob_line("", ob_wall(), level, msg, fields, "", "") + "\n")
+    Cons(o, t) => obs_log(o, level, msg, fields)
+fn hd_tlog(s, c, a, us) =
+    let what = (if c.h.method == "" then "-" else c.h.method + " " + redact_url(c.h.target)) in
     os_fd_write(1, dt_format(s.sec, 0, "%Y-%m-%dT%H:%M:%SZ") + " " + (net_peer_addr(c.fd)).ip + " " + what + " " + str(a.status) + " " + str(count(a.body)) + " " + str(us) + "us\n")
 fn hd_arm(s, c, what) = if c.armed == what then c else let z = epoll_mod(s.ep, c.fd, c.fd, what) in {c with armed: what}
 fn hd_flush(s, c) =
@@ -493,7 +552,7 @@ fn hd_flush(s, c) =
         if n < 0 then hd_gone(s, c) else if n == 0 then hd_keepc(s, hd_arm(s, c, 4)) else hd_flush(s, {c with pos: c.pos + n, until: s.now + s.o.wait})
 fn hd_sent(s, c) =
     if c.keep then
-        let d = {hd_arm(s, c, 1) with st: 0, look: 0, until: s.now + (if c.buf == "" then s.o.idle else s.o.wait), r: Nil, got: 0, ck: 2, left: 0} in
+        let d = {hd_arm(s, c, 1) with st: 0, look: 0, until: s.now + (if c.buf == "" then s.o.idle else s.o.wait), r: Nil, ob: Nil, got: 0, ck: 2, left: 0} in
         let g = hd_keepc(s, d) in
         if c.buf == "" then g else {g with again: c.fd}
     else if c.buf == "" and c.left == 0 then
@@ -503,7 +562,9 @@ fn hd_sent(s, c) =
         hd_keepc(s, {hd_arm(s, c, 1) with st: 4, buf: "", until: s.now + 2000})
 ## a request that cannot be answered as it is: nothing after it on this connection can be trusted (left 1: there may be more to come)
 fn hd_refuse(s, c, status) = let z = hd_dropst(c) in hd_send(s, {c with keep: false, left: 1, sst: Nil}, hd_error(status, hd_reason(status)))
-fn hd_trap(s, c, err) = let w = hd_say(s, c.h.method + " " + c.h.target + ": " + err) in hd_error(500, hd_reason(500))
+fn hd_trap(s, c, err) =
+    let w = (if s.o.log == 2 then hd_jlog(c.ob, "error", str_trim(err), [obs_s("method", c.h.method), obs_s("path", redact_url(c.h.target))]) else hd_say(s, c.h.method + " " + redact_url(c.h.target) + ": " + redact(err))) in
+    hd_error(500, hd_reason(500))
 
 ## the bytes that are here, as far as they go
 fn hd_step(s, c) = if c.st == 0 then hd_onhead(s, c) else if c.st == 1 then hd_onbody(s, c) else if c.st == 2 then hd_onchunks(s, c) else hd_keepc(s, c)
@@ -519,7 +580,7 @@ fn hd_onhead(s, c) =
         else
             let hs = slice(c.buf, 0, e) in
             let h = hd_head(hs) in
-            let d = {c with h: h, buf: slice(c.buf, e + 4, count(c.buf)), ck: 2, from: if s.o.log == 1 then os_monotonic_ns() else 0} in
+            let d = {c with h: h, buf: slice(c.buf, e + 4, count(c.buf)), ck: 2, from: if s.o.log != 0 or s.o.obs != Nil then os_monotonic_ns() else 0} in
             if h.status != 0 then hd_refuse(s, d, h.status) else hd_begin(s, d, hs, hd_origin(h.target))
 ## "/a?b" or "http://host/a?b" -> "/a?b"
 fn hd_origin(t) = if ord_at(t, 0) == 47 then t else if count(t) > 7 and hd_is(t, 0, 7, "http://") then (let i = hd_chr(t, 47, 7) in if i < 0 then "/" else slice(t, i, count(t))) else ""
@@ -538,7 +599,8 @@ fn hd_begin(s, c, head, t) =
         hd_refuse(s, d, 400)
     else
         let m = hd_find(s.app.routes, h.method, ps.ps, "") in
-        hd_routed(s, d, m, {method: h.method, path: path, query: if i < 0 then "" else slice(t, i + 1, count(t)), head: head, hs: h.hs, ps: m.ps, body: "", file: "", size: 0, files: Nil, form: Nil, fd: c.fd, env: s.env}, body)
+        let ob = hd_traced(s.o.obs, hd_hget({head: head}, h.hs, "traceparent", "")) in
+        hd_routed(s, {d with ob: ob}, m, {method: h.method, path: path, query: if i < 0 then "" else slice(t, i + 1, count(t)), head: head, hs: h.hs, ps: m.ps, body: "", file: "", size: 0, files: Nil, form: Nil, fd: c.fd, env: s.env, ob: ob, down: s.o.down}, body)
 fn hd_routed(s, c, m, q, body) = match m.r
     Nil        =>
         if m.allow == "" then
@@ -723,7 +785,23 @@ fn hd_serve(o, app, l, pipe, k) =
 ## the first process listens, starts the others and starts again the ones that die; each of them ends when the first is no more. Asked to
 ## stop (os_stop_catch), the first closes its pipe, which tells the others, and stays until they are gone: in a container, where it is
 ## process 1, its end is the end of all.
-fn hd_fork(o, app, l, p, k) = let pid = os_fork() in if pid == 0 then (let z = net_close(p % 10000) in let e = hd_serve(o, app, l, p / 10000, k) in os_exit(0)) else pid
+fn hd_fork(o, app, l, p, k) = let pid = os_fork() in if pid == 0 then (let z = net_close(p % 10000) in let e = (if k < 0 then hd_sender(o, l, p / 10000) else hd_serve(o, app, l, p / 10000, k)) in os_exit(0)) else pid
+## the process that sends what `observe` has to a collector (`otlp`); its number is -1
+fn hd_sends(obs) = match obs
+    Nil        => false
+    Cons(o, t) => o.out != Nil
+fn hd_sender(o, l, pipe) =
+    let z = net_close(l) in
+    let pep = epoll_create_fd() in
+    let b = epoll_add(pep, pipe, 1, 1) in
+    ob_sender(o.obs[0], fn(u) => not hd_orphan({pep: pep, ev: buf_new(768), stop: false}), o.drain + 3000)
+fn hd_half(ws, sender) = match ws
+    Nil        => Nil
+    Cons(h, t) => if (h.k < 0) == sender then Cons(h, hd_half(t, sender)) else hd_half(t, sender)
+fn hd_linger(until) = if hd_ms() >= until then 0 else let z = os_sleep_ms(50) in hd_linger(until)
+fn hd_told(obs) = match obs
+    Nil        => 0
+    Cons(o, t) => ob_put64(o.tab, 48, 2)
 fn hd_spawn(o, app, l, p, k, acc) = if k < 0 then acc else hd_spawn(o, app, l, p, k - 1, Cons({pid: hd_fork(o, app, l, p, k), k: k, t: hd_ms()}, acc))
 fn hd_swap(ws, pid, w) = match ws
     Nil        => Nil
@@ -736,8 +814,14 @@ fn hd_watch(o, app, l, p, ws) =
     let pid = hd_ended() in
     let w = hd_which(ws, pid) in
     if os_stop_asked() != 0 then
+        let d = buf_set(o.down, 0, 1) in
+        let y = hd_linger(hd_ms() + o.linger) in
         let z = net_close(l) + net_close(p % 10000) in
-        hd_endall(if w == Nil then ws else hd_drop(ws, pid), hd_ms() + o.drain + 2000)
+        let left = (if w == Nil then ws else hd_drop(ws, pid)) in
+        let r = hd_endall(hd_half(left, false), hd_ms() + o.drain + 2000) in
+        let t = hd_told(o.obs) in
+        let e = hd_endall(hd_half(left, true), hd_ms() + 4000) in
+        r
     else if pid == 0 then
         let s = os_sleep_ms(100) in
         hd_watch(o, app, l, p, ws)
@@ -768,7 +852,8 @@ fn hd_reborn(o, app, l, p, w) =
     let a = os_fd_write(2, "httpd: process " + str(w.pid) + " ended, another takes its place\n") in
     let b = (if hd_ms() - w.t < 1000 then os_sleep_ms(1000) else 0) in
     {pid: hd_fork(o, app, l, p, w.k), k: w.k, t: hd_ms()}
-fn httpd_run(o, app) =
+fn httpd_run(opts, app) =
+    let o = {opts with down: buf_shared(1)} in
     let l = net_tcp_listen_addr(o.ip, o.port) in
     if l < 0 then
         "cannot listen on " + o.ip + ":" + str(o.port)
@@ -778,7 +863,9 @@ fn httpd_run(o, app) =
         let y = f(net_local_port(l)) in
         let p = os_pipe_new() in
         let c = os_stop_catch() in
-        hd_watch(o, app, l, p, hd_spawn(o, app, l, p, (if o.workers > 0 then o.workers else cpu_limit()) - 1, Nil))
+        let ws = hd_spawn(o, app, l, p, (if o.workers > 0 then o.workers else cpu_limit()) - 1, Nil) in
+        hd_watch(o, app, l, p, if hd_sends(o.obs) then hd_spawn1(o, app, l, p, ws) else ws)
+fn hd_spawn1(o, app, l, p, ws) = Cons({pid: hd_fork(o, app, l, p, 0 - 1), k: 0 - 1, t: hd_ms()}, ws)
 
 ## --- tests of the reading (the server itself: httpd_ok.src) -----------------------------------------------------------------------
 fn hd_t(s) = let h = hd_head(s) in h.status
