@@ -29,6 +29,12 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- SETTINGS AND SECRETS (request 156, 2026-12-17): `config.src` (`cf_*`: what was asked, found and wrong are lines of a buffer, kinds K F S E, so that
+  the readers are plain calls inside a record), `vault.src` (`vu_*`), `kms.src` (`km_*`), `secrets_ok.src`. A source is {name, at, get, keys,
+  canon, bad}; `cf_of_json` and `cf_none` make one for another module.
+- INSTALLED TREES HAD NO `lwasm` (2026-12-17): `--target wasm32-web-dom` could not work from an install. The build scripts of both trees
+  and `_tools_all.sh` name it now. `mem/BUILDING` (a file) makes `_reinstall_homes2.sh` refuse while L:\lume is being rebuilt.
+
 - HTML (request 152, 2026-12-17): the rules are in `web.src` (`wb_aname`, `wb_safe`, `wb_closed`: names, addresses that run a program, the text
   of a script), so a view in the browser has them too; `html.src` (`hm_*`) is what a server needs. `WebRaw` (h_trusted) is for web_html only.
   FIXED ON WINDOWS: `-o site/` named lwasm without `.exe` as the input of the tool (status 127, always); web_selftest gave the browser a

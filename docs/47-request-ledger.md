@@ -260,7 +260,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 153 | Shared cache and session, NATS / Kafka / RabbitMQ, distributed lock | open |
 | 154 | Prometheus, OpenTelemetry, JSON logs that redact secrets, `/health`, `/ready` | part, 2026-12-17: `use std/observe`, `otlp`, `redact`, and `httpd_health`, `httpd_ready`, `httpd_metrics` ([docs/51](51-http-server.md)); `scripts/observe_selftest.src` on Linux and Windows; the page read by the parser of the Prometheus client for Python, the messages read strictly with the definitions of OpenTelemetry. Left: a real Prometheus and a real collector, which no machine here has |
 | 155 | `lume package docker`, graceful stop on SIGTERM | part, 2026-12-17: the stop is done on Linux, Windows and macOS (`os_stop_catch`, `scripts/stop_selftest.src`); the image is made on the three with the same bytes, read by the system's `tar` and run on Linux as process 1 of a chroot (`scripts/docker_selftest.src`, [docs/51](51-http-server.md)). Left: `docker load` in a real Docker, which no machine here has |
-| 156 | Typed configuration, Vault / KMS | open |
+| 156 | Typed configuration, Vault / KMS | part, 2026-12-17: `use std/config`, `vault`, `kms` ([docs/54](54-settings-and-secrets.md)); the signatures Amazon publishes for services other than S3; `secrets_ok.src` against a server in Node that checks every request by itself, Linux and Windows. Left: a real Vault or OpenBao, and an account of Amazon |
 | 157 | Requests per second at least those of Go net/http | open |
 
 ## T. Proof by use (request 83 sections 6 and 7)

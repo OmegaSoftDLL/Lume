@@ -1,0 +1,343 @@
+## config.src -- the settings of a program, with types (`use std/config`): one function says what there is, and it is read from the environment,
+## from files, from a folder of secrets or from a vault.
+##
+##   fn settings(c) = {port: config_port(c, "port", [8080]),
+##                     db: config_secret(c, "db.url", Nil),
+##                     mail: config_maybe(c, "smtp", fn(c) => {host: config_text(c, "smtp.host", Nil), pass: config_secret(c, "smtp.pass", Nil)})}
+##   let s = config_load([config_env("SHOP_"), config_dir("/run/secrets"), config_file("shop.yaml")], settings)
+##
+##   s is the record of that function, with its types: s.prot does not compile. The first source that has a name gives its value.
+##   The last argument is the value when no source has it, [8080]; Nil: there must be one.
+##
+## Reading, inside the function (c, the name, .., the default)
+##   config_text    config_int(c, name, lo, hi, d)    config_port    config_bool (true false yes no on off 1 0)
+##   config_one(c, name, choices, d)                  config_list    a list of texts; in the environment "a, b, c"
+##   config_seconds (90, 90s, 5m, 1h30m, 2d)          config_bytes   (512, 64KiB, 10MB)
+##   config_url(c, name, schemes, d)                  config_json    a value of std/json: what has no reader here
+##   config_secret                                    a text that is never shown, not even in an error
+##   config_as(c, name, d, zero, f)                   f(text) -> {ok, v, err}: a type of yours; zero: any value of it
+##   config_maybe(c, what, f) -> Nil or [record]      a part that may be missing: when no source has any of its names. One that is half
+##                                                    there is an error
+## Sources
+##   config_env(prefix)         "db.url" is SHOP_DB_URL. An empty one is one that is not there. SHOP_DB_URL_FILE: the file that has the value
+##   config_dir(path)           a file for each value, as Docker and Kubernetes give secrets: db.url, db_url or DB_URL. May be missing
+##   config_file(path)          .json, .yaml or .yml, {db: {url: ..}}; config_file_if(path): it may be missing
+##   config_dotenv(path, prefix)   lines NAME=value; may be missing
+##   config_of(pairs)           [{k: "port", v: "8080"}]: for tests, for options of the command line
+##   vault_config(..) of std/vault, kms_config(..) of std/kms
+##
+##   config_load(sources, f) -> record       when something is wrong the program ends, status 78, and says all that is wrong at once
+##   config_try(sources, f) -> {ok, v, err, told}      the same without ending; v only when ok. told: a line for each name with its value
+##                                           and where it came from, secrets left out: to be written at the start, or by a --check option
+##
+## A name in a file (or in a .env with a prefix) that the function never asks for is an error: it is a name written wrong.
+use json
+use yaml
+use text
+use redact
+
+fn cf_up(s, i, acc) =
+    if i >= count(s) then
+        strb_text(acc)
+    else
+        let c = ord_at(s, i) in
+        cf_up(s, i + 1, strb_add(acc, if c >= 97 and c <= 122 then chr(c - 32) else if c == 46 or c == 45 then "_" else chr(c)))
+fn cf_upper(s) = cf_up(s, 0, strb_new())
+fn cf_val(s) = [{s: s, j: jv_str(s), items: Nil, file: false}]
+fn cf_src(name, at, get, keys, canon) = {name: name, at: at, get: get, keys: keys, canon: canon, bad: ""}
+fn cf_same(k) = k
+
+## --- the sources ----------------------------------------------------------------------------------------------------------------------
+fn cf_line1(t) = if count(t) > 0 and at(t, count(t) - 1) == "\n" then (if count(t) > 1 and at(t, count(t) - 2) == "\r" then slice(t, 0, count(t) - 2) else slice(t, 0, count(t) - 1)) else t
+fn cf_getenv(p, k) =
+    let n = p + cf_upper(k) in
+    let v = os_getenv(n) in
+    let f = (if v == "" then os_getenv(n + "_FILE") else "") in
+    if v != "" then cf_val(v) else if f == "" then Nil else if fs_path_exists(f) != 1 then ctfail("config: " + n + "_FILE names a file that is not there: " + f + "\n") else cf_val(cf_line1(fs_read_file(f)))
+fn config_env(prefix) = cf_src("the environment", fn(k) => prefix + cf_upper(k), fn(k) => cf_getenv(prefix, k), Nil, cf_same)
+fn cf_indir(d, ns) = match ns
+    Nil        => Nil
+    Cons(h, t) => if fs_path_exists(d + "/" + h) == 1 then cf_val(cf_line1(fs_read_file(d + "/" + h))) else cf_indir(d, t)
+fn config_dir(path) = cf_src(path, fn(k) => path + "/" + k, fn(k) => cf_indir(path, [k, str_replace(k, ".", "_"), cf_upper(k)]), Nil, cf_same)
+
+fn cf_texts(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h.s, cf_texts(t))
+fn cf_flat(v, name, acc) =
+    if v.k == "obj" then
+        cf_flats(v.fields, name, acc)
+    else if v.k == "null" then
+        acc
+    else
+        Cons({k: name, v: {s: if v.k == "arr" then json_write(v) else v.s, j: v, items: if v.k == "arr" then cf_texts(v.items) else Nil, file: true}}, acc)
+fn cf_flats(fs, name, acc) = match fs
+    Nil        => acc
+    Cons(h, t) => cf_flats(t, name, cf_flat(h.value, if name == "" then h.key else name + "." + h.key, acc))
+fn cf_look(ps, k) = match ps
+    Nil        => Nil
+    Cons(h, t) => if h.k == k then [h.v] else cf_look(t, k)
+## an object is found by its own name too, for config_json
+fn cf_walk(v, k) = if k == "" then v else let i = str_find(k, ".", 0) in if i < 0 then json_get(v, k) else cf_walk(json_get(v, slice(k, 0, i)), slice(k, i + 1, count(k)))
+fn cf_infile(v, ps, k) = match cf_look(ps, k)
+    Nil        => let o = cf_walk(v, k) in if o.k == "obj" then [{s: json_write(o), j: o, items: Nil, file: true}] else Nil
+    Cons(h, t) => [h]
+fn cf_names(ps) = match ps
+    Nil        => Nil
+    Cons(h, t) => Cons(h.k, cf_names(t))
+fn cf_yaml(p) = let n = count(p) in n > 5 and slice(p, n - 5, n) == ".yaml" or n > 4 and slice(p, n - 4, n) == ".yml"
+fn cf_none(name, bad) = {cf_src(name, fn(k) => k + " in " + name, fn(k) => Nil, Nil, cf_same) with bad: bad}
+fn cf_of_json(name, v) = let ps = cf_flat(v, "", Nil) in cf_src(name, fn(k) => k + " in " + name, fn(k) => cf_infile(v, ps, k), cf_names(ps), cf_same)
+fn config_file(path) = if fs_path_exists(path) != 1 then cf_none(path, "there is no file " + path) else config_file_if(path)
+fn config_file_if(path) =
+    if fs_path_exists(path) != 1 then
+        cf_none(path, "")
+    else
+        let t = fs_read_file(path) in
+        let r = (if cf_yaml(path) then (let y = yaml_parse(t) in {ok: y.ok, value: y.value, err: y.err}) else let j = json_parse(t) in {ok: j.ok, value: j.value, err: j.err}) in
+        if not r.ok then
+            cf_none(path, path + ": " + r.err)
+        else if r.value.k != "obj" and r.value.k != "null" then
+            cf_none(path, path + ": not a set of names and values")
+        else
+            cf_of_json(path, r.value)
+
+## NAME=value, export NAME=value, "with \n", 'as it is', value # comment
+fn cf_dq(s, i, acc) =
+    if i >= count(s) or at(s, i) == "\"" then
+        strb_text(acc)
+    else if at(s, i) == "\\" and i + 1 < count(s) then
+        let c = at(s, i + 1) in
+        cf_dq(s, i + 2, strb_add(acc, if c == "n" then "\n" else if c == "t" then "\t" else if c == "r" then "\r" else c))
+    else
+        cf_dq(s, i + 1, strb_add(acc, at(s, i)))
+fn cf_envval(s) =
+    if at(s, 0) == "\"" then
+        cf_dq(s, 1, strb_new())
+    else if at(s, 0) == "'" then
+        let e = str_find(s, "'", 1) in slice(s, 1, if e < 0 then count(s) else e)
+    else
+        let e = str_find(s, " #", 0) in str_trim(if at(s, 0) == "#" then "" else if e < 0 then s else slice(s, 0, e))
+fn cf_envline(l0) =
+    let l1 = str_trim(l0) in
+    let l = (if slice(l1, 0, 7) == "export " then str_trim(slice(l1, 7, count(l1))) else l1) in
+    let e = str_find(l, "=", 0) in
+    if l == "" or at(l, 0) == "#" or e < 1 then Nil else [{k: str_trim(slice(l, 0, e)), v: str_trim(slice(l, e + 1, count(l)))}]
+fn cf_envlines(ls, acc) = match ls
+    Nil        => acc
+    Cons(h, t) => cf_envlines(t, match cf_envline(h)
+        Nil        => acc
+        Cons(p, u) => let v = cf_envval(p.v) in if v == "" then acc else Cons({k: p.k, v: (cf_val(v))[0]}, acc))
+fn cf_begins(s, p) = slice(s, 0, count(p)) == p
+fn cf_with(ks, p) = match ks
+    Nil        => Nil
+    Cons(h, t) => if cf_begins(h, p) then Cons(h, cf_with(t, p)) else cf_with(t, p)
+fn config_dotenv(path, prefix) =
+    let ps = (if fs_path_exists(path) != 1 then Nil else cf_envlines(str_split(fs_read_file(path), "\n"), Nil)) in
+    let name = fn(k) => prefix + cf_upper(k) in
+    cf_src(path, fn(k) => name(k) + " in " + path, fn(k) => cf_look(ps, name(k)), if prefix == "" then Nil else cf_with(cf_names(ps), prefix), name)
+fn cf_pairs(ps) = match ps
+    Nil        => Nil
+    Cons(h, t) => Cons({k: h.k, v: (cf_val(h.v))[0]}, cf_pairs(t))
+fn config_of(pairs) = let ps = cf_pairs(pairs) in cf_src("what was given", fn(k) => k, fn(k) => cf_look(ps, k), cf_names(ps), cf_same)
+
+## --- what was asked, found and wrong: lines in a buffer, so that the readers can be plain calls in a record ------------------------------
+fn cf_room() = 262144
+fn cf_new() = let b = buf_new(cf_room()) in let z = buf_set_u64le(b, 0, 8) in b
+fn cf_note(b, kind, s) =
+    let t = kind + str_replace(str_replace(s, "\r", " "), "\n", " ") + "\n" in
+    let n = buf_get_u64le(b, 0) in
+    if n + count(t) > cf_room() then ctfail("config: more names and messages than there is room for\n") else (let z = cf_put(b, n, t, 0) in buf_set_u64le(b, 0, n + count(t)))
+fn cf_put(b, n, t, i) = if i >= count(t) then 0 else let z = buf_set(b, n + i, ord_at(t, i)) in cf_put(b, n, t, i + 1)
+fn cf_lines(b) = str_split(buf_to_str(b, 8, buf_get_u64le(b, 0) - 8), "\n")
+fn cf_kind(ls, kind) = match ls
+    Nil        => Nil
+    Cons(h, t) => if h != "" and at(h, 0) == kind then Cons(slice(h, 1, count(h)), cf_kind(t, kind)) else cf_kind(t, kind)
+
+## --- the readers ------------------------------------------------------------------------------------------------------------------------
+fn cf_find(srcs, k) = match srcs
+    Nil        => Nil
+    Cons(s, t) => let pick = s.get in match pick(k)
+        Nil        => cf_find(t, k)
+        Cons(v, u) => let place = s.at in [{v: v, at: place(k)}]
+fn cf_places(srcs, k, acc) = match srcs
+    Nil        => acc
+    Cons(s, t) => let place = s.at in cf_places(t, k, acc + (if acc == "" then "" else ", ") + place(k))
+fn cf_short(s) = let r = redact(s) in if count(r) > 60 then slice(r, 0, 60) + ".." else r
+fn cf_tell(hid, s) = if hid then "[secret]" else cf_short(s)
+fn cf_take(c, name, d, zero, hid, f) = cf_takes(c, name, d, zero, hid, f, fn(v) => str(v))
+fn cf_takes(c, name, d, zero, hid, f, say) =
+    let k = cf_note(c.b, "K", name) in
+    match cf_find(c.src, name)
+        Nil        => match d
+            Nil        => let e = cf_note(c.b, "E", name + ": not set (looked for " + cf_places(c.src, name, "") + ")") in zero
+            Cons(v, t) => let s = cf_note(c.b, "S", name + " = " + cf_tell(hid, say(v)) + " (nothing was set)") in v
+        Cons(g, t) =>
+            let y = cf_note(c.b, "F", name) in
+            let r = f(g.v) in
+            if r.ok then
+                let s = cf_note(c.b, "S", name + " = " + cf_tell(hid, g.v.s) + " (" + g.at + ")") in r.v
+            else
+                let e = cf_note(c.b, "E", g.at + ": " + r.err + (if hid or g.v.s == "" then "" else ", and it is \"" + cf_short(g.v.s) + "\"")) in zero
+fn cf_yes(v) = {ok: true, v: v, err: ""}
+fn cf_no(v, err) = {ok: false, v: v, err: err}
+fn cf_plain(g) = if g.file and (g.j.k == "arr" or g.j.k == "obj") then cf_no("", "one value is expected, not several") else cf_yes(g.s)
+fn config_text(c, name, d) = cf_take(c, name, d, "", false, cf_plain)
+fn config_secret(c, name, d) = cf_take(c, name, d, "", true, fn(g) => if g.s == "" then cf_no("", "it is empty") else cf_plain(g))
+
+fn cf_digits(s, i) = if i >= count(s) then i else let c = ord_at(s, i) in if c >= 48 and c <= 57 then cf_digits(s, i + 1) else i
+fn cf_isint(s) = let a = (if at(s, 0) == "-" then 1 else 0) in count(s) > a and count(s) - a <= 18 and cf_digits(s, a) == count(s)
+fn cf_int(s, lo, hi) =
+    let err = (if lo == hi then "it must be " + str(lo) else "a whole number from " + str(lo) + " to " + str(hi) + " is expected") in
+    if not cf_isint(s) then cf_no(0, err) else let n = toint(s) in if n < lo or n > hi then cf_no(0, err) else cf_yes(n)
+fn config_int(c, name, lo, hi, d) = cf_take(c, name, d, lo, false, fn(g) => cf_int(str_trim(g.s), lo, hi))
+fn config_port(c, name, d) = config_int(c, name, 1, 65535, d)
+fn cf_bool(s) =
+    if s == "true" or s == "yes" or s == "on" or s == "1" then cf_yes(true) else if s == "false" or s == "no" or s == "off" or s == "0" then cf_yes(false) else cf_no(false, "true or false is expected")
+fn config_bool(c, name, d) = cf_takes(c, name, d, false, false, fn(g) => cf_bool(cf_lower(str_trim(g.s))), fn(v) => if v then "true" else "false")
+fn cf_lower(s) = cf_low(s, 0, "")
+fn cf_low(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in cf_low(s, i + 1, acc + chr(if c >= 65 and c <= 90 then c + 32 else c))
+fn cf_in(x, xs) = match xs
+    Nil        => false
+    Cons(h, t) => h == x or cf_in(x, t)
+fn cf_join(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cf_join(t, acc + (if acc == "" then "" else ", ") + h)
+fn config_one(c, name, choices, d) = cf_take(c, name, d, "", false, fn(g) => if cf_in(g.s, choices) then cf_yes(g.s) else cf_no("", "one of " + cf_join(choices, "") + " is expected"))
+fn cf_trims(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => let s = str_trim(h) in if s == "" then cf_trims(t) else Cons(s, cf_trims(t))
+fn config_list(c, name, d) = cf_takes(c, name, d, Nil, false, fn(g) => if g.file and g.j.k == "arr" then cf_yes(g.items) else if g.file and g.j.k == "obj" then cf_no(Nil, "a list is expected") else cf_yes(cf_trims(str_split(g.s, ","))), fn(v) => cf_join(v, ""))
+
+## number and unit, several times: 1h30m
+fn cf_unit_s(u) = if u == "" or u == "s" then 1 else if u == "m" or u == "min" then 60 else if u == "h" then 3600 else if u == "d" then 86400 else 0
+fn cf_unit_b(u) =
+    if u == "" or u == "B" then 1 else if u == "KiB" or u == "K" then 1024 else if u == "MiB" or u == "M" then 1048576 else if u == "GiB" or u == "G" then 1073741824 else if u == "kB" or u == "KB" then 1000 else if u == "MB" then 1000000 else if u == "GB" then 1000000000 else 0
+fn cf_alpha(s, i) = if i < count(s) and (ord_at(s, i) >= 97 and ord_at(s, i) <= 122 or ord_at(s, i) >= 65 and ord_at(s, i) <= 90) then cf_alpha(s, i + 1) else i
+fn cf_amount(s, i, acc, unit) =
+    if i >= count(s) then
+        (if i == 0 then 0 - 1 else acc)
+    else
+        let e = cf_digits(s, i) in
+        let a = cf_alpha(s, e) in
+        let u = unit(slice(s, e, a)) in
+        if e == i or e - i > 9 or u == 0 or a == e and (i > 0 or a < count(s)) then 0 - 1 else cf_amount(s, a, acc + toint(slice(s, i, e)) * u, unit)
+fn config_seconds(c, name, d) = cf_take(c, name, d, 1, false, fn(g) => let n = cf_amount(str_trim(g.s), 0, 0, cf_unit_s) in if n < 0 then cf_no(1, "a time such as 30s, 5m or 1h30m is expected") else cf_yes(n))
+fn config_bytes(c, name, d) = cf_take(c, name, d, 1, false, fn(g) => let n = cf_amount(str_trim(g.s), 0, 0, cf_unit_b) in if n < 0 then cf_no(1, "a size such as 512, 64KiB or 10MB is expected") else cf_yes(n))
+fn cf_url(s, schemes) =
+    let i = str_find(s, "://", 0) in
+    let bad = fn(u) => cf_no("", "an address that begins with " + cf_join(schemes, "") + ":// is expected") in
+    if i < 1 or not cf_in(slice(s, 0, i), schemes) then
+        bad(0)
+    else if i + 3 >= count(s) or at(s, i + 3) == "/" or at(s, i + 3) == ":" or str_find(s, " ", 0) >= 0 or str_find(s, "\n", 0) >= 0 then
+        cf_no("", "the address has no host, or a space in it")
+    else
+        cf_yes(s)
+fn config_url(c, name, schemes, d) = cf_take(c, name, d, "", false, fn(g) => cf_url(g.s, schemes))
+fn config_json(c, name, d) = cf_takes(c, name, d, jv_null(), false, fn(g) => if g.file then cf_yes(g.j) else let r = json_parse(g.s) in if r.ok then cf_yes(r.value) else cf_no(jv_null(), "not JSON, " + r.err), json_write)
+fn config_as(c, name, d, zero, f) = cf_takes(c, name, d, zero, false, fn(g) => let p = cf_plain(g) in if p.ok then f(g.s) else cf_no(zero, p.err), fn(v) => "the default")
+
+fn cf_again(b, kind, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let z = cf_note(b, kind, h) in cf_again(b, kind, t)
+fn config_maybe(c, what, f) =
+    let b = cf_new() in
+    let v = f({src: c.src, b: b}) in
+    let ls = cf_lines(b) in
+    let a = cf_again(c.b, "K", cf_kind(ls, "K")) in
+    match cf_kind(ls, "F")
+        Nil        => let s = cf_note(c.b, "S", what + " is left out (nothing was set)") in Nil
+        Cons(h, t) => let x = cf_again(c.b, "F", cf_kind(ls, "F")) + cf_again(c.b, "E", cf_kind(ls, "E")) + cf_again(c.b, "S", cf_kind(ls, "S")) in [v]
+
+## --- all together -------------------------------------------------------------------------------------------------------------------------
+## how many letters apart two names are
+fn cf_min(a, b) = if a < b then a else b
+fn cf_row(a, ca, b, j, prev, left, diag, acc) = match prev
+    Nil        => cf_rev(acc, Nil)
+    Cons(up, t) => let x = cf_min(cf_min(up + 1, left + 1), diag + (if ord_at(b, j) == ca then 0 else 1)) in cf_row(a, ca, b, j + 1, t, x, up, Cons(x, acc))
+fn cf_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cf_rev(t, Cons(h, acc))
+fn cf_first(i, n) = if i > n then Nil else Cons(i, cf_first(i + 1, n))
+fn cf_last(xs, d) = match xs
+    Nil        => d
+    Cons(h, t) => cf_last(t, h)
+fn cf_rows(a, b, i, prev) = if i >= count(a) then cf_last(prev, i) else cf_rows(a, b, i + 1, cf_row(a, ord_at(a, i), b, 0, prev, i + 1, i, Nil))
+fn cf_apart(a, b) = if count(a) > 80 or count(b) > 80 then 99 else cf_rows(a, b, 0, cf_first(1, count(b)))
+fn cf_near(k, ks, best, n) = match ks
+    Nil        => best
+    Cons(h, t) => let d = cf_apart(k, h) in if d < n then cf_near(k, t, h, d) else cf_near(k, t, best, n)
+fn cf_map(xs, f) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(f(h), cf_map(t, f))
+## asked by its own name, or inside one that was asked as a whole (config_json)
+fn cf_asked(k, ks) = match ks
+    Nil        => false
+    Cons(h, t) => k == h or cf_begins(k, h + ".") or cf_asked(k, t)
+fn cf_extra(s, keys, asked, b) = match keys
+    Nil        => 0
+    Cons(k, t) =>
+        let z = (if cf_asked(k, asked) then 0 else let n = cf_near(k, asked, "", 3) in cf_note(b, "E", k + " in " + s.name + ": the program has no such setting" + (if n == "" then "" else "; is it " + n + "?"))) in
+        cf_extra(s, t, asked, b)
+fn cf_extras(srcs, names, b) = match srcs
+    Nil        => 0
+    Cons(s, t) =>
+        let z = (if s.bad != "" then cf_note(b, "E", s.bad) else cf_extra(s, s.keys, cf_map(names, s.canon), b)) in
+        cf_extras(t, names, b)
+fn cf_list(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cf_list(t, acc + (if acc == "" then "" else "\n") + h)
+fn config_try(sources, f) =
+    let c = {src: sources, b: cf_new()} in
+    let v = f(c) in
+    let z = cf_extras(sources, cf_kind(cf_lines(c.b), "K"), c.b) in
+    let ls = cf_lines(c.b) in
+    let err = cf_list(cf_kind(ls, "E"), "") in
+    {ok: err == "", v: v, err: err, told: cf_list(cf_kind(ls, "S"), "")}
+fn config_load(sources, f) =
+    let r = config_try(sources, f) in
+    if r.ok then r.v else (let z = os_fd_write(2, "the settings are not right:\n  " + str_replace(r.err, "\n", "\n  ") + "\n") in let y = os_exit(78) in r.v)
+
+## --- tests ---------------------------------------------------------------------------------------------------------------------------------
+fn cf_t_is(what, a, b) = if a == b then true else let z = os_fd_write(2, what + "\n  is:     " + a + "\n  wanted: " + b + "\n") in false
+fn cf_t_shop(c) = {port: config_port(c, "port", [8080]), db: config_secret(c, "db.url", Nil), slow: config_seconds(c, "db.slow", [5]), tags: config_list(c, "tags", [Nil]),
+    mode: config_one(c, "mode", ["test", "live"], ["test"]), big: config_bytes(c, "upload.max", [1048576]), tls: config_bool(c, "tls", [false]),
+    site: config_url(c, "site", ["https", "http"], ["http://localhost"]), mail: config_maybe(c, "smtp", fn(c) => {host: config_text(c, "smtp.host", Nil), pass: config_secret(c, "smtp.pass", Nil)})}
+fn cf_t_of(kvs) = config_try([config_of(kvs)], cf_t_shop)
+fn cf_t_tmp(n) = let d = os_getenv(if os_platform() == "windows" then "TEMP" else "TMPDIR") in (if d == "" then "/tmp" else str_replace(d, "\\", "/")) + "/lume_cf_" + str(os_getpid()) + n
+fn test_config_types() =
+    let r = cf_t_of([{k: "db.url", v: "postgres://a:b@h/d"}, {k: "port", v: " 81 "}, {k: "db.slow", v: "1h30m"}, {k: "tags", v: "a, b,,c "}, {k: "mode", v: "live"}, {k: "upload.max", v: "10MB"}, {k: "tls", v: "ON"}, {k: "site", v: "https://x.com"}, {k: "smtp.host", v: "m"}, {k: "smtp.pass", v: "p"}]) in
+    let s = r.v in
+    cf_t_is("err", r.err, "") and r.ok and s.port == 81 and s.slow == 5400 and s.tags == ["a", "b", "c"] and s.mode == "live" and s.big == 10000000 and s.tls and s.site == "https://x.com" and s.db == "postgres://a:b@h/d" and (s.mail[0]).pass == "p"
+fn test_config_defaults() =
+    let r = cf_t_of([{k: "db.url", v: "x"}]) in
+    r.ok and r.v.port == 8080 and r.v.mail == Nil and r.v.tags == Nil and not r.v.tls and cf_t_is("told", r.told, "port = 8080 (nothing was set)\ndb.url = [secret] (db.url)\ndb.slow = 5 (nothing was set)\ntags =  (nothing was set)\nmode = test (nothing was set)\nupload.max = 1048576 (nothing was set)\ntls = false (nothing was set)\nsite = http://localhost (nothing was set)\nsmtp is left out (nothing was set)")
+## everything that is wrong, at once; no secret in it
+fn test_config_all_errors() =
+    let r = cf_t_of([{k: "prot", v: "81"}, {k: "port", v: "70000"}, {k: "db.slow", v: "5 minutes"}, {k: "mode", v: "prod"}, {k: "upload.max", v: "1h"}, {k: "tls", v: "maybe"}, {k: "site", v: "ftp://u:hunter2@x"}, {k: "smtp.pass", v: "hunter2"}]) in
+    not r.ok and cf_t_is("errors", r.err, "port: a whole number from 1 to 65535 is expected, and it is \"70000\"\ndb.url: not set (looked for db.url)\ndb.slow: a time such as 30s, 5m or 1h30m is expected, and it is \"5 minutes\"\nmode: one of test, live is expected, and it is \"prod\"\nupload.max: a size such as 512, 64KiB or 10MB is expected, and it is \"1h\"\ntls: true or false is expected, and it is \"maybe\"\nsite: an address that begins with https, http:// is expected, and it is \"ftp://u:[redacted]@x\"\nsmtp.host: not set (looked for smtp.host)\nprot in what was given: the program has no such setting; is it port?")
+fn test_config_amounts() =
+    let s = fn(t) => cf_amount(t, 0, 0, cf_unit_s) in
+    let b = fn(t) => cf_amount(t, 0, 0, cf_unit_b) in
+    s("90") == 90 and s("2d") == 172800 and s("1m30s") == 90 and s("") == 0 - 1 and s("m") == 0 - 1 and s("1m30") == 0 - 1 and s("5x") == 0 - 1 and s("-5") == 0 - 1 and s("1.5h") == 0 - 1 and s("9999999999s") == 0 - 1 and b("64KiB") == 65536 and b("2G") == 2147483648 and b("1 MB") == 0 - 1
+fn test_config_sources() =
+    let d = cf_t_tmp("") in
+    let z = fs_mkdir(d) in
+    let a = fs_write_sync(d + "/db_url", "from the folder\n") in
+    let b = fs_write_sync(d + "/s.yaml", "port: 90\ndb:\n  url: from the file\n  slow: 7\ntags: [x, y]\nmode: live\nsite:\n") in
+    let e = fs_write_sync(d + "/s.env", "# mine\nexport CFT_PORT=91\nCFT_MODE='test' \nCFT_SITE=\"https://e\\\"x\"\nCFT_TLS=yes # really\nOTHER=1\n") in
+    let x = os_setenv("CFT_DB_SLOW", "2m") in
+    let y = os_setenv("CFT_UPLOAD_MAX_FILE", d + "/max") in
+    let w = fs_write_sync(d + "/max", "1KiB\r\n") in
+    let r = config_try([config_env("CFT_"), config_dir(d), config_dotenv(d + "/s.env", "CFT_"), config_file(d + "/s.yaml"), config_file_if(d + "/none.json")], cf_t_shop) in
+    let bad = config_try([config_dotenv(d + "/s.env", "CFT_"), config_file(d + "/none.json")], fn(c) => config_int(c, "port", 1, 90, Nil)) in
+    let v = r.v in
+    let q = [os_unsetenv("CFT_DB_SLOW"), os_unsetenv("CFT_UPLOAD_MAX_FILE"), fs_remove(d + "/db_url"), fs_remove(d + "/s.yaml"), fs_remove(d + "/s.env"), fs_remove(d + "/max"), fs_rmdir(d)] in
+    cf_t_is("err", r.err, "") and v.port == 91 and v.db == "from the folder" and v.slow == 120 and v.tags == ["x", "y"] and v.mode == "test" and v.big == 1024 and v.tls and cf_t_is("site", v.site, "https://e\"x")
+        and cf_t_is("bad", str_replace(bad.err, d, "D"), "CFT_PORT in D/s.env: a whole number from 1 to 90 is expected, and it is \"91\"\nCFT_TLS in D/s.env: the program has no such setting\nCFT_SITE in D/s.env: the program has no such setting\nCFT_MODE in D/s.env: the program has no such setting\nthere is no file D/none.json")
+fn test_config_json_and_own() =
+    let d = cf_t_tmp(".json") in
+    let z = fs_write_sync(d, "\{\"routes\":[\{\"to\":\"a\"}],\"limits\":\{\"a\":1,\"b\":2},\"even\":4,\"ver\":1.10,\"port\":[1]}") in
+    let f = fn(s) => if cf_isint(s) and toint(s) % 2 == 0 then cf_yes(toint(s)) else cf_no(0, "an even number is expected") in
+    let r = config_try([config_file(d)], fn(c) => {r: config_json(c, "routes", Nil), l: config_json(c, "limits", Nil), e: config_as(c, "even", Nil, 0, f), v: config_text(c, "ver", Nil), p: config_text(c, "port", Nil)}) in
+    let y = fs_remove(d) in
+    json_str(json_get(json_at(r.v.r, 0), "to")) == "a" and json_int(json_get(r.v.l, "b")) == 2 and r.v.e == 4 and r.v.v == "1.10" and cf_t_is("err", str_replace(r.err, d, "F"), "port in F: one value is expected, not several, and it is \"[1]\"")
