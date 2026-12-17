@@ -17,10 +17,10 @@ verify), 125 to 127 (the web target), then the rest by impact.
 |---|---|---|
 | 1 | The battery on the Acer | part: 439/0 on d9885f69; to run again on every delivered version |
 | 2 | The test universe on the Mac | done: 175 files clean on db16c1c2 |
-| 3 | PostgreSQL client library on Linux and Windows | outside: no server there; runs on the Mac |
-| 4 | DuckDB on Linux and Windows | outside: no library there; runs on the Mac |
+| 3 | PostgreSQL client library on Linux and Windows | done: PostgreSQL 18.7 on the Acer, Linux (`postgres_ok.src` 25/0) and Windows (`db_windows_ok.src`) |
+| 4 | DuckDB on Linux and Windows | done: DuckDB 2.0.1 on the Acer, Linux (`duckdb_ok.src` 20/0) and Windows (`db_windows_ok.src`) |
 | 5 | Go session on Linux and Windows | confirm: only the Acer has Go |
-| 6 | F#, Octave, MATLAB, Swift through the isolated door | outside: never ran on any machine |
+| 6 | F#, Octave, MATLAB, Swift through the isolated door | done on the Mac: F# (.NET 10.0.405), Octave 10.3 (`matlab` is the same program), Swift 6.2.4; `lchameleon.src` 135/0 |
 | 7 | Every installed language on the Acer | done: lchameleon 135/0 |
 | 8 | Windows Hello, WebAuthn prompt, XInput pad, Wintun adapter, elevated NRPT | outside: hardware or an elevated session |
 | 9 | Check of the large LumeDesk modules | done: the developer checks the whole application |

@@ -34,7 +34,10 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   version).
 - CHAMELEON, SWIFT: it HAS run: `chameleon_run("swift", ..)` with Apple Swift 6.2.4 on the Mac (Xcode, /usr/bin/swift): Foundation,
   stdout, stderr and exit status 5 come back; test_every_installed_language_runs covers it there. `matlab` is an alias of
-  Octave by the manual. Never run anywhere: F# (needs the .NET SDK) and Octave; PostgreSQL and DuckDB only on the Mac.
+  Octave by the manual. F# and Octave ran on
+  the Mac too (`~/lume-langs/dotnet`, `~/lume-langs/octave` from conda: it needs OCTAVE_HOME, else it walks the disk and
+  crashes; `env5.sh` sets all). Acer: PostgreSQL 18 (apt, role root, database lumetest, unix socket) and
+  `/root/lume-langs/duckdb`; Windows: `C:\lume-langs` (portable PostgreSQL, duckdb.dll, a Lume tree, `run_db.ps1`).
 - VERIFY: 21 real modules on the Acer, `--jobs=1`: 408 s -> 141 s; 52 s of what is left is lchameleon.src running the
   installed languages. `certify` asks for the lean check (LUME_CHECK_LEAN in `lcert_certify`): same certificates.
 - REQUEST LEDGER: `docs/47-request-ledger.md`, one numbered table of everything asked for (160 items, status per

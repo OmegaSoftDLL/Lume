@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Manual: the list of reserved words is the compiler's own.
 - `lume verify`: the prove step uses what the check step just proved for the same text (`lume prove --lean`); it proved
   and compiled the whole program a second time.
+- Chameleon: F# (.NET 10) and Octave 10.3 (`octave` = `matlab`) ran for real through the isolated door; DuckDB 2.0.1 and
+  PostgreSQL 18.7 through the C ABI door on Linux and Windows too (`tests/chameleon/db/db_windows_ok.src`).
 - `lume certify` does not generate the program's code any more; the certificates are the same bytes.
 - `--timings`: every phase of the driver is timed and the last line gives the whole command and what no phase accounts
   for, on a refused command too.

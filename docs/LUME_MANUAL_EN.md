@@ -791,11 +791,11 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      the real DuckDB library through the same door (`duckdb_open_lib(door, lib, path)`, `duckdb_exec`,
      `duckdb_query(db, sql, params)` -> `cols`, `rows`, `changed`; `duckdb_query_typed`): DuckDB is a file the
      program brings, opened under contract with `(door.open_pinned)(path, sha256)`. Run against libduckdb 2.0.1
-     on macOS. `use std/postgres` is PostgreSQL's own client library (libpq) through the same door:
+     on Linux, Windows and macOS. `use std/postgres` is PostgreSQL's own client library (libpq) through the same door:
      `postgres_open(door, conninfo)` (Linux, the system's libpq.so.5) or `postgres_open_lib(door, lib, conninfo)`
      over a library the program opened, `postgres_exec`, `postgres_query(db, sql, params)` (params bound to
      $1 $2 ..., never spliced into the SQL), `postgres_query_typed`, `postgres_version`, `postgres_close`. Run
-     against a PostgreSQL 17.6 server on macOS. A library that needs other libraries of its own folder (libpq
+     against PostgreSQL 18.7 on Linux and Windows and 17.6 on macOS. A library that needs other libraries of its own folder (libpq
      needs the libssl and libcrypto beside it) enters with `cabi_open_pinned_set(pins)`: a list of
      `cabi_pin(path, sha256_hex)`, the dependencies first, the library to open last; each file under its own
      SHA-256.
@@ -843,7 +843,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      (pwsh, powershell), `harbour` = `clipper` = `xbase` (hbrun), `wasm` (node); compiled first, then run: `c`
      (cc, gcc, clang), `cpp` (c++, g++, clang++), `rust` (rustc), `cobol` (cobc), `fortran` (gfortran),
      `pascal` (fpc), `ada` (gnatmake), `objc` (clang, gcc). `chameleon_runtime(lang)` is the runtime's path or
-     an empty string when it is not installed; `chameleon_languages()` lists the names.
+     an empty string when it is not installed; `chameleon_languages()` lists the names. A runtime sees the
+     environment of the program: an Octave from conda needs OCTAVE_HOME (its folder), a JDK outside PATH JAVA_HOME.
      Nothing runs on the word of PATH alone: the runtime found there must be vouched for by the system (Windows:
      a valid Authenticode or catalog signature; Linux: a root-owned file in root-owned folders), else the call is
      refused. A runtime installed elsewhere runs under contract: `chameleon_run_pinned(lang, chameleon_pin(path,

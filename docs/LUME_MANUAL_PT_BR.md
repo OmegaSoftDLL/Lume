@@ -764,12 +764,12 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      Python sem copia). `use std/duckdb` e a biblioteca DuckDB real pela mesma porta (`duckdb_open_lib(porta,
      lib, caminho)`, `duckdb_exec`, `duckdb_query(db, sql, params)` -> `cols`, `rows`, `changed`;
      `duckdb_query_typed`): o DuckDB e um arquivo que o programa traz, aberto sob contrato com
-     `(porta.open_pinned)(caminho, sha256)`. Executado contra a libduckdb 2.0.1 no macOS. `use std/postgres`
+     `(porta.open_pinned)(caminho, sha256)`. Executado contra a libduckdb 2.0.1 no Linux, Windows e macOS. `use std/postgres`
      e a biblioteca cliente do proprio PostgreSQL (libpq) pela mesma porta: `postgres_open(porta, conninfo)`
      (Linux, a libpq.so.5 do sistema) ou `postgres_open_lib(porta, lib, conninfo)` sobre uma biblioteca que o
      programa abriu, `postgres_exec`, `postgres_query(db, sql, params)` (params ligados a $1 $2 ..., nunca
      colados no SQL), `postgres_query_typed`, `postgres_version`, `postgres_close`. Executado contra um
-     servidor PostgreSQL 17.6 no macOS. Uma biblioteca que precisa de outras da propria pasta (a libpq precisa
+     servidor PostgreSQL 18.7 no Linux e no Windows e 17.6 no macOS. Uma biblioteca que precisa de outras da propria pasta (a libpq precisa
      da libssl e da libcrypto ao lado dela) entra com `cabi_open_pinned_set(pins)`: uma lista de
      `cabi_pin(caminho, sha256_hex)`, as dependencias primeiro, a biblioteca a abrir por ultimo; cada arquivo
      sob o proprio SHA-256.
@@ -818,7 +818,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      `wasm` (node); compilados antes e depois executados: `c` (cc, gcc, clang), `cpp` (c++, g++, clang++),
      `rust` (rustc), `cobol` (cobc), `fortran` (gfortran), `pascal` (fpc), `ada` (gnatmake), `objc` (clang,
      gcc). `chameleon_runtime(ling)` e o
-     caminho do runtime ou texto vazio quando nao esta instalado; `chameleon_languages()` lista os nomes.
+     caminho do runtime ou texto vazio quando nao esta instalado; `chameleon_languages()` lista os nomes. O
+     runtime ve o ambiente do programa: um Octave do conda precisa de OCTAVE_HOME (a pasta dele), um JDK fora do
+     PATH precisa de JAVA_HOME.
      Nada roda so pela palavra do PATH: o runtime achado la precisa ser garantido pelo sistema (Windows: assinatura
      Authenticode ou de catalogo valida; Linux: arquivo do root em pastas do root), senao a chamada e recusada. Um
      runtime instalado em outro lugar roda sob contrato: `chameleon_run_pinned(ling, chameleon_pin(caminho,
