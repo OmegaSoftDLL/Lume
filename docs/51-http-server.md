@@ -137,6 +137,9 @@ print httpd_run({httpd_options("0.0.0.0", 8080) with log: 2, linger: 5000, obs: 
   and no known form cannot be recognized: do not write it.
 
 `scripts/observe_selftest.src` runs all of it: three processes, a collector that is busy at first, a server that is asked to stop.
+`scripts/observe_real_selftest.src` does it with the real ones (2026-12-17, Linux): the OpenTelemetry Collector 0.167.0 takes the traces, the
+metrics and the logs and gives the metrics to Prometheus 3.17.0 through its OTLP receiver, and Prometheus reads `/metrics` of the three
+processes with the key; the spans keep the trace of who called, the counts agree, no secret reaches either.
 
 ## Stopping
 

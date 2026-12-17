@@ -1,0 +1,119 @@
+# observe_real_selftest.src -- a 100% Lume self-test: what a server tells about itself, to a real OpenTelemetry Collector and a real Prometheus.
+#   Usage:  lume run scripts/observe_real_selftest.src
+#     LUME_TEST_OTELCOL       the OTLP/HTTP address of the collector ("http://127.0.0.1:14318"). Without it the test says so and passes
+#     LUME_TEST_OTELCOL_DIR   the folder where the collector's file exporters write traces.jsonl, metrics.jsonl and logs.jsonl
+#     LUME_TEST_PROMETHEUS    the address of Prometheus ("http://127.0.0.1:19090"); it gets the metrics from the collector (its OTLP receiver)
+#     LUME_TEST_PROM_PORT     the port where Prometheus reads /metrics of the server, with job "shop-scrape" and the bearer key "k1"
+#   LUME_BIN names the driver, LUME_SELFTEST_DIR the scratch.
+use std/netctl
+use std/http
+use std/json
+use std/text
+use std/sysinfo
+
+fn or_bin() = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn or_work() = let e = os_getenv("LUME_SELFTEST_DIR") in if e == "" then "lume_observe_real_selftest" else e
+fn or_path(name) = or_work() + "/" + name
+fn or_exe(name) = or_path(name) + (if os_platform() == "windows" then ".exe" else "")
+fn or_mark(name, ok, why) = (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + slice(why, 0, 1500)) + "\n"
+fn or_server() =
+    "use std/httpd\nuse std/otlp\nuse std/observe\n" +
+    "fn buy(q) =\n    let o = httpd_obs(q) in\n" +
+    "    let n = obs_span(o, \"db.insert\", [obs_s(\"db.system.name\", \"postgresql\"), obs_s(\"db.password\", \"hunter2\")], fn(o2) => let z = os_sleep_ms(3) in httpd_int(q, \"id\")) in\n" +
+    "    let c = obs_count(o, \"orders.made\", [obs_s(\"kind\", \"new\")], 1) in\n" +
+    "    let l = obs_log(o, \"info\", \"order made with token=hunter2\", [obs_n(\"id\", n), obs_s(\"paid\", \"4242 4242 4242 4242\")]) in\n" +
+    "    httpd_text(200, ((obs_header(o))[0]).v)\n" +
+    "fn routes() = [httpd_route(\"GET\", \"/orders/<id:int>\", buy), httpd_route(\"GET\", \"/bad\", fn(q) => ctfail(\"no answer from postgres://app:hunter2@db/x\")), httpd_health(\"/healthz\"), httpd_metrics(\"/metrics\", \"k1\")]\n" +
+    "print httpd_run(\{httpd_options(\"127.0.0.1\", toint(os_getenv(\"RT_PORT\"))) with workers: 3, log: 0, obs: [otlp(obs_help(obs_new(\"shop\"), \"orders.made\", \"Orders that were made\"))]\}, httpd_app(routes(), Nil))\n"
+fn or_get(base, path, hs) = http_request("GET", base + path, hs, "", 5000)
+fn or_up(base, n) = if (or_get(base, "/healthz", Nil)).status == 200 then true else if n == 0 then false else let z = os_sleep_ms(50) in or_up(base, n - 1)
+fn or_set(vs) = match vs
+    Nil        => 0
+    Cons(h, t) => let z = os_setenv(h.k, h.v) in or_set(t)
+fn or_build(name, text) = let w = fs_write_sync(or_path(name + ".src"), text) in let r = os_run_capture(or_bin(), ["build", or_path(name + ".src"), "-o", or_exe(name)], or_path("b.out"), or_path("b.err")) in if r == 0 then "" else fs_read_file(or_path("b.out")) + fs_read_file(or_path("b.err"))
+fn or_parent() = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+fn or_orders(base, n, acc) = if n == 0 then acc else or_orders(base, n - 1, Cons((or_get(base, "/orders/" + str(n), [{k: "traceparent", v: or_parent()}])).body, acc))
+## what the collector wrote for a kind, one message of OTLP/JSON a line
+fn or_file(kind) = let f = os_getenv("LUME_TEST_OTELCOL_DIR") + "/" + kind + ".jsonl" in if fs_path_exists(f) == 1 then fs_read_file(f) else ""
+fn or_msgs(kind) = or_parse(str_lines(or_file(kind)))
+fn or_parse(ls) = match ls
+    Nil        => Nil
+    Cons(h, t) => if h == "" then or_parse(t) else let p = json_parse(h) in if p.ok then Cons(p.value, or_parse(t)) else or_parse(t)
+fn or_items(v, i, acc) = let x = json_at(v, i) in if json_kind(x) == "none" then acc else or_items(v, i + 1, Cons(x, acc))
+## every element at the end of a path of arrays: "resourceSpans", "scopeSpans", "spans"
+fn or_deep(xs, path) = match path
+    Nil        => xs
+    Cons(p, r) => or_deep(or_down(xs, p, Nil), r)
+fn or_down(xs, p, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => or_down(t, p, or_items(json_get(h, p), 0, acc))
+fn or_spans() = or_deep(or_msgs("traces"), ["resourceSpans", "scopeSpans", "spans"])
+fn or_logs() = or_deep(or_msgs("logs"), ["resourceLogs", "scopeLogs", "logRecords"])
+fn or_metrics() = or_deep(or_msgs("metrics"), ["resourceMetrics", "scopeMetrics", "metrics"])
+fn or_named(xs, name) = match xs
+    Nil        => Nil
+    Cons(h, t) => if json_str(json_get(h, "name")) == name then Cons(h, or_named(t, name)) else or_named(t, name)
+fn or_wait(f, n) = if f(0) then true else if n == 0 then false else let z = os_sleep_ms(200) in or_wait(f, n - 1)
+fn or_isin(id, xs) = match xs
+    Nil        => false
+    Cons(h, t) => json_str(json_get(h, "spanId")) == id or or_isin(id, t)
+fn or_kids(xs, parents) = match xs
+    Nil        => 0
+    Cons(h, t) => (if or_isin(json_str(json_get(h, "parentSpanId")), parents) then 1 else 0) + or_kids(t, parents)
+fn or_from(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => (if json_str(json_get(h, "parentSpanId")) == "00f067aa0ba902b7" and json_str(json_get(h, "traceId")) == "4bf92f3577b34da6a3ce929d0e0e4736" then 1 else 0) + or_from(t)
+## the largest count the collector was told for a counter (the points of every message)
+fn or_counter() = or_max(or_points(or_named(or_metrics(), "orders.made"), Nil), 0 - 1)
+fn or_points(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => or_points(t, or_items(json_get(json_get(h, "sum"), "dataPoints"), 0, acc))
+fn or_max(xs, m) = match xs
+    Nil        => m
+    Cons(h, t) => let v = toint(json_str(json_get(h, "asInt"))) in or_max(t, if v > m then v else m)
+fn or_clean(s) = str_contains(s, "hunter2") == 0 and str_contains(s, "4242 4242") == 0
+## a question to Prometheus: the value of the first series, "" when there is none
+fn or_ask(q) =
+    let r = or_get(os_getenv("LUME_TEST_PROMETHEUS"), "/api/v1/query?query=" + or_pct(q, 0, ""), Nil) in
+    let p = json_parse(r.body) in
+    if r.status != 200 or not p.ok then "status " + str(r.status) else json_str(json_pointer(p.value, "/data/result/0/value/1"))
+fn or_pct(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in or_pct(s, i + 1, acc + (if c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 95 then chr(c) else "%" + or_hex2(c)))
+fn or_hex2(c) = at("0123456789ABCDEF", c / 16) + at("0123456789ABCDEF", c % 16)
+
+fn or_main() =
+    if os_getenv("LUME_TEST_OTELCOL") == "" then
+        "  skipped: LUME_TEST_OTELCOL names no collector\n"
+    else
+        let d = fs_mkdir(or_work()) in
+        let b = or_build("server", or_server()) in
+        if b != "" then or_mark("the server is built", false, b) else or_run(toint(os_getenv("LUME_TEST_PROM_PORT")))
+fn or_run(port) =
+    let base = "http://127.0.0.1:" + str(port) in
+    let e = or_set([{k: "RT_PORT", v: str(port)}, {k: "OTEL_EXPORTER_OTLP_ENDPOINT", v: os_getenv("LUME_TEST_OTELCOL")}, {k: "OTEL_METRIC_EXPORT_INTERVAL", v: "1000"}, {k: "OTEL_LOGS_EXPORTER", v: "otlp"}, {k: "OTEL_RESOURCE_ATTRIBUTES", v: "deployment.environment.name=test"}]) in
+    let s = os_spawn_capture(or_exe("server"), Nil, or_path("s.out"), or_path("s.err")) in
+    let up = or_up(base, 100) in
+    let heads = or_orders(base, 8, Nil) in
+    let bad = or_get(base, "/bad", Nil) in
+    let w = or_wait(fn(u) => count(or_named(or_spans(), "db.insert")) == 8 and or_counter() == 8 and count(or_logs()) >= 8, 100) in
+    let spans = or_spans() in
+    let root = or_named(spans, "GET /orders/<id:int>") in
+    let kid = or_named(spans, "db.insert") in
+    let err = or_named(spans, "GET /bad") in
+    let logs = or_logs() in
+    let pw = or_wait(fn(u) => or_ask("orders_made_total\{job=\"shop-scrape\"}") == "8" and or_ask("orders_made_total\{job=\"shop\"}") == "8", 100) in
+    let scraped = or_ask("orders_made_total\{job=\"shop-scrape\"}") in
+    let pushed = or_ask("orders_made_total\{job=\"shop\"}") in
+    let upq = or_ask("up\{job=\"shop-scrape\"}") in
+    let dur = or_ask("sum(http_server_request_duration_seconds_count\{job=\"shop-scrape\",http_route=\"/orders/<id:int>\"})") in
+    let k = os_kill(s, 9) + os_waitpid(s) in
+    let all = or_file("traces") + or_file("logs") + or_file("metrics") in
+    or_mark("the server starts", up, fs_read_file(or_path("s.err"))) +
+    or_mark("the collector has the spans, with the trace of who called", w and count(root) == 8 and or_from(root) == 8 and count(kid) == 8 and or_kids(kid, root) == 8, str(count(root)) + " " + str(count(kid)) + " " + fs_read_file(or_path("s.err"))) +
+    or_mark("a failure is one in its span", count(err) == 1 and bad.status == 500 and json_int(json_pointer(err[0], "/status/code")) == 2, str(count(err)) + " " + str(bad.status)) +
+    or_mark("the collector has the count", or_counter() == 8, str(or_counter())) +
+    or_mark("the collector has the logs, with the trace", count(logs) >= 8 and str_contains(or_file("logs"), "4bf92f3577b34da6a3ce929d0e0e4736") == 1, str(count(logs))) +
+    or_mark("no secret reached the collector", count(all) > 5000 and or_clean(all), slice(all, 0, 600)) +
+    or_mark("Prometheus read the page of the three processes", pw and scraped == "8" and upq == "1" and dur == "8", scraped + " " + upq + " " + dur) +
+    or_mark("Prometheus has the count the collector gave it", pushed == "8", pushed)
+
+print or_main()
