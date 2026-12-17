@@ -60,6 +60,20 @@ To change the key: put the new one in front, `SESSION_KEYS=new,old`, and take th
 `session_same_site(origins)` answers 403 to a request that changes something and was sent by a page of another site. It goes by what the
 browser says (`Sec-Fetch-Site`, `Origin`), so a GET must never change anything.
 
+## Passwords
+
+```
+use std/password
+
+let stored = password_hash(pw)                    # $argon2id$v=19$m=19456,t=2,p=1$<salt>$<hash>, for the database
+let ok = password_verify(stored, pw)              # constant time
+let again = password_needs_rehash(stored)         # weaker settings than these: hash it again at this login
+```
+
+Argon2id with the settings OWASP gives (19 MiB, 2 passes, 1 lane), in the PHC form other programs read: a hash made by Node (OpenSSL) is
+checked in the tests. A stored text that asks for more than 256 MiB or 16 passes is refused, not computed. When the name of the login is not
+known, check `password_dummy()` anyway, so that a wrong name and a wrong password take the same time.
+
 ## Tokens
 
 ```

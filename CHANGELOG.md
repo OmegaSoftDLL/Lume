@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `password` (`use std/password`): Argon2id hashes in the PHC form, `password_hash`, `password_verify` (constant time, bounded
+  settings), `password_needs_rehash`, `password_dummy`; a hash made by Node is checked in the tests.
 - TLS with a certificate on both sides: `tlsd_clients(t, roots, required)` and the `httpd` options `clients` / `clients_required`
   (`httpd_client_cert(q)`); a client in Lume gives its certificate with `tls_identity(cert, key)` and `tls_open_id` /
   `tls_upgrade_id`. `tlspki`: `x509_verify_for(chain, anchors, host, now, purpose)` checks the extended key usage, and
