@@ -1,0 +1,46 @@
+## main.src -- notes for teams: a multi-tenant service with sign-up, sign-in, a panel and a JSON API, on PostgreSQL.
+##   saas --migrate     applies the migrations (schema.src) with SAAS_ADMIN_URL, a role that owns the tables
+##   saas --check       says whether the database keeps the tenants apart for the role of SAAS_DB_URL (pgtenant_check)
+##   saas               the server: it checks the same first, and does not start when a tenant could see another's rows
+## Settings (std/config): SAAS_DB_URL, SAAS_SESSION_KEYS (`lume run` of session_key(), "new,old" to change them), SAAS_PORT (8080),
+## SAAS_WORKERS (0: one for each processor), SAAS_PLAIN (true only for http on a test machine), SAAS_ADMIN_URL for --migrate,
+## SAAS_TLS_CERT and SAAS_TLS_KEY (PEM files; without them the server speaks http, for a proxy in front that speaks https).
+use std/httpd
+use std/session
+use std/config
+use std/pgsql
+use std/pgschema
+use std/pgtenant
+use schema
+use app
+
+fn settings(c) = {db: config_secret(c, "db.url", [""]), keys: config_secret(c, "session.keys", [""]), port: config_port(c, "port", [8080]),
+                  workers: config_int(c, "workers", 0, 256, [0]), plain: config_bool(c, "plain", [false]), admin: config_secret(c, "admin.url", [""]),
+                  cert: config_text(c, "tls.cert", [""]), key: config_text(c, "tls.key", [""])}
+fn sm_join(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h + "\n" + sm_join(t)
+fn sm_open(url, what) = if url == "" then {ok: 0, db: 0, err: "SAAS_" + what + " is not set"} else pgsql_open(url, 10000)
+fn sm_migrate(st) =
+    let o = sm_open(st.admin, "ADMIN_URL") in
+    if o.ok != 1 then "cannot open the database: " + o.err else let r = pgschema_up_from(o.db, saas_migrations(), 0) in let z = pgsql_close(o.db) in
+        if r.ok == 1 then "applied: " + str(count(r.done)) + "\n" + sm_join(r.done) else "the migration failed: " + r.err
+fn sm_check(st) =
+    let o = sm_open(st.db, "DB_URL") in
+    if o.ok != 1 then "cannot open the database: " + o.err else let r = pgtenant_check(o.db, "tenant_id", "tenant") in let z = pgsql_close(o.db) in
+        if r.ok == 1 and r.problems == Nil then "" else if r.err != "" then r.err else sm_join(r.problems)
+fn sm_run(st) =
+    let why = sm_check(st) in
+    if st.keys == "" then
+        "SAAS_SESSION_KEYS is not set"
+    else if why != "" then
+        "the database does not keep the tenants apart:\n" + why
+    else
+        let s = {session_new("saas", session_keys(st.keys)) with plain: st.plain} in
+        let o = {httpd_options("0.0.0.0", st.port) with workers: st.workers, setup: fn(k) => pgsql_pool(st.db, 4, 10000),
+                 tls: if st.cert == "" then Nil else [httpd_cert(st.cert, st.key)]} in
+        httpd_run(o, saas_app(s))
+
+let st = config_load([config_env("SAAS_")], settings)
+let what = (if os_arg_count() > 1 then os_arg_at(1) else "")
+print (if what == "--migrate" then sm_migrate(st) else if what == "--check" then (let w = sm_check(st) in if w == "" then "the tenants are kept apart" else w) else sm_run(st))

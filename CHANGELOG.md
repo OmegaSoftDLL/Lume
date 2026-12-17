@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+
+- `examples/apps/saas`: the official multi-tenant SaaS example (PostgreSQL row level security checked at start, Argon2id sign-in,
+  plans counted under a lock, deployment in the README). `pgschema_from`, `pgschema_up_from`, `pgschema_check_from`: migrations
+  held by the program as `{name, text}` records.
 - `password` (`use std/password`): Argon2id hashes in the PHC form, `password_hash`, `password_verify` (constant time, bounded
   settings), `password_needs_rehash`, `password_dummy`; a hash made by Node is checked in the tests.
 - TLS with a certificate on both sides: `tlsd_clients(t, roots, required)` and the `httpd` options `clients` / `clients_required`

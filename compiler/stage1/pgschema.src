@@ -10,6 +10,8 @@
 ## PostgreSQL does not do inside one (create index concurrently): such a file must hold one statement on each side.
 ##
 ##   pgschema_load(dir) -> {ok, items, err}            the files in the order of their numbers
+##   pgschema_from(files)                              the same for migrations held by the program, [{name: "001_x.sql", text: ..}];
+##                                                     pgschema_up_from(db, files, limit), pgschema_check_from(db, files): as below
 ##   pgschema_up(db, dir, limit) -> {ok, done, err}    applies what is missing, at most `limit` files (0: all); done: their names.
 ##                                                     Each file and its record in the table lume_migrations are one
 ##                                                     transaction; two programs at once wait for one another. A file that
@@ -136,13 +138,20 @@ fn pm_sqlstep(st, w) =
     else
         st
 fn pm_txat(sql, from) = let i = pm_tx(sql, 0, pm_sql0()) in if i < 0 then "" else " line " + str((pm_lc(sql, i, 0, from, 0)).line) + ": `" + pm_lower(slice(sql, i, pm_wend(sql, i)), 0, "") + "` in a migration: the whole file is one transaction already, and must not end it"
-fn pm_file(dir, name) =
+fn pm_file(dir, name) = pm_named(name, fn(u) => fs_read_file(dir + "/" + name))
+fn pm_named(name, take) =
     let k = pm_number(name, 0) in
     let e = count(name) - 4 in
-    if k == 0 or k > 18 or at(name, k) != "_" or e <= k + 1 then
+    if k == 0 or k > 18 or at(name, k) != "_" or e <= k + 1 or slice(name, e, count(name)) != ".sql" then
         pm_bad(name + ": the name of a migration is NUMBER_name.sql")
     else
-        pm_text(name, toint(slice(name, 0, k)), pm_nocr(fs_read_file(dir + "/" + name)))
+        pm_text(name, toint(slice(name, 0, k)), pm_nocr(take(0)))
+## the migrations held by the program itself, [{name: "001_person.sql", text: ..}]: the same rules as files of a folder
+fn pgschema_from(files) = pm_fromgo(files, {ok: 1, items: Nil, err: ""})
+fn pm_fromgo(fs, st) = match fs
+    Nil        => st
+    Cons(h, t) => if st.ok != 1 then st else pm_fromgo(t, pm_fromone(h, st.items))
+fn pm_fromone(x, acc) = let f = pm_named(x.name, fn(u) => x.text) in if f.ok != 1 then f else pm_add1(f.items, acc)
 fn pm_text(name, n, raw) =
     let s = pm_parts(pm_lines(raw, 0, 0, Nil), 1, pm_st0()) in
     let up = pm_join(pm_rev(s.up, Nil), "") in
@@ -239,8 +248,8 @@ fn pm_pending(items, rows) = match items
     Nil        => Nil
     Cons(h, t) => if pm_state(h, rows) == "pending" then Cons(h, pm_pending(t, rows)) else pm_pending(t, rows)
 ## {ok, items, err}: the files still to apply, when nothing is wrong
-fn pm_todo(db, dir) =
-    let f = pgschema_load(dir) in
+fn pm_todo(db, dir) = pm_todo_of(db, pgschema_load(dir))
+fn pm_todo_of(db, f) =
     let r = pm_records(db) in
     let w = (if f.ok != 1 then f.err else if r.ok != 1 then r.err else pm_wrong(pm_states(f.items, r.rows), pm_last(r.rows, 0))) in
     if w != "" then pm_bad(w) else {ok: 1, items: pm_pending(f.items, r.rows), err: ""}
@@ -286,9 +295,10 @@ fn pm_upgo(db, dir, items, done) = match items
     Cons(h, t) => let e = pm_apply(db, dir, h) in if e != "" then {ok: 0, done: pm_rev(done, Nil), err: e} else pm_upgo(db, dir, t, Cons(h.name, done))
 fn pm_notdone(err) = {ok: 0, done: Nil, err: err}
 fn pm_locked(db, f) = if pgsql_status(db) != "idle" then pm_notdone("the connection is " + pgsql_status(db) + "; a migration starts outside a transaction") else let l = pm_lock(db, 240) in if l != "" then pm_notdone(l) else let r = f(db) in let u = pm_unlock(db) in r
-fn pm_upin(db, dir, limit) =
+fn pm_upin(db, dir, limit) = pm_upin_of(db, dir, pgschema_load(dir), limit)
+fn pm_upin_of(db, dir, f, limit) =
     let c = pgsql_exec(db, pm_table()) in
-    let todo = pm_todo(db, dir) in
+    let todo = pm_todo_of(db, f) in
     if c.ok != 1 then
         pm_notdone(c.err)
     else if todo.ok != 1 then
@@ -296,6 +306,8 @@ fn pm_upin(db, dir, limit) =
     else
         pm_upgo(db, dir, (if limit > 0 then pm_take(todo.items, limit) else todo.items), Nil)
 fn pgschema_up(db, dir, limit) = pm_locked(db, fn(d) => pm_upin(d, dir, limit))
+## the same with the migrations of pgschema_from (in the messages they are "the program/NAME")
+fn pgschema_up_from(db, files, limit) = pm_locked(db, fn(d) => pm_upin_of(d, "the program", pgschema_from(files), limit))
 
 fn pm_forget(d, n) = let q = pgsql_query(d, "delete from lume_migrations where n = $1", [str(n)]) in {ok: q.ok, err: q.err}
 fn pm_noway(xs) = match xs
@@ -381,8 +393,8 @@ fn pm_names(xs) = match xs
     Nil        => Nil
     Cons(h, t) => Cons(h.name, pm_names(t))
 ## f(db, the pending files) in a transaction that is always undone; `bad(err)` when it cannot be asked
-fn pm_within(db, dir, bad, f) =
-    let todo = pm_todo(db, dir) in
+fn pm_within(db, dir, bad, f) = pm_within_of(db, pm_todo(db, dir), bad, f)
+fn pm_within_of(db, todo, bad, f) =
     if pgsql_status(db) != "idle" then
         bad(if todo.ok == 1 then "the connection is in a transaction" else todo.err)
     else if todo.ok != 1 then
@@ -392,6 +404,7 @@ fn pm_within(db, dir, bad, f) =
         if b.ok != 1 then bad(b.err) else let r = f(db, todo.items) in let z = pgsql_exec(db, "rollback") in r
 fn pm_checkin(db, dir, items) = let r = pm_tryall(db, dir, items, Nil) in {ok: (if r.err == "" then 1 else 0), done: r.done, skipped: pm_names(r.left), err: r.err}
 fn pgschema_check(db, dir) = pm_within(db, dir, fn(e) => {ok: 0, done: Nil, skipped: Nil, err: e}, fn(d, items) => pm_checkin(d, dir, items))
+fn pgschema_check_from(db, files) = pm_within_of(db, pm_todo_of(db, pgschema_from(files)), fn(e) => {ok: 0, done: Nil, skipped: Nil, err: e}, fn(d, items) => pm_checkin(d, "the program", items))
 
 ## --- the statements of a program ------------------------------------------------------------------------------------------------
 ## a text of Lume from after its first quote: {ok, text, i, k}. ok 0: it has a hole, so its words are known only while the program

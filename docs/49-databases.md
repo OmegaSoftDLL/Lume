@@ -99,6 +99,10 @@ drop table person;
   extensions, permissions and comments of tables. It does not compare the rows: a `down` that brings a column back does not
   bring its values back. It takes the same locks as the migration, so run it on a copy and not on the database in use.
 - From a program: `pgschema_up(db, "migrations", 0)` when it starts.
+- Migrations held by the program instead of a folder: a list of `{name, text}` (names ending `.sql`, in the order of their
+  names), given to `pgschema_from(files)`, `pgschema_up_from(db, files, limit)` and `pgschema_check_from(db, files)`. The rules
+  are the same as for files: the text is kept in the database, a changed text is refused. `examples/apps/saas/schema.src`
+  holds its migrations this way, so the program carries them and the repository holds no `.sql` file.
 
 ## Queries checked before the program runs: `lume db queries`
 
