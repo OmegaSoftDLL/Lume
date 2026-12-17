@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `tlsd` / `httpd`: RSA keys of a server ("RSA PRIVATE KEY" or PKCS #8, 2048 bits or more), signing with RSA-PSS in constant time
+  (fixed windows, the table read whole, the Chinese remainder theorem with products of Montgomery) and checking each signature before it
+  is sent. A server may hold an EC and an RSA key for the same names: each client gets the one whose signature it takes. In `tlspki`:
+  `rsa_private(der)`, `rsa_sign_pss(key, hash, msg)`; in `bignum`: `bn_modexp_ct`.
 - **A client of MySQL and MariaDB** (`use std/mysql`): the protocol in Lume, values apart from the text, transactions that know when
   MySQL ended them, TLS 1.3, pool, `mysql_ok.src`.
 - **TLS 25 times faster with AES-GCM, connections opened in a tenth of the time**: AES and GHASH in the runtime, in constant time and

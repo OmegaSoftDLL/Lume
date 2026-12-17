@@ -2,10 +2,11 @@
 ## socket and never waits, so one process can have thousands of connections. `httpd` uses it for its option tls.
 ##
 ##   tlsd_key(cert, key) -> {ok, err, ..}     the texts of two PEM files: the certificate of the server followed by those between it and the
-##                                      root (fullchain.pem), and its key: EC P-256, "PRIVATE KEY" or "EC PRIVATE KEY". The two must match.
-##                                      openssl ecparam -name prime256v1 -genkey -noout -out key.pem
-##   tlsd_new(keys, protocols) -> t     a connection. Of several keys, the first whose certificate has the name the client asked for, else the
-##                                      first of all. protocols: the names of ALPN, the preferred first (["h2", "http/1.1"]); a client that
+##                                      root (fullchain.pem), and its key: EC P-256 ("PRIVATE KEY" or "EC PRIVATE KEY") or RSA of 2048 bits
+##                                      or more ("PRIVATE KEY" or "RSA PRIVATE KEY"). The two must match; an RSA key signs once to be taken.
+##                                      openssl ecparam -name prime256v1 -genkey -noout -out key.pem       openssl genrsa -out key.pem 3072
+##   tlsd_new(keys, protocols) -> t     a connection. Of the keys whose signature the client takes, the first whose certificate has the name
+##                                      the client asked for, else the first of them (an EC key and an RSA key may serve the same names). protocols: the names of ALPN, the preferred first (["h2", "http/1.1"]); a client that
 ##                                      names only others is refused
 ##   tlsd_in(t, bytes) -> {t, out, data}     what came from the client, cut anywhere. Send `out` as it is; `data` is what it says
 ##   tlsd_out(t, data) -> {t, out}      what to say, once t.open == 1
@@ -14,51 +15,75 @@
 ##   t.sni      the name the client asked for                          t.closed   1: nothing more comes; send `out`, then close
 ##   t.err      why it was closed                                  t.eof      1: the client will say no more; it may still listen
 ##
-## TLS_CHACHA20_POLY1305_SHA256, or TLS_AES_128_GCM_SHA256 for a client without it; X25519, or P-256. No TLS 1.2, no certificates of clients,
+## TLS_CHACHA20_POLY1305_SHA256, or TLS_AES_128_GCM_SHA256 for a client without it; X25519, or P-256; signatures ECDSA P-256 with SHA-256, or\n## RSA-PSS with SHA-256 (rsa_pss_rsae_sha256), made in constant time. No TLS 1.2, no certificates of clients,
 ## no tickets and no early data: each connection is a whole handshake.
 use text
 use tlsrec
 use tlspki
+use bignum
 use lcrypto_tls
 
 ## --- the certificate and its key -------------------------------------------------------------------------------------------------
-fn td_nokey(err) = {ok: 0, err: err, certs: Nil, leaf: x509_bad(""), d: ""}
+fn td_nokey(err) = {ok: 0, err: err, certs: Nil, leaf: x509_bad(""), d: "", kind: "", rsa: rk_bad("")}
 fn tlsd_key(cert, key) =
     let cs = pki_pem_certs(cert) in
     if cs == Nil then
         td_nokey("no certificate in the text: a PEM file is expected")
     else
         let leaf = x509_parse(cs[0]) in
-        let d = td_private(key) in
+        let k = td_private(key) in
         if leaf.ok != 1 then
             td_nokey("the certificate cannot be read: " + leaf.err)
+        else if leaf.key.kind == "rsa" then
+            td_rsakey(cs, leaf, k)
         else if leaf.key.kind != "ec" or leaf.key.curve != "p256" then
-            td_nokey("the certificate must be of an EC P-256 key")
-        else if d == "" then
-            td_nokey("the key cannot be read: an EC P-256 key in PEM is expected")
-        else if lcs_p256_public(d) != leaf.key.pub then
+            td_nokey("the certificate must be of an EC P-256 key or of an RSA key")
+        else if k.kind != "ec" then
+            td_nokey("the key cannot be read: the EC P-256 key of the certificate in PEM is expected")
+        else if lcs_p256_public(k.d) != leaf.key.pub then
             td_nokey("the key is not that of the certificate")
         else
-            {ok: 1, err: "", certs: cs, leaf: leaf, d: d}
+            {ok: 1, err: "", certs: cs, leaf: leaf, d: k.d, kind: "ec", rsa: rk_bad("")}
+fn td_rsakey(cs, leaf, k) =
+    if k.kind != "rsa" then
+        td_nokey(if k.err != "" then "the key: " + k.err else "the key cannot be read: the RSA key of the certificate in PEM is expected")
+    else if bn_cmp(bn_from_bytes(k.rsa.n), bn_from_bytes(leaf.key.n)) != 0 or bn_cmp(bn_from_bytes(k.rsa.e), bn_from_bytes(leaf.key.e)) != 0 then
+        td_nokey("the key is not that of the certificate")
+    else if not rsa_verify_pss(leaf.key.n, leaf.key.e, "sha256", "lume", rsa_sign_pss(k.rsa, "sha256", "lume")) then
+        td_nokey("the key does not make signatures its certificate opens")
+    else
+        {ok: 1, err: "", certs: cs, leaf: leaf, d: "", kind: "rsa", rsa: k.rsa}
 ## the text between the lines of a PEM block, undone; "" when there is none
 fn td_pem(t, name) =
     let a = pki_find(t, "-----BEGIN " + name + "-----", 0) in
     let b = (if a < 0 then 0 - 1 else pki_find(t, "-----END " + name + "-----", a)) in
     if b < 0 then "" else pki_b64(slice(t, a + count(name) + 16, b))
+## {kind: "ec" and d, or "rsa" and rsa}; kind "" when the text holds no key that can be used, err then says why if it is known
 fn td_private(text) =
     let p8 = td_pem(text, "PRIVATE KEY") in
-    if p8 == "" then td_sec1(td_pem(text, "EC PRIVATE KEY"), true) else td_pkcs8(p8)
+    let p1 = td_pem(text, "RSA PRIVATE KEY") in
+    if p8 != "" then td_pkcs8(p8) else if p1 != "" then td_rsa(p1) else td_ec(td_sec1(td_pem(text, "EC PRIVATE KEY"), true))
+fn td_ec(d) = {kind: if d == "" then "" else "ec", d: d, rsa: rk_bad(""), err: ""}
+fn td_rsa(der) = let k = rsa_private(der) in {kind: if k.ok then "rsa" else "", d: "", rsa: k, err: k.err}
+fn td_isrsa(s, e) = lcs_hex(der_body(s, e)) == "2a864886f70d010101"
 fn td_kids(s) = let q = der_at(s, 0) in if s == "" or q.tag != 48 then Nil else der_kids(s, q.start, q.end)
 fn td_isp256(s, e) = lcs_hex(der_body(s, e)) == "2a8648ce3d030107"
 fn td_pkcs8(s) =
     let ks = td_kids(s) in
     if der_len_list(ks) < 3 then
-        ""
+        td_ec("")
     else
         let alg = der_nth(ks, 1) in
         let oct = der_nth(ks, 2) in
         let as2 = der_kids(s, alg.start, alg.end) in
-        if der_len_list(as2) != 2 or oct.tag != 4 then "" else if not td_isp256(s, der_nth(as2, 1)) then "" else td_sec1(der_body(s, oct), false)
+        if oct.tag != 4 or as2 == Nil then
+            td_ec("")
+        else if td_isrsa(s, der_nth(as2, 0)) then
+            td_rsa(der_body(s, oct))
+        else if der_len_list(as2) != 2 or not td_isp256(s, der_nth(as2, 1)) then
+            td_ec("")
+        else
+            td_ec(td_sec1(der_body(s, oct), false))
 ## alone the key must name its curve; inside PKCS #8 the name is outside
 fn td_sec1(s, alone) =
     let ks = td_kids(s) in
@@ -74,7 +99,7 @@ fn td_sec1(s, alone) =
 ## rk, wk: the keys of what is read and written; rs, ws: the secrets they come from; hs: bytes of messages that are not whole;
 ## tr: the messages so far; want: the Finished the client has to send; skip: how much early data may still be thrown away
 fn td_nok() = {key: "", iv: "", seq: 0}
-fn tlsd_new(keys, protocols) = {open: 0, closed: 0, err: "", alpn: "", sni: "", st: 0, keys: keys, protos: protocols, buf: "", hs: "", tr: "", suite: 0, g: 0, rnd: "", sid: "", rk: td_nok(), wk: td_nok(), rs: "", ws: "", next: "", want: "", skip: 65536, eof: 0, o: Nil, d: Nil}
+fn tlsd_new(keys, protocols) = {sg: 0, open: 0, closed: 0, err: "", alpn: "", sni: "", st: 0, keys: keys, protos: protocols, buf: "", hs: "", tr: "", suite: 0, g: 0, rnd: "", sid: "", rk: td_nok(), wk: td_nok(), rs: "", ws: "", next: "", want: "", skip: 65536, eof: 0, o: Nil, d: Nil}
 fn td_rev(xs, acc) = match xs
     Nil        => acc
     Cons(h, t) => td_rev(t, Cons(h, acc))
@@ -231,6 +256,11 @@ fn td_first(want, have) = match want
 fn td_pick(keys, name) = match keys
     Nil        => Nil
     Cons(k, t) => if name != "" and pki_anyhost(pki_lc(name, 0, ""), k.leaf.dns) then [k] else td_pick(t, name)
+## the keys whose signature the client takes. sg: 1 ECDSA P-256 with SHA-256, 2 RSA-PSS with SHA-256
+fn td_usable(keys, sg) = match keys
+    Nil        => Nil
+    Cons(k, t) => if k.kind == "ec" and bit_and(sg, 1) != 0 or k.kind == "rsa" and bit_and(sg, 2) != 0 then Cons(k, td_usable(t, sg)) else td_usable(t, sg)
+fn td_sigs(m, ss) = if ss.a < 0 then 0 else (if td_has16(m, ss.a, ss.b, 1027) then 1 else 0) + (if td_has16(m, ss.a, ss.b, 2052) then 2 else 0)
 
 fn td_hello(t, m) =
     let end = count(m) in
@@ -269,8 +299,8 @@ fn td_hello2(t, m, h) =
         td_stop(t, 109, "a hello without groups, signatures or keys")
     else if suite == 0 then
         td_stop(t, 40, "no cipher in common")
-    else if not td_has16(m, ss.a, ss.b, 1027) then
-        td_stop(t, 40, "the client takes no ECDSA P-256 signature")
+    else if td_usable(t.keys, td_sigs(m, ss)) == Nil then
+        td_stop(t, 40, "the client takes no signature the keys of this server make (ECDSA P-256, RSA-PSS with SHA-256)")
     else if t.protos != Nil and names != Nil and alpn == "" then
         td_stop(t, 120, "no protocol in common")
     else
@@ -279,7 +309,7 @@ fn td_hello2(t, m, h) =
         let p = (if x.ok then td_share(m, sh.a, sh.b, 23) else x) in
         let g = (if x.key != "" then 29 else if p.key != "" then 23 else if td_has16(m, gs.a, gs.b, 29) then 29 else if td_has16(m, gs.a, gs.b, 23) then 23 else 0) in
         let peer = (if g == 29 then x.key else p.key) in
-        let u = {t with suite: suite, g: g, alpn: alpn, sni: td_sni(m, sn), sid: h.sid, rnd: slice(m, 6, 38)} in
+        let u = {t with suite: suite, g: g, alpn: alpn, sni: td_sni(m, sn), sid: h.sid, rnd: slice(m, 6, 38), sg: td_sigs(m, ss)} in
         if not x.ok or not p.ok then
             td_stop(t, 50, "the keys of the hello cannot be read")
         else if g == 0 then
@@ -318,14 +348,15 @@ fn td_flight(t, tr1, shared) =
     let hs = tl_extract(tl_derive(tl_extract("", pki_zeros(32)), "derived", ""), shared) in
     let chs = tl_derive(hs, "c hs traffic", tr1) in
     let shs = tl_derive(hs, "s hs traffic", tr1) in
-    let named = td_pick(t.keys, t.sni) in
-    let k = (if named == Nil then t.keys[0] else named[0]) in
+    let usable = td_usable(t.keys, t.sg) in
+    let named = td_pick(usable, t.sni) in
+    let k = (if named == Nil then usable[0] else named[0]) in
     let ee = td_msg(8, tl_vec16(if t.alpn == "" then "" else tl_ext(16, tl_vec16(tl_vec8(t.alpn))))) in
     let cs = td_certs(k.certs, Nil) in
     let ce = td_msg(11, tl_byte(0) + tl_u24(count(cs)) + cs) in
     let tr2 = tr1 + ee + ce in
-    let sig = lcs_p256_sign(k.d, tl_cvcontent(pki_sha256(tr2))) in
-    let cv = td_msg(15, tl_u16(1027) + tl_vec16(sig)) in
+    let sig = (if k.kind == "rsa" then rsa_sign_pss(k.rsa, "sha256", tl_cvcontent(pki_sha256(tr2))) else lcs_p256_sign(k.d, tl_cvcontent(pki_sha256(tr2)))) in
+    let cv = td_msg(15, tl_u16(if k.kind == "rsa" then 2052 else 1027) + tl_vec16(sig)) in
     let fi = td_msg(20, lcs_hmac_sha256(tl_label(shs, "finished", "", 32), pki_sha256(tr2 + cv))) in
     let tr3 = tr2 + cv + fi in
     let master = tl_extract(tl_derive(hs, "derived", ""), pki_zeros(32)) in

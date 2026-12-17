@@ -82,9 +82,10 @@ let o = {httpd_options("0.0.0.0", 443) with tls: [httpd_cert("/etc/shop/fullchai
 print httpd_run(o, shop())
 ```
 
-`fullchain.pem` has the certificate first and then the ones that sign it, as `certbot` writes it. The key is an EC P-256 key, in either form
-(`BEGIN PRIVATE KEY`, `BEGIN EC PRIVATE KEY`); with certbot, `--key-type ecdsa`, which is its default. With several certificates the one is taken
-that has the name the client asks for. A missing file, or a key that is not the one of the certificate, is said before the server starts.
+`fullchain.pem` has the certificate first and then the ones that sign it, as `certbot` writes it. The key is an EC P-256 key (`BEGIN PRIVATE KEY`, `BEGIN EC PRIVATE KEY`; with certbot, `--key-type ecdsa`, its
+default) or an RSA key of 2048 bits or more (`BEGIN PRIVATE KEY`, `BEGIN RSA PRIVATE KEY`), which signs with RSA-PSS in constant time; an RSA key
+costs about 25 ms of processor a connection, an EC key less than 2. With several certificates the one is taken that has the name the client asks
+for, among those whose signature the client takes: an EC and an RSA certificate for the same names serve every client. A missing file, or a key that is not the one of the certificate, is said before the server starts.
 When the files change, the server reads them again within 5 seconds: a renewal needs no restart, and files that cannot be read leave the old
 certificate in its place, with a line on the standard error.
 
