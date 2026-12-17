@@ -181,7 +181,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 104 | A module is its own namespace, no prefixes | open: same plan |
 | 105 | Selective import, also inside string holes | done |
 | 106 | `lume fix --imports` | part: `std/` rewriting done; selective form and prefixes open |
-| 107 | Named record types; T0001 with place and the fields the record has | confirm |
+| 107 | Named record types; T0001 with place and the fields the record has | done: T1003 lists the fields too |
 | 108 | One complete list of reserved words in `lume manual ref` | done: every word tried against the compiler |
 
 ## N. Documentation (requests 81, 82 section 5)
@@ -199,13 +199,13 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 115 | Package registry: semver, lockfile with hash, signatures | confirm |
+| 115 | Package registry: semver, lockfile with hash, signatures | done: signatures were missing; Ed25519, `[trust]`, the key in `lume.lock` |
 | 116 | Complete LSP | open |
 | 117 | More idiomatic examples (TLS server, QUIC client, vault, backpressure, fuzzed parser) | open |
 | 118 | `lume fuzz`, coverage guided | open |
 | 119 | `lume test --coverage` | open |
 | 120 | Compiler architecture and contributing guide; a second maintainer | open; the person is the owner's decision |
-| 121 | Reproducible build and documented bootstrap | confirm: doc 43 |
+| 121 | Reproducible build and documented bootstrap | done: doc 43, `trust_root_gate` in the 439 tests |
 | 122 | Compatibility and deprecation policy | open |
 | 123 | Public CI on Windows and Linux | outside: the billing of the account, the owner's decision |
 | 124 | A physical FIDO2 key with `std/ctap` and `std/webauthn_plugin` | outside: no key |

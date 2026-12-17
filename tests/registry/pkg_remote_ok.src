@@ -27,7 +27,7 @@ fn test_index_round_trip() =
     r2.ok and lpr_index_text(r2.entries) == t and lpk_find(t, "name = \"base\"", 0) < lpk_find(t, "name = \"util\"", 0) and lpk_contains(t, "deps = [\"base ^1.0\", \"other >=1.2, <2\"]")
 fn test_index_catalog_resolves() =
     let es = (lpr_index_parse(rt_index())).entries in
-    let cat = lpr_catalog(lpk_append(es, Cons({name: "other", ver: "1.5.0", archive: "o.tar.gz", sha256: rt_sha("d"), hash: "", deps: Nil, line: 0}, Nil))) in
+    let cat = lpr_catalog(lpk_append(es, Cons({name: "other", ver: "1.5.0", archive: "o.tar.gz", sha256: rt_sha("d"), hash: "", deps: Nil, key: "", sig: "", line: 0}, Nil))) in
     let r = lpk_resolve(Cons({name: "util", req: "^1"}, Nil), cat, Nil, false) in
     r.ok and lpk_plan(r.picks) == "base 1.0.0\nother 1.5.0\nutil 1.0.0\n"
 fn rt_err(text) = let r = lpr_index_parse(text) in if r.ok then "" else r.err
@@ -185,7 +185,7 @@ fn rd_changed(w, rg, ca2, lock0, evil) =
     let ixp = w + "/reg/lume-index.toml" in
     let es = (lpr_index_parse(fs_read_file(ixp))).entries in
     let e = lpr_ix_find(es, "base", "1.0.0") in
-    let e2 = {name: e.name, ver: e.ver, archive: e.archive, sha256: fs_sha256_file(w + "/reg/base/base-1.0.0.tar.gz"), hash: "", deps: e.deps, line: 0} in
+    let e2 = {name: e.name, ver: e.ver, archive: e.archive, sha256: fs_sha256_file(w + "/reg/base/base-1.0.0.tar.gz"), hash: "", deps: e.deps, key: "", sig: "", line: 0} in
     let wr = fs_write_sync(ixp, lpr_index_text(Cons(e2, rd_without(es, "base")))) in
     if rt_run(w, Cons("install", Cons(w + "/app", Cons(rg, Cons(ca2, Nil))))) == 0 or not lpk_contains(rt_out(w), "lume.lock pins the archive SHA-256") then
         rt_fail("install must refuse a published version whose archive changed since lume.lock", w)
@@ -360,3 +360,56 @@ fn gt_registry_moved(w, url, rc) =
     else
         ""
 fn test_git_dependencies_pinned() = if hio_which("git") == "" then true else let w = rt_work("git") in rt_report("git", gt_scenario(w), w)
+
+## --- signatures ------------------------------------------------------------------------------------------------------
+fn sg_seed(c) = rt_rep(c, 32)
+fn sg_entry() = {name: "base", ver: "1.0.0", archive: "base/base-1.0.0.tar.gz", sha256: rt_sha("b"), hash: rt_sha("c"), deps: Cons({name: "util", req: "^1"}, Nil), key: "", sig: "", line: 0}
+fn sg_with(e, sha, deps) = {name: e.name, ver: e.ver, archive: e.archive, sha256: sha, hash: e.hash, deps: deps, key: e.key, sig: e.sig, line: e.line}
+## a signed entry survives the index, and no fact it covers can change
+fn test_signature_covers_the_entry() =
+    let e = lpr_sig_make(sg_entry(), sg_seed("k")) in
+    let r = lpr_index_parse(lpr_index_text(Cons(e, Nil))) in
+    let b = lpr_ix_find(r.entries, "base", "1.0.0") in
+    r.ok and b.key == e.key and lpr_sig_ok(b) and not lpr_sig_ok(sg_with(b, rt_sha("d"), b.deps)) and not lpr_sig_ok(sg_with(b, b.sha256, Nil)) and not lpr_sig_ok(lpr_ix_sign(b, (lpr_sig_make(sg_entry(), sg_seed("z"))).key, b.sig)) and
+    lpk_contains(rt_err(rt_one("key", lpr_q(rt_sha("a")))), "a signed version needs key")
+## whose key it must be: lume.toml first, then the key lume.lock keeps
+fn test_signature_policy() =
+    let e = lpr_sig_make(sg_entry(), sg_seed("k")) in
+    let o = lpr_sig_make(sg_entry(), sg_seed("z")) in
+    let u = sg_entry() in
+    lpr_sig_why(e, "", "", false) == "" and lpr_sig_why(u, "", "", false) == "" and lpr_sig_why(e, o.key + ", " + e.key, "", false) == "" and lpr_sig_why(e, "", e.key, false) == "" and lpr_sig_why(o, "", e.key, true) == "" and
+    lpk_contains(lpr_sig_why(o, e.key, "", true), "lume.toml trusts only") and lpk_contains(lpr_sig_why(u, e.key, "", false), "is not signed") and lpk_contains(lpr_sig_why(o, "", e.key, false), "lume.lock holds a version signed by") and lpk_contains(lpr_sig_why(u, "", e.key, false), "is not signed") and
+    lpk_contains(lpr_sig_why(sg_with(e, rt_sha("d"), e.deps), "", "", true), "does not match the package") and lpr_src_key("https://h/a.tar.gz#sha256=" + rt_sha("b") + "&key=" + e.key) == e.key and lpr_src_sha("https://h/a.tar.gz#sha256=" + rt_sha("b") + "&key=" + e.key) == rt_sha("b")
+fn sg_run(w, args) = rt_run(w, lpk_append(args, Cons("--registry=" + w + "/reg", Cons("--cache=" + w + "/cache", Nil))))
+fn sg_scenario(w) =
+    let r = hio_remove_tree(w) in
+    let m = hio_mkdir_p(w + "/reg") in
+    let b1 = rt_pkg(w + "/b1", "base", "1.0.0", "", "fn b_one() -> int = 1\n") in
+    let b2 = rt_pkg(w + "/b2", "base", "1.1.0", "", "fn b_one() -> int = 2\n") in
+    let a = rt_pkg(w + "/app", "app", "0.1.0", "base = \"^1\"\n", "fn a() -> int = 0\n") in
+    let k1 = w + "/one.key" in
+    let k2 = w + "/two.key" in
+    if rt_run(w, ["keygen", k1]) != 0 or rt_run(w, ["keygen", k1]) == 0 or rt_run(w, ["keygen", k2]) != 0 or fs_is_private(k1) != 1 or rt_run(w, ["pubkey", k1]) != 0 then
+        rt_fail("keygen writes a private key file once", w)
+    else
+        sg_publish(w, k1, k2, lpk_trim(lpk_chomp(fs_read_file(w + "/out.txt"))))
+fn sg_publish(w, k1, k2, pub) =
+    if not lpr_is_sha(pub) or sg_run(w, ["publish", w + "/b1", "--key=" + k1]) != 0 or sg_run(w, ["install", w + "/app"]) != 0 or lpr_src_key(rt_lsrc(w, "app", "base")) != pub then
+        rt_fail("a signed version installs and lume.lock keeps its key", w)
+    else if sg_run(w, ["publish", w + "/b2", "--key=" + k2]) == 0 or not lpk_contains(rt_out(w), "installs would refuse it") then
+        rt_fail("publish with another key must be refused", w)
+    else if sg_run(w, ["publish", w + "/b2", "--key=" + k2, "--trust-new-keys"]) != 0 then
+        rt_fail("publish with another key, said on purpose", w)
+    else if sg_run(w, ["install", w + "/app", "--update"]) == 0 or not lpk_contains(rt_out(w), "lume.lock holds a version signed by " + pub) or fs_read_file(w + "/app/lume_modules/base/base.src") != "fn b_one() -> int = 1\n" then
+        rt_fail("an update signed by another key must be refused and change nothing", w)
+    else if sg_run(w, ["install", w + "/app", "--update", "--trust-new-keys"]) != 0 or rt_lver(w, "app", "base") != "1.1.0" or rt_run(w, ["verify", w + "/app"]) != 0 then
+        rt_fail("the new key accepted on purpose", w)
+    else
+        sg_trust(w, pub)
+fn sg_trust(w, pub) =
+    let t = fs_write_sync(w + "/app/lume.toml", fs_read_file(w + "/app/lume.toml") + "\n[trust]\nbase = \"" + pub + "\"\n") in
+    if sg_run(w, ["install", w + "/app", "--update", "--trust-new-keys"]) == 0 or not lpk_contains(rt_out(w), "lume.toml trusts only " + pub) then
+        rt_fail("[trust] of lume.toml decides", w)
+    else
+        ""
+fn test_signed_packages() = let w = rt_work("sig") in rt_report("signed packages", sg_scenario(w), w)
