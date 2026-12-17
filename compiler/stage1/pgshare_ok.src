@@ -1,0 +1,121 @@
+## pgshare_ok.src -- std/pgshare against a real server: LUME_TEST_PGSQL is the address of a database where the tests may make the tables
+## lume_lease, lume_cache and lume_session (they remove them). Several processes ask at once. Every test is true without a server.
+use pgshare
+use session
+use httpd
+
+fn pt_is(got, want) = if got == want then true else let z = os_fd_write(2, "got:  " + got + "\nwant: " + want + "\n") in false
+fn pt_url() = os_getenv("LUME_TEST_PGSQL")
+fn pt_drop() = "set client_min_messages to warning; drop table if exists lume_lease, lume_cache, lume_session, pt_seen"
+fn pt_with(f) =
+    if pt_url() == "" then
+        true
+    else
+        let o = pgsql_open(pt_url(), 20000) in
+        let a = pgsql_exec(o.db, pt_drop()) in
+        let m = pgsql_exec(o.db, pgshare_sql() + "create table pt_seen (n bigint generated always as identity, what text not null)") in
+        let r = (if o.ok != 1 then pt_is(o.err, "") else if m.ok != 1 then pt_is(m.err, "") else f(o.db)) in
+        let d = pgsql_exec(o.db, pt_drop()) in
+        let z = pgsql_close(o.db) in
+        r and pt_is(d.err, "")
+fn pt_ask(db, sql) = let q = pgsql_query(db, sql, Nil) in if q.ok != 1 then q.err else if q.rows == Nil then "" else q.rows[0][0]
+fn pt_see(db, s) = (pgsql_query(db, "insert into pt_seen (what) values ($1)", [s])).ok
+## n processes do f(db, i), and all of them end well
+fn pt_fork(f, i) = let p = os_fork() in if p == 0 then (let o = pgsql_open(pt_url(), 20000) in let r = f(o.db, i) in let z = os_exit(if r then 0 else 1) in 0) else p
+fn pt_forks(f, n) = if n == 0 then Nil else let p = pt_fork(f, n) in Cons(p, pt_forks(f, n - 1))
+fn pt_ends(ps) = match ps
+    Nil        => 0
+    Cons(h, t) => os_waitpid_status(h) + pt_ends(t)
+fn pt_all(f, n) = let ps = pt_forks(f, n) in pt_ends(ps) == 0
+
+fn pt_locking(db) =
+    let a = pgshare_lock(db, "x", 60) in
+    let b = pgshare_lock(db, "x", 60) in
+    let e = pgshare_extend(db, "x", a.token, 60) in
+    let w = pgshare_unlock(db, "x", a.token + 1) in
+    let u = pgshare_unlock(db, "x", a.token) in
+    let c = pgshare_lock(db, "x", 1) in
+    let z = os_sleep_ms(1200) in
+    let late = pgshare_extend(db, "x", c.token, 60) in
+    let d = pgshare_lock(db, "x", 60) in
+    let old = pgshare_unlock(db, "x", c.token) in
+    pt_is(str(a.got) + str(b.got) + str(e.got) + str(w.got) + str(u.got) + str(c.got) + str(late.got) + str(d.got) + str(old.got) + " " + str(a.token) + str(b.token) + str(c.token) + str(d.token) + a.err + b.err + e.err + d.err, "101011010 1023")
+fn test_pgshare_lock() = pt_with(pt_locking)
+
+## the one that has the lock reads a number, waits, and writes it plus one: none is lost
+fn pt_take(db) = let l = pgshare_lock(db, "n", 30) in if l.got == 1 then l.token else let z = os_sleep_ms(5) in pt_take(db)
+fn pt_steps(db, n) =
+    if n == 0 then
+        true
+    else
+        let t = pt_take(db) in
+        let v = toint(pt_ask(db, "select value from lume_session where key = 'n'")) in
+        let z = os_sleep_ms(2) in
+        let w = pgsql_query(db, "update lume_session set value = $1 where key = 'n'", [str(v + 1)]) in
+        let u = pgshare_unlock(db, "n", t) in
+        u.got == 1 and w.ok == 1 and pt_steps(db, n - 1)
+fn pt_racing(db) =
+    let i = pgsql_exec(db, "insert into lume_session values ('n', '0', 'infinity')") in
+    let r = pt_all(fn(d, i) => pt_steps(d, 25), 4) in
+    r and pt_is(pt_ask(db, "select value from lume_session where key = 'n'") + " " + pt_ask(db, "select token from lume_lease"), "100 100")
+fn test_pgshare_lock_race() = pt_with(pt_racing)
+
+fn pt_alone(db) =
+    let o = pgsql_open(pt_url(), 20000) in
+    let r = pgshare_alone(db, "job", fn(d) => let z = pt_see(d, "in") in let b = pgshare_alone(o.db, "job", fn(e) => {ok: 1, v: pt_see(e, "no")}) in let c = pgshare_alone(o.db, "other", fn(e) => {ok: 1, v: pt_see(e, "yes")}) in {ok: 1, v: b.got * 10 + c.got}) in
+    let u = pgshare_alone(db, "job", fn(d) => let z = pt_see(d, "undone") in {ok: 0, v: 0}) in
+    let z = pgsql_close(o.db) in
+    pt_is(str(r.got) + str(r.out[0].v) + str(u.ok) + str(u.got) + " " + pt_ask(db, "select string_agg(what, ',' order by what) from pt_seen"), "1101 in,yes")
+fn test_pgshare_alone() = pt_with(pt_alone)
+
+fn pt_cache(db) =
+    let a = pgshare_get(db, "k") in
+    let p = pgshare_put(db, "k", "v'1\n", 60) in
+    let b = pgshare_get(db, "k") in
+    let q = pgshare_put(db, "k", "", 60) in
+    let c = pgshare_get(db, "k") in
+    let s = pgshare_put(db, "k", "short", 1) in
+    let w = os_sleep_ms(1200) in
+    let e = pgshare_get(db, "k") in
+    let n = ps_clean(db, "lume_cache") in
+    pt_is(str(a.hit) + str(b.hit) + b.value + str(c.hit) + c.value + str(e.hit) + str(n.changed) + p.err + s.err, "01v'1\n101")
+fn test_pgshare_cache() = pt_with(pt_cache)
+
+## six programs want the same thing at once, and it is made once; one that fails leaves nothing and says why
+fn pt_made(db) =
+    let r = pt_all(fn(d, i) => let v = pgshare_fetch(d, "slow", 60, fn(t) => let z = pt_see(t, "made") in let y = os_sleep_ms(300) in {ok: 1, value: "it", err: ""}) in v.value == "it", 6) in
+    let f = pgshare_fetch(db, "bad", 60, fn(t) => let z = pt_see(t, "undone") in {ok: 0, value: "", err: "no service"}) in
+    let g = pgshare_fetch(db, "bad", 60, fn(t) => {ok: 1, value: "now", err: ""}) in
+    r and pt_is(pt_ask(db, "select string_agg(what, ',') from pt_seen") + str(f.ok) + f.err + g.value, "made0no servicenow")
+fn test_pgshare_fetch() = pt_with(pt_made)
+
+fn pt_adds(db, n) = if n == 0 then true else (pgshare_count(db, "ip", 1, 60)).ok == 1 and pt_adds(db, n - 1)
+fn pt_counting(db) =
+    let r = pt_all(fn(d, i) => pt_adds(d, 50), 4) in
+    let n = pgshare_count(db, "ip", 5, 60) in
+    let a = pgshare_count(db, "s", 1, 1) in let b = pgshare_count(db, "s", 1, 1) in
+    let z = os_sleep_ms(1200) in
+    let c = pgshare_count(db, "s", 1, 1) in
+    r and pt_is(str(n.n) + " " + str(a.n) + str(b.n) + str(c.n) + n.err, "205 121")
+fn test_pgshare_count() = pt_with(pt_counting)
+
+## many programs write the same keys, all of them already over: none waits for another for ever
+fn pt_puts(db, i, n) = if n == 0 then true else let p = pgshare_put(db, "k" + str((n * 7 + i * 3) % 9), str(n), 0) in if p.ok == 1 then pt_puts(db, i, n - 1) else pt_is(p.err, "")
+fn pt_crowd(db) = pt_all(fn(d, i) => pt_puts(d, i, 300), 6)
+fn test_pgshare_writes_and_cleaning() = pt_with(pt_crowd)
+
+## a login written by one process of the server is read by another, and one that is ended is over for all
+fn pt_req(cookie) = {method: "GET", heads: "cookie: " + cookie}
+fn pt_cookie(a) = let h = a.heads in let i = str_find(h, "__Host-", 0) in slice(h, i, str_find(h, ";", i))
+fn pt_s() = {session_new("shop", [lcs_sha256("a key of the test")]) with store: [pgshare_sessions(pgsql_pool(pt_url(), 2, 20000))]}
+fn pt_login(db) =
+    let s = pt_s() in
+    let a = se_write(s, httpd_text(200, ""), jv_str("ana"), os_unix_time(), os_unix_time(), se_num(s)) in
+    let c = pt_cookie(a) in
+    let here = json_str((se_now(s, c, os_unix_time())).d) in
+    let there = pt_all(fn(d, i) => json_str((se_now(pt_s(), c, os_unix_time())).d) == "ana", 2) in
+    let k = pt_ask(db, "select count(*) from lume_session") in
+    let e = se_drop(s, (se_now(s, c, os_unix_time())).i) in
+    let gone = (se_now(s, c, os_unix_time())).ok in
+    there and pt_is(here + k + str(gone), "ana1" + str(false))
+fn test_pgshare_sessions() = pt_with(pt_login)

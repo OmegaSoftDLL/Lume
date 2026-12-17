@@ -52,9 +52,28 @@ print supervise_run(supervise_options(), [supervise_child("web", fn(u) => httpd_
 Each child is a process. One that ends is started again, alone or with those that depend on it (`strategy`). When too many end in a short
 time, all are stopped and the program says why, for who started it to decide. SIGTERM and Ctrl-C reach all of them, the last one first.
 
+## What several machines share
+
+```
+use std/pgshare
+let l = pgshare_lock(db, "import", 60) in if l.got == 1 then import(l.token) else 0
+let page = pgshare_fetch(db, "front page", 30, fn(d) => {ok: 1, value: draw(d), err: ""})
+let n = (pgshare_count(db, "login " + address, 1, 60)).n
+let s = {session_new("shop", keys) with store: [pgshare_sessions(pgsql_pool(address, 4, 5000))]}
+```
+
+`pgshare_sql()` is the text of the tables. A lock has an end: a program that stops for longer than its time may go on without knowing that the
+lock is of another. Its `token` grows at each change of hands, so send it with each write and refuse a smaller one. `pgshare_alone` needs no
+time: it holds for one transaction. `pgshare_fetch` makes a missing value once, and who asks meanwhile waits for it. The cache is an unlogged
+table: it is empty after a crash of the server. The sessions and the locks are not lost.
+
 ## What was run
 
 `jobs_ok.src` against PostgreSQL 18 on Linux: 300 jobs and eight workers in two services, each job once; a service killed in the middle of a
 job; a worker that closes too late; three programs racing for the same schedule; sixty messages to five actors with a failure and a crash
-among them; two actors that write to each other while both work. On Windows `supervise` and `cron` were run; `jobs` was not run there against
-a server yet.
+among them; two actors that write to each other while both work. On Windows, against PostgreSQL too, the first twelve tests passed; the test of a
+service whose supervisor is killed was corrected afterwards and passed on Linux only.
+
+`pgshare_ok.src`, on Linux and on Windows: four programs that add to one number under the lock, a lock taken after its end, six programs that
+want the same value, two hundred additions from four programs, a login read by another process. Eight protections were removed one by one and
+the tests failed each time. A ninth, that the cleaning never waits for a row, has no test that fails without it.
