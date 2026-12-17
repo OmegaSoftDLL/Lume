@@ -254,7 +254,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 |---|---|---|
 | 148 | HTTP framework: typed routes, middlewares, typed JSON, streamed upload, compression | done 2026-12-17: `use std/httpd` ([docs/51](51-http-server.md)), tested on Linux, Windows and macOS with the clients of Node, Python and curl. TLS, HTTP/2 and HTTP/3 are item 149, SIGTERM 155, the speed against Go 157 |
 | 149 | HTTP/2 and HTTP/3 server, ACME certificates | open |
-| 150 | Sessions, cookies, OAuth2 / OIDC, JWT in the library | open |
+| 150 | Sessions, cookies, OAuth2 / OIDC, JWT in the library | part, 2026-12-17: `use std/jwt`, `cookie`, `session`, `oidc` ([docs/52](52-login-and-sessions.md)); the vectors of RFC 7515, 8037 and 4231, tokens made and read by the crypto of Node, a login service in Node that answers wrongly in eleven ways; Linux and Windows. Left: a login at a real service, which needs an account there; signing with RSA |
 | 151 | Queues, scheduled jobs, distributed supervised actors | open |
 | 152 | Typed HTML templates with escaping by construction | open |
 | 153 | Shared cache and session, NATS / Kafka / RabbitMQ, distributed lock | open |

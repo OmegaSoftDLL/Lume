@@ -1,0 +1,148 @@
+## session.src -- who is at the other side (`use std/session`): a session in a cookie that only this program can make and read, and the check
+## that a request was made by a page of this site. For `httpd`; the same session is read by every process of the server.
+##
+##   let s = session_new("shop", session_keys(os_getenv("SESSION_KEYS")))       once, before httpd_run
+##   session_start(s, q, answer, data) -> answer     at login: a new session with data, a value of std/json
+##   session_get(s, q) -> data                       json_get(session_get(s, q), "user"); the JSON null when there is none
+##   session_put(s, q, answer, data) -> answer       other data in the same session (it begins one when there is none)
+##   session_keep(s, q, answer) -> answer            as it is, for longer: call it for each answer, it writes a cookie only when a tenth
+##                                                   of `idle` has passed
+##   session_end(s, q, answer) -> answer             at logout
+##   session_same_site(origins)                      for httpd_app(routes, [session_same_site(Nil)]): a request that changes something
+##                                                   (not GET, HEAD, OPTIONS) and comes from a page of another site is answered 403. By what
+##                                                   the browser says (Sec-Fetch-Site, Origin); a program that is no browser passes.
+##                                                   origins: other sites that may, ["https://admin.example.com"]
+##   session_key() -> text                           a new key, for the variable. session_keys("new,old"): the first one seals, all of them
+##                                                   open: put a new one in front, and take the old one away when `max` has passed
+##
+##   {s with idle: 3600}: idle (s, 86400) without a visit; max (s, 2592000) after the login whatever happens; ver (1): another number ends
+##   every session; plain: true for http on a test machine: the cookie is not Secure then, and its name has no __Host-
+##   store: the data stay in the cookie, sealed (up to about 2900 bytes; nothing is kept in the server, and one session cannot be ended from
+##   the server side before its time). {s with store: [{get: fn(id) => text, put: fn(id, text, seconds) => 0, del: fn(id) => 0}]}: the data
+##   are kept there, by a database or a cache that all the processes see (get answers "" for what is not there), and the cookie has the
+##   number only. The store sees a digest of the number: who reads the database cannot enter with it.
+use json
+use encoding
+use lcrypto_tls
+use text
+use cookie
+use httpd
+
+fn se_rand(n) = let r = lct_os_random(n) in if r.ok == 0 then ctfail("session: the system gives no random bytes\n") else lcs_l2s(r.bytes)
+fn session_key() = base64url_encode(se_rand(32))
+fn se_keys(ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => let w = str_trim(h) in let d = base64url_decode(w) in if w == "" then se_keys(t) else if not d.ok or count(d.bytes) < 32 then ctfail("session: a key must be 32 bytes or more in base64url: session_key() makes one\n") else Cons(d.bytes, se_keys(t))
+fn session_keys(text) = se_keys(str_split(text, ","))
+fn session_new(name, keys) =
+    if keys == Nil then ctfail("session: no key: the variable is empty?\n")
+    else {name: name, keys: keys, idle: 86400, max: 2592000, ver: 1, plain: false, store: Nil}
+
+## --- sealing: a key for each message, from 24 random bytes, so that no number is ever used twice with one key ---
+fn se_one(key, label, salt) = lcs_hmac_sha256(key, "lume session 1" + chr(0) + label + chr(0) + salt)
+fn se_seal(keys, label, text) = let salt = se_rand(24) in base64url_encode(salt + lcs_aead_seal(se_one(keys[0], label, salt), lcs_zeros(12), label, text))
+fn se_open(keys, label, t) =
+    let d = base64url_decode(t) in
+    if not d.ok or count(d.bytes) < 41 then {ok: false, text: ""} else se_open1(keys, label, slice(d.bytes, 0, 24), slice(d.bytes, 24, count(d.bytes)))
+fn se_open1(keys, label, salt, c) = match keys
+    Nil        => {ok: false, text: ""}
+    Cons(k, t) => let r = lcs_aead_open(se_one(k, label, salt), lcs_zeros(12), label, c) in if r.ok == 1 then {ok: true, text: r.plain} else se_open1(t, label, salt, c)
+
+fn se_cname(s) = if s.plain then s.name else "__Host-" + s.name
+fn se_min(a, b) = if a < b then a else b
+## what the cookie says: {ok, d: data, m: when it began, t: when it was written, i: the number in the store}
+fn se_none() = {ok: false, d: jv_null(), m: 0, t: 0, i: ""}
+fn se_text(s, d, m, now, i) = json_write(jv_obj([jv_field("v", jv_int(s.ver)), jv_field("m", jv_int(m)), jv_field("t", jv_int(now)), jv_field("i", jv_str(i)), jv_field("d", d)]))
+fn se_read(s, text, now) =
+    let p = json_parse(text) in
+    let m = json_int(json_get(p.value, "m")) in
+    let t = json_int(json_get(p.value, "t")) in
+    if not p.ok or json_int(json_get(p.value, "v")) != s.ver or now >= t + s.idle or now >= m + s.max or t > now + 300 then
+        se_none()
+    else
+        {ok: true, d: json_get(p.value, "d"), m: m, t: t, i: json_str(json_get(p.value, "i"))}
+fn se_id(i) = lcs_hex(lcs_sha256(i))
+fn se_now(s, header, now) =
+    let o = se_open(s.keys, se_cname(s), cookie_get(header, se_cname(s))) in
+    if not o.ok then
+        se_none()
+    else
+        let c = se_read(s, o.text, now) in
+        if s.store == Nil or not c.ok then (if c.i == "" then c else se_none())
+        else if c.i == "" then se_none()
+        else let f = (s.store[0]).get in let k = se_read(s, f(se_id(c.i)), now) in if k.ok and k.i == se_id(c.i) then {k with i: c.i} else se_none()
+fn se_write(s, answer, d, m, now, i) =
+    let left = se_min(s.idle, m + s.max - now) in
+    let w = (if s.store == Nil then 0 else let f = (s.store[0]).put in f(se_id(i), se_text(s, d, m, now, se_id(i)), left)) in
+    let v = se_seal(s.keys, se_cname(s), se_text(s, if s.store == Nil then d else jv_null(), m, now, i)) in
+    if count(v) > 4000 then ctfail("session: the data are too many for a cookie (" + str(count(v)) + " bytes, 4000 fit): keep a number, or use a store\n")
+    else httpd_with(answer, "Set-Cookie", cookie_set(se_cname(s), v, {cookie_options() with age: left, secure: not s.plain}))
+fn se_drop(s, i) = if s.store == Nil or i == "" then 0 else let f = (s.store[0]).del in f(se_id(i))
+fn se_num(s) = if s.store == Nil then "" else base64url_encode(se_rand(32))
+fn se_cookie(q) = httpd_header(q, "cookie")
+fn session_get(s, q) = (se_now(s, se_cookie(q), os_unix_time())).d
+fn session_start(s, q, answer, data) =
+    let now = os_unix_time() in
+    let z = se_drop(s, (se_now(s, se_cookie(q), now)).i) in
+    se_write(s, answer, data, now, now, se_num(s))
+fn session_put(s, q, answer, data) =
+    let now = os_unix_time() in
+    let c = se_now(s, se_cookie(q), now) in
+    if c.ok then se_write(s, answer, data, c.m, now, c.i) else se_write(s, answer, data, now, now, se_num(s))
+fn session_keep(s, q, answer) =
+    let now = os_unix_time() in
+    let c = se_now(s, se_cookie(q), now) in
+    if c.ok and now - c.t > s.idle / 10 then se_write(s, answer, c.d, c.m, now, c.i) else answer
+fn session_end(s, q, answer) =
+    let z = se_drop(s, (se_now(s, se_cookie(q), os_unix_time())).i) in
+    httpd_with(answer, "Set-Cookie", cookie_clear(se_cname(s), {cookie_options() with secure: not s.plain}))
+
+## --- was it a page of this site? ---
+fn se_in(x, xs) = match xs
+    Nil        => false
+    Cons(h, t) => h == x or se_in(x, t)
+fn se_host(origin) = let i = str_find(origin, "://", 0) in if i < 0 then "" else slice(origin, i + 3, count(origin))
+fn se_foreign(method, site, origin, host, origins) =
+    if method == "GET" or method == "HEAD" or method == "OPTIONS" then false
+    else if site == "same-origin" or site == "none" then false
+    else if se_in(origin, origins) then false
+    else if site != "" then true
+    else origin != "" and (se_host(origin) == "" or se_host(origin) != host)
+fn session_same_site(origins) = fn(q, next) => if se_foreign(q.method, httpd_header(q, "sec-fetch-site"), httpd_header(q, "origin"), httpd_header(q, "host"), origins) then httpd_text(403, "this request came from another site\n") else next(q)
+
+## --- tests ---
+fn se_t() = {session_new("t", [lcs_sha256("one"), lcs_sha256("two")]) with idle: 100, max: 1000}
+fn se_t_val(a) = let h = a.heads in let i = str_find(h, "=", 0) in slice(h, i + 1, str_find(h, ";", 0))
+fn se_t_put(s, d, m, now, i) = se_cname(s) + "=" + se_t_val(se_write(s, httpd_text(200, ""), d, m, now, i))
+fn test_session_in_a_cookie() =
+    let s = se_t() in
+    let c = se_t_put(s, jv_str("ana"), 5000, 5000, "") in
+    let a = se_write(s, httpd_text(200, ""), jv_str("ana"), 5000, 5000, "") in
+    str_contains(c, "ana") == 0 and str_contains(a.heads, "; Path=/; Max-Age=100; Secure; HttpOnly; SameSite=Lax") == 1 and json_str((se_now(s, c, 5099)).d) == "ana" and not (se_now(s, c, 5100)).ok and se_t_put(s, jv_str("ana"), 5000, 5000, "") != c
+fn test_session_has_an_end() = let s = se_t() in let c = se_t_put(s, jv_str("ana"), 5000, 5950, "") in (se_now(s, c, 5999)).ok and not (se_now(s, c, 6000)).ok and not (se_now({s with ver: 2}, c, 5960)).ok
+fn test_session_keys_change() = let s = se_t() in let c = se_t_put({s with keys: [s.keys[1]]}, jv_str("ana"), 5000, 5000, "") in (se_now(s, c, 5000)).ok and not (se_now({s with keys: [s.keys[0]]}, c, 5000)).ok
+## one bit, another name, a piece
+fn se_t_flip(c, i) = if i >= count(c) then true else let x = slice(c, 0, i) + (if at(c, i) == "A" then "B" else "A") + slice(c, i + 1, count(c)) in not (se_now(se_t(), x, 5000)).ok and se_t_flip(c, i + 1)
+fn test_session_is_not_made_by_others() =
+    let s = se_t() in
+    let c = se_t_put(s, jv_str("ana"), 5000, 5000, "") in
+    let v = slice(c, 9, count(c)) in
+    (se_now(s, c, 5000)).ok and se_t_flip(c, 9) and not (se_now({s with name: "u"}, "__Host-u=" + v, 5000)).ok and not (se_now({s with plain: true}, "t=" + v, 5000)).ok and not (se_now(s, slice(c, 0, count(c) - 4), 5000)).ok and not (se_now(s, "__Host-t=", 5000)).ok
+fn se_t_store(dir) = {get: fn(i) => if fs_path_exists(dir + i) == 1 then fs_read_file(dir + i) else "", put: fn(i, t, n) => fs_write_sync(dir + i, t), del: fn(i) => if fs_path_exists(dir + i) == 1 then fs_remove(dir + i) else 0}
+fn test_session_in_a_store() =
+    let d = "session_t_" + str(os_getpid()) + "_" in
+    let s = {se_t() with store: [se_t_store(d)]} in
+    let i = se_num(s) in
+    let c = se_t_put(s, jv_str("ana"), 5000, 5000, i) in
+    let f = d + se_id(i) in
+    let text = fs_read_file(f) in
+    let a = se_now(s, c, 5001) in
+    let ok = json_str(a.d) == "ana" and str_contains(text, i) == 0 and not (se_now({s with store: Nil}, c, 5001)).ok in
+    let w = fs_write_sync(d + se_id("x"), text) in
+    let other = se_now(s, se_cname(s) + "=" + se_seal(s.keys, se_cname(s), se_text(s, jv_null(), 5000, 5000, "x")), 5001) in
+    let z = se_drop(s, i) + fs_remove(d + se_id("x")) in
+    ok and not other.ok and not (se_now(s, c, 5001)).ok
+fn test_session_requests_of_other_sites() =
+    not se_foreign("GET", "cross-site", "https://x", "a", Nil) and se_foreign("POST", "cross-site", "https://x", "a", Nil) and se_foreign("POST", "same-site", "https://b.a", "a", Nil) and not se_foreign("POST", "same-origin", "https://a", "a", Nil) and not se_foreign("POST", "none", "", "a", Nil) and
+    not se_foreign("POST", "", "", "a", Nil) and not se_foreign("DELETE", "", "https://a:8443", "a:8443", Nil) and se_foreign("DELETE", "", "https://a", "a:8443", Nil) and se_foreign("POST", "", "null", "a", Nil) and not se_foreign("POST", "cross-site", "https://x", "a", ["https://x"]) and se_foreign("POST", "cross-site", "", "a", ["https://x"])
+fn test_session_keys() = count(session_keys(session_key() + " , " + session_key())) == 2 and session_keys("") == Nil

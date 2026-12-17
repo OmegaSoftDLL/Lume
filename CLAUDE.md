@@ -29,6 +29,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- LOGIN (request 150, 2026-12-17): `jwt.src` (`jw_*`: the algorithm is the key's, never the token's), `cookie.src` (`ck_*`), `session.src`
+  (`se_*`: sealed with a key made for each message from 24 random bytes; a map in memory would not do, the workers are processes),
+  `oidc.src` (`od_*`: what the service says is in a shared buffer with a digest; the token address is asked with `ht_go(.., 5)`, which
+  follows no redirect: `http_request` would send the body, with the key, to another host). Tests: jwt_ok, oidc_ok (Node).
+
 - WHAT A SERVER TELLS (request 154, 2026-12-17): `observe.src` (`obs_*`, inside `ob_*`): one shared table (buf_shared, atomic_xadd64; 4096
   places of 512 bytes) for the metrics of all the processes, a shared ring of 2048 records for spans and logs; `otlp.src` gives it the
   sender, which under `httpd` is a process of its own (number -1 in `hd_watch`); `redact.src` (`rdc_*`). The httpd option `obs: [..]`;

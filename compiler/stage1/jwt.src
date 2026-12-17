@@ -1,0 +1,198 @@
+## jwt.src -- JSON Web Tokens (`use std/jwt`): RFC 7515 (JWS, compact form), 7517 (keys), 7519 (claims), with the rules of RFC 8725.
+##
+##   jwt_verify(token, keys, rules) -> {ok, err, claims, head}    claims and head are values of std/json. ok is true only when a key of
+##                                     yours signed it with the algorithm THAT KEY has (never the one the token asks for), it was made by
+##                                     rules.iss for rules.aud, and it is neither expired nor from the future. err is for the log, not for
+##                                     the person who sent it
+##   jwt_rules(iss, aud)               the rules; "*" instead of a name: any. {jwt_rules("https://me", "api") with typ: "at+jwt"}:
+##                                     leeway (seconds, 60), typ ("" any; compared without "application/" and without upper case), now
+##                                     (0: the clock), max (bytes, 16384)
+##   jwt_issue(key, iss, aud, sub, seconds, more) -> token         more: [jv_field("role", jv_str("admin"))]. "" when the key cannot sign
+##   jwt_sign(key, claims) -> token    the claims as they are, an object of std/json
+##
+##   jwt_hmac(alg, kid, key)           "HS256" | "HS384" | "HS512": the same bytes sign and verify. Shorter than the digest: refused
+##   jwt_new(alg, kid)                 "ES256" | "EdDSA": a new key to sign with, from the random numbers of the system
+##   jwt_private(alg, kid, bytes)      the same from 32 bytes kept somewhere: key.priv of jwt_new
+##   jwt_jwk(v, alg) -> {ok, key, err} a key written as JSON (RFC 7517): RSA, EC P-256 / P-384, OKP Ed25519, oct. alg is for an RSA key that
+##                                     does not say its own ("RS256")
+##   jwt_jwks(text, alg) -> [key]      the public keys of a service; the ones for encryption, of unknown kinds and symmetric are left out
+##   jwt_public(keys) -> text          what to publish at /.well-known/jwks.json: the public halves, never a symmetric key
+##
+## Verified: HS256/384/512, RS256/384/512, PS256/384/512 (2048 bits or more), ES256, ES384, EdDSA (Ed25519). Signed: HS*, ES256, EdDSA; this
+## module does not sign with RSA. "none" does not exist here, and the keys a token carries in itself (jwk, jku, x5c, x5u) refuse it.
+use lcrypto_tls
+use tlspki
+use encoding
+use json
+
+fn jw_key(alg, kid) = {alg: alg, kid: kid, n: "", e: "", pub: "", priv: "", mac: ""}
+fn jw_bad(err) = {ok: false, err: err, claims: jv_null(), head: jv_null()}
+fn jw_hash(alg) = "sha" + slice(alg, 2, count(alg))
+fn jw_fam(alg) = if alg == "EdDSA" then "Ed" else if alg == "HS256" or alg == "HS384" or alg == "HS512" or alg == "RS256" or alg == "RS384" or alg == "RS512" or alg == "PS256" or alg == "PS384" or alg == "PS512" or alg == "ES256" or alg == "ES384" then slice(alg, 0, 2) else ""
+
+## --- signatures ---
+fn jw_pad(k, x, n) = let b = buf_new(n) in let z = jw_padgo(b, k, x, 0, n) in buf_to_str(b, 0, n)
+fn jw_padgo(b, k, x, i, n) = if i >= n then 0 else let z = buf_set(b, i, bit_xor(if i < count(k) then ord_at(k, i) else 0, x)) in jw_padgo(b, k, x, i + 1, n)
+fn jw_hmac(alg, key, msg) =
+    let h = jw_hash(alg) in
+    if h == "sha256" then
+        lcs_hmac_sha256(key, msg)
+    else
+        let k = (if count(key) > 128 then pki_hash(h, key) else key) in
+        pki_hash(h, jw_pad(k, 92, 128) + pki_hash(h, jw_pad(k, 54, 128) + msg))
+fn jw_same(a, b) = count(a) == count(b) and lcs_ct_diff(a, b, 0, 0) == 0
+## ES384: r | s of 48 bytes as the DER that ecdsa_verify reads
+fn jw_int(s) = let a = pki_strip0(s) in let b = (if ord_at(a, 0) >= 128 then chr(0) + a else a) in chr(2) + chr(count(b)) + b
+fn jw_der(sig) = let a = jw_int(slice(sig, 0, 48)) + jw_int(slice(sig, 48, 96)) in chr(48) + chr(count(a)) + a
+fn jw_check(k, msg, sig) =
+    let f = jw_fam(k.alg) in
+    if f == "HS" then k.mac != "" and jw_same(jw_hmac(k.alg, k.mac, msg), sig)
+    else if f == "RS" then k.n != "" and rsa_verify_pkcs1(k.n, k.e, jw_hash(k.alg), msg, sig)
+    else if f == "PS" then k.n != "" and rsa_verify_pss(k.n, k.e, jw_hash(k.alg), msg, sig)
+    else if k.alg == "ES256" then count(sig) == 64 and lcs_p256_verify_raw(k.pub, msg, sig) == 1
+    else if k.alg == "ES384" then count(sig) == 96 and ecdsa_verify("p384", k.pub, "sha384", msg, jw_der(sig))
+    else f == "Ed" and count(sig) == 64 and lcs_ed25519_verify(k.pub, msg, sig) == 1
+fn jw_make(k, msg) = if jw_fam(k.alg) == "HS" and k.mac != "" then jw_hmac(k.alg, k.mac, msg) else if count(k.priv) != 32 then "" else if k.alg == "ES256" then lcs_p256_sign_raw(k.priv, msg) else if k.alg == "EdDSA" then lcs_ed25519_sign(k.priv, msg) else ""
+
+## --- reading a token ---
+fn jw_dot(s, i) = if i >= count(s) then 0 - 1 else if ord_at(s, i) == 46 then i else jw_dot(s, i + 1)
+fn jw_plain(s, i) = i >= count(s) or ord_at(s, i) != 61 and jw_plain(s, i + 1)
+fn jw_b64(s) = if jw_plain(s, 0) then base64url_decode(s) else {ok: false, bytes: ""}
+fn jw_in(x, xs) = match xs
+    Nil        => false
+    Cons(h, t) => h == x or jw_in(x, t)
+fn jw_twice(ks) = match ks
+    Nil        => false
+    Cons(h, t) => jw_in(h, t) or jw_twice(t)
+## an object, with no name twice: two readers could take different ones
+fn jw_obj(s) =
+    let d = jw_b64(s) in
+    let p = json_parse(if d.ok then d.bytes else "") in
+    if p.ok and json_kind(p.value) == "obj" and not jw_twice(json_keys(p.value)) then {ok: true, v: p.value} else {ok: false, v: jv_null()}
+fn jw_low(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in jw_low(s, i + 1, acc + chr(if c >= 65 and c <= 90 then c + 32 else c))
+fn jw_typ(s) = let t = jw_low(s, 0, "") in if count(t) > 12 and slice(t, 0, 12) == "application/" then slice(t, 12, count(t)) else t
+## a time: seconds, a fraction dropped; -1 for what is not one
+fn jw_secs(s, i) = if i > 12 then 0 - 1 else if i >= count(s) or at(s, i) == "." then (if i == 0 then 0 - 1 else toint(slice(s, 0, i))) else if ord_at(s, i) >= 48 and ord_at(s, i) <= 57 then jw_secs(s, i + 1) else 0 - 1
+fn jw_time(c, name) = let v = json_get(c, name) in if json_kind(v) != "num" then 0 - 1 else jw_secs(v.s, 0)
+fn jw_strs(v, i) = if i >= json_len(v) then Nil else Cons(json_str(json_at(v, i)), jw_strs(v, i + 1))
+fn jw_auds(v) = if json_kind(v) == "str" then [json_str(v)] else jw_strs(v, 0)
+fn jw_rules_bad(c, h, r) =
+    let now = (if r.now == 0 then os_unix_time() else r.now) in
+    let exp = jw_time(c, "exp") in
+    if exp < 0 then "it has no time to expire (exp)"
+    else if now >= exp + r.leeway then "it has expired"
+    else if json_has(c, "nbf") and (jw_time(c, "nbf") < 0 or jw_time(c, "nbf") > now + r.leeway) then "it is not valid yet (nbf)"
+    else if json_has(c, "iat") and (jw_time(c, "iat") < 0 or jw_time(c, "iat") > now + r.leeway) then "it was made in the future (iat)"
+    else if r.iss != "*" and (r.iss == "" or json_str(json_get(c, "iss")) != r.iss) then "it is from another issuer (iss)"
+    else if r.aud != "*" and (r.aud == "" or not jw_in(r.aud, jw_auds(json_get(c, "aud")))) then "it is for another audience (aud)"
+    else if r.typ != "" and jw_typ(json_str(json_get(h, "typ"))) != jw_typ(r.typ) then "it is of another type (typ)"
+    else ""
+fn jw_head_bad(h) =
+    if json_has(h, "crit") then "it asks for an extension (crit)"
+    else if json_has(h, "jwk") or json_has(h, "jku") or json_has(h, "x5c") or json_has(h, "x5u") then "it carries its own key"
+    else if json_has(h, "kid") and json_kind(json_get(h, "kid")) != "str" then "its kid is not a text"
+    else if jw_fam(json_str(json_get(h, "alg"))) == "" then "its algorithm is not accepted"
+    else ""
+## the keys that may have signed: the algorithm is the key's; a name counts when both have one
+fn jw_may(keys, alg, kid) = match keys
+    Nil        => Nil
+    Cons(k, t) => if k.alg == alg and (kid == "" or k.kid == "" or k.kid == kid) then Cons(k, jw_may(t, alg, kid)) else jw_may(t, alg, kid)
+fn jw_any(keys, msg, sig) = match keys
+    Nil        => false
+    Cons(k, t) => jw_check(k, msg, sig) or jw_any(t, msg, sig)
+fn jwt_rules(iss, aud) = {iss: iss, aud: aud, typ: "", leeway: 60, now: 0, max: 16384}
+fn jwt_verify(token, keys, rules) =
+    let a = (if count(token) > rules.max then 0 - 1 else jw_dot(token, 0)) in
+    let b = (if a < 0 then 0 - 1 else jw_dot(token, a + 1)) in
+    if b < 0 or jw_dot(token, b + 1) >= 0 then
+        jw_bad("it is not a signed token")
+    else
+        let h = jw_obj(slice(token, 0, a)) in
+        let s = jw_b64(slice(token, b + 1, count(token))) in
+        let e = (if not h.ok or not s.ok or s.bytes == "" then "it is malformed" else jw_head_bad(h.v)) in
+        if e != "" then jw_bad(e) else jw_verify2(slice(token, 0, b), a, s.bytes, h.v, keys, rules)
+fn jw_verify2(msg, a, sig, h, keys, rules) =
+    let ks = jw_may(keys, json_str(json_get(h, "alg")), json_str(json_get(h, "kid"))) in
+    if ks == Nil then
+        jw_bad("no key of that name and algorithm")
+    else if not jw_any(ks, msg, sig) then
+        jw_bad("the signature is not right")
+    else
+        let c = jw_obj(slice(msg, a + 1, count(msg))) in
+        let e = (if c.ok then jw_rules_bad(c.v, h, rules) else "its claims are malformed") in
+        if e != "" then jw_bad(e) else {ok: true, err: "", claims: c.v, head: h}
+
+## --- making one ---
+fn jw_app(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, jw_app(t, b))
+fn jwt_sign(key, claims) =
+    let h = [jv_field("alg", jv_str(key.alg)), jv_field("typ", jv_str("JWT"))] in
+    let msg = base64url_encode(json_write(jv_obj(if key.kid == "" then h else jw_app(h, [jv_field("kid", jv_str(key.kid))])))) + "." + base64url_encode(json_write(claims)) in
+    let s = jw_make(key, msg) in
+    if s == "" then "" else msg + "." + base64url_encode(s)
+fn jwt_issue(key, iss, aud, sub, seconds, more) =
+    let now = os_unix_time() in
+    jwt_sign(key, jv_obj(jw_app([jv_field("iss", jv_str(iss)), jv_field("aud", jv_str(aud)), jv_field("sub", jv_str(sub)), jv_field("iat", jv_int(now)), jv_field("exp", jv_int(now + seconds))], more)))
+
+## --- keys ---
+fn jwt_hmac(alg, kid, key) = if jw_fam(alg) == "HS" and count(key) >= pki_hlen(jw_hash(alg)) then {jw_key(alg, kid) with mac: key} else jw_key("", kid)
+fn jwt_private(alg, kid, bytes) =
+    let p = (if count(bytes) != 32 then "" else if alg == "ES256" then lcs_p256_public(bytes) else if alg == "EdDSA" then lcs_ed25519_public(bytes) else "") in
+    if p == "" then jw_key("", kid) else {jw_key(alg, kid) with pub: p, priv: bytes}
+fn jwt_new(alg, kid) =
+    let r = lct_os_random(32) in
+    if r.ok == 0 then ctfail("jwt: the system gives no random bytes\n") else let k = jwt_private(alg, kid, lcs_l2s(r.bytes)) in if k.alg == "" and (alg == "ES256" or alg == "EdDSA") then jwt_new(alg, kid) else k
+fn jw_part(v, name) = let d = jw_b64(json_str(json_get(v, name))) in if d.ok then d.bytes else ""
+fn jw_no(err) = {ok: false, key: jw_key("", ""), err: err}
+## the key says an algorithm and it is not this one
+fn jw_other(v, alg) = json_has(v, "alg") and json_str(json_get(v, "alg")) != alg
+fn jw_ec(v, kid, alg, n) =
+    let x = jw_part(v, "x") in
+    let y = jw_part(v, "y") in
+    let d = jw_part(v, "d") in
+    if count(x) != n or count(y) != n or jw_other(v, alg) then jw_no("the key is malformed")
+    else let k = {jw_key(alg, kid) with pub: chr(4) + x + y} in
+    if d == "" or alg != "ES256" then {ok: true, key: k, err: ""}
+    else let p = jwt_private(alg, kid, d) in if p.pub == k.pub then {ok: true, key: p, err: ""} else jw_no("the two halves of the key are not of one key")
+fn jw_okp(v, kid) =
+    let x = jw_part(v, "x") in
+    let d = jw_part(v, "d") in
+    if count(x) != 32 or jw_other(v, "EdDSA") then jw_no("the key is malformed")
+    else if d == "" then {ok: true, key: {jw_key("EdDSA", kid) with pub: x}, err: ""}
+    else let p = jwt_private("EdDSA", kid, d) in if p.pub == x then {ok: true, key: p, err: ""} else jw_no("the two halves of the key are not of one key")
+fn jw_rsa(v, kid, alg) =
+    let n = pki_strip0(jw_part(v, "n")) in
+    let e = jw_part(v, "e") in
+    if jw_fam(alg) != "RS" and jw_fam(alg) != "PS" then jw_no("the algorithm is not one of RSA")
+    else if count(n) < 256 then jw_no("an RSA key of less than 2048 bits")
+    else if count(n) > 1024 or e == "" or count(e) > 4 then jw_no("the key is malformed")
+    else {ok: true, key: {jw_key(alg, kid) with n: n, e: e}, err: ""}
+fn jwt_jwk(v, alg) =
+    let kty = json_str(json_get(v, "kty")) in
+    let crv = json_str(json_get(v, "crv")) in
+    let kid = json_str(json_get(v, "kid")) in
+    let said = json_str(json_get(v, "alg")) in
+    if json_has(v, "use") and json_str(json_get(v, "use")) != "sig" then jw_no("the key is not for signatures")
+    else if kty == "EC" and crv == "P-256" then jw_ec(v, kid, "ES256", 32)
+    else if kty == "EC" and crv == "P-384" then jw_ec(v, kid, "ES384", 48)
+    else if kty == "OKP" and crv == "Ed25519" then jw_okp(v, kid)
+    else if kty == "RSA" then jw_rsa(v, kid, if said == "" then alg else said)
+    else if kty == "oct" then (let k = jwt_hmac(if said == "" then alg else said, kid, jw_part(v, "k")) in if k.alg == "" then jw_no("the key is too short, or has another algorithm") else {ok: true, key: k, err: ""})
+    else jw_no("a kind of key that is not known here")
+fn jw_set(v, i, alg) =
+    if i >= json_len(v) then
+        Nil
+    else
+        let k = jwt_jwk(json_at(v, i), alg) in
+        if k.ok and jw_fam(k.key.alg) != "HS" then Cons(k.key, jw_set(v, i + 1, alg)) else jw_set(v, i + 1, alg)
+fn jwt_jwks(text, alg) = let p = json_parse(text) in if p.ok then jw_set(json_get(p.value, "keys"), 0, alg) else Nil
+fn jw_f(name, bytes) = jv_field(name, jv_str(base64url_encode(bytes)))
+fn jw_pubs(keys) = match keys
+    Nil        => Nil
+    Cons(k, t) => let f = jw_fam(k.alg) in if f == "" or f == "HS" then jw_pubs(t) else Cons(jv_obj(jw_pub1(k, f, [jv_field("kid", jv_str(k.kid)), jv_field("use", jv_str("sig")), jv_field("alg", jv_str(k.alg))])), jw_pubs(t))
+fn jw_pub1(k, f, more) =
+    if f == "Ed" then Cons(jv_field("kty", jv_str("OKP")), Cons(jv_field("crv", jv_str("Ed25519")), Cons(jw_f("x", k.pub), more)))
+    else if f == "ES" then (let n = (count(k.pub) - 1) / 2 in Cons(jv_field("kty", jv_str("EC")), Cons(jv_field("crv", jv_str(if n == 32 then "P-256" else "P-384")), Cons(jw_f("x", slice(k.pub, 1, 1 + n)), Cons(jw_f("y", slice(k.pub, 1 + n, 1 + 2 * n)), more)))))
+    else Cons(jv_field("kty", jv_str("RSA")), Cons(jw_f("n", k.n), Cons(jw_f("e", k.e), more)))
+fn jwt_public(keys) = json_write(jv_obj([jv_field("keys", jv_arr(jw_pubs(keys)))]))

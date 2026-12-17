@@ -1,0 +1,86 @@
+# 52. Login, sessions and tokens
+
+Four modules, for the server of [docs/51](51-http-server.md): `cookie`, `session`, `jwt` and `oidc`. All of it is Lume: no library of the
+system takes part.
+
+## Log in with a service
+
+```
+use std/httpd
+use std/session
+use std/oidc
+use std/json
+
+let s = session_new("shop", session_keys(os_getenv("SESSION_KEYS")))
+let o = oidc_new(s, "https://accounts.google.com", os_getenv("CLIENT_ID"), os_getenv("CLIENT_KEY"), "https://shop.example.com/back")
+
+fn back(o, s, q) =
+    let r = oidc_back(o, q) in
+    if r.ok then
+        oidc_done(r, session_start(s, q, httpd_redirect(303, r.to), jv_obj([jv_field("sub", json_get(r.claims, "sub"))])))
+    else
+        oidc_done(r, httpd_text(400, "the login did not work; try again\n"))
+
+let routes = [httpd_route("GET", "/login", fn(q) => oidc_login(o, q, httpd_query(q, "to"))),
+              httpd_route("GET", "/back", fn(q) => back(o, s, q)),
+              httpd_route("GET", "/me", fn(q) => session_keep(s, q, httpd_json(200, json_write(session_get(s, q))))),
+              httpd_route("POST", "/logout", fn(q) => session_end(s, q, httpd_redirect(303, "/")))]
+print httpd_run(httpd_options("0.0.0.0", 8080), httpd_app(routes, [session_same_site(Nil)]))
+```
+
+`session_key()` makes the key for `SESSION_KEYS`. The address of `back` must be written, letter by letter, in the page of the service where
+the program was registered. The person is `sub` together with the service: an e-mail address can change hands, and it is the person's only
+when `email_verified` is true.
+
+A service with OAuth 2.0 and no OpenID (GitHub) is `oauth_new(s, login_url, token_url, id, key, back)`: `r.claims` is null, and who it is
+comes from its API, asked with `r.access`.
+
+## What is checked
+
+- The answer must belong to a login this browser began (`state`, in a sealed cookie that lasts ten minutes) and come from the service that
+  was asked (`iss`, RFC 9207). PKCE is always used.
+- The ID token: signed by a key the service publishes, with an algorithm the key has; made by it, for this program, not expired, and for this
+  login (`nonce`).
+- The key of the program goes to one address, over https, and no redirect is followed there.
+- After the login the person goes to an address of this site only.
+
+## Sessions
+
+The data are in the cookie, sealed (ChaCha20-Poly1305, a new key for each message): nobody else reads or makes it, and every process of the
+server does. It holds about 2900 bytes. A login always begins a new session.
+
+| | in the cookie | with `store` |
+|---|---|---|
+| kept by the server | nothing | the data, under a digest of their number |
+| ended by `session_end` | this browser forgets it; a copy of the cookie still works, `max` at most | at once, everywhere |
+| end all of them | `ver`, or a new key alone | the same |
+
+To change the key: put the new one in front, `SESSION_KEYS=new,old`, and take the old one away after `max` (30 days).
+
+`session_same_site(origins)` answers 403 to a request that changes something and was sent by a page of another site. It goes by what the
+browser says (`Sec-Fetch-Site`, `Origin`), so a GET must never change anything.
+
+## Tokens
+
+```
+let v = jwt_verify(token, jwt_jwks(keys_text, "RS256"), jwt_rules("https://issuer", "my-api"))     # {ok, err, claims, head}
+let key = jwt_new("ES256", "2026-12")                                                              # keep key.priv
+let token = jwt_issue(key, "https://me", "my-api", "user-7", 900, [jv_field("role", jv_str("admin"))])
+let page = jwt_public([key])                                                                       # for /.well-known/jwks.json
+```
+
+| | verified | signed |
+|---|---|---|
+| HS256, HS384, HS512 | yes | yes |
+| ES256, EdDSA (Ed25519) | yes | yes |
+| ES384, RS256/384/512, PS256/384/512 | yes | no |
+
+`none` does not exist; a token without `exp` is refused; a name written twice, a key inside the token and an extension (`crit`) refuse it.
+For an API, `oidc_bearer(o, q, "my-api")` does it all with the keys of the service.
+
+## Not here
+
+The implicit flow, encrypted tokens (JWE), ES512, signing with RSA, and the `common` address of Microsoft (its issuer is not the one it
+says: use the address of your tenant). What Google says of itself was read and a login address made of it; no person has logged in at a real
+service yet: the tests run against a service written for them in Node,
+with the crypto of Node.

@@ -1,0 +1,220 @@
+## oidc.src -- "log in with ..." (`use std/oidc`): OpenID Connect and OAuth 2.0 for a server made with `httpd`, by the authorization code
+## with PKCE (RFC 6749, 7636, 9207, 9700; OpenID Connect Core and Discovery). The person comes back from the service with a code, and this
+## module answers who it is only after the signature, the issuer, the audience, the time and the nonce are right.
+##
+##   let s = session_new("shop", session_keys(os_getenv("SESSION_KEYS")))
+##   let o = oidc_new(s, "https://accounts.google.com", os_getenv("CLIENT_ID"), os_getenv("CLIENT_KEY"), "https://shop.com/back")
+##   httpd_route("GET", "/login", fn(q) => oidc_login(o, q, httpd_query(q, "to")))          sends the person to the service
+##   httpd_route("GET", "/back", fn(q) => back(o, s, q))
+##   fn back(o, s, q) = let r = oidc_back(o, q) in
+##       if r.ok then oidc_done(r, session_start(s, q, httpd_redirect(303, r.to), jv_obj([jv_field("sub", json_get(r.claims, "sub"))])))
+##       else oidc_done(r, httpd_text(400, "the login did not work; try again\n"))            r.err is for the log
+##
+##   oidc_back -> {ok, err, to, claims, access, refresh, id, name}     claims: of the ID token (sub: the number of the person at that service;
+##                                       an address in "email" is the person's only when "email_verified" is true). to: the local address given
+##                                       to oidc_login, "/" when it was not one of this site
+##   oidc_done(r, answer)                takes away the cookie of the login that ended
+##   oidc_userinfo(o, r) -> value        more about the person, from the service; null when it does not answer, or answers about another
+##   oidc_refresh(o, refresh) -> {ok, err, access, refresh, id, seconds}        oidc_client(o, what) -> the same: a token for this program
+##   oidc_logout_url(o, id, to) -> text  where to send the person to leave the service too; "" when it has no such address
+##   oidc_bearer(o, q, aud) -> {ok, err, claims}     for an API: the access token of "Authorization: Bearer", when it is a JWT of that
+##                                       service made for aud
+##   oauth_new(s, login_url, token_url, id, key, back)     a service of OAuth 2.0 with no OpenID (GitHub): claims is null, ask its API who it is
+##                                       with r.access
+##
+##   {o with scope: "openid email"}: scope ("openid email profile"; "" for oauth_new), ms (10000: how long to wait for the service), transport
+##   ("https"; "https+loopback" in a test). key "" for a program that has none. What the service says of itself, and its keys, are kept for an
+##   hour, for all the processes; a key that is not known is looked for again, once a minute at most.
+##   The answer of the service is waited for by the process that has the request. Not here: the implicit flow, the encrypted tokens (JWE), the
+##   "common" address of Microsoft, whose issuer is not the one it says (use the address of your tenant).
+use json
+use encoding
+use lcrypto_tls
+use text
+use http
+use httpd
+use cookie
+use session
+use jwt
+
+fn od_size() = 262144
+fn oidc_new(s, iss, id, key, back) = {s: s, iss: iss, id: id, key: key, back: back, scope: "openid email profile", ms: 10000, transport: "https", conf: Nil, mem: buf_shared(od_size())}
+fn oauth_new(s, login_url, token_url, id, key, back) = {oidc_new(s, "", id, key, back) with scope: "", conf: [jv_obj([jv_field("authorization_endpoint", jv_str(login_url)), jv_field("token_endpoint", jv_str(token_url))])]}
+
+## --- the text of a form ---
+fn od_hex(n) = at("0123456789ABCDEF", n)
+fn od_enc(s, i, b) =
+    if i >= count(s) then
+        strb_text(b)
+    else
+        let c = ord_at(s, i) in
+        od_enc(s, i + 1, strb_add(b, if c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 45 or c == 46 or c == 95 or c == 126 then at(s, i) else "%" + od_hex(c / 16) + od_hex(c % 16)))
+fn od_form(ps) = match ps
+    Nil        => ""
+    Cons(h, t) => if h.v == "" then od_form(t) else let r = od_form(t) in h.k + "=" + od_enc(h.v, 0, strb_new()) + (if r == "" then "" else "&" + r)
+fn od_join(url, ps) = url + (if str_contains(url, "?") == 1 then "&" else "?") + od_form(ps)
+
+## --- what the service says of itself: the time (8 bytes), the length (8), a digest (32), the text. Another process may be writing while
+## this one reads: what the digest does not match is not there ---
+fn od_load(o) =
+    let t = buf_get_u64le(o.mem, 0) in
+    let n = buf_get_u64le(o.mem, 8) in
+    if t < 1 or n < 1 or n > od_size() - 48 then
+        {t: 0, c: jv_null(), k: ""}
+    else
+        let x = buf_to_str(o.mem, 48, n) in
+        let p = json_parse(if buf_to_str(o.mem, 16, 32) == od_sum(t, x) then x else "") in
+        if p.ok then {t: t, c: json_get(p.value, "c"), k: json_str(json_get(p.value, "k"))} else {t: 0, c: jv_null(), k: ""}
+fn od_sum(t, x) = lcs_sha256(str(t) + " " + x)
+fn od_put(b, off, s) = let x = buf_from_str(s) in buf_copy(b, off, x, 0, count(s))
+fn od_store(o, t, c, k) =
+    let x = json_write(jv_obj([jv_field("c", c), jv_field("k", jv_str(k))])) in
+    if count(x) > od_size() - 48 then
+        0
+    else
+        let a = buf_set_u64le(o.mem, 8, count(x)) in
+        let z = od_put(o.mem, 16, od_sum(t, x)) in
+        let y = od_put(o.mem, 48, x) in
+        let w = buf_set_u64le(o.mem, 0, t) in
+        0
+fn od_get(o, url) = http_request_policy("GET", url, [{k: "Accept", v: "application/json"}], "", http_policy(o.ms, 1048576, o.transport))
+fn od_base(s) = if count(s) > 0 and at(s, count(s) - 1) == "/" then slice(s, 0, count(s) - 1) else s
+fn od_no(err) = {err: err, c: jv_null(), k: "", t: 0}
+fn od_fetch(o, now) =
+    let r = od_get(o, od_base(o.iss) + "/.well-known/openid-configuration") in
+    let p = json_parse(if r.ok == 1 and r.status == 200 then r.body else "") in
+    if not p.ok then od_no("the service does not say what it is: " + (if r.ok == 1 then "status " + str(r.status) else r.err))
+    else if json_str(json_get(p.value, "issuer")) != o.iss then od_no("the service says it is another one: " + slice(json_str(json_get(p.value, "issuer")), 0, 200))
+    else
+        let k = od_get(o, json_str(json_get(p.value, "jwks_uri"))) in
+        if k.ok != 1 or k.status != 200 then od_no("the keys of the service do not come: " + (if k.ok == 1 then "status " + str(k.status) else k.err))
+        else let z = od_store(o, now, p.value, k.body) in {err: "", c: p.value, k: k.body, t: now}
+## {err, c: the configuration, k: the text of its keys, t: when it was asked}. An old one is better than none while the service is down
+fn od_conf(o, now) =
+    if o.conf != Nil then
+        {err: "", c: o.conf[0], k: "", t: now}
+    else
+        let m = od_load(o) in
+        if m.t > 0 and now < m.t + 3600 then {err: "", c: m.c, k: m.k, t: m.t} else let f = od_fetch(o, now) in if f.err != "" and m.t > 0 and now < m.t + 86400 then {err: "", c: m.c, k: m.k, t: m.t} else f
+fn od_at(c, name) = json_str(json_get(c, name))
+
+## --- going ---
+fn od_rand() = base64url_encode(se_rand(32))
+fn od_local(to) = count(to) > 0 and at(to, 0) == "/" and at(to, 1) != "/" and at(to, 1) != chr(92) and od_vis(to, 0)
+fn od_vis(s, i) = i >= count(s) or ord_at(s, i) > 32 and ord_at(s, i) < 127 and od_vis(s, i + 1)
+fn od_cname(o, state) = (if o.s.plain then "" else "__Host-") + o.s.name + "-login-" + slice(state, 0, 12)
+fn od_copts(o) = {cookie_options() with age: 600, secure: not o.s.plain}
+fn oidc_login(o, q, to) =
+    let now = os_unix_time() in
+    let c = od_conf(o, now) in
+    let url = od_at(c.c, "authorization_endpoint") in
+    if c.err != "" or url == "" then
+        httpd_text(503, "the login service does not answer; try again\n")
+    else
+        let st = od_rand() in
+        let no = od_rand() in
+        let ve = od_rand() in
+        let v = jv_obj([jv_field("s", jv_str(st)), jv_field("n", jv_str(no)), jv_field("v", jv_str(ve)), jv_field("r", jv_str(if od_local(to) and count(to) < 1500 then to else "/")), jv_field("t", jv_int(now))]) in
+        let name = od_cname(o, st) in
+        let a = httpd_redirect(303, od_join(url, [{k: "response_type", v: "code"}, {k: "client_id", v: o.id}, {k: "redirect_uri", v: o.back}, {k: "scope", v: o.scope}, {k: "state", v: st}, {k: "nonce", v: if o.iss == "" then "" else no}, {k: "code_challenge", v: base64url_encode(lcs_sha256(ve))}, {k: "code_challenge_method", v: "S256"}])) in
+        httpd_with(httpd_with(a, "Cache-Control", "no-store"), "Set-Cookie", cookie_set(name, se_seal(o.s.keys, name, json_write(v)), od_copts(o)))
+
+## --- tokens ---
+fn od_tbad(err) = {ok: false, err: err, access: "", refresh: "", id: "", seconds: 0}
+fn od_has(v, i, x) = if i >= json_len(v) then false else json_str(json_at(v, i)) == x or od_has(v, i + 1, x)
+## the address that gives tokens is never left for another: what is sent there is the key of this program
+fn od_token(o, c, ps) =
+    let m = json_get(c, "token_endpoint_auth_methods_supported") in
+    let basic = json_kind(m) != "arr" or od_has(m, 0, "client_secret_basic") in
+    let who = (if o.key == "" then [{k: "client_id", v: o.id}] else if basic then Nil else [{k: "client_id", v: o.id}, {k: "client_secret", v: o.key}]) in
+    let h0 = [{k: "Content-Type", v: "application/x-www-form-urlencoded"}, {k: "Accept", v: "application/json"}] in
+    let hs = (if o.key != "" and basic then Cons({k: "Authorization", v: "Basic " + base64_encode(od_enc(o.id, 0, strb_new()) + ":" + od_enc(o.key, 0, strb_new()))}, h0) else h0) in
+    let r = ht_go("POST", od_at(c, "token_endpoint"), hs, od_form(od_app(who, ps)), http_policy(o.ms, 1048576, o.transport), 5) in
+    let p = json_parse(if r.ok == 1 then r.body else "") in
+    if r.ok != 1 then od_tbad("the service does not answer: " + r.err)
+    else if not p.ok then od_tbad("the service answered with status " + str(r.status) + ", not JSON")
+    else if r.status != 200 or json_has(p.value, "error") then od_tbad("the service refused: status " + str(r.status) + " " + slice(od_at(p.value, "error") + " " + od_at(p.value, "error_description"), 0, 300))
+    else if od_at(p.value, "access_token") == "" or jw_low(od_at(p.value, "token_type"), 0, "") != "bearer" then od_tbad("the service gave no token of the kind Bearer")
+    else {ok: true, err: "", access: od_at(p.value, "access_token"), refresh: od_at(p.value, "refresh_token"), id: od_at(p.value, "id_token"), seconds: json_int(json_get(p.value, "expires_in"))}
+fn od_app(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, od_app(t, b))
+fn oidc_refresh(o, refresh) = let c = od_conf(o, os_unix_time()) in if c.err != "" then od_tbad(c.err) else od_token(o, c.c, [{k: "grant_type", v: "refresh_token"}, {k: "refresh_token", v: refresh}])
+fn oidc_client(o, what) = let c = od_conf(o, os_unix_time()) in if c.err != "" then od_tbad(c.err) else od_token(o, c.c, [{k: "grant_type", v: "client_credentials"}, {k: "scope", v: what}])
+
+## a token of the service: its keys as they are, and once more from the service when none has that name
+fn od_alg(token, c) =
+    let i = jw_dot(token, 0) in
+    let h = jw_obj(if i < 1 or count(token) > 16384 then "" else slice(token, 0, i)) in
+    let a = (if h.ok then od_at(h.v, "alg") else "") in
+    if (jw_fam(a) == "RS" or jw_fam(a) == "PS") and od_has(json_get(c, "id_token_signing_alg_values_supported"), 0, a) then a else "RS256"
+fn od_verify(o, c, token, rules, now) =
+    let v = jwt_verify(token, jwt_jwks(c.k, od_alg(token, c.c)), rules) in
+    if v.err == "no key of that name and algorithm" and now >= c.t + 60 then
+        (let f = od_fetch(o, now) in if f.err != "" then v else jwt_verify(token, jwt_jwks(f.k, od_alg(token, f.c)), rules))
+    else
+        v
+fn oidc_bearer(o, q, aud) =
+    let h = httpd_header(q, "authorization") in
+    let now = os_unix_time() in
+    let c = od_conf(o, now) in
+    if count(h) < 8 or jw_low(slice(h, 0, 7), 0, "") != "bearer " then jw_bad("no token")
+    else if c.err != "" then jw_bad(c.err)
+    else od_verify(o, c, slice(h, 7, count(h)), jwt_rules(o.iss, aud), now)
+
+## --- coming back ---
+fn od_bad(name, err) = {ok: false, err: err, to: "/", claims: jv_null(), access: "", refresh: "", id: "", name: name}
+fn od_id_bad(o, c, nonce) =
+    let aud = json_get(c, "aud") in
+    let azp = json_get(c, "azp") in
+    if od_at(c, "nonce") != nonce then "the ID token is of another login (nonce)"
+    else if json_kind(aud) == "arr" and json_len(aud) > 1 and json_str(azp) != o.id then "the ID token is for several programs and was not asked for by this one (azp)"
+    else if json_kind(azp) != "none" and json_str(azp) != o.id then "the ID token was asked for by another program (azp)"
+    else if od_at(c, "sub") == "" then "the ID token does not say who it is (sub)"
+    else ""
+fn oidc_back(o, q) =
+    let st = httpd_query(q, "state") in
+    let name = (if count(st) == 43 and ck_name(st, 0) then od_cname(o, st) else "") in
+    let x = (if name == "" then {ok: false, text: ""} else se_open(o.s.keys, name, cookie_get(httpd_header(q, "cookie"), name))) in
+    let p = json_parse(if x.ok then x.text else "") in
+    let now = os_unix_time() in
+    if not p.ok or od_at(p.value, "s") != st or now > json_int(json_get(p.value, "t")) + 600 then
+        od_bad(if x.ok then name else "", "no login of this browser with that state, or it took more than ten minutes")
+    else
+        let c = od_conf(o, now) in
+        let iss = httpd_query(q, "iss") in
+        let e = httpd_query(q, "error") in
+        if c.err != "" then od_bad(name, c.err)
+        else if o.iss != "" and (iss != "" and iss != o.iss or iss == "" and json_bool(json_get(c.c, "authorization_response_iss_parameter_supported"))) then od_bad(name, "the answer is from another service (iss)")
+        else if e != "" then od_bad(name, "the service says: " + slice(e + " " + httpd_query(q, "error_description"), 0, 300))
+        else if httpd_query(q, "code") == "" then od_bad(name, "no code")
+        else od_back2(o, c, httpd_query(q, "code"), p.value, name, now)
+fn od_back2(o, c, code, l, name, now) =
+    let t = od_token(o, c.c, [{k: "grant_type", v: "authorization_code"}, {k: "code", v: code}, {k: "redirect_uri", v: o.back}, {k: "code_verifier", v: od_at(l, "v")}]) in
+    let good = {ok: true, err: "", to: od_at(l, "r"), claims: jv_null(), access: t.access, refresh: t.refresh, id: t.id, name: name} in
+    if not t.ok then od_bad(name, t.err)
+    else if o.iss == "" then good
+    else
+        let v = od_verify(o, c, t.id, jwt_rules(o.iss, o.id), now) in
+        let e = (if v.ok then od_id_bad(o, v.claims, od_at(l, "n")) else "the ID token: " + v.err) in
+        if e != "" then od_bad(name, e) else {good with claims: v.claims}
+fn oidc_done(r, answer) = let a = httpd_with(answer, "Cache-Control", "no-store") in if r.name == "" then a else httpd_with(a, "Set-Cookie", cookie_clear(r.name, {cookie_options() with secure: slice(r.name, 0, 7) == "__Host-"}))
+fn oidc_userinfo(o, r) =
+    let c = od_conf(o, os_unix_time()) in
+    let url = od_at(c.c, "userinfo_endpoint") in
+    let a = (if url == "" then ht_fail("") else ht_go("GET", url, [{k: "Authorization", v: "Bearer " + r.access}, {k: "Accept", v: "application/json"}], "", http_policy(o.ms, 1048576, o.transport), 5)) in
+    let p = json_parse(if a.ok == 1 and a.status == 200 then a.body else "") in
+    if p.ok and od_at(p.value, "sub") != "" and od_at(p.value, "sub") == od_at(r.claims, "sub") then p.value else jv_null()
+fn oidc_logout_url(o, id, to) =
+    let c = od_conf(o, os_unix_time()) in
+    let url = od_at(c.c, "end_session_endpoint") in
+    if url == "" then "" else od_join(url, [{k: "id_token_hint", v: id}, {k: "client_id", v: o.id}, {k: "post_logout_redirect_uri", v: to}])
+
+fn test_oidc_local_addresses() = od_local("/a?b=c") and od_local("/") and not od_local("") and not od_local("//x.com") and not od_local("/" + chr(92) + "x.com") and not od_local("https://x.com") and not od_local("/a\r\nb") and not od_local("/\tb")
+fn test_oidc_forms() = od_join("https://a/b?c=d", [{k: "x", v: "a b&=~é"}, {k: "n", v: ""}, {k: "y", v: "1"}]) == "https://a/b?c=d&x=a%20b%26%3D~%C3%A9&y=1"
+fn test_oidc_memory() =
+    let o = oidc_new({name: "t", keys: Nil, idle: 1, max: 1, ver: 1, plain: true, store: Nil}, "https://i", "id", "", "https://b") in
+    let z = od_store(o, 77, jv_obj([jv_field("issuer", jv_str("https://i"))]), "kk") in
+    let m = od_load(o) in
+    let w = buf_set(o.mem, 60, 1) in
+    m.t == 77 and m.k == "kk" and od_at(m.c, "issuer") == "https://i" and (od_load(o)).t == 0
