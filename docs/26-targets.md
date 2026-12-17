@@ -62,7 +62,7 @@ contracts and checked by the prover — *using everything Lume has.*
 | `vhdl-rtl` | IEEE 1076-2008 VHDL | Synthesizable RTL entity/architecture (`.vhd`, `rising_edge(clk)`) | Synchronous FPGA RTL (`clk`, `rst`, `done`, `trap`, `out_0..N`) | **shipped** (`#256` `ltarget.src`; cycle-accurate RTL simulation via `lume run *.vhd` with signal propagation, rising-edge latch, `QF_LIA` guard elision + synchronous `trap` exit-3) |
 | `aarch64-ios-macho` | AArch64 A64 | Mach-O 64 (`MH_MAGIC_64`, `LC_BUILD_VERSION` `PLATFORM_IOS=2`, iOS 17.0) | iOS Darwin AAPCS64 (`svc #0x80`) | **shipped** (`#256` `ltarget.src`; 16 KB page-aligned Mach-O 64 with `PLATFORM_IOS=2`, `QF_LIA` guard elision + exit-3 trap) |
 | `aarch64-android-elf` | AArch64 A64 | ELF64 (`EM_AARCH64=183`, `PT_LOAD` + `PT_NOTE` `.note.android.ident` API 34) | Android Bionic AAPCS64 (`svc #0`) | **shipped** (`#256` `ltarget.src`; run-verified under `qemu-aarch64` with `.note.android.ident` API 34 note, `QF_LIA` guard elision + exit-3 trap) |
-| `wasm32-web-dom` | WASM | Binary WebAssembly 1.0 (`\0asm\x01\0\0\0`) | Browser / Web DOM ABI (`env.dom_append_int`, `env.dom_set_attr`, `env.web_trap`, exports `lume_web_main`) | **shipped** (`#256` `ltarget.src`; run-verified in Node.js/V8 WebAssembly engine with DOM host imports, `QF_LIA` guard elision + exit-3 trap) |
+| `wasm32-web-dom` | WASM | WebAssembly with exceptions and tail calls (`app.wasm`), started by `lume.js` | One import, `lume.host`; exports `memory`, `_start` and, for an application, `lume_event` | **shipped**: the whole language (`lwasm.src`, `web.src`); what needs the operating system or the hardware is refused when compiling ([T0902]); doc 48 |
 
 ## Sequence (each brick is one real PR)
 
