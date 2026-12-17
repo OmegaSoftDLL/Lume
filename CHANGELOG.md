@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Foreign programs with the least permissions** (`use std/confine`, `chameleon_run_confined`,
+  `chameleon_call_confined`, `chameleon_session_open_confined` and their `_pinned` forms): no file, environment variable, network or process of yours unless it is granted by
+  name, and at the time limit everything the program started is killed. Enforced by the system (Linux: Landlock and
+  seccomp; macOS: its sandbox; Windows: an application container in a job); the program does not run when a step fails.
 - **Each module is tested once in a run over many files**: `lume verify` and `lume test --changed` ran (and compiled)
   the tests of a module again for every file that imports it. They run with the module's own file now; a module that
   is not in the list keeps its tests in the file that uses it, and those of the library come with the toolchain.

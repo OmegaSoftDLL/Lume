@@ -33,6 +33,14 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - VALIDATION OF 0e7609ff (2026-12-16 evening): Acer 439 passed, 0 failed, and every chameleon extra clean; Mac 175 files,
   5039 tests, 0 failed. C:\Lume is at it; C:\Lume\previous holds db16c1c2 (runnable; `<prefix>/DELIVERY.txt` names the
   version).
+- LEAST PERMISSIONS (request 146, 2026-12-16): `confine.src` (`cf_*`) runs any program in a box the system enforces and
+  fails closed; lchameleon has `_confined` forms of run, call and session. Linux: Landlock ABI 3+ and seccomp (setsid /
+  setpgid answer 0 and do nothing, so the group kill gets everyone); macOS: `sandbox-exec`, and the sweep finds who is
+  still in the box by asking the kernel (`cf_sb_ask`, call 381) for a service name only that profile allows;
+  Windows: an AppContainer in a job (`RICARD~1` style names must be made long; PowerShell needs the box as a drive;
+  node needs --preserve-symlinks). The caller writes for a LIVE program only through `confine_give`: the box itself
+  could hold a planted link. A user-folder runtime on Windows is refused with the icacls command. Windows network refusal
+  was measured by hand (no test: a container never reaches loopback).
 - PROCESS END (2026-12-16): the runtime and the code generator end with exit_group (231), never exit (60): with the JVM in
   the process `exit` ended only the main thread and the program hung. Test: cabi.src `test_exit_ends_foreign_threads`.
   The Acer battery printed "234 passed" for adapt_ok while it hung 20 minutes under `timeout`: LOOK AT THE EXIT STATUS

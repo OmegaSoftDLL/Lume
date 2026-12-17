@@ -16,6 +16,7 @@
 
 use fs_sha256_file
 use winsys
+use confine
 
 ## ============================================================================
 ## 1. FORMAL QF_LIA LAWS & WCET-BOUNDED POLYGLOT BOUNDARY GUARDS (9 ECOSYSTEMS)
@@ -716,6 +717,7 @@ fn cham_app(xs, ys) = match xs
     Cons(h, t) => Cons(h, cham_app(t, ys))
 fn cham_run_fail(err) = {ok: 0, status: 0 - 1, out: "", err: err, timed_out: 0}
 fn cham_exec(prog, args, inp, outp, errp, timeout_ms) = let status = os_run_input_capture_timeout(prog, args, inp, outp, errp, timeout_ms) in let tout = os_last_timed_out() in {ok: (if status == 0 and tout == 0 then 1 else 0), status: status, out: fs_read_file(outp), err: (if tout != 0 then "timed out after " + str(timeout_ms) + " ms" else fs_read_file(errp)), timed_out: tout}
+fn cham_cc_args(sp, d, src, bin) = if sp.ext == ".pas" then cham_l3("-FU" + d, src, "-o" + bin) else if sp.ext == ".adb" then Cons("-q", Cons("-D", Cons(d, cham_l3(src, "-o", bin)))) else cham_app(sp.pre, cham_l3(src, "-o", bin))
 fn cham_run_in(sp, rt, source, stdin_text, timeout_ms) =
     let d = cham_work() in
     if d == "" then
@@ -727,7 +729,7 @@ fn cham_run_in(sp, rt, source, stdin_text, timeout_ms) =
         let errp = d + cham_sep() + "err.txt" in
         let bin = d + cham_sep() + "program" + cham_exe() in
         let wrote = (if fs_write_sync(src, source) == 1 and fs_write_sync(inp, stdin_text) == 1 then 1 else 0) in
-        let r = (if wrote != 1 then cham_run_fail("cannot write the temporary files in " + d) else if sp.kind == "compile" then (let c = cham_exec(rt, (if sp.ext == ".pas" then cham_l3("-FU" + d, src, "-o" + bin) else if sp.ext == ".adb" then Cons("-q", Cons("-D", Cons(d, cham_l3(src, "-o", bin)))) else cham_app(sp.pre, cham_l3(src, "-o", bin))), inp, outp, errp, timeout_ms) in if c.ok != 1 then {ok: 0, status: c.status, out: "", err: "compilation failed: " + c.err + c.out, timed_out: c.timed_out} else cham_exec(bin, Nil, inp, outp, errp, timeout_ms)) else cham_exec(rt, cham_app(sp.pre, cham_l1(cham_script_arg(rt, src))), inp, outp, errp, timeout_ms)) in
+        let r = (if wrote != 1 then cham_run_fail("cannot write the temporary files in " + d) else if sp.kind == "compile" then (let c = cham_exec(rt, cham_cc_args(sp, d, src, bin), inp, outp, errp, timeout_ms) in if c.ok != 1 then {ok: 0, status: c.status, out: "", err: "compilation failed: " + c.err + c.out, timed_out: c.timed_out} else cham_exec(bin, Nil, inp, outp, errp, timeout_ms)) else cham_exec(rt, cham_app(sp.pre, cham_l1(cham_script_arg(rt, src))), inp, outp, errp, timeout_ms)) in
         let z = fs_remove(src) + fs_remove(inp) + fs_remove(outp) + fs_remove(errp) + (if sp.kind == "compile" then fs_remove(bin) + fs_remove(d + cham_sep() + "program.pdb") + fs_remove(d + cham_sep() + "program.o") + fs_remove(d + cham_sep() + "program.ali") else 0) + fs_rmdir(d) in
         r
 fn cham_run_check(sp, lang, timeout_ms) = if sp.ok != 1 then "unknown language: " + lang + " (" + chameleon_languages() + ")" else if timeout_ms <= 0 or timeout_ms > 3600000 then "a time limit from 1 ms to 1 hour is required" else ""
@@ -775,6 +777,42 @@ fn chameleon_run_pinned(lang, pin, source, stdin_text, timeout_ms) =
             let r = cham_run_in(sp, rt.path, source, stdin_text, timeout_ms) in
             let c = cham_unhold(rt.hold) in
             r
+## --- with the least permissions ------------------------------------------------------------------------------------------
+## chameleon_run_confined(lang, source, stdin_text, limits): chameleon_run inside the box of `use std/confine`. The program
+## sees its own folder and the system's programs: not your files, not your environment variables, no network, no other
+## process; at the time limit all it started is killed. limits = confine_limits(timeout_ms), and more is granted by name:
+## {l with network: 1}, {l with env: ["NAME"]}, {l with read: ["/data"]}. A compiler runs confined too. When the system
+## cannot confine it the program does not run and err says why. The rule for the runtime is the one of chameleon_run;
+## chameleon_run_confined_pinned(lang, chameleon_pin(path, sha256_hex), source, stdin_text, limits) is the one under contract.
+## PowerShell on Windows looks at every folder above its own, which a container may not do: it gets the box as a drive.
+fn cham_ps_start(name) = "New-PSDrive -Name box -PSProvider FileSystem -Root $PSScriptRoot -Scope Global | Out-Null; Set-Location box:" + chr(92) + "; & (Join-Path $PSScriptRoot '" + name + "'); if ($? -or $null -eq $LASTEXITCODE) {{ exit 0 }} else {{ exit $LASTEXITCODE }}"
+fn cham_box_pre(sp) = if os_platform() == "windows" and cham_first_is(sp.names, "node") then cham_app(["--preserve-symlinks", "--preserve-symlinks-main"], sp.pre) else sp.pre
+fn cham_first_is(xs, w) = match xs
+    Nil        => false
+    Cons(h, t) => h == w
+## Clojure keeps its libraries in ~/.m2/repository, and the box has a home of its own: that folder is granted for reading
+## and named (the settings with passwords are next to it, not in it)
+fn cham_m2() = let m = cham_trim_sep(os_getenv("HOME")) + "/.m2/repository" in if os_platform() != "windows" and os_getenv("HOME") != "" and fs_path_exists(m) == 1 then m else ""
+fn cham_box_run(sp, rt, source, stdin_text, limits) = if cham_first_is(sp.names, "clojure") and cham_m2() != "" then cham_box_run2(cham_row(sp.kind, sp.names, sp.ext, cham_app(["-Sdeps", "{{:mvn/local-repo " + chr(34) + cham_m2() + chr(34) + "}}"], sp.pre)), rt, source, stdin_text, {limits with read: Cons(cham_m2(), limits.read)}) else cham_box_run2(sp, rt, source, stdin_text, limits)
+fn cham_box_run2(sp, rt, source, stdin_text, limits) = let b = confine_box() in let r = cham_box_in(b, sp, rt, source, stdin_text, limits) in let z = confine_box_close(b) in r
+fn cham_box_in(b, sp, rt, source, stdin_text, limits) =
+    let src = b.dir + cham_sep() + "program" + sp.ext in
+    let start = b.dir + cham_sep() + "start.ps1" in
+    let bin = b.dir + cham_sep() + "program" + cham_exe() in
+    let ps = os_platform() == "windows" and sp.ext == ".ps1" in
+    let wrote = (if b.ok == 1 and fs_write_sync(src, source) == 1 and (not ps or fs_write_sync(start, cham_ps_start("program.ps1")) == 1) then 1 else 0) in
+    if b.ok != 1 then cham_run_fail(b.err) else if wrote != 1 then cham_run_fail("cannot write the program in " + b.dir) else if sp.kind == "compile" then cham_box_build(b, sp, rt, src, bin, stdin_text, limits) else confine_run_in(b, rt, cham_app(cham_box_pre(sp), cham_l1(if ps then start else src)), stdin_text, limits)
+fn cham_box_build(b, sp, rt, src, bin, stdin_text, limits) = let c = confine_run_in(b, rt, cham_cc_args(sp, b.dir, src, bin), "", limits) in if c.ok != 1 then {ok: 0, status: c.status, out: "", err: "compile: " + c.err + c.out, timed_out: c.timed_out} else confine_run_in(b, bin, Nil, stdin_text, limits)
+fn cham_box_with(sp, rt, source, stdin_text, limits) = if rt.ok != 1 then cham_run_fail(rt.err) else if cham_wsl_launcher(rt.path) then cham_run_fail("not confined, not run: " + rt.path + " starts the Linux subsystem, which is outside the application container") else let r = cham_box_run(sp, rt.path, source, stdin_text, limits) in let c = cham_unhold(rt.hold) in r
+fn chameleon_run_confined(lang, source, stdin_text, limits) =
+    let sp = cham_spec(lang) in
+    let e = cham_run_check(sp, lang, limits.timeout_ms) in
+    if e != "" then
+        cham_run_fail(e)
+    else
+        let r = cham_box_with(sp, cham_rt(lang), source, stdin_text, limits) in
+        if lang == "typescript" and r.ok != 1 and cham_node_no_ts(r.err) and chameleon_runtime("deno") != "" then chameleon_run_confined("deno", source, stdin_text, limits) else r
+fn chameleon_run_confined_pinned(lang, pin, source, stdin_text, limits) = let sp = cham_spec(lang) in let e = cham_run_check(sp, lang, limits.timeout_ms) in if e != "" then cham_run_fail(e) else cham_box_with(sp, cham_rt_pinned(pin), source, stdin_text, limits)
 ## --- building a foreign library ------------------------------------------------------------------------------------------
 ## chameleon_build(lang, source_file, out_file, timeout_ms) -> {ok, out, sha256, log, err}
 ##   "rust"       rustc --crate-type cdylib -C panic=abort -O SOURCE -o OUT      a library with a C ABI (.dll / .so)
@@ -925,7 +963,8 @@ fn cham_sess_dotnet() = "$ErrorActionPreference = 'Stop'" + cham_nl() + "[Consol
 fn cham_cut_at(s, w, i) = if i + count(w) > count(s) then s else if slice(s, i, i + count(w)) == w then slice(s, 0, i) else cham_cut_at(s, w, i + 1)
 fn cham_sess_java() = cham_cut_at(cham_bridge_java(), "  public static void main", 0) + cham_bt("  public static void main(String[] a) throws Exception {{" + cham_nl() + "    java.io.PrintStream o = new java.io.PrintStream(System.out, true, `UTF-8`);" + cham_nl() + "    java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(System.in, `UTF-8`));" + cham_nl() + "    String t;" + cham_nl() + "    while ((t = in.readLine()) != null) {{" + cham_nl() + "      String f = in.readLine(); s = in.readLine(); p = 0;" + cham_nl() + "      String r;" + cham_nl() + "      try {{" + cham_nl() + "        t = t.trim(); f = f.trim();" + cham_nl() + "        List<?> args = (List<?>) val();" + cham_nl() + "        Method best = null; Object[] bv = null; int bs = -1;" + cham_nl() + "        for (Method m : Class.forName(t).getMethods()) {{" + cham_nl() + "          if (!m.getName().equals(f) || !Modifier.isStatic(m.getModifiers()) || m.getParameterCount() != args.size()) continue;" + cham_nl() + "          Class<?>[] pt = m.getParameterTypes(); Object[] v = new Object[pt.length]; int sc = 0; boolean ok = true;" + cham_nl() + "          for (int k = 0; k < pt.length; k++) {{ v[k] = fit(args.get(k), pt[k]); if (v[k] == null) {{ ok = false; break; }} sc += score(args.get(k), pt[k]); }}" + cham_nl() + "          if (ok && sc > bs) {{ best = m; bv = v; bs = sc; }}" + cham_nl() + "        }}" + cham_nl() + "        if (best == null) throw new NoSuchMethodException(t + `.` + f + ` with ` + args.size() + ` arguments`);" + cham_nl() + "        r = `ok ` + js(best.invoke(null, bv));" + cham_nl() + "      }} catch (Throwable e) {{ Throwable c = (e instanceof InvocationTargetException && e.getCause() != null) ? e.getCause() : e; r = `error ` + String.valueOf(c).replace((char) 10, (char) 32).replace((char) 13, (char) 32); }}" + cham_nl() + "      o.print((char) 1 + r + (char) 10); o.flush();" + cham_nl() + "    }}" + cham_nl() + "  }}" + cham_nl() + "}}" + cham_nl(), 0, "")
 fn cham_sess_script(lang) = if lang == "wasm" then cham_sess_wasm() else if lang == "r" then cham_sess_r() else if lang == "dotnet" then cham_sess_dotnet() else if lang == "java" then cham_sess_java() else if lang == "python" then cham_sess_python() else if lang == "node" or lang == "javascript" or lang == "typescript" then cham_sess_node() else if lang == "perl" then cham_sess_perl() else if lang == "ruby" then cham_sess_ruby() else if lang == "php" then cham_sess_php() else if lang == "lua" then cham_sess_lua() else if lang == "julia" then cham_sess_julia() else ""
-fn cham_sess_none(err) = {ok: 0, err: err, lang: "", plat: os_platform(), pid: 0, hproc: 0, win: 0 - 1, rout: 0 - 1, dir: "", script: "", hold: 0}
+fn cham_sess_none(err) = {ok: 0, err: err, lang: "", plat: os_platform(), pid: 0, hproc: 0, win: 0 - 1, rout: 0 - 1, dir: "", script: "", hold: 0, box: cham_nobox(), run: cham_nobox(), read: Nil, until: 0}
+fn cham_nobox() = {ok: 0}
 fn cham_sess_nop() = {ok: 0, pid: 0, hproc: 0, win: 0 - 1, rout: 0 - 1}
 fn cham_sess_closeh(h) = if h == 0 or h == 0 - 1 then 0 else ws_call("kernel32.dll", "CloseHandle", [h])
 ## Linux: one socket pair is the child's input, output and error (a send to a dead runtime answers, it does not signal)
@@ -1052,7 +1091,7 @@ fn cham_sess_wait(s, acc, from, noise, deadline, spins) =
         else
             cham_sess_wait(s, t.acc + r.data, t.from, t.noise, deadline, 0)
 ## kill 62 with SIGKILL
-fn cham_sess_kill(s) = if s.plat == "windows" then (if s.hproc == 0 then 0 else ws_call("kernel32.dll", "TerminateProcess", [s.hproc, 1])) else if s.pid <= 0 then 0 else (let k = sys_call(62, s.pid, 9, 0, 0, 0) in 1)
+fn cham_sess_kill(s) = if s.box.ok == 1 then confine_kill(s.box, s.run) else if s.plat == "windows" then (if s.hproc == 0 then 0 else ws_call("kernel32.dll", "TerminateProcess", [s.hproc, 1])) else if s.pid <= 0 then 0 else (let k = sys_call(62, s.pid, 9, 0, 0, 0) in 1)
 ## the JSON array on one line: a line break outside a JSON string is white space
 fn cham_sess_flat(s, i, st, acc) = if i >= count(s) then acc + slice(s, st, i) else if ord_at(s, i) == 10 or ord_at(s, i) == 13 then cham_sess_flat(s, i + 1, i + 1, acc + slice(s, st, i) + " ") else cham_sess_flat(s, i + 1, st, acc)
 fn cham_sess_open_with(lang, rt) =
@@ -1069,7 +1108,7 @@ fn cham_sess_open_with(lang, rt) =
         if p.ok != 1 then
             (let u = (if rt.hold != 0 then cham_unhold(rt.hold) else 0) + fs_remove(script) + fs_rmdir(d) in cham_sess_none("cannot start " + rt.path))
         else
-            {ok: 1, err: "", lang: lang, plat: os_platform(), pid: p.pid, hproc: p.hproc, win: p.win, rout: p.rout, dir: d, script: script, hold: rt.hold}
+            {ok: 1, err: "", lang: lang, plat: os_platform(), pid: p.pid, hproc: p.hproc, win: p.win, rout: p.rout, dir: d, script: script, hold: rt.hold, box: cham_nobox(), run: cham_nobox(), read: Nil, until: 0}
 fn cham_sess_check(lang) = if lang == "go" then "a Go session is opened with the functions it may call: chameleon_session_open_go([" + chr(34) + "strings.ToUpper" + chr(34) + "])" else if cham_sess_script(lang) == "" then "no session for " + lang + " (python, node, javascript, typescript, dotnet, java, perl, ruby, php, lua, r, julia, wasm, and go through chameleon_session_open_go); use chameleon_call or chameleon_run" else if os_platform() != "windows" and os_platform() != "linux" and os_platform() != "macos" then "sessions of the isolated door: Linux, Windows and macOS" else ""
 ## chameleon_session_open(lang) -> a session: ok, err (and what the other session functions need)
 fn chameleon_session_open(lang) = let e = cham_sess_check(lang) in if e != "" then cham_sess_none(e) else let rt = cham_rt(lang) in if rt.ok != 1 then cham_sess_none(rt.err) else cham_sess_open_with(lang, rt)
@@ -1098,7 +1137,7 @@ fn cham_sess_go_start(rt, names, d) =
             if p.ok != 1 then
                 cham_sess_go_fail(rt, d, "cannot start " + bin)
             else
-                cham_sess_go_ready({ok: 1, err: "", lang: "go", plat: os_platform(), pid: p.pid, hproc: p.hproc, win: p.win, rout: p.rout, dir: d, script: bin, hold: rt.hold})
+                cham_sess_go_ready({ok: 1, err: "", lang: "go", plat: os_platform(), pid: p.pid, hproc: p.hproc, win: p.win, rout: p.rout, dir: d, script: bin, hold: rt.hold, box: cham_nobox(), run: cham_nobox(), read: Nil, until: 0})
 fn cham_go_none(names) = match names
     Nil        => true
     Cons(h, t) => false
@@ -1113,10 +1152,10 @@ fn cham_sess_answer(sess, r, timeout_ms) =
     else
         cham_call_fail("the " + sess.lang + " runtime ended" + (if r.noise != "" then ": " + r.noise else ""))
 fn chameleon_session_call(sess, target, function, args_json, timeout_ms) =
-    let e = (if sess.ok != 1 then "the session is not open" + (if sess.err != "" then ": " + sess.err else "") else if timeout_ms <= 0 or timeout_ms > 3600000 then "a time limit from 1 ms to 1 hour is required" else cham_call_check(sess.lang, target, function, args_json)) in
+    let e = (if sess.ok != 1 then "the session is not open" + (if sess.err != "" then ": " + sess.err else "") else if timeout_ms <= 0 or timeout_ms > 3600000 then "a time limit from 1 ms to 1 hour is required" else if sess.until > 0 and os_monotonic_ns() > sess.until then (let k = cham_sess_kill(sess) in "the session is closed: its time is over") else cham_call_check(sess.lang, target, function, args_json)) in
     if e != "" then
         cham_call_fail(e)
-    else if cham_sess_write(sess, cham_target(sess.lang, target) + cham_nl() + function + cham_nl() + cham_sess_flat(args_json, 0, 0, "") + cham_nl()) != 1 then
+    else if cham_sess_write(sess, (if sess.box.ok == 1 then cham_box_target(sess.box, sess.lang, target, sess.read) else cham_target(sess.lang, target)) + cham_nl() + function + cham_nl() + cham_sess_flat(args_json, 0, 0, "") + cham_nl()) != 1 then
         cham_call_fail("the session is closed (the " + sess.lang + " runtime is not running)")
     else
         cham_sess_answer(sess, cham_sess_wait(sess, "", 0, "", os_monotonic_ns() + timeout_ms * 1000000, 0), timeout_ms)
@@ -1124,6 +1163,8 @@ fn chameleon_session_call(sess, target, function, args_json, timeout_ms) =
 fn chameleon_session_close(sess) =
     if sess.ok != 1 then
         0
+    else if sess.box.ok == 1 then
+        (let k = confine_stop(sess.box, sess.run) in let u = cham_unhold(sess.hold) in let z = confine_box_close(sess.box) in 1)
     else
         let k = cham_sess_kill(sess) in
         let c = (if sess.plat == "windows" then (let w = ws_call("kernel32.dll", "WaitForSingleObject", [sess.hproc, 5000]) in cham_sess_closeh(sess.win) + cham_sess_closeh(sess.rout) + cham_sess_closeh(sess.hproc)) else (let st = buf_new(8) in sys_call(3, sess.win, 0, 0, 0, 0) + sys_call(61, sess.pid, buf_addr(st), 0, 0, 0) + buf_len(st))) in
@@ -1135,6 +1176,76 @@ fn chameleon_session_close(sess) =
 fn cham_sep2(s, i) = if i + 2 > count(s) then 0 - 1 else if ord_at(s, i) == 58 and ord_at(s, i + 1) == 58 then i else cham_sep2(s, i + 1)
 fn cham_is_abs(p) = count(p) > 0 and (ord_at(p, 0) == 47 or ord_at(p, 0) == 92 or (count(p) > 2 and ord_at(p, 1) == 58))
 fn cham_target(lang, target) = let k = cham_sep2(target, 0) in let file = (if k < 0 then target else slice(target, 0, k)) in if lang == "python" or lang == "java" or lang == "go" or (lang == "dotnet" and k < 0) or cham_is_abs(file) or fs_path_exists(file) != 1 then target else fs_native_path(fs_current_dir() + "/" + file) + (if k < 0 then "" else slice(target, k, count(target)))
+## --- calls and sessions with the least permissions -----------------------------------------------------------------------
+## chameleon_call_confined(lang, target, function, args_json, limits): chameleon_call inside the box of `use std/confine`.
+## A target that is a file is given to the program as a copy it can read and not change; when it needs the files next to
+## it, grant their folder: {l with read: [FOLDER]} (Linux, macOS). A module found by PYTHONPATH, NODE_PATH or CLASSPATH
+## needs that name in `env` and its folder in `read`.
+## chameleon_session_open_confined(lang, limits), chameleon_session_open_go_confined(names, limits): the sessions. The
+## time of `limits` is the life of the session: past it the next call closes it. The other functions of a session are
+## the same ones. Each has its _pinned form, with the pin after lang (for Go, first).
+fn cham_below(p, dirs) = match dirs
+    Nil        => false
+    Cons(h, t) => let d = cham_trim_sep(h) in p == d or count(p) > count(d) and slice(p, 0, count(d)) == d and (at(p, count(d)) == "/" or at(p, count(d)) == chr(92)) or cham_below(p, t)
+fn cham_box_target(b, lang, target, read) =
+    let t = cham_target(lang, target) in
+    let k = cham_sep2(t, 0) in
+    let file = (if k < 0 then t else slice(t, 0, k)) in
+    if not cham_is_abs(file) or fs_path_exists(file) != 1 or cham_below(file, read) then
+        t
+    else
+        let g = confine_give(b, file) in
+        if g == "" then t else g + (if k < 0 then "" else slice(t, k, count(t)))
+fn cham_call_box(lang, rt, target, function, args_json, limits) =
+    if rt.ok != 1 then
+        cham_call_fail(rt.err)
+    else
+        let b = confine_box() in
+        let sp = cham_spec(cham_bridge_lang(lang)) in
+        let r = (if lang == "go" then cham_box_in(b, sp, rt.path, cham_bridge_go(target, function), args_json, limits) else cham_box_in(b, sp, rt.path, cham_bridge(lang), cham_box_target(b, lang, target, cham_app(limits.read, limits.write)) + cham_nl() + function + cham_nl() + args_json, limits)) in
+        let z = confine_box_close(b) + cham_unhold(rt.hold) in
+        cham_call_answer(lang, r)
+fn chameleon_call_confined(lang, target, function, args_json, limits) = let e = cham_call_check(lang, target, function, args_json) in if e != "" then cham_call_fail(e) else cham_call_box(lang, cham_rt(cham_bridge_lang(lang)), target, function, args_json, limits)
+fn chameleon_call_confined_pinned(lang, pin, target, function, args_json, limits) = let e = cham_call_check(lang, target, function, args_json) in if e != "" then cham_call_fail(e) else cham_call_box(lang, cham_rt_pinned(pin), target, function, args_json, limits)
+fn cham_sess_box_fail(b, rt, err) = let z = (if b.ok == 1 then confine_box_close(b) else 0) + cham_unhold(rt.hold) in cham_sess_none(err)
+fn cham_sess_box_start(lang, b, rt, prog, args, limits) = let p = confine_start(b, prog, args, limits) in if p.ok != 1 then cham_sess_box_fail(b, rt, p.err) else {ok: 1, err: "", lang: lang, plat: os_platform(), pid: p.pid, hproc: p.hproc, win: p.win, rout: p.rout, dir: b.dir, script: "", hold: rt.hold, box: b, run: p, read: cham_app(limits.read, limits.write), until: os_monotonic_ns() + limits.timeout_ms * 1000000}
+fn cham_sess_box(lang, rt, limits) =
+    if rt.ok != 1 then
+        cham_sess_none(rt.err)
+    else
+        let b = confine_box() in
+        let sp = cham_spec(cham_bridge_lang(lang)) in
+        let name = "session" + sp.ext in
+        let start = b.dir + cham_sep() + "start.ps1" in
+        let ps = os_platform() == "windows" and sp.ext == ".ps1" in
+        if b.ok != 1 then
+            cham_sess_box_fail(b, rt, b.err)
+        else if fs_write_sync(b.dir + cham_sep() + name, cham_sess_script(lang)) != 1 or ps and fs_write_sync(start, cham_ps_start(name)) != 1 then
+            cham_sess_box_fail(b, rt, "cannot write the program in " + b.dir)
+        else
+            cham_sess_box_start(lang, b, rt, rt.path, cham_app(cham_box_pre(sp), cham_l1(if ps then start else b.dir + cham_sep() + name)), limits)
+fn cham_sess_box_go(rt, names, limits) =
+    if rt.ok != 1 then
+        cham_sess_none(rt.err)
+    else
+        let b = confine_box() in
+        let src = b.dir + cham_sep() + "session.go" in
+        let bin = b.dir + cham_sep() + "session" + cham_exe() in
+        if b.ok != 1 then
+            cham_sess_box_fail(b, rt, b.err)
+        else if fs_write_sync(src, cham_sess_go(names)) != 1 then
+            cham_sess_box_fail(b, rt, "cannot write the program in " + b.dir)
+        else
+            let c = confine_run_in(b, rt.path, ["build", "-o", bin, src], "", limits) in
+            if c.ok != 1 then
+                cham_sess_box_fail(b, rt, "go build failed: " + c.err + c.out)
+            else
+                let s = cham_sess_box_start("go", b, rt, bin, Nil, limits) in
+                if s.ok != 1 then s else cham_sess_go_ready(s)
+fn chameleon_session_open_confined(lang, limits) = let e = cham_sess_check(lang) in if e != "" then cham_sess_none(e) else cham_sess_box(lang, cham_rt(lang), limits)
+fn chameleon_session_open_confined_pinned(lang, pin, limits) = let e = cham_sess_check(lang) in if e != "" then cham_sess_none(e) else cham_sess_box(lang, cham_rt_pinned(pin), limits)
+fn chameleon_session_open_go_confined(names, limits) = let e = cham_sess_go_check(names) in if e != "" then cham_sess_none(e) else cham_sess_box_go(cham_rt("go"), names, limits)
+fn chameleon_session_open_go_confined_pinned(pin, names, limits) = let e = cham_sess_go_check(names) in if e != "" then cham_sess_none(e) else cham_sess_box_go(cham_rt_pinned(pin), names, limits)
 fn chameleon_call(lang, target, function, args_json, timeout_ms) = let e = cham_call_check(lang, target, function, args_json) in if e != "" then cham_call_fail(e) else if lang == "go" then cham_call_answer(lang, chameleon_run("go", cham_bridge_go(target, function), args_json, timeout_ms)) else cham_call_answer(lang, chameleon_run(cham_bridge_lang(lang), cham_bridge(lang), cham_target(lang, target) + cham_nl() + function + cham_nl() + args_json, timeout_ms))
 fn chameleon_call_pinned(lang, pin, target, function, args_json, timeout_ms) = let e = cham_call_check(lang, target, function, args_json) in if e != "" then cham_call_fail(e) else if lang == "go" then cham_call_answer(lang, chameleon_run_pinned("go", pin, cham_bridge_go(target, function), args_json, timeout_ms)) else cham_call_answer(lang, chameleon_run_pinned(cham_bridge_lang(lang), pin, cham_bridge(lang), cham_target(lang, target) + cham_nl() + function + cham_nl() + args_json, timeout_ms))
 
@@ -2063,6 +2174,55 @@ fn test_every_language_named_by_the_environment_runs() = let bad = cham_t_envs(c
 fn test_typescript_without_type_stripping_is_named() = cham_node_no_ts("Error [ERR_NO_TYPESCRIPT]: Node.js is not compiled with TypeScript support") and cham_node_no_ts("node: bad option: --experimental-strip-types") and not cham_node_no_ts("SyntaxError: Unexpected token") and (cham_spec("deno")).ext == ".ts" and (cham_spec("bun")).kind == "script"
 fn test_wsl_launcher_gets_a_linux_path() = cham_wsl_path("C:" + chr(92) + "Users" + chr(92) + "A~1.B" + chr(92) + "t" + chr(92) + "program.sh") == "/mnt/c/Users/A~1.B/t/program.sh" and cham_wsl_path("/tmp/x/program.sh") == "/tmp/x/program.sh" and cham_script_arg("/usr/bin/bash", "/tmp/p.sh") == "/tmp/p.sh" and (os_platform() != "windows" or (cham_wsl_launcher("C:" + chr(92) + "WINDOWS" + chr(92) + "system32" + chr(92) + "bash.exe") and not cham_wsl_launcher("C:" + chr(92) + "Program Files" + chr(92) + "Git" + chr(92) + "bin" + chr(92) + "bash.exe")))
 fn test_every_installed_language_runs() = let bad = cham_t_all(cham_t_words(chameleon_languages(), 0, 0, Nil), "") in if bad == "" then true else (let z = os_fd_write(2, "languages that failed:" + bad + chr(10)) in false)
+## calls and sessions inside the box: a file given as the target, what a module keeps between calls, a file of the
+## caller that stays out of reach, and the end of the session
+fn cham_t_conf_call(lang, name, text, open_fn) =
+    let env = not cham_t_sess_ok(lang) in
+    let d = cham_work() in
+    let f = d + cham_sep() + name in
+    let w = fs_write_sync(f, text) + fs_write_sync(d + cham_sep() + "private.txt", "hunter2") in
+    let l = confine_limits(120000) in
+    let pv = "[" + cham_t_q(ch_jesc(d + cham_sep() + "private.txt")) + "]" in
+    let a = (if env then chameleon_call_confined_pinned(lang, cham_t_pin(lang), f, "twice", "[21]", l) else chameleon_call_confined(lang, f, "twice", "[21]", l)) in
+    let n = (if env then chameleon_call_confined_pinned(lang, cham_t_pin(lang), f, open_fn, pv, l) else chameleon_call_confined(lang, f, open_fn, pv, l)) in
+    let o = chameleon_call(lang, f, open_fn, pv, 120000) in
+    let s = (if env then chameleon_session_open_confined_pinned(lang, cham_t_pin(lang), l) else chameleon_session_open_confined(lang, l)) in
+    let b1 = chameleon_session_call(s, f, "bump", "[40]", 60000) in
+    let b2 = chameleon_session_call(s, f, "bump", "[2]", 60000) in
+    let b3 = chameleon_session_call(s, f, open_fn, pv, 60000) in
+    let c = chameleon_session_close(s) in
+    let z = fs_remove(f) + fs_remove(d + cham_sep() + "private.txt") + fs_rmdir(d) in
+    cham_t_said(lang + " confined [" + a.result + a.err + "][" + n.result + n.err + "][" + s.err + b1.result + b1.err + "][" + b2.result + b2.err + "][" + b3.result + b3.err + "]", w == 2 and a.ok == 1 and a.result == "42" and n.ok == 0 and not cham_has_text(n.err + n.result, "hunter2", 0) and (env or cham_has_text(o.result, "hunter2", 0)) and s.ok == 1 and b1.result == "40" and b2.result == "42" and b3.ok == 0 and c == 1, b3)
+fn cham_t_conf_on(lang) = confine_supported() == "" and cham_t_have(lang)
+fn test_calls_and_sessions_run_confined_node() = if not cham_t_conf_on("node") then true else cham_t_conf_call("node", "m.cjs", "let n = 0;\nexports.twice = x => 2 * x;\nexports.bump = k => n += k;\nexports.look = p => require('fs').readFileSync(p, 'utf8');\n", "look")
+fn test_calls_and_sessions_run_confined_perl() = if not cham_t_conf_on("perl") then true else cham_t_conf_call("perl", "m.pl", "my $n = 0;\nsub twice { return 2 * $_[0] }\nsub bump { $n += $_[0]; return $n }\nsub look { open(my $h, '<', $_[0]) or die 'closed: ' . $!; local $/; return <$h> }\n1;\n", "look")
+fn test_calls_and_sessions_run_confined_ruby() = if not cham_t_conf_on("ruby") then true else cham_t_conf_call("ruby", "m.rb", "$n = 0\ndef twice(x); 2 * x; end\ndef bump(k); $n += k; end\ndef look(p); File.read(p); end\n", "look")
+## a function every installation has, called once and in a session, for the languages whose target is a name
+fn cham_t_conf_std(xs, bad) = match xs
+    Nil        => bad
+    Cons(h, t) =>
+        if not cham_t_have(h.l) then
+            cham_t_conf_std(t, bad)
+        else
+            let l = confine_limits(120000) in
+            let own1 = cham_t_sess_ok(h.l) in
+            let a = (if own1 then chameleon_call_confined(h.l, h.t, h.f, h.a, l) else chameleon_call_confined_pinned(h.l, cham_t_pin(h.l), h.t, h.f, h.a, l)) in
+            let s = (if own1 then chameleon_session_open_confined(h.l, l) else chameleon_session_open_confined_pinned(h.l, cham_t_pin(h.l), l)) in
+            let b = chameleon_session_call(s, h.t, h.f, h.a, 60000) in
+            let c = chameleon_session_close(s) in
+            let shut = os_platform() == "windows" and cham_has_text(a.err, "icacls", 0) in
+            cham_t_conf_std(t, (if shut or cham_has_text(a.result, h.r, 0) and cham_has_text(b.result, h.r, 0) then bad else bad + " " + h.l + "[" + a.result + a.err + "][" + s.err + b.result + b.err + "]"))
+fn test_calls_and_sessions_by_name_run_confined() = if confine_supported() != "" then true else let bad = cham_t_conf_std([{l: "python", t: "math", f: "gcd", a: "[12, 18]", r: "6"}, {l: "java", t: "java.lang.Math", f: "max", a: "[3, 7]", r: "7"}, {l: "dotnet", t: "System.Math", f: "Max", a: "[3, 7]", r: "7"}, {l: "php", t: "-", f: "strtoupper", a: "[\"abc\"]", r: "ABC"}, {l: "lua", t: "string", f: "upper", a: "[\"abc\"]", r: "ABC"}, {l: "r", t: "base", f: "toupper", a: "[\"abc\"]", r: "ABC"}, {l: "julia", t: "-", f: "uppercase", a: "[\"abc\"]", r: "ABC"}], "") in if bad == "" then true else let z = os_fd_write(2, "confined calls that failed:" + bad + chr(10)) in false
+fn test_go_session_runs_confined() = if not cham_t_conf_on("go") then true else let l = confine_limits(300000) in let s = (if cham_t_sess_ok("go") then chameleon_session_open_go_confined(["strings.ToUpper", "os.ReadDir"], l) else chameleon_session_open_go_confined_pinned(cham_t_pin("go"), ["strings.ToUpper", "os.ReadDir"], l)) in let a = chameleon_session_call(s, "strings", "ToUpper", "[" + cham_t_q("abc") + "]", 60000) in let b = chameleon_session_call(s, "os", "ReadDir", "[" + cham_t_q(ch_jesc(cham_tmp_dir())) + "]", 60000) in let c = chameleon_session_close(s) in cham_t_said("go confined " + s.err + a.err, a.result == cham_t_q("ABC") and b.ok == 0 and c == 1, b)
+fn test_confined_session_ends_with_its_time() = if not cham_t_conf_on("perl") then true else let l = confine_limits(3000) in let s = (if cham_t_sess_ok("perl") then chameleon_session_open_confined("perl", l) else chameleon_session_open_confined_pinned("perl", cham_t_pin("perl"), l)) in let a = chameleon_session_call(s, "POSIX", "floor", "[2.5]", 2500) in let z = os_sleep_ms(3100) in let b = chameleon_session_call(s, "POSIX", "floor", "[2.5]", 2500) in let c = chameleon_session_close(s) in cham_t_said("time [" + a.result + a.err + "]", a.result == "2" and b.ok == 0 and cham_has_text(b.err, "time is over", 0) and c == 1, b)
+## the same languages inside the box: each prints its line with no right but its own folder
+fn cham_t_boxed(langs, bad) = match langs
+    Nil        => bad
+    Cons(l, t) => let src = cham_t_hello(l) in let rt = chameleon_runtime(l) in let vouched = rt != "" and chameleon_runtime_trusted(rt) in if src == "" or cham_wsl_launcher(rt) or not vouched and cham_t_env(l) == "" then cham_t_boxed(t, bad) else let lim = confine_limits(180000) in let r = (if vouched then chameleon_run_confined(l, src, "", lim) else chameleon_run_confined_pinned(l, cham_t_pin(l), src, "", lim)) in cham_t_boxed(t, (if r.ok == 1 and cham_t_find(r.out, "lume 42", 0) or cham_t_closed_folder(r) or cham_t_unboxed_fails(l, src, vouched) then bad else bad + " " + l + "[" + slice(r.err, 0, 400) + "]"))
+## Windows: a runtime in a folder only its user may read is refused, and the message says how to open the folder
+fn cham_t_closed_folder(r) = os_platform() == "windows" and r.ok == 0 and cham_has_text(r.err, "icacls", 0)
+fn cham_t_unboxed_fails(l, src, vouched) = (if vouched then chameleon_run(l, src, "", 180000) else chameleon_run_pinned(l, cham_t_pin(l), src, "", 180000)).ok != 1
+fn test_every_language_runs_confined() = if confine_supported() != "" then (chameleon_run_confined("python", "print(1)", "", confine_limits(1000))).ok == 0 else let bad = cham_t_boxed(cham_t_words(chameleon_languages(), 0, 0, Nil), "") in if bad == "" then true else (let z = os_fd_write(2, "confined languages that failed:" + bad + chr(10)) in false)
 fn test_isolated_run_program() = if chameleon_runtime("python") == "" then true else let r = chameleon_run("python", "import sys" + chr(10) + "print(sys.stdin.read().upper())", "lume", 20000) in r.ok == 1 and slice(r.out, 0, 4) == "LUME"
 ## a JDK the system vouches for is called as it is; one in a user folder (JAVA_HOME) is refused by chameleon_call
 ## and enters under contract, pinned by its SHA-256
