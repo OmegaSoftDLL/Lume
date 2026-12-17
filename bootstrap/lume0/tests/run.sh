@@ -1629,7 +1629,7 @@ EOF
     # we then append a mid-line truncated write (simulating SIGKILL/power loss mid-syscall);
     # Process 2 (d4_reader.elf) is a separate native ELF binary that receives ONLY the file path lume_crossproc_crash.wal
     # and recovers the committed table from disk via persist_recover_path.
-    rm -f lume_crossproc_crash.wal
+    rm -f lume_crossproc_crash.wal lume_crossproc_crash.wal.old lume_crossproc_crash.wal.lock
     mkdir -p "$ntmp/d4_iso/procs"
     sed '/^print /d' ../../compiler/stage1/data_d4_ok.src >"$ntmp/d4_iso/procs/d4_base.src"
     cp "$ntmp/d4_iso/procs/d4_base.src" "$ntmp/d4_iso/procs/d4_writer.src"
@@ -1656,8 +1656,8 @@ EOF
     sed 's/Cash/HACK/g' lume_crossproc_crash.wal >"$ntmp/crash_tampered.wal"
     mv "$ntmp/crash_tampered.wal" lume_crossproc_crash.wal
     "$ntmp/d4_iso/procs/d4_reader.elf" >"$ntmp/d4_r_neg.out"
-    rm -f lume_crossproc_crash.wal
-    if diff -u ../../tests/conformance/stage1/data_d4_ok_asm.expected "$ntmp/d4_run.out" >/dev/null && grep -q "20 passed, 0 failed" "$ntmp/d4_test.out" && grep -q "test_persist_wal_crash_recovery" "$ntmp/d4_test.out" && grep -q "test_soa_columnar_vectorised_ops" "$ntmp/d4_test.out" && [ "$d4bccy" = 3 ] && [ ! -s "$ntmp/d4_bad_ccy.s" ] && grep -q "type error: argument 1 of 'take_brl' has type money\[USD\] but parameter 'x' expects money\[BRL\]" "$ntmp/d4_bad_ccy.err" && grep -q '"code":"T2001"' "$ntmp/d4_bad_ccy.json" && [ "$(cat "$ntmp/d4_w.out")" = "1" ] && [ "$(cat "$ntmp/d4_r1.out")" = "23" ] && [ "$(cat "$ntmp/d4_tx1.out")" = "1" ] && [ "$(cat "$ntmp/d4_tx2.out")" = "1" ] && grep -Eq "^(34|45)$" "$ntmp/d4_r2.out" && [ "$(cat "$ntmp/d4_r_neg.out")" = "0" ]; then ok "phase-2 D4 (#214): durable on-disk WAL (open+flock+write+fsync+close, cross-process crash recovery, concurrent tx & tamper rejection), versioned, money[CCY] & @soa"; else bad "phase-2 D4 (#214): durable on-disk WAL & money[CCY] check"; cat "$ntmp/d4_build.err" "$ntmp/d4_run.err" "$ntmp/d4_run.out" "$ntmp/d4_test.out" "$ntmp/d4_w.out" "$ntmp/d4_r1.out" "$ntmp/d4_r2.out" "$ntmp/d4_r_neg.out" 2>/dev/null; fi
+    rm -f lume_crossproc_crash.wal lume_crossproc_crash.wal.old lume_crossproc_crash.wal.lock
+    if diff -u ../../tests/conformance/stage1/data_d4_ok_asm.expected "$ntmp/d4_run.out" >/dev/null && grep -q "21 passed, 0 failed" "$ntmp/d4_test.out" && grep -q "test_persist_wal_crash_recovery" "$ntmp/d4_test.out" && grep -q "test_soa_columnar_vectorised_ops" "$ntmp/d4_test.out" && [ "$d4bccy" = 3 ] && [ ! -s "$ntmp/d4_bad_ccy.s" ] && grep -q "type error: argument 1 of 'take_brl' has type money\[USD\] but parameter 'x' expects money\[BRL\]" "$ntmp/d4_bad_ccy.err" && grep -q '"code":"T2001"' "$ntmp/d4_bad_ccy.json" && [ "$(cat "$ntmp/d4_w.out")" = "1" ] && [ "$(cat "$ntmp/d4_r1.out")" = "23" ] && [ "$(cat "$ntmp/d4_tx1.out")" = "1" ] && [ "$(cat "$ntmp/d4_tx2.out")" = "1" ] && [ "$(cat "$ntmp/d4_r2.out")" = "45" ] && [ "$(cat "$ntmp/d4_r_neg.out")" = "0" ]; then ok "phase-2 D4 (#214): durable on-disk WAL (open+flock+write+fsync+close, cross-process crash recovery, concurrent tx & tamper rejection), versioned, money[CCY] & @soa"; else bad "phase-2 D4 (#214): durable on-disk WAL & money[CCY] check"; cat "$ntmp/d4_build.err" "$ntmp/d4_run.err" "$ntmp/d4_run.out" "$ntmp/d4_test.out" "$ntmp/d4_w.out" "$ntmp/d4_r1.out" "$ntmp/d4_r2.out" "$ntmp/d4_r_neg.out" 2>/dev/null; fi
     # Stage 1/2 Tooling & AI-Author Substrate (#209, #210, #211, #230):
     # 1. One-shot & substrate checks (`lume agent hashes|grammar|project`, `lume lsp --json`, `lume dap --json`, `lume repl --kernel <file>`):
     printf 'fn clamp_pos(x: int) -> int requires x >= 0 ensures result >= 0 = x + 1\nlaw id_law(x: int) = clamp_pos(x) > x\nprint clamp_pos(5)\n' >"$ntmp/sub_ok.src"

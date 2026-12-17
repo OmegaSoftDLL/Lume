@@ -29,6 +29,13 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- A FRESH CLONE LACKED TOOLS (2026-12-17): the `lume` script builds the tools from a list of its own, and lwasm, lstack, lsmt, ltv_rt, lx509,
+  lquery, lneural_cartridge and lproof_cache were not in it: `--target wasm32-web-dom` worked only where somebody had built lwasm by
+  hand. A tool the driver calls goes into that list. `mem/_w29.sh` builds a clean copy as a user does and tries it.
+- table.src IS COMPILED BY THE SEED TOO (run.sh, D2 and D3: data_asm_cc.lume and the interpreter): no `{r with}`. data_asmgen.lume knows
+  `sys_call` and `buf_addr` since 2026-12-17. `mem/_w27.sh` runs D2 / D3, `_w28.sh` the D4 and track-R parts of run.sh, in minutes.
+- VALIDATION OF 1047f0ac: Acer 456 ok, 4 failed (D2, D3, D4 from the change to table.src; track-R from the missing lwasm). All four
+  fixed afterwards; NOT yet confirmed by a battery.
 - WASM AGAINST NATIVE, THE REAL NUMBERS (2026-12-17, Mac, 205 programs, at 1047f0ac): 200 same, 3 refused with [T0902], 2 different and
   both explained (own_ok.src: `lume run` took any @freestanding function for a kernel, fixed; I0004: the limit of 6 C parameters is of
   x86-64 only). The earlier "204 same, 1 different" was WORTHLESS: `lume run FILE --target wasm32-web-dom`, the order the manual
@@ -41,7 +48,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   Content-Length was a success; a broken connection made the reading loop for ever at 100 % CPU.
 - MAC ROUNDS: `mac_prog.sh` refuses a second round (`build/macos-native/mac_run.pid`). Check that none runs BEFORE a push + merge there, in
   a separate command.
-- VALIDATION OF 1567289e: Acer 438 ok, 1 failed (track-R: `lume run x.wasm`, fixed in a1ae3a26), every extra rc=0; Mac 175 of 176 files,
+- VALIDATION OF 1567289e: Acer 438 ok, 1 failed (track-R: first `lume run x.wasm`, fixed in a1ae3a26, then the missing lwasm, above), every extra rc=0; Mac 175 of 176 files,
   0 failed (the last one was cut short). Rounds on 1047f0ac were running when this was written.
 - TARGETS (request 160, 2026-12-17): `qasm3` compiles the program (`lqasm.src`, `lq_*`: each integer function is a reversible
   circuit `lume_f`; `lqs_*` simulates it; [T0901] when the recursion depth depends on an input; `LUME_QASM_BITS`).
