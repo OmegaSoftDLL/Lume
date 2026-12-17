@@ -267,7 +267,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 158 | `lume new saas`: login, PostgreSQL, panel, deployment; under 10 minutes to deploy | open |
+| 158 | `lume new saas`: login, PostgreSQL, panel, deployment; under 10 minutes to deploy | part, 2026-12-17: `lume new saas <directory>` copies examples/apps/saas (159), which the installer now carries, and names the package after the directory; `scripts/new_selftest.src` (6 cases). NOT run yet: the driver with it was not built (the Acer was unreachable), and nobody has timed a deployment from it |
 | 159 | The official multi-tenant SaaS example, checked, tested and proved | part, 2026-12-17: `examples/apps/saas` (sign-up, sign-in with Argon2id, panel, members and notes within the plan, a JSON API, `/health`, `/ready`, `--migrate`, `--check`, TLS by two settings, README with the deployment). The tenants are kept apart by row level security, checked by `pgtenant_check` before the server starts; the plan limits are counted under an advisory lock. `rules.src`: 3 of 3 proven; the pages without a database tested on Windows. NOT run yet: `saas_ok.src` against a real PostgreSQL (the Acer was unreachable) |
 | 160 | Found here: the `qasm3` target writes one fixed circuit whatever the program is | done: `lqasm.src` compiles each integer function to a reversible OpenQASM 3 subroutine and the tests simulate it; found with it: the targets dropped contract checks that only samples supported, now `ltgproof.src` must prove them |
 | 161 | Found here: on Linux a program with the JVM inside did its work and never ended; the battery hid it behind a time limit | done: `exit_group`; `test_exit_ends_foreign_threads`; the battery prints the exit status and HUNG |

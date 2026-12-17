@@ -526,6 +526,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   `"verified-core-subset"`).
 - `lume mir <target> <source.src>`                  Inspect target-independent SSA `LumeMIR`.
 - `lume package apk|ipa|iso|uefi <src> -o <out>`    Build store/bootable images in one command.
+- `lume new saas <directory>`                       A new multi-tenant service from examples/apps/saas (its README deploys it).
 - `lume package docker <src> -o <image.tar>`        A container image with the program for Linux, made without Docker (docs/51).
 - `lume neural-kernel [--json] <source.src>`        Synthesize PTX + SPIR-V + Verilog + VHDL
                                                     with 3-way hardware equivalence proof.

@@ -3,6 +3,8 @@
 A service where each team (a tenant) has its members and its notes: sign-up, sign-in, a panel, a JSON API, health and readiness for a
 balancer. All of it is Lume: the HTTP server, the sessions, the password hashes, the PostgreSQL client and the migrations.
 
+Start a project of your own from it with `lume new saas my-service`.
+
 | file | what it is |
 |---|---|
 | `main.src` | the program: settings, `--migrate`, `--check`, the server |
