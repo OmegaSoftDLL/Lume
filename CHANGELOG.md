@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Decoding H.264 at the speed of the coder**: `buf_h264_ue`, `buf_h264_cavlc_read`, `buf_h264_cavlc_luma_read`,
+  `buf_h264_cavlc_chroma_read`, `buf_h264_add4x4`, `buf_h264_add_luma`, `buf_h264_add_chroma` and `buf_h264_rec_i4` read the
+  syntax and the residual of a macroblock and rebuild it in the picture; a hostile stream is refused, never read past.
+  Chroma motion compensation works on eight samples at once. `compiler/stage1/h264_dec_ok.src`.
+- `lumec --raw`: `bswap64`, `clz64`, `bit_shru`, `load16`, `store16`; lasm: `bsrq` and `movw %cx`.
 - **.NET inside the process** (`use std/clr`): the CoreCLR of an installed .NET 8 or newer, any public type of the base
   library or of a .dll, exceptions as text. No SDK, no helper file.
 - **Lume inside Node.js** (`use std/napi`): a native addon written in Lume. Node-API, no C++ and no node-gyp.

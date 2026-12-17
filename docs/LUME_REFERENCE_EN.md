@@ -452,6 +452,18 @@ of 16, 1: Intra16x16 DC then 15 AC per block), cbp (4), offset of block 0 (8), o
 and top (20..23) TotalCoeff; out each block's TotalCoeff (32..47). Chroma ctx: cbp (0..2), Cb and Cr output bases
 (4, 8), left (16..19: Cb 2, Cr 2) and top (20..23) TotalCoeff; out the AC TotalCoeff (32..39). Answer the new bit
 position or -1.
+The decoder's half. `buf_h264_ue (bits, pos)` reads an Exp-Golomb code at a bit position: newpos * 2^32 + value (an odd
+value v of se(v) is (v + 1) / 2, an even one -(v / 2)); positions below 2^30. `buf_h264_cavlc_read (bits, pos, nc, maxc, lev, li)`
+reads one residual block (maxc 16, 15 or 4 levels, int16 in zigzag order at lev + li; nc -1 for chroma DC, nc + 4096 for
+the long levels of the High profiles): newpos * 32 + TotalCoeff. `buf_h264_cavlc_luma_read (bits, ctx, lev, pos)` /
+`buf_h264_cavlc_chroma_read (bits, ctx, lev, pos)` read the residual of a whole macroblock, ctx and levels as the two
+writers above have them (mode or cbp + 4096 for High; a block of TotalCoeff 0 leaves its levels as they were): the new
+bit position. Input that no encoder writes, or that ends too soon, answers -1 and nothing outside lev is touched.
+Then the residual is added in place, to a plane that already holds the prediction: `buf_h264_add_luma (lev, ctx,
+plane, di, stride)` (QP'Y in ctx byte 28), `buf_h264_add_chroma (lev, ctx, u, v, di, stride)` (QP'c of Cb in byte 28, of
+Cr in 29), `buf_h264_add4x4 (lev, li, qp, plane, di, stride)` for one block, and `buf_h264_rec_i4 (lev, ctx, plane, di,
+stride)`, which predicts and rebuilds the 16 blocks of an Intra4x4 macroblock (the modes in bytes 48..63, in block
+order, the neighbours in byte 30: 1 left, 2 top, 4 top-right, 8 top-left). They answer 0 or -1.
 `buf_h264_deblock_mb (y, u, v, cfg)` deblocks a whole macroblock in place (8.7, 4:2:0 frame macroblocks), as a
 decoder does once it and everything before it in raster order are reconstructed: luma vertical edges left to right,
 horizontal edges top to bottom, then Cb and Cr. bS per 4-sample segment (8.7.2.1): 4 on a macroblock edge with an

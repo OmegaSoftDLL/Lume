@@ -1270,9 +1270,13 @@ named by LUME_TEST_BROWSERS.
   lume test --jobs <n> <src.src>...      n processes at once: the tests of one file (test i in process
                                          i % n), or several files (file i in worker i % n); the report is
                                          printed in source order, identical to a serial run
-  lume test --changed [<file|dir>...]    Run the test files whose bundle is not the one that last passed (as
-                                         `check --changed`: an edit in a module reruns the files that use it).
+  lume test --changed [<file|dir>...]    Run the tests of the modules that changed, or that import one that did,
+                                         since they passed; the tests of the other modules are left out of
+                                         every file. One that fails is run again until it passes. --jobs and
+                                         --slow go with it.
                                          A test that depends on a file, the network or the clock is not rerun.
+  lume test --slow[=<n>] <src.src>...    After the results, the n slowest tests (10) with their times
+  lume test --results=<list> <src.src>   Writes to <list> the path of each module whose tests all passed
   lume build <src> -o <out> --report     How many bytes of the built file each source file occupies (bytes,
                                          share, functions) and the 15 largest functions, on stderr. Read from
                                          the function table of the file itself: measured, not estimated.
@@ -1785,7 +1789,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]
-  lume test [--json] [--timings] [--changed] [--watch] [--own] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
+  lume test [--json] [--timings] [--changed] [--watch] [--own] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]

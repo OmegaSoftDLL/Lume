@@ -455,6 +455,18 @@ Intra16x16 DC depois 15 AC por bloco), cbp (4), offset do bloco 0 (8), offset do
 (16..19) e do topo (20..23); sai o TotalCoeff de cada bloco (32..47). ctx croma: cbp (0..2), bases de saida de Cb e
 Cr (4, 8), TotalCoeff da esquerda (16..19: Cb 2, Cr 2) e do topo (20..23); sai o TotalCoeff AC (32..39). Respondem
 a nova posicao de bit ou -1.
+A metade do decodificador. `buf_h264_ue (bits, pos)` le um codigo Exp-Golomb numa posicao de bit: novapos * 2^32 + valor
+(de se(v), um valor impar v e (v + 1) / 2 e um par e -(v / 2)); posicoes abaixo de 2^30. `buf_h264_cavlc_read (bits, pos, nc,
+maxc, lev, li)` le um bloco de residuo (maxc 16, 15 ou 4 niveis, int16 em ordem zigzag em lev + li; nc -1 para o DC de
+croma, nc + 4096 para os niveis longos dos perfis High): novapos * 32 + TotalCoeff. `buf_h264_cavlc_luma_read (bits, ctx, lev,
+pos)` / `buf_h264_cavlc_chroma_read (bits, ctx, lev, pos)` leem o residuo de um macrobloco inteiro, com ctx e niveis como
+nos dois gravadores acima (modo ou cbp + 4096 para High; um bloco de TotalCoeff 0 deixa os seus niveis como estavam): a
+nova posicao de bit. Uma entrada que nenhum codificador grava, ou que acaba antes, responde -1 e nada fora de lev muda.
+Depois o residuo e somado no lugar, num plano que ja tem a predicao: `buf_h264_add_luma (lev, ctx, plane, di, stride)`
+(QP'Y no byte 28 de ctx), `buf_h264_add_chroma (lev, ctx, u, v, di, stride)` (QP'c de Cb no byte 28, de Cr no 29),
+`buf_h264_add4x4 (lev, li, qp, plane, di, stride)` para um bloco, e `buf_h264_rec_i4 (lev, ctx, plane, di, stride)`, que
+prediz e reconstroi os 16 blocos de um macrobloco Intra4x4 (os modos nos bytes 48..63, na ordem dos blocos, os
+vizinhos no byte 30: 1 esquerda, 2 topo, 4 topo-direita, 8 topo-esquerda). Respondem 0 ou -1.
 `buf_h264_deblock_mb (y, u, v, cfg)` filtra (deblocking) um macrobloco inteiro no lugar (8.7, macroblocos de quadro
 4:2:0), como um decodificador faz quando ele e tudo antes dele em ordem raster estao reconstruidos: bordas verticais
 de luma da esquerda para a direita, horizontais de cima para baixo, depois Cb e Cr. bS por segmento de 4 amostras

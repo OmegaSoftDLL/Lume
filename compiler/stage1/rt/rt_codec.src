@@ -22,6 +22,9 @@
 ##   buf_h264_mb_i16(src, si, ss, rec, ri, cfg)  a whole Intra16x16 macroblock (4x4 luma DC Hadamard; decide-only flag)
 ##   buf_h264_mb_ic(srcu, srcv, recu, recv, cfg) intra chroma of a macroblock: one mode for Cb and Cr, both planes coded
 ##   buf_h264_cavlc_luma / buf_h264_cavlc_chroma(lev, ctx, out, pos)  CAVLC of a whole macroblock with the nC context
+##   buf_h264_cavlc_read, buf_h264_cavlc_luma_read, buf_h264_cavlc_chroma_read   the CAVLC readers of a decoder
+##   buf_h264_add4x4, buf_h264_add_luma, buf_h264_add_chroma, buf_h264_rec_i4     dequantization, inverse transform and
+##                                               sum into the picture, per block or per macroblock
 ##   buf_h264_deblock_mb(y, u, v, cfg)           the deblocking of a whole macroblock, luma and both chroma planes (8.7)
 
 ## scratch: one static block (runtime/rt_die's .bss __rtc_scratch, 4096 bytes) instead of an allocation per call; the
@@ -42,8 +45,8 @@ fn rtc_fits(b, o, n) =
     else
         0
 ## int16 at p (little endian, sign-extended) and the low 16 bits of v stored at p
-fn rtc_r16(p) = let v = load8(p) + load8(p + 1) * 256 in if v >= 32768 then v - 65536 else v
-fn rtc_w16(p, v) = let a = store8(p, bit_and(v, 255)) in store8(p + 1, bit_and(bit_shr(v, 8), 255))
+fn rtc_r16(p) = let v = load16(p) in if v >= 32768 then v - 65536 else v
+fn rtc_w16(p, v) = store16(p, v)
 fn rtc_clip(v) = if v < 0 then 0 else if v > 255 then 255 else v
 fn rtc_abs(v) = if v < 0 then 0 - v else v
 
@@ -1716,8 +1719,8 @@ fn rtc_mc2(plane, d, sd, g, qq, sh) =
 fn rtc_mc3(c, d, qx, qy, sh) =
     let z = if sh == 2 then rtc_lmc(c, d, rtc_asr(qx, 2), rtc_asr(qy, 2)) else rtc_cmc(c, d, rtc_asr(qx, sh), rtc_asr(qy, sh)) in
     mkint(0)
-## chroma whose window (w + 1 by h + 1 samples) lies inside the plane: the four weights once per block (context words
-## 72..96), then each sample from four direct reads (8-266), no clamping; elsewhere the clamped path above
+## chroma whose window (w + 1 by h + 1 samples) lies inside the plane: the weights once per block (context words
+## 72..96: 8 - xf, xf, 8 - yf, yf), then the samples from direct reads (8-266), eight, four or one at a time, no clamping; elsewhere the clamped path above
 fn rtc_cmc(c, d, xi, yi) =
     if xi >= 0 and yi >= 0 and xi + load64(c + 40) + 1 <= load64(c + 16) and yi + load64(c + 56) + 1 <= load64(c + 24) then
         rtc_cfast(c, d, xi, yi)
@@ -1727,23 +1730,55 @@ fn rtc_cfast(c, d, xi, yi) =
     let fr = load64(c + 32) in
     let xf = bit_and(fr, 7) in
     let yf = bit_shr(fr, 3) in
-    let a = store64(c + 72, (8 - xf) * (8 - yf)) in
-    let b = store64(c + 80, xf * (8 - yf)) in
-    let e = store64(c + 88, (8 - xf) * yf) in
-    let f = store64(c + 96, xf * yf) in
-    rtc_cfrows(c, load64(c) + yi * load64(c + 8) + xi, d, load64(c + 56))
-fn rtc_cfrows(c, p, d, r) =
+    let g = store64(c + 72, 8 - xf) in
+    let h = store64(c + 80, xf) in
+    let i = store64(c + 88, 8 - yf) in
+    let j = store64(c + 96, yf) in
+    rtc_ccols(c, load64(c) + yi * load64(c + 8) + xi, d, load64(c + 40))
+## columns of eight, four and two. The horizontal sums (8 - xf) A + xf B of a row serve it and the row above: they are
+## kept in two words of 16-bit lanes, e the even samples and o the odd ones (a final sum is at most 64 x 255 + 32)
+fn rtc_ccols(c, p, d, n) =
+    if n >= 8 then
+        let z = rtc_c8(c, p + load64(c + 8), d, load64(c + 56), rtc_che(c, load64(p), load64(p + 1)), rtc_che(c, bit_shr(load64(p), 8), bit_shr(load64(p + 1), 8))) in
+        rtc_ccols(c, p + 8, d + 8, n - 8)
+    else if n >= 4 then
+        let z = rtc_c4(c, p + load64(c + 8), d, load64(c + 56), rtc_che(c, load32(p), load32(p + 1)), rtc_che(c, bit_shr(load32(p), 8), bit_shr(load32(p + 1), 8))) in
+        rtc_ccols(c, p + 4, d + 4, n - 4)
+    else if n == 0 then
+        0
+    else
+        let z = rtc_c1(c, p, d, load64(c + 56)) in
+        rtc_ccols(c, p + 1, d + 1, n - 1)
+fn rtc_che(c, a, b) = load64(c + 72) * bit_and(a, 71777214294589695) + load64(c + 80) * bit_and(b, 71777214294589695)
+fn rtc_c8(c, p, d, r, e, o) =
     if r == 0 then
         0
     else
-        let z = rtc_cfrow(c, p, d, load64(c + 40), load64(c + 8)) in
-        rtc_cfrows(c, p + load64(c + 8), d + load64(c + 48), r - 1)
-fn rtc_cfrow(c, p, d, n, rs) =
-    if n == 0 then
+        let a = load64(p) in
+        let b = load64(p + 1) in
+        let e2 = load64(c + 72) * bit_and(a, 71777214294589695) + load64(c + 80) * bit_and(b, 71777214294589695) in
+        let o2 = load64(c + 72) * bit_and(bit_shr(a, 8), 71777214294589695) + load64(c + 80) * bit_and(bit_shr(b, 8), 71777214294589695) in
+        let u = bit_and(bit_shr(load64(c + 88) * e + load64(c + 96) * e2 + 9007336695791648, 6), 71777214294589695) in
+        let v = bit_and(bit_shr(load64(c + 88) * o + load64(c + 96) * o2 + 9007336695791648, 6), 71777214294589695) in
+        let z = store64(d, bit_or(u, bit_shl(v, 8))) in
+        rtc_c8(c, p + load64(c + 8), d + load64(c + 48), r - 1, e2, o2)
+fn rtc_c4(c, p, d, r, e, o) =
+    if r == 0 then
         0
     else
-        let v = store8(d, bit_shr(load64(c + 72) * load8(p) + load64(c + 80) * load8(p + 1) + load64(c + 88) * load8(p + rs) + load64(c + 96) * load8(p + rs + 1) + 32, 6)) in
-        rtc_cfrow(c, p + 1, d + 1, n - 1, rs)
+        let e2 = rtc_che(c, load32(p), load32(p + 1)) in
+        let o2 = rtc_che(c, bit_shr(load32(p), 8), bit_shr(load32(p + 1), 8)) in
+        let u = bit_and(bit_shr(load64(c + 88) * e + load64(c + 96) * e2 + 9007336695791648, 6), 71777214294589695) in
+        let v = bit_and(bit_shr(load64(c + 88) * o + load64(c + 96) * o2 + 9007336695791648, 6), 71777214294589695) in
+        let z = store32(d, bit_or(u, bit_shl(v, 8))) in
+        rtc_c4(c, p + load64(c + 8), d + load64(c + 48), r - 1, e2, o2)
+fn rtc_c1(c, p, d, r) =
+    if r == 0 then
+        0
+    else
+        let q = p + load64(c + 8) in
+        let v = store8(d, bit_shr(load64(c + 88) * (load64(c + 72) * load8(p) + load64(c + 80) * load8(p + 1)) + load64(c + 96) * (load64(c + 72) * load8(q) + load64(c + 80) * load8(q + 1)) + 32, 6)) in
+        rtc_c1(c, q, d + load64(c + 48), r - 1)
 ## luma fast path (SSE2): the (w + 6) x (h + 6) window around the block is copied once into scratch at 128 (clamping
 ## only there; rows 32 bytes apart), then the half-sample planes are computed 8 pixels at a time, all with rows 32
 ## bytes apart: b (horizontal, by window row) at 864 with its raw int16 sums at 2592, h (vertical) at 1568 and j
@@ -2655,3 +2690,545 @@ fn rtc_cvchr(lev, c, out, pos) =
                 else
                     let p1 = rtc_cac(lev, c, out, 0, 0, bit_shr(d2, 5)) in
                     mkint(rtc_cac(lev, c, out, 0, 2, p1))
+
+## --- reading a CAVLC residual block (9.2): the other half of rtc_cavlc -------------------------------------------------
+##   buf_h264_cavlc_read(bits, pos, nc, maxc, lev, li)   one block read from bit pos of bits (most significant bit
+##       first): its maxc (16, 15 or 4) levels go to lev + li as int16 in zigzag order, zeros included. nC selects the
+##       table (-1 chroma DC; nC + 4096 allows level_prefix above 15, the High profiles). Answers newpos * 32 +
+##       TotalCoeff, or -1: a wrong argument or a block no encoder writes (a code outside the tables, more coefficients
+##       than maxc, more zeros than there is room for, a run longer than the zeros left, the end of the buffer).
+## Every code has at most three bits after its leading one, so a table is indexed by the leading zeros (0..15) and the
+## three bits after the one: 128 entries of two bytes (length, value; length 0: no such code). __rtd_tab (.bss) holds
+## 29 tables of 256 bytes, made from the writer's tables the first time: coeff_token by nC (0..2) and chroma DC (3),
+## total_zeros by TotalCoeff (4..18) and its chroma DC ones (19..21), run_before by zerosLeft (22..28); then the leading
+## zeros of a byte (7424), the flag "made" (7680), the levels of the block being read (7688, 16 words) and the
+## address its levels go to (7816); the codes of run_before by zerosLeft 1..6 and the next three bits (7824 + 8 zl: length +
+## 16 run), the cell of each luma block in a grid of eight columns (7880), the grid: TotalCoeff of the blocks and neighbours (7896).
+fn rtd_put(e, n, len, v) =
+    if n <= 0 then
+        0
+    else
+        let a = store8(e, len) in
+        let b = store8(e + 1, v) in
+        rtd_put(e + 2, n - 1, len, v)
+fn rtd_code(k, len, code, v) =
+    let t = sym_addr("__rtd_tab") + k * 256 in
+    if len == 0 then
+        0
+    else if code == 0 then
+        rtd_put(t + len * 16, (16 - len) * 8, len, v)
+    else
+        let r = rtc_hib(code) in
+        rtd_put(t + ((len - 1 - r) * 8 + bit_shl(code - bit_shl(1, r), 3 - r)) * 2, bit_shl(1, 3 - r), len, v)
+fn rtd_fill(k, lo, co, n, i) = if i >= n then 0 else let a = rtd_code(k, rtc_cvt(lo + i), rtc_cvt(co + i), i) in rtd_fill(k, lo, co, n, i + 1)
+fn rtd_rows(k, lo, co, w, n) = if n <= 0 then 0 else let a = rtd_fill(k, lo, co, w, 0) in rtd_rows(k + 1, lo + w, co + w, w, n - 1)
+fn rtd_mkrun(t, zl, p) =
+    if zl > 6 then
+        0
+    else if p > 7 then
+        rtd_mkrun(t, zl + 1, 0)
+    else
+        let e = rtd_sy(zl + 21, bit_shl(p, 61)) in
+        let a = store8(t + 7824 + zl * 8 + p, bit_and(e, 255) + bit_shr(e, 8) * 16) in
+        rtd_mkrun(t, zl, p + 1)
+fn rtd_mkcell(t, b) = if b >= 16 then 0 else let a = store8(t + 7880 + b, 9 + rtc_by(b) * 2 + bit_shr(rtc_bx(b), 2)) in rtd_mkcell(t, b + 1)
+fn rtd_lzt(p, b) = if b >= 256 then 0 else let a = store8(p + b, if b == 0 then 7 else 7 - rtc_hib(b)) in rtd_lzt(p, b + 1)
+fn rtd_make() =
+    let a = rtd_rows(0, 0, 204, 68, 3) in
+    let b = rtd_fill(3, 408, 428, 20, 0) in
+    let c = rtd_rows(4, 448, 688, 16, 15) in
+    let d = rtd_rows(19, 928, 940, 4, 3) in
+    let e = rtd_rows(22, 952, 1064, 16, 7) in
+    let f = rtd_lzt(sym_addr("__rtd_tab") + 7424, 0) in
+    let g = rtd_mkrun(sym_addr("__rtd_tab"), 1, 0) in
+    let h = rtd_mkcell(sym_addr("__rtd_tab"), 0) in
+    store8(sym_addr("__rtd_tab") + 7680, 1)
+fn rtd_ready() = if load8(sym_addr("__rtd_tab") + 7680) != 0 then 0 else rtd_make()
+## the 32 bits at pos, 25 of them valid or more; bp: the first byte, lim: the bits of the buffer - 32; past the end zeros
+fn rtd_be(x) =
+    let y = bit_or(bit_shl(bit_and(x, 16711935), 8), bit_and(bit_shr(x, 8), 16711935)) in
+    bit_or(bit_shl(bit_and(y, 65535), 16), bit_shr(y, 16))
+fn rtd_byte(bp, n, i) = if i < n then load8(bp + i) else 0
+fn rtd_tail(bp, n, i) = rtd_byte(bp, n, i) * 16777216 + rtd_byte(bp, n, i + 1) * 65536 + rtd_byte(bp, n, i + 2) * 256 + rtd_byte(bp, n, i + 3)
+fn rtd_pk(bp, lim, pos) = if pos <= lim then bit_and(bit_shl(rtd_be(load32(bp + bit_shr(pos, 3))), bit_and(pos, 7)), 4294967295) else bit_and(bit_shl(rtd_tail(bp, bit_shr(lim + 32, 3), bit_shr(pos, 3)), bit_and(pos, 7)), 4294967295)
+## the 64 bits at pos, 57 of them valid or more, the next one highest; past the end zeros
+fn rtd_w(bp, lim, pos) = if pos <= lim - 32 then bit_shl(bswap64(load64(bp + bit_shr(pos, 3))), bit_and(pos, 7)) else rtd_wt(bp, lim, pos)
+fn rtd_wt(bp, lim, pos) = bit_shl(bit_shl(rtd_tail(bp, bit_shr(lim + 32, 3), bit_shr(pos, 3)), 32) + rtd_tail(bp, bit_shr(lim + 32, 3), bit_shr(pos, 3) + 4), bit_and(pos, 7))
+## the code of table k at the top of the window w: length + 256 x value (length 0: no such code)
+fn rtd_sy(k, w) = let z = clz64(bit_or(w, 281474976710656)) in load16(sym_addr("__rtd_tab") + k * 256 + z * 16 + bit_and(bit_shru(w, 60 - z), 7) * 2)
+## the leading zeros of the 16 high bits of w (15 also when there are 16), and the entry of table t for w
+fn rtd_lz(w) = let h = bit_shr(w, 16) in if h >= 256 then load8(sym_addr("__rtd_tab") + 7424 + bit_shr(h, 8)) else 8 + load8(sym_addr("__rtd_tab") + 7424 + h)
+fn rtd_sym(k, w) = let z = rtd_lz(w) in sym_addr("__rtd_tab") + k * 256 + z * 16 + bit_and(bit_shr(w, 28 - z), 7) * 2
+fn rtd_zero(o, maxc) =
+    let a = store64(o, 0) in
+    if maxc == 4 then
+        0
+    else
+        let b = store64(o + 8, 0) in
+        let c = store64(o + 16, 0) in
+        if maxc == 16 then
+            store64(o + 24, 0)
+        else
+            let d = store32(o + 24, 0) in
+            let e = store8(o + 28, 0) in
+            store8(o + 29, 0)
+## a level from its levelCode c: |level| = c / 2 + 1, odd codes are the negative ones
+fn rtd_lput(lv, c) = let a = bit_shr(c, 1) + 1 in store64(lv, if bit_and(c, 1) != 0 then 0 - a else a)
+fn rtd_sl(sl, c) =
+    let s = if sl == 0 then 1 else sl in
+    if s < 6 and bit_shr(c, 1) + 1 > bit_shl(3, s - 1) then
+        s + 1
+    else
+        s
+## n levels from pos into the words at lv; st: suffixLength (bits 0-2), 8 when the next level is the first one after
+## fewer than three trailing ones. Answers the new position or -1
+fn rtd_levs(bp, lim, pos, n, lv, st) =
+    if n <= 0 then
+        pos
+    else
+        let w = rtd_w(bp, lim, pos) in
+        let z = clz64(bit_or(w, 281474976710656)) in
+        if z >= 14 then
+            rtd_levc(bp, lim, pos, n, lv, st)
+        else
+            let sl = bit_and(st, 7) in
+            let c = bit_shl(z, sl) + bit_shru(bit_shru(bit_shl(w, z + 1), 1), 63 - sl) + bit_and(bit_shr(st, 2), 2) in
+            let a = store64(lv, bit_xor(bit_shr(c, 1) + 1, 0 - bit_and(c, 1)) + bit_and(c, 1)) in
+            rtd_levs(bp, lim, pos + z + 1 + sl, n - 1, lv + 8, rtd_sl(sl, c))
+## the long codes: level_prefix 14 and more
+fn rtd_levc(bp, lim, pos, n, lv, st) =
+    let w = rtd_pk(bp, lim, pos) in
+    if bit_shr(w, 16) == 0 then
+        rtd_levx(bp, lim, pos, n, lv, st)
+    else
+        let z = rtd_lz(w) in
+        let sl = bit_and(st, 7) in
+        let sz = if z >= 15 then 12 else if z == 14 and sl == 0 then 4 else sl in
+        let s = if z >= 15 then bit_shr(rtd_pk(bp, lim, pos + 16), 20) else bit_and(bit_shr(w, 31 - z - sz), bit_shl(1, sz) - 1) in
+        let c = bit_shl(z, sl) + s + (if z >= 15 and sl == 0 then 15 else 0) + (if st >= 8 then 2 else 0) in
+        let a = rtd_lput(lv, c) in
+        rtd_levs(bp, lim, pos + z + 1 + sz, n - 1, lv + 8, rtd_sl(sl, c))
+## level_prefix 16 .. 25 (High profiles only), a level outside 16 bits is refused
+fn rtd_prex(bp, lim, pos, p) =
+    let w = rtd_pk(bp, lim, pos + p) in
+    if p > 25 then
+        p
+    else if bit_shr(w, 16) == 0 then
+        rtd_prex(bp, lim, pos, p + 16)
+    else
+        p + rtd_lz(w)
+fn rtd_levx(bp, lim, pos, n, lv, st) =
+    let p = if load32(sym_addr("__rtc_scratch") + 3964) == 0 then 99 else rtd_prex(bp, lim, pos, 16) in
+    if p > 25 then
+        0 - 1
+    else
+        let sl = bit_and(st, 7) in
+        let s = bit_shr(rtd_pk(bp, lim, pos + p + 1), 35 - p) in
+        let c = bit_shl(15, sl) + s + (if sl == 0 then 15 else 0) + bit_shl(1, p - 3) - 4096 + (if st >= 8 then 2 else 0) in
+        if c > 65535 then
+            0 - 1
+        else
+            let a = rtd_lput(lv, c) in
+            rtd_levs(bp, lim, pos + 2 * p - 2, n - 1, lv + 8, rtd_sl(sl, c))
+## the levels into their places: i the place of the next one, zl the zeros below it still to give out; every run_before of
+## a block is in the window w (53 bits at most with total_zeros); answers the bits read (u before), or -1
+fn rtd_rest(o, i, lv) =
+    if i < 0 then
+        0
+    else
+        let a = store16(o + 2 * i, load64(lv)) in
+        rtd_rest(o, i - 1, lv + 8)
+fn rtd_runs(w, u, i, zl, lv, o) =
+    let a = store16(o + 2 * i, load64(lv)) in
+    if zl == 0 then
+        let r = rtd_rest(o, i - 1, lv + 8) in
+        u
+    else if i == zl then
+        u
+    else if zl <= 6 then
+        let e = load8(sym_addr("__rtd_tab") + 7824 + zl * 8 + bit_shru(w, 61)) in
+        rtd_runs(bit_shl(w, bit_and(e, 15)), u + bit_and(e, 15), i - bit_shr(e, 4) - 1, zl - bit_shr(e, 4), lv + 8, o)
+    else if bit_shru(w, 61) != 0 then
+        rtd_runs(bit_shl(w, 3), u + 3, i - 8 + bit_shru(w, 61), zl - 7 + bit_shru(w, 61), lv + 8, o)
+    else
+        let z = clz64(bit_or(w, 1)) in
+        if z + 4 > zl then 0 - 1 else rtd_runs(bit_shl(w, z + 1), u + z + 1, i - z - 5, zl - z - 4, lv + 8, o)
+fn rtd_zer(bp, lim, pos, tc, maxc, o) =
+    let z = rtd_zero(o, maxc) in
+    let lv = sym_addr("__rtd_tab") + 7688 in
+    if tc == maxc then
+        let r = rtd_rest(o, tc - 1, lv) in
+        pos
+    else
+        let w = rtd_w(bp, lim, pos) in
+        let e = rtd_sy((if maxc == 4 then 18 else 3) + tc, w) in
+        let n = bit_and(e, 255) in
+        let tz = bit_shr(e, 8) in
+        if n == 0 or tz + tc > maxc then
+            0 - 1
+        else
+            let u = rtd_runs(bit_shl(w, n), n, tz + tc - 1, tz, lv, o) in
+            if u < 0 then 0 - 1 else pos + u
+## after coeff_token: x = TotalCoeff * 4 + TrailingOnes, TotalCoeff not 0; w: the window, its top the sign bits
+fn rtd_blk2(w, pos, x, maxc, o, b) =
+    let tc = bit_shr(x, 2) in
+    let t1 = bit_and(x, 3) in
+    if tc > maxc or t1 > tc then
+        0 - 1
+    else
+        let lv = sym_addr("__rtd_tab") + 7688 in
+        let a0 = store64(lv, 1 - 2 * bit_shru(w, 63)) in
+        let a1 = store64(lv + 8, 1 - 2 * bit_and(bit_shr(w, 62), 1)) in
+        let a2 = store64(lv + 16, 1 - 2 * bit_and(bit_shr(w, 61), 1)) in
+        let p = if t1 == tc then pos + t1 else rtd_levs(load64(b), load64(b + 8), pos + t1, tc - t1, lv + t1 * 8, if t1 == 3 then 0 else if tc > 10 then 9 else 8) in
+        if p < 0 then
+            0 - 1
+        else
+            let q = rtd_zer(load64(b), load64(b + 8), p, tc, maxc, o) in
+            if q < 0 then
+                0 - 1
+            else
+                q * 32 + tc
+fn rtd_blk(bp, lim, pos, nc, maxc, o) =
+    let w = rtd_w(bp, lim, pos) in
+    if nc >= 8 then
+        let v = bit_shru(w, 58) in
+        (if v == 3 then (pos + 6) * 32 else rtd_blk2(bit_shl(w, 6), pos + 6, v + 4, maxc, o, rtd_keep(bp, lim)))
+    else
+        let e = rtd_sy(if nc < 0 then 3 else if nc < 2 then 0 else if nc < 4 then 1 else 2, w) in
+        let n = bit_and(e, 255) in
+        if n == 0 then
+            0 - 1
+        else if e < 256 then
+            (pos + n) * 32
+        else
+            rtd_blk2(bit_shl(w, n), pos + n, bit_shr(e, 8), maxc, o, rtd_keep(bp, lim))
+## the bounds in memory, at the address it answers (a routine has room for six words)
+fn rtd_keep(bp, lim) =
+    let t = sym_addr("__rtd_tab") + 7936 in
+    let a = store64(t, bp) in
+    let b = store64(t + 8, lim) in
+    t
+## the block, refused when it ends past the end of the buffer
+fn rtd_one(bp, lim, pos, nc, maxc, o) =
+    let r = rtd_blk(bp, lim, pos, nc, maxc, o) in
+    if r < 0 or bit_shr(r, 5) > lim + 32 then
+        0 - 1
+    else
+        r
+fn buf_h264_cavlc_read(bits, pos, nc, maxc, lev, li) = rtd_rd(bits, rt_int(pos), rt_int(nc), rt_int(maxc), lev, rt_int(li))
+fn rtd_rd(bits, pos, ncf, maxc, lev, li) =
+    let hp = if ncf >= 4096 then 1 else 0 in
+    let nc = if hp == 1 then ncf - 4096 else ncf in
+    if maxc != 16 and maxc != 15 and maxc != 4 or nc < 0 - 1 or nc == 0 - 1 and maxc != 4 or nc >= 0 and maxc == 4 or pos < 0 or rtc_isbuf(bits) == 0 or rtc_fits(lev, li, 2 * maxc) == 0 then
+        mkint(0 - 1)
+    else if pos > rtc_len(bits) * 8 then
+        mkint(0 - 1)
+    else
+        let a = rtd_ready() in
+        let h = store32(sym_addr("__rtc_scratch") + 3964, hp) in
+        let z = rtd_zero(lev + 8 + li, maxc) in
+        mkint(rtd_one(bits + 8, rtc_len(bits) * 8 - 32, pos, nc, maxc, lev + 8 + li))
+
+## --- reading the residual of a whole macroblock --------------------------------------------------------------------------
+##   buf_h264_cavlc_luma_read(bits, ctx, lev, pos)    the other half of buf_h264_cavlc_luma: the same ctx (in: mode,
+##       coded_block_pattern, where the levels go, the neighbours' TotalCoeff; out: the TotalCoeff of the 16 blocks at
+##       32..47) and the same places in lev. A block whose TotalCoeff is 0 leaves its levels as they were (the DC block
+##       of mode 1 is always written). mode + 4096 allows the long level_prefix of the High profiles.
+##   buf_h264_cavlc_chroma_read(bits, ctx, lev, pos)  the other half of buf_h264_cavlc_chroma, likewise (the two DC
+##       blocks are always written: zeros when the coded_block_pattern has none).
+## Both answer the new bit position, or -1 (a wrong argument or a residual no encoder writes).
+fn rtd_lum(bp, lim, pos, c, lv, b) =
+    if b >= 16 then
+        pos
+    else if bit_and(bit_shr(load32(c + 4), bit_shr(b, 2)), 1) == 0 then
+        let z = store32(c + 32 + b, 0) in
+        let g = sym_addr("__rtd_tab") + 7896 + load8(sym_addr("__rtd_tab") + 7880 + b) in
+        let y = store16(g, 0) in
+        let x = store16(g + 8, 0) in
+        rtd_lum(bp, lim, pos, c, lv, b + 4)
+    else
+        let m1 = bit_and(load32(c), 1) in
+        let g = sym_addr("__rtd_tab") + 7896 + load8(sym_addr("__rtd_tab") + 7880 + b) in
+        let r = rtd_one(bp, lim, pos, rtd_nc(load8(g - 1), load8(g - 8)), 16 - m1, lv + b * 32 + 2 * m1) in
+        if r < 0 then
+            0 - 1
+        else
+            let s = if m1 == 1 then store16(lv + b * 32, 0) else 0 in
+            let z = store8(c + 32 + b, bit_and(r, 31)) in
+            let y = store8(g, bit_and(r, 31)) in
+            rtd_lum(bp, lim, bit_shr(r, 5), c, lv, b + 1)
+fn rtd_nc(a, b) = if a + b < 255 then bit_shr(a + b + 1, 1) else rtc_ncv(a, b)
+fn rtd_grid(c) =
+    let g = sym_addr("__rtd_tab") + 7896 in
+    let t = store32(g + 1, load32(c + 20)) in
+    let a = store8(g + 8, load8(c + 16)) in
+    let b = store8(g + 16, load8(c + 17)) in
+    let d = store8(g + 24, load8(c + 18)) in
+    store8(g + 32, load8(c + 19))
+fn buf_h264_cavlc_luma_read(bits, ctx, lev, pos) =
+    if rtc_fits(ctx, 0, 64) == 0 or rtc_isbuf(bits) == 0 or rt_int(pos) < 0 then
+        mkint(0 - 1)
+    else if rt_int(pos) > rtc_len(bits) * 8 or bit_and(load32(ctx + 8), 4094) != 0 or load32(ctx + 8) > 4097 or load32(ctx + 12) > 15 or rtc_fits(lev, load32(ctx + 16), 512) == 0 then
+        mkint(0 - 1)
+    else if bit_and(load32(ctx + 8), 1) == 1 and rtc_fits(lev, load32(ctx + 20), 32) == 0 then
+        mkint(0 - 1)
+    else
+        mkint(rtd_rlum(bits + 8, rtc_len(bits) * 8 - 32, rt_int(pos), ctx + 8, lev + 8))
+fn rtd_rlum(bp, lim, pos, c, l) =
+    let a = rtd_ready() in
+    let h = store32(sym_addr("__rtc_scratch") + 3964, bit_shr(load32(c), 12)) in
+    let p1 = if bit_and(load32(c), 1) == 1 then rtd_ldc(bp, lim, pos, c, l + load32(c + 12)) else pos in
+    if p1 < 0 then
+        0 - 1
+    else
+        let g = rtd_grid(c) in
+        rtd_lum(bp, lim, p1, c, l + load32(c + 8), 0)
+fn rtd_ldc(bp, lim, pos, c, o) =
+    let z = rtd_zero(o, 16) in
+    let r = rtd_one(bp, lim, pos, rtc_lnc(c, 0), 16, o) in
+    if r < 0 then
+        0 - 1
+    else
+        bit_shr(r, 5)
+fn rtd_cdc(bp, lim, pos, o) =
+    let r = rtd_one(bp, lim, pos, 0 - 1, 4, o) in
+    if r < 0 then
+        0 - 1
+    else
+        bit_shr(r, 5)
+## the four AC blocks of one plane (o: its output base, po: 0 Cb, 2 Cr)
+fn rtd_cac(bp, lim, pos, c, o, kp) =
+    let k = bit_and(kp, 7) in
+    let po = bit_shr(kp, 3) in
+    if k >= 4 or pos < 0 then
+        pos
+    else
+        let r = rtd_one(bp, lim, pos, rtc_ncv(rtc_cna(c, k, po), rtc_cnb(c, k, po)), 15, o + 66 + k * 32) in
+        if r < 0 then
+            0 - 1
+        else
+            let s = rtc_w16(o + 64 + k * 32, 0) in
+            let z = store8(c + 32 + po * 2 + k, bit_and(r, 31)) in
+            rtd_cac(bp, lim, bit_shr(r, 5), c, o, kp + 1)
+fn buf_h264_cavlc_chroma_read(bits, ctx, lev, pos) =
+    if rtc_fits(ctx, 0, 64) == 0 or rtc_isbuf(bits) == 0 or rt_int(pos) < 0 then
+        mkint(0 - 1)
+    else if rt_int(pos) > rtc_len(bits) * 8 or bit_and(load32(ctx + 8), 4095) > 2 or load32(ctx + 8) > 4098 or rtc_fits(lev, load32(ctx + 12), 192) == 0 or rtc_fits(lev, load32(ctx + 16), 192) == 0 then
+        mkint(0 - 1)
+    else
+        mkint(rtd_rchr(bits + 8, rtc_len(bits) * 8 - 32, rt_int(pos), ctx + 8, lev + 8))
+fn rtd_rchr(bp, lim, pos, c, l) =
+    let a = rtd_ready() in
+    let cbp = bit_and(load32(c), 4095) in
+    let h = store32(sym_addr("__rtc_scratch") + 3964, bit_shr(load32(c), 12)) in
+    let n = rtc_czero(c) in
+    let o1 = l + load32(c + 4) in
+    let o2 = l + load32(c + 8) in
+    let z1 = store64(o1 + 48, 0) in
+    let z2 = store64(o2 + 48, 0) in
+    if cbp == 0 then
+        pos
+    else
+        let p1 = rtd_cdc(bp, lim, pos, o1 + 48) in
+        let p2 = if p1 < 0 then 0 - 1 else rtd_cdc(bp, lim, p1, o2 + 48) in
+        if p2 < 0 or cbp == 1 then
+            p2
+        else
+            let p3 = rtd_cac(bp, lim, p2, c, o1, 0) in
+            rtd_cac(bp, lim, p3, c, o2, 16)
+
+## --- Exp-Golomb (9.1) -------------------------------------------------------------------------------------------------------
+##   buf_h264_ue(bits, pos)    the ue(v) at bit pos: newpos * 2^32 + value (0 .. 2^32 - 2), or -1: a wrong argument, more
+##       than 31 leading zeros, the end of the buffer. se(v) is the same code: an odd value v is (v + 1) / 2, an even
+##       one is -(v / 2). The position stays below 2^30 (128 MB of stream).
+fn rtd_uez(bp, lim, pos, z) =
+    let w = rtd_pk(bp, lim, pos + z) in
+    if z >= 32 then
+        32
+    else if bit_shr(w, 16) == 0 then
+        rtd_uez(bp, lim, pos, z + 16)
+    else
+        z + rtd_lz(w)
+fn rtd_bits(bp, lim, pos, n) = if n <= 16 then bit_shr(rtd_pk(bp, lim, pos), 32 - n) else bit_shl(bit_shr(rtd_pk(bp, lim, pos), 16), n - 16) + bit_shr(rtd_pk(bp, lim, pos + 16), 48 - n)
+fn rtd_uev(bp, lim, pos) =
+    let w = rtd_w(bp, lim, pos) in
+    if bit_shru(w, 36) != 0 then
+        let z = clz64(w) in
+        rtd_uer(lim, pos + 2 * z + 1, bit_shru(w, 63 - 2 * z) - 1)
+    else
+        let z = rtd_uez(bp, lim, pos, 0) in
+        if z > 31 then 0 - 1 else rtd_uer(lim, pos + 2 * z + 1, bit_shl(1, z) - 1 + rtd_bits(bp, lim, pos + z + 1, z))
+fn rtd_uer(lim, np, v) = if np > lim + 32 or np >= 1073741824 then 0 - 1 else np * 4294967296 + v
+fn buf_h264_ue(bits, pos) =
+    if rtc_isbuf(bits) == 0 or rt_int(pos) < 0 then
+        mkint(0 - 1)
+    else if rt_int(pos) >= rtc_len(bits) * 8 then
+        mkint(0 - 1)
+    else
+        mkint(rtd_uev_go(bits + 8, rtc_len(bits) * 8 - 32, rt_int(pos)))
+fn rtd_uev_go(bp, lim, pos) = let a = rtd_ready() in rtd_uev(bp, lim, pos)
+
+## --- the residual added in place: decoding a macroblock ---------------------------------------------------------------------
+## The plane already holds the prediction; the levels are in zigzag order, as the readers above (and the macroblock
+## coders) leave them; every sum is clipped to 0..255. Each answers 0, or -1 on a wrong argument.
+##   buf_h264_add4x4(lev, li, qp, plane, di, stride)     one 4x4 block of 16 levels at lev + li, its DC among them
+##   buf_h264_add_luma(lev, ctx, plane, di, stride)      the 16 luma blocks of the macroblock at plane + di, ctx as
+##       buf_h264_cavlc_luma_read leaves it, with QP'Y in byte 28: mode 0 as add4x4, mode 1 (Intra16x16) with the DC
+##       levels through the 4x4 Hadamard (8.5.10). Blocks without levels cost a test.
+##   buf_h264_add_chroma(lev, ctx, u, v, di, stride)     the 4 Cb and 4 Cr blocks, ctx as buf_h264_cavlc_chroma_read
+##       leaves it, with QP'c of Cb in byte 28 and of Cr in byte 29 (the DC levels through the 2x2 Hadamard, 8.5.11)
+##   buf_h264_rec_i4(lev, ctx, plane, di, stride)        an Intra4x4 macroblock: block by block (each one predicted from
+##       those before it) the prediction and its residual. ctx as for buf_h264_add_luma, with the 16 Intra4x4PredMode in
+##       bytes 48..63 (luma4x4BlkIdx order) and the neighbours of the macroblock in byte 30 (1 left, 2 top, 4 top-right,
+##       8 top-left); rows stride apart, 16 bytes or more. A mode without its neighbours (or above 8) answers -1
+fn rtd_mv2(lev, k, o, i) = store16(o + i * 2, load16(lev + k * 2))
+fn rtd_unzz(lev, o) =
+    let a0 = store32(o, load32(lev)) in
+    let a2 = rtd_mv2(lev, 2, o, 4) in
+    let a3 = rtd_mv2(lev, 3, o, 8) in
+    let a4 = rtd_mv2(lev, 4, o, 5) in
+    let a5 = store32(o + 4, load32(lev + 10)) in
+    let a7 = rtd_mv2(lev, 7, o, 6) in
+    let a8 = rtd_mv2(lev, 8, o, 9) in
+    let a9 = store32(o + 24, load32(lev + 18)) in
+    let b1 = rtd_mv2(lev, 11, o, 10) in
+    let b2 = rtd_mv2(lev, 12, o, 7) in
+    let b3 = rtd_mv2(lev, 13, o, 11) in
+    store32(o + 28, load32(lev + 28))
+## the four rows of the block at d into 16 bytes at p
+fn rtd_in(d, fs, p) =
+    let a = store32(p, load32(d)) in
+    let b = store32(p + 4, load32(d + fs)) in
+    let c = store32(p + 8, load32(d + 2 * fs)) in
+    store32(p + 12, load32(d + 3 * fs))
+fn rtd_add(lv, d, fs, qp) =
+    let s = sym_addr("__rtc_scratch") in
+    let a = rtd_in(d, fs, s + 16) in
+    let b = rtd_unzz(lv, s + 96) in
+    rtc_recon_blk(s, d, fs, qp)
+## the same with the DC coefficient given (already scaled); without other levels the residual is one value
+fn rtd_adddc(lv, d, fs, qp, dc) =
+    let s = sym_addr("__rtc_scratch") in
+    let a = rtd_in(d, fs, s + 16) in
+    let b = rtd_unzz(lv, s + 96) in
+    let e = rtc_dqf(s + 96, s + 128, qp) in
+    let f = rtc_w16(s + 128, dc) in
+    let t = vec_idct4(s + 128, s + 160) in
+    rtc_recf(s + 16, s + 160, d, fs, 0)
+fn rtd_flat(d, fs, dc) =
+    let k = rtc_asr(dc + 32, 6) in
+    if k == 0 then
+        0
+    else
+        let s = sym_addr("__rtc_scratch") in
+        let a = rtd_in(d, fs, s + 16) in
+        rtc_recdc(s + 16, d, fs, k, 0)
+fn buf_h264_add4x4(lev, li, qp, plane, di, stride) = rtd_a4(lev, rt_int(li), rt_int(qp), plane, rt_int(di), rt_int(stride))
+fn rtd_a4(lev, li, qp, plane, di, fs) =
+    if qp < 0 or qp > 51 or fs < 4 or fs > 1048576 or rtc_fits(lev, li, 32) == 0 or rtc_fits(plane, di, 3 * fs + 4) == 0 then
+        mkint(0 - 1)
+    else
+        let z = rtd_add(lev + 8 + li, plane + 8 + di, fs, qp) in
+        mkint(0)
+## what the three macroblock routines ask of their arguments (n: the last row's bytes, h: the rows)
+fn rtd_mbok(plane, di, fs, n, h) =
+    if di < 0 or fs < n or fs > 1048576 then
+        0
+    else
+        rtc_fits(plane, di, (h - 1) * fs + n)
+fn rtd_lok(lev, ctx) =
+    if rtc_fits(ctx, 0, 64) == 0 then
+        0
+    else if load8(ctx + 36) > 51 then
+        0
+    else if rtc_fits(lev, load32(ctx + 16), 512) == 0 then
+        0
+    else if bit_and(load32(ctx + 8), 1) == 1 then
+        rtc_fits(lev, load32(ctx + 20), 32)
+    else
+        1
+fn buf_h264_add_luma(lev, ctx, plane, di, stride) = rtd_al(lev, ctx, plane, rt_int(di), rt_int(stride))
+fn rtd_al(lev, ctx, plane, di, fs) =
+    if rtd_mbok(plane, di, fs, 16, 16) == 0 or rtd_lok(lev, ctx) == 0 then
+        mkint(0 - 1)
+    else
+        let c = ctx + 8 in
+        let d = plane + 8 + di in
+        let z = if bit_and(load32(c), 1) == 1 then rtd_al1(lev + 8, c, d, fs) else rtd_al0(lev + 8 + load32(c + 8), c, d, fs, load8(c + 28), 0) in
+        mkint(0)
+fn rtd_al0(lv, c, d, fs, qp, b) =
+    if b >= 16 then
+        0
+    else
+        let z = if load8(c + 32 + b) == 0 then 0 else rtd_add(lv + b * 32, d + rtc_by(b) * fs + rtc_bx(b), fs, qp) in
+        rtd_al0(lv, c, d, fs, qp, b + 1)
+fn rtd_dcin(p, s, k) = if k >= 16 then 0 else let w = store64(s + 2176 + rtc_zz(k) * 8, rtc_r16(p + k * 2)) in rtd_dcin(p, s, k + 1)
+fn rtd_al1(l, c, d, fs) =
+    let s = sym_addr("__rtc_scratch") in
+    let a = rtd_dcin(l + load32(c + 12), s, 0) in
+    let h = rtc_had16(s + 2176) in
+    let q = rtc_dcdq(s, 0, load8(c + 28)) in
+    rtd_al1b(l + load32(c + 8), c, d, fs, load8(c + 28), 0)
+fn rtd_al1b(lv, c, d, fs, qp, b) =
+    if b >= 16 then
+        0
+    else
+        let x = rtc_bx(b) in
+        let y = rtc_by(b) in
+        let dc = load64(sym_addr("__rtc_scratch") + 2176 + (y + bit_shr(x, 2)) * 8) in
+        let z = if load8(c + 32 + b) == 0 then rtd_flat(d + y * fs + x, fs, dc) else rtd_adddc(lv + b * 32, d + y * fs + x, fs, qp, dc) in
+        rtd_al1b(lv, c, d, fs, qp, b + 1)
+fn buf_h264_add_chroma(lev, ctx, u, v, di, stride) = rtd_ac(lev, ctx, u, v, rt_int(di), rt_int(stride))
+fn rtd_ac(lev, ctx, u, v, di, fs) =
+    if rtd_mbok(u, di, fs, 8, 8) == 0 or rtd_mbok(v, di, fs, 8, 8) == 0 or rtc_fits(ctx, 0, 64) == 0 then
+        mkint(0 - 1)
+    else if load8(ctx + 36) > 51 or load8(ctx + 37) > 51 or rtc_fits(lev, load32(ctx + 12), 192) == 0 or rtc_fits(lev, load32(ctx + 16), 192) == 0 then
+        mkint(0 - 1)
+    else if bit_and(load32(ctx + 8), 4095) == 0 then
+        mkint(0)
+    else
+        let c = ctx + 8 in
+        let a = rtd_acp(lev + 8 + load32(c + 4), c + 32, u + 8 + di, fs, load8(c + 28)) in
+        let b = rtd_acp(lev + 8 + load32(c + 8), c + 36, v + 8 + di, fs, load8(c + 29)) in
+        mkint(0)
+## one plane: o its output base (DC levels at 48, AC at 64 + 32 k), nz its four counts
+fn rtd_acp(o, nz, d, fs, qp) =
+    let s = sym_addr("__rtc_scratch") in
+    let a0 = store64(s + 768, rtc_r16(o + 48)) in
+    let a1 = store64(s + 776, rtc_r16(o + 50)) in
+    let a2 = store64(s + 784, rtc_r16(o + 52)) in
+    let a3 = store64(s + 792, rtc_r16(o + 54)) in
+    let a4 = store64(s + 256 + 112, qp) in
+    let i = rtc_cidc(s + 256) in
+    rtd_acb(o + 64, nz, d, fs, qp, 0)
+fn rtd_acb(lv, nz, d, fs, qp, k) =
+    if k >= 4 then
+        0
+    else
+        let p = d + bit_shr(k, 1) * 4 * fs + bit_and(k, 1) * 4 in
+        let dc = load64(sym_addr("__rtc_scratch") + 800 + k * 8) in
+        let z = if load8(nz + k) == 0 then rtd_flat(p, fs, dc) else rtd_adddc(lv + k * 32, p, fs, qp, dc) in
+        rtd_acb(lv, nz, d, fs, qp, k + 1)
+fn buf_h264_rec_i4(lev, ctx, plane, di, stride) = rtd_ri4(lev, ctx, plane, rt_int(di), rt_int(stride))
+fn rtd_ri4(lev, ctx, plane, di, fs) =
+    if rtd_mbok(plane, di, fs, 16, 16) == 0 or rtd_lok(lev, ctx) == 0 then
+        mkint(0 - 1)
+    else
+        mkint(rtd_ri4b(lev + 8 + load32(ctx + 16), ctx + 8, plane, di, fs, 0))
+fn rtd_ri4b(lv, c, f, di, fs, b) =
+    if b >= 16 then
+        0
+    else
+        let s = sym_addr("__rtc_scratch") in
+        let x = rtc_bx(b) in
+        let y = rtc_by(b) in
+        let o = di + y * fs + x in
+        let av = rtc_bav(x, y, b, load8(c + 30)) in
+        let m = load8(c + 48 + b) in
+        let r = if rtc_mok(m, av) == 0 then mkint(0 - 1) else rtc_i4p(f, o, fs, m * 16 + av, s + 16) in
+        if r == mkint(0 - 1) then
+            0 - 1
+        else
+            let z = if load8(c + 32 + b) == 0 then rtc_cpf(s + 16, f + 8 + o, fs) else let u = rtd_unzz(lv + b * 32, s + 96) in rtc_recon_blk(s, f + 8 + o, fs, load8(c + 28)) in
+            rtd_ri4b(lv, c, f, di, fs, b + 1)
