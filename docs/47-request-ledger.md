@@ -118,7 +118,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 |---|---|---|
 | 62 | 85: operators on types known without annotation (literals, builtins, function results) | done: T0604, seven cases in `scripts/locate_selftest.src`; 1191 repository sources checked on the Acer, none newly refused |
 | 63 | 85: optional warning where the check could not decide (`any`) | open |
-| 64 | 86: V0001 in the file of the function | done: `scripts/locate_selftest.src` |
+| 64 | 86: V0001 in the file of the function | done: `scripts/locate_selftest.src`; the six T2001 of parameters declared `any` beside it are gone (2026-12-17) |
 | 65 | 86: false C1001 of `embed` beside a real error | done: `scripts/locate_selftest.src` |
 | 66 | 84: certify refuses `hi * 2147483648 + lo` | done: coefficients up to 10^15; the false variant stays refused |
 | 67 | Warn before an installation, never in the middle of a run | open |
