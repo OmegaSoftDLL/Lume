@@ -1,0 +1,611 @@
+## mysql.src -- a client of MySQL, and of what speaks its protocol (`use std/mysql`): MariaDB, Percona Server. The protocol itself written in
+## Lume: no libmysqlclient, the same on Linux, Windows and macOS.
+##
+##   mysql_open(address, ms) -> {ok, db, err}      "mysql://user:password@host:3306/shop", "mysqls://.." with TLS 1.3, or a unix socket,
+##                                  "mysql://user@/run/mysqld/mysqld.sock?db=shop". ms: the longest silence accepted, here and in each call.
+##                                  Another computer needs TLS (mysqls:// or ?tls=on), or ?tls=off in the address; ?roots=FILE names a private
+##                                  authority
+##   mysql_close(db)                mysql_reopen(db) -> {ok, db, err}: the same handle over a new connection
+##   mysql_query(db, sql, params) -> {ok, cols, rows, changed, id, err, code, num}
+##                                  one statement; params: a list of strings, one for each ? of the text, sent apart from it; cols: the names;
+##                                  rows: lists of strings (NULL is ""); changed: the rows an UPDATE found, or an INSERT or DELETE changed; id:
+##                                  the first AUTO_INCREMENT made; code: the SQLSTATE of an error, num: its number in MySQL (1062 = duplicate)
+##   mysql_query_typed(db, sql, params)            the same, a cell is {t, v}: t "null" "int" "float" "numeric" "text" "bytes" "date" "time"
+##                                  "datetime" "json" "bit"
+##   mysql_query_args(db, sql, args)               the same as _typed with args made by mysql_null(), mysql_text(s), mysql_int(n),
+##                                  mysql_float(x), mysql_bytes(s). LIMIT ? takes only mysql_int
+##   mysql_prepared(db, sql, args)  the same; the server keeps the statement ready, by its text (the last 256 of a connection)
+##   mysql_each(db, sql, args, acc, f) -> {ok, acc, changed, err, code, num}       f(acc, row) for each row as it arrives: an answer larger than
+##                                  memory
+##   mysql_many(db, sql, rows) -> {ok, changed, err, code, num}     one statement for each list of args, all or nothing
+##   mysql_exec(db, sql) -> {ok, changed, id, err, code, num}       statements written by the program itself, several separated by ; and
+##                                  without results. Never put a value of somebody else in this text
+##   mysql_tx(db, body) -> {ok, out, err, code, num}      body(db) inside a transaction: committed when its answer has ok 1, else undone; out is
+##                                  that answer. Inside another one it is a savepoint
+##   mysql_tx_level(db, level, tries, body)        "read committed" | "repeatable read" | "serializable"; a deadlock or a wait for a lock
+##                                  that ended runs the body again, `tries` times at most
+##   mysql_cancel(db) -> 1/0        ends the statement this connection is running (asked over another connection)
+##   mysql_pool(address, size, ms) -> {ok, dbs, err}        connections opened when first needed
+##   mysql_with(pool, f)            f(db) with a free connection of the pool, one that is alive; what f answers. A transaction f leaves open
+##                                  is undone                mysql_pool_close(pool)
+##   mysql_version(db)   mysql_status(db) ("idle" "transaction" "over" "closed")   mysql_ident(name) the name quoted with `
+##
+## SAFETY. The text of a statement and its values travel apart. A server cannot ask this client for a file (LOAD DATA LOCAL is refused). The
+## password goes as caching_sha2_password or mysql_native_password do; whole only under TLS or a unix socket, and else encrypted with the
+## RSA key of the server. A process made by os_fork does not touch the connection of its parent.
+##
+## MYSQL AND TRANSACTIONS. CREATE, ALTER, DROP and the like end the transaction they are in, and so do a deadlock and, for a server set so,
+## a wait for a lock that took too long. What the body would still write would then stand by itself: after that every statement of the body is
+## refused, and the answer of mysql_tx says why.
+use wire
+use text
+use hash
+
+## --- small things ---
+fn mq_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => mq_rev(t, Cons(h, acc))
+fn mq_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => mq_len(t, n + 1)
+## numbers with the least significant byte first
+fn mq_l16(s, i) = wi_o(s, i) + wi_o(s, i + 1) * 256
+fn mq_l24(s, i) = mq_l16(s, i) + wi_o(s, i + 2) * 65536
+fn mq_l32(s, i) = mq_l16(s, i) + mq_l16(s, i + 2) * 65536
+fn mq_l64(s, i) = let h = mq_l32(s, i + 4) in (if h >= 2147483648 then h - 4294967296 else h) * 4294967296 + mq_l32(s, i)
+fn mq_w16(n) = chr(bit_and(n, 255)) + chr(bit_and(bit_shr(n, 8), 255))
+fn mq_w24(n) = mq_w16(n) + chr(bit_and(bit_shr(n, 16), 255))
+fn mq_w32(n) = mq_w16(n) + mq_w16(bit_shr(n, 16))
+fn mq_w64(n) = mq_w32(n) + mq_w32(bit_shr(n, 32))
+## a number of the length it needs: {v, i}; v -1 for NULL, -2 for what cannot be; i the place after it
+fn mq_num(s, i) =
+    let b = wi_o(s, i) in
+    let n = (if b < 251 then 1 else if b == 252 then 3 else if b == 253 then 4 else if b == 254 then 9 else 1) in
+    if i + n > count(s) or b == 255 then {v: 0 - 2, i: count(s)}
+    else if b < 251 then {v: b, i: i + 1}
+    else if b == 251 then {v: 0 - 1, i: i + 1}
+    else if b == 252 then {v: mq_l16(s, i + 1), i: i + 3}
+    else if b == 253 then {v: mq_l24(s, i + 1), i: i + 4}
+    else {v: (if mq_l64(s, i + 1) < 0 then 0 - 2 else mq_l64(s, i + 1)), i: i + 9}
+fn mq_wnum(n) = if n < 251 then chr(n) else if n < 65536 then chr(252) + mq_w16(n) else if n < 16777216 then chr(253) + mq_w24(n) else chr(254) + mq_w64(n)
+## a text with its length in front: {v, i}; i -1 when it does not stay inside s
+fn mq_str(s, i) =
+    let n = mq_num(s, i) in
+    if n.v < 0 or n.v > count(s) - n.i then {v: "", i: 0 - 1} else {v: slice(s, n.i, n.i + n.v), i: n.i + n.v}
+fn mq_wstr(s) = mq_wnum(count(s)) + s
+## a text up to its zero byte, or to the end
+fn mq_zstr(s, i) = let e = wi_find(s, 0, i, count(s)) in if e < 0 then {v: slice(s, if i > count(s) then count(s) else i, count(s)), i: count(s)} else {v: slice(s, i, e), i: e + 1}
+fn mq_has0(s) = wi_find(s, 0, 0, count(s)) >= 0
+
+## --- the address ---
+fn mq_conf(address) =
+    let u = wire_url(address) in
+    if u.ok != 1 then mq_bad(u.err)
+    else if u.scheme != "mysql" and u.scheme != "mysqls" and u.scheme != "mariadb" then mq_bad("the address begins with mysql:// or mysqls://")
+    else
+        let sock = u.host == "" and u.path != "" in
+        let host = (if sock then "/" + u.path else if u.host == "" then "localhost" else u.host) in
+        let name = (if sock then wire_option(u, "db") else u.path) in
+        let c = wire_choice({u with host: host}, u.scheme == "mysqls") in
+        let odd = mq_options(u.query) in
+        if odd != "" then mq_bad("unknown option '" + odd + "' in the address")
+        else if c.ok != 1 then mq_bad(c.err)
+        else if u.user == "" then mq_bad("the address has no user")
+        else if mq_has0(u.user + name + u.password) then mq_bad("a zero byte in the address")
+        else {ok: 1, err: "", to: {host: host, port: if u.port == 0 then 3306 else u.port, tls: 0, roots: wire_option(u, "roots"), alpn: ""}, tls: if sock then 0 else c.tls, sock: if sock then 1 else 0, user: u.user, password: u.password, name: name}
+fn mq_bad(err) = {ok: 0, err: err, to: {host: "", port: 0, tls: 0, roots: "", alpn: ""}, tls: 0, sock: 0, user: "", password: "", name: ""}
+## what is not known is refused: a misspelt tls must not pass in silence
+fn mq_options(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.name == "tls" or h.name == "roots" or h.name == "db" then mq_options(t) else h.name
+
+## --- the handle ---
+## db = {c, ms, w, st}; st: 0 the number of the next packet, 8 lent by the pool, 16 the status of the server, 24 its number for this connection,
+## 32 depth of transactions, 40 what ended the one of the body (0 nothing, 1 a statement, 2 a deadlock or a wait), 48 results end with OK (1) or
+## EOF (0), 56 statements kept, 64 length of the version, 72 the number and 80 the SQLSTATE of the last error, 128 the version; from 1024 the statements: SHA-256 (16 bytes), number, places
+fn mq_g(db, o) = buf_get_u64le(db.st, o)
+fn mq_s(db, o, v) = let z = buf_set_u64le(db.st, o, v) in 0
+fn mq_kept() = 256
+fn mq_handle(c, ms) = {c: c, ms: if ms < 1 then 1 else ms, w: wi_new(ms), st: buf_new(1024 + 32 * mq_kept())}
+fn mysql_open(address, ms) =
+    let c = mq_conf(address) in
+    let db = mq_handle(c, ms) in
+    if c.ok != 1 then let z = wi_note(db.w, c.err) in {ok: 0, db: db, err: c.err} else mysql_reopen(db)
+fn mysql_reopen(db) =
+    let c = db.c in
+    let z = mysql_close(db) in
+    if c.ok != 1 then
+        {ok: 0, db: db, err: c.err}
+    else
+        let o = wire_again(db.w, c.to, db.ms) in
+        let a = mq_s(db, 0, 0) + mq_s(db, 16, 0) + mq_s(db, 32, 0) + mq_s(db, 40, 0) + mq_s(db, 56, 0) in
+        if o.ok != 1 then
+            {ok: 0, db: db, err: o.err}
+        else
+            let e = mq_login(db) in
+            if e == "" then {ok: 1, db: db, err: ""} else let q = wire_fail(db.w, e) in {ok: 0, db: db, err: e}
+## the server is told, or it counts an aborted connection
+fn mysql_close(db) =
+    if mq_live(db) then
+        let s = mq_s(db, 0, 0) + mq_send(db, chr(1)) in
+        wire_close(db.w)
+    else
+        wire_close(db.w)
+fn mq_live(db) = wi_g(db.w, 0) == 1 and wi_g(db.w, 24) == os_getpid()
+fn mysql_version(db) = buf_to_str(db.st, 128, mq_g(db, 64))
+fn mysql_status(db) = if not mq_live(db) then "closed" else if mq_g(db, 40) != 0 then "over" else if bit_and(mq_g(db, 16), 1) == 1 then "transaction" else "idle"
+fn mysql_ident(name) = "`" + str_replace(name, "`", "``") + "`"
+
+## --- packets: three bytes of length, one that counts ---
+fn mq_send(db, p) = wire_send(db.w, str_join(mq_cut(db, p, 0, Nil), ""))
+fn mq_cut(db, p, i, acc) =
+    let n = (if count(p) - i > 16777215 then 16777215 else count(p) - i) in
+    let q = mq_g(db, 0) in
+    let z = mq_s(db, 0, (q + 1) % 256) in
+    let a = Cons((if i == 0 and n == count(p) then p else slice(p, i, i + n)), Cons(mq_w24(n) + chr(q), acc)) in
+    if n == 16777215 then mq_cut(db, p, i + n, a) else mq_rev(a, Nil)
+fn mq_command(db, p) = let z = mq_s(db, 0, 0) in mq_send(db, p)
+fn mq_stop(db, why) = let z = wire_fail(db.w, why) in {ok: 0, s: ""}
+## the next packet, whole: {ok, s}
+fn mq_read(db) = mq_readgo(db, Nil, 0)
+fn mq_readgo(db, acc, total) =
+    let h = wire_read(db.w, 4) in
+    if h.ok != 1 then
+        h
+    else
+        let n = mq_l24(h.s, 0) in
+        let q = mq_g(db, 0) in
+        if ord_at(h.s, 3) != q then mq_stop(db, "the packets of the server are out of order")
+        else if total + n > 1073741824 then mq_stop(db, "the server sent an answer over 1 GB in one value")
+        else
+            let z = mq_s(db, 0, (q + 1) % 256) in
+            let b = wire_read(db.w, n) in
+            if b.ok != 1 then b
+            else if n == 16777215 then mq_readgo(db, Cons(b.s, acc), total + n)
+            else if acc == Nil then b
+            else {ok: 1, s: str_join(mq_rev(Cons(b.s, acc), Nil), "")}
+
+## --- login ---
+fn mq_sha1(s) = hash_raw("sha1", s)
+fn mq_xor(a, b) = let n = count(a) in let o = buf_new(n + 1) in mq_xorgo(a, b, o, 0, n)
+fn mq_xorgo(a, b, o, i, n) = if i >= n then buf_to_str(o, 0, n) else let z = buf_set(o, i, bit_xor(ord_at(a, i), ord_at(b, i % count(b)))) in mq_xorgo(a, b, o, i + 1, n)
+fn mq_native(pw, nonce) = if pw == "" then "" else let h = mq_sha1(pw) in mq_xor(h, mq_sha1(nonce + mq_sha1(h)))
+fn mq_caching(pw, nonce) = if pw == "" then "" else let h = lcs_sha256(pw) in mq_xor(h, lcs_sha256(lcs_sha256(h) + nonce))
+## RSAES-OAEP with SHA-1 (RFC 8017, 7.1.1), what MySQL takes a password with: "" when the key is not one or the text does not fit
+fn mq_mgf1(seed, len) = mq_mgfgo(seed, len, 0, "")
+fn mq_mgfgo(seed, len, c, acc) = if count(acc) >= len then slice(acc, 0, len) else mq_mgfgo(seed, len, c + 1, acc + mq_sha1(seed + wi_w32(c)))
+fn mq_oaep(n, e, seed, m) =
+    let k = count(pki_strip0(n)) in
+    if k < 128 or k > 1024 or count(seed) != 20 or count(m) > k - 42 then
+        ""
+    else
+        let d = mq_sha1("") + pki_zeros(k - count(m) - 42) + chr(1) + m in
+        let x = mq_xor(d, mq_mgf1(seed, k - 21)) in
+        rsa_em(n, e, chr(0) + mq_xor(seed, mq_mgf1(x, 20)) + x)
+fn mq_rsa(pem, pw, nonce) =
+    let a = str_between(pem, "-----BEGIN PUBLIC KEY-----", "-----END PUBLIC KEY-----") in
+    let der = pki_b64(a) in
+    let q = (if count(der) < 100 then {tag: 0, start: 0, end: 0} else der_at(der, 0)) in
+    if q.tag != 48 then
+        ""
+    else
+        let k = x509_key(der, q) in
+        if k.kind != "rsa" then "" else mq_oaep(k.n, k.e, tl_rand(20), mq_xor(pw + chr(0), nonce))
+## what goes with the name of the way to log in: {ok, s}
+fn mq_token(db, way, nonce) =
+    let pw = db.c.password in
+    if way == "mysql_native_password" then {ok: 1, s: mq_native(pw, nonce)}
+    else if way == "caching_sha2_password" then {ok: 1, s: mq_caching(pw, nonce)}
+    else if way == "sha256_password" then {ok: 1, s: if pw == "" then chr(0) else if mq_private(db) then pw + chr(0) else chr(1)}
+    else if way == "mysql_clear_password" and mq_private(db) then {ok: 1, s: pw + chr(0)}
+    else {ok: 0, s: ""}
+fn mq_private(db) = db.c.sock == 1 or wi_g(db.w, 16) == 1
+fn mq_noway(way) = "the server asks for a way to log in this client does not have: " + slice(way, 0, 60)
+## LONG_PASSWORD FOUND_ROWS LONG_FLAG PROTOCOL_41 TRANSACTIONS SECURE_CONNECTION MULTI_STATEMENTS MULTI_RESULTS PS_MULTI_RESULTS PLUGIN_AUTH
+## PLUGIN_AUTH_LENENC; not LOCAL_FILES
+fn mq_wants() = 1 + 2 + 4 + 512 + 8192 + 32768 + 65536 + 131072 + 262144 + 524288 + 2097152
+fn mq_login(db) =
+    let g = mq_read(db) in
+    if g.ok != 1 then
+        wire_why(db.w)
+    else if wi_o(g.s, 0) == 255 then
+        (mq_errof(g.s)).err
+    else if wi_o(g.s, 0) != 10 then
+        "the server does not speak the protocol of MySQL"
+    else
+        let v = mq_zstr(g.s, 1) in
+        let i = v.i in
+        let caps = mq_l16(g.s, i + 13) + mq_l16(g.s, i + 18) * 65536 in
+        let more = wi_o(g.s, i + 20) - 8 in
+        let n2 = (if more < 13 then 13 else more) in
+        let nonce = slice(g.s, i + 4, i + 12) + slice(g.s, i + 31, i + 31 + n2 - 1) in
+        let way = (mq_zstr(g.s, i + 31 + n2)).v in
+        if count(g.s) < i + 31 + n2 or count(nonce) != 20 or bit_and(caps, 512 + 32768 + 524288) != 512 + 32768 + 524288 then
+            "the server is too old for this client"
+        else
+            let text = slice(v.v, 0, 800) in
+            let a = (if text == "" then 0 else let c = buf_copy(db.st, 128, text, 0, count(text)) in 0) + mq_s(db, 64, count(text)) + mq_s(db, 24, mq_l32(g.s, i)) in
+            let eof = bit_and(caps, 16777216) in
+            let b = mq_s(db, 48, if eof != 0 then 1 else 0) in
+            let mine = bit_and(mq_wants(), bit_or(caps, 1 + 2 + 4)) + eof + (if db.c.name == "" then 0 else 8) in
+            if db.c.tls == 1 and bit_and(caps, 2048) == 0 then "the server does not offer TLS" else mq_hello(db, mine + (if db.c.tls == 1 then 2048 else 0), nonce, way)
+fn mq_hello(db, caps, nonce, way) =
+    let head = mq_w32(caps) + mq_w32(1073741824) + chr(45) + pki_zeros(23) in
+    let t = (if db.c.tls == 1 then (if mq_send(db, head) != 1 then {ok: 0, err: wire_why(db.w)} else wire_tls(db.w, db.c.to.host, db.c.to.roots, "")) else {ok: 1, err: ""}) in
+    if t.ok != 1 then
+        t.err
+    else
+        ## a way of the server this client does not have: it is offered the usual one, and may ask for another
+        let k0 = mq_token(db, way, nonce) in
+        let w = (if k0.ok == 1 then way else "caching_sha2_password") in
+        let k = (if k0.ok == 1 then k0 else mq_token(db, w, nonce)) in
+        let m = head + db.c.user + chr(0) + (if bit_and(caps, 2097152) != 0 then mq_wstr(k.s) else chr(count(k.s)) + k.s) + (if db.c.name == "" then "" else db.c.name + chr(0)) + w + chr(0) in
+        if mq_send(db, m) != 1 then wire_why(db.w) else mq_auth(db, w, nonce, 0)
+## turns: a server that never ends this is wrong
+fn mq_auth(db, way, nonce, turns) =
+    let p = mq_read(db) in
+    let k = wi_o(p.s, 0) in
+    if p.ok != 1 then
+        wire_why(db.w)
+    else if p.s == "" or turns > 8 then
+        "the server sent something that is not of its protocol"
+    else if k == 0 then
+        let z = mq_okof(db, p.s) in
+        ""
+    else if k == 255 then
+        (mq_errof(p.s)).err
+    else if k == 254 then
+        (let w = mq_zstr(p.s, 1) in
+        let rest = wi_from(p.s, w.i) in
+        let n = (if count(rest) > 0 and ord_at(rest, count(rest) - 1) == 0 then slice(rest, 0, count(rest) - 1) else rest) in
+        let t = mq_token(db, w.v, n) in
+        if count(p.s) == 1 or t.ok != 1 then mq_noway(if count(p.s) == 1 then "the one of before MySQL 4.1" else w.v) else if count(n) != 20 and w.v != "mysql_clear_password" then "the server sent something that is not of its protocol" else if mq_send(db, t.s) != 1 then wire_why(db.w) else mq_auth(db, w.v, n, turns + 1))
+    else if k == 1 and way == "caching_sha2_password" and p.s == chr(1) + chr(3) then
+        mq_auth(db, way, nonce, turns + 1)
+    else if k == 1 and way == "caching_sha2_password" and p.s == chr(1) + chr(4) then
+        (if mq_send(db, if mq_private(db) then db.c.password + chr(0) else chr(2)) != 1 then wire_why(db.w) else mq_auth(db, way, nonce, turns + 1))
+    else if k == 1 and (way == "caching_sha2_password" or way == "sha256_password") and not mq_private(db) then
+        (let c = mq_rsa(wi_from(p.s, 1), db.c.password, nonce) in if c == "" then "the server sent a key the password cannot be encrypted with" else if mq_send(db, c) != 1 then wire_why(db.w) else mq_auth(db, way, nonce, turns + 1))
+    else
+        "the server sent something that is not of its protocol"
+
+## --- what the server answers ---
+fn mq_errof(s) =
+    let n = mq_l16(s, 1) in
+    let st = at(s, 3) == "#" in
+    {err: wi_from(s, if count(s) < 3 then count(s) else if st and count(s) >= 9 then 9 else 3), code: if st then slice(s, 4, 9) else "HY000", num: n}
+## an OK: what it changed, the number it made, and the status of the server, which is kept
+fn mq_okof(db, s) =
+    let a = mq_num(s, 1) in
+    let b = mq_num(s, a.i) in
+    let z = mq_s(db, 16, mq_l16(s, b.i)) in
+    {changed: if a.v < 0 then 0 else a.v, id: if b.v < 0 then 0 else b.v}
+fn mq_w0() = {cols: Nil, set: 0, n: 0, changed: 0, id: 0, err: "", code: "", num: 0}
+fn mq_fault(db, w, acc) = {ok: 0, acc: acc, w: {w with err: wire_why(db.w), code: "08006"}}
+fn mq_wrong(db, w, acc) = let z = wire_fail(db.w, "the server sent something that is not of its protocol") in {ok: 0, acc: acc, w: {w with err: wire_why(db.w), code: "08P01"}}
+## an error inside a transaction: a deadlock ended it, and a wait for a lock may have (innodb_rollback_on_timeout)
+fn mq_refused(db, w, acc, s) =
+    let e = mq_errof(s) in
+    let z = (if mq_g(db, 32) > 0 and (e.num == 1213 or e.num == 1205) then mq_s(db, 40, 2) else 0) in
+    let c = buf_copy(db.st, 80, e.code + "     ", 0, 5) in
+    let n = mq_s(db, 72, e.num) in
+    {ok: 0, acc: acc, w: {w with err: e.err, code: e.code, num: e.num}}
+fn mq_more(db) = bit_and(mq_g(db, 16), 8) != 0
+## every result of one command. `bin` 1 for a prepared statement. The rows of the first result that has columns go to f; those of the
+## others (a procedure may give several) are read and dropped
+fn mq_results(db, bin, cell, f, acc, w) =
+    let p = mq_read(db) in
+    let k = wi_o(p.s, 0) in
+    if p.ok != 1 then mq_fault(db, w, acc)
+    else if k == 251 then let z = wire_fail(db.w, "the server asked for a file of this computer (LOAD DATA LOCAL), which this client never gives") in mq_fault(db, w, acc)
+    else if p.s == "" then mq_wrong(db, w, acc)
+    else if k == 255 then mq_refused(db, w, acc, p.s)
+    else if k == 0 then mq_after(db, bin, cell, f, acc, mq_add(w, mq_okof(db, p.s)))
+    else
+        let n = mq_num(p.s, 0) in
+        if n.v < 1 or n.v > 65535 then
+            mq_wrong(db, w, acc)
+        else
+            let cs = mq_cols(db, n.v, Nil) in
+            let e = (if cs.ok == 1 and mq_g(db, 48) == 0 then (mq_read(db)).ok else cs.ok) in
+            if e != 1 then (if mq_live(db) then mq_wrong(db, w, acc) else mq_fault(db, w, acc))
+            else if w.set == 0 then mq_rows(db, bin, cell, f, acc, cs.cols, {w with cols: cs.cols, set: 1, n: n.v})
+            else mq_rows(db, bin, cell, mq_drop, acc, cs.cols, {w with n: n.v})
+fn mq_after(db, bin, cell, f, acc, w) = if mq_more(db) then mq_results(db, bin, cell, f, acc, w) else {ok: 1, acc: acc, w: w}
+fn mq_add(w, o) = {w with changed: w.changed + o.changed, id: if w.id == 0 then o.id else w.id}
+fn mq_drop(acc, row) = acc
+fn mq_gather(acc, row) = Cons(row, acc)
+fn mq_cols(db, n, acc) =
+    if n == 0 then
+        {ok: 1, cols: mq_rev(acc, Nil)}
+    else
+        let p = mq_read(db) in
+        let c = (if p.ok == 1 then mq_col(p.s) else {ok: 0, name: "", ty: 0, un: 0, cs: 0, dec: 0}) in
+        if c.ok != 1 then {ok: 0, cols: Nil} else mq_cols(db, n - 1, Cons(c, acc))
+## the fifth text is the name the statement gives; ty the type, un 1 without sign, cs the characters (63: bytes), dec the digits after the point
+fn mq_col(s) =
+    let i = mq_skip(s, 0, 4) in
+    let n = (if i < 0 then {v: "", i: 0 - 1} else mq_str(s, i)) in
+    let o = (if n.i < 0 then 0 - 1 else mq_skip(s, n.i, 1)) in
+    if o < 0 or count(s) < o + 13 then
+        {ok: 0, name: "", ty: 0, un: 0, cs: 0, dec: 0}
+    else
+        {ok: 1, name: n.v, ty: ord_at(s, o + 7), un: bit_and(bit_shr(mq_l16(s, o + 8), 5), 1), cs: mq_l16(s, o + 1), dec: ord_at(s, o + 10)}
+fn mq_skip(s, i, n) = if n == 0 or i < 0 then i else mq_skip(s, (mq_str(s, i)).i, n - 1)
+fn mq_rows(db, bin, cell, f, acc, cols, w) =
+    let p = mq_read(db) in
+    let k = wi_o(p.s, 0) in
+    if p.ok != 1 then mq_fault(db, w, acc)
+    else if k == 255 then mq_refused(db, w, acc, p.s)
+    else if k == 254 and count(p.s) < 16777215 and (mq_g(db, 48) == 1 or count(p.s) < 9) then
+        (let o = (if mq_g(db, 48) == 1 then mq_okof(db, p.s) else let z = mq_s(db, 16, mq_l16(p.s, 3)) in {changed: 0, id: 0}) in mq_after(db, bin, cell, f, acc, mq_add(w, o)))
+    else
+        if bin == 0 then
+            mq_rows(db, bin, cell, f, acc, cols, w)
+        else
+            let r = mq_brow(p.s, cols, 1 + (w.n + 9) / 8, 2, cell, Nil) in
+            if r.ok != 1 or k != 0 then mq_wrong(db, w, acc) else mq_rows(db, bin, cell, f, f(acc, r.row), cols, w)
+
+## --- values ---
+fn mq_tname(c) =
+    let t = c.ty in
+    if t == 1 or t == 2 or t == 3 or t == 8 or t == 9 or t == 13 then "int"
+    else if t == 0 or t == 246 then "numeric"
+    else if t == 4 or t == 5 then "float"
+    else if t == 7 or t == 12 then "datetime"
+    else if t == 10 or t == 14 then "date"
+    else if t == 11 then "time"
+    else if t == 16 then "bit"
+    else if t == 245 then "json"
+    else if c.cs == 63 then "bytes"
+    else "text"
+fn mq_sign(v, half) = if v >= half then v - 2 * half else v
+## 64 bits without sign, from two halves
+fn mq_u64(h, l) = if h < 2147483648 then str(h * 4294967296 + l) else mq_udig(h, l, "")
+fn mq_udig(h, l, acc) =
+    if h == 0 and l == 0 then
+        acc
+    else
+        let r = h % 10 * 4294967296 + l in
+        mq_udig(h / 10, r / 10, str(r % 10) + acc)
+fn mq_two(n) = if n < 10 then "0" + str(n) else str(n)
+fn mq_pad(n, w) = let s = str(n) in mq_zeros(w - count(s)) + s
+fn mq_zeros(n) = if n <= 0 then "" else "0" + mq_zeros(n - 1)
+fn mq_micro(s, i, dec) = if dec < 1 or dec > 6 then "" else "." + slice(mq_pad(mq_l32(s, i), 6), 0, dec)
+## a date, with its time when the column has one; what is left out in front is zero
+fn mq_date(s, i, n, c) =
+    let d = (if n >= 4 then mq_pad(mq_l16(s, i), 4) + "-" + mq_two(wi_o(s, i + 2)) + "-" + mq_two(wi_o(s, i + 3)) else "0000-00-00") in
+    let t = (if n >= 7 then mq_two(wi_o(s, i + 4)) + ":" + mq_two(wi_o(s, i + 5)) + ":" + mq_two(wi_o(s, i + 6)) else "00:00:00") in
+    if c.ty == 10 or c.ty == 14 then d else d + " " + t + (if n >= 11 then mq_micro(s, i + 7, c.dec) else mq_micro("", 0, c.dec))
+fn mq_time(s, i, n, c) =
+    let h = (if n >= 8 then mq_l32(s, i + 1) * 24 + wi_o(s, i + 5) else 0) in
+    (if n >= 8 and wi_o(s, i) == 1 then "-" else "") + mq_two(h) + ":" + mq_two(if n >= 8 then wi_o(s, i + 6) else 0) + ":" + mq_two(if n >= 8 then wi_o(s, i + 7) else 0) + (if n >= 12 then mq_micro(s, i + 8, c.dec) else mq_micro("", 0, c.dec))
+## a float as the shortest text that gives the same number again
+fn mq_f64(b) = let t = str(f64_from_bits(b)) in let n = count(t) in if n > 2 and slice(t, n - 2, n) == ".0" then slice(t, 0, n - 2) else t
+fn mq_f32(b) =
+    let e = bit_and(bit_shr(b, 23), 255) in
+    let m = bit_and(b, 8388607) in
+    if e == 0 and m == 0 or e == 255 then
+        (if m != 0 then "nan" else if e == 0 then "0" else if b >= 2147483648 then "-inf" else "inf")
+    else
+        let x = f64(if e == 0 then m else m + 8388608) * f64_pow(f64(2), f64((if e == 0 then 1 else e) - 150)) in
+        let half = f64_pow(f64(2), f64((if e == 0 then 1 else e) - 151)) in
+        (if b >= 2147483648 then "-" else "") + mq_short(x, half, f64_int(f64_floor(f64_log10(x))), 1)
+## with p digits, when that is nearer than half of the step to the next float
+fn mq_short(x, half, e, p) =
+    let k = p - 1 - e in
+    let m = f64_round(if k >= 0 then x * f64_pow(f64(10), f64(k)) else x / f64_pow(f64(10), f64(0 - k))) in
+    let y = (if k >= 0 then m / f64_pow(f64(10), f64(k)) else m * f64_pow(f64(10), f64(0 - k))) in
+    let d = (if y > x then y - x else x - y) in
+    if d < half or p >= 9 then mq_f64(f64_bits(y)) else mq_short(x, half, e, p + 1)
+fn mq_bits(s, i, acc) = if i >= count(s) then acc else mq_bits(s, i + 1, acc * 256 + ord_at(s, i))
+fn mq_bit(s) = if count(s) == 8 then mq_u64(wi_r32(s, 0), wi_r32(s, 4)) else if count(s) < 8 then str(mq_bits(s, 0, 0)) else ""
+## the value at i: {v, i}; i -1 when it does not stay inside the row
+fn mq_val(s, i, c) =
+    let t = c.ty in
+    if t == 1 then mq_fix(s, i, 1, str(if c.un == 1 then wi_o(s, i) else mq_sign(wi_o(s, i), 128)))
+    else if t == 2 or t == 13 then mq_fix(s, i, 2, str(if c.un == 1 then mq_l16(s, i) else mq_sign(mq_l16(s, i), 32768)))
+    else if t == 3 or t == 9 then mq_fix(s, i, 4, str(if c.un == 1 then mq_l32(s, i) else mq_sign(mq_l32(s, i), 2147483648)))
+    else if t == 8 then mq_fix(s, i, 8, if c.un == 1 then mq_u64(mq_l32(s, i + 4), mq_l32(s, i)) else str(mq_l64(s, i)))
+    else if t == 4 then mq_fix(s, i, 4, mq_f32(mq_l32(s, i)))
+    else if t == 5 then mq_fix(s, i, 8, mq_f64(mq_l64(s, i)))
+    else if t == 7 or t == 10 or t == 12 or t == 14 then let n = wi_o(s, i) in mq_fix(s, i + 1, n, mq_date(s, i + 1, n, c))
+    else if t == 11 then let n = wi_o(s, i) in mq_fix(s, i + 1, n, mq_time(s, i + 1, n, c))
+    else let r = mq_str(s, i) in if t == 16 then {v: mq_bit(r.v), i: r.i} else r
+fn mq_fix(s, i, n, v) = if i + n > count(s) then {v: "", i: 0 - 1} else {v: v, i: i + n}
+fn mq_plain(t, v) = v
+fn mq_typed(t, v) = {t: t, v: v}
+## the row of a prepared statement: a bit for each NULL, from the third on, then the values
+fn mq_brow(s, cols, i, k, cell, acc) = match cols
+    Nil        => {ok: if i == count(s) then 1 else 0, row: mq_rev(acc, Nil)}
+    Cons(h, t) => if bit_and(bit_shr(wi_o(s, 1 + k / 8), k % 8), 1) == 1 then
+            mq_brow(s, t, i, k + 1, cell, Cons(cell("null", ""), acc))
+        else
+            let r = mq_val(s, i, h) in
+            if r.i < 0 then {ok: 0, row: Nil} else mq_brow(s, t, r.i, k + 1, cell, Cons(cell(mq_tname(h), r.v), acc))
+
+## --- statements ---
+fn mysql_null() = {k: 6, v: ""}
+fn mysql_text(s) = {k: 253, v: mq_wstr(s)}
+fn mysql_bytes(s) = {k: 252, v: mq_wstr(s)}
+fn mysql_int(n) = {k: 8, v: mq_w64(n)}
+fn mysql_float(x) = {k: 5, v: mq_w64(f64_bits(x))}
+fn mq_args(ps) = match ps
+    Nil        => Nil
+    Cons(h, t) => Cons(mysql_text(h), mq_args(t))
+fn mq_nulls(args, k, b) = match args
+    Nil        => b
+    Cons(h, t) => mq_nulls(t, k + 1, if h.k == 6 then buf_set(b, k / 8, bit_or(buf_get(b, k / 8), bit_shl(1, k % 8))) else b)
+fn mq_types(args) = match args
+    Nil        => ""
+    Cons(h, t) => chr(h.k) + chr(0) + mq_types(t)
+fn mq_vals(args) = match args
+    Nil        => Nil
+    Cons(h, t) => Cons(h.v, mq_vals(t))
+fn mq_off(err, code) = {ok: 0, acc: Nil, w: {mq_w0() with err: err, code: code}}
+## why nothing may be sent now, "" when it may
+fn mq_shut(db, sql) =
+    if not wire_up(db.w) then {err: wire_why(db.w), code: "08003"}
+    else if mq_has0(sql) then {err: "a zero byte in the statement", code: "22021"}
+    else if mq_g(db, 32) > 0 and (mq_g(db, 40) != 0 or bit_and(mq_g(db, 16), 1) == 0) then mq_gone(db)
+    else {err: "", code: ""}
+fn mq_gone(db) =
+    let z = (if mq_g(db, 40) == 0 then mq_s(db, 40, 1) else 0) in
+    {err: if mq_g(db, 40) == 2 then "the server undid the transaction: nothing more runs in it" else "a statement ended the transaction (CREATE, ALTER, DROP and the like do): nothing more runs in it", code: "25000"}
+fn mysql_exec(db, sql) =
+    let c = mq_shut(db, sql) in
+    let o = (if c.err != "" then mq_off(c.err, c.code) else mq_simple(db, sql)) in
+    {ok: o.ok, changed: o.w.changed, id: o.w.id, err: o.w.err, code: o.w.code, num: o.w.num}
+fn mq_simple(db, sql) = if mq_command(db, chr(3) + sql) != 1 then mq_fault(db, mq_w0(), Nil) else mq_results(db, 0, mq_plain, mq_drop, Nil, mq_w0())
+## the statements the server keeps. st 1024 + 32 * k: 16 bytes of the SHA-256 of the text, the number of the statement, its places
+fn mq_find(db, h, k, n) = if k >= n then 0 - 1 else if buf_to_str(db.st, 1024 + 32 * k, 16) == h then k else mq_find(db, h, k + 1, n)
+fn mq_keep(db, h, r) =
+    let n = mq_g(db, 56) in
+    let o = 1024 + 32 * (n % mq_kept()) in
+    let z = (if n >= mq_kept() then mq_command(db, chr(25) + mq_w32(mq_g(db, o + 16))) else 1) in
+    let a = buf_copy(db.st, o, h, 0, 16) in
+    mq_s(db, o + 16, r.n) + mq_s(db, o + 24, r.places) + mq_s(db, 56, n + 1)
+fn mq_min(a, b) = if a < b then a else b
+## {err, code, num, n, places}: the text goes to the server, which says how many values it needs
+fn mq_prepare(db, sql) =
+    if mq_command(db, chr(22) + sql) != 1 then mq_noprep(wire_why(db.w), "08006", 0)
+    else
+        let p = mq_read(db) in
+        if p.ok != 1 then mq_noprep(wire_why(db.w), "08006", 0)
+        else if wi_o(p.s, 0) == 255 then let e = mq_refused(db, mq_w0(), Nil, p.s) in mq_noprep(e.w.err, e.w.code, e.w.num)
+        else if wi_o(p.s, 0) != 0 or count(p.s) < 12 then let e = mq_wrong(db, mq_w0(), Nil) in mq_noprep(e.w.err, e.w.code, 0)
+        else
+            let cols = mq_l16(p.s, 5) in
+            let ps = mq_l16(p.s, 7) in
+            let each = (if mq_g(db, 48) == 1 then 0 else 1) in
+            if mq_pass(db, (if ps > 0 then ps + each else 0) + (if cols > 0 then cols + each else 0)) != 1 then mq_noprep(wire_why(db.w), "08006", 0) else {err: "", code: "", num: 0, n: mq_l32(p.s, 1), places: ps}
+fn mq_noprep(err, code, num) = {err: err, code: code, num: num, n: 0, places: 0}
+fn mq_pass(db, n) = if n == 0 then 1 else if (mq_read(db)).ok != 1 then 0 else mq_pass(db, n - 1)
+fn mq_run(db, r, args, cell, f, acc) =
+    let n = mq_len(args, 0) in
+    if n != r.places then
+        {ok: 0, acc: acc, w: {mq_w0() with err: "the statement has " + str(r.places) + " places and " + str(n) + " values came", code: "07001"}}
+    else
+        let body = (if n == 0 then "" else buf_to_str(mq_nulls(args, 0, buf_new((n + 7) / 8)), 0, (n + 7) / 8) + chr(1) + mq_types(args) + str_join(mq_vals(args), "")) in
+        if mq_command(db, chr(23) + mq_w32(r.n) + chr(0) + mq_w32(1) + body) != 1 then mq_fault(db, mq_w0(), acc) else mq_results(db, 1, cell, f, acc, mq_w0())
+## keep 1: the server keeps the statement; 0: it is dropped, which has no answer
+fn mq_fold(db, sql, args, keep, cell, f, acc) =
+    let c = mq_shut(db, sql) in
+    if c.err != "" then
+        {ok: 0, acc: acc, w: {mq_w0() with err: c.err, code: c.code}}
+    else
+        let h = (if keep == 1 then slice(lcs_sha256(sql), 0, 16) else "") in
+        let k = (if keep == 1 then mq_find(db, h, 0, mq_min(mq_g(db, 56), mq_kept())) else 0 - 1) in
+        let r = (if k >= 0 then {err: "", code: "", num: 0, n: mq_g(db, 1040 + 32 * k), places: mq_g(db, 1048 + 32 * k)} else mq_prepare(db, sql)) in
+        if r.err != "" then
+            {ok: 0, acc: acc, w: {mq_w0() with err: r.err, code: r.code, num: r.num}}
+        else
+            let z = (if keep == 1 and k < 0 then mq_keep(db, h, r) else 0) in
+            let o = mq_run(db, r, args, cell, f, acc) in
+            let d = (if keep == 0 and mq_live(db) then mq_command(db, chr(25) + mq_w32(r.n)) else 1) in
+            o
+fn mq_names(cs) = match cs
+    Nil        => Nil
+    Cons(h, t) => Cons(h.name, mq_names(t))
+fn mq_answer(o) = {ok: o.ok, cols: mq_names(o.w.cols), rows: if o.ok == 1 then mq_rev(o.acc, Nil) else Nil, changed: o.w.changed, id: o.w.id, err: o.w.err, code: o.w.code, num: o.w.num}
+fn mysql_query(db, sql, params) = mq_answer(mq_fold(db, sql, mq_args(params), 0, mq_plain, mq_gather, Nil))
+fn mysql_query_typed(db, sql, params) = mq_answer(mq_fold(db, sql, mq_args(params), 0, mq_typed, mq_gather, Nil))
+fn mysql_query_args(db, sql, args) = mq_answer(mq_fold(db, sql, args, 0, mq_typed, mq_gather, Nil))
+fn mysql_prepared(db, sql, args) = mq_answer(mq_fold(db, sql, args, 1, mq_typed, mq_gather, Nil))
+fn mysql_each(db, sql, args, acc, f) =
+    let o = mq_fold(db, sql, args, 0, mq_typed, f, acc) in
+    {ok: o.ok, acc: o.acc, changed: o.w.changed, err: o.w.err, code: o.w.code, num: o.w.num}
+fn mysql_many(db, sql, rows) =
+    let t = mysql_tx(db, fn(d) => mq_manygo(d, sql, rows, 0)) in
+    {ok: t.ok, changed: if t.ok == 1 then t.out.changed else 0, err: t.err, code: t.code, num: t.num}
+fn mq_manygo(db, sql, rows, n) = match rows
+    Nil        => {ok: 1, err: "", changed: n}
+    Cons(h, t) => let o = mq_fold(db, sql, h, 1, mq_plain, mq_drop, Nil) in if o.ok != 1 then {ok: 0, err: o.w.err, changed: 0} else mq_manygo(db, sql, t, n + o.w.changed)
+
+## --- transactions ---
+fn mysql_tx(db, body) = mq_tx(db, "", 1, body)
+fn mysql_tx_level(db, level, tries, body) =
+    if level != "read committed" and level != "repeatable read" and level != "serializable" then
+        mq_txfail("unknown isolation level '" + level + "'", "22023", 0)
+    else
+        mq_tx(db, level, if tries < 1 then 1 else tries, body)
+fn mq_txfail(err, code, num) = {ok: 0, out: {ok: 0, err: err, out: {ok: 0, err: err}}, err: err, code: code, num: num}
+fn mq_tx(db, level, tries, body) =
+    let depth = mq_g(db, 32) in
+    let inside = depth > 0 or mysql_status(db) == "transaction" in
+    let mark = "lume_" + str(depth + 1) in
+    let b = mysql_exec(db, if inside then "savepoint " + mark else (if level == "" then "" else "set transaction isolation level " + level + "; ") + "start transaction") in
+    if b.ok != 1 then
+        mq_txfail(b.err, b.code, b.num)
+    else
+        let d1 = mq_s(db, 32, depth + 1) + mq_s(db, 72, 0) in
+        let out = body(db) in
+        let shut = mq_shut(db, "") in
+        let good = out.ok == 1 and shut.err == "" in
+        let last = mq_g(db, 72) in
+        let state = (if last == 0 then "" else buf_to_str(db.st, 80, 5)) in
+        let e = mq_txend(db, good, inside, mark, shut) in
+        let over = mq_g(db, 40) in
+        let d2 = mq_s(db, 32, depth) + (if depth == 0 then mq_s(db, 40, 0) else 0) in
+        if good and e.ok == 1 then
+            {ok: 1, out: out, err: "", code: "", num: 0}
+        else
+            let why = (if good then {err: e.err, code: e.code, num: e.num} else if shut.err != "" then {err: shut.err, code: if over == 2 then "40001" else shut.code, num: if over == 2 then 1213 else 0} else {err: if out.err == "" then "the body gave the transaction up" else out.err, code: state, num: last}) in
+            if depth == 0 and not inside and tries > 1 and mq_live(db) and over == 2 then mq_tx(db, level, tries - 1, body) else {ok: 0, out: out, err: why.err, code: why.code, num: why.num}
+## commit, or undo: also when the server says that there is nothing left, for after a wait that ended there may be
+fn mq_txend(db, good, inside, mark, shut) =
+    if not mq_live(db) then {ok: 0, acc: Nil, err: wire_why(db.w), code: "08006", num: 0}
+    else if inside and shut.err != "" then {ok: 0, acc: Nil, err: shut.err, code: shut.code, num: 0}
+    else
+        let o = mq_simple(db, if good then (if inside then "release savepoint " + mark else "commit") else if inside then "rollback to savepoint " + mark + "; release savepoint " + mark else "rollback") in
+        {ok: o.ok, acc: Nil, err: o.w.err, code: o.w.code, num: o.w.num}
+
+## --- a statement that takes too long ---
+fn mysql_cancel(db) =
+    let n = mq_g(db, 24) in
+    if n == 0 or db.c.ok != 1 then
+        0
+    else
+        let o = mysql_reopen(mq_handle(db.c, db.ms)) in
+        let r = (if o.ok == 1 then (mysql_exec(o.db, "kill query " + str(n))).ok else 0) in
+        let z = mysql_close(o.db) in
+        r
+
+## --- pool ---
+fn mq_handles(c, ms, n) = if n <= 0 then Nil else Cons(mq_handle(c, ms), mq_handles(c, ms, n - 1))
+fn mysql_pool(address, size, ms) = let c = mq_conf(address) in {ok: c.ok, dbs: mq_handles(c, ms, if size < 1 then 1 else size), err: c.err}
+fn mq_free(dbs, open) = match dbs
+    Nil        => Nil
+    Cons(h, t) => if mq_g(h, 8) == 0 and (open == 0 or mq_live(h)) then [h] else mq_free(t, open)
+fn mq_first(a, b) = match a
+    Nil        => b
+    Cons(h, t) => a
+fn mysql_with(pool, f) = match mq_first(mq_free(pool.dbs, 1), mq_free(pool.dbs, 0))
+    Nil        => f(mq_none("every connection of the pool is in use"))
+    Cons(h, t) => mq_with(h, f)
+fn mq_none(err) = let db = mq_handle(mq_bad(err), 1) in let z = wi_note(db.w, err) in db
+## an idle connection has nothing to read: what is there is the server saying that it ends it
+fn mq_with(db, f) =
+    let a = (if mq_live(db) and wire_ready(db.w, 0) == 0 then 1 else (mysql_reopen(db)).ok) in
+    let b = mq_s(db, 8, 1) in
+    let out = f(db) in
+    let c = mq_s(db, 32, 0) + mq_s(db, 40, 0) in
+    let d = (if mysql_status(db) == "transaction" then (mysql_exec(db, "rollback")).ok else 1) in
+    let e = mq_s(db, 8, 0) in
+    out
+fn mq_closeall(dbs, n) = match dbs
+    Nil        => n
+    Cons(h, t) => mq_closeall(t, n + mysql_close(h))
+fn mysql_pool_close(pool) = mq_closeall(pool.dbs, 0)
+
+## --- tests (against real servers: mysql_ok.src) ---
+fn mq_t_c(s) = let c = mq_conf(s) in if c.ok != 1 then "refused: " + c.err else c.user + "|" + c.password + "|" + c.to.host + "|" + str(c.to.port) + "|" + c.name + "|" + str(c.tls)
+fn test_mysql_addresses() =
+    mq_t_c("mysqls://ana:a%40b@db.example:6000/shop") == "ana|a@b|db.example|6000|shop|1" and mq_t_c("mysql://ana@localhost/shop") == "ana||localhost|3306|shop|0" and mq_t_c("mysql://root@/run/mysqld/mysqld.sock?db=shop") == "root||/run/mysqld/mysqld.sock|3306|shop|0" and mq_t_c("mysql://u:p@h/d?tls=off") == "u|p|h|3306|d|0" and
+    wi_starts(mq_t_c("mysql://u:p@h/d"), "refused: h is another computer") and wi_starts(mq_t_c("mysql://u:p@h/d?ssl=off"), "refused: unknown option 'ssl'") and wi_starts(mq_t_c("mysql://localhost/d"), "refused: the address has no user") and wi_starts(mq_t_c("postgres://u@h/d"), "refused")
+fn test_mysql_numbers() =
+    (mq_num(chr(252) + chr(44) + chr(1), 0)).v == 300 and (mq_num(mq_wnum(70000), 0)).v == 70000 and (mq_num(mq_wnum(20000000), 0)).v == 20000000 and (mq_num(chr(252) + chr(1), 0)).v == 0 - 2 and (mq_str(chr(5) + "abc", 0)).i == 0 - 1 and
+    mq_u64(4294967295, 4294967295) == "18446744073709551615" and mq_u64(2147483648, 0) == "9223372036854775808" and mq_l64(mq_w64(0 - 5), 0) == 0 - 5
+fn test_mysql_floats() = mq_f32(1066192077) == "1.1" and mq_f32(1078530011) == "3.1415927" and mq_f32(3212836864) == "-1" and mq_f32(1266679808) == "16777216" and mq_f32(0) == "0" and mq_f64(f64_bits(f64("0.1"))) == "0.1" and mq_f64(f64_bits(f64("3"))) == "3"
+## the two ways to send a password, against values worked out with another program
+fn test_mysql_passwords() = let nonce = "12345678901234567890" in lcs_hex(mq_native("secret", nonce)) == "0f8b9033e0897c0a8338ebe3dea9010dda47ab56" and lcs_hex(mq_caching("secret", nonce)) == "51ecd6dedbd34d5445c0a190d4f51acf0d23b94db66c91f3f789faa9193751cd" and mq_native("", nonce) == "" and mq_caching("", nonce) == ""

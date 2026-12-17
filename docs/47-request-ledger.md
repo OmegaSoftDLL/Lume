@@ -67,7 +67,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 33 | `bn_modexp` over buffers | open |
+| 33 | `bn_modexp` over buffers | done 2026-12-17: the product of Montgomery is a runtime routine (`crypto_mont_mul`, constant time), `bn_mod` and P-384 work on buffers, P-256 of certificates goes to `crypto_p256_verify`. On the Acer: an RSA-2048 signature checked in 160 ms, now under 10; P-384 112 ms, now 16; a TLS connection to a P-256 certificate 709 ms, now 26 (with the profiler on) |
 | 34 | P-256 field multiplication allocates per limb | open |
 | 35 | Hot builtins at 1.5x of the assembly | open |
 | 36 | Collection floor and its limit by the environment | done: `LUME_GC_HEADROOM` |
@@ -233,7 +233,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | N | Item | Status |
 |---|---|---|
 | 138 | PostgreSQL protocol in Lume over TLS: parameters, pool, transactions, LISTEN / NOTIFY | done: `use std/pgsql` (docs/49); `pgsql_ok.src` against PostgreSQL 17 with five ways in (unix socket, trust, MD5, SCRAM, SCRAM tied to TLS) and nine connections that must be refused |
-| 139 | MySQL, embedded SQLite, Redis | part, 2026-12-17: `use std/redis` ([docs/56](56-redis-nats-rabbitmq-kafka.md)), `redis_ok.src` 15 against Redis 8.0.5 on Linux. Left: MySQL (mysql-server is installed on the Acer for it), the place of SQLite in the library |
+| 139 | MySQL, embedded SQLite, Redis | part, 2026-12-17: `use std/redis` ([docs/56](56-redis-nats-rabbitmq-kafka.md)) and `use std/mysql` ([docs/49](49-databases.md)): `mysql_ok.src` 19 tests against MySQL 8.4.13 on Linux. Found with it and fixed: AES-GCM of TLS ran at 0.6 MB/s, now about 15 MB/s, in constant time (`crypto_aes_ctr`, `crypto_ghash`). Left: the place of SQLite in the library; MariaDB and a real server from Windows and macOS |
 | 140 | Queries checked against the schema | done for PostgreSQL: `lume db queries` (`pgschema_queries`, docs/49): the server itself understands each statement written in the sources, with the migrations not applied yet; a text put together while the program runs is listed as not checked |
 | 141 | `lume db migrate` with a way back | done for PostgreSQL: `lume db new`, `up`, `down`, `status`, `check` (`std/pgschema`, docs/49); `check` applies, undoes and applies each file again and compares the schema; `pgschema_ok.src`, `scripts/db_selftest.src` |
 | 142 | `persist table` documented with an example, and how it lives beside PostgreSQL | done: `use std/persist` (the snapshots of `table.src` wrote the whole table at every commit), docs/49, `examples/data/offline_orders.lume`; `persist_ok.src` cuts a record at every byte, damages every byte, kills the writer 25 times, and runs four writers together, on the three systems |

@@ -35,7 +35,40 @@ libpq. A server with a certificate of a private authority (Amazon RDS, a company
 Tests: `compiler/stage1/pgsql_ok.src`, with the servers named by LUME_TEST_PGSQL and, for connections that must be
 refused, LUME_TEST_PGSQL_REFUSED.
 
+## MySQL: `use std/mysql`
+
+The protocol of MySQL in Lume, with no libmysqlclient, for MySQL, MariaDB and Percona Server. The calls are those of `pgsql`, with `?` for a
+value.
+
+```lume
+use std/mysql
+
+fn pay(db) =
+    let a = mysql_query(db, "update accounts set cents = cents - ? where id = ?", ["500", "1"]) in
+    let b = mysql_query(db, "update accounts set cents = cents + ? where id = ?", ["500", "2"]) in
+    {ok: if a.changed == 1 and b.changed == 1 then 1 else 0, err: a.err + b.err}
+fn main_() =
+    let o = mysql_open("mysql://root@localhost/shop", 10000) in
+    if o.ok != 1 then o.err
+    else let t = mysql_tx(o.db, pay) in if t.ok == 1 then "paid" else t.err
+print main_()
+```
+
+- The address is `mysql://user:password@host:3306/shop`, `mysqls://` with TLS 1.3, or `mysql://user@/run/mysqld/mysqld.sock?db=shop`. Another
+  computer needs TLS; `?tls=off` gives it up on purpose, `?roots=FILE` names a private authority.
+- The text of a statement and its values travel apart. `mysql_query` gives strings (NULL is `""`), `mysql_query_typed` cells `{t, v}`,
+  `mysql_query_args` takes typed values (`LIMIT ?` wants `mysql_int`). `mysql_each` reads an answer larger than memory row by row.
+- An UPDATE counts the rows it found, also those that had the value already.
+- CREATE, ALTER, DROP and the like end a transaction in MySQL, and so does a deadlock. What the body of `mysql_tx` does after that is refused,
+  and the answer says why. `mysql_tx_level(db, level, tries, body)` runs it again after a deadlock or a wait for a lock that ended.
+- `mysql_many` sends a statement for each row, in one transaction. For many rows, one INSERT with many `(?, ?)` is faster.
+- The server cannot ask this client for a file (LOAD DATA LOCAL is refused), and gets the password whole only under TLS or a unix socket.
+
+Run on 2026-12-17 with MySQL 8.4.13 on Linux: `mysql_ok.src`, 19 tests (every type, the three ways to log in, TLS 1.3, a deadlock between two
+programs, a statement cut short, 19 MB in one value). **Not run:** MariaDB and Percona, a real server from Windows or macOS.
+
 ## Migrations: `lume db`
+
 
 ```
 export DATABASE_URL=postgres://user:password@host/name

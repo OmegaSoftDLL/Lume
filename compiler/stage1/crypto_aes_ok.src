@@ -27,3 +27,24 @@ fn test_aes_refuses_wrong_sizes() = lcs_aes128_ecb_encrypt(lcs_zeros(15), lcs_ze
 ## every length from 0 to 40 bytes survives seal + open (partial last blocks of the counter mode)
 fn rt_len(k, iv, n) = if n > 40 then true else let p = slice("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH", 0, n) in let r = lcs_aes128_gcm_open(k, iv, "a", lcs_aes128_gcm_seal(k, iv, "a", p)) in if r.ok == 1 and r.plain == p then rt_len(k, iv, n + 1) else false
 fn test_gcm_all_short_lengths() = rt_len(h("000102030405060708090a0b0c0d0e0f"), h("000000000000000000000001"), 0)
+
+## --- the runtime's against the definition, bit by bit, for many keys and lengths ---
+## GHASH (SP 800-38D 6.4): X * H in GF(2^128), bit 0 = the most significant bit, R = 11100001 || 0^120; four 32-bit words
+fn ar_gbit(x0, x1, x2, x3, i) = let w = if i < 32 then x0 else if i < 64 then x1 else if i < 96 then x2 else x3 in bit_and(bit_shr(w, 31 - i % 32), 1)
+fn ar_gmul(x0, x1, x2, x3, v0, v1, v2, v3, z0, z1, z2, z3, i) = if i >= 128 then [z0, z1, z2, z3] else let on = ar_gbit(x0, x1, x2, x3, i) in let y0 = if on == 1 then bit_xor(z0, v0) else z0 in let y1 = if on == 1 then bit_xor(z1, v1) else z1 in let y2 = if on == 1 then bit_xor(z2, v2) else z2 in let y3 = if on == 1 then bit_xor(z3, v3) else z3 in let lsb = bit_and(v3, 1) in let n3 = bit_or(bit_shr(v3, 1), bit_shl(bit_and(v2, 1), 31)) in let n2 = bit_or(bit_shr(v2, 1), bit_shl(bit_and(v1, 1), 31)) in let n1 = bit_or(bit_shr(v1, 1), bit_shl(bit_and(v0, 1), 31)) in let n0 = if lsb == 1 then bit_xor(bit_shr(v0, 1), 3774873600) else bit_shr(v0, 1) in ar_gmul(x0, x1, x2, x3, n0, n1, n2, n3, y0, y1, y2, y3, i + 1)
+fn ar_g4(ws, i) = match ws
+    Nil        => 0
+    Cons(h, t) => if i == 0 then h else ar_g4(t, i - 1)
+## Y over the 16-byte blocks of s (its length a multiple of 16), starting from y0..y3
+fn ar_ghash_go(h, s, i, n, y0, y1, y2, y3) = if i >= n then lcs_be32s(y0) + lcs_be32s(y1) + lcs_be32s(y2) + lcs_be32s(y3) else let z = ar_gmul(bit_xor(y0, lcs_be32(s, i)), bit_xor(y1, lcs_be32(s, i + 4)), bit_xor(y2, lcs_be32(s, i + 8)), bit_xor(y3, lcs_be32(s, i + 12)), lcs_be32(h, 0), lcs_be32(h, 4), lcs_be32(h, 8), lcs_be32(h, 12), 0, 0, 0, 0, 0) in ar_ghash_go(h, s, i + 16, n, ar_g4(z, 0), ar_g4(z, 1), ar_g4(z, 2), ar_g4(z, 3))
+fn ar_ghash(h, aad, ct) = let s = aad + lcs_pad16(count(aad)) + ct + lcs_pad16(count(ct)) + lcs_be64s(8 * count(aad)) + lcs_be64s(8 * count(ct)) in ar_ghash_go(h, s, 0, count(s), 0, 0, 0, 0)
+## GCTR (SP 800-38D 6.5) from the counter block nonce || ctr (32-bit big-endian counter), into the buffer
+fn ar_gctr_go(ks, nonce, ctr, data, pos, n, out) = if pos >= n then out else let k = lcs_aes_blk(ks, nonce + lcs_be32s(ctr), 0) in ar_gctr_go(ks, nonce, bit_and(ctr + 1, 4294967295), data, pos + 16, n, ar_gx(out, data, k, pos, 0, n))
+fn ar_gx(out, data, k, pos, j, n) = if j >= 16 or pos + j >= n then out else ar_gx(buf_set(out, pos + j, bit_xor(ord_at(data, pos + j), ord_at(k, j))), data, k, pos, j + 1, n)
+fn ar_gctr(ks, nonce, ctr, data) = let n = count(data) in if n == 0 then "" else buf_to_str(ar_gctr_go(ks, nonce, ctr, data, 0, n, buf_new(n)), 0, n)
+fn ar_bytes(i, n, x, acc) = if i >= n then acc else let y = (x * 1103515245 + 12345) % 2147483648 in ar_bytes(i + 1, n, y, acc + chr(y / 65536 % 256))
+fn ar_one(n) = let k = ar_bytes(0, if n % 2 == 0 then 16 else 32, n + 7, "") in let d = ar_bytes(0, n, n * 31 + 5, "") in let iv = ar_bytes(0, 12, n + 99, "") in let g = ar_bytes(0, 16, n + 1000, "") in
+    crypto_aes_ctr(k, iv + lcs_be32s(4294967294), d) == ar_gctr(lcs_aes_key(k), iv, 4294967294, d) and crypto_ghash(g, d + lcs_pad16(n)) == ar_ghash_go(g, d + lcs_pad16(n), 0, n + count(lcs_pad16(n)), 0, 0, 0, 0) and crypto_ghash(g, d) == crypto_ghash(g, d + lcs_pad16(n))
+fn ar_all(n) = n > 200 or (ar_one(n) and ar_all(n + 1))
+fn test_the_runtime_equals_the_definition() = ar_all(0)
+fn test_wrong_sizes_of_the_builtins() = crypto_aes_ctr(lcs_zeros(24), lcs_zeros(16), "abc") == "" and crypto_aes_ctr(lcs_zeros(16), lcs_zeros(12), "abc") == "" and crypto_ghash(lcs_zeros(15), "abc") == ""

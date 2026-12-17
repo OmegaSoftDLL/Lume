@@ -2021,9 +2021,8 @@ fn lcs_poly1305(key, msg) = crypto_poly1305(key, msg)
 ##   lcs_aes128_gcm_seal(key16, nonce12, aad, plain) -> ciphertext + 16-byte tag
 ##   lcs_aes128_gcm_open(key16, nonce12, aad, sealed) -> {ok: 1, plain: str} or {ok: 0, plain: ""} (tag compared in constant time)
 ##   lcs_aes256_gcm_seal / lcs_aes256_gcm_open: the same with a 32-byte key;  lcs_aes_gcm_seal / _open take either size
-## A wrong key, nonce or block size gives "" (seal, ECB) or {ok: 0} (open). The S-box lookups are table lookups: this is
-## the reference implementation for the handshake-time packets QUIC protects with AES, not a constant-time bulk cipher
-## (the bulk of a LumeDesk connection is ChaCha20-Poly1305).
+## A wrong key, nonce or block size gives "" (seal, ECB) or {ok: 0} (open). The work is done by crypto_aes_ctr and crypto_ghash of the runtime,
+## in constant time; the functions with a table below (lcs_aes_key, lcs_aes_blk) are what the inverse cipher of ctap.src needs.
 fn lcs_aes_sbox() = lcs_unhex("637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b27509832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cfd0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdbe0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9ee1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16")
 ## the column word w as its byte r (0 = the top row, the most significant byte)
 fn lcs_ab(w, r) = bit_and(bit_shr(w, 24 - 8 * r), 255)
@@ -2044,27 +2043,14 @@ fn lcs_kx(sb, b, nk, i, total, prev) = if i >= total then b else let t = if i % 
 fn lcs_kcopy(key, b, i, n) = if i >= n then b else lcs_kcopy(key, buf_set(b, i, ord_at(key, i)), i + 1, n)
 fn lcs_aes_key(key) = let sb = lcs_aes_sbox() in let nk = count(key) / 4 in let nr = nk + 6 in let total = 4 * (nr + 1) in let b = lcs_kx(sb, lcs_kcopy(key, buf_new(4 * total), 0, count(key)), nk, nk, total, lcs_be32(key, count(key) - 4)) in {sb: sb, rk: buf_to_str(b, 0, 4 * total), nr: nr}
 fn lcs_aes_keyok(key) = count(key) == 16 or count(key) == 32
-fn lcs_aes_ecb(key, block) = if (count(key) != 16 and count(key) != 32) or count(block) != 16 then "" else lcs_aes_blk(lcs_aes_key(key), block, 0)
+fn lcs_aes_ecb(key, block) = if (count(key) != 16 and count(key) != 32) or count(block) != 16 then "" else crypto_aes_ctr(key, block, lcs_zeros(16))
 fn lcs_aes128_ecb_encrypt(key, block) = if count(key) != 16 then "" else lcs_aes_ecb(key, block)
 fn lcs_aes256_ecb_encrypt(key, block) = if count(key) != 32 then "" else lcs_aes_ecb(key, block)
 
-## GHASH (SP 800-38D 6.4): X * H in GF(2^128), bit 0 = the most significant bit, R = 11100001 || 0^120; four 32-bit words
-fn lcs_gbit(x0, x1, x2, x3, i) = let w = if i < 32 then x0 else if i < 64 then x1 else if i < 96 then x2 else x3 in bit_and(bit_shr(w, 31 - i % 32), 1)
-fn lcs_gmul(x0, x1, x2, x3, v0, v1, v2, v3, z0, z1, z2, z3, i) = if i >= 128 then [z0, z1, z2, z3] else let on = lcs_gbit(x0, x1, x2, x3, i) in let y0 = if on == 1 then bit_xor(z0, v0) else z0 in let y1 = if on == 1 then bit_xor(z1, v1) else z1 in let y2 = if on == 1 then bit_xor(z2, v2) else z2 in let y3 = if on == 1 then bit_xor(z3, v3) else z3 in let lsb = bit_and(v3, 1) in let n3 = bit_or(bit_shr(v3, 1), bit_shl(bit_and(v2, 1), 31)) in let n2 = bit_or(bit_shr(v2, 1), bit_shl(bit_and(v1, 1), 31)) in let n1 = bit_or(bit_shr(v1, 1), bit_shl(bit_and(v0, 1), 31)) in let n0 = if lsb == 1 then bit_xor(bit_shr(v0, 1), 3774873600) else bit_shr(v0, 1) in lcs_gmul(x0, x1, x2, x3, n0, n1, n2, n3, y0, y1, y2, y3, i + 1)
-fn lcs_g4(ws, i) = match ws
-    Nil        => 0
-    Cons(h, t) => if i == 0 then h else lcs_g4(t, i - 1)
-## Y over the 16-byte blocks of s (its length a multiple of 16), starting from y0..y3
-fn lcs_ghash_go(h, s, i, n, y0, y1, y2, y3) = if i >= n then lcs_be32s(y0) + lcs_be32s(y1) + lcs_be32s(y2) + lcs_be32s(y3) else let z = lcs_gmul(bit_xor(y0, lcs_be32(s, i)), bit_xor(y1, lcs_be32(s, i + 4)), bit_xor(y2, lcs_be32(s, i + 8)), bit_xor(y3, lcs_be32(s, i + 12)), lcs_be32(h, 0), lcs_be32(h, 4), lcs_be32(h, 8), lcs_be32(h, 12), 0, 0, 0, 0, 0) in lcs_ghash_go(h, s, i + 16, n, lcs_g4(z, 0), lcs_g4(z, 1), lcs_g4(z, 2), lcs_g4(z, 3))
-fn lcs_ghash(h, aad, ct) = let s = aad + lcs_pad16(count(aad)) + ct + lcs_pad16(count(ct)) + lcs_be64s(8 * count(aad)) + lcs_be64s(8 * count(ct)) in lcs_ghash_go(h, s, 0, count(s), 0, 0, 0, 0)
-## GCTR (SP 800-38D 6.5) from the counter block nonce || ctr (32-bit big-endian counter), into the buffer
-fn lcs_gctr_go(ks, nonce, ctr, data, pos, n, out) = if pos >= n then out else let k = lcs_aes_blk(ks, nonce + lcs_be32s(ctr), 0) in lcs_gctr_go(ks, nonce, bit_and(ctr + 1, 4294967295), data, pos + 16, n, lcs_gx(out, data, k, pos, 0, n))
-fn lcs_gx(out, data, k, pos, j, n) = if j >= 16 or pos + j >= n then out else lcs_gx(buf_set(out, pos + j, bit_xor(ord_at(data, pos + j), ord_at(k, j))), data, k, pos, j + 1, n)
-fn lcs_gctr(ks, nonce, ctr, data) = let n = count(data) in if n == 0 then "" else buf_to_str(lcs_gctr_go(ks, nonce, ctr, data, 0, n, buf_new(n)), 0, n)
-fn lcs_xor16(a, b) = buf_to_str(lcs_gx(buf_new(16), a, b, 0, 0, 16), 0, 16)
-fn lcs_gcm_tag(ks, nonce, aad, ct) = lcs_xor16(lcs_aes_blk(ks, nonce + lcs_be32s(1), 0), lcs_ghash(lcs_aes_blk(ks, lcs_zeros(16), 0), aad, ct))
-fn lcs_aes_gcm_seal(key, nonce, aad, plain) = if (count(key) != 16 and count(key) != 32) or count(nonce) != 12 then "" else let ks = lcs_aes_key(key) in let ct = lcs_gctr(ks, nonce, 2, plain) in ct + lcs_gcm_tag(ks, nonce, aad, ct)
-fn lcs_aes_gcm_open(key, nonce, aad, sealed) = let n = count(sealed) in if (count(key) != 16 and count(key) != 32) or count(nonce) != 12 or n < 16 then {ok: 0, plain: ""} else let ks = lcs_aes_key(key) in let ct = slice(sealed, 0, n - 16) in if lcs_ct_diff(slice(sealed, n - 16, n), lcs_gcm_tag(ks, nonce, aad, ct), 0, 0) != 0 then {ok: 0, plain: ""} else {ok: 1, plain: lcs_gctr(ks, nonce, 2, ct)}
+## GCM (SP 800-38D 7): the data from the counter 2 on, the tag with the counter 1
+fn lcs_gcm_tag(key, nonce, aad, ct) = crypto_aes_ctr(key, nonce + lcs_be32s(1), crypto_ghash(crypto_aes_ctr(key, lcs_zeros(16), lcs_zeros(16)), aad + lcs_pad16(count(aad)) + ct + lcs_pad16(count(ct)) + lcs_be64s(8 * count(aad)) + lcs_be64s(8 * count(ct))))
+fn lcs_aes_gcm_seal(key, nonce, aad, plain) = if (count(key) != 16 and count(key) != 32) or count(nonce) != 12 then "" else let ct = crypto_aes_ctr(key, nonce + lcs_be32s(2), plain) in ct + lcs_gcm_tag(key, nonce, aad, ct)
+fn lcs_aes_gcm_open(key, nonce, aad, sealed) = let n = count(sealed) in if (count(key) != 16 and count(key) != 32) or count(nonce) != 12 or n < 16 then {ok: 0, plain: ""} else let ct = slice(sealed, 0, n - 16) in if lcs_ct_diff(slice(sealed, n - 16, n), lcs_gcm_tag(key, nonce, aad, ct), 0, 0) != 0 then {ok: 0, plain: ""} else {ok: 1, plain: crypto_aes_ctr(key, nonce + lcs_be32s(2), ct)}
 fn lcs_aes128_gcm_seal(key, nonce, aad, plain) = if count(key) != 16 then "" else lcs_aes_gcm_seal(key, nonce, aad, plain)
 fn lcs_aes128_gcm_open(key, nonce, aad, sealed) = if count(key) != 16 then {ok: 0, plain: ""} else lcs_aes_gcm_open(key, nonce, aad, sealed)
 fn lcs_aes256_gcm_seal(key, nonce, aad, plain) = if count(key) != 32 then "" else lcs_aes_gcm_seal(key, nonce, aad, plain)

@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A client of MySQL and MariaDB** (`use std/mysql`): the protocol in Lume, values apart from the text, transactions that know when
+  MySQL ended them, TLS 1.3, pool, `mysql_ok.src`.
+- **TLS 25 times faster with AES-GCM, connections opened in a tenth of the time**: AES and GHASH in the runtime, in constant time and
+  without tables (`crypto_aes_ctr`, `crypto_ghash`); the arithmetic of RSA and P-384 on a runtime product (`crypto_mont_mul`).
 - **`lume check --full` in up to three processes**: the checks, the types with the code generator, and the proofs run side by
   side (a 5.5 MB bundle: 58.7 s to 28.0 s). It does everything again each time, without the answer kept by the last check.
 - `std/tls` says what the refusal of a server means (alerts 40, 70, 80, 112, 120). `compiler/stage1/tlscert_ok.src`.
