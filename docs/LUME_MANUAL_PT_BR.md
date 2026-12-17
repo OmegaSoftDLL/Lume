@@ -827,6 +827,26 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      sha256_hex), fonte, entrada, limite_ms)` e `chameleon_call_pinned(ling, pin, alvo, funcao, args_json,
      limite_ms)`. `chameleon_runtime_trusted(caminho)` diz qual caso vale. Cada execucao guarda seus arquivos em
      uma pasta propria onde so este usuario entra.
+     *Permissoes minimas*: `chameleon_run_confined(ling, fonte, entrada, limites)` (sob contrato:
+     `chameleon_run_confined_pinned(ling, pin, fonte, entrada, limites)`) roda o programa numa caixa que o
+     proprio sistema impoe. Ele ve a pasta dele e os programas do sistema: nao os seus arquivos, nem as suas
+     variaveis de ambiente, sem rede, nenhum outro processo, e no limite de tempo tudo o que ele iniciou e
+     encerrado. `confine_limits(limite_ms)` e o minimo; o resto se concede pelo nome: `{l with network: 1}`,
+     `{l with env: [NOME, ...]}`, `{l with read: [CAMINHO, ...]}`, `{l with write: [CAMINHO, ...]}`,
+     `{l with memory_mb: N}`. `use std/confine` faz o mesmo com qualquer programa: `confine_run(prog, args,
+     entrada, limites)`. Se um passo da protecao nao pode ser aplicado o programa NAO roda e `err` diz qual
+     (`confine_supported()` responde antes). Linux 6.2 ou mais novo (Landlock, seccomp); macOS (a sandbox do
+     sistema; nao tem limite de memoria: `memory_mb` e recusado); Windows (um conteiner de aplicativo num job:
+     `read` e `write` sao recusados, e um runtime numa pasta que so voce le nao inicia: `err` traz o comando
+     `icacls` que libera a pasta). No Linux `memory_mb` conta os enderecos que um processo reserva, o que em
+     `node`, `java`, `go` e .NET sao gigabytes.
+     As chamadas e as sessoes tem a mesma caixa: `chameleon_call_confined(ling, alvo, funcao, args_json, limites)`,
+     `chameleon_session_open_confined(ling, limites)`, `chameleon_session_open_go_confined(nomes, limites)` (cada
+     uma com a forma `_pinned`; o tempo de `limites` e a vida da sessao). Um alvo que e um arquivo chega ao
+     programa como uma copia que ele le e nao altera; se precisa dos arquivos ao lado, conceda a pasta deles com
+     `read`. Um programa que fica vivo e conversa: `confine_start(caixa, prog, args, limites)`,
+     `confine_give(caixa, arquivo)`, `confine_stop(caixa, iniciado)`.
+     As portas sem `_confined` no nome rodam com os direitos e o ambiente do seu programa.
 - **A regra das portas: nada entra sem assinatura ou sem contrato.** Uma biblioteca ou um runtime e admitido
   quando o sistema o garante, ou quando o programa escreve o SHA-256 dele; nome relativo, pasta onde outros
   escrevem, arquivo alterado sao recusados com o motivo em `err`. Todo resultado de fora e `unverified` ate ser conferido.

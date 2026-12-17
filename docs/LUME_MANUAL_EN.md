@@ -851,6 +851,26 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      sha256_hex), source, stdin_text, timeout_ms)` and `chameleon_call_pinned(lang, pin, target, function,
      args_json, timeout_ms)`. `chameleon_runtime_trusted(path)` tells which case applies. Each run keeps its
      files in a folder of its own that only this user can enter.
+     *Least permissions*: `chameleon_run_confined(lang, source, stdin_text, limits)` (under contract:
+     `chameleon_run_confined_pinned(lang, pin, source, stdin_text, limits)`) runs the program in a box the system
+     itself enforces. It sees its own folder and the system's programs: not your files, not your environment
+     variables, no network, no other process, and at the time limit everything it started is killed.
+     `confine_limits(timeout_ms)` is the least; more is granted by name: `{l with network: 1}`,
+     `{l with env: [NAME, ...]}`, `{l with read: [PATH, ...]}`, `{l with write: [PATH, ...]}`,
+     `{l with memory_mb: N}`. `use std/confine` does the same for any program: `confine_run(prog, args,
+     stdin_text, limits)`. When a step of the protection cannot be put in place the program does NOT run and
+     `err` names the step (`confine_supported()` tells beforehand). Linux 6.2 or newer (Landlock, seccomp);
+     macOS (the system's sandbox; it has no memory limit: `memory_mb` is refused); Windows (an application
+     container in a job: `read` and `write` are refused, and a runtime in a folder only you may read does not
+     start: `err` gives the `icacls` command that opens the folder). On Linux `memory_mb` counts the addresses
+     a process reserves, which for `node`, `java`, `go` and .NET is gigabytes.
+     Calls and sessions have the same box: `chameleon_call_confined(lang, target, function, args_json, limits)`,
+     `chameleon_session_open_confined(lang, limits)`, `chameleon_session_open_go_confined(names, limits)` (each
+     with its `_pinned` form; the time of `limits` is the life of the session). A target that is a file reaches
+     the program as a copy it can read and not change; when it needs the files next to it, grant their folder
+     with `read`. A program that stays and talks: `confine_start(box, prog, args, limits)`, `confine_give(box,
+     file)`, `confine_stop(box, started)`.
+     The doors without `_confined` in the name run with the rights and the environment of your program.
 - **The rule of the doors: nothing enters unsigned or without a contract.** A library or a runtime is admitted
   when the system vouches for it, or when the program names its SHA-256; a relative name, a folder others can
   write, a changed file are refused with the reason in `err`. Every foreign result is `unverified` until checked.
