@@ -439,10 +439,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `pty_write(pty, s)`, `pty_read(pty)` (short, non-blocking), `pty_read_wait(pty, timeout_ms)`,
             `pty_resize(pty, cols, rows)`, `pty_close(pty)`, `pty_wait(pty)` -> `{done, code}`, `pty_alive(pty)`,
             `pty_exit_code(pty)`; run as a user (never root): `pty_spawn_as(pty, uid, gid, cmdline)` /
-            `pty_run_as(cmdline, cols, rows, uid, gid)` (Linux), `pty_spawn_as_session(pty, cmdline, session)`
+            `pty_run_as(cmdline, cols, rows, uid, gid)` (Linux, macOS), `pty_spawn_as_session(pty, cmdline, session)`
             (Windows); each refuses (`ok` 0, no process) on the other system, never a shell of the calling user:
-            a real terminal (Windows ConPTY / Linux /dev/ptmx); the ConPTY captures the child only when
-            the host has no console of its own (service / GUI)
+            a real terminal (Windows ConPTY; /dev/ptmx on Linux and macOS); where the host is not
+            root, a shell of another user does not start: status 126
 - System inventory: `use sysinfo` -> `fs_statvfs(path)` -> `{ok, total_bytes, free_bytes, available_bytes, type}`,
             `net_interfaces()` -> a list of records (name, index, mac, up, addresses: ip, prefix, family; no loopback;
             index is the kernel interface index route_add / route6_add take)

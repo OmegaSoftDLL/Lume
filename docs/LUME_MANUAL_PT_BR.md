@@ -422,10 +422,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `pty_write(pty, s)`, `pty_read(pty)` (curto, nao bloqueia), `pty_read_wait(pty, timeout_ms)`,
                   `pty_resize(pty, cols, rows)`, `pty_close(pty)`, `pty_wait(pty)` -> `{done, code}`,
                   `pty_alive(pty)`, `pty_exit_code(pty)`; rodar como usuario (nunca root):
-                  `pty_spawn_as(pty, uid, gid, cmdline)` / `pty_run_as(cmdline, cols, rows, uid, gid)` (Linux),
+                  `pty_spawn_as(pty, uid, gid, cmdline)` / `pty_run_as(cmdline, cols, rows, uid, gid)` (Linux, macOS),
                   `pty_spawn_as_session(pty, cmdline, session)` (Windows); cada um recusa (`ok` 0, sem processo)
-                  no outro sistema, nunca um shell do usuario que chamou: um terminal real (Windows ConPTY / Linux
-                  /dev/ptmx); o ConPTY captura o filho so quando o host nao tem console proprio (servico / GUI)
+                  no outro sistema, nunca um shell do usuario que chamou: um terminal real (Windows ConPTY;
+                  /dev/ptmx no Linux e no macOS); sem root, o shell de outro usuario nao comeca: status 126
 - Inventario: `use sysinfo` -> `fs_statvfs(caminho)` (total, livre, disponivel, tipo), `net_interfaces()` (nome,
                   index, MAC, up, enderecos com prefixo; sem loopback; index e o indice de interface do kernel que
                   o route_add / route6_add recebem), `cpu_cores()` -> `{logical,

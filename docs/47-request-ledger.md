@@ -252,7 +252,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 148 | HTTP framework: typed routes, middlewares, typed JSON, streamed upload, compression | open |
+| 148 | HTTP framework: typed routes, middlewares, typed JSON, streamed upload, compression | done 2026-12-17: `use std/httpd` ([docs/51](51-http-server.md)), tested on Linux, Windows and macOS with the clients of Node, Python and curl. TLS, HTTP/2 and HTTP/3 are item 149, SIGTERM 155, the speed against Go 157 |
 | 149 | HTTP/2 and HTTP/3 server, ACME certificates | open |
 | 150 | Sessions, cookies, OAuth2 / OIDC, JWT in the library | open |
 | 151 | Queues, scheduled jobs, distributed supervised actors | open |

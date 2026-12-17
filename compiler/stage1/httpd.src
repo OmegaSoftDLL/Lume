@@ -1,0 +1,792 @@
+## httpd.src -- an HTTP/1.1 server for production (`use std/httpd`), in Lume: typed routes, middlewares, checked JSON, uploads that
+## never sit whole in memory, compression, several processes.
+##
+##   let app = httpd_app([
+##     httpd_route("GET", "/orders/<id:int>", fn(q) => httpd_json(200, order_json(httpd_int(q, "id")))),
+##     httpd_route("POST", "/orders", httpd_json_in("item:str qty:int note:str?", fn(q, v) => httpd_json(201, add(json_int(json_get(v, "qty")))))),
+##     httpd_upload("PUT", "/files/<name:str>", 1073741824, fn(q) => keep(q.file, q.size))
+##   ], [fn(q, next) => if httpd_header(q, "authorization") == key then next(q) else httpd_text(401, "who are you?\n")])
+##   print httpd_run(httpd_options("0.0.0.0", 8080), app)
+##
+##   httpd_run(options, app) -> text    does not come back while the server runs; the text says why it could not start
+##   httpd_options(ip, port)            change with {o with ..}: workers (processes; 0: one for each processor), body (the longest body
+##                                      kept in memory, 1 MiB), head (32 KiB), wait (ms for a request to arrive or an answer to be
+##                                      taken, 20000; a body must also come at 1 KB a second), idle (ms a connection may stay silent,
+##                                      60000), conns (connections of each process, 10000), drain (ms the open requests have when the server
+##                                      is asked to stop, 10000), gzip (1), log (1: a line for each request on the standard output),
+##                                      setup (fn(k) => value: runs once in each process; the value is q.env), ready (fn(port) => 0)
+##   httpd_route(method, pattern, fn(q) => answer)     a GET route answers HEAD too; OPTIONS and 405 are answered by the server.
+##                                      pattern: "/a/<x:int>/<y:str>/<z:uuid>/<rest:path>" (path: what is left, without "..");
+##                                      a part that is not of its type is another address (404)
+##   httpd_stream(method, pattern, max, {start, piece, done, drop})     the body in pieces: start(q) -> st, piece(st, bytes) -> st, done(q, st)
+##                                      -> answer; drop(st) when it did not come to the end or something failed
+##   httpd_upload(method, pattern, max, fn(q) => answer)     the body goes to a private file, q.file with q.size bytes, removed after the
+##                                      answer unless it was moved
+##   httpd_form_upload(method, pattern, max, fn(q) => answer)     a form of a browser with files (multipart/form-data): httpd_form(q, name) for
+##                                      the fields (1 MiB in all), q.files = [{name, filename, type, file, size}] as httpd_upload has it
+##   httpd_json_in(shape, fn(q, v) => answer)     a JSON object with the members of shape ("name:type", "?" when it may be missing; types
+##                                      str int num bool list obj), or 415, 400 or 422 with {"error": ..}
+##   q: {method, path, query, body, file, size, files, env, ..}; httpd_param(q, name), httpd_int(q, name): the parts of the address;
+##   httpd_query(q, name), httpd_form(q, name): "" when missing; httpd_header(q, name), in any case; httpd_peer(q): the address it came from
+##   answers: httpd_text(status, s), httpd_html(status, s), httpd_json(status, s), httpd_answer(status, type, bytes),
+##            httpd_redirect(status, to); httpd_with(answer, name, value) adds a header
+##
+## A handler that stops with an error (overflow, index, contract, ctfail) is a 500 of that request only, told on the standard error;
+## a process that dies (stack, memory) is started again. A slow handler holds the other requests of its process: use more
+## workers, or leave the work to another program. HTTPS: behind a proxy that has the certificate. One message has one meaning: a request
+## with two lengths, or a length and chunks, an odd line end or a space before ":" is refused and the connection ends.
+use text
+use netctl
+use json
+use deflate
+use datetime
+use lcrypto_tls
+
+## --- small things -----------------------------------------------------------------------------------------------------------
+fn hd_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => hd_rev(t, Cons(h, acc))
+fn hd_low(c) = if c >= 65 and c <= 90 then c + 32 else c
+## the bytes a..b of s are the word w (in small letters), in any case
+fn hd_is(s, a, b, w) = b - a == count(w) and hd_isgo(s, a, w, 0)
+fn hd_isgo(s, a, w, i) = if i >= count(w) then true else if hd_low(ord_at(s, a + i)) != ord_at(w, i) then false else hd_isgo(s, a, w, i + 1)
+fn hd_chr(s, c, i) = if i >= count(s) then 0 - 1 else if ord_at(s, i) == c then i else hd_chr(s, c, i + 1)
+fn hd_ms() = os_monotonic_ns() / 1000000
+fn hd_min(a, b) = if a < b then a else b
+## a map from descriptors to connections: a node is Nil or [value, child, child, child, child]
+fn hd_mat(n, i) = match n
+    Nil        => Nil
+    Cons(h, t) => if i == 0 then h else hd_mat(t, i - 1)
+fn hd_mget(n, k) = match n
+    Nil        => Nil
+    Cons(v, t) => if k == 0 then v else hd_mget(hd_mat(t, k % 4), k / 4)
+fn hd_mset(n, k, x) = match n
+    Nil        => if k == 0 then [x, Nil, Nil, Nil, Nil] else hd_mset([Nil, Nil, Nil, Nil, Nil], k, x)
+    Cons(v, t) => if k == 0 then Cons(x, t) else Cons(v, hd_mput(t, k % 4, k / 4, x))
+fn hd_mput(t, i, k, x) = match t
+    Nil        => Nil
+    Cons(h, r) => if i == 0 then Cons(hd_mset(h, k, x), r) else Cons(h, hd_mput(r, i - 1, k, x))
+## the connections whose time is over, or all of them (now below 0)
+fn hd_mlate(n, now, acc) = match n
+    Nil        => acc
+    Cons(v, t) => hd_mlates(t, now, hd_mlate1(v, now, acc))
+fn hd_mlate1(v, now, acc) = match v
+    Nil        => acc
+    Cons(c, r) => if now < 0 or c.until < now then Cons(c.fd, acc) else acc
+fn hd_mlates(t, now, acc) = match t
+    Nil        => acc
+    Cons(h, r) => hd_mlates(r, now, hd_mlate(h, now, acc))
+## f(0), and what it said when it stopped with an error
+fn hd_try(f) = if __lume_try_begin() == 0 then (let v = f(0) in let z = __lume_try_end() in {v: [v], err: ""}) else {v: Nil, err: __lume_try_msg()}
+
+## --- the head of a request (RFC 9112), read strictly ----------------------------------------------------------------------
+fn hd_token(c) = c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 45 or c == 95 or c == 33 or c >= 35 and c <= 39 or c == 42 or c == 43 or c == 46 or c == 94 or c == 96 or c == 124 or c == 126
+fn hd_tokend(s, i) = if i < count(s) and hd_token(ord_at(s, i)) then hd_tokend(s, i + 1) else i
+## where the blank line that ends the head begins, or -1
+fn hd_end(s, i) = if i + 3 >= count(s) then 0 - 1 else if ord_at(s, i) == 13 and ord_at(s, i + 1) == 10 and ord_at(s, i + 2) == 13 and ord_at(s, i + 3) == 10 then i else hd_end(s, i + 1)
+## the end of the line at i; -1 when it holds a control character or a line end that is not whole
+fn hd_eol(s, i) = if i >= count(s) then i else let c = ord_at(s, i) in if c == 13 then (if i + 1 < count(s) and ord_at(s, i + 1) == 10 then i else 0 - 1) else if c < 32 and c != 9 or c == 127 then 0 - 1 else hd_eol(s, i + 1)
+fn hd_skip(s, i, e) = if i < e and (ord_at(s, i) == 32 or ord_at(s, i) == 9) then hd_skip(s, i + 1, e) else i
+fn hd_back(s, a, e) = if e > a and (ord_at(s, e - 1) == 32 or ord_at(s, e - 1) == 9) then hd_back(s, a, e - 1) else e
+## a number of digits only, at most 15; -1 when it is not one
+fn hd_num(s, a, b) = if a >= b or b - a > 15 then 0 - 1 else hd_numgo(s, a, b, 0)
+fn hd_numgo(s, a, b, v) = if a >= b then v else let c = ord_at(s, a) in if c < 48 or c > 57 then 0 - 1 else hd_numgo(s, a + 1, b, v * 10 + c - 48)
+fn hd_bad(status) = {status: status, method: "", target: "", ver: 1, hs: Nil, len: 0 - 1, chunked: false, close: false, keep: false, expect: 0, gz: false, hosts: 0}
+fn hd_head(s) =
+    let m = hd_tokend(s, 0) in
+    let e = hd_eol(s, 0) in
+    let t = hd_chr(s, 32, m + 1) in
+    if e < 0 or m == 0 or m >= e or ord_at(s, m) != 32 or t < 0 or t > e or t == m + 1 or hd_high(s, m + 1, t) then
+        hd_bad(400)
+    else if e - t != 9 or slice(s, t + 1, t + 6) != "HTTP/" or ord_at(s, t + 7) != 46 then
+        hd_bad(400)
+    else if ord_at(s, t + 6) != 49 or ord_at(s, t + 8) != 49 and ord_at(s, t + 8) != 48 then
+        hd_bad(505)
+    else
+        let h = hd_fields(s, e + 2, {hd_bad(0) with method: slice(s, 0, m), target: slice(s, m + 1, t), ver: ord_at(s, t + 8) - 48}) in
+        if h.status != 0 then
+            h
+        else if h.hosts > 1 or h.hosts == 0 and h.ver == 1 or h.chunked and (h.len >= 0 or h.ver == 0) then
+            hd_bad(400)
+        else
+            h
+fn hd_high(s, a, b) = if a >= b then false else let c = ord_at(s, a) in c < 33 or c > 126 or c == 35 or hd_high(s, a + 1, b)
+fn hd_fields(s, i, h) =
+    if i >= count(s) then
+        h
+    else
+        let e = hd_eol(s, i) in
+        let n = hd_tokend(s, i) in
+        if e < 0 or n == i or n >= e or ord_at(s, n) != 58 then
+            hd_bad(400)
+        else
+            let x = hd_skip(s, n + 1, e) in
+            let y = hd_back(s, x, e) in
+            let g = hd_field(s, i, n, x, y, {h with hs: Cons({a: i, b: n, x: x, y: y}, h.hs)}) in
+            if g.status != 0 then g else hd_fields(s, e + 2, g)
+fn hd_field(s, a, b, x, y, h) =
+    let n = b - a in
+    if n == 4 and hd_is(s, a, b, "host") then
+        {h with hosts: h.hosts + 1}
+    else if n == 14 and hd_is(s, a, b, "content-length") then
+        (let v = hd_num(s, x, y) in if v < 0 or h.len >= 0 then hd_bad(400) else {h with len: v})
+    else if n == 17 and hd_is(s, a, b, "transfer-encoding") then
+        (if h.chunked then hd_bad(400) else if hd_is(s, x, y, "chunked") then {h with chunked: true} else hd_bad(501))
+    else if n == 10 and hd_is(s, a, b, "connection") then
+        {h with close: h.close or hd_listed(s, x, y, "close"), keep: h.keep or hd_listed(s, x, y, "keep-alive")}
+    else if n == 6 and hd_is(s, a, b, "expect") then
+        {h with expect: if hd_is(s, x, y, "100-continue") then 1 else 2}
+    else if n == 15 and hd_is(s, a, b, "accept-encoding") then
+        {h with gz: hd_gzok(s, x, y)}
+    else
+        h
+## w is one of the words between commas
+fn hd_listed(s, x, y, w) =
+    if x >= y then
+        false
+    else
+        let c0 = hd_chr(s, 44, x) in
+        let c = (if c0 < 0 or c0 > y then y else c0) in
+        let a = hd_skip(s, x, c) in
+        hd_is(s, a, hd_back(s, a, c), w) or hd_listed(s, c + 1, y, w)
+## gzip is among the encodings the client takes, and not with q=0
+fn hd_gzok(s, x, y) =
+    if x >= y then
+        false
+    else
+        let c0 = hd_chr(s, 44, x) in
+        let c = (if c0 < 0 or c0 > y then y else c0) in
+        let a = hd_skip(s, x, c) in
+        let t = hd_tokend(s, a) in
+        if hd_is(s, a, t, "gzip") or t == a + 1 and ord_at(s, a) == 42 then hd_q(s, t, c) else hd_gzok(s, c + 1, y)
+fn hd_q(s, i, e) = let k = hd_chr(s, 61, i) in if k < 0 or k >= e then true else hd_qgo(s, k + 1, e)
+fn hd_qgo(s, i, e) = if i >= e then false else let c = ord_at(s, i) in c >= 49 and c <= 57 or hd_qgo(s, i + 1, e)
+
+## --- addresses ------------------------------------------------------------------------------------------------------------------
+fn hd_hexv(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else if c >= 65 and c <= 70 then c - 55 else 0 - 1
+## %XX undone (plus: a "+" is a blank); ok 0 for one that is cut, odd or a zero byte
+fn hd_dec(s, plus) = if hd_chr(s, 37, 0) < 0 and (not plus or hd_chr(s, 43, 0) < 0) then {ok: 1, s: s} else hd_decgo(s, plus, 0, 0, Nil)
+fn hd_decgo(s, plus, i, from, acc) =
+    if i >= count(s) then
+        {ok: 1, s: str_join(hd_rev(Cons(slice(s, from, i), acc), Nil), "")}
+    else
+        let c = ord_at(s, i) in
+        if c == 43 and plus then
+            hd_decgo(s, plus, i + 1, i + 1, Cons(" ", Cons(slice(s, from, i), acc)))
+        else if c != 37 then
+            hd_decgo(s, plus, i + 1, from, acc)
+        else if i + 2 >= count(s) then
+            {ok: 0, s: ""}
+        else
+            let h = hd_hexv(ord_at(s, i + 1)) in
+            let l = hd_hexv(ord_at(s, i + 2)) in
+            if h < 0 or l < 0 or h + l == 0 then {ok: 0, s: ""} else hd_decgo(s, plus, i + 3, i + 3, Cons(chr(h * 16 + l), Cons(slice(s, from, i), acc)))
+## the parts between "/", the first after the one it begins with, each undone by itself; ok 0 when one is not right
+fn hd_parts(p, i, acc) =
+    let e0 = hd_chr(p, 47, i) in
+    let d = hd_dec(slice(p, i, if e0 < 0 then count(p) else e0), false) in
+    if d.ok == 0 then {ok: 0, ps: Nil} else if e0 < 0 then {ok: 1, ps: hd_rev(Cons(d.s, acc), Nil)} else hd_parts(p, e0 + 1, Cons(d.s, acc))
+fn hd_seg(s) =
+    let n = count(s) in
+    if n < 2 or at(s, 0) != "<" or at(s, n - 1) != ">" then
+        {k: "", n: s}
+    else
+        let c = hd_chr(s, 58, 0) in
+        let k = (if c < 0 then "str" else slice(s, c + 1, n - 1)) in
+        if k != "int" and k != "str" and k != "uuid" and k != "path" then ctfail("httpd: no type '" + k + "' for a part of an address (int, str, uuid, path)\n") else {k: k, n: slice(s, 1, if c < 0 then n - 1 else c)}
+fn hd_segs(p, i, acc) = let e = hd_chr(p, 47, i) in let g = hd_seg(slice(p, i, if e < 0 then count(p) else e)) in if e < 0 then hd_rev(Cons(g, acc), Nil) else hd_segs(p, e + 1, Cons(g, acc))
+fn hd_isint(s) = let a = (if count(s) > 0 and ord_at(s, 0) == 45 then 1 else 0) in count(s) - a >= 1 and count(s) - a <= 18 and hd_digits(s, a)
+fn hd_digits(s, i) = if i >= count(s) then true else let c = ord_at(s, i) in c >= 48 and c <= 57 and hd_digits(s, i + 1)
+fn hd_uuid(s, i) = if i >= 36 then true else if i == 8 or i == 13 or i == 18 or i == 23 then ord_at(s, i) == 45 and hd_uuid(s, i + 1) else hd_hexv(ord_at(s, i)) >= 0 and hd_uuid(s, i + 1)
+fn hd_kind(k, s) = if k == "int" then hd_isint(s) else if k == "uuid" then count(s) == 36 and hd_uuid(s, 0) else s != ""
+fn hd_plain(s) = s != ".." and s != "." and hd_chr(s, 47, 0) < 0 and hd_chr(s, 92, 0) < 0
+fn hd_rest(ps) = match ps
+    Nil        => true
+    Cons(h, t) => hd_plain(h) and hd_rest(t)
+## {ok, ps}: the parts with names, when the address is one of the pattern
+fn hd_fit(segs, ps, acc) = match segs
+    Nil        => {ok: ps == Nil, ps: acc}
+    Cons(g, t) => hd_fit2(g, t, ps, acc)
+fn hd_fit2(g, t, ps, acc) = match ps
+    Nil        => {ok: false, ps: acc}
+    Cons(p, r) =>
+        if g.k == "" then
+            (if g.n == p then hd_fit(t, r, acc) else {ok: false, ps: acc})
+        else if g.k == "path" then
+            {ok: hd_rest(ps), ps: Cons({n: g.n, v: str_join(ps, "/")}, acc)}
+        else if hd_kind(g.k, p) then
+            hd_fit(t, r, Cons({n: g.n, v: p}, acc))
+        else
+            {ok: false, ps: acc}
+## the route of a method and address: [route] with its parts, or Nil and the methods the address has ("": no such address)
+fn hd_find(rs, m, ps, allow) = match rs
+    Nil        => {r: Nil, ps: Nil, allow: allow}
+    Cons(r, t) =>
+        let f = hd_fit(r.segs, ps, Nil) in
+        if not f.ok then
+            hd_find(t, m, ps, allow)
+        else if r.method == m or m == "HEAD" and r.method == "GET" then
+            {r: [r], ps: f.ps, allow: allow}
+        else
+            hd_find(t, m, ps, allow + (if allow == "" then "" else ", ") + r.method + (if r.method == "GET" then ", HEAD" else ""))
+
+## --- what a program builds ----------------------------------------------------------------------------------------------------
+fn hd_mkroute(method, pattern, run, stream, max) = if count(pattern) == 0 or at(pattern, 0) != "/" then ctfail("httpd: the address '" + pattern + "' does not begin with /\n") else {method: method, pattern: pattern, segs: hd_segs(pattern, 1, Nil), run: run, stream: stream, max: max}
+fn httpd_route(method, pattern, run) = hd_mkroute(method, pattern, run, Nil, 0 - 1)
+fn httpd_stream(method, pattern, max, h) = hd_mkroute(method, pattern, fn(q) => httpd_text(500, ""), [h], max)
+fn httpd_app(routes, uses) = {routes: routes, uses: uses}
+fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, drain: 10000, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0}
+fn httpd_answer(status, type, body) = {status: status, type: type, heads: "", body: body}
+fn httpd_text(status, s) = httpd_answer(status, "text/plain; charset=utf-8", s)
+fn httpd_html(status, s) = httpd_answer(status, "text/html; charset=utf-8", s)
+fn httpd_json(status, s) = httpd_answer(status, "application/json", s)
+fn hd_error(status, what) = httpd_json(status, "\{\"error\": " + json_quote(what) + "}\n")
+fn hd_clean(s, i) = if i >= count(s) then true else let c = ord_at(s, i) in (c >= 32 or c == 9) and c != 127 and hd_clean(s, i + 1)
+fn httpd_with(a, name, value) = if name == "" or hd_tokend(name, 0) != count(name) or not hd_clean(value, 0) then ctfail("httpd: a header with a line end, or a name that is not one: " + json_quote(name) + "\n") else {a with heads: a.heads + name + ": " + value + "\r\n"}
+fn httpd_redirect(status, to) = httpd_with(httpd_text(status, ""), "Location", to)
+fn hd_pget(ps, name) = match ps
+    Nil        => ""
+    Cons(h, t) => if h.n == name then h.v else hd_pget(t, name)
+fn httpd_param(q, name) = hd_pget(q.ps, name)
+fn httpd_int(q, name) = toint(hd_pget(q.ps, name))
+fn hd_hget(q, hs, w, acc) = match hs
+    Nil        => acc
+    Cons(h, t) => hd_hget(q, t, w, if hd_is(q.head, h.a, h.b, w) then slice(q.head, h.x, h.y) + (if acc == "" then "" else (if w == "cookie" then "; " else ", ") + acc) else acc)
+fn hd_lows(s, i, acc) = if i >= count(s) then acc else hd_lows(s, i + 1, acc + chr(hd_low(ord_at(s, i))))
+fn httpd_header(q, name) = hd_hget(q, q.hs, hd_lows(name, 0, ""), "")
+fn hd_pair(s, name, i) =
+    if i >= count(s) then
+        ""
+    else
+        let e0 = hd_chr(s, 38, i) in
+        let e = (if e0 < 0 then count(s) else e0) in
+        let k0 = hd_chr(s, 61, i) in
+        let k = (if k0 < 0 or k0 > e then e else k0) in
+        let n = hd_dec(slice(s, i, k), true) in
+        if n.ok == 1 and n.s == name then (hd_dec(slice(s, k + 1, e), true)).s else hd_pair(s, name, e + 1)
+fn httpd_query(q, name) = hd_pair(q.query, name, 0)
+fn httpd_form(q, name) = if q.form == Nil then hd_pair(q.body, name, 0) else hd_pget(q.form, name)
+fn httpd_peer(q) = (net_peer_addr(q.fd)).ip
+
+## --- checked JSON ---------------------------------------------------------------------------------------------------------------
+fn hd_words(s, i, acc) =
+    if i >= count(s) then
+        hd_rev(acc, Nil)
+    else
+        let e0 = hd_chr(s, 32, i) in
+        let e = (if e0 < 0 then count(s) else e0) in
+        if e == i then hd_words(s, i + 1, acc) else hd_words(s, e + 1, Cons(hd_member(slice(s, i, e)), acc))
+fn hd_member(w) =
+    let c = hd_chr(w, 58, 0) in
+    let o = count(w) > 0 and at(w, count(w) - 1) == "?" in
+    let k = slice(w, c + 1, if o then count(w) - 1 else count(w)) in
+    if c < 1 or k != "str" and k != "int" and k != "num" and k != "bool" and k != "list" and k != "obj" then ctfail("httpd: '" + w + "' is not name:type (str int num bool list obj)\n") else {n: slice(w, 0, c), k: k, o: o}
+fn hd_of(k, v) = if k == "int" then json_kind(v) == "num" and hd_isint(v.s) else json_kind(v) == (if k == "list" then "arr" else k)
+fn hd_kname(k) = if k == "int" then "a whole number" else if k == "num" then "a number" else if k == "str" then "a text" else if k == "bool" then "true or false" else if k == "list" then "a list" else "an object"
+fn hd_shape(ms, v) = match ms
+    Nil        => ""
+    Cons(m, t) =>
+        let x = json_get(v, m.n) in
+        if json_kind(x) == "none" or m.o and json_is_null(x) then
+            (if m.o then hd_shape(t, v) else "'" + m.n + "' is missing")
+        else if hd_of(m.k, x) then
+            hd_shape(t, v)
+        else
+            "'" + m.n + "' must be " + hd_kname(m.k)
+fn hd_isjson(t) = let e0 = hd_chr(t, 59, 0) in let e = hd_back(t, 0, if e0 < 0 then count(t) else e0) in hd_is(t, 0, e, "application/json") or e > 5 and hd_is(t, e - 5, e, "+json")
+fn httpd_json_in(shape, run) = let ms = hd_words(shape, 0, Nil) in fn(q) => hd_jsonrun(ms, q, run)
+fn hd_jsonrun(ms, q, run) =
+    if not hd_isjson(httpd_header(q, "content-type")) then
+        hd_error(415, "the body must be application/json")
+    else
+        let p = json_parse(q.body) in
+        if not p.ok then
+            hd_error(400, p.err)
+        else if json_kind(p.value) != "obj" then
+            hd_error(422, "a JSON object is expected")
+        else
+            let e = hd_shape(ms, p.value) in
+            if e != "" then hd_error(422, e) else run(q, p.value)
+
+## --- uploads to a file -----------------------------------------------------------------------------------------------------------
+fn hd_tmp() = let a = os_getenv(if os_platform() == "windows" then "TEMP" else "TMPDIR") in if a != "" then a else "/tmp"
+fn hd_upopen(q) =
+    let r = lct_random_bytes_checked(16) in
+    let p = hd_tmp() + "/lume_upload_" + lct_bytes_to_hex(r.bytes) in
+    let b = buf_from_str(p + chr(0)) in
+    let fd = (if r.ok != 1 then 0 - 1 else sys_call(2, buf_addr(b), 524482, 384, 0, 0)) in
+    if fd < 0 then ctfail("httpd: cannot make the file " + p + "\n") else {path: p, fd: fd, size: 0, open: buf_set(buf_new(1), 0, 1)}
+fn hd_upput(u, s, i) =
+    if i >= count(s) then
+        {u with size: u.size + count(s)}
+    else
+        let b = buf_from_str(slice(s, i, count(s))) in
+        let n = sys_call(1, u.fd, buf_addr(b), count(s) - i, 0, 0) in
+        if n == 0 - 4 then hd_upput(u, s, i) else if n <= 0 then ctfail("httpd: cannot write " + u.path + " (error " + str(0 - n) + ")\n") else hd_upput(u, s, i + n)
+fn hd_upclose(u) = if buf_get(u.open, 0) == 1 then (let z = buf_set(u.open, 0, 0) in sys_call(3, u.fd, 0, 0, 0, 0)) else 0
+fn hd_updrop(u) = let z = hd_upclose(u) in fs_remove(u.path)
+fn httpd_upload(method, pattern, max, run) = httpd_stream(method, pattern, max, {start: fn(q) => hd_upopen(q), piece: fn(u, s) => hd_upput(u, s, 0), done: fn(q, u) => hd_updone(q, u, run), drop: fn(u) => hd_updrop(u)})
+fn hd_updone(q, u, run) = let z = hd_upclose(u) in let a = run({q with file: u.path, size: u.size}) in let y = fs_remove(u.path) in a
+
+## --- forms with files (RFC 7578), in pieces ---------------------------------------------------------------------------------------
+## m: {d (the line that parts them), buf, st (0 before the first, 1 the head of a part, 2 its bytes, 3 the end), name, fname, type, up
+## ([] for a field), parts, mem, n, form, files, err}
+fn httpd_form_upload(method, pattern, max, run) = httpd_stream(method, pattern, max, {start: fn(q) => hd_mstart(httpd_header(q, "content-type")), piece: fn(m, s) => hd_mpiece(m, s), done: fn(q, m) => hd_mdone(q, m, run), drop: fn(m) => hd_mdrop(m)})
+## the value of an attribute: form-data; name="a"; filename="b \"c\".txt"
+fn hd_attr(v, w, i) =
+    if i < 0 or i >= count(v) then
+        ""
+    else
+        let a = hd_skip(v, i + 1, count(v)) in
+        let e = hd_tokend(v, a) in
+        if e >= count(v) or ord_at(v, e) != 61 then
+            hd_attr(v, w, hd_chr(v, 59, a))
+        else
+            let z = (if e + 1 < count(v) and ord_at(v, e + 1) == 34 then hd_quoted(v, e + 2, e + 2, Nil) else hd_bare(v, e + 1)) in
+            if hd_is(v, a, e, w) then z.s else hd_attr(v, w, hd_chr(v, 59, z.i))
+fn hd_bare(v, a) = let k = hd_chr(v, 59, a) in let e = (if k < 0 then count(v) else k) in {s: slice(v, a, hd_back(v, a, e)), i: e}
+fn hd_quoted(v, i, from, acc) =
+    if i >= count(v) or ord_at(v, i) == 34 then
+        {s: str_join(hd_rev(Cons(slice(v, from, i), acc), Nil), ""), i: i + 1}
+    else if ord_at(v, i) == 92 and i + 1 < count(v) and (ord_at(v, i + 1) == 34 or ord_at(v, i + 1) == 92) then
+        hd_quoted(v, i + 2, i + 1, Cons(slice(v, from, i), acc))
+    else
+        hd_quoted(v, i + 1, from, acc)
+## the name of a file without the folders a client may put before it
+fn hd_base(s, i) = if i < 1 then s else let c = ord_at(s, i - 1) in if c == 47 or c == 92 then slice(s, i, count(s)) else hd_base(s, i - 1)
+fn hd_mstart(ct) =
+    let b = hd_attr(ct, "boundary", hd_chr(ct, 59, 0)) in
+    let ok = count(ct) > 19 and hd_is(ct, 0, 19, "multipart/form-data") and b != "" and count(b) <= 200 in
+    {d: "\r\n--" + b, buf: "\r\n", st: 0, name: "", fname: "", type: "", up: Nil, parts: Nil, mem: 0, n: 0, form: Nil, files: Nil, err: if ok then "" else "the body must be multipart/form-data"}
+fn hd_delim(s, d, i) = if i + count(d) > count(s) then 0 - 1 else if ord_at(s, i) == 13 and slice(s, i, i + count(d)) == d then i else hd_delim(s, d, i + 1)
+fn hd_mpiece(m, s) = if m.err != "" or m.st == 3 then m else hd_mgo({go: 1, m: {m with buf: m.buf + s}})
+fn hd_mgo(g) = if g.go == 0 or g.m.err != "" then g.m else hd_mgo(hd_mstep(g.m))
+fn hd_mstep(m) =
+    let n = count(m.buf) in
+    let k = count(m.d) in
+    if m.st == 1 then
+        let e = hd_end(m.buf, 0) in
+        if e >= 0 and e <= 16384 then {go: 1, m: hd_mhead({m with buf: slice(m.buf, e + 4, n)}, slice(m.buf, 0, e))} else {go: 0, m: if n > 16384 then {m with err: "the head of a part is too long"} else m}
+    else
+        let i = hd_delim(m.buf, m.d, 0) in
+        if i < 0 then
+            {go: 0, m: if n <= k then m else hd_mput2({m with buf: slice(m.buf, n - k, n)}, slice(m.buf, 0, n - k))}
+        else if n < i + k + 2 then
+            {go: 0, m: m}
+        else
+            let t = slice(m.buf, i + k, i + k + 2) in
+            let c = hd_mclose(hd_mput2(m, slice(m.buf, 0, i))) in
+            if t == "\r\n" then {go: 1, m: {c with st: 1, buf: slice(m.buf, i + k + 2, n)}} else if t == "--" then {go: 0, m: {c with st: 3, buf: ""}} else {go: 0, m: {c with err: "the line between two parts is not right"}}
+fn hd_mhead(m, head) =
+    let h = hd_fields(head, 0, hd_bad(0)) in
+    let cd = hd_hget({head: head}, h.hs, "content-disposition", "") in
+    let name = hd_attr(cd, "name", hd_chr(cd, 59, 0)) in
+    let raw = hd_attr(cd, "filename", hd_chr(cd, 59, 0)) in
+    if h.status != 0 or name == "" or not hd_is(cd, 0, hd_min(9, count(cd)), "form-data") then
+        {m with err: "a part without a name"}
+    else if m.n >= 1000 then
+        {m with err: "too many parts"}
+    else
+        {m with st: 2, n: m.n + 1, name: name, fname: hd_base(raw, count(raw)), type: hd_hget({head: head}, h.hs, "content-type", ""), parts: Nil, up: if raw == "" then Nil else [hd_upopen(0)]}
+fn hd_mput2(m, s) = if m.st == 0 or s == "" then m else hd_mput3(m, m.up, s)
+fn hd_mput3(m, up, s) = match up
+    Nil        => if m.mem + count(s) > 1048576 then {m with err: "the fields are too long"} else {m with mem: m.mem + count(s), parts: Cons(s, m.parts)}
+    Cons(u, t) => let a = hd_try(fn(x) => hd_upput(u, s, 0)) in if a.v == Nil then (let z = hd_updrop(u) in ctfail(a.err)) else {m with up: a.v}
+fn hd_mclose(m) = if m.st == 0 then m else hd_mclose2(m, m.up)
+fn hd_mclose2(m, up) = match up
+    Nil        => {m with form: Cons({n: m.name, v: str_join(hd_rev(m.parts, Nil), "")}, m.form), parts: Nil}
+    Cons(u, t) => let z = hd_upclose(u) in {m with up: Nil, files: Cons({name: m.name, filename: m.fname, type: m.type, file: u.path, size: u.size}, m.files)}
+fn hd_mfree(fs) = match fs
+    Nil        => 0
+    Cons(h, t) => let z = fs_remove(h.file) in hd_mfree(t)
+fn hd_mdrop(m) = let a = hd_mfree(m.files) in match m.up
+    Nil        => a
+    Cons(u, t) => hd_updrop(u)
+fn hd_mdone(q, m, run) =
+    if m.err != "" or m.st != 3 then
+        let z = hd_mdrop(m) in hd_error(400, if m.err != "" then m.err else "the form is cut")
+    else
+        let a = run({q with form: hd_rev(m.form, Nil), files: hd_rev(m.files, Nil)}) in
+        let z = hd_mfree(m.files) in
+        a
+
+## --- the answer as bytes ---------------------------------------------------------------------------------------------------------
+fn hd_reason(n) = if n < 400 then hd_reason2(n) else if n < 500 then hd_reason4(n) else if n == 500 then "Internal Server Error" else if n == 501 then "Not Implemented" else if n == 502 then "Bad Gateway" else if n == 503 then "Service Unavailable" else if n == 505 then "HTTP Version Not Supported" else "Error"
+fn hd_reason2(n) = if n == 200 then "OK" else if n == 201 then "Created" else if n == 202 then "Accepted" else if n == 204 then "No Content" else if n == 206 then "Partial Content" else if n == 301 then "Moved Permanently" else if n == 302 then "Found" else if n == 303 then "See Other" else if n == 304 then "Not Modified" else if n == 307 then "Temporary Redirect" else if n == 308 then "Permanent Redirect" else "Answer"
+fn hd_reason4(n) = if n == 400 then "Bad Request" else if n == 401 then "Unauthorized" else if n == 403 then "Forbidden" else if n == 404 then "Not Found" else if n == 405 then "Method Not Allowed" else if n == 408 then "Request Timeout" else if n == 409 then "Conflict" else if n == 410 then "Gone" else if n == 413 then "Content Too Large" else hd_reason4b(n)
+fn hd_reason4b(n) = if n == 415 then "Unsupported Media Type" else if n == 417 then "Expectation Failed" else if n == 422 then "Unprocessable Content" else if n == 429 then "Too Many Requests" else if n == 431 then "Request Header Fields Too Large" else "Refused"
+fn hd_starts(s, w) = count(s) >= count(w) and slice(s, 0, count(w)) == w
+## a type that gets smaller
+fn hd_packs(t) = hd_starts(t, "text/") or hd_starts(t, "application/json") or hd_starts(t, "application/javascript") or hd_starts(t, "application/xml") or hd_starts(t, "image/svg+xml") or hd_starts(t, "application/wasm")
+fn hd_hashead(heads, w, i) =
+    let c = hd_chr(heads, 58, i) in
+    if c < 0 then
+        false
+    else
+        let e = hd_chr(heads, 10, c) in
+        hd_is(heads, i, c, w) or e > 0 and hd_hashead(heads, w, e + 1)
+fn hd_bytes(a, h, keep, gzip, date) =
+    let bare = a.status == 204 or a.status == 304 in
+    let may = gzip == 1 and not bare and count(a.body) >= 1024 and hd_packs(a.type) and not hd_hashead(a.heads, "content-encoding", 0) in
+    let body = (if may and h.gz then gzip_str(a.body) else a.body) in
+    let kind = (if bare or a.type == "" then "" else "Content-Type: " + a.type + "\r\n") in
+    let size = (if bare then "" else "Content-Length: " + str(count(body)) + "\r\n") in
+    let pack = (if may then "Vary: Accept-Encoding\r\n" + (if h.gz then "Content-Encoding: gzip\r\n" else "") else "") in
+    let go = (if not keep then "Connection: close\r\n" else if h.ver == 0 then "Connection: keep-alive\r\n" else "") in
+    let hd = "HTTP/1.1 " + str(a.status) + " " + hd_reason(a.status) + "\r\nDate: " + date + "\r\n" + kind + size + pack + go + a.heads + "\r\n" in
+    if bare or h.method == "HEAD" then hd else hd + body
+
+## --- one process: a loop over its connections ----------------------------------------------------------------------------------
+## c: {fd, buf (not read yet), look, st (0 a head, 1 a body with a length, 2 a body in chunks, 3 an answer going out, 4 waiting for the
+## other side to end), until, h, q, r, got, parts, sst, ck (2: the size line, 1: the line end after the data, 0: data, 3: what comes after
+## the last), left, out, pos, keep, armed (what epoll looks for), from}
+fn hd_conn(fd, until) = {fd: fd, buf: "", look: 0, st: 0, until: until, h: hd_bad(0), q: Nil, r: Nil, got: 0, parts: Nil, sst: Nil, ck: 2, left: 0, out: "", pos: 0, keep: true, armed: 1, from: 0}
+fn hd_keepc(s, c) = {s with cs: hd_mset(s.cs, c.fd, [c])}
+fn hd_recv(s, fd) = let n = sys_call(45, fd, buf_addr(s.rb), 65536, 0, 0) in if n > 0 then {n: n, data: buf_to_str(s.rb, 0, n)} else if n == 0 - 11 or n == 0 - 4 then {n: 0 - 2, data: ""} else {n: 0, data: ""}
+fn hd_route1(c) = c.r[0]
+fn hd_flow(c) = let r = hd_route1(c) in r.stream[0]
+fn hd_dropst(c) = match c.sst
+    Nil        => 0
+    Cons(v, t) => let x = hd_flow(c) in let f = x.drop in let z = hd_try(fn(w) => f(v)) in 0
+fn hd_gone(s, c) =
+    let a = hd_dropst(c) in
+    let b = epoll_del(s.ep, c.fd) in
+    let z = net_close(c.fd) in
+    hd_listen({s with cs: hd_mset(s.cs, c.fd, Nil), n: s.n - 1})
+## listening is put aside while the process has all the connections it may have, or cannot take one
+fn hd_listen(s) = if s.paused and not s.stop and s.n < s.o.conns then (let z = epoll_add(s.ep, s.l, s.l, 1) in {s with paused: false}) else s
+fn hd_pause(s) = if s.paused then s else let z = epoll_del(s.ep, s.l) in {s with paused: true}
+fn hd_accept(s, k) =
+    if k == 0 then
+        s
+    else if s.n >= s.o.conns then
+        hd_pause(s)
+    else
+        let fd = net_tcp_accept(s.l) in
+        if fd == 0 - 11 or fd == 0 - 4 or fd == 0 - 103 then
+            s
+        else if fd < 0 then
+            hd_pause(s)
+        else
+            let x = net_set_nonblocking(fd, 1) + net_tcp_nodelay(fd, 1) + epoll_add(s.ep, fd, fd, 1) in
+            hd_accept(hd_keepc({s with n: s.n + 1}, hd_conn(fd, s.now + s.o.wait)), k - 1)
+fn hd_say(s, what) = os_fd_write(2, s.date + " httpd: " + what + (if count(what) > 0 and at(what, count(what) - 1) == "\n" then "" else "\n"))
+
+## an answer begins to go out
+fn hd_send(s, c, a) =
+    let keep = c.keep and not s.stop in
+    let y = (if s.o.log == 1 then hd_log(s, c, a) else 0) in
+    hd_flush(s, {c with st: 3, out: hd_bytes(a, c.h, keep, s.o.gzip, s.date), pos: 0, keep: keep, until: s.now + s.o.wait, parts: Nil, sst: Nil, q: Nil})
+fn hd_log(s, c, a) =
+    let us = (if c.from == 0 then 0 else (os_monotonic_ns() - c.from) / 1000) in
+    let what = (if c.h.method == "" then "-" else c.h.method + " " + c.h.target) in
+    os_fd_write(1, dt_format(s.sec, 0, "%Y-%m-%dT%H:%M:%SZ") + " " + (net_peer_addr(c.fd)).ip + " " + what + " " + str(a.status) + " " + str(count(a.body)) + " " + str(us) + "us\n")
+fn hd_arm(s, c, what) = if c.armed == what then c else let z = epoll_mod(s.ep, c.fd, c.fd, what) in {c with armed: what}
+fn hd_flush(s, c) =
+    if c.pos >= count(c.out) then
+        hd_sent(s, {c with out: ""})
+    else
+        let e = hd_min(c.pos + 262144, count(c.out)) in
+        let n = net_send_some(c.fd, if c.pos == 0 and e == count(c.out) then c.out else slice(c.out, c.pos, e)) in
+        if n < 0 then hd_gone(s, c) else if n == 0 then hd_keepc(s, hd_arm(s, c, 4)) else hd_flush(s, {c with pos: c.pos + n, until: s.now + s.o.wait})
+fn hd_sent(s, c) =
+    if c.keep then
+        let d = {hd_arm(s, c, 1) with st: 0, look: 0, until: s.now + (if c.buf == "" then s.o.idle else s.o.wait), r: Nil, got: 0, ck: 2, left: 0} in
+        let g = hd_keepc(s, d) in
+        if c.buf == "" then g else {g with again: c.fd}
+    else if c.buf == "" and c.left == 0 then
+        hd_gone(s, c)
+    else
+        let z = net_shutdown_write(c.fd) in
+        hd_keepc(s, {hd_arm(s, c, 1) with st: 4, buf: "", until: s.now + 2000})
+## a request that cannot be answered as it is: nothing after it on this connection can be trusted (left 1: there may be more to come)
+fn hd_refuse(s, c, status) = let z = hd_dropst(c) in hd_send(s, {c with keep: false, left: 1, sst: Nil}, hd_error(status, hd_reason(status)))
+fn hd_trap(s, c, err) = let w = hd_say(s, c.h.method + " " + c.h.target + ": " + err) in hd_error(500, hd_reason(500))
+
+## the bytes that are here, as far as they go
+fn hd_step(s, c) = if c.st == 0 then hd_onhead(s, c) else if c.st == 1 then hd_onbody(s, c) else if c.st == 2 then hd_onchunks(s, c) else hd_keepc(s, c)
+fn hd_onhead(s, c) =
+    if count(c.buf) >= 2 and c.ck == 2 and ord_at(c.buf, 0) == 13 and ord_at(c.buf, 1) == 10 then
+        hd_onhead(s, {c with buf: slice(c.buf, 2, count(c.buf)), ck: 1, look: 0})
+    else
+        let e = hd_end(c.buf, if c.look > 3 then c.look - 3 else 0) in
+        if e < 0 and count(c.buf) <= s.o.head then
+            hd_keepc(s, {c with look: count(c.buf)})
+        else if e < 0 or e > s.o.head then
+            hd_refuse(s, {c with h: hd_bad(431)}, 431)
+        else
+            let hs = slice(c.buf, 0, e) in
+            let h = hd_head(hs) in
+            let d = {c with h: h, buf: slice(c.buf, e + 4, count(c.buf)), ck: 2, from: if s.o.log == 1 then os_monotonic_ns() else 0} in
+            if h.status != 0 then hd_refuse(s, d, h.status) else hd_begin(s, d, hs, hd_origin(h.target))
+## "/a?b" or "http://host/a?b" -> "/a?b"
+fn hd_origin(t) = if ord_at(t, 0) == 47 then t else if count(t) > 7 and hd_is(t, 0, 7, "http://") then (let i = hd_chr(t, 47, 7) in if i < 0 then "/" else slice(t, i, count(t))) else ""
+fn hd_begin(s, c, head, t) =
+    let h = c.h in
+    let body = h.chunked or h.len > 0 in
+    let d = {c with keep: if h.ver == 1 then not h.close else h.keep and not h.close, left: if body then 1 else 0} in
+    let i = hd_chr(t, 63, 0) in
+    let path = (if i < 0 then t else slice(t, 0, i)) in
+    let ps = hd_parts(path, 1, Nil) in
+    if h.expect == 2 then
+        hd_refuse(s, d, 417)
+    else if h.target == "*" and h.method == "OPTIONS" then
+        hd_early(s, d, httpd_answer(204, "", ""))
+    else if t == "" or ps.ok == 0 then
+        hd_refuse(s, d, 400)
+    else
+        let m = hd_find(s.app.routes, h.method, ps.ps, "") in
+        hd_routed(s, d, m, {method: h.method, path: path, query: if i < 0 then "" else slice(t, i + 1, count(t)), head: head, hs: h.hs, ps: m.ps, body: "", file: "", size: 0, files: Nil, form: Nil, fd: c.fd, env: s.env}, body)
+fn hd_routed(s, c, m, q, body) = match m.r
+    Nil        =>
+        if m.allow == "" then
+            hd_early(s, c, hd_error(404, hd_reason(404)))
+        else
+            hd_early(s, c, httpd_with(if q.method == "OPTIONS" then httpd_answer(204, "", "") else hd_error(405, hd_reason(405)), "Allow", m.allow + ", OPTIONS"))
+    Cons(r, u) => hd_chosen(s, {c with q: [q], r: m.r}, r, body)
+## an answer before the body came: what is left of it is not read as another request
+fn hd_early(s, c, a) = hd_send(s, if c.left == 1 then {c with keep: false} else c, a)
+fn hd_chosen(s, c, r, body) =
+    if c.h.len > hd_max(s, c) then
+        hd_refuse(s, c, 413)
+    else if r.stream != Nil then
+        hd_start(s, c, body)
+    else
+        hd_wantbody(s, c, body)
+## the middlewares of a route that takes its body in pieces run before the body; 100 from the inner end is "go on"
+fn hd_start(s, c, body) =
+    let q = c.q[0] in
+    let us = s.app.uses in
+    let a = hd_try(fn(u) => hd_chain(us, q, fn(q2) => httpd_answer(100, "", ""))) in
+    if a.v == Nil then
+        hd_early(s, c, hd_trap(s, c, a.err))
+    else
+        let b = a.v[0] in
+        if b.status != 100 then
+            hd_early(s, c, b)
+        else
+            let x = hd_flow(c) in
+            let f = x.start in
+            let st = hd_try(fn(u) => f(q)) in
+            if st.v == Nil then hd_early(s, c, hd_trap(s, c, st.err)) else hd_wantbody(s, {c with sst: st.v, out: b.heads}, body)
+fn hd_wantbody(s, c, body) =
+    if not body then
+        hd_finish(s, c)
+    else
+        let z = (if c.h.expect == 1 and c.buf == "" then net_send_some(c.fd, "HTTP/1.1 100 Continue\r\n\r\n") else 0) in
+        hd_step(s, {c with st: if c.h.chunked then 2 else 1, until: s.now + s.o.wait, got: 0, left: if c.h.chunked then 0 else c.h.len})
+## a piece of the body: kept, or given to the route that takes pieces. Nil: the route stopped
+fn hd_piece(s, c, p) = let d = {c with got: c.got + count(p), until: hd_min(s.now + s.o.wait, c.until + count(p))} in if p == "" then [d] else hd_piece2(s, d, p)
+fn hd_piece2(s, c, p) = match c.sst
+    Nil         => [{c with parts: Cons(p, c.parts)}]
+    Cons(st, t) =>
+        let x = hd_flow(c) in
+        let f = x.piece in
+        let a = hd_try(fn(u) => f(st, p)) in
+        if a.v == Nil then (let w = hd_say(s, c.h.method + " " + c.h.target + ": " + a.err) in Nil) else [{c with sst: a.v}]
+fn hd_onbody(s, c) = let n = hd_min(count(c.buf), c.left) in hd_onbody2(s, c, n, hd_piece(s, c, slice(c.buf, 0, n)))
+fn hd_onbody2(s, c, n, p) = match p
+    Nil        => hd_refuse(s, c, 500)
+    Cons(d, t) => let e = {d with buf: slice(c.buf, n, count(c.buf)), left: c.left - n} in if e.left == 0 then hd_finish(s, e) else hd_keepc(s, e)
+fn hd_max(s, c) = let r = hd_route1(c) in if r.max < 0 then s.o.body else r.max
+fn hd_line(b, i) = if i + 1 >= count(b) then 0 - 1 else if ord_at(b, i) == 13 and ord_at(b, i + 1) == 10 then i else hd_line(b, i + 1)
+fn hd_hexnum(s, i, v) = let d = (if i < count(s) then hd_hexv(ord_at(s, i)) else 0 - 1) in if d < 0 then {i: i, v: v} else if i >= 12 then {i: 0, v: 0} else hd_hexnum(s, i + 1, v * 16 + d)
+## chunks (RFC 9112 7.1), as far as the bytes go: one step at a time, so that many small ones do not pile up
+fn hd_onchunks(s, c) = let g = hd_chunk(s, c) in if g.go == 1 then hd_onchunks(g.s, g.c) else g.s
+fn hd_over(s, c) = {go: 0, s: s, c: c}
+fn hd_more(s, c) = {go: 1, s: s, c: c}
+fn hd_chunk(s, c) =
+    if c.ck == 0 then
+        let n = hd_min(count(c.buf), c.left) in
+        if n == 0 then hd_over(hd_keepc(s, c), c) else hd_chunk0(s, c, n, hd_piece(s, c, slice(c.buf, 0, n)))
+    else if c.ck == 1 then
+        (if count(c.buf) < 2 then hd_over(hd_keepc(s, c), c) else if slice(c.buf, 0, 2) != "\r\n" then hd_over(hd_refuse(s, c, 400), c) else hd_more(s, {c with buf: slice(c.buf, 2, count(c.buf)), ck: 2}))
+    else
+        let e = hd_line(c.buf, 0) in
+        if e < 0 and count(c.buf) <= 1024 then
+            hd_over(hd_keepc(s, c), c)
+        else if e < 0 or e > 1024 then
+            hd_over(hd_refuse(s, c, 400), c)
+        else if c.ck == 2 then
+            hd_size(s, c, slice(c.buf, 0, e), slice(c.buf, e + 2, count(c.buf)))
+        else if e == 0 then
+            hd_over(hd_finish(s, {c with buf: slice(c.buf, 2, count(c.buf)), left: 0}), c)
+        else
+            let l = slice(c.buf, 0, e) in
+            let n = hd_tokend(l, 0) in
+            if c.left > 64 or hd_eol(l, 0) != e or n == 0 or n >= e or ord_at(l, n) != 58 then hd_over(hd_refuse(s, c, 400), c) else hd_more(s, {c with buf: slice(c.buf, e + 2, count(c.buf)), left: c.left + 1})
+fn hd_chunk0(s, c, n, p) = match p
+    Nil        => hd_over(hd_refuse(s, c, 500), c)
+    Cons(d, t) => hd_more(s, {d with buf: slice(c.buf, n, count(c.buf)), left: c.left - n, ck: if c.left == n then 1 else 0})
+fn hd_size(s, c, l, rest) =
+    let x = hd_hexnum(l, 0, 0) in
+    let k = hd_skip(l, x.i, count(l)) in
+    if x.i == 0 or hd_eol(l, 0) != count(l) or k < count(l) and ord_at(l, k) != 59 or k > x.i and k == count(l) then
+        hd_over(hd_refuse(s, c, 400), c)
+    else if c.got + x.v > hd_max(s, c) then
+        hd_over(hd_refuse(s, c, 413), c)
+    else
+        hd_more(s, {c with buf: rest, left: x.v, ck: if x.v == 0 then 3 else 0})
+
+## the request is whole: its answer
+fn hd_chain(us, q, last) = match us
+    Nil        => last(q)
+    Cons(u, t) => u(q, fn(q2) => hd_chain(t, q2, last))
+fn hd_finish(s, c) = match c.sst
+    Nil         =>
+        let r = hd_route1(c) in
+        let f = r.run in
+        let q0 = c.q[0] in
+        let us = s.app.uses in
+        let q = {q0 with body: str_join(hd_rev(c.parts, Nil), "")} in
+        let a = hd_try(fn(u) => hd_chain(us, q, f)) in
+        hd_send(s, {c with left: 0}, if a.v == Nil then hd_trap(s, c, a.err) else a.v[0])
+    Cons(st, t) =>
+        let x = hd_flow(c) in
+        let f = x.done in
+        let q = c.q[0] in
+        let a = hd_try(fn(u) => f(q, st)) in
+        let z = (if a.v == Nil then hd_dropst(c) else 0) in
+        let b = (if a.v == Nil then hd_trap(s, c, a.err) else a.v[0]) in
+        hd_send(s, {c with left: 0, sst: Nil}, {b with heads: b.heads + c.out})
+
+fn hd_read(s, c) =
+    let r = hd_recv(s, c.fd) in
+    if r.n == 0 - 2 or r.n > 0 and c.st == 4 then
+        s
+    else if r.n <= 0 then
+        hd_gone(s, c)
+    else
+        hd_step(s, {c with buf: if c.buf == "" then r.data else c.buf + r.data, until: if c.st == 0 and c.buf == "" then s.now + s.o.wait else c.until})
+fn hd_again(s) = if s.again < 0 then s else hd_again(hd_again2({s with again: 0 - 1}, hd_mget(s.cs, s.again)))
+fn hd_again2(s, v) = match v
+    Nil        => s
+    Cons(c, t) => hd_step(s, c)
+fn hd_get32(b, i) = buf_get(b, i) + 256 * buf_get(b, i + 1) + 65536 * buf_get(b, i + 2) + 16777216 * buf_get(b, i + 3)
+fn hd_events(s, i, n) =
+    if i >= n then
+        s
+    else
+        let fd = hd_get32(s.ev, i * 12 + 4) in
+        if fd == s.l then
+            hd_events(hd_accept(s, 64), i + 1, n)
+        else
+            hd_events(hd_again(hd_event(s, hd_mget(s.cs, fd))), i + 1, n)
+fn hd_event(s, v) = match v
+    Nil        => s
+    Cons(c, t) => if c.st == 3 then hd_flush(s, c) else hd_read(s, c)
+## no more connections; the silent ones end, the others have their answer first
+fn hd_stop(s) = let p = hd_pause(s) in hd_quiet({p with stop: true, end: s.now + s.o.drain}, hd_mlate(s.cs, 0 - 1, Nil))
+## the first process is no more: its end of the pipe is closed (looked at by itself, so that the wait is for sockets only)
+fn hd_orphan(s) = not s.stop and (epoll_wait_ev(s.pep, 0)).tag >= 0
+fn hd_quiet(s, fds) = match fds
+    Nil        => s
+    Cons(h, t) => hd_quiet(hd_quiet1(s, hd_mget(s.cs, h)), t)
+fn hd_quiet1(s, v) = match v
+    Nil        => s
+    Cons(c, t) => if c.st == 0 and c.buf == "" then hd_gone(s, c) else s
+fn hd_late(s, fds) = match fds
+    Nil        => s
+    Cons(h, t) => hd_late(hd_late1(s, hd_mget(s.cs, h)), t)
+fn hd_late1(s, v) = match v
+    Nil        => s
+    Cons(c, t) => if c.st == 1 or c.st == 2 then hd_refuse(s, c, 408) else if c.st == 0 and c.buf != "" then hd_refuse(s, {c with h: hd_bad(408), from: 0}, 408) else hd_gone(s, c)
+fn hd_date(sec) = dt_format(sec, 0, "%a, %d %b %Y %H:%M:%S GMT")
+fn hd_clock(s) =
+    let now = hd_ms() in
+    if now < s.sweep then
+        {s with now: now}
+    else
+        let sec = os_unix_time() in
+        let g = hd_listen({s with now: now, sweep: now + 500, sec: sec, date: if sec == s.sec then s.date else hd_date(sec)}) in
+        let l = hd_late(g, hd_mlate(g.cs, now, Nil)) in
+        if hd_orphan(l) then hd_stop(l) else l
+fn hd_wait(s) = let n = sys_call(232, s.ep, buf_addr(s.ev), 64, 500, 0) in if n < 0 then 0 else n
+fn hd_loop(s) =
+    let n = hd_wait(s) in
+    let g = hd_events(hd_clock(s), 0, n) in
+    if g.stop and (g.n == 0 or g.now > g.end) then 0 else hd_loop(g)
+fn hd_serve(o, app, l, pipe, k) =
+    let m = net_files(65536) in
+    let ep = epoll_create_fd() in
+    let pep = epoll_create_fd() in
+    let f = o.setup in
+    let env = f(k) in
+    let a = epoll_add(ep, l, l, 1) in
+    let b = epoll_add(pep, pipe, 1, 1) in
+    let sec = os_unix_time() in
+    hd_loop({o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, n: 0, now: hd_ms(), sweep: 0, sec: sec, date: hd_date(sec), env: env, paused: false, stop: false, end: 0, again: 0 - 1})
+
+## --- the processes -----------------------------------------------------------------------------------------------------------------
+## the first process listens, starts the others and starts again the ones that die; each of them ends when the first is no more
+fn hd_fork(o, app, l, p, k) = let pid = os_fork() in if pid == 0 then (let z = net_close(p % 10000) in let e = hd_serve(o, app, l, p / 10000, k) in os_exit(0)) else pid
+fn hd_spawn(o, app, l, p, k, acc) = if k < 0 then acc else hd_spawn(o, app, l, p, k - 1, Cons({pid: hd_fork(o, app, l, p, k), k: k, t: hd_ms()}, acc))
+fn hd_swap(ws, pid, w) = match ws
+    Nil        => Nil
+    Cons(h, t) => if h.pid == pid then Cons(w, t) else Cons(h, hd_swap(t, pid, w))
+fn hd_which(ws, pid) = match ws
+    Nil        => Nil
+    Cons(h, t) => if h.pid == pid then [h] else hd_which(t, pid)
+fn hd_watch(o, app, l, p, ws) =
+    let pid = os_waitpid(0 - 1) in
+    let w = hd_which(ws, pid) in
+    if w != Nil then
+        hd_watch(o, app, l, p, hd_swap(ws, pid, hd_reborn(o, app, l, p, w[0])))
+    else if pid < 0 then
+        "the processes of the server are gone (error " + str(0 - pid) + ")"
+    else
+        hd_watch(o, app, l, p, ws)
+fn hd_reborn(o, app, l, p, w) =
+    let a = os_fd_write(2, "httpd: process " + str(w.pid) + " ended, another takes its place\n") in
+    let b = (if hd_ms() - w.t < 1000 then os_sleep_ms(1000) else 0) in
+    {pid: hd_fork(o, app, l, p, w.k), k: w.k, t: hd_ms()}
+fn httpd_run(o, app) =
+    let l = net_tcp_listen_addr(o.ip, o.port) in
+    if l < 0 then
+        "cannot listen on " + o.ip + ":" + str(o.port)
+    else
+        let z = net_set_nonblocking(l, 1) in
+        let f = o.ready in
+        let y = f(net_local_port(l)) in
+        let p = os_pipe_new() in
+        hd_watch(o, app, l, p, hd_spawn(o, app, l, p, (if o.workers > 0 then o.workers else os_cpu_count()) - 1, Nil))
+
+## --- tests of the reading (the server itself: httpd_ok.src) -----------------------------------------------------------------------
+fn hd_t(s) = let h = hd_head(s) in h.status
+fn hd_tok() = "GET /a?b HTTP/1.1\r\nHost: x"
+fn test_httpd_heads() =
+    hd_t(hd_tok()) == 0 and hd_t("GET /a HTTP/1.0") == 0 and hd_t("GET /a HTTP/1.1") == 400 and hd_t(hd_tok() + "\r\nHost: y") == 400 and hd_t("GET  /a HTTP/1.1\r\nHost: x") == 400 and hd_t("GET /a  HTTP/1.1\r\nHost: x") == 400 and hd_t("GET /a HTTP/2.0\r\nHost: x") == 505 and
+    hd_t(hd_tok() + "\r\nA : 1") == 400 and hd_t(hd_tok() + "\r\nA: 1\r\n b") == 400 and hd_t(hd_tok() + "\r\nA: 1\nB: 2") == 400 and hd_t(hd_tok() + "\r\nA: 1\rB") == 400 and hd_t(hd_tok() + "\r\nA: 1" + chr(0)) == 400 and hd_t(hd_tok() + "\r\n: 1") == 400 and hd_t("GET /a#b HTTP/1.1\r\nHost: x") == 400
+fn test_httpd_one_length() =
+    hd_t(hd_tok() + "\r\nContent-Length: 5\r\nTransfer-Encoding: chunked") == 400 and hd_t(hd_tok() + "\r\nContent-Length: 5\r\nContent-Length: 5") == 400 and hd_t(hd_tok() + "\r\nContent-Length: +5") == 400 and hd_t(hd_tok() + "\r\nContent-Length: 5, 5") == 400 and hd_t(hd_tok() + "\r\nContent-Length: ") == 400 and
+    hd_t(hd_tok() + "\r\nTransfer-Encoding: gzip, chunked") == 501 and hd_t(hd_tok() + "\r\nTransfer-Encoding: xchunked") == 501 and hd_t("GET / HTTP/1.0\r\nTransfer-Encoding: chunked") == 400 and hd_t(hd_tok() + "\r\nTransfer-Encoding: Chunked") == 0
+fn hd_tgz(v) = (hd_head("GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: " + v)).gz
+fn test_httpd_encodings() = hd_tgz("gzip") and hd_tgz("br, gzip;q=0.5") and hd_tgz("*") and not hd_tgz("gzip;q=0") and not hd_tgz("br") and not hd_tgz("gzip;q=0.000, br") and not hd_tgz("xgzip")
+fn hd_tfit(pat, path) = let p = hd_parts(path, 1, Nil) in let f = hd_fit(hd_segs(pat, 1, Nil), p.ps, Nil) in if p.ok == 1 and f.ok then "y" + str_join(hd_tvals(f.ps), "|") else "n"
+fn hd_tvals(ps) = match ps
+    Nil        => Nil
+    Cons(h, t) => Cons(h.n + "=" + h.v, hd_tvals(t))
+fn test_httpd_addresses() =
+    hd_tfit("/a/<id:int>", "/a/42") == "yid=42" and hd_tfit("/a/<id:int>", "/a/4x") == "n" and hd_tfit("/a/<id:int>", "/a/99999999999999999999") == "n" and hd_tfit("/a/<id:int>", "/a/") == "n" and hd_tfit("/a/<n>", "/a/b%2Fc%20d") == "yn=b/c d" and hd_tfit("/a/<n>", "/a/b/c") == "n" and hd_tfit("/", "/") == "y" and hd_tfit("/a", "/a/") == "n" and
+    hd_tfit("/f/<p:path>", "/f/a/b.txt") == "yp=a/b.txt" and hd_tfit("/f/<p:path>", "/f/a/../b") == "n" and hd_tfit("/f/<p:path>", "/f/%2e%2e/b") == "n" and hd_tfit("/f/<p:path>", "/f/a%2fb") == "n" and hd_tfit("/a/<n>", "/a/%00") == "n" and hd_tfit("/a/<n>", "/a/%4") == "n"
+fn test_httpd_pairs_and_uuid() = hd_tfit("/<u:uuid>", "/123e4567-e89b-12d3-a456-426614174000") == "yu=123e4567-e89b-12d3-a456-426614174000" and hd_tfit("/<u:uuid>", "/123e4567-e89b-12d3-a456-42661417400g") == "n" and hd_pair("a=1&b=x+y%21&b=2", "b", 0) == "x y!" and hd_pair("a", "a", 0) == ""
+fn hd_tshape(t) = hd_shape(hd_words("item:str qty:int note:str? tags:list?", 0, Nil), (json_parse(t)).value)
+fn test_httpd_shapes() =
+    hd_tshape("\{\"item\": \"a\", \"qty\": 3}") == "" and hd_tshape("\{\"item\": \"a\"}") == "'qty' is missing" and hd_tshape("\{\"item\": \"a\", \"qty\": 3.5}") == "'qty' must be a whole number" and hd_tshape("\{\"item\": \"a\", \"qty\": \"3\"}") == "'qty' must be a whole number" and hd_tshape("\{\"item\": 1, \"qty\": 3}") == "'item' must be a text" and
+    hd_tshape("\{\"item\": \"a\", \"qty\": 3, \"note\": null, \"tags\": 1}") == "'tags' must be a list"
+fn hd_tform() = "before\r\n--xY\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n--x\r\n--xY\r\ncontent-disposition: form-data; name=\"f\"; filename=\"C:\\\\d\\\\b \\\"c\\\".txt\"\r\nContent-Type: text/plain\r\n\r\n\r\n-\r\n--x\r\r\n--xY\r\nContent-Disposition: form-data; name=e\r\n\r\n\r\n--xY--\r\nafter"
+fn hd_tfeed(m, s, i, k) = if i >= count(s) then m else hd_tfeed(hd_mpiece(m, slice(s, i, hd_min(i + k, count(s)))), s, i + k, k)
+## the same form whole, and cut at every k bytes
+fn hd_tforms(k) =
+    if k > 40 then
+        true
+    else
+        let m = hd_tfeed(hd_mstart("multipart/form-data; charset=x; boundary=\"xY\""), hd_tform(), 0, if k == 40 then 10000 else k) in
+        let f = m.files[0] in
+        let d = fs_read_file(f.file) in
+        let ok = m.err == "" and m.st == 3 and count(m.files) == 1 and f.name == "f" and f.filename == "b \"c\".txt" and f.type == "text/plain" and f.size == 9 and d == "\r\n-\r\n--x\r" in
+        let z = hd_mdrop(m) in
+        ok and hd_pget(m.form, "a") == "one\r\n--x" and count(m.form) == 2 and fs_path_exists(f.file) == 0 and hd_tforms(k + 1)
+fn test_httpd_forms_cut_anywhere() = hd_tforms(1)
+fn hd_tbad(ct, s) = let m = hd_tfeed(hd_mstart(ct), s, 0, 7) in m.err != "" or m.st != 3
+fn test_httpd_forms_refused() = hd_tbad("text/plain", "") and hd_tbad("multipart/form-data", "--\r\n") and hd_tbad("multipart/form-data; boundary=b", "--b\r\n\r\n\r\nx\r\n--b--") and hd_tbad("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=a\r\n\r\nx") and hd_tbad("multipart/form-data; boundary=b", "--bx\r\n")

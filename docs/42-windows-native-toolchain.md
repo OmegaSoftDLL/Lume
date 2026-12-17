@@ -232,7 +232,7 @@ Memory semantics of the Win64 layer, each one matching Linux:
   left to the system, so the process ends with `STATUS_ILLEGAL_INSTRUCTION`, which `wait4` reports as signal 4, as
   Linux reports `SIGILL`.
 - File descriptors are small integers from a table, as on Linux: 0-2 are the standard handles and a new descriptor
-  takes the lowest free number from 3 (`EMFILE` past 1024). Console input in cooked mode loses its `\r`, so a line
+  takes the lowest free number from 3 (`EMFILE` past 4096). Console input in cooked mode loses its `\r`, so a line
   read from a terminal ends in `\n` as on Linux.
 
 A child of `os_fork` is a separate process with its own copy of the heap (§7), so its collector and the parent's
@@ -348,7 +348,7 @@ which the real fork and Winsock now pass in isolation (20/20); the full re-run i
 | 2 | Shared memory: `os_shm_map` on a pagefile section, shared with a real-fork child (`MapViewOfFileNuma2`): **done 2026-11-13** (`t/shm.src`) | small |
 | 3 | Native installer without POSIX tools (`scripts/install.src` on `hostio`, `.exe` names, `bin/lume.exe`); an installed `lume.exe` resolves `use` from outside the checkout: **done 2026-11-13** | small |
 | 4 | Finish the gates that build and run native programs: tv, tv_rt, soak, safety_envelope, crypto, cert_source, synergy, smt_cert, lcaas_scale (`/usr/bin/time`) | medium |
-| 5 | epoll: `epoll_create1` / `epoll_ctl` / `epoll_wait` in the layer (pipes by `PeekNamedPipe`, sockets by `WSAPoll`, level-triggered): **done 2026-11-13** (`t/epoll.src`, `t/epoll_sock.src`). It polls every 0.2 ms while nothing is ready; an IOCP wake-up would remove that latency | medium |
+| 5 | epoll: `epoll_create1` / `epoll_ctl` / `epoll_wait` in the layer (pipes by `PeekNamedPipe`, sockets by `WSAPoll`, level-triggered): **done 2026-11-13** (`t/epoll.src`, `t/epoll_sock.src`). Since 2026-12-17 the sockets of the list (up to 4096) wait in one `WSAPoll`, so a server at rest uses no processor; pipes are still looked at every 0.2 ms | medium |
 | 6 | io_uring: the three system calls answer as Linux (queues are empty: no builtin maps the rings): **done 2026-11-13** (`t/uring.src`). A ring-mapping builtin would need SQE execution in the layer | medium |
 | 7 | C FFI: Win64 ABI stubs, `--link` DLLs (`-lc` = `ucrtbase.dll`), start-up binding with the ld.so message and status 127: **done 2026-11-13** (`t/ffi.src`, `t/ffi_win64_args.src`). Library output (`.so` / `.dll`) is not migrated on either system | medium |
 | 8 | `scripts/lume_legacy.sh` routes (pkg `~publish` / `~audit`, `.lume` surfaces, the `.wasm` target, `fmt` outside `.src`, `self` with `LUME_HOME`): rewrite in Lume (POSIX sh today) | large |

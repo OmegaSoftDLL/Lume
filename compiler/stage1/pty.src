@@ -79,9 +79,11 @@ fn pty_coord(cols, rows) = bit_or(bit_and(cols, 65535), bit_shl(bit_and(rows, 65
 fn pty_winsize(cols, rows) = let b = buf_set(buf_set(buf_new(8), 0, bit_and(rows, 255)), 1, bit_and(bit_shr(rows, 8), 255)) in buf_set(buf_set(b, 2, bit_and(cols, 255)), 3, bit_and(bit_shr(cols, 8), 255))
 ## STARTUPINFOEXW (x64): STARTUPINFOW is 104 bytes, then LPPROC_THREAD_ATTRIBUTE_LIST at 104; total 112.
 ## cb (DWORD at 0) must be sizeof = 112; lpAttributeList (pointer at 104) is the initialized attribute list.
-fn pty_si(al) = let b = pty_put64(buf_new(112), 0, 112, 0) in pty_put64(b, 104, buf_addr(al), 0)
+## dwFlags (60) = STARTF_USESTDHANDLES with no handles: without it the child takes the standard handles of this process when they
+## are a file or a pipe, and writes there and not to the pseudo console
+fn pty_si(al) = let b = buf_set(pty_put64(buf_new(112), 0, 112, 0), 61, 1) in pty_put64(b, 104, buf_addr(al), 0)
 
-fn pty_none() = {ok: 0, plat: pty_plat(), hpc: 0, win: 0 - 1, rout: 0 - 1, hproc: 0, pid: 0}
+fn pty_none() = {ok: 0, plat: pty_plat(), hpc: 0, win: 0 - 1, rout: 0 - 1, hproc: 0, pid: 0, cols: 0, rows: 0}
 
 ## --- Windows ConPTY ------------------------------------------------------------------------------------------------
 ## CreatePipe(&hRead, &hWrite, lpSecAttr 0, nSize 0): both ends are HANDLEs (64-bit), kept with pty_u64.
@@ -99,14 +101,10 @@ fn pty_open_win(cols, rows) =
   else let hpc = pty_u64(phpc, 0) in
   let c1 = pty_closeh(ip.r) in
   let c2 = pty_closeh(op.w) in
-  {ok: 1, plat: "windows", hpc: hpc, win: ip.w, rout: op.r, hproc: 0, pid: 0}
+  {ok: 1, plat: "windows", hpc: hpc, win: ip.w, rout: op.r, hproc: 0, pid: 0, cols: cols, rows: rows}
 
-## NOTE (LumeDesk #31a): the child attaches to the pseudoconsole and its output flows through the pipe ONLY when the
-## parent has no console of its own -- a service, a --subsystem windows GUI, or any process not started from a console.
-## That is how the LumeDesk agent runs, so there it works (verified: cmd.exe's output arrives on the pipe). When the
-## parent itself owns a console (e.g. `lume run` on a terminal), Windows attaches the console child to the PARENT's
-## console instead, so its output appears there and only the pseudoconsole's init bytes reach the pipe. Run the host
-## without a console to capture a child's output.
+## The output of the child comes through the pipe whatever this process has for its own output (a console, a file, a pipe, nothing): see
+## pty_si.
 ## Build STARTUPINFOEXW + a one-entry attribute list carrying PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE (0x00020016),
 ## then CreateProcessW(NULL, cmdline*, 0, 0, bInherit FALSE, EXTENDED_STARTUPINFO_PRESENT 0x00080000, 0, 0, &si, &pi).
 fn pty_spawn_win(p, cmdline) =
@@ -186,31 +184,35 @@ fn pty_exit_code(pty) = let w = pty_wait(pty) in if w.done == 1 then w.code else
 ## open /dev/ptmx (O_RDWR|O_NOCTTY = 258), unlock (TIOCSPTLCK 0x40045431 set to 0), read the slave number
 ## (TIOCGPTN 0x80045430), set the window size (TIOCSWINSZ 0x5414) and make the master non-blocking (fcntl F_SETFL
 ## O_NONBLOCK). The slave number is carried in the handle's `hpc` field for the child to open /dev/pts/N.
+## macOS: TIOCPTYGRANT, TIOCPTYUNLK and TIOCPTYGNAME, which names the other side /dev/ttysNNN.
+fn pty_slave_lin(m) = let b = buf_new(4) in let u = sys_call(16, m, 1074025521, buf_addr(b), 0, 0) in let n = buf_new(4) in let g = sys_call(16, m, 2147767344, buf_addr(n), 0, 0) in if u < 0 or g < 0 then 0 - 1 else pty_u32(n, 0)
+fn pty_slave_mac(m) = let g = sys_call(16, m, 536900692, 0, 0, 0) in let u = sys_call(16, m, 536900690, 0, 0, 0) in let b = buf_new(128) in let n = sys_call(16, m, 1082160211, buf_addr(b), 0, 0) in if g < 0 or u < 0 or n < 0 or buf_to_str(b, 0, 9) != "/dev/ttys" then 0 - 1 else pty_digits(b, 9, 0)
+fn pty_digits(b, i, v) = let c = buf_get(b, i) in if c < 48 or c > 57 then v else pty_digits(b, i + 1, v * 10 + c - 48)
+fn pty_slave_name(n) = if pty_plat() == "macos" then "/dev/ttys" + (if n < 10 then "00" else if n < 100 then "0" else "") + str(n) else "/dev/pts/" + str(n)
+## macOS takes the size only once the other side is open: the child gives it
+fn pty_size_mac(p, s) = if pty_plat() == "macos" then (let b = pty_winsize(p.cols, p.rows) in sys_call(16, s, 21524, buf_addr(b), 0, 0)) else 0
 fn pty_open_lin(cols, rows) =
   let mz = pty_cz("/dev/ptmx") in
   let mza = buf_addr(mz) in
   let m = sys_call(2, mza, 258, 0, 0, 0) in
   if m < 0 then pty_none() else
-  let ub = buf_new(4) in
-  let uba = buf_addr(ub) in
-  let u = sys_call(16, m, 1074025521, uba, 0, 0) in
-  let nbuf = buf_new(4) in
-  let g = sys_call(16, m, 2147767344, buf_addr(nbuf), 0, 0) in
-  if u < 0 or g < 0 then (let c = sys_call(3, m, 0, 0, 0, 0) in pty_none()) else
+  let no = (if pty_plat() == "macos" then pty_slave_mac(m) else pty_slave_lin(m)) in
+  if no < 0 then (let c = sys_call(3, m, 0, 0, 0, 0) in pty_none()) else
   let wsz = pty_winsize(cols, rows) in
   let wsa = buf_addr(wsz) in
   let sw = sys_call(16, m, 21524, wsa, 0, 0) in
   let nb = sys_call(72, m, 4, 2048, 0, 0) in
-  {ok: 1, plat: "linux", hpc: pty_u32(nbuf, 0), win: m, rout: m, hproc: 0, pid: 0}
+  {ok: 1, plat: "linux", hpc: no, win: m, rout: m, hproc: 0, pid: 0, cols: cols, rows: rows}
 
 ## In the child: become a session leader (setsid 112), open the slave, make it the controlling tty (TIOCSCTTY
 ## 0x540E), wire it to stdin/stdout/stderr, drop the master, then exec `/bin/sh -c cmdline`.
 fn pty_child_lin(p, cmdline) =
   let sid = sys_call(112, 0, 0, 0, 0, 0) in
-  let sz = pty_cz("/dev/pts/" + str(p.hpc)) in
+  let sz = pty_cz(pty_slave_name(p.hpc)) in
   let sza = buf_addr(sz) in
   let s = sys_call(2, sza, 2, 0, 0, 0) in
   let ct = sys_call(16, s, 21518, 0, 0, 0) in
+  let ws = pty_size_mac(p, s) in
   let d0 = sys_call(33, s, 0, 0, 0, 0) in
   let d1 = sys_call(33, s, 1, 0, 0, 0) in
   let d2 = sys_call(33, s, 2, 0, 0, 0) in
@@ -223,25 +225,31 @@ fn pty_spawn_lin(p, cmdline) = let pid = sys_call(57, 0, 0, 0, 0, 0) in if pid =
 ## pty_spawn_as(pty, uid, gid, cmdline) runs the remote shell as a specific user, never as root (owner's rule, LumeDesk
 ## #31b). Linux child: after setsid it opens the pts (as root, which can), makes it the controlling tty and wires it to
 ## 0/1/2, then drops privileges -- setgroups(0) clears supplementary groups, setgid(gid) before setuid(uid) (once the
-## uid is dropped the gid can no longer change) -- and execs /bin/sh as the user. On Windows uid/gid do not apply: the
+## uid is dropped the gid can no longer change) -- and execs /bin/sh as the user. When one of them is refused (the caller
+## is not root) there is no shell: the child ends with status 126. On Windows uid/gid do not apply: the
 ## call REFUSES there ({ok:0}, no process). It used to start the shell as the calling user, which for a service is
 ## SYSTEM: the opposite of what was asked. Windows callers name the user by the WTS session (pty_spawn_as_session).
 fn pty_child_lin_as(p, cmdline, uid, gid) =
   let sid = sys_call(112, 0, 0, 0, 0, 0) in
-  let sz = pty_cz("/dev/pts/" + str(p.hpc)) in
+  let sz = pty_cz(pty_slave_name(p.hpc)) in
   let sza = buf_addr(sz) in
   let s = sys_call(2, sza, 2, 0, 0, 0) in
   let ct = sys_call(16, s, 21518, 0, 0, 0) in
+  let ws = pty_size_mac(p, s) in
   let d0 = sys_call(33, s, 0, 0, 0, 0) in
   let d1 = sys_call(33, s, 1, 0, 0, 0) in
   let d2 = sys_call(33, s, 2, 0, 0, 0) in
   let cm = sys_call(3, p.win, 0, 0, 0, 0) in
   let cs = (if s > 2 then sys_call(3, s, 0, 0, 0, 0) else 0) in
+  let root = sys_call(107, 0, 0, 0, 0, 0) == 0 in
   let sg = sys_call(116, 0, 0, 0, 0, 0) in
   let dg = sys_call(106, gid, 0, 0, 0, 0) in
   let du = sys_call(105, uid, 0, 0, 0, 0) in
-  let e = os_exec("/bin/sh", pty_pc2("-c", cmdline)) in
-  os_exit(127)
+  if dg != 0 or du != 0 or sg != 0 and root then
+    os_exit(126)
+  else
+    let e = os_exec("/bin/sh", pty_pc2("-c", cmdline)) in
+    os_exit(127)
 fn pty_spawn_lin_as(p, cmdline, uid, gid) = let pid = sys_call(57, 0, 0, 0, 0, 0) in if pid == 0 then pty_child_lin_as(p, cmdline, uid, gid) else if pid < 0 then {p with ok: 0} else {p with pid: pid}
 fn pty_spawn_as(p, uid, gid, cmdline) = if p.ok == 0 then p else if pty_win() then {p with ok: 0} else pty_spawn_lin_as(p, cmdline, uid, gid)
 fn pty_run_as(cmdline, cols, rows, uid, gid) = if pty_win() then pty_none() else pty_spawn_as(pty_open(cols, rows), uid, gid, cmdline)
@@ -298,4 +306,16 @@ fn test_pty_as_user_refuses_where_it_cannot_be_honoured() =
 fn test_pty_wait_absent() = let w = pty_wait(pty_none()) in w.done == 1 and w.code == 0
 fn test_pty_wait_detects_exit() = if pty_plat() == "none" then true else let p = pty_run((if pty_win() == 1 then "cmd /c exit 5" else "/bin/sh -c 'exit 5'"), 80, 24) in if p.ok == 0 then true else let w = pty_wait_poll(p, 40) in let c = pty_close(p) in w.done == 1 and w.code == 5
 fn pty_wait_poll(p, n) = if n <= 0 then {done: 0, code: 0 - 1} else let w = pty_wait(p) in if w.done == 1 then w else let s = os_sleep_ms(30) in pty_wait_poll(p, n - 1)
-fn test_pty_echo_roundtrip() = if os_getenv("LUME_TEST_PTY") != "1" then true else let p = pty_run("echo lume-pty-ok", 80, 24) in if p.ok == 0 or p.pid == 0 then false else let out = pty_read_wait(p, 3000) in let c = pty_close(p) in pty_contains(out, "lume-pty-ok") == 1
+fn test_pty_echo_roundtrip() = let p = pty_run(if pty_win() then "cmd /c echo lume-pty-ok" else "echo lume-pty-ok", 80, 24) in if p.ok == 0 or p.pid == 0 then false else let out = pty_read_wait(p, 3000) in let c = pty_close(p) in pty_contains(out, "lume-pty-ok") == 1
+## Linux and macOS: the shell has a real terminal of the size asked for, and it is its controlling one
+fn test_pty_is_a_terminal_of_its_size() = if pty_win() then true else let p = pty_run("stty size < /dev/tty; tty | cut -c1-8", 90, 31) in let out = pty_read_wait(p, 5000) in let z = pty_resize(p, 70, 20) in let c = pty_close(p) in pty_contains(out, "31 90") == 1 and pty_contains(out, "/dev/") == 1 and z == 1
+## as another user: the shell runs as that user when the caller may ask for it, and there is no shell when not (status 126)
+fn test_pty_as_another_user() =
+    if pty_win() then
+        true
+    else
+        let p = pty_run_as("id -u; id -g; echo shell", 80, 24, 12345, 23456) in
+        let out = pty_read_wait(p, 5000) in
+        let w = pty_wait_poll(p, 100) in
+        let c = pty_close(p) in
+        if sys_call(107, 0, 0, 0, 0, 0) == 0 then pty_contains(out, "12345") == 1 and pty_contains(out, "23456") == 1 and w.code == 0 else pty_contains(out, "shell") == 0 and w.done == 1 and w.code == 126

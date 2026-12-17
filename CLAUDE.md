@@ -50,6 +50,17 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   a separate command.
 - VALIDATION OF 1567289e: Acer 438 ok, 1 failed (track-R: first `lume run x.wasm`, fixed in a1ae3a26, then the missing lwasm, above), every extra rc=0; Mac 175 of 176 files,
   0 failed (the last one was cut short). Rounds on 1047f0ac were running when this was written.
+- HTTP SERVER (request 148, 2026-12-17): `httpd.src` (`hd_*`; tests httpd_ok.src; docs/51). Forked workers share the listener; the
+  first process holds a pipe the workers watch, so they drain when it ends. Two layer rules came out of it, both were wrong on
+  Windows and on macOS: an accepted socket never inherits O_NONBLOCK, and EPOLLRDHUP is told only to who asked for it.
+- WINDOWS LAYER (2026-12-17): 4096 descriptors (was 1024), epoll of 4096 in one WSAPoll that really waits, getpeername, the
+  O_NONBLOCK of a descriptor kept across fork, inheritable handles not duplicated twice. FORK: the child is made inside a
+  kill-on-close job until it runs: a parent killed in the middle left it suspended for ever, holding ports and pipes (36 of 40
+  tries; netctl_ok `test_a_fork_cut_in_the_middle_leaves_nothing`).
+- PTY: macOS had none (the Darwin layer had no setsid, setuid, setgid, setgroups, TIOCSCTTY, TIOCSWINSZ; `pty_slave_mac`). The old note
+  that a ConPTY gives the output only to a host without a console was wrong: the child took the standard handles of the host;
+  STARTF_USESTDHANDLES with none (`pty_si`) cures it. `pty_spawn_as` without root: no shell, status 126 (it ran the shell as the caller).
+- VALIDATION OF 76ae67ba: Acer 439 passed, 0 failed; Mac universe at 1047f0ac clean. Nothing has run on the Acer after it.
 - TARGETS (request 160, 2026-12-17): `qasm3` compiles the program (`lqasm.src`, `lq_*`: each integer function is a reversible
   circuit `lume_f`; `lqs_*` simulates it; [T0901] when the recursion depth depends on an input; `LUME_QASM_BITS`).
   `ltgproof.src` (`tp_*` Fourier-Motzkin with a 2^30 range check, `ts_*` for `requires` at the call sites): a target leaves
