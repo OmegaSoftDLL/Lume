@@ -34,6 +34,10 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   Tests: clr_ok (LUME_TEST_DOTNET = the root of a user-installed .NET), clr_win_ok, napi_ok (LUME_TEST_NAPI, LUME_TEST_RT_node).
   lasm writes shared libraries WITH imports on ELF and Mach-O (`asmso`, `asmmacho_so`: stubs after the code, GLOB_DAT /
   bind opcodes); PT_GNU_STACK in every dynamic ELF (headers are 288 / 232 bytes now: `cbias` must follow).
+- LIBRARY MEMORY (request 15): `__lume_lib_init` leaves `__gc_off` = 2 (not 1: LUME_GC=off) and `gc_library()` turns the
+  collector on; the export stub sets `__gc_stack_top` at the outermost call. C interface of a library: lcaas `@mode c-abi`
+  (parse only), `scripts/cabi_header_selftest.src`. NEVER commit lmanual.src without building the driver: `{a, b}` in a
+  row is an interpolation hole.
 - WINDOWS FAULT HANDLER (`__win_veh`): it answers only for faults of its own image (`.Lws_base`). Before, a Lume DLL loaded by
   a Lume program took the program's lazy-memory faults for errors, and a division by zero inside the JVM or .NET ended
   the process. `-o X.dll` works from Linux too. sync_win64_layer moves rt_win64_layer to the end of

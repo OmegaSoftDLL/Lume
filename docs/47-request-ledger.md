@@ -34,7 +34,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 12 | The nine ecosystems of manual 6.2.1 | done: nothing invented, each flag is its check |
 | 13 | Virtual game pad (requests 68, 71) | outside: no pad to test; ViGEmBus is the owner's decision |
 | 14 | USB redirection | outside: third-party driver, the owner's decision |
-| 15 | A Lume library called by C never collects memory | open |
+| 15 | A Lume library called by C never collects memory | done: `gc_library()`; `use std/napi` calls it |
 | 16 | gRPC compression, bidirectional streaming, server | part: compression done |
 
 ## C. Compiler and language
@@ -94,7 +94,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 50 | Swift import through a generated shim | confirm |
+| 50 | Swift import through a generated shim | done: run on the Mac; it wrote nothing for most libraries before |
 | 51 | Mach-O, cocoa, Darwin layer, Apple Silicon, universal binary | part: Intel done; Apple Silicon open |
 | 52 | Battery, universe and performance on macOS | part: universe and benchmark done |
 | 53 | Complete runtime on aarch64, riscv64, wasm, bare metal, GPU | open (wasm: 125) |

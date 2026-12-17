@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **.NET inside the process** (`use std/clr`): the CoreCLR of an installed .NET 8 or newer, any public type of the base
   library or of a .dll, exceptions as text. No SDK, no helper file.
 - **Lume inside Node.js** (`use std/napi`): a native addon written in Lume. Node-API, no C++ and no node-gyp.
+- `gc_library()` (`use std/arena`): the memory of a library called by C is collected, when the program that calls it keeps
+  no pointer into it between calls. It was never collected before.
 - **A shared library written in Lume may import functions of other libraries on Linux and macOS** (`extern "c" fn`,
   `## @link`, `use std/cabi`), as on Windows.
 - **Foreign programs with the least permissions** (`use std/confine`, `chameleon_run_confined`,
@@ -34,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lume build -o X.dll` on Linux wrote a file Windows could not load.
 - A pinned library opened twice is one library.
 - An error about a function that the program never calls was placed at a comment of another module that mentions it.
+- `--emit-c-header` on a library, and the header and Swift file of a macOS library build: one prototype per
+  `pub extern "c"` function with its declared types (double and float included). A library that returned a text, or
+  used anything outside 64-bit integers, got no files and no message; test functions were listed.
 - [A0003] names a C function's result as one of its causes.
 - `lume build --target`: a `print` of a text is refused ([T0900]) on the targets that print integers only (web, wasi,
   riscv64, PTX, SPIR-V, HDL, microcontrollers); it compiled and printed 0.
