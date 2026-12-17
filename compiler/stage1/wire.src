@@ -1,0 +1,269 @@
+## wire.src -- a connection to a server for who writes a client of it (`use std/wire`): TCP, a unix socket or TLS 1.3, read by lengths or by
+## lines. redis, mysql, nats, amqp and kafka of this library are written on it.
+##
+##   wire_url(text) -> {ok, err, scheme, user, password, host, port, path, query}    "nats://user:password@host:4222/path?name=value"; port 0
+##                                  when it is not written; path without its first /; query: a list of {name, value}
+##   wire_option(u, name) -> text   a value of the query, "" when it is not there
+##   wire_here(host) -> bool        this computer, or a unix socket (an address that starts with /)
+##   wire_open({host, port, tls, roots, alpn}, ms) -> {ok, err, w}    tls 1 or 0; roots: a PEM file of a private authority, "" for those of the
+##                                  system; alpn "" for none; ms: the longest silence accepted, here and in each call
+##   wire_again(w, {..}, ms) -> the same, w over a new connection
+##   wire_tls(w, host, roots, alpn) -> {ok, err}       TLS over the connection as it is now
+##   wire_send(w, data) -> 1 / 0
+##   wire_read(w, n) -> {ok, s}     exactly n bytes
+##   wire_line(w) -> {ok, s}        up to the line end (\r\n, or \n alone), which is not in s; at most 65000 bytes
+##   wire_ready(w, ms) -> 1 something can be read, 0 nothing came in ms, -1 the connection is over
+##   wire_close(w)   wire_fail(w, why)    ends it and keeps the reason       wire_up(w) -> bool     wire_why(w) -> the reason
+##   wire_time(w, ms)               another silence from now on; answers the one before
+##
+## After a call that did not go well the connection is over: what came after would be read in the wrong place. A process made by os_fork does
+## not touch the connection of its parent.
+use tls
+
+## w = {st, tls, rb}: st the state (0 open, 8 socket, 16 TLS, 24 the process, 32 first unread byte, 40 end of the bytes, 48 length of the
+## reason, 56 ms, 256 the reason); rb what was read and not used
+fn wi_size() = 65536
+fn wi_g(w, o) = buf_get_u64le(w.st, o)
+fn wi_s(w, o, v) = let z = buf_set_u64le(w.st, o, v) in 0
+fn wi_find(s, c, i, e) = if i >= e then 0 - 1 else if ord_at(s, i) == c then i else wi_find(s, c, i + 1, e)
+fn wi_index(s, p) = wi_at(s, p, 0)
+fn wi_at(s, p, i) = if i + count(p) > count(s) then 0 - 1 else if slice(s, i, i + count(p)) == p then i else wi_at(s, p, i + 1)
+fn wi_from(s, i) = slice(s, i, count(s))
+fn wi_starts(s, p) = count(s) >= count(p) and slice(s, 0, count(p)) == p
+
+## --- addresses ---
+fn wi_hex(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 65 and c <= 70 then c - 55 else if c >= 97 and c <= 102 then c - 87 else 0 - 1
+fn wi_dec(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else if at(s, i) == "%" and i + 2 < count(s) and wi_hex(ord_at(s, i + 1)) >= 0 and wi_hex(ord_at(s, i + 2)) >= 0 then
+        wi_dec(s, i + 3, acc + chr(wi_hex(ord_at(s, i + 1)) * 16 + wi_hex(ord_at(s, i + 2))))
+    else
+        wi_dec(s, i + 1, acc + at(s, i))
+fn wi_bad(err) = {ok: 0, err: err, scheme: "", user: "", password: "", host: "", port: 0, path: "", query: Nil}
+fn wi_query(s) =
+    if s == "" then
+        Nil
+    else
+        let e0 = wi_find(s, 38, 0, count(s)) in
+        let e = (if e0 < 0 then count(s) else e0) in
+        let q0 = wi_find(s, 61, 0, e) in
+        let q = (if q0 < 0 then e else q0) in
+        Cons({name: wi_dec(slice(s, 0, q), 0, ""), value: wi_dec(slice(s, q + 1, e), 0, "")}, wi_query(wi_from(s, e + 1)))
+fn wi_port(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in if c < 48 or c > 57 or acc > 65535 then 0 - 1 else wi_port(s, i + 1, acc * 10 + c - 48)
+fn wi_last(s, c, i) = if i < 0 then 0 - 1 else if ord_at(s, i) == c then i else wi_last(s, c, i - 1)
+fn wire_url(text) =
+    let k = wi_index(text, "://") in
+    if k < 1 or wi_find(text, 0, 0, count(text)) >= 0 then
+        wi_bad("an address is written scheme://host:port")
+    else
+        let s = wi_from(text, k + 3) in
+        let q0 = wi_find(s, 63, 0, count(s)) in
+        let q = (if q0 < 0 then count(s) else q0) in
+        let b0 = wi_find(s, 47, 0, q) in
+        let b = (if b0 < 0 then q else b0) in
+        let auth = slice(s, 0, b) in
+        let m = wi_last(auth, 64, count(auth) - 1) in
+        let who = (if m < 0 then "" else slice(auth, 0, m)) in
+        let hp = wi_from(auth, m + 1) in
+        let c = wi_find(who, 58, 0, count(who)) in
+        let six = wi_starts(hp, "[") in
+        let e0 = (if six then wi_find(hp, 93, 0, count(hp)) else wi_find(hp, 58, 0, count(hp))) in
+        let host = (if six then slice(hp, 1, e0) else if e0 < 0 then hp else slice(hp, 0, e0)) in
+        let tail = (if six then wi_from(hp, e0 + 1) else if e0 < 0 then "" else wi_from(hp, e0)) in
+        let port = (if tail == "" then 0 else if at(tail, 0) != ":" or count(tail) < 2 then 0 - 1 else wi_port(tail, 1, 0)) in
+        if six and e0 < 0 or port < 0 or port > 65535 or tail != "" and port == 0 then
+            wi_bad("the host and the port of the address are not written host:port")
+        else
+            {ok: 1, err: "", scheme: slice(text, 0, k), user: wi_dec(if c < 0 then who else slice(who, 0, c), 0, ""), password: if c < 0 then "" else wi_dec(wi_from(who, c + 1), 0, ""), host: wi_dec(host, 0, ""), port: port, path: wi_dec(slice(s, b + 1, q), 0, ""), query: wi_query(wi_from(s, q + 1))}
+fn wi_opt(xs, name) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.name == name then h.value else wi_opt(t, name)
+fn wire_option(u, name) = wi_opt(u.query, name)
+fn wire_here(host) = host == "" or host == "localhost" or host == "::1" or wi_starts(host, "127.") or wi_starts(host, "/")
+## the choice all the clients make alike: {ok, err, tls}. TLS when the scheme says so; without it to another computer only when the address
+## says tls=off, for then whoever is on the way reads the password
+fn wire_choice(u, secure) =
+    let t = wire_option(u, "tls") in
+    if secure then {ok: 1, err: "", tls: 1}
+    else if t == "on" then {ok: 1, err: "", tls: 1}
+    else if t == "off" or t == "" and wire_here(u.host) then {ok: 1, err: "", tls: 0}
+    else if t == "" then {ok: 0, err: u.host + " is another computer: the address needs TLS, or tls=off to send the password and the data in the clear", tls: 0}
+    else {ok: 0, err: "tls is on or off in the address, not '" + t + "'", tls: 0}
+
+## --- the connection ---
+fn wi_new(ms) =
+    let w = {st: buf_new(1024), tls: buf_new(tl_h_size()), rb: buf_new(wi_size())} in
+    let a = wi_s(w, 24, os_getpid()) + wi_s(w, 56, if ms < 1 then 1 else ms) in
+    w
+fn wi_note(w, why) =
+    let t = slice(why, 0, 700) in
+    let a = wi_s(w, 48, count(t)) in
+    if t == "" then 0 else let b = buf_copy(w.st, 256, t, 0, count(t)) in 0
+fn wire_why(w) = let n = wi_g(w, 48) in if n == 0 then "the connection is closed" else buf_to_str(w.st, 256, n)
+fn wire_up(w) =
+    if wi_g(w, 0) != 1 then
+        false
+    else if wi_g(w, 24) == os_getpid() then
+        true
+    else
+        let z = wire_fail(w, "the connection belongs to the process that opened it") in
+        false
+fn wire_fail(w, why) =
+    let was = wi_g(w, 0) in
+    if was != 1 then
+        0
+    else
+        let a = wi_s(w, 0, 0) + wi_s(w, 32, 0) + wi_s(w, 40, 0) + wi_note(w, why) in
+        if wi_g(w, 16) == 1 and wi_g(w, 24) == os_getpid() then
+            tls_close(w.tls)
+        else
+            net_close(wi_g(w, 8))
+fn wire_close(w) = wire_fail(w, "")
+fn wire_time(w, ms) = let old = wi_g(w, 56) in let a = wi_s(w, 56, if ms < 1 then 1 else ms) in old
+fn wire_none(why) = let w = {st: buf_new(1024), tls: "", rb: ""} in let a = wi_note(w, why) in w
+fn wi_no(w, why) = let a = wi_note(w, why) in {ok: 0, err: why, w: w}
+fn wire_open(o, ms) = wire_again(wi_new(ms), o, ms)
+## the same handle over another connection
+fn wire_again(w, o, ms) =
+    let r = wi_s(w, 16, 0) + wi_s(w, 24, os_getpid()) + wi_s(w, 32, 0) + wi_s(w, 40, 0) + wi_s(w, 56, if ms < 1 then 1 else ms) in
+    let local = wi_starts(o.host, "/") in
+    let fd = (if local then net_unix_connect_timeout(o.host, ms) else dns_tcp_connect_timeout(if o.host == "" then "localhost" else o.host, o.port, ms)) in
+    if fd < 0 then
+        wi_no(w, "cannot connect to " + o.host + (if local then "" else ":" + str(o.port)))
+    else
+        let a = (if local then 0 else net_tcp_nodelay(fd, 1)) + wi_s(w, 8, fd) + wi_s(w, 0, 1) in
+        if o.tls != 1 then
+            {ok: 1, err: "", w: w}
+        else
+            let t = wire_tls(w, o.host, o.roots, o.alpn) in
+            {ok: t.ok, err: t.err, w: w}
+## nothing may have been read before: it came without protection
+fn wire_tls(w, host, roots, alpn) =
+    if not wire_up(w) then
+        {ok: 0, err: wire_why(w)}
+    else if wi_g(w, 40) > wi_g(w, 32) or wi_g(w, 16) == 1 then
+        let z = wire_fail(w, "the server spoke before TLS began") in
+        {ok: 0, err: wire_why(w)}
+    else
+        let pem = (if roots == "" then "" else fs_read_file(roots)) in
+        if roots != "" and pem == "" then
+            let z = wire_fail(w, "the authorities of " + roots + " cannot be read") in
+            {ok: 0, err: wire_why(w)}
+        else
+            let u = (if roots == "" then tls_upgrade_alpn(wi_g(w, 8), host, wi_g(w, 56), alpn) else tls_upgrade_roots(wi_g(w, 8), host, wi_g(w, 56), alpn, pem)) in
+            if u.ok != 1 then
+                ## the upgrade closed the socket
+                let z = wi_s(w, 0, 0) + wi_note(w, "TLS with " + host + ": " + u.err) in
+                {ok: 0, err: wire_why(w)}
+            else
+                let c = buf_copy(w.tls, 0, u.conn, 0, tl_h_size()) in
+                let q = buf_copy(u.conn, 0, pki_zeros(136), 0, 136) in
+                let z = wi_s(w, 16, 1) in
+                {ok: 1, err: ""}
+
+## --- bytes ---
+fn wi_poll(fd, events, ms) =
+    let pb = nc_put(buf_new(8), 0, nc_app(nc_le32(fd), [events, 0, 0, 0])) in
+    let r = sys_call(7, buf_addr(pb), 1, ms, 0, 0) in
+    if r == 0 - 4 then wi_poll(fd, events, ms) else if r > 0 and buf_get(pb, 6) > 0 then 1 else 0
+fn wi_put(fd, data, i, ms) =
+    if i >= count(data) then
+        1
+    else if wi_poll(fd, 4, ms) == 0 then
+        0
+    else
+        let e = (if i + 65536 < count(data) then i + 65536 else count(data)) in
+        let n = net_send_some(fd, slice(data, i, e)) in
+        if n < 0 then 0 else wi_put(fd, data, i + n, ms)
+fn wire_send(w, data) =
+    if not wire_up(w) then
+        0
+    else
+        let ok = (if wi_g(w, 16) == 1 then (tls_send(w.tls, data)).ok else wi_put(wi_g(w, 8), data, 0, wi_g(w, 56))) in
+        let z = (if ok == 1 then 0 else wire_fail(w, "the server ended the connection, or takes nothing")) in
+        ok
+## some bytes: {ok, data, late, err}
+fn wi_recv(w, max, ms) =
+    if wi_g(w, 16) == 1 then
+        let r = tls_recv(w.tls, if max > 16384 then 16384 else max, ms) in
+        {ok: r.ok, data: r.data, late: r.timed_out, err: r.err}
+    else if wi_poll(wi_g(w, 8), 1, ms) == 0 then
+        {ok: 0, data: "", late: 1, err: "nothing came within " + str(ms) + " ms"}
+    else
+        let r = net_recv_some(wi_g(w, 8), max) in
+        if r.n > 0 then {ok: 1, data: r.data, late: 0, err: ""}
+        else if r.n == 0 - 2 then wi_recv(w, max, ms)
+        else {ok: 0, data: "", late: 0, err: "the server ended the connection"}
+## more bytes after those of rb, whose free room is at its end: 1, or 0 and the connection is over
+fn wi_more(w) =
+    let s = wi_g(w, 32) in
+    let e = wi_g(w, 40) in
+    let a = (if s == e then wi_s(w, 32, 0) + wi_s(w, 40, 0) else if e > wi_size() / 2 and s > 0 then wi_down(w, s, e) else 0) in
+    let e2 = wi_g(w, 40) in
+    let g = wi_recv(w, wi_size() - e2, wi_g(w, 56)) in
+    if g.ok != 1 then
+        let z = wire_fail(w, g.err) in
+        0
+    else
+        let c = (if g.data == "" then w.rb else buf_copy(w.rb, e2, g.data, 0, count(g.data))) in
+        let z = wi_s(w, 40, e2 + count(g.data)) in
+        1
+fn wi_down(w, s, e) = let t = buf_to_str(w.rb, s, e - s) in let c = buf_copy(w.rb, 0, t, 0, e - s) in wi_s(w, 32, 0) + wi_s(w, 40, e - s)
+fn wi_have(w) = wi_g(w, 40) - wi_g(w, 32)
+fn wi_take(w, n) = let s = wi_g(w, 32) in let t = buf_to_str(w.rb, s, n) in let z = wi_s(w, 32, s + n) in {ok: 1, s: t}
+fn wi_lost() = {ok: 0, s: ""}
+fn wire_read(w, n) =
+    if not wire_up(w) or n < 0 then wi_lost()
+    else if n == 0 then {ok: 1, s: ""}
+    else if wi_have(w) >= n then wi_take(w, n)
+    else if n > wi_size() / 2 then
+        let b = buf_new(n) in
+        let h = wi_have(w) in
+        let a = (if h > 0 then buf_copy(b, 0, (wi_take(w, h)).s, 0, h) else b) in
+        wi_big(w, b, h, n)
+    else if wi_more(w) == 1 then wire_read(w, n)
+    else wi_lost()
+fn wi_big(w, b, h, n) =
+    if h >= n then
+        {ok: 1, s: buf_to_str(b, 0, n)}
+    else
+        let g = wi_recv(w, if n - h > 262144 then 262144 else n - h, wi_g(w, 56)) in
+        if g.ok != 1 then
+            let z = wire_fail(w, g.err) in
+            wi_lost()
+        else
+            let a = (if g.data == "" then b else buf_copy(b, h, g.data, 0, count(g.data))) in
+            wi_big(w, b, h + count(g.data), n)
+fn wi_nl(b, i, e) = if i >= e then 0 - 1 else if buf_get(b, i) == 10 then i else wi_nl(b, i + 1, e)
+fn wire_line(w) = if wire_up(w) then wi_line(w, 0) else wi_lost()
+## seen: bytes already looked at
+fn wi_line(w, seen) =
+    let s = wi_g(w, 32) in
+    let k = wi_nl(w.rb, s + seen, wi_g(w, 40)) in
+    if k >= 0 then
+        let t = (wi_take(w, k + 1 - s)).s in
+        let n = k - s in
+        {ok: 1, s: slice(t, 0, if n > 0 and ord_at(t, n - 1) == 13 then n - 1 else n)}
+    else
+        let h = wi_have(w) in
+        if h > 65000 then
+            let z = wire_fail(w, "the server sent a line without an end") in
+            wi_lost()
+        else if wi_more(w) == 1 then
+            wi_line(w, h)
+        else
+            wi_lost()
+fn wire_ready(w, ms) =
+    if not wire_up(w) then 0 - 1
+    else if wi_have(w) > 0 then 1
+    else
+        let g = wi_recv(w, wi_size() / 4, ms) in
+        if g.ok == 1 then
+            let z = wi_s(w, 32, 0) + wi_s(w, 40, count(g.data)) + (if g.data == "" then 0 else let c = buf_copy(w.rb, 0, g.data, 0, count(g.data)) in 0) in
+            if g.data == "" then 0 else 1
+        else if g.late == 1 then
+            0
+        else
+            let z = wire_fail(w, g.err) in
+            0 - 1
