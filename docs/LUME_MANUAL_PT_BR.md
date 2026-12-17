@@ -280,7 +280,7 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
                   linha as nomeia: `[not proven in imported modules: ...]`); o modulo importado falha na propria
                   linha. Um contrato ou lei que o provador deixa em aberto vai ao kernel de certificados antes
                   de sair como `runtime_checked`.
-- `lume pkg publish|add|resolve|install [--store=DIR | --registry=URL|DIR|git+URL] [--cache=DIR] [--offline] [--allow-http] [--locked|--update] [--allow-failing]`, `lume pkg add NOME --git=URL [--rev=REV]` versoes de pacotes: registros remotos (indice HTTPS, arquivos conferidos por SHA-256 antes da extracao, dependencias git fixadas no lume.lock, instalacao offline pelo cache), store com testes e provas, requisitos `^`/`~`/`>=`/`<`, resolucao transitiva, lume_modules/, lume.lock respeitado nas instalacoes seguintes, recusa quando os testes ou provas do pacote falham;
+- `lume pkg publish|add|resolve|install [--store=DIR | --registry=URL|DIR|git+URL] [--cache=DIR] [--offline] [--allow-http] [--locked|--update] [--allow-failing]`, `lume pkg add NOME --git=URL [--rev=REV]`, `lume pkg keygen|pubkey [FILE]` versoes de pacotes: registros remotos (indice HTTPS, arquivos conferidos por SHA-256 antes da extracao, dependencias git fixadas no lume.lock, instalacao offline pelo cache), store com testes e provas, requisitos `^`/`~`/`>=`/`<`, resolucao transitiva, lume_modules/, lume.lock respeitado nas instalacoes seguintes, recusa quando os testes ou provas do pacote falham;
   `lume pkg audit [dir]` confere os hashes do lock e o certificado de prova do pacote.
 - `use std/hash|csv|utf8|datetime|regex|deflate|zstd|http|tls`  biblioteca padrao: hashes, CSV, UTF-8, datas e fusos, regex, gzip / zlib, Zstandard, HTTP e HTTPS.
   Contratos dos builtins: `buf_bits_write` e `p + n` ou `-1`, `buf_get` 0..255, `buf_len` / `count` >= 0 (quando o
@@ -871,8 +871,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     biblioteca (ate 6 parametros). Um `int` e um inteiro de 64 bits ou um ponteiro (leia com `use std/cmem`), um
     `f64` e um `double` de C e um `f32` um `float` de C (parametro ou resultado, misturado com inteiros em
     qualquer ordem, Linux e Windows; a funcao ve um f64 nos dois casos), um `str` e uma string C. A biblioteca
-    mantem o que aloca ate o processo terminar (o hospedeiro pode guardar ponteiros dela): o callback deve
-    calcular, nao acumular. O C pode guardar a funcao e chama-la depois de QUALQUER thread: uma thread por vez
+    mantem o que aloca ate o processo terminar, porque o hospedeiro pode guardar ponteiros dela. Quando ele nao
+    guarda nenhum entre duas chamadas, chame `gc_library()` (`use std/arena`) numa funcao exportada: a memoria passa
+    a ser coletada, e um texto devolvido vale ate a proxima chamada. `--emit-c-header ARQ.h` grava os prototipos C. O C pode guardar a funcao e chama-la depois de QUALQUER thread: uma thread por vez
     executa o codigo Lume da biblioteca (as outras esperam na entrada; a mesma thread pode entrar de novo
     atraves do C), entao um callback nao deve esperar por outra thread que esteja chamando a biblioteca.
   - `python` (todo `def` de topo): `fn MOD_NOME(py, m, ...)` sobre `use std/cpython`; `MOD_load(py, pasta)` importa
@@ -1643,7 +1644,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume verify-tree <dir>    [experimental]
   lume cert-attach [--thin] <binary> <source.src>    [stable]
   lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]    [experimental]
-  lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [dir]    [experimental]
+  lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve|keygen|pubkey> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [--key <value>] [--trust-new-keys] [dir]    [experimental]
   lume pkg <audit> (served by the POSIX shim, scripts/lume_legacy.sh)
   lume registry <publish|resolve|discover> [--json] [--store <value>] [--target <value>] [--adapter <value>] [--source <value>] [--proof <value>] [--tests <value>] [--cid <value>] [--capability <value>] [--contract-signature <value>]    [experimental]
   lume agent <check|compile|fill|prove|ast|expand|symbols|eval|witness|repair|impact|hashes|grammar|project|bind|skeleton|cegis|synthesize|trace|heal|morph|kernel|c-export|replay|lineage|patch|patch-fn|diff-semver|equiv|check-rot> [--json] <source.src> [arguments] (the name of any `sentience` command is accepted in place of the subcommand)    [research]
