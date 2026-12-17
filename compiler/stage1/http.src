@@ -86,7 +86,7 @@ fn ht_sendall(fd, data, ms, tries) =
         else
             ht_sendall(fd, slice(data, n, count(data)), ms, tries + 1)
 ## read until the peer closes: "" plus ok 0 on a deadline
-## max: stop past this many bytes (0: no limit) with over 1
+## max: stop past this many bytes (0: no limit) with over 1. A connection that breaks ends the reading as a deadline does
 fn ht_readall(fd, ep, ms, acc, max) =
     let e = epoll_wait_ev(ep, ms) in
     if max > 0 and count(acc) > max then
@@ -99,8 +99,10 @@ fn ht_readall(fd, ep, ms, acc, max) =
             ht_readall(fd, ep, ms, acc + r.data, max)
         else if r.n == 0 then
             {ok: 1, data: acc, over: 0}
-        else
+        else if r.n == 0 - 2 then
             ht_readall(fd, ep, ms, acc, max)
+        else
+            {ok: 0, data: acc, over: 0}
 
 ## --- the response ----------------------------------------------------------------------------------------------------
 fn ht_lines(s, i) =
@@ -154,7 +156,8 @@ fn ht_unchunk(s, i, acc) =
             {ok: 0, body: acc}
         else
             ht_unchunk(s, e + 2 + n + 2, acc + slice(s, e + 2, e + 2 + n))
-fn ht_response(raw, max) =
+## how: {head, done}: the answer to a HEAD has no body; done: the server ended the connection by itself
+fn ht_response(raw, max, how) =
     let sep = ht_find(raw, chr(13) + chr(10) + chr(13) + chr(10), 0) in
     if sep < 0 then
         ht_fail("no response header")
@@ -165,18 +168,22 @@ fn ht_response(raw, max) =
         if count(status_line) < 12 or slice(status_line, 0, 5) != "HTTP/" or st < 100 then
             ht_fail("bad status line")
         else
-            ht_body(st, ht_hparse(ls), slice(raw, sep + 4, count(raw)), max)
+            ht_body(st, ht_hparse(ls), (if how.head then "" else slice(raw, sep + 4, count(raw))), max, how)
 fn ht_first(ls) = match ls
     Nil        => ""
     Cons(h, t) => h
-fn ht_body(st, hs, rest, max) =
-    let ch = if ht_lower(ht_hget(hs, "transfer-encoding")) == "chunked" then ht_unchunk(rest, 0, "") else {ok: 1, body: rest} in
+fn ht_body(st, hs, rest, max, how) =
+    let chunked = ht_lower(ht_hget(hs, "transfer-encoding")) == "chunked" in
+    let ch = if chunked and not how.head then ht_unchunk(rest, 0, "") else {ok: 1, body: rest} in
     if ch.ok == 0 then
         ht_fail("bad chunked body")
     else
         let cl = ht_num(ht_hget(hs, "content-length"), 0, 0, 0) in
+        let none = how.head or st == 204 or st == 304 in
         let b1 = if cl >= 0 and cl < count(ch.body) then slice(ch.body, 0, cl) else ch.body in
-        if ht_lower(ht_hget(hs, "content-encoding")) == "gzip" then
+        if not none and not chunked and (cl > count(b1) or cl < 0 and not how.done) then
+            ht_fail("the answer was cut: " + str(count(b1)) + " bytes" + (if cl > 0 then " of " + str(cl) else ""))
+        else if ht_lower(ht_hget(hs, "content-encoding")) == "gzip" and b1 != "" then
             ht_gz(st, hs, b1, max)
         else if max > 0 and count(b1) > max then
             ht_fail("the answer is larger than the limit")
@@ -217,7 +224,7 @@ fn ht_once(method, u, hs, body, pol) =
             else if r.ok == 0 and r.data == "" then
                 ht_fail("no answer before the deadline")
             else
-                ht_response(r.data, pol.max)
+                ht_response(r.data, pol.max, {head: method == "HEAD", done: r.ok == 1})
 ## https: the same request through the TLS 1.3 client (std/tls), certificates checked against the system roots
 fn ht_tls(method, u, hs, body, pol) =
     let r = tls_request_max(u.host, u.port, ht_wire(method, {scheme: u.scheme, host: u.host, port: if u.port == 443 then 80 else u.port, path: u.path}, hs, body), pol.ms, ht_wire_max(pol)) in
@@ -226,7 +233,7 @@ fn ht_tls(method, u, hs, body, pol) =
     else if r.data == "" then
         ht_fail("https: no answer")
     else
-        ht_response(r.data, pol.max)
+        ht_response(r.data, pol.max, {head: method == "HEAD", done: true})
 fn ht_redirect(st) = st == 301 or st == 302 or st == 303 or st == 307 or st == 308
 ## the address a Location names, seen from u: whole, //host/path, /path, ?query or a name beside the last one of the path
 fn ht_before(s, w) = let i = ht_find(s, w, 0) in if i < 0 then s else slice(s, 0, i)
