@@ -246,7 +246,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 144 | Official SDKs through the chameleon, running examples: Stripe, S3, Twilio, mail, OpenAI / Anthropic | open; live calls need accounts |
 | 145 | "For X use Y" in `lume manual ai`, with what goes along in the deployment | open |
 | 146 | Foreign code with least permissions, time limits, no access to Lume secrets | done: `confine.src`, `chameleon_run_confined`, `chameleon_call_confined`, `chameleon_session_open_confined`; every language of the test machines runs confined (Acer 32, Mac 20, Windows 7); escape tests on the three systems, each shown to fail without its protection on Linux |
-| 147 | Native signed webhook, S3 SigV4, SMTP | open |
+| 147 | Native signed webhook, S3 SigV4, SMTP | done: `std/webhook`, `std/s3`, `std/smtp` (docs/50): the examples published by GitHub, Standard Webhooks and Amazon give the same signatures; `s3_ok.src` and `smtp_ok.src` talk to servers in Node that check by themselves, and Python reads the mail; no account of a real provider was used |
 
 ## S. Production server and operation (request 83 sections 4 and 5)
 
