@@ -1,0 +1,320 @@
+## persist.src -- tables that live in a file (`use std/persist`): typed columns, a key, changes that happen whole or not at
+## all, and several programs over the same file. No server, nothing to install; the same file on Linux, Windows and macOS.
+##
+##   persist_table(path, schema, keys) -> t       opens the file, or makes it. schema: the columns, {name, type} with type "str",
+##                                                "int" or "decimal" (the schemas of std/table); keys: how many of the first
+##                                                columns are the key of a row. t.ok 0 and t.err when it cannot be
+##   persist_set(t, row) -> t                     one row, a list of texts in the order of the columns; a row with the same key
+##                                                gives place to it
+##   persist_remove(t, key) -> t                  key: the list of the texts of the key columns
+##   persist_change(t, body) -> t                 several changes as one: body(d) -> d. Inside it d is the table as it is now,
+##                                                also after what other programs wrote, and no other program writes until it
+##                                                ends: what is read there is true when it is written. persist_put(d, row),
+##                                                persist_del(d, key), persist_get(d, key) and persist_rows(d) work on d;
+##                                                persist_refuse(d, why) gives the change up
+##   persist_get(t, key) -> {ok, row}             persist_rows(t) -> the rows in the order of the keys
+##   persist_count(t)                             persist_refresh(t) -> t, with what other programs wrote since
+##   persist_to_table(t) -> a table of std/table: filters, groups, joins, CSV
+##   persist_compact(t) -> t                      writes the file again with the rows there are. It also happens by itself when
+##                                                most of the file is rows that were replaced or removed
+##   persist_repair(path) -> {ok, kept, lost, err}     cuts a damaged file at the first place that is damaged; the whole file
+##                                                stays beside it as path.damaged
+##
+## A function that changes the table answers the table after the change. When it fails, ok is 0, err says why, the file is as
+## it was, and the rows of the answer are the ones before.
+##
+## The file is a list of records, one for each change: the length, a hash of the header, a hash of the content and the
+## content, flushed to the disk before the function returns. A record the machine did not finish writing (power, kill) is
+## the last one, and is cut when the file is opened. A bad record with others after it is damage of the disk or of another
+## program: the file is then refused, with the place, until persist_repair. PATH.lock is what programs wait on; the files
+## are readable by their owner only.
+##
+## The rows are in memory: a table is as large as memory allows, and opening it reads the whole file.
+use table
+use decimal
+use map
+use fs_sha256_file
+
+## --- the file -----------------------------------------------------------------------------------------------------------
+fn pf_cz(s) = buf_from_str(s + chr(0))
+fn pf_open(path, flags) = let p = pf_cz(path) in sys_call(2, buf_addr(p), flags, 384, 0, 0)
+fn pf_close(fd) = if fd < 0 then 0 else sys_call(3, fd, 0, 0, 0, 0)
+## waits until no other program holds the lock of this table; -1 when its file cannot be made
+fn pf_lock(path) = let fd = pf_open(path + ".lock", 66) in if fd < 0 then fd else pf_lockgo(fd)
+fn pf_lockgo(fd) = let r = sys_call(73, fd, 2, 0, 0, 0) in if r == 0 - 4 then pf_lockgo(fd) else if r < 0 then (let z = pf_close(fd) in r) else fd
+fn pf_size(fd) = sys_call(8, fd, 0, 2, 0, 0)
+fn pf_readgo(fd, b, at0, n) = if at0 >= n then at0 else let r = sys_call(0, fd, buf_addr(b) + at0, n - at0, 0, 0) in if r == 0 - 4 then pf_readgo(fd, b, at0, n) else if r <= 0 then at0 else pf_readgo(fd, b, at0 + r, n)
+## the n bytes from `from`; fewer at the end of the file
+fn pf_read(fd, from, n) = if n <= 0 then "" else let s = sys_call(8, fd, from, 0, 0, 0) in if s != from then "" else let b = buf_new(n) in let got = pf_readgo(fd, b, 0, n) in buf_to_str(b, 0, got)
+fn pf_writego(fd, b, at0, n) = if at0 >= n then 1 else let r = sys_call(1, fd, buf_addr(b) + at0, n - at0, 0, 0) in if r == 0 - 4 then pf_writego(fd, b, at0, n) else if r <= 0 then 0 else pf_writego(fd, b, at0 + r, n)
+## on macOS fsync leaves the data in the cache of the disk; fcntl F_FULLFSYNC asks the disk to write it
+fn pf_flush(fd) = if os_platform() == "macos" and sys_call(33554524, fd, 51, 0, 0, 0) >= 0 then 1 else if sys_call(74, fd, 0, 0, 0, 0) >= 0 then 1 else 0
+fn pf_write(fd, from, data) = let s = sys_call(8, fd, from, 0, 0, 0) in if s != from then 0 else let b = buf_from_str(data) in if pf_writego(fd, b, 0, count(data)) != 1 then 0 else pf_flush(fd)
+fn pf_cut(fd, size) = let r = sys_call(77, fd, size, 0, 0, 0) in let f = pf_flush(fd) in if r >= 0 then 1 else 0
+fn pf_dir(p, i) = if i < 0 then "." else if at(p, i) == "/" or at(p, i) == "\\" then (if i == 0 then "/" else slice(p, 0, i)) else pf_dir(p, i - 1)
+## the name of a new file is in its folder only after the folder is flushed (Windows does that with the file)
+fn pf_flushdir(path) = if os_platform() == "windows" then 1 else let fd = pf_open(pf_dir(path, count(path) - 1), 0) in if fd < 0 then 0 else let r = pf_flush(fd) in let z = pf_close(fd) in r
+fn pf_rename(a, b) = let x = pf_cz(a) in let y = pf_cz(b) in sys_call(82, buf_addr(x), buf_addr(y), 0, 0, 0)
+
+## --- records ------------------------------------------------------------------------------------------------------------
+fn pf_hexd(v) = at("0123456789abcdef", v)
+fn pf_hex(v, n) = if n == 0 then "" else pf_hex(v / 16, n - 1) + pf_hexd(v % 16)
+fn pf_unhex(s, i, n, acc) = if n == 0 then acc else let c = ord_at(s, i) in let v = (if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else 0 - 1) in if v < 0 then 0 - 1 else pf_unhex(s, i + 1, n - 1, acc * 16 + v)
+fn pf_hash(s) = slice(lc_sha256(s), 0, 16)
+## LPT1, 8 digits of length, 16 of the hash of the header with its place, 16 of the hash of the content with its place
+fn pf_headlen() = 44
+fn pf_maxlen() = 1073741824
+fn pf_head1(off, n) = "LPT1" + pf_hex(n, 8)
+fn pf_place(off) = "|" + pf_hex(off, 15) + "|"
+fn pf_record(off, content) = let h = pf_head1(off, count(content)) in h + pf_hash(h + pf_place(off)) + pf_hash(pf_place(off) + content) + content
+fn pf_zeros(s, i) = if i >= count(s) then true else ord_at(s, i) == 0 and pf_zeros(s, i + 1)
+## the record at i of s, which starts at `base` of the file: {st, from, to}; st 1 whole, 0 not finished, 2 damaged
+fn pf_rec(s, i, base) =
+    let left = count(s) - i in
+    let h = slice(s, i, i + 12) in
+    let n = pf_unhex(s, i + 4, 8, 0) in
+    let from = i + pf_headlen() in
+    if left < pf_headlen() then
+        {st: 0, from: i, to: i}
+    else if slice(h, 0, 4) != "LPT1" or n < 0 or pf_hash(h + pf_place(base + i)) != slice(s, i + 12, i + 28) then
+        {st: (if pf_zeros(s, i) then 0 else 2), from: i, to: i}
+    else if from + n > count(s) then
+        {st: 0, from: i, to: i}
+    else if pf_hash(pf_place(base + i) + slice(s, from, from + n)) != slice(s, i + 28, i + 44) then
+        {st: (if from + n == count(s) then 0 else 2), from: i, to: i}
+    else
+        {st: 1, from: from, to: from + n}
+
+## --- cells and rows ----------------------------------------------------------------------------------------------------------
+fn pf_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => pf_len(t, n + 1)
+fn pf_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pf_rev(t, Cons(h, acc))
+fn pf_take(xs, n) = match xs
+    Nil        => Nil
+    Cons(h, t) => if n <= 0 then Nil else Cons(h, pf_take(t, n - 1))
+fn pf_cells(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => pf_hex(count(h), 8) + h + pf_cells(t)
+## n cells from i: {xs, i}; the content passed its hash, so it is what this module wrote
+fn pf_cellsat(s, i, n, acc) = if n <= 0 then {xs: pf_rev(acc, Nil), i: i} else let k = pf_unhex(s, i, 8, 0) in if k < 0 or i + 8 + k > count(s) then {xs: Nil, i: 0 - 1} else pf_cellsat(s, i + 8 + k, n - 1, Cons(slice(s, i + 8, i + 8 + k), acc))
+fn pf_schema(cols) = match cols
+    Nil        => Nil
+    Cons(h, t) => Cons(h.name, Cons(h.type, pf_schema(t)))
+## {ok, xs, err}: the cells as they are kept. A number has one way to be written, so that "07" and "7" are one key
+fn pf_row(cells, cols, acc) = match cols
+    Nil        => {ok: (if pf_len(cells, 0) == 0 then 1 else 0), xs: pf_rev(acc, Nil), err: "a row with more values than the table has columns"}
+    Cons(c, t) => pf_row1(cells, c, t, acc)
+fn pf_row1(cells, c, rest, acc) = match cells
+    Nil        => {ok: 0, xs: Nil, err: "a row without a value for the column " + c.name}
+    Cons(h, t) =>
+        let v = csv_convert(h, c.type) in
+        if v.ok != 1 then
+            {ok: 0, xs: Nil, err: "'" + h + "' in the column " + c.name + ", which is of type " + c.type}
+        else
+            pf_row(t, rest, Cons((if c.type == "int" then str(v.value.value) else if c.type == "decimal" then decimal_format(v.value.value) else h), acc))
+## the key of a row: 1.5 and 1.50 are the same one
+fn pf_bare(s) = let n = count(s) in if n > 1 and at(s, n - 1) == "0" then pf_bare(slice(s, 0, n - 1)) else if n > 1 and at(s, n - 1) == "." then slice(s, 0, n - 1) else s
+fn pf_keyof(xs, cols, n) = match xs
+    Nil        => ""
+    Cons(h, t) => if n <= 0 then "" else let c = list_head(cols) in let k = (if c.type == "decimal" and pf_point(h, 0) then pf_bare(h) else h) in pf_hex(count(k), 8) + k + pf_keyof(t, list_tail(cols), n - 1)
+fn pf_point(s, i) = i < count(s) and (at(s, i) == "." or pf_point(s, i + 1))
+fn pf_key(t, cells) = let r = pf_row(cells, pf_take(t.cols, t.keys), Nil) in {r with err: (if r.ok == 1 then "" else "the key: " + r.err)}
+
+## --- the table ---------------------------------------------------------------------------------------------------------------
+## off: how much of the file is in `rows`; gen: the name this writing of the file has (another one after persist_compact);
+## ops: the rows written and removed in the file; new: the content of the change being made
+fn pf_none(path, cols, keys, err) = {ok: 0, err: err, path: path, cols: cols, keys: keys, rows: map_new(), off: 0, gen: "", ops: 0, new: Nil}
+fn pf_bad(t, err) = {t with ok: 0, err: err, new: Nil}
+fn pf_fresh(t) = {t with rows: map_new(), off: 0, gen: "", ops: 0}
+fn pf_apply(t, s, i) =
+    if i >= count(s) or t.ok != 1 then
+        t
+    else
+        let c = pf_cellsat(s, i + 1, (if at(s, i) == "P" then pf_len(t.cols, 0) else t.keys), Nil) in
+        if c.i < 0 or at(s, i) != "P" and at(s, i) != "D" then
+            pf_bad(t, "a record of another version of Lume")
+        else
+            let k = pf_keyof(c.xs, t.cols, t.keys) in
+            pf_apply({t with ops: t.ops + 1, rows: (if at(s, i) == "P" then map_put(t.rows, k, c.xs) else map_remove(t.rows, k))}, s, c.i)
+fn pf_first(t, gen) = "S" + gen + pf_hex(t.keys, 8) + pf_cells(pf_schema(t.cols))
+fn pf_gen(i, acc) = if i >= 8 then acc else let b = fs_read_byte("/dev/urandom", 0) in pf_gen(i + 1, acc + pf_hex((if b < 0 then 0 else b), 2))
+fn pf_schemaof(t, s) = if at(s, 0) != "S" then pf_bad(t, "it does not start with the columns") else if slice(s, 17, count(s)) != slice(pf_first(t, ""), 1, count(s)) then pf_bad(t, "the file has other columns or another key") else {t with gen: slice(s, 1, 17)}
+## every whole record of s from i on
+fn pf_load(t, s, i, base) =
+    if t.ok != 1 or i >= count(s) then
+        {t: {t with off: base + i}, st: 1}
+    else
+        let r = pf_rec(s, i, base) in
+        if r.st != 1 then
+            {t: {t with off: base + i}, st: r.st}
+        else
+            let c = slice(s, r.from, r.to) in
+            pf_load((if base + i == 0 then pf_schemaof(t, c) else pf_apply(t, c, 0)), s, r.to, base)
+fn pf_genof(s) = if slice(s, 0, 4) == "LPT1" and count(s) >= 61 then slice(s, 45, 61) else ""
+## what is new in the file, under the lock; a record that was not finished goes away
+fn pf_catch(t0, fd) =
+    let size = pf_size(fd) in
+    let same = t0.gen != "" and size >= t0.off and pf_genof(pf_read(fd, 0, 61)) == t0.gen in
+    let t = (if same then t0 else pf_fresh(t0)) in
+    let l = pf_load({t with ok: 1, err: "", new: Nil}, pf_read(fd, t.off, size - t.off), 0, t.off) in
+    if size < 0 then
+        pf_bad(t0, "cannot read " + t0.path)
+    else if l.t.ok != 1 then
+        pf_bad(t0, t0.path + ": " + l.t.err)
+    else if l.st == 2 then
+        pf_bad(t0, t0.path + " is damaged at byte " + str(l.t.off) + " (persist_repair cuts it there)")
+    else if l.t.off < size and pf_cut(fd, l.t.off) != 1 then
+        pf_bad(t0, "cannot write " + t0.path)
+    else if l.t.off == 0 then
+        pf_start(l.t, fd)
+    else
+        l.t
+fn pf_start(t, fd) = let g = pf_gen(0, "") in let r = pf_record(0, pf_first(t, g)) in if pf_write(fd, 0, r) != 1 then (let z = pf_cut(fd, 0) in pf_bad(t, "cannot write " + t.path)) else let z = pf_flushdir(t.path) in {t with gen: g, off: count(r)}
+## f(t, fd) with the lock held and t up to date, then after(t) with the file closed: Windows does not give the name of an open
+## file to another one
+fn pf_locked(t, f) = pf_lockedas(t, f, fn(u) => pf_tidy(u))
+fn pf_lockedas(t, f, after) =
+    let l = pf_lock(t.path) in
+    if l < 0 then
+        pf_bad(t, "cannot write " + t.path + ".lock")
+    else
+        let fd = pf_open(t.path, 66) in
+        let r = (if fd < 0 then pf_bad(t, "cannot open " + t.path) else let u = pf_catch(t, fd) in if u.ok != 1 then u else f(u, fd)) in
+        let a = pf_close(fd) in
+        let s = (if r.ok == 1 then after(r) else r) in
+        let b = pf_close(l) in
+        s
+fn pf_badcols(cols, seen) = match cols
+    Nil        => ""
+    Cons(h, t) => if h.name == "" or map_has(seen, h.name) == 1 then "two columns '" + h.name + "', or one without a name" else if h.type != "str" and h.type != "int" and h.type != "decimal" then "the column " + h.name + " has the type " + h.type + " (there are str, int and decimal)" else pf_badcols(t, map_put(seen, h.name, 1))
+fn persist_table(path, schema, keys) =
+    let t = pf_none(path, schema, keys, "") in
+    let e = pf_badcols(schema, map_new()) in
+    if e != "" then
+        pf_bad(t, e)
+    else if keys < 1 or keys > pf_len(schema, 0) then
+        pf_bad(t, "the key is at least one column, and columns of the table")
+    else
+        pf_locked(t, fn(u, fd) => u)
+fn pf_opened(t) = t.gen != ""
+fn persist_refresh(t) = if pf_opened(t) then pf_locked(t, fn(u, fd) => u) else t
+
+## --- changes ---------------------------------------------------------------------------------------------------------------------
+fn persist_refuse(d, why) = if d.ok != 1 then d else pf_bad(d, why)
+fn persist_put(d, row) =
+    let r = pf_row(row, d.cols, Nil) in
+    if d.ok != 1 then
+        d
+    else if r.ok != 1 then
+        pf_bad(d, r.err)
+    else
+        let c = "P" + pf_cells(r.xs) in {d with new: Cons(c, d.new), ops: d.ops + 1, rows: map_put(d.rows, pf_keyof(r.xs, d.cols, d.keys), r.xs)}
+fn persist_del(d, key) =
+    let k = pf_key(d, key) in
+    let c = pf_keyof(k.xs, d.cols, d.keys) in
+    if d.ok != 1 then
+        d
+    else if k.ok != 1 then
+        pf_bad(d, k.err)
+    else if map_has(d.rows, c) == 0 then
+        d
+    else
+        {d with new: Cons("D" + pf_cells(k.xs), d.new), ops: d.ops + 1, rows: map_remove(d.rows, c)}
+fn pf_split(xs, n, a) = if n <= 0 then {a: a, b: xs} else match_split(xs, n, a)
+fn match_split(xs, n, a) = match xs
+    Nil        => {a: a, b: Nil}
+    Cons(h, t) => pf_split(t, n - 1, Cons(h, a))
+## the texts one after another, joined in pairs; n: how many
+fn pf_joined(xs, n) = if n == 0 then "" else if n == 1 then list_head(xs) else let s = pf_split(xs, n / 2, Nil) in pf_joined(pf_rev(s.a, Nil), n / 2) + pf_joined(s.b, n - n / 2)
+fn pf_commit(t, d, fd) =
+    let c = pf_joined(pf_rev(d.new, Nil), pf_len(d.new, 0)) in
+    if d.ok != 1 then
+        {t with ok: 0, err: d.err}
+    else if c == "" then
+        t
+    else if count(c) > pf_maxlen() then
+        {t with ok: 0, err: "a change of more than 1 GiB"}
+    else
+        let r = pf_record(t.off, c) in
+        if pf_write(fd, t.off, r) != 1 then
+            (let z = pf_cut(fd, t.off) in {t with ok: 0, err: "cannot write " + t.path})
+        else
+            {d with new: Nil, off: t.off + count(r)}
+fn persist_change(t, body) = if not pf_opened(t) then pf_bad(t, if t.err == "" then "the table is not open" else t.err) else pf_locked(t, fn(u, fd) => pf_commit(u, body(u), fd))
+fn persist_set(t, row) = persist_change(t, fn(d) => persist_put(d, row))
+fn persist_remove(t, key) = persist_change(t, fn(d) => persist_del(d, key))
+
+## --- what is there -----------------------------------------------------------------------------------------------------------------
+fn persist_count(t) = map_size(t.rows)
+fn persist_get(t, key) = let k = pf_key(t, key) in let c = pf_keyof(k.xs, t.cols, t.keys) in if k.ok != 1 or map_has(t.rows, c) == 0 then {ok: 0, row: Nil} else {ok: 1, row: map_get(t.rows, c)}
+fn pf_textless(a, b, i) = if i >= count(b) then 0 else if i >= count(a) then 1 else let x = ord_at(a, i) in let y = ord_at(b, i) in if x == y then pf_textless(a, b, i + 1) else if x < y then 1 else 0
+## 1 when row a comes before row b, by the key columns
+fn pf_before(a, b, cols, n) = match cols
+    Nil        => 1
+    Cons(c, t) =>
+        let x = list_head(a) in
+        let y = list_head(b) in
+        if n <= 0 then
+            1
+        else if x == y then
+            pf_before(list_tail(a), list_tail(b), t, n - 1)
+        else if c.type == "int" then
+            (if toint(x) < toint(y) then 1 else 0)
+        else if c.type == "decimal" then
+            (if decimal_compare(decimal_parse(x), decimal_parse(y)) <= 0 then 1 else 0)
+        else
+            pf_textless(x, y, 0)
+fn pf_merge(a, b, t, acc) = match a
+    Nil        => pf_rev(acc, b)
+    Cons(h, r) => pf_merge1(a, h, r, b, t, acc)
+fn pf_merge1(a, h, r, b, t, acc) = match b
+    Nil        => pf_rev(acc, a)
+    Cons(g, s) => if pf_before(h, g, t.cols, t.keys) == 1 then pf_merge(r, b, t, Cons(h, acc)) else pf_merge(a, s, t, Cons(g, acc))
+fn pf_sort(xs, n, t) = if n <= 1 then xs else let s = pf_split(xs, n / 2, Nil) in pf_merge(pf_sort(s.a, n / 2, t), pf_sort(s.b, n - n / 2, t), t, Nil)
+fn persist_rows(t) = pf_sort(map_fold(t.rows, Nil, fn(acc, k, v) => Cons(v, acc)), map_size(t.rows), t)
+fn pf_typed(cells, cols, acc) = match cells
+    Nil        => pf_rev(acc, Nil)
+    Cons(h, t) => let c = list_head(cols) in pf_typed(t, list_tail(cols), Cons((csv_convert(h, c.type)).value, acc))
+fn pf_typedrows(rows, cols, acc) = match rows
+    Nil        => pf_rev(acc, Nil)
+    Cons(h, t) => pf_typedrows(t, cols, Cons(pf_typed(h, cols, Nil), acc))
+fn persist_to_table(t) = if not pf_opened(t) then table_error(t.err) else table_success(t.cols, pf_typedrows(persist_rows(t), t.cols, Nil))
+
+## --- the file written again ----------------------------------------------------------------------------------------------------------
+fn pf_image(rows, acc) = match rows
+    Nil        => pf_rev(acc, Nil)
+    Cons(h, t) => pf_image(t, Cons("P" + pf_cells(h), acc))
+fn pf_tidy(t) = if t.ops > 1000 + 4 * map_size(t.rows) then (let c = pf_rewrite(t) in if c.ok == 1 then c else t) else t
+## a new file beside the old one, whole on the disk before it takes its name
+fn pf_rewrite(t) =
+    let tmp = t.path + ".new" in
+    let g = pf_gen(0, "") in
+    let a = pf_record(0, pf_first(t, g)) in
+    let n = map_size(t.rows) in
+    let r = a + (if n == 0 then "" else pf_record(count(a), pf_joined(pf_image(persist_rows(t), Nil), n))) in
+    let fd = pf_open(tmp, 578) in
+    let w = (if fd < 0 then 0 else pf_write(fd, 0, r)) in
+    let z = pf_close(fd) in
+    if w != 1 then
+        (let x = fs_remove(tmp) in {t with ok: 0, err: "cannot write " + tmp})
+    else if pf_rename(tmp, t.path) < 0 then
+        (let x = fs_remove(tmp) in {t with ok: 0, err: "cannot put " + tmp + " in the place of " + t.path})
+    else
+        let x = pf_flushdir(t.path) in {t with gen: g, off: count(r), ops: n}
+fn persist_compact(t) = if pf_opened(t) then pf_lockedas(t, fn(u, fd) => u, fn(u) => pf_rewrite(u)) else pf_bad(t, if t.err == "" then "the table is not open" else t.err)
+fn pf_good(s, i) = if i >= count(s) then i else let r = pf_rec(s, i, 0) in if r.st != 1 then i else pf_good(s, r.to)
+fn persist_repair(path) =
+    let l = (if fs_path_exists(path) == 1 then pf_lock(path) else 0 - 1) in
+    if l < 0 then
+        {ok: 0, kept: 0, lost: 0, err: "cannot open " + path}
+    else
+        let s = fs_read_file(path) in
+        let k = pf_good(s, 0) in
+        let w = (if k == count(s) then 1 else fs_write_private(path + ".damaged", s)) in
+        let fd = (if w < 0 or k == count(s) then 0 - 1 else pf_open(path, 66)) in
+        let c = (if k == count(s) then 1 else if fd < 0 then 0 else pf_cut(fd, k)) in
+        let z = pf_close(fd) + pf_close(l) in
+        {ok: c, kept: k, lost: count(s) - k, err: (if c == 1 then "" else "cannot write " + path)}

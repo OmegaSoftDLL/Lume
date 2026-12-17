@@ -74,3 +74,38 @@ Each text given to `pgsql_query`, `pgsql_query_typed`, `pgsql_query_args`, `pgsq
 not run. The migrations not applied yet are applied first and undone after. The check finds tables and columns that do not
 exist, syntax errors, a wrong number of values, and values whose type cannot go in their place. A text with a hole or joined
 with a name is known only while the program runs: it is listed as `not checked`, and so is what changes the schema.
+
+## A table in a file: `use std/persist`
+
+```lume
+use std/persist
+
+let columns = [{name: "id", type: "int"}, {name: "name", type: "str"}, {name: "amount", type: "decimal"}]
+let t = persist_table("accounts.tbl", columns, 1)          # the first column is the key
+let a = persist_set(t, ["1", "Ana", "100.00"])
+let b = persist_change(a, fn(d) => persist_put(persist_put(d, ["1", "Ana", "70.00"]), ["2", "Bia", "30.00"]))
+print if b.ok == 1 then str(persist_rows(b)) else b.err
+```
+
+- A change is on the disk when the function returns, whole; a machine that stops in the middle leaves the table as it was
+  before the change.
+- Several programs may use the file. Inside `persist_change` no other one writes, so a value read there and written back is
+  not lost. Outside it, `persist_refresh(t)` brings what others wrote.
+- `persist_to_table(t)` gives the rows to `std/table`: filters, groups, joins, sums, CSV.
+- A file damaged by the disk is refused with the place of the damage, never read in part. `persist_repair(path)` cuts it there
+  and keeps the whole file as `path.damaged`.
+
+### Which one, and both together
+
+| | `std/persist` | PostgreSQL |
+|---|---|---|
+| Needs | nothing but the program | a server |
+| Size | what fits in memory; each opening reads the file | any |
+| Who writes | programs of one computer, one at a time | many computers at once |
+| Queries | in the program, over the rows | SQL, indexes |
+| Good for | settings, state, a queue, the data of one shop or one desktop program | the data a company shares |
+
+They work together when the program must go on without the network: what happens is written in the file first, and goes to
+PostgreSQL when it answers. `examples/data/offline_orders.lume` does that. Three rules make it safe: the key is made on the
+computer, the insert says `on conflict (id) do nothing`, and a row leaves the file only after the server has committed it.
+Do not put the file on a network folder: the lock and the flush are only certain on a disk of the computer.

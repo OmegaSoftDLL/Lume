@@ -229,7 +229,7 @@ fn area(s) = match s
                       buf_f32_get(b, off) / buf_f32_set(b, off, x). [W0004]: an int meets an f64.
 - `money[CCY]`        Currency-parameterized monetary type (`money[BRL]`, `money[USD]`);
                       mixing currencies (`money[BRL] + money[USD]`) is a compile-time error!
-- `table[Row]`        In-memory or WAL-persisted (`persist table`) relational table.
+- `table[Row]`        In-memory relational table (`use table`); in a file with `use std/persist`.
 - `comptime table_schema(Row)` Inspects record schema at compile time (`[D0273]`).
 
 ## 3.4 Shape-Checked Tensors & Autodiff (`tensor[DType, D1, D2, ...]`)
@@ -1163,6 +1163,7 @@ web_app("#app", 0, update, view)
   lume build app.lume --target wasm32-web-dom -o site/ the files to publish: index.html, app.wasm, lume.js, sw.js
   lume build app.lume --target wasm32-web-dom -o a.wasm   the module alone
   lume run app.lume --target wasm32-web-dom            a program without a page, run in Node (also `lume test`)
+  lume run a.wasm                                      a module already built, also of wasm32-wasi, in Node
 
 The program is a state, a function that answers the next state and a function that shows it. After every message
 `view` runs again and only what changed since the last one is written to the page. Declare the messages with

@@ -5,6 +5,8 @@
 - `topics/` -- one `.src` file per topic, each runs with `lume test examples/topics/NAME.src`: `01_basics`,
   `02_lists`, `03_records`, `04_types`, `05_strings`, `06_contracts` (also `lume prove`), `07_buffers`, `08_floats`,
   `09_modules`, `10_files`.
+- `data/` -- a table in a file beside PostgreSQL (`lume run examples/data/offline_orders.lume`): orders wait on the shop's computer
+  and arrive at the server once.
 - `web/` -- applications in a page (`lume serve examples/web/counter.lume`): counter, table, login with its server, and a
   remote screen; `scripts/web_selftest.src` tries them in real browsers (`lume manual web`).
 - `diagnostics/` -- for each diagnostic code, `CODE_name.bad` is a program that gives it (its second line names the

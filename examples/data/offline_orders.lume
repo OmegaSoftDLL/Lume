@@ -1,0 +1,79 @@
+## offline_orders.lume -- a table in a file beside PostgreSQL. A shop writes its orders on its own computer, with or without the
+## network; when the server answers, they go there, each one once.
+##
+##   lume run  examples/data/offline_orders.lume                       takes an order, and sends what waits
+##   lume test examples/data/offline_orders.lume
+##
+## The database is the one DATABASE_URL names; without it the orders wait in orders.tbl.
+use std/persist
+use std/pgsql
+
+fn columns() = [{name: "id", type: "str"}, {name: "product", type: "str"}, {name: "total", type: "decimal"}]
+fn orders(path) = persist_table(path, columns(), 1)
+
+## the number of an order is made here, so sending it twice is the same order and not two
+fn take(t, id, product, total) = persist_set(t, [id, product, total])
+
+fn table_sql() = "create table if not exists shop_order (id text primary key, product text not null, total numeric(12, 2) not null)"
+fn send_sql() = "insert into shop_order (id, product, total) values ($1, $2, $3) on conflict (id) do nothing"
+
+## first all of them are in PostgreSQL (one transaction), and only then they leave the file. If the power goes between the two, they
+## are sent again, and the server already has them
+fn sent(db, rows) = match rows
+    Nil        => {ok: 1, err: ""}
+    Cons(h, t) => let q = pgsql_query(db, send_sql(), h) in if q.ok == 1 then sent(db, t) else {ok: 0, err: q.err}
+fn first(row) = match row
+    Nil        => ""
+    Cons(h, t) => h
+fn leave(d, rows) = match rows
+    Nil        => d
+    Cons(h, t) => leave(persist_del(d, [first(h)]), t)
+fn send(t, db) =
+    let rows = persist_rows(t) in
+    let x = pgsql_tx(db, fn(d) => sent(d, rows)) in
+    if x.ok == 1 then {ok: 1, t: persist_change(t, fn(d) => leave(d, rows)), err: ""} else {ok: 0, t: t, err: x.err}
+
+fn sync(t, url) =
+    let o = pgsql_open(url, 5000) in
+    let made = pgsql_exec(o.db, table_sql()) in
+    let s = (if o.ok == 1 and made.ok == 1 then send(t, o.db) else {ok: 0, t: t, err: (if o.ok == 1 then made.err else o.err)}) in
+    let z = pgsql_close(o.db) in
+    s
+
+fn main() =
+    let t = take(orders("orders.tbl"), str(os_unix_time()) + "-" + str(os_getpid()), "coffee", "12.50") in
+    let url = os_getenv("DATABASE_URL") in
+    if t.ok != 1 then
+        "the order was not written: " + t.err
+    else if url == "" then
+        str(persist_count(t)) + " order(s) wait in orders.tbl (no DATABASE_URL)"
+    else
+        let s = sync(t, url) in
+        if s.ok == 1 then "sent; " + str(persist_count(s.t)) + " order(s) wait" else str(persist_count(t)) + " order(s) wait: " + s.err
+print main()
+
+fn clean(p) = fs_remove(p) + fs_remove(p + ".lock")
+fn test_orders_wait_without_the_server() =
+    let p = "offline_orders_test_1.tbl" in
+    let t = take(take(orders(p), "b", "tea", "3.00"), "a", "coffee", "12.50") in
+    let s = sync(t, "postgres://nobody@127.0.0.1:1/none") in
+    let n = persist_count(orders(p)) in
+    let z = clean(p) in
+    s.ok == 0 and n == 2
+fn test_orders_arrive_once() =
+    let url = os_getenv("DATABASE_URL") in
+    if url == "" then
+        true
+    else
+        let p = "offline_orders_test_2.tbl" in
+        let id = "test-" + str(os_getpid()) in
+        let t = take(orders(p), id, "tea", "3.00") in
+        let a = sync(t, url) in
+        let b = sync(take(a.t, id, "tea", "3.00"), url) in
+        let o = pgsql_open(url, 5000) in
+        let q = pgsql_query(o.db, "select count(*) from shop_order where id = $1", [id]) in
+        let d = pgsql_query(o.db, "delete from shop_order where id = $1", [id]) in
+        let c = pgsql_close(o.db) in
+        let n = persist_count(orders(p)) in
+        let z = clean(p) in
+        a.ok == 1 and b.ok == 1 and n == 0 and d.changed == 1

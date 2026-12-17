@@ -121,6 +121,9 @@ fn table_insert_row(table, row) = if table.ok == 0 then table else if list_len(r
 ## `@tx|<version>|<committed>|<checksum>|<escaped_csv>|@endtx\n`, written to disk with `open` + `flock(LOCK_EX)`
 ## + `write` + `fsync` + `close` (`fs_write_sync` / `fs_append_sync`), and recovered from disk via `fs_read_file`.
 ## Torn, truncated, or corrupted writes are rejected on recovery and the store rolls back to the newest valid snapshot.
+## Every commit writes the whole table; `std/persist` writes the rows that changed and is the one to use for a table that lives in
+## a file. Here, `persist_open` starts a new log: one that exists at the path stays beside it as `<path>.old`.
+## A frame starts with a line break, so one that was cut before its end never takes the next one with it.
 fn persist_checksum_i(s, i, n, acc) = if i >= n then acc else let next = (acc * 131 + ord(at(s, i)) + i + 17) % 1000000007 in persist_checksum_i(s, i + 1, n, if next < 0 then 0 - next else next)
 fn persist_checksum(s) = str(persist_checksum_i(s, 0, count(s), 5381))
 fn persist_payload(path, ver, csv) = path + "|" + str(ver) + "|" + csv
@@ -129,7 +132,7 @@ fn persist_esc_i(s, i, n) = if i >= n then "" else let c = at(s, i) in let ec = 
 fn persist_esc_csv(s) = persist_esc_i(s, 0, count(s))
 fn persist_unesc_i(s, i, n) = if i >= n then "" else let c = at(s, i) in if c == "~" and i + 1 < n then (let nx = at(s, i + 1) in let dc = (if nx == "n" then "\n" else if nx == "r" then "\r" else if nx == "p" then "|" else "~") in dc + persist_unesc_i(s, i + 2, n)) else c + persist_unesc_i(s, i + 1, n)
 fn persist_unesc_csv(s) = persist_unesc_i(s, 0, count(s))
-fn persist_format_snap(snap) = "@tx|" + str(snap.version) + "|" + str(snap.committed) + "|" + snap.checksum + "|" + persist_esc_csv(snap.csv) + "|@endtx\n"
+fn persist_format_snap(snap) = "\n@tx|" + str(snap.version) + "|" + str(snap.committed) + "|" + snap.checksum + "|" + persist_esc_csv(snap.csv) + "|@endtx\n"
 fn persist_find_ch(s, ch, i, n) = if i >= n then n else if at(s, i) == ch then i else persist_find_ch(s, ch, i + 1, n)
 fn persist_split_ch_i(s, ch, i, n) = if i >= n then Nil else let e = persist_find_ch(s, ch, i, n) in Cons(slice(s, i, e), persist_split_ch_i(s, ch, if e >= n then n else e + 1, n))
 fn persist_split_ch(s, ch) = persist_split_ch_i(s, ch, 0, count(s))
@@ -138,7 +141,8 @@ fn persist_parse_lines(lines, acc) = match lines
     Nil        => acc
     Cons(l, r) => if count(l) == 0 then persist_parse_lines(r, acc) else let pl = persist_parse_line(l) in persist_parse_lines(r, if pl.ok == 1 then Cons(pl.snap, acc) else Cons({version: 0, csv: l, checksum: "torn_frame", committed: 0}, acc))
 fn persist_parse_wal_text(raw) = if count(raw) == 0 then Nil else persist_parse_lines(persist_split_ch(raw, "\n"), Nil)
-fn persist_open(path, schema, table) = if table.ok == 0 then {ok: 0, error: table.error, path: path, schema: schema, version: 0, wal: Nil, current: table} else let csv = write_csv(table) in let chk = persist_checksum(persist_payload(path, 1, csv)) in let snap = {version: 1, csv: csv, checksum: chk, committed: 1} in let w = (if persist_is_disk_path(path) == 1 then fs_write_sync(path, persist_format_snap(snap)) else 1) in {ok: w, error: if w == 1 then "" else "failed to write WAL file: " + path, path: path, schema: schema, version: 1, wal: Cons(snap, Nil), current: table}
+fn persist_start(path, text) = let old = fs_read_file(path) in if old != "" and fs_write_sync(path + ".old", old) != 1 then 0 else fs_write_sync(path, text)
+fn persist_open(path, schema, table) = if table.ok == 0 then {ok: 0, error: table.error, path: path, schema: schema, version: 0, wal: Nil, current: table} else let csv = write_csv(table) in let chk = persist_checksum(persist_payload(path, 1, csv)) in let snap = {version: 1, csv: csv, checksum: chk, committed: 1} in let w = (if persist_is_disk_path(path) == 1 then persist_start(path, persist_format_snap(snap)) else 1) in {ok: w, error: if w == 1 then "" else "failed to write WAL file: " + path, path: path, schema: schema, version: 1, wal: Cons(snap, Nil), current: table}
 fn persist_commit(store, next_table) = if store.ok == 0 then store else if next_table.ok == 0 then {ok: 0, error: next_table.error, path: store.path, schema: store.schema, version: store.version, wal: store.wal, current: store.current} else let v2 = store.version + 1 in let csv = write_csv(next_table) in let chk = persist_checksum(persist_payload(store.path, v2, csv)) in let snap = {version: v2, csv: csv, checksum: chk, committed: 1} in let w = (if persist_is_disk_path(store.path) == 1 then fs_append_sync(store.path, persist_format_snap(snap)) else 1) in {ok: w, error: if w == 1 then "" else "failed to append WAL file: " + store.path, path: store.path, schema: store.schema, version: v2, wal: Cons(snap, store.wal), current: next_table}
 fn persist_append_torn(store, bad_csv) = let v2 = store.version + 1 in let snap = {version: v2, csv: bad_csv, checksum: "torn_uncommitted_write", committed: 0} in let w = (if persist_is_disk_path(store.path) == 1 then fs_append_sync(store.path, persist_format_snap(snap)) else 1) in {ok: store.ok, error: store.error, path: store.path, schema: store.schema, version: v2, wal: Cons(snap, store.wal), current: store.current}
 fn persist_recover_wal(path, schema, wal) = match wal
@@ -146,8 +150,11 @@ fn persist_recover_wal(path, schema, wal) = match wal
     Cons(s, r) => let exp_chk = persist_checksum(persist_payload(path, s.version, s.csv)) in if s.committed == 1 and s.checksum == exp_chk then (let tbl = read_csv(s.csv, schema) in if tbl.ok == 1 then {ok: 1, error: "", path: path, schema: schema, version: s.version, wal: Cons(s, r), current: tbl} else persist_recover_wal(path, schema, r)) else persist_recover_wal(path, schema, r)
 fn persist_recover_path(path, schema) = let raw = fs_read_file(path) in persist_recover_wal(path, schema, persist_parse_wal_text(raw))
 fn persist_recover(store) = if persist_is_disk_path(store.path) == 1 then (let raw = fs_read_file(store.path) in if count(raw) > 0 then persist_recover_wal(store.path, store.schema, persist_parse_wal_text(raw)) else persist_recover_wal(store.path, store.schema, store.wal)) else persist_recover_wal(store.path, store.schema, store.wal)
-fn persist_tx_insert_row(path, schema, row) = let rec = persist_recover_path(path, schema) in if rec.ok == 0 then rec else let next_tbl = table_insert_row(rec.current, row) in persist_commit(rec, next_tbl)
+fn persist_tx_insert_row(path, schema, row) = if persist_is_disk_path(path) == 0 then persist_tx_go(path, schema, row) else let l = persist_lock(path) in if l < 0 then {persist_recover_path(path, schema) with ok: 0, error: "cannot write " + path + ".lock"} else let r = persist_tx_go(path, schema, row) in let z = sys_call(3, l, 0, 0, 0, 0) in r
+fn persist_tx_go(path, schema, row) = let rec = persist_recover_path(path, schema) in if rec.ok == 0 then rec else let next_tbl = table_insert_row(rec.current, row) in persist_commit(rec, next_tbl)
 
+## one program at a time reads, inserts and writes: <path>.lock, waited for with flock
+fn persist_lock(path) = let p = buf_from_str(path + ".lock" + chr(0)) in let fd = sys_call(2, buf_addr(p), 66, 384, 0, 0) in let r = (if fd < 0 then 0 else sys_call(73, fd, 2, 0, 0, 0)) in fd
 ## Versioned tables (`versioned table[T]`): append-only log + snapshots & time-travel (`version_at`).
 fn versioned_new(table) = persist_open("memory://versioned", table.schema, table)
 fn versioned_commit(vstore, next_table) = persist_commit(vstore, next_table)

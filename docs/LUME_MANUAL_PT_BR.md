@@ -218,7 +218,7 @@ fn taxa(p) = match p
                       para o par), buf_f32_get(b, off) / buf_f32_set(b, off, x). [W0004]: int com f64.
 - `money[BRL]`        Dinheiro tipado por moeda (`money[BRL]`, `money[USD]`). Somar moedas
                       diferentes sem conversao explicita gera erro em tempo de compilacao!
-- `table[T]`          Tabela relacional tipada com suporte a `persist table` (WAL duravel).
+- `table[T]`          Tabela relacional tipada (`use table`); num arquivo com `use std/persist`.
 
 ## 3.4 Tensores Verificados e Diferenciacao Automatica (`tensor`)
 - `tensor[f32, 64, 128]` Verifica dimensoes em tempo de compilacao (`[T0300]`).
@@ -1139,6 +1139,7 @@ web_app("#app", 0, update, view)
   lume build app.lume --target wasm32-web-dom -o site/ os arquivos a publicar: index.html, app.wasm, lume.js, sw.js
   lume build app.lume --target wasm32-web-dom -o a.wasm   so o modulo
   lume run app.lume --target wasm32-web-dom            um programa sem pagina, executado no Node (tambem `lume test`)
+  lume run a.wasm                                      um modulo ja pronto, tambem de wasm32-wasi, no Node
 
 O programa e um estado, uma funcao que responde o proximo estado e uma funcao que o mostra. Depois de cada mensagem
 `view` roda de novo e so o que mudou desde a ultima vez e escrito na pagina. Declare as mensagens com
