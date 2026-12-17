@@ -269,5 +269,5 @@ verify), 125 to 127 (the web target), then the rest by impact.
 |---|---|---|
 | 158 | `lume new saas`: login, PostgreSQL, panel, deployment; under 10 minutes to deploy | open |
 | 159 | The official multi-tenant SaaS example, checked, tested and proved | open |
-| 160 | Found here: the `qasm3` target writes one fixed circuit whatever the program is | open |
+| 160 | Found here: the `qasm3` target writes one fixed circuit whatever the program is | done: `lqasm.src` compiles each integer function to a reversible OpenQASM 3 subroutine and the tests simulate it; found with it: the targets dropped contract checks that only samples supported, now `ltgproof.src` must prove them |
 | 161 | Found here: on Linux a program with the JVM inside did its work and never ended; the battery hid it behind a time limit | done: `exit_group`; `test_exit_ends_foreign_threads`; the battery prints the exit status and HUNG |
