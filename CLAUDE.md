@@ -29,6 +29,13 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- JOBS, SCHEDULES, ACTORS, SUPERVISION (request 151, 2026-12-17): `jobs.src` (`jb_*`, on std/pgsql: leases kept by the first process, every
+  end fenced by the attempt; an actor's transaction locks its row with `for no key update`, or who sends to it would wait), `cron.src` (`cr_*`),
+  `supervise.src` (`su_*`: a pipe tells a child that its supervisor is gone; `httpd_run` looks at it). `jobs_ok.src` 12/0 on PostgreSQL 18 on the
+  Acer's Linux, with six protections removed one by one and each caught; NOT run against a server on Windows. `buf_set_u64le` answers
+  no number. `lume test`: a process made by a test that comes back or stops on an error ends there (it ran the rest of the suite).
+- INSTALLED 2026-12-17: ad09a544 in C:\Lume and in both homes (parity checked). Battery of b8fdad54: 439 ok, 0 failed, every extra rc=0.
+
 - SETTINGS AND SECRETS (request 156, 2026-12-17): `config.src` (`cf_*`: what was asked, found and wrong are lines of a buffer, kinds K F S E, so that
   the readers are plain calls inside a record), `vault.src` (`vu_*`), `kms.src` (`km_*`), `secrets_ok.src`. A source is {name, at, get, keys,
   canon, bad}; `cf_of_json` and `cf_none` make one for another module.
