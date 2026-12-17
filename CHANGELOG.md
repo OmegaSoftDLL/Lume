@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- TLS with a certificate on both sides: `tlsd_clients(t, roots, required)` and the `httpd` options `clients` / `clients_required`
+  (`httpd_client_cert(q)`); a client in Lume gives its certificate with `tls_identity(cert, key)` and `tls_open_id` /
+  `tls_upgrade_id`. `tlspki`: `x509_verify_for(chain, anchors, host, now, purpose)` checks the extended key usage, and
+  `pki_private_key` reads EC and RSA keys in PEM.
 - `tlsd` / `httpd`: RSA keys of a server ("RSA PRIVATE KEY" or PKCS #8, 2048 bits or more), signing with RSA-PSS in constant time
   (fixed windows, the table read whole, the Chinese remainder theorem with products of Montgomery) and checking each signature before it
   is sent. A server may hold an EC and an RSA key for the same names: each client gets the one whose signature it takes. In `tlspki`:

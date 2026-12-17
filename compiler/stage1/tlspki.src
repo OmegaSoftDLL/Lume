@@ -13,11 +13,14 @@
 ##   x509_parse(der)                                       -> {ok, err, tbs, sigalg, sig, issuer, subject, nb, na, key,
 ##                                                             ca, dns, ips}  dns: the dNSName names, ips: the
 ##                                                             iPAddress names (4 or 16 bytes each)
-##   x509_verify_chain(chain, anchors, host, now)          chain: DER certificates, leaf first; anchors: DER roots;
+##   x509_verify_for(chain, anchors, host, now, purpose)   the same for pki_client_auth(), host "" for a client\n##   x509_verify_chain(chain, anchors, host, now)          chain: DER certificates, leaf first; anchors: DER roots;
 ##                                                          -> "" when valid, else the reason
 ##                                                          a host written as an address is checked against the
 ##                                                          iPAddress names only
 ##   pki_pem_certs(text)                                    the DER certificates of a PEM bundle
+##   pki_identity(cert, key)                                -> {ok, err, certs, leaf, kind, d, rsa}: a certificate and its key
+##   pki_private_key(text)                                  -> {kind, d, rsa, err}: the key of a PEM file, EC P-256 or RSA
+##   pki_pem_body(text, name)                               the bytes of the first block "-----BEGIN name-----", "" if none
 use lcrypto_tls
 use bignum
 use datetime
@@ -337,7 +340,7 @@ fn der_len_list(xs) = match xs
 
 ## --- X.509 ------------------------------------------------------------------------------------------------------------
 fn oid_hex(s, e) = lcs_hex(der_body(s, e))
-fn x509_bad(err) = {ok: 0, err: err, tbs: "", sigalg: "", sig: "", issuer: "", subject: "", nb: 0, na: 0, key: {kind: "", n: "", e: "", curve: "", pub: ""}, ca: false, dns: Nil, ips: Nil}
+fn x509_bad(err) = {ok: 0, err: err, tbs: "", sigalg: "", sig: "", issuer: "", subject: "", nb: 0, na: 0, key: {kind: "", n: "", e: "", curve: "", pub: ""}, ca: false, dns: Nil, ips: Nil, eku: Nil}
 fn x509_sigalg(h) =
     if h == "2a864886f70d01010b" then
         "rsa-sha256"
@@ -390,11 +393,18 @@ fn x509_ext1(s, ks, acc) =
     let oid = oid_hex(s, der_nth(ks, 0)) in
     let v = der_nth(ks, der_len_list(ks) - 1) in
     if oid == "551d13" then
-        {ca: x509_ca(s, v), dns: acc.dns, ips: acc.ips}
+        {ca: x509_ca(s, v), dns: acc.dns, ips: acc.ips, eku: acc.eku}
     else if oid == "551d11" then
-        {ca: acc.ca, dns: x509_san(s, v), ips: x509_san_ips(s, v)}
+        {ca: acc.ca, dns: x509_san(s, v), ips: x509_san_ips(s, v), eku: acc.eku}
+    else if oid == "551d25" then
+        {ca: acc.ca, dns: acc.dns, ips: acc.ips, eku: x509_eku(s, v)}
     else
         acc
+## the purposes of the key (extended key usage, RFC 5280 4.2.1.12): the OIDs in hexadecimal; Nil when the certificate names none
+fn x509_eku(s, v) = let sq = der_at(s, v.start) in let xs = x509_oids(s, der_kids(s, sq.start, sq.end)) in if xs == Nil then ["none"] else xs
+fn x509_oids(s, ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => if h.tag == 6 then Cons(lcs_hex(der_body(s, h)), x509_oids(s, t)) else x509_oids(s, t)
 fn x509_ca(s, v) =
     let sq = der_at(s, v.start) in
     let k = der_at(s, sq.start) in
@@ -438,15 +448,15 @@ fn x509_parse2(der, tbs, sa, sg) =
     let vk = der_kids(der, val.start, val.end) in
     let ex = x509_extlist(der, ks) in
     let sak = der_kids(der, sa.start, sa.end) in
-    {ok: 1, err: "", tbs: slice(der, tbs.at, tbs.end), sigalg: x509_sigalg(oid_hex(der, der_nth(sak, 0))), sig: slice(der, sg.start + 1, sg.end), issuer: slice(der, issuer.at, issuer.end), subject: slice(der, subj.at, subj.end), nb: x509_time(der, der_nth(vk, 0)), na: x509_time(der, der_nth(vk, 1)), key: x509_key(der, spki), ca: ex.ca, dns: ex.dns, ips: ex.ips}
+    {ok: 1, err: "", tbs: slice(der, tbs.at, tbs.end), sigalg: x509_sigalg(oid_hex(der, der_nth(sak, 0))), sig: slice(der, sg.start + 1, sg.end), issuer: slice(der, issuer.at, issuer.end), subject: slice(der, subj.at, subj.end), nb: x509_time(der, der_nth(vk, 0)), na: x509_time(der, der_nth(vk, 1)), key: x509_key(der, spki), ca: ex.ca, dns: ex.dns, ips: ex.ips, eku: ex.eku}
 fn x509_drop1(xs) = match xs
     Nil        => Nil
     Cons(h, t) => t
 fn x509_extlist(der, ks) = match ks
-    Nil        => {ca: false, dns: Nil, ips: Nil}
+    Nil        => {ca: false, dns: Nil, ips: Nil, eku: Nil}
     Cons(h, t) => if h.tag == 163 then
             let sq = der_at(der, h.start) in
-            x509_exts(der, der_kids(der, sq.start, sq.end), {ca: false, dns: Nil, ips: Nil})
+            x509_exts(der, der_kids(der, sq.start, sq.end), {ca: false, dns: Nil, ips: Nil, eku: Nil})
         else
             x509_extlist(der, t)
 ## a signature made by key over data with the certificate's algorithm name
@@ -457,6 +467,82 @@ fn pki_sigcheck(key, alg, data, sig) =
         key.kind == "ec" and key.curve != "unsupported" and ecdsa_verify(key.curve, key.pub, "sha" + slice(alg, 9, 12), data, sig)
     else
         false
+
+## the text between the lines of a PEM block, undone; "" when there is none
+fn pki_pem_body(t, name) =
+    let a = pki_find(t, "-----BEGIN " + name + "-----", 0) in
+    let b = (if a < 0 then 0 - 1 else pki_find(t, "-----END " + name + "-----", a)) in
+    if b < 0 then "" else pki_b64(slice(t, a + count(name) + 16, b))
+## --- a private key in PEM: EC P-256 ("PRIVATE KEY", "EC PRIVATE KEY") or RSA ("PRIVATE KEY", "RSA PRIVATE KEY")
+## pki_private_key(text) -> {kind: "ec" and d (32 bytes), or "rsa" and rsa (rsa_private)}; kind "" when the text holds no key that can be
+## used, err then says why if it is known
+fn pki_private_key(text) =
+    let p8 = pki_pem_body(text, "PRIVATE KEY") in
+    let p1 = pki_pem_body(text, "RSA PRIVATE KEY") in
+    if p8 != "" then pkk_pkcs8(p8) else if p1 != "" then pkk_rsa(p1) else pkk_ec(pkk_sec1(pki_pem_body(text, "EC PRIVATE KEY"), true))
+fn pkk_ec(d) = {kind: if d == "" then "" else "ec", d: d, rsa: rk_bad(""), err: ""}
+fn pkk_rsa(der) = let k = rsa_private(der) in {kind: if k.ok then "rsa" else "", d: "", rsa: k, err: k.err}
+fn pkk_isrsa(s, e) = lcs_hex(der_body(s, e)) == "2a864886f70d010101"
+fn pkk_kids(s) = let q = der_at(s, 0) in if s == "" or q.tag != 48 then Nil else der_kids(s, q.start, q.end)
+fn pkk_isp256(s, e) = lcs_hex(der_body(s, e)) == "2a8648ce3d030107"
+fn pkk_pkcs8(s) =
+    let ks = pkk_kids(s) in
+    if der_len_list(ks) < 3 then
+        pkk_ec("")
+    else
+        let alg = der_nth(ks, 1) in
+        let oct = der_nth(ks, 2) in
+        let as2 = der_kids(s, alg.start, alg.end) in
+        if oct.tag != 4 or as2 == Nil then
+            pkk_ec("")
+        else if pkk_isrsa(s, der_nth(as2, 0)) then
+            pkk_rsa(der_body(s, oct))
+        else if der_len_list(as2) != 2 or not pkk_isp256(s, der_nth(as2, 1)) then
+            pkk_ec("")
+        else
+            pkk_ec(pkk_sec1(der_body(s, oct), false))
+## alone the key must name its curve; inside PKCS #8 the name is outside
+fn pkk_sec1(s, alone) =
+    let ks = pkk_kids(s) in
+    if der_len_list(ks) < 2 then
+        ""
+    else
+        let k = der_nth(ks, 1) in
+        let c = (if der_len_list(ks) > 2 then der_nth(ks, 2) else k) in
+        if k.tag != 4 or k.end - k.start != 32 or alone and (c.tag != 160 or not pkk_isp256(s, der_at(s, c.start))) then "" else der_body(s, k)
+
+## --- a certificate and its key, for either side of TLS
+## pki_identity(cert, key) -> {ok, err, certs, leaf, kind, d, rsa}: the chain (texts of PEM files) and its key, EC P-256 or RSA; the key must be
+## that of the first certificate, and an RSA key must make a signature it opens
+fn pki_noid(err) = {ok: 0, err: err, certs: Nil, leaf: x509_bad(""), d: "", kind: "", rsa: rk_bad("")}
+fn pki_identity(cert, key) =
+    let cs = pki_pem_certs(cert) in
+    if cs == Nil then
+        pki_noid("no certificate in the text: a PEM file is expected")
+    else
+        let leaf = x509_parse(cs[0]) in
+        let k = pki_private_key(key) in
+        if leaf.ok != 1 then
+            pki_noid("the certificate cannot be read: " + leaf.err)
+        else if leaf.key.kind == "rsa" then
+            pkk_rsaid(cs, leaf, k)
+        else if leaf.key.kind != "ec" or leaf.key.curve != "p256" then
+            pki_noid("the certificate must be of an EC P-256 key or of an RSA key")
+        else if k.kind != "ec" then
+            pki_noid("the key cannot be read: the EC P-256 key of the certificate in PEM is expected")
+        else if lcs_p256_public(k.d) != leaf.key.pub then
+            pki_noid("the key is not that of the certificate")
+        else
+            {ok: 1, err: "", certs: cs, leaf: leaf, d: k.d, kind: "ec", rsa: rk_bad("")}
+fn pkk_rsaid(cs, leaf, k) =
+    if k.kind != "rsa" then
+        pki_noid(if k.err != "" then "the key: " + k.err else "the key cannot be read: the RSA key of the certificate in PEM is expected")
+    else if bn_cmp(bn_from_bytes(k.rsa.n), bn_from_bytes(leaf.key.n)) != 0 or bn_cmp(bn_from_bytes(k.rsa.e), bn_from_bytes(leaf.key.e)) != 0 then
+        pki_noid("the key is not that of the certificate")
+    else if not rsa_verify_pss(leaf.key.n, leaf.key.e, "sha256", "lume", rsa_sign_pss(k.rsa, "sha256", "lume")) then
+        pki_noid("the key does not make signatures its certificate opens")
+    else
+        {ok: 1, err: "", certs: cs, leaf: leaf, d: "", kind: "rsa", rsa: k.rsa}
 
 ## --- names and chains -------------------------------------------------------------------------------------------------
 ## a host matches a dNSName exactly or through one leading wildcard label (*.example.org matches a.example.org only)
@@ -494,13 +580,23 @@ fn pki_anchor(c, anchors) = match anchors
 fn pki_isanchor(der, anchors) = match anchors
     Nil        => false
     Cons(a, t) => if a == der then true else pki_isanchor(der, t)
-fn x509_verify_chain(chain, anchors, host, now) = match chain
+fn x509_verify_chain(chain, anchors, host, now) = x509_verify_for(chain, anchors, host, now, pki_server_auth())
+## the same for a purpose: pki_server_auth() or pki_client_auth(); a leaf that names its purposes must name that one (or any). host "":
+## no name is asked for (the certificate of a client)
+fn pki_server_auth() = "2b06010505070301"
+fn pki_client_auth() = "2b06010505070302"
+fn pki_for(eku, p) = match eku
+    Nil        => false
+    Cons(h, t) => h == p or h == "551d2500" or pki_for(t, p)
+fn x509_verify_for(chain, anchors, host, now, purpose) = match chain
     Nil               => "empty certificate chain"
     Cons(leafd, rest) => let leaf = x509_parse(leafd) in
         if leaf.ok == 0 then
             "leaf: " + leaf.err
-        else if pki_names_host(leaf, host) == false then
+        else if host != "" and pki_names_host(leaf, host) == false then
             "the certificate is not for " + host
+        else if leaf.eku != Nil and not pki_for(leaf.eku, purpose) then
+            "the certificate is not for this use (its extended key usage)"
         else
             pki_walk(leaf, leafd, rest, anchors, now, 0)
 fn pki_walk(c, der, rest, anchors, now, depth) =

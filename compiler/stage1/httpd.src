@@ -16,7 +16,9 @@
 ##                                      60000), conns (connections of each process, 10000), drain (ms the open requests have when the server
 ##                                      is asked to stop, 10000), gzip (1), log (1: a line for each request on the standard output),
 ##                                      tls ([httpd_cert(chain, key)], files in PEM with an EC P-256 or RSA key; read again when they change),
-##                                      http2 (1; 0: only HTTP/1.1),
+##                                      clients (a PEM file of the authorities whose certificates of clients are taken: TLS with a
+##                                      certificate on both sides; "": none is asked for; read once, at the start), clients_required (1; 0: a client without one comes in
+##                                      too), http2 (1; 0: only HTTP/1.1),
 ##                                      setup (fn(k) => value: runs once in each process; the value is q.env), ready (fn(port) => 0)
 ##   httpd_route(method, pattern, fn(q) => answer)     a GET route answers HEAD too; OPTIONS and 405 are answered by the server.
 ##                                      pattern: "/a/<x:int>/<y:str>/<z:uuid>/<rest:path>" (path: what is left, without "..");
@@ -30,7 +32,7 @@
 ##   httpd_json_in(shape, fn(q, v) => answer)     a JSON object with the members of shape ("name:type", "?" when it may be missing; types
 ##                                      str int num bool list obj), or 415, 400 or 422 with {"error": ..}
 ##   q: {method, path, query, body, file, size, files, env, ..}; httpd_param(q, name), httpd_int(q, name): the parts of the address;
-##   httpd_query(q, name), httpd_form(q, name): "" when missing; httpd_header(q, name), in any case; httpd_peer(q): the address it came from; httpd_secure(q): by TLS
+##   httpd_query(q, name), httpd_form(q, name): "" when missing; httpd_header(q, name), in any case; httpd_peer(q): the address it came from; httpd_secure(q): by TLS; httpd_client_cert(q): the certificate of the client
 ##   httpd_health(pattern)              200 while the process answers: the liveness of Kubernetes
 ##   httpd_ready(pattern, fn(q) => why) 200, or 503 with why ("" when all is well: the database answers); 503 too once the server was asked
 ##                                      to stop: with the option linger (ms, 0) it still takes connections that long, so that the balancer
@@ -265,9 +267,11 @@ fn httpd_obs(q) = match q.ob
     Nil        => ctfail("httpd: the options have no obs: [obs_new(name)]\n")
     Cons(h, t) => h
 fn httpd_app(routes, uses) = {routes: routes, uses: uses}
-fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, drain: 10000, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0, obs: Nil, linger: 0, tls: Nil, http2: 1, down: buf_new(1)}
+fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, drain: 10000, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0, obs: Nil, linger: 0, tls: Nil, clients: "", clients_required: 1, http2: 1, down: buf_new(1)}
 fn httpd_cert(cert, key) = {cert: cert, key: key}
 fn httpd_secure(q) = q.secure
+## the certificate the client gave (DER: x509_parse reads it), "" when it gave none
+fn httpd_client_cert(q) = q.cert
 fn httpd_answer(status, type, body) = {status: status, type: type, heads: "", body: body}
 fn httpd_text(status, s) = httpd_answer(status, "text/plain; charset=utf-8", s)
 fn httpd_html(status, s) = httpd_answer(status, "text/html; charset=utf-8", s)
@@ -491,6 +495,7 @@ fn hd_gone(s, c) =
     hd_listen({s with cs: hd_mset(s.cs, c.fd, Nil), ss: if s.ss == Nil then Nil else hd_mset(s.ss, c.fd, Nil), n: s.n - 1})
 ## --- TLS: t is [] or [the state of tlsd], wq what must go out before anything else and did not fit yet. The answer stays as it is
 ## in `out` and is sealed as the client takes it. The end of TLS is said only where the answer is whole: a cut is seen as a cut.
+fn hd_tlsnew(s) = let t = tlsd_new(s.keys, hd_protos(s.o)) in if s.o.clients == "" then t else tlsd_ask(t, s.ca, s.o.clients_required == 1)
 fn hd_bye(c) = if c.t == Nil or c.wq != "" then 0 else let x = tlsd_end(c.t[0]) in if x.out == "" then 0 else net_send_some(c.fd, x.out)
 fn hd_ctl(s, c, bytes) = if bytes == "" then c else if c.wq != "" then {c with wq: c.wq + bytes} else hd_ctlgo(s, {c with wq: bytes})
 fn hd_ctlgo(s, c) =
@@ -923,7 +928,7 @@ fn hd_accept(s, k) =
             hd_pause(s)
         else
             let x = net_set_nonblocking(fd, 1) + net_tcp_nodelay(fd, 1) + epoll_add(s.ep, fd, fd, 1) in
-            hd_accept(hd_keepc({s with n: s.n + 1}, {hd_conn(fd, s.now + s.o.wait) with t: if s.keys == Nil then Nil else [tlsd_new(s.keys, hd_protos(s.o))]}), k - 1)
+            hd_accept(hd_keepc({s with n: s.n + 1}, {hd_conn(fd, s.now + s.o.wait) with t: if s.keys == Nil then Nil else [hd_tlsnew(s)]}), k - 1)
 fn hd_say(s, what) = os_fd_write(2, s.date + " httpd: " + what + (if count(what) > 0 and at(what, count(what) - 1) == "\n" then "" else "\n"))
 
 ## an answer begins to go out
@@ -1037,7 +1042,7 @@ fn hd_begin(s, c, head, t) =
     else
         let m = hd_find(s.app.routes, h.method, ps.ps, "") in
         let ob = hd_traced(s.o.obs, hd_hget({head: head}, h.hs, "traceparent", "")) in
-        hd_routed(s, {d with ob: ob}, m, {method: h.method, path: path, query: if i < 0 then "" else slice(t, i + 1, count(t)), head: head, hs: h.hs, ps: m.ps, body: "", file: "", size: 0, files: Nil, form: Nil, fd: c.fd, env: s.env, ob: ob, secure: c.t != Nil, down: s.o.down}, body)
+        hd_routed(s, {d with ob: ob}, m, {method: h.method, path: path, query: if i < 0 then "" else slice(t, i + 1, count(t)), head: head, hs: h.hs, ps: m.ps, body: "", file: "", size: 0, files: Nil, form: Nil, fd: c.fd, env: s.env, ob: ob, secure: c.t != Nil, cert: if c.t == Nil then "" else (c.t[0]).peer, down: s.o.down}, body)
 fn hd_routed(s, c, m, q, body) = match m.r
     Nil        =>
         if m.allow == "" then
@@ -1219,7 +1224,7 @@ fn hd_serve(o, app, l, pipe, k) =
     let a = epoll_add(ep, l, l, 1) in
     let b = epoll_add(pep, pipe, 1, 1) in
     let sec = os_unix_time() in
-    hd_loop({o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, sec: sec, date: hd_date(sec), env: env, paused: false, stop: false, end: 0, again: 0 - 1, keys: (hd_keys(o.tls, Nil)).ks, kat: hd_kstamp(o.tls), klook: 0})
+    hd_loop({o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, sec: sec, date: hd_date(sec), env: env, paused: false, stop: false, end: 0, again: 0 - 1, keys: (hd_keys(o.tls, Nil)).ks, kat: hd_kstamp(o.tls), klook: 0, ca: if o.clients == "" then Nil else tlsd_roots(fs_read_file(o.clients))})
 
 ## --- the processes -----------------------------------------------------------------------------------------------------------------
 ## the first process listens, starts the others and starts again the ones that die; each of them ends when the first is no more. Asked to
@@ -1292,12 +1297,27 @@ fn hd_reborn(o, app, l, p, w) =
     let a = os_fd_write(2, "httpd: process " + str(w.pid) + " ended, another takes its place\n") in
     let b = (if hd_ms() - w.t < 1000 then os_sleep_ms(1000) else 0) in
     {pid: hd_fork(o, app, l, p, w.k), k: w.k, t: hd_ms()}
+## the authorities of the certificates of clients: a PEM file, and only with tls
+fn hd_clients_err(o) =
+    if o.clients == "" then
+        ""
+    else if o.tls == Nil then
+        "certificates of clients need tls"
+    else if not fs_path_exists(o.clients) then
+        "no file " + o.clients
+    else if tlsd_roots(fs_read_file(o.clients)) == Nil then
+        "no certificate in " + o.clients + ": the PEM file of the authorities is expected"
+    else
+        ""
 fn httpd_run(opts, app) =
     let o = {opts with down: buf_shared(1)} in
     let k = hd_keys(o.tls, Nil) in
-    let l = (if k.err == "" then net_tcp_listen_addr(o.ip, o.port) else 0 - 1) in
+    let ce = hd_clients_err(o) in
+    let l = (if k.err == "" and ce == "" then net_tcp_listen_addr(o.ip, o.port) else 0 - 1) in
     if k.err != "" then
         "tls: " + k.err
+    else if ce != "" then
+        "clients: " + ce
     else if l < 0 then
         "cannot listen on " + o.ip + ":" + str(o.port)
     else

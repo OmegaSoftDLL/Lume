@@ -89,8 +89,14 @@ for, among those whose signature the client takes: an EC and an RSA certificate 
 When the files change, the server reads them again within 5 seconds: a renewal needs no restart, and files that cannot be read leave the old
 certificate in its place, with a line on the standard error.
 
+Certificates of clients (TLS with a certificate on both sides): the option `clients` names the PEM file of the authorities whose
+certificates are taken (read once, at the start; a file that holds none, or `clients` without `tls`, keeps the server from starting). A client must give one that leads to one of them, is in its time and, when it names its uses, names the use
+of a client (extended key usage); its signature over the handshake is checked (ECDSA P-256 / P-384, RSA-PSS). `clients_required: 0`
+lets a client without one in too. `httpd_client_cert(q)` is the certificate the client gave (DER, `x509_parse` of `tlspki` reads it), ""
+when it gave none. A client in Lume gives its own with `tls_identity(cert, key)` and `tls_open_id` / `tls_upgrade_id`.
+
 - TLS 1.3 only, with ChaCha20-Poly1305 or AES-128-GCM and X25519 or P-256. Every browser since 2020 has it; an older client gets the alert
-  that says so. RSA keys, certificates of the client, session tickets and early data are not there.
+  that says so. Session tickets and early data are not there.
 - A browser chooses HTTP/2 by itself (ALPN). Without TLS, HTTP/2 is for a client that knows it beforehand, as a proxy or
   `curl --http2-prior-knowledge`.
 - The program does not change: routes, middlewares, uploads and limits are the same code for both protocols. `httpd_secure(q)` says whether

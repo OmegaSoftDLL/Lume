@@ -17,6 +17,9 @@
 ##                                      (alpn "none", here and above: no protocol is named, as mail servers expect)
 ##   tls_server_binding(conn)           the hash of the server's certificate (RFC 5929, tls-server-end-point), for a
 ##                                      login that is tied to this connection (SCRAM-SHA-256-PLUS)
+##   tls_identity(cert, key) / tls_open_id(host, port, ms, alpn, roots, id) / tls_upgrade_id(fd, host, ms, alpn, roots, id)
+##                                      a certificate of this side, given when the server asks for one (texts of PEM
+##                                      files, EC P-256 or RSA); roots "": the system's
 ##   tls_system_roots()                 the trusted roots: SSL_CERT_FILE, else /etc/ssl/certs/ca-certificates.crt (and
 ##                                      the other usual bundle paths) on Linux, the ROOT store through crypt32.dll on
 ##                                      Windows (opened by the chameleon, lchameleon)
@@ -42,7 +45,7 @@ fn tl_fill(c, need) =
         else
             let r = net_recv_some(c.fd, 65536) in
             if r.n > 0 then
-                tl_fill({fd: c.fd, ep: c.ep, ms: c.ms, max: c.max, buf: c.buf + r.data}, need)
+                tl_fill({fd: c.fd, ep: c.ep, ms: c.ms, max: c.max, id: c.id, buf: c.buf + r.data}, need)
             else if r.n == 0 then
                 {ok: 0, c: c, over: 1}
             else
@@ -61,7 +64,7 @@ fn tl_record(c) =
             if b.ok == 0 then
                 {ok: 0, rec: "", c: b.c, over: b.over}
             else
-                {ok: 1, over: 0, rec: slice(b.c.buf, 0, 5 + n), c: {fd: b.c.fd, ep: b.c.ep, ms: b.c.ms, max: b.c.max, buf: slice(b.c.buf, 5 + n, count(b.c.buf))}}
+                {ok: 1, over: 0, rec: slice(b.c.buf, 0, 5 + n), c: {fd: b.c.fd, ep: b.c.ep, ms: b.c.ms, max: b.c.max, id: b.c.id, buf: slice(b.c.buf, 5 + n, count(b.c.buf))}}
 fn tl_send(c, data) = tl_sendgo(c.fd, data, 0)
 fn tl_sendgo(fd, data, tries) =
     if count(data) == 0 then
@@ -179,7 +182,7 @@ fn tls_request_max(host, port, data, ms, max) =
         else
             let ep = epoll_create_fd() in
             let a = epoll_add(ep, fd, 1, 1) in
-            let r = tl_run({fd: fd, ep: ep, ms: ms, max: max, buf: ""}, host, data, roots, "http/1.1") in
+            let r = tl_run({fd: fd, ep: ep, ms: ms, max: max, id: tl_noid(), buf: ""}, host, data, roots, "http/1.1") in
             let z1 = net_close(fd) in
             let z2 = net_close(ep) in
             r
@@ -222,6 +225,12 @@ fn tl_alert(n) =
         ", no_application_protocol: none of the protocols offered (ALPN)"
     else if n == 80 then
         ", internal_error on its side"
+    else if n == 116 then
+        ", certificate_required: it wants a certificate of this side (tls_open_id)"
+    else if n == 42 or n == 46 then
+        ", bad_certificate: it does not take the certificate of this side"
+    else if n == 48 then
+        ", unknown_ca: the certificate of this side is not of an authority it trusts"
     else
         ""
 ## the record of the ServerHello: a ChangeCipherSpec may come before it
@@ -292,7 +301,7 @@ fn tl_run3(st, host, data, roots, ks, tr) =
                 tl_fail("certificate: " + verr)
             else
                 let tr2 = tr + ee.m + (if asked == 1 then cq.m else "") + ce.m in
-                let ks2 = {hs: ks.hs, chs: ks.chs, shs: ks.shs, keylen: ks.keylen, asked: asked, ctx: (if asked == 1 then slice(cq.m, 5, 5 + ord_at(cq.m, 4)) else ""), bind: tl_bind(tl_first(chain))} in
+                let ks2 = {hs: ks.hs, chs: ks.chs, shs: ks.shs, keylen: ks.keylen, asked: asked, ctx: (if asked == 1 then slice(cq.m, 5, 5 + ord_at(cq.m, 4)) else ""), sg: (if asked == 1 then tl_crsigs(cq.m) else 0), bind: tl_bind(tl_first(chain))} in
                 let cv = tl_nextmsg(ce.st) in
                 if cv.ok == 0 or ord_at(cv.m, 0) != 15 then
                     tl_fail("expected CertificateVerify" + tl_why(cv.m))
@@ -302,6 +311,29 @@ fn tl_run3(st, host, data, roots, ks, tr) =
                         tl_fail("the server's CertificateVerify does not check")
                     else
                         tl_run4(cv.st, host, data, ks2, tr2 + cv.m)
+## what the server asked for (RFC 8446 4.3.2): the signatures it takes, bit 1 ECDSA P-256 (1027), bit 2 RSA-PSS (2052)
+fn tl_has16(s, i, end, v) = if i + 2 > end then false else tl_g16(s, i) == v or tl_has16(s, i + 2, end, v)
+fn tl_crsigs(m) =
+    let e = 5 + ord_at(m, 4) in
+    let b = (if count(m) < e + 2 then "" else tl_ext_body(m, e + 2, count(m), 13)) in
+    if count(b) < 2 then 0 else (if tl_has16(b, 2, count(b), 1027) then 1 else 0) + (if tl_has16(b, 2, count(b), 2052) then 2 else 0)
+## our Certificate and CertificateVerify, or an empty Certificate when we have none the server takes
+fn tl_clist(ds) = match ds
+    Nil        => ""
+    Cons(h, t) => tl_u24(count(h)) + h + tl_u16(0) + tl_clist(t)
+fn tl_cmine(id, ks, tr) =
+    let alg = (if id.ok != 1 then 0 else if id.kind == "ec" and bit_and(ks.sg, 1) == 1 then 1027 else if id.kind == "rsa" and bit_and(ks.sg, 2) == 2 then 2052 else 0) in
+    let none = tl_byte(11) + tl_u24(count(ks.ctx) + 4) + tl_vec8(ks.ctx) + tl_u24(0) in
+    if alg == 0 then
+        none
+    else
+        let l = tl_clist(id.certs) in
+        let body = tl_vec8(ks.ctx) + tl_u24(count(l)) + l in
+        let ce = tl_byte(11) + tl_u24(count(body)) + body in
+        let what = pki_ffs32() + "TLS 1.3, client CertificateVerify" + pki_zeros(1) + pki_sha256(tr + ce) in
+        let sig = (if alg == 2052 then rsa_sign_pss(id.rsa, "sha256", what) else lcs_p256_sign(id.d, what)) in
+        let cv = tl_u16(alg) + tl_vec16(sig) in
+        if sig == "" then none else ce + tl_byte(15) + tl_u24(count(cv)) + cv
 ## RFC 5929 section 4.1: the certificate under the hash of its own signature, SHA-256 in the place of a weaker one
 fn tl_bind(der) = let a = (x509_parse(der)).sigalg in pki_hash((if tl_has(a, "512", 0) then "sha512" else if tl_has(a, "384", 0) then "sha384" else "sha256"), der)
 fn tl_has(s, w, i) = if i + count(w) > count(s) then false else if slice(s, i, i + count(w)) == w then true else tl_has(s, w, i + 1)
@@ -325,7 +357,7 @@ fn tl_run4(st, host, data, ks, tr) =
             tl_fail("the server's Finished does not check")
         else
             let tr3 = tr + fi.m in
-            let cm = (if ks.asked == 1 then tl_byte(11) + tl_u24(count(ks.ctx) + 4) + tl_vec8(ks.ctx) + tl_u24(0) else "") in
+            let cm = (if ks.asked == 1 then tl_cmine(fi.st.c.id, ks, tr3) else "") in
             let cfin = lcs_hmac_sha256(tl_label(ks.chs, "finished", "", 32), pki_sha256(tr3 + cm)) in
             let master = tl_extract(tl_derive(ks.hs, "derived", ""), pki_zeros(32)) in
             let cap = tl_derive(master, "c ap traffic", tr3) in
@@ -394,10 +426,11 @@ fn tl_h_put_raw(h, s) = let a = tl_h_set(h, 56, count(s)) in if count(s) == 0 th
 fn tl_h_put_plain(h, s) = let a = tl_h_set(h, 64, count(s)) in if count(s) == 0 then 0 else let b = buf_copy(h, tl_h_plain(), s, 0, count(s)) in 0
 fn tl_h_end(h) = if tl_h_get(h, 40) != 1 then 0 else let a = tl_h_set(h, 40, 0) in let b = net_close(tl_h_get(h, 0)) in let d = net_close(tl_h_get(h, 8)) in let e = buf_copy(h, 72, pki_zeros(64), 0, 64) in 0
 fn tl_no_conn(err) = {ok: 0, err: err, conn: buf_new(0)}
-fn tl_live(fd, host, ms, roots, alpn) =
+fn tl_live(fd, host, ms, roots, alpn) = tl_live_id(fd, host, ms, roots, alpn, tl_noid())
+fn tl_live_id(fd, host, ms, roots, alpn, id) =
     let ep = epoll_create_fd() in
     let a = epoll_add(ep, fd, 1, 1) in
-    let r = tl_run({fd: fd, ep: ep, ms: ms, max: 0 - 1, buf: ""}, host, "", roots, alpn) in
+    let r = tl_run({fd: fd, ep: ep, ms: ms, max: 0 - 1, id: id, buf: ""}, host, "", roots, alpn) in
     if r.ok != 1 then
         (let z = net_close(fd) + net_close(ep) in tl_no_conn(r.err))
     else if count(r.live.c.buf) > 90000 then
@@ -424,6 +457,23 @@ fn tls_upgrade_roots(fd, host, ms, alpn, pem) =
         (let z = net_close(fd) in tl_no_conn("no certificate in the given roots"))
     else
         tl_live(fd, host, ms, Cons("", roots), (if alpn == "" then "http/1.1" else alpn))
+## the certificate of this side (TLS with certificates on both sides): the chain and the key, texts of PEM files, EC P-256 or RSA
+fn tls_identity(cert, key) = pki_identity(cert, key)
+fn tl_noid() = pki_noid("")
+## the handshake giving the certificate of tls_identity when the server asks for one; roots "": the system's
+fn tls_upgrade_id(fd, host, ms, alpn, roots, id) =
+    let rs = (if roots == "" then tls_system_roots() else Cons("", pki_pem_certs(roots))) in
+    if fd < 0 then
+        tl_no_conn("not a connection")
+    else if id.ok != 1 then
+        (let z = net_close(fd) in tl_no_conn("the certificate of this side: " + id.err))
+    else if lcs_isempty(rs) or rs == Cons("", Nil) then
+        (let z = net_close(fd) in tl_no_conn("no trusted roots"))
+    else
+        tl_live_id(fd, host, ms, rs, (if alpn == "" then "http/1.1" else alpn), id)
+fn tls_open_id(host, port, ms, alpn, roots, id) =
+    let fd = dns_tcp_connect_timeout(host, port, ms) in
+    if fd < 0 then tl_no_conn("cannot connect to " + host + ":" + str(port)) else tls_upgrade_id(fd, host, ms, alpn, roots, id)
 fn tls_open_alpn(host, port, ms, alpn) =
     let fd = dns_tcp_connect_timeout(host, port, ms) in
     if fd < 0 then tl_no_conn("cannot connect to " + host + ":" + str(port)) else tls_upgrade_alpn(fd, host, ms, alpn)
@@ -459,7 +509,7 @@ fn tl_h_take(h, n) =
     let z = tl_h_put_plain(h, buf_to_str(h, tl_h_plain() + k, have - k)) in
     tl_got(out)
 fn tl_h_recv(h, n, ms) =
-    let r = tl_record({fd: tl_h_get(h, 0), ep: tl_h_get(h, 8), ms: ms, max: 0 - 1, buf: buf_to_str(h, tl_h_raw(), tl_h_get(h, 56))}) in
+    let r = tl_record({fd: tl_h_get(h, 0), ep: tl_h_get(h, 8), ms: ms, max: 0 - 1, id: tl_noid(), buf: buf_to_str(h, tl_h_raw(), tl_h_get(h, 56))}) in
     if count(r.c.buf) > 90000 then
         (let z = tl_h_end(h) in tl_none("the server sent more than this connection holds", 1, 0))
     else
@@ -479,7 +529,7 @@ fn tl_h_recv(h, n, ms) =
                 else
                     let a = tl_h_set(h, 32, tl_h_get(h, 32) + 1) in
                     if o.ctype == 21 then
-                        (let z = tl_h_end(h) in tl_none((if count(o.data) >= 2 and ord_at(o.data, 1) == 0 then "the server closed the connection" else "the server sent the alert " + str(if count(o.data) >= 2 then ord_at(o.data, 1) else 0)), 1, 0))
+                        (let z = tl_h_end(h) in tl_none((if count(o.data) >= 2 and ord_at(o.data, 1) == 0 then "the server closed the connection" else "the server sent the alert " + str(if count(o.data) >= 2 then ord_at(o.data, 1) else 0) + tl_alert(if count(o.data) >= 2 then ord_at(o.data, 1) else 0)), 1, 0))
                     else if o.ctype == 22 then
                         (if tl_h_post(h, o.data) != 1 then (let z = tl_h_end(h) in tl_none("send failed", 1, 0)) else tl_h_recv(h, n, ms))
                     else if o.ctype != 23 or count(o.data) == 0 then

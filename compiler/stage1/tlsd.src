@@ -8,6 +8,9 @@
 ##   tlsd_new(keys, protocols) -> t     a connection. Of the keys whose signature the client takes, the first whose certificate has the name
 ##                                      the client asked for, else the first of them (an EC key and an RSA key may serve the same names). protocols: the names of ALPN, the preferred first (["h2", "http/1.1"]); a client that
 ##                                      names only others is refused
+##   tlsd_clients(t, roots, required) -> t   asks the client for its certificate, which must lead to one of roots (a PEM text) and be
+##                                      for clients (extended key usage); required false: a client without one is let in too
+##   t.peer     the certificate of the client (DER, x509_parse reads it), "" when it sent none
 ##   tlsd_in(t, bytes) -> {t, out, data}     what came from the client, cut anywhere. Send `out` as it is; `data` is what it says
 ##   tlsd_out(t, data) -> {t, out}      what to say, once t.open == 1
 ##   tlsd_end(t) -> {t, out}            that nothing more will be said (close_notify)
@@ -15,7 +18,7 @@
 ##   t.sni      the name the client asked for                          t.closed   1: nothing more comes; send `out`, then close
 ##   t.err      why it was closed                                  t.eof      1: the client will say no more; it may still listen
 ##
-## TLS_CHACHA20_POLY1305_SHA256, or TLS_AES_128_GCM_SHA256 for a client without it; X25519, or P-256; signatures ECDSA P-256 with SHA-256, or\n## RSA-PSS with SHA-256 (rsa_pss_rsae_sha256), made in constant time. No TLS 1.2, no certificates of clients,
+## TLS_CHACHA20_POLY1305_SHA256, or TLS_AES_128_GCM_SHA256 for a client without it; X25519, or P-256; signatures ECDSA P-256 with SHA-256, or\n## RSA-PSS with SHA-256 (rsa_pss_rsae_sha256), made in constant time. No TLS 1.2, certificates of clients only when asked for (tlsd_clients),
 ## no tickets and no early data: each connection is a whole handshake.
 use text
 use tlsrec
@@ -24,82 +27,21 @@ use bignum
 use lcrypto_tls
 
 ## --- the certificate and its key -------------------------------------------------------------------------------------------------
-fn td_nokey(err) = {ok: 0, err: err, certs: Nil, leaf: x509_bad(""), d: "", kind: "", rsa: rk_bad("")}
-fn tlsd_key(cert, key) =
-    let cs = pki_pem_certs(cert) in
-    if cs == Nil then
-        td_nokey("no certificate in the text: a PEM file is expected")
-    else
-        let leaf = x509_parse(cs[0]) in
-        let k = td_private(key) in
-        if leaf.ok != 1 then
-            td_nokey("the certificate cannot be read: " + leaf.err)
-        else if leaf.key.kind == "rsa" then
-            td_rsakey(cs, leaf, k)
-        else if leaf.key.kind != "ec" or leaf.key.curve != "p256" then
-            td_nokey("the certificate must be of an EC P-256 key or of an RSA key")
-        else if k.kind != "ec" then
-            td_nokey("the key cannot be read: the EC P-256 key of the certificate in PEM is expected")
-        else if lcs_p256_public(k.d) != leaf.key.pub then
-            td_nokey("the key is not that of the certificate")
-        else
-            {ok: 1, err: "", certs: cs, leaf: leaf, d: k.d, kind: "ec", rsa: rk_bad("")}
-fn td_rsakey(cs, leaf, k) =
-    if k.kind != "rsa" then
-        td_nokey(if k.err != "" then "the key: " + k.err else "the key cannot be read: the RSA key of the certificate in PEM is expected")
-    else if bn_cmp(bn_from_bytes(k.rsa.n), bn_from_bytes(leaf.key.n)) != 0 or bn_cmp(bn_from_bytes(k.rsa.e), bn_from_bytes(leaf.key.e)) != 0 then
-        td_nokey("the key is not that of the certificate")
-    else if not rsa_verify_pss(leaf.key.n, leaf.key.e, "sha256", "lume", rsa_sign_pss(k.rsa, "sha256", "lume")) then
-        td_nokey("the key does not make signatures its certificate opens")
-    else
-        {ok: 1, err: "", certs: cs, leaf: leaf, d: "", kind: "rsa", rsa: k.rsa}
-## the text between the lines of a PEM block, undone; "" when there is none
-fn td_pem(t, name) =
-    let a = pki_find(t, "-----BEGIN " + name + "-----", 0) in
-    let b = (if a < 0 then 0 - 1 else pki_find(t, "-----END " + name + "-----", a)) in
-    if b < 0 then "" else pki_b64(slice(t, a + count(name) + 16, b))
-## {kind: "ec" and d, or "rsa" and rsa}; kind "" when the text holds no key that can be used, err then says why if it is known
-fn td_private(text) =
-    let p8 = td_pem(text, "PRIVATE KEY") in
-    let p1 = td_pem(text, "RSA PRIVATE KEY") in
-    if p8 != "" then td_pkcs8(p8) else if p1 != "" then td_rsa(p1) else td_ec(td_sec1(td_pem(text, "EC PRIVATE KEY"), true))
-fn td_ec(d) = {kind: if d == "" then "" else "ec", d: d, rsa: rk_bad(""), err: ""}
-fn td_rsa(der) = let k = rsa_private(der) in {kind: if k.ok then "rsa" else "", d: "", rsa: k, err: k.err}
-fn td_isrsa(s, e) = lcs_hex(der_body(s, e)) == "2a864886f70d010101"
-fn td_kids(s) = let q = der_at(s, 0) in if s == "" or q.tag != 48 then Nil else der_kids(s, q.start, q.end)
-fn td_isp256(s, e) = lcs_hex(der_body(s, e)) == "2a8648ce3d030107"
-fn td_pkcs8(s) =
-    let ks = td_kids(s) in
-    if der_len_list(ks) < 3 then
-        td_ec("")
-    else
-        let alg = der_nth(ks, 1) in
-        let oct = der_nth(ks, 2) in
-        let as2 = der_kids(s, alg.start, alg.end) in
-        if oct.tag != 4 or as2 == Nil then
-            td_ec("")
-        else if td_isrsa(s, der_nth(as2, 0)) then
-            td_rsa(der_body(s, oct))
-        else if der_len_list(as2) != 2 or not td_isp256(s, der_nth(as2, 1)) then
-            td_ec("")
-        else
-            td_ec(td_sec1(der_body(s, oct), false))
-## alone the key must name its curve; inside PKCS #8 the name is outside
-fn td_sec1(s, alone) =
-    let ks = td_kids(s) in
-    if der_len_list(ks) < 2 then
-        ""
-    else
-        let k = der_nth(ks, 1) in
-        let c = (if der_len_list(ks) > 2 then der_nth(ks, 2) else k) in
-        if k.tag != 4 or k.end - k.start != 32 or alone and (c.tag != 160 or not td_isp256(s, der_at(s, c.start))) then "" else der_body(s, k)
+## the work is in tlspki (pki_identity): a client gives its certificate the same way
+fn tlsd_key(cert, key) = pki_identity(cert, key)
 
 ## --- the state -------------------------------------------------------------------------------------------------------------------
-## st: 0 the first hello, 1 the second (after a HelloRetryRequest), 2 the Finished of the client, 3 open, 4 over
+## st: 0 the first hello, 1 the second (after a HelloRetryRequest), 5 the Certificate of the client, 6 its CertificateVerify, 2 its Finished,
+## 3 open, 4 over. ask: a certificate is asked of the client, ca: the roots it must lead to (none: no certificate is taken, a client
+## without one comes in only when it is not required); fk: the key of the Finished of the client
 ## rk, wk: the keys of what is read and written; rs, ws: the secrets they come from; hs: bytes of messages that are not whole;
 ## tr: the messages so far; want: the Finished the client has to send; skip: how much early data may still be thrown away
 fn td_nok() = {key: "", iv: "", seq: 0}
-fn tlsd_new(keys, protocols) = {sg: 0, open: 0, closed: 0, err: "", alpn: "", sni: "", st: 0, keys: keys, protos: protocols, buf: "", hs: "", tr: "", suite: 0, g: 0, rnd: "", sid: "", rk: td_nok(), wk: td_nok(), rs: "", ws: "", next: "", want: "", skip: 65536, eof: 0, o: Nil, d: Nil}
+fn tlsd_new(keys, protocols) = {ask: false, ca: Nil, need: false, fk: "", peer: "", sg: 0, open: 0, closed: 0, err: "", alpn: "", sni: "", st: 0, keys: keys, protos: protocols, buf: "", hs: "", tr: "", suite: 0, g: 0, rnd: "", sid: "", rk: td_nok(), wk: td_nok(), rs: "", ws: "", next: "", want: "", skip: 65536, eof: 0, o: Nil, d: Nil}
+fn tlsd_clients(t, roots, required) = tlsd_ask(t, pki_pem_certs(roots), required)
+## the same with the roots already read (tlsd_roots), for a server that makes a state for each connection
+fn tlsd_ask(t, roots, required) = {t with ask: true, ca: roots, need: required}
+fn tlsd_roots(pem) = pki_pem_certs(pem)
 fn td_rev(xs, acc) = match xs
     Nil        => acc
     Cons(h, t) => td_rev(t, Cons(h, acc))
@@ -141,7 +83,7 @@ fn td_record(t, k, rec) =
     let m = count(rec) - 5 in
     if k == 20 and t.st != 3 and m == 1 and ord_at(rec, 5) == 1 and t.tr + t.hs != "" then
         t
-    else if k == 21 and t.st < 3 then
+    else if k == 21 and t.st != 3 then
         td_over(t, if m == 2 then "the client refused the handshake (alert " + str(ord_at(rec, 6)) + ")" else "an alert that cannot be read")
     else if k == 22 and t.st < 2 and m > 0 then
         td_msgs({t with hs: t.hs + slice(rec, 5, 5 + m)})
@@ -154,7 +96,7 @@ fn td_record(t, k, rec) =
 fn td_sealed(t, rec) =
     let r = (if count(rec) < 22 then {ok: 0, ctype: 0, data: "", k: t.rk} else tl_open(t.suite, t.rk, rec)) in
     if r.ok == 0 then
-        (if t.st == 2 and t.rk.seq == 0 and t.skip >= count(rec) then {t with skip: t.skip - count(rec)} else td_stop(t, 20, "a record that does not open"))
+        (if (t.st == 2 or t.st == 5) and t.rk.seq == 0 and t.skip >= count(rec) then {t with skip: t.skip - count(rec)} else td_stop(t, 20, "a record that does not open"))
     else if count(r.data) > 16384 then
         td_stop(t, 22, "a record that is too long")
     else
@@ -176,25 +118,72 @@ fn td_msgs(t) =
     else
         let m = tl_g24(t.hs, 1) in
         let k = ord_at(t.hs, 0) in
-        if k != (if t.st < 2 then 1 else if t.st == 2 then 20 else 24) then
+        if k != (if t.st < 2 then 1 else if t.st == 2 then 20 else if t.st == 5 then 11 else if t.st == 6 then 15 else 24) then
             td_stop(t, 10, "a message that has no place here")
-        else if m > (if t.st < 2 then 65536 else 64) then
+        else if m > (if t.st < 2 or t.st == 5 then 65536 else if t.st == 6 then 1024 else 64) then
             td_stop(t, 50, "a message that is too long")
         else if n < 4 + m then
             t
-        else if n > 4 + m then
+        else if n > 4 + m and t.st != 5 and t.st != 6 then
             td_stop(t, 10, "a message after one that changes the keys")
         else if t.st < 2 then
             td_hello({t with hs: ""}, t.hs)
+        else if t.st == 5 then
+            td_msgs(td_ccert({t with hs: slice(t.hs, 4 + m, n)}, slice(t.hs, 0, 4 + m)))
+        else if t.st == 6 then
+            td_msgs(td_ccv({t with hs: slice(t.hs, 4 + m, n)}, slice(t.hs, 0, 4 + m)))
         else if t.st == 2 then
             td_finished({t with hs: ""}, t.hs)
         else
             td_update({t with hs: ""}, t.hs)
 fn td_finished(t, m) =
-    if count(m) != 36 or lcs_ct_diff(slice(m, 4, 36), t.want, 0, 0) != 0 then
+    let want = (if not t.ask then t.want else lcs_hmac_sha256(t.fk, pki_sha256(t.tr))) in
+    if count(m) != 36 or lcs_ct_diff(slice(m, 4, 36), want, 0, 0) != 0 then
         td_stop(t, 51, "the Finished of the client does not check")
     else
-        {t with st: 3, open: 1, tr: "", want: "", rs: t.next, next: "", rk: tl_keys(t.next, td_klen(t.suite))}
+        {t with st: 3, open: 1, tr: "", want: "", fk: "", rs: t.next, next: "", rk: tl_keys(t.next, td_klen(t.suite))}
+## the certificates of the client (RFC 8446 4.4.2): the context of the request (empty) and the list; each entry is a certificate and its
+## extensions
+fn td_v24(s, i, end) = if i < 0 or i + 3 > end then {a: 0 - 1, b: 0 - 1} else let n = tl_g24(s, i) in if i + 3 + n > end then {a: 0 - 1, b: 0 - 1} else {a: i + 3, b: i + 3 + n}
+fn td_clist(m, i, end, acc) =
+    if i == end then
+        {ok: true, xs: td_rev(acc, Nil)}
+    else
+        let c = td_v24(m, i, end) in
+        let e = (if c.a < 0 then c else td_vec(m, c.b, end, 2)) in
+        if c.a < 0 or e.a < 0 or c.b == c.a then {ok: false, xs: Nil} else td_clist(m, e.b, end, Cons(slice(m, c.a, c.b), acc))
+fn td_ccert(t, m) =
+    let ctx = td_vec(m, 4, count(m), 1) in
+    let l = (if ctx.a < 0 then ctx else td_v24(m, ctx.b, count(m))) in
+    let cl = (if l.a < 0 then {ok: false, xs: Nil} else td_clist(m, l.a, l.b, Nil)) in
+    if ctx.a < 0 or ctx.b != ctx.a or l.b != count(m) or not cl.ok then
+        td_stop(t, 50, "the certificate of the client cannot be read")
+    else if cl.xs == Nil then
+        (if t.need then td_stop(t, 116, "the client sent no certificate") else {t with st: 2, tr: t.tr + m})
+    else
+        let why = x509_verify_for(cl.xs, t.ca, "", os_unix_time(), pki_client_auth()) in
+        if why != "" then
+            td_stop(t, if why == "no trusted root for the chain" then 48 else 42, "the certificate of the client: " + why)
+        else
+            {t with st: 6, tr: t.tr + m, peer: cl.xs[0]}
+## its signature over what was said so far (4.4.3), with one of the algorithms the request named
+fn td_ccontent(tr) = pki_ffs32() + "TLS 1.3, client CertificateVerify" + pki_zeros(1) + pki_sha256(tr)
+fn td_cvok(key, alg, data, sig) =
+    if alg == 1027 or alg == 1283 then
+        key.kind == "ec" and key.curve == (if alg == 1027 then "p256" else "p384") and ecdsa_verify(key.curve, key.pub, if alg == 1027 then "sha256" else "sha384", data, sig)
+    else if alg == 2052 or alg == 2053 or alg == 2054 then
+        key.kind == "rsa" and rsa_verify_pss(key.n, key.e, if alg == 2052 then "sha256" else if alg == 2053 then "sha384" else "sha512", data, sig)
+    else
+        false
+fn td_csigs() = tl_u16(1027) + tl_u16(1283) + tl_u16(2052) + tl_u16(2053) + tl_u16(2054)
+fn td_ccv(t, m) =
+    let sig = td_vec(m, 6, count(m), 2) in
+    if count(m) < 8 or sig.a < 0 or sig.b != count(m) then
+        td_stop(t, 50, "the CertificateVerify of the client cannot be read")
+    else if not td_cvok((x509_parse(t.peer)).key, tl_g16(m, 4), td_ccontent(t.tr), slice(m, sig.a, sig.b)) then
+        td_stop(t, 51, "the signature of the client does not check")
+    else
+        {t with st: 2, tr: t.tr + m}
 ## the client has new keys, and may want new ones of ours
 fn td_klen(suite) = if suite == 4865 then 16 else 32
 fn td_newer(s) = tl_label(s, "traffic upd", "", 32)
@@ -354,7 +343,8 @@ fn td_flight(t, tr1, shared) =
     let ee = td_msg(8, tl_vec16(if t.alpn == "" then "" else tl_ext(16, tl_vec16(tl_vec8(t.alpn))))) in
     let cs = td_certs(k.certs, Nil) in
     let ce = td_msg(11, tl_byte(0) + tl_u24(count(cs)) + cs) in
-    let tr2 = tr1 + ee + ce in
+    let cr = (if not t.ask then "" else td_msg(13, tl_byte(0) + tl_vec16(tl_ext(13, tl_vec16(td_csigs()))))) in
+    let tr2 = tr1 + ee + cr + ce in
     let sig = (if k.kind == "rsa" then rsa_sign_pss(k.rsa, "sha256", tl_cvcontent(pki_sha256(tr2))) else lcs_p256_sign(k.d, tl_cvcontent(pki_sha256(tr2)))) in
     let cv = td_msg(15, tl_u16(if k.kind == "rsa" then 2052 else 1027) + tl_vec16(sig)) in
     let fi = td_msg(20, lcs_hmac_sha256(tl_label(shs, "finished", "", 32), pki_sha256(tr2 + cv))) in
@@ -364,8 +354,8 @@ fn td_flight(t, tr1, shared) =
     if sig == "" then
         td_stop(t, 80, "the certificate's key does not sign")
     else
-        let x = td_write({t with wk: tl_keys(shs, n)}, 22, ee + ce + cv + fi, 0) in
-        {x with st: 2, tr: "x", rk: tl_keys(chs, n), wk: tl_keys(sap, n), ws: sap, next: tl_derive(master, "c ap traffic", tr3), want: lcs_hmac_sha256(tl_label(chs, "finished", "", 32), pki_sha256(tr3))}
+        let x = td_write({t with wk: tl_keys(shs, n)}, 22, ee + cr + ce + cv + fi, 0) in
+        {x with st: if t.ask then 5 else 2, tr: if t.ask then tr3 else "x", fk: tl_label(chs, "finished", "", 32), rk: tl_keys(chs, n), wk: tl_keys(sap, n), ws: sap, next: tl_derive(master, "c ap traffic", tr3), want: lcs_hmac_sha256(tl_label(chs, "finished", "", 32), pki_sha256(tr3))}
 fn td_certs(ds, acc) = match ds
     Nil        => str_join(td_rev(acc, Nil), "")
     Cons(h, t) => td_certs(t, Cons(tl_u24(count(h)) + h + tl_u16(0), acc))
