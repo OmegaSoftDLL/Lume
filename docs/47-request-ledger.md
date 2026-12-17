@@ -15,7 +15,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 1 | The battery on the Acer | part: 439/0 on d9885f69; to run again on every delivered version |
+| 1 | The battery on the Acer | part: 439 passed, 0 failed on 1f294c2e, every chameleon extra with exit status 0; to run again on every delivered version |
 | 2 | The test universe on the Mac | done: 175 files clean on db16c1c2 |
 | 3 | PostgreSQL client library on Linux and Windows | done: PostgreSQL 18.7 on the Acer, Linux (`postgres_ok.src` 25/0) and Windows (`db_windows_ok.src`) |
 | 4 | DuckDB on Linux and Windows | done: DuckDB 2.0.1 on the Acer, Linux (`duckdb_ok.src` 20/0) and Windows (`db_windows_ok.src`) |
@@ -122,7 +122,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 65 | 86: false C1001 of `embed` beside a real error | done: `scripts/locate_selftest.src` |
 | 66 | 84: certify refuses `hi * 2147483648 + lo` | done: coefficients up to 10^15; the false variant stays refused |
 | 67 | Warn before an installation, never in the middle of a run | open |
-| 68 | Every delivery says whether the 439 tests ran, and the result | part: 0e7609ff: Acer 439 passed, 0 failed, plus the chameleon extras; Mac 175 files, 5039 tests, 0 failed. Every delivery has to repeat it |
+| 68 | Every delivery says whether the 439 tests ran, and the result | part: 1f294c2e: Acer 439 passed, 0 failed, plus the chameleon extras. Every delivery has to repeat it |
 | 69 | Previous version installable side by side, and how to go back in the three folders | part: the install keeps the whole previous version runnable in `<folder>/previous` |
 
 ## J. Cycle time (requests 79, 82 section 1, and the measurements)
