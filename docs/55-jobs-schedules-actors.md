@@ -72,8 +72,9 @@ table: it is empty after a crash of the server. The sessions and the locks are n
 `jobs_ok.src` against PostgreSQL 18 on Linux: 300 jobs and eight workers in two services, each job once; a service killed in the middle of a
 job; a worker that closes too late; three programs racing for the same schedule; sixty messages to five actors with a failure and a crash
 among them; two actors that write to each other while both work. On Windows, against PostgreSQL too, the first twelve tests passed; the test of a
-service whose supervisor is killed was corrected afterwards and passed on Linux only.
+service whose supervisor is killed counted a worker of another test there, was corrected, and passed on Linux; on Windows the same end was
+run without a database (`supervise.src`).
 
 `pgshare_ok.src`, on Linux and on Windows: four programs that add to one number under the lock, a lock taken after its end, six programs that
-want the same value, two hundred additions from four programs, a login read by another process. Eight protections were removed one by one and
-the tests failed each time. A ninth, that the cleaning never waits for a row, has no test that fails without it.
+want the same value, two hundred additions from four programs, a login read by another process. Nine protections were removed one by one and
+the tests failed each time.
