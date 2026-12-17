@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the last two programs that passed, so that an edit taken back does not make the next check a full one.
 
 ### Fixed
+- `http`: after a 301 or 302 answer to a POST, the next request is a GET without the body, as in a browser; the body went again,
+  to wherever the server pointed (a login form sent its password on). `http_ok.src` `test_a_form_is_not_sent_again`.
 - macOS: a folder granted to a confined program by the name of a link to it was not granted (Linux followed the link).
 - The `qasm3-quantum` target wrote one fixed circuit whatever the program was. It compiles the program's integer functions to
   reversible circuits now (`LUME_QASM_BITS`, [T0901] for what has no circuit).

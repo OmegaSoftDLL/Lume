@@ -146,3 +146,67 @@ fn oo_run(node, test) =
         r
 fn test_oidc_with_a_service_of_node() = let node = chameleon_runtime("node") in if node == "" then true else oo_run(node, fn(p, to) => oo_all(p, to) and oo_wrong(p, to) and oo_rest(p, to) and oo_rotated(to))
 fn test_oidc_https_only() = let o = oidc_new(session_new("s", oo_keys()), "http://127.0.0.1:9", "i", "k", "b") in (od_conf(o, 1000)).err == "the service does not say what it is: the policy admits https only: http://127.0.0.1"
+
+## --- against a real service: Keycloak (LUME_TEST_KEYCLOAK = the address of the realm, LUME_TEST_KEYCLOAK_LOGIN = "client key user password",
+## the four separated by commas). The site is the same; the browser fills in the form of the service.
+fn kk_conf() = str_split(os_getenv("LUME_TEST_KEYCLOAK_LOGIN"), ",")
+fn kk_site(port, iss) =
+    let s = session_new("shop", oo_keys()) in
+    let k = kk_conf() in
+    let o = {oidc_new(s, iss, k[0], k[1], "http://127.0.0.1:" + str(port) + "/back") with transport: "https+loopback"} in
+    httpd_run({httpd_options("127.0.0.1", port) with workers: 2, log: 0}, httpd_app([
+        httpd_health("/healthz"),
+        httpd_route("GET", "/login", fn(q) => oidc_login(o, q, httpd_query(q, "to"))),
+        httpd_route("GET", "/back", fn(q) => kk_back(o, s, q)),
+        httpd_route("GET", "/me", fn(q) => httpd_text(200, json_write(session_get(s, q)))),
+        httpd_route("GET", "/tokens", fn(q) => let c = oidc_client(o, "") in let b = oidc_refresh(o, "no") in httpd_text(200, str(c.ok) + " " + str(c.seconds > 0) + " " + str(count(c.access) > 100) + " " + slice(b.err, 0, 40)))
+    ], [session_same_site(Nil)]))
+fn kk_back(o, s, q) =
+    let r = oidc_back(o, q) in
+    if r.ok then
+        let u = oidc_userinfo(o, r) in
+        let f = oidc_refresh(o, r.refresh) in
+        let v = jv_obj([jv_field("sub", json_get(r.claims, "sub")), jv_field("email", json_get(r.claims, "email")), jv_field("name", json_get(u, "name")), jv_field("same", jv_bool(json_str(json_get(u, "sub")) == json_str(json_get(r.claims, "sub")))), jv_field("refresh", jv_bool(f.ok and count(f.access) > 100)), jv_field("out", jv_bool(str_find(oidc_logout_url(o, r.id, "http://127.0.0.1/"), o.iss + "/protocol/openid-connect/logout?", 0) == 0))]) in
+        oidc_done(r, session_start(s, q, httpd_redirect(303, r.to), v))
+    else
+        oidc_done(r, httpd_text(400, r.err))
+## the form of the service: where it goes, with &amp; written as &
+fn kk_action(html) = let i = str_find(html, "action=\"", 0) in if i < 0 then "" else str_replace(slice(html, i + 8, str_find(html, "\"", i + 8)), "&amp;", "&")
+fn kk_jar(hs) = str_join(oo_cookies(hs), "; ")
+fn kk_form(s) = str_replace(str_replace(str_replace(s, "%", "%25"), " ", "+"), "&", "%26")
+## {r: the answer of /back, c: the cookie of the site, form: the status of the page of the service}
+fn kk_login(p, user, password) =
+    let a = oo_one(p, "GET", "/login?to=%2Fdone", Nil) in
+    let c = oo_cookies(a.headers) in
+    let b = oo_url(http_header(a, "location")) in
+    let f = ht_go("POST", kk_action(b.body), [{k: "Cookie", v: kk_jar(b.headers)}, {k: "Content-Type", v: "application/x-www-form-urlencoded"}], "username=" + kk_form(user) + "&password=" + kk_form(password) + "&credentialId=", http_policy(8000, 0, "any"), 5) in
+    let u = http_header(f, "location") in
+    if a.status != 303 or b.status != 200 or f.status != 302 then
+        {r: f, c: "", form: str(a.status) + " " + str(b.status) + " " + str(f.status)}
+    else
+        {r: ht_go("GET", u, [{k: "Cookie", v: c[0]}], "", http_policy(8000, 0, "any"), 5), c: c[0], form: ""}
+fn kk_all(p) =
+    let k = kk_conf() in
+    let x = kk_login(p, k[2], k[3]) in
+    let cs = oo_cookies((x.r).headers) in
+    let me = oo_one(p, "GET", "/me", [{k: "Cookie", v: if cs == Nil then "" else cs[0]}]) in
+    let w = json_parse(me.body).value in
+    let bad = kk_login(p, k[2], k[3] + "x") in
+    let t = oo_one(p, "GET", "/tokens", Nil) in
+    oo_see("the login", x.form + str((x.r).status) + " " + http_header(x.r, "location"), "303 /done") and
+    oo_see("who", str(count(json_str(json_get(w, "sub"))) == 36) + " " + json_str(json_get(w, "email")) + " " + json_str(json_get(w, "name")) + " " + json_write(json_get(w, "same")) + json_write(json_get(w, "refresh")) + json_write(json_get(w, "out")), "1 ana@lume.test Ana Lima truetruetrue") and
+    oo_see("a wrong password", bad.form + " " + str(str_contains((bad.r).body, "Invalid username or password")), "303 200 200 1") and
+    oo_see("tokens", t.body, "1 1 1 the service refused: status 400 invalid_")
+fn test_oidc_with_keycloak() =
+    let iss = os_getenv("LUME_TEST_KEYCLOAK") in
+    if iss == "" then
+        true
+    else
+        let p = oo_port() in
+        let pid = os_fork() in
+        if pid == 0 then
+            (let r = kk_site(p, iss) in let e = os_exit(0) in false)
+        else
+            let r = oo_up(p, "/healthz", 200) and kk_all(p) in
+            let z = os_kill(pid, 9) + os_waitpid(pid) in
+            r

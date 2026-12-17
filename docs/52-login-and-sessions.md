@@ -81,6 +81,12 @@ For an API, `oidc_bearer(o, q, "my-api")` does it all with the keys of the servi
 ## Not here
 
 The implicit flow, encrypted tokens (JWE), ES512, signing with RSA, and the `common` address of Microsoft (its issuer is not the one it
-says: use the address of your tenant). What Google says of itself was read and a login address made of it; no person has logged in at a real
-service yet: the tests run against a service written for them in Node,
-with the crypto of Node.
+says: use the address of your tenant). What Google says of itself was read and a login address made of it.
+
+## What was run
+
+`oidc_ok.src` on Linux and Windows: a service written for the test in Node, with the crypto of Node, that answers wrongly in eleven
+ways. On 2026-12-17, with `LUME_TEST_KEYCLOAK`, against Keycloak 26.8.3 on Linux: a person logs in through the form of Keycloak, comes back,
+and the site knows who it is; what the service says of the person, a new token from the refresh token, a token for the program
+(`client_credentials`), the address to leave, and a wrong password that ends on the page of the service. Keycloak was reached over HTTP on
+the same machine (`transport: "https+loopback"`); no login at a service of the Internet, which needs an account there.
