@@ -27,6 +27,32 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-17, afternoon (read this first; what is below is older)
+
+- WHERE: the branch `windows-native-toolchain` holds everything (local commits, never pushed). INSTALLED in C:\Lume and in both homes:
+  **9e023d32** (parity checked; battery of it on the Acer: 439 ok, 0 failed). The commits after it add library modules only and are NOT
+  installed. Work is done in the worktree `L:\lume-w3` (detached HEAD) and merged with `git -C L:/lume merge --ff-only <commit>`.
+- READY: HTTPS (TLS 1.3) and HTTP/2 in `httpd` (docs/51; `tlsd`, `tlsrec`, `h2wire`); P-256 in the runtime (`rt_p256.src`: a signature 1.5 ms, it took
+  31); UDP from a `::` socket to IPv4 on Windows; jobs, pgshare, pgsql, pgschema, pgtenant against PostgreSQL 18 on Windows; the clients
+  `redis`, `nats`, `amqp`, `kafka` on `wire` (docs/56), each against its real server on the Acer's Linux.
+- LEFT, IN ORDER (the ledger docs/47 has every item):
+  0. LumeDesk, two requests of speed (ledger 166, 167): FIRST `lume test` with a result kept per module and the list of the slowest tests; then the
+     loops over bytes of its H.264 decoder (421 ms a picture at 20 Mbit/s, 33 needed).
+  1. LumeDesk's answer to 9e023d32 (ledger 163 to 165): `check --full` spends 24.5 s of 36.9 s in "the compiler's own checks", not divided among
+     the processes; the kept answer of `--full`; a site that refused TLS with the alert 40. HTTP, UDP worked there.
+  2. MySQL client (139) on `wire.src`; mysql-server is installed on the Acer. Then Keycloak (150), Prometheus and the collector (154),
+     OpenBao (156): all downloaded in the Acer's `/root/lume-srv`, none tried yet.
+  3. The four clients from Windows against the real servers, on macOS, and with a Kafka of several servers.
+  4. Build the tools (the manual changed: lmanual, lcli, lume_driver), install C:\Lume, ask the owner for the homes command, battery.
+  5. 149: HTTP/3, ACME, RSA keys of a server, certificates of clients. 157 (compare with Go), 158 (`lume new saas`), 159 (the SaaS example).
+  6. The Mac has not run anything since 1047f0ac: p256, httpd2_ok, netctl_ok, the new clients and all of the modules of 2026-12-17.
+  7. Seen once on Windows and not explained: `httpd_ok` `test_httpd_failures_stay_where_they_are`, a connection still open 3 s after `/die`.
+- TEST SERVERS ON THE ACER (Linux, started by hand by the scripts of the session, gone after a restart of that machine): redis-server on 16379, nats-server
+  by the test itself (LUME_TEST_NATS_SERVER), RabbitMQ on 5672, Kafka on 19092 (19094 with passwords; folder `/root/lume-srv/kafka/run`). The variables
+  of each test are in its first lines. Scratch tree there: `/root/pp`, with tools built from 9e023d32.
+- OF THE CLIENTS: `own` is a reserved word; a negative number goes through `wi_w16` / `wi_w32`; parts of a name in two tests of the same second are
+  the same topic. State that changes lives in buffers (a message that comes while a call waits for its answer is kept there, 8 MB at most).
+
 ## State on 2026-12-15 (newest first)
 
 - JOBS, SCHEDULES, ACTORS, SUPERVISION (request 151, 2026-12-17): `jobs.src` (`jb_*`, on std/pgsql: leases kept by the first process, every

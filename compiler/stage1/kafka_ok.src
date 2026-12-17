@@ -1,0 +1,250 @@
+## kafka_ok.src -- std/kafka: records, compressed data of other programs and the division of a group, checked here; and, with
+## LUME_TEST_KAFKA=kafka://127.0.0.1:9092, a real server (the names of the test begin with lume_ok_). LUME_TEST_KAFKA_USER=ana and
+## LUME_TEST_KAFKA_SASL=the address of a listener with passwords try those; LUME_TEST_KAFKA_HOME=the folder of Kafka reads and writes with its
+## own programs too.
+use kafka
+use wire
+use json
+use text
+use netctl
+use hash
+use hostio
+
+fn kt_is(name, got, want) = if got == want then true else let z = os_fd_write(2, name + "\n  got:  " + slice(got, 0, 700) + "\n  want: " + slice(want, 0, 700) + "\n") in false
+fn kt_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + kt_rep(s, n - 1) else let h = kt_rep(s, n / 2) in h + h
+fn kt_count(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => kt_count(t, n + 1)
+fn kt_app(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => Cons(h, kt_app(t, ys))
+fn kt_show(ms) = match ms
+    Nil        => ""
+    Cons(m, t) => "[" + str(m.offset) + " " + m.key + "=" + (if m.gone == 1 then "(gone)" else m.value) + "]" + kt_show(t)
+
+fn kt_var(n) = (kf_vr(kf_vw(n), 0)).v == n
+fn test_numbers() = kt_var(0) and kt_var(0 - 1) and kt_var(1) and kt_var(63) and kt_var(64) and kt_var(0 - 65) and kt_var(300) and kt_var(9223372036854775807) and kt_var(0 - 9223372036854775807) and kf_vw(0 - 1) == chr(1) and kf_vw(150) == chr(172) + chr(2) and (kf_vr(kt_rep(chr(255), 20), 0)).i == 10
+## the parts that the client of Java gives to these keys of its own test (UtilsTest.testMurmur2, as numbers without sign)
+fn test_the_part_of_a_key() = kf_murmur("21") == 4294967296 - 973932308 and kf_murmur("foobar") == 4294967296 - 790332482 and kf_murmur("a-little-bit-long-string") == 4294967296 - 985981536 and kf_murmur("a-little-bit-longer-string") == 4294967296 - 1486304829 and kf_murmur("lkjh234lh9fiuh90y23oiuhsafujhadof229phr9h19h89h8") == 4294967296 - 58897971 and kf_murmur("abc") == 479470107
+fn kt_unhex(s) = hs_unhex(s)
+fn kt_up(r) = if r.ok == 1 then r.s else "refused: " + r.err
+## made with the programs lz4 and python-snappy: the same text, 12 letters again and again, then one that does not repeat
+fn test_snappy() =
+    kt_is("literal", kt_up(kf_unpack(2, chr(5) + chr(16) + "hello")), "hello") and kt_is("copy", kt_up(kf_unpack(2, chr(12) + chr(8) + "abc" + chr(21) + chr(3))), "abcabcabcabc") and kt_is("java", kt_up(kf_unpack(2, chr(130) + "SNAPPY" + chr(0) + wi_w32(1) + wi_w32(1) + wi_w32(7) + chr(5) + chr(16) + "hello" + wi_w32(5) + chr(3) + chr(8) + "abc")), "helloabc") and
+    (kf_unpack(2, chr(12) + chr(8) + "abc" + chr(21) + chr(4))).ok == 0 and (kf_unpack(2, chr(5) + chr(16) + "hel")).ok == 0 and (kf_unpack(2, chr(5) + chr(252) + kt_rep(chr(255), 4))).ok == 0
+fn kt_lz(block) = kt_unhex("04224d18") + chr(96) + chr(64) + chr(130) + wi_w32_le(count(block)) + block + wi_w32_le(0)
+fn wi_w32_le(n) = chr(n % 256) + chr(n / 256 % 256) + chr(n / 65536 % 256) + chr(n / 16777216)
+fn test_lz4() =
+    kt_is("copy", kt_up(kf_unpack(3, kt_lz(chr(53) + "abc" + chr(3) + chr(0) + chr(16) + "x"))), "abcabcabcabcx") and kt_is("long", str(count(kt_up(kf_unpack(3, kt_lz(chr(31) + "a" + chr(1) + chr(0) + chr(255) + chr(10) + chr(16) + "x"))))), str(1 + 4 + 15 + 255 + 10 + 1)) and
+    (kf_unpack(3, kt_lz(chr(53) + "abc" + chr(4) + chr(0)))).ok == 0 and (kf_unpack(3, kt_lz(chr(53) + "ab"))).ok == 0 and (kf_unpack(3, "nothing")).ok == 0 and (kf_unpack(3, slice(kt_lz(chr(16) + "x"), 0, 12))).ok == 0
+## data that is wrong in any byte, or cut anywhere, gives an answer and never a stop
+fn kt_wrongs(kind, s, i) = if i == count(s) then true else let a = kf_unpack(kind, slice(s, 0, i)) in let b = kf_unpack(kind, slice(s, 0, i) + chr(bit_xor(ord_at(s, i), 255)) + wi_from(s, i + 1)) in kt_wrongs(kind, s, i + 1)
+fn test_damaged_data() = kt_wrongs(2, chr(12) + chr(8) + "abc" + chr(21) + chr(3), 0) and kt_wrongs(3, kt_lz(chr(53) + "abc" + chr(3) + chr(0) + chr(16) + "x"), 0)
+
+## --- batches: what is written is read; a byte changed is told; the transactions ---
+fn kt_msgs() = [{kafka_msg() with key: "k", value: "v", headers: [{name: "h", value: "x y"}]}, {kafka_msg() with value: ""}, {kafka_msg() with key: "k", gone: 1}]
+fn kt_batch(pack, base, ms) = let b = kf_fill(ms, 0, 0, Nil) in let s = kf_batch(pack, 0 - 1, 0 - 1, 0 - 1, b.n, b.s) in wi_w64(base) + wi_from(s, 8)
+fn kt_read(s, from, undone) = kf_batches({topic: "t", part: 0}, s, 0, count(s), from, undone, Nil, Nil, 0 - 1)
+fn kt_flip(s, i) = if i == count(s) then true else let r = kt_read(slice(s, 0, i) + chr(bit_xor(ord_at(s, i), 1)) + wi_from(s, i + 1), 0, Nil) in (r.err != "" or r.got == Nil or i < 16) and kt_flip(s, i + 1)
+fn kt_cuts(s, i) = if i < 0 then true else let r = kt_read(slice(s, 0, i), 0, Nil) in r.got == Nil and kt_cuts(s, i - 1)
+fn test_batches() =
+    let s = kt_batch(0, 100, kt_msgs()) in
+    let r = kt_read(s, 0, Nil) in
+    let m = (kf_rev(r.got, Nil))[0] in
+    let want = "[100 k=v][101 =][102 k=(gone)]" in
+    kt_is("plain", r.err + kt_show(kf_rev(r.got, Nil)), want) and r.next == 103 and (m.headers[0]).value == "x y" and kt_is("from the middle", kt_show((kt_read(s, 102, Nil)).got), "[102 k=(gone)]") and kt_is("gzip", kt_show(kf_rev((kt_read(kt_batch(1, 100, kt_msgs()), 0, Nil)).got, Nil)), want) and kt_is("zstd", kt_show(kf_rev((kt_read(kt_batch(4, 100, kt_msgs()), 0, Nil)).got, Nil)), want) and kt_flip(s, 0) and kt_cuts(s, count(s) - 1)
+## a batch of a transaction (flags 16), and the mark that ends one (flags 48)
+fn kt_tx(flags, pid, base, value) =
+    let r = kf_record({kafka_msg() with value: value}, 0) in
+    let tail = wi_w16(flags) + wi_w32(0) + wi_w64(0) + wi_w64(0) + wi_w64(pid) + wi_w16(0) + wi_w32(0) + wi_w32(1) + r in
+    wi_w64(base) + wi_w32(count(tail) + 9) + kf_m4() + chr(2) + wi_w32(crc32c(tail)) + tail
+fn test_undone_transactions() =
+    let s = kt_tx(16, 7, 10, "undone") + kt_tx(16, 8, 11, "good") + kt_tx(0, 0 - 1, 12, "alone") + kt_tx(48, 7, 13, "") + kt_tx(16, 7, 14, "after") + kt_tx(48, 8, 15, "") + kt_tx(48, 7, 16, "") in
+    let r = kt_read(s, 0, [{pid: 7, from: 10}]) in
+    kt_is("undone", r.err + kt_show(kf_rev(r.got, Nil)), "[11 =good][12 =alone][14 =after]") and r.next == 17 and kt_is("two", kt_show(kf_rev((kt_read(s, 0, [{pid: 7, from: 10}, {pid: 7, from: 14}])).got, Nil)), "[11 =good][12 =alone]")
+
+fn kt_ms() = [{id: "a", topics: ["t"]}, {id: "b", topics: ["t", "u"]}, {id: "c", topics: ["t"]}]
+fn kt_shares(id) = let s = kf_shares([{topic: "t", n: 7}, {topic: "u", n: 2}], id, kt_ms(), 0, "") in (kf_list(s, 0, "", fn(acc, i) => let l = kf_list(s, kf_es(s, i), "", fn(a2, j) => kf_at(j + 4, a2 + " " + str(kf_r32(s, j)))) in kf_at(l.i, acc + kf_rs(s, i) + l.a + ";"))).a
+fn test_the_division_of_a_group() = kt_is("a", kt_shares("a"), "t 0 1 2;") and kt_is("b", kt_shares("b"), "t 3 4;u 0 1;") and kt_is("c", kt_shares("c"), "t 5 6;")
+fn test_addresses() = (kafka_open("kafka://example.com", 100)).ok == 0 and kt_is("other", (kafka_open("http://127.0.0.1", 100)).err, "the address begins with kafka:// or kafkas://") and kt_is("pack", (kf_conf("kafka://127.0.0.1?compress=rar")).err, "compress is gzip or zstd") and kt_count((kf_conf("kafka://127.0.0.1:1?also=127.0.0.1:2,127.0.0.1:3")).hosts, 0) == 3
+## RFC 7677, the example of section 3
+fn test_passwords_of_the_standard() =
+    let p = kf_proof("sha256", "pencil", "n=user,r=rOprNGfwEbeRWgbNEkqO", "rOprNGfwEbeRWgbNEkqO", "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096") in
+    kt_is("proof", p.err + p.text, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=") and kt_is("sign", p.sign, "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=") and (kf_proof("sha256", "x", "", "a", "r=b1,s=W22Z,i=4096")).err != "" and (kf_proof("sha256", "x", "", "a", "r=ab,s=W22Z,i=1")).err != ""
+fn kt_fake(text) =
+    let l = net_tcp_listen_addr("127.0.0.1", 0) in
+    let port = net_local_port(l) in
+    let pid = os_fork() in
+    if pid == 0 then
+        (let c = net_tcp_accept(l) in let g = net_recv_some(c, 4096) in let s = net_send_str(c, text) in let z = os_sleep_ms(600) + net_close(c) in os_exit(0) == 0 and false)
+    else
+        let z = net_close(l) in
+        let o = kafka_open("kafka://127.0.0.1:" + str(port), 300) in
+        let k = os_kill(pid, 9) in
+        let w = os_waitpid(pid) in
+        let e = kafka_close(o.k) in
+        o.ok == 0 and kt_is("fake", o.err, if text == "" then "nothing came within 300 ms" else "the server sent something that is not of its protocol")
+fn test_what_is_not_kafka() = kt_fake("") and kt_fake("HTTP/1.1 400 Bad Request\r\n\r\n") and kt_fake(wi_w32(8) + wi_w32(99) + wi_w32(0))
+
+## --- a real server ---
+fn kt_server() = os_getenv("LUME_TEST_KAFKA")
+fn kt_name(s) = "lume_ok_" + s + "_" + str(os_unix_time()) + "_" + str(os_getpid())
+fn kt_real(f) =
+    if kt_server() == "" then
+        true
+    else
+        let o = kafka_open(kt_server(), 8000) in
+        if o.ok != 1 then kt_is("open", o.err, "")
+        else
+            let ok = f(o.k) in
+            let z = kafka_close(o.k) in
+            ok
+fn kt_all(k, t, p, at, want, acc) = if kt_count(acc, 0) >= want then acc else let r = kafka_read(k, t, p, at, 3000) in if r.got == Nil then (if r.err == "" then acc else let z = kt_is("read", r.err, "") in acc) else kt_all(k, t, p, r.next, want, kt_app(acc, r.got))
+fn test_real_messages() = kt_real(fn(k) =>
+    let t = kt_name("a") in
+    let no = kafka_parts(k, t) in
+    let c = kafka_topic(k, t, 3, 1) in
+    let c2 = kafka_topic(k, t, 3, 1) in
+    let n = kafka_parts(k, t) in
+    let a = kafka_send(k, t, "key", "one\0\r\n") in
+    let b = kafka_send(k, t, "key", "two") in
+    let d = kafka_send_many(k, t, [{kafka_msg() with key: "key", gone: 1, headers: [{name: "why", value: "left"}]}]) in
+    let g = kt_all(k, t, a.part, 0, 3, Nil) in
+    let m = g[2] in
+    let e = kafka_ends(k, t, a.part) in
+    let far = kafka_read(k, t, a.part, 99, 100) in
+    let none = kafka_read(k, t, 9, 0, 100) in
+    let quiet = kafka_read(k, t, a.part, 3, 200) in
+    let big = kafka_send(k, t, "key", kt_rep("x", 2000000)) in
+    let after = kafka_send(k, t, "key", "still") in
+    kt_is("not there", no.err, t + ": there is no such topic or part") and kt_is("made", c.err + c2.err + n.err, "") and n.parts == 3 and a.part == kf_part_of("key", 3) and a.offset == 0 and b.offset == 1 and kt_is("read", kt_show(g), "[0 key=one\0\r\n][1 key=two][2 key=(gone)]") and (m.headers[0]).value == "left" and m.time > 1700000000000 and e.first == 0 and e.next == 3 and kt_is("far", far.err, t + ": the offset is not there") and none.ok == 0 and quiet.ok == 1 and quiet.got == Nil and quiet.next == 3 and kt_is("big", big.err, t + ": the message is larger than the topic accepts") and kt_is("after", after.err, "") and after.offset == 3)
+fn kt_list(i, n) = if i > n then Nil else Cons({kafka_msg() with key: "k" + str(i % 50), value: str(i)}, kt_list(i + 1, n))
+fn kt_sum(ms, t) = match ms
+    Nil        => t
+    Cons(m, r) => kt_sum(r, t + toint(m.value))
+## within a key the order stays
+fn kt_rising(ms, last) = match ms
+    Nil        => true
+    Cons(m, t) => toint(m.value) > last and kt_rising(t, toint(m.value))
+fn kt_key(ms, k) = match ms
+    Nil        => Nil
+    Cons(m, t) => if m.key == k then Cons(m, kt_key(t, k)) else kt_key(t, k)
+fn kt_every(k, t, p, n, acc) = if p == n then acc else let e = kafka_ends(k, t, p) in kt_every(k, t, p + 1, n, kt_app(acc, kt_all(k, t, p, 0, e.next, Nil)))
+fn kt_many(address) =
+    let o = kafka_open(address, 8000) in
+    let t = kt_name("many" + (if wi_index(address, "gzip") > 0 then "g" else if wi_index(address, "zstd") > 0 then "z" else "p")) in
+    let c = kafka_topic(o.k, t, 4, 1) in
+    let s = kafka_send_many(o.k, t, kt_list(1, 20000)) in
+    let g = kt_every(o.k, t, 0, 4, Nil) in
+    let z = kafka_close(o.k) in
+    kt_is("many", o.err + c.err + s.err, "") and s.sent == 20000 and kt_is("count", str(kt_count(g, 0)), "20000") and kt_sum(g, 0) == 200010000 and kt_rising(kt_key(g, "k7"), 0)
+fn test_real_many() = if kt_server() == "" then true else kt_many(kt_server()) and kt_many(kt_server() + "?compress=gzip") and kt_many(kt_server() + "?compress=zstd")
+
+## --- groups ---
+fn kt_polls(g, want, acc, till) = if kt_count(acc, 0) >= want or os_monotonic_ns() / 1000000 > till then acc else let r = kafka_poll(g, 1000) in if r.ok != 1 then let z = kt_is("poll", r.err, "") in acc else kt_polls(g, want, kt_app(acc, r.got), till)
+fn kt_till(ms) = os_monotonic_ns() / 1000000 + ms
+fn test_real_group_goes_on() = kt_real(fn(k) =>
+    let t = kt_name("g") in
+    let c = kafka_topic(k, t, 3, 1) in
+    let s = kafka_send_many(k, t, kt_list(1, 100)) in
+    let j = kafka_join(k, t, [t], "first") in
+    let a = kt_polls(j.g, 100, Nil, kt_till(20000)) in
+    let y = kafka_commit(j.g) in
+    let s2 = kafka_send_many(k, t, kt_list(101, 110)) in
+    let b = kt_polls(j.g, 10, Nil, kt_till(10000)) in
+    ## not committed: who comes after reads them again
+    let z = kafka_leave(j.g) in
+    let late = kafka_commit(j.g) in
+    let j2 = kafka_join(k, t, [t], "first") in
+    let d = kt_polls(j2.g, 10, Nil, kt_till(10000)) in
+    let y2 = kafka_commit(j2.g) in
+    let z2 = kafka_leave(j2.g) in
+    let j3 = kafka_join(k, t, [t], "first") in
+    let e = kafka_poll(j3.g, 500) in
+    let z3 = kafka_leave(j3.g) in
+    let n = kafka_join(k, t + "new", [t], "last") in
+    let f = kafka_poll(n.g, 300) in
+    let x = kafka_send(k, t, "k", "0") in
+    let h = kt_polls(n.g, 1, Nil, kt_till(10000)) in
+    let z4 = kafka_leave(n.g) in
+    kt_is("group", c.err + s.err + j.err + y.err + j2.err + y2.err + e.err, "") and kt_sum(a, 0) == 5050 and kt_count(a, 0) == 100 and kt_sum(b, 0) == 1055 and late.ok == 0 and kt_sum(d, 0) == 1055 and kt_count(d, 0) == 10 and e.got == Nil and f.got == Nil and kt_is("last", str(kt_count(h, 0)), "1"))
+fn kt_child(f) = let p = os_fork() in if p == 0 then (let o = kafka_open(kt_server(), 8000) in let z = os_exit(if o.ok == 1 and f(o.k) then 0 else 1) in 0) else p
+fn kt_write(ms) = match ms
+    Nil        => ""
+    Cons(m, t) => m.value + "\n" + kt_write(t)
+fn kt_works(g, file, idle) =
+    let r = kafka_poll(g, 1000) in
+    if r.ok != 1 then false
+    else if r.got == Nil then (if idle == 12 then true else kt_works(g, file, idle + 1))
+    else
+        let z = fs_append_sync(file, kt_write(r.got)) in
+        let c = kafka_commit(g) in
+        kt_works(g, file, 0)
+fn kt_seen(ls, b) = match ls
+    Nil        => 0
+    Cons(h, t) => let v = toint(h) in let z = (if h == "" then b else buf_set(b, v, 1)) in kt_seen(t, b)
+fn kt_holes(b, i, n) = if i > n then 0 else (if buf_get(b, i) == 1 then 0 else 1) + kt_holes(b, i + 1, n)
+fn kt_sends(k, t, i, n) = if i > n then true else let r = kafka_send_many(k, t, kt_list(i, i + 99)) in let z = os_sleep_ms(50) in r.ok == 1 and kt_sends(k, t, i + 100, n)
+## three programs share six parts while messages come; one is killed, another comes: nothing is lost
+fn test_real_group_shares_and_falls() = kt_real(fn(k) =>
+    let t = kt_name("s") in
+    let c = kafka_topic(k, t, 6, 1) in
+    let file = t + ".txt" in
+    let one = fn(q) => let j = kafka_join(q, t, [t], "first") in j.ok == 1 and kt_works(j.g, file, 0) in
+    let p1 = kt_child(one) in
+    let p2 = kt_child(one) in
+    let p3 = kt_child(one) in
+    let z = os_sleep_ms(4000) in
+    let s = kt_sends(k, t, 1, 3000) in
+    let x = os_kill(p2, 9) in
+    let w2 = os_waitpid(p2) in
+    let p4 = kt_child(one) in
+    let s2 = kt_sends(k, t, 3001, 6000) in
+    let w1 = os_waitpid_status(p1) in
+    let w3 = os_waitpid_status(p3) in
+    let w4 = os_waitpid_status(p4) in
+    let b = buf_new(6001) in
+    let y = kt_seen(str_split(fs_read_file(file), "\n"), b) in
+    let r = fs_remove(file) in
+    c.ok == 1 and s and s2 and w1 == 0 and w3 == 0 and w4 == 0 and kt_is("holes", str(kt_holes(b, 1, 6000)), "0"))
+
+fn kt_sasl() = os_getenv("LUME_TEST_KAFKA_SASL")
+fn test_real_passwords() = if kt_sasl() == "" then true else
+    let try_ = fn(who, way) => let o = kafka_open("kafka://" + who + "@" + wi_from(kt_sasl(), 8) + "?sasl=" + way, 8000) in let p = (if o.ok == 1 then kafka_topic(o.k, "lume_ok_pw", 1, 1) else {ok: 0, err: o.err}) in let z = kafka_close(o.k) in p.err in
+    let no = "the user or the password is not accepted" in
+    kt_is("512", try_("ana:se%40cret", "scram-sha-512"), "") and kt_is("256", try_("ana:se%40cret", "scram-sha-256"), "") and kt_is("plain", try_("ana:se%40cret", "plain"), "") and kt_is("bad 512", try_("ana:other", "scram-sha-512"), no) and kt_is("bad 256", try_("ana:other", "scram-sha-256"), no) and kt_is("bad plain", try_("ana:other", "plain"), no) and (kafka_open(kt_sasl(), 2000)).ok == 0
+
+## --- with the programs of Kafka ---
+fn kt_home() = os_getenv("LUME_TEST_KAFKA_HOME")
+fn kt_host() = let u = wire_url(kt_server()) in u.host + ":" + str(u.port)
+fn kt_lines(i, n) = if i > n then "" else "k" + str(i % 7) + ":" + str(i) + " " + kt_rep("text again ", 5) + "\n" + kt_lines(i + 1, n)
+fn kt_produce(t, kind) =
+    let f = t + "." + kind + ".in" in
+    let w = fs_write_sync(f, kt_lines(1, 500)) in
+    let s = os_run("/bin/sh", ["-c", kt_home() + "/bin/kafka-console-producer.sh --bootstrap-server " + kt_host() + " --topic " + t + " --compression-codec " + kind + " --property parse.key=true --property key.separator=: < " + f + " > /dev/null 2>&1"]) in
+    let z = fs_remove(f) in
+    s == 0
+fn kt_same_parts(ms) = match ms
+    Nil        => true
+    Cons(m, t) => kf_part_of(m.key, 3) == m.part and kt_same_parts(t)
+fn kt_java(k, kind) =
+    let t = kt_name(kind) in
+    let c = kafka_topic(k, t, 3, 1) in
+    let p = kt_produce(t, kind) in
+    let g = kt_every(k, t, 0, 3, Nil) in
+    c.ok == 1 and p and kt_is(kind, str(kt_count(g, 0)), "500") and kt_sum2(g, 0) == 125250 and kt_same_parts(g)
+fn kt_sum2(ms, t) = match ms
+    Nil        => t
+    Cons(m, r) => kt_sum2(r, t + toint(slice(m.value, 0, wi_index(m.value, " "))))
+fn test_real_written_by_java() = if kt_home() == "" then true else kt_real(fn(k) => kt_java(k, "none") and kt_java(k, "gzip") and kt_java(k, "snappy") and kt_java(k, "lz4") and kt_java(k, "zstd"))
+fn kt_to_java(kind) =
+    let o = kafka_open(kt_server() + kind, 8000) in
+    let t = kt_name("j" + str(count(kind)) + slice(kind, 10, 11)) in
+    let c = kafka_topic(o.k, t, 1, 1) in
+    let s = kafka_send_many(o.k, t, [{kafka_msg() with key: "a", value: "1", headers: [{name: "h", value: "v"}]}, {kafka_msg() with value: "2"}, {kafka_msg() with key: "c", value: "3"}]) in
+    let f = t + ".out" in
+    let r = os_run("/bin/sh", ["-c", kt_home() + "/bin/kafka-console-consumer.sh --bootstrap-server " + kt_host() + " --topic " + t + " --from-beginning --max-messages 3 --timeout-ms 20000 --formatter-property print.key=true --formatter-property print.headers=true > " + f + " 2> /dev/null"]) in
+    let got = fs_read_file(f) in
+    let z = fs_remove(f) + kafka_close(o.k) in
+    s.ok == 1 and kt_is("java" + kind, got, "h:v\ta\t1\nNO_HEADERS\tnull\t2\nNO_HEADERS\tc\t3\n")
+fn test_real_read_by_java() = if kt_home() == "" then true else kt_to_java("") and kt_to_java("?compress=gzip") and kt_to_java("?compress=zstd")
