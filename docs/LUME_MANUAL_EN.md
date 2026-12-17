@@ -1302,8 +1302,10 @@ named by LUME_TEST_BROWSERS.
   lume check <src.src> [--json]          Typecheck, borrow-check, and effect-check
   lume check <src.src> --full            The check also runs the code generator. Without it (and without
                                          --json) the check stops after the compiler's checks: the same
-                                         diagnostics except the few only code generation raises (C0001),
-                                         which `lume build` reports; a large program checks much faster.
+                                         diagnostics except the few only code generation raises (C0001, C0012,
+                                         I0004), which `lume build` reports; a large program checks much faster.
+                                         `--full` does everything again each time, without the kept answer, and
+                                         a large program is divided among up to three processes here too.
   --json on check, prove, build, run, test and verify: one shape for every command, {"ok":bool,
     "diagnostics":[{"code","severity","file","line","col","message","fix"}], ...} plus the
     command's own fields (build: source, output, exit, ms, log; run: exit, ms, stdout, stderr; verify:

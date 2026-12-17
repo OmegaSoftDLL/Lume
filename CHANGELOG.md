@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`lume check --full` in up to three processes**: the checks, the types with the code generator, and the proofs run side by
+  side (a 5.5 MB bundle: 58.7 s to 28.0 s). It does everything again each time, without the answer kept by the last check.
+- `std/tls` says what the refusal of a server means (alerts 40, 70, 80, 112, 120). `compiler/stage1/tlscert_ok.src`.
 - **Decoding H.264 at the speed of the coder**: `buf_h264_ue`, `buf_h264_cavlc_read`, `buf_h264_cavlc_luma_read`,
   `buf_h264_cavlc_chroma_read`, `buf_h264_add4x4`, `buf_h264_add_luma`, `buf_h264_add_chroma` and `buf_h264_rec_i4` read the
   syntax and the residual of a macroblock and rebuild it in the picture; a hostile stream is refused, never read past.
