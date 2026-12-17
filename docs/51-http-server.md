@@ -1,6 +1,6 @@
 # An HTTP server: `use std/httpd`
 
-A server for production written in Lume: HTTP/1.1, typed routes, middlewares, checked JSON, uploads that never sit whole in memory,
+A server for production written in Lume: HTTP/1.1 and HTTP/2, TLS 1.3, typed routes, middlewares, checked JSON, uploads that never sit whole in memory,
 compression and several processes. It needs no library of another language.
 
 ```lume
@@ -69,9 +69,38 @@ The middlewares of these routes run before the body is read: a client that may n
 | `idle`, `conns` | ms a connection may stay silent; connections of each process | 60000, 10000 |
 | `drain` | ms the open requests have when the server is asked to stop | 10000 |
 | `linger` | ms the server still takes connections after it was asked to stop, while `/readyz` answers 503 | 0 |
+| `tls` | `[httpd_cert("chain.pem", "key.pem")]`: the server speaks TLS (below) | none |
+| `http2` | 0: only HTTP/1.1 | 1 |
 | `gzip`, `log` | compress the answers; a line for each request on the standard output (2: JSON) | 1, 1 |
 | `obs` | `[otlp(obs_new("shop"))]`: metrics, traces and the log of `observe` | none |
 | `setup`, `ready` | `fn(k) => value` once in each process (a connection to the database: `q.env`); `fn(port) => 0` when it listens | |
+
+## HTTPS and HTTP/2
+
+```
+let o = {httpd_options("0.0.0.0", 443) with tls: [httpd_cert("/etc/shop/fullchain.pem", "/etc/shop/privkey.pem")]}
+print httpd_run(o, shop())
+```
+
+`fullchain.pem` has the certificate first and then the ones that sign it, as `certbot` writes it. The key is an EC P-256 key, in either form
+(`BEGIN PRIVATE KEY`, `BEGIN EC PRIVATE KEY`); with certbot, `--key-type ecdsa`, which is its default. With several certificates the one is taken
+that has the name the client asks for. A missing file, or a key that is not the one of the certificate, is said before the server starts.
+When the files change, the server reads them again within 5 seconds: a renewal needs no restart, and files that cannot be read leave the old
+certificate in its place, with a line on the standard error.
+
+- TLS 1.3 only, with ChaCha20-Poly1305 or AES-128-GCM and X25519 or P-256. Every browser since 2020 has it; an older client gets the alert
+  that says so. RSA keys, certificates of the client, session tickets and early data are not there.
+- A browser chooses HTTP/2 by itself (ALPN). Without TLS, HTTP/2 is for a client that knows it beforehand, as a proxy or
+  `curl --http2-prior-knowledge`.
+- The program does not change: routes, middlewares, uploads and limits are the same code for both protocols. `httpd_secure(q)` says whether
+  the request came by TLS.
+- One connection has at most 100 open requests; each may take as long as `wait` between two pieces. A client that makes and cancels
+  requests, pings or sends empty frames without end loses the connection (1000 at once, then 100 a second), and so does one whose headers
+  have no end. A request with a header that could mean two things ends alone; the others of its connection go on.
+- Checked by `httpd2_ok.src`: more than 100 conversations in raw frames, each with the code it must get, and the clients of Node, OpenSSL and
+  Lume.
+- A new connection costs one P-256 signature and one key agreement, about 3 ms of processor together. The key is used without a branch or an
+  address that depends on it.
 
 ## Being watched
 
@@ -159,7 +188,7 @@ Keys and passwords do not belong in `--env`: whoever has the image reads them. G
 
 ## What it does not do
 
-- TLS, HTTP/2 and HTTP/3: put a proxy that has the certificate in front (Caddy, nginx, a load balancer).
+- HTTP/3, and getting certificates by itself (ACME): use `certbot` or another client, which writes the files this server reads.
 - A handler that waits (a slow query, a call to another service) holds the other requests of its own process. Use more `workers`.
 - WebSocket and answers sent in pieces are not there.
 - Its speed against other servers was not measured yet.

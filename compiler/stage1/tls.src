@@ -23,6 +23,7 @@
 ## Handshake: X25519, or P-256 for a server that asks for it (HelloRetryRequest), TLS_AES_128_GCM_SHA256 or TLS_CHACHA20_POLY1305_SHA256, server certificates checked against the
 ## roots and the host name (std/tlspki: RSA, RSA-PSS, ECDSA P-256 / P-384), the server's CertificateVerify and
 ## Finished checked; middlebox-compatibility ChangeCipherSpec records and post-handshake tickets are skipped.
+use tlsrec
 use tlspki
 use lcrypto_tls
 use dns
@@ -30,46 +31,6 @@ use netctl
 use lchameleon
 
 fn tl_fail(err) = {ok: 0, data: "", err: err}
-fn tl_byte(v) = pki_byte(v)
-fn tl_u16(v) = tl_byte(bit_shr(v, 8)) + tl_byte(bit_and(v, 255))
-fn tl_u24(v) = tl_byte(bit_shr(v, 16)) + tl_u16(bit_and(v, 65535))
-fn tl_vec8(s) = tl_byte(count(s)) + s
-fn tl_vec16(s) = tl_u16(count(s)) + s
-fn tl_g16(s, i) = ord_at(s, i) * 256 + ord_at(s, i + 1)
-fn tl_g24(s, i) = ord_at(s, i) * 65536 + ord_at(s, i + 1) * 256 + ord_at(s, i + 2)
-fn tl_rand(n) = let r = lct_random_bytes_checked(n) in if r.ok == 0 then "" else lcs_l2s(r.bytes)
-
-## --- HKDF and the key schedule (SHA-256) -----------------------------------------------------------------------------
-fn tl_extract(salt, ikm) = lcs_hmac_sha256(if salt == "" then pki_zeros(32) else salt, ikm)
-fn tl_expand(prk, info, len) = tl_expgo(prk, info, len, 1, "", "")
-fn tl_expgo(prk, info, len, i, prev, acc) =
-    if count(acc) >= len then
-        slice(acc, 0, len)
-    else
-        let t = lcs_hmac_sha256(prk, prev + info + tl_byte(i)) in
-        tl_expgo(prk, info, len, i + 1, t, acc + t)
-fn tl_label(secret, label, ctx, len) = tl_expand(secret, tl_u16(len) + tl_vec8("tls13 " + label) + tl_vec8(ctx), len)
-fn tl_derive(secret, label, transcript) = tl_label(secret, label, pki_sha256(transcript), 32)
-fn tl_keys(secret, keylen) = {key: tl_label(secret, "key", "", keylen), iv: tl_label(secret, "iv", "", 12), seq: 0}
-
-## --- records ---------------------------------------------------------------------------------------------------------
-fn tl_nonce(iv, seq) = pki_xor(iv, pki_zeros(4) + lcs_be64s(seq))
-fn tl_seal(suite, k, ctype, data) =
-    let pt = data + tl_byte(ctype) in
-    let hdr = tl_byte(23) + tl_u16(771) + tl_u16(count(pt) + 16) in
-    let ct = if suite == 4865 then lcs_aes128_gcm_seal(k.key, tl_nonce(k.iv, k.seq), hdr, pt) else lcs_aead_seal(k.key, tl_nonce(k.iv, k.seq), hdr, pt) in
-    {rec: hdr + ct, k: {key: k.key, iv: k.iv, seq: k.seq + 1}}
-fn tl_open(suite, k, rec) =
-    let hdr = slice(rec, 0, 5) in
-    let body = slice(rec, 5, count(rec)) in
-    let r = if suite == 4865 then lcs_aes128_gcm_open(k.key, tl_nonce(k.iv, k.seq), hdr, body) else lcs_aead_open(k.key, tl_nonce(k.iv, k.seq), hdr, body) in
-    if r.ok == 0 then
-        {ok: 0, ctype: 0, data: "", k: k}
-    else
-        let p = tl_unpad(r.plain, count(r.plain) - 1) in
-        {ok: if p < 0 then 0 else 1, ctype: if p < 0 then 0 else ord_at(r.plain, p), data: if p < 0 then "" else slice(r.plain, 0, p), k: {key: k.key, iv: k.iv, seq: k.seq + 1}}
-fn tl_unpad(s, i) = if i < 0 then 0 - 1 else if ord_at(s, i) != 0 then i else tl_unpad(s, i - 1)
-
 ## --- the connection: {fd, ep, ms, buf} and reading whole records -----------------------------------------------------
 fn tl_fill(c, need) =
     if count(c.buf) >= need then
@@ -115,7 +76,6 @@ fn tl_sendgo(fd, data, tries) =
             tl_sendgo(fd, slice(data, n, count(data)), tries + 1)
 
 ## --- ClientHello ------------------------------------------------------------------------------------------------------
-fn tl_ext(t, body) = tl_u16(t) + tl_vec16(body)
 ## kx: {g, pub}, the group and the public key of this hello: 29 X25519, 23 P-256; cookie: what a HelloRetryRequest gave
 fn tl_hello(host, rnd, sid, kx, alpn, cookie) =
     let exts = (if pki_host_ip(host) != "" then "" else tl_ext(0, tl_vec16(tl_byte(0) + tl_vec16(host)))) + tl_ext(10, tl_vec16(tl_u16(29) + tl_u16(23))) + tl_ext(13, tl_vec16(tl_u16(1027) + tl_u16(1283) + tl_u16(2052) + tl_u16(2053) + tl_u16(2054) + tl_u16(1025) + tl_u16(1281) + tl_u16(1537))) + tl_ext(43, tl_vec8(tl_u16(772))) + tl_ext(45, tl_vec8(tl_byte(1))) + (if cookie == "" then "" else tl_ext(44, cookie)) + tl_ext(51, tl_vec16(tl_u16(kx.g) + tl_vec16(kx.pub))) + (if alpn == "" or alpn == "none" then "" else tl_ext(16, tl_vec16(tl_vec8(alpn)))) in
@@ -130,7 +90,6 @@ fn tl_exts(s, i, end, f) =
         let t = tl_g16(s, i) in
         let n = tl_g16(s, i + 2) in
         tl_exts(s, i + 4 + n, end, if t == 43 then {f with ver: tl_g16(s, i + 4)} else if t == 51 then {f with g: tl_g16(s, i + 4), key: (if n > 4 then slice(s, i + 8, i + 8 + tl_g16(s, i + 6)) else "")} else if t == 44 then {f with cookie: slice(s, i + 4, i + 4 + n)} else f)
-fn tl_hrr() = lcs_unhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
 fn tl_server_hello(m) =
     if count(m) < 44 or ord_at(m, 0) != 2 then
         tl_no_hello("expected ServerHello")
@@ -192,9 +151,6 @@ fn tl_certgo(m, i, end) =
         let n = tl_g24(m, i) in
         let ext = tl_g16(m, i + 3 + n) in
         Cons(slice(m, i + 3, i + 3 + n), tl_certgo(m, i + 3 + n + 2 + ext, end))
-fn tl_cvcontent(th) = pki_ffs32() + "TLS 1.3, server CertificateVerify" + pki_zeros(1) + th
-fn pki_ffs32() = tl_spaces(64)
-fn tl_spaces(n) = if n == 0 then "" else " " + tl_spaces(n - 1)
 fn tl_cvok(key, alg, content, sig) =
     if alg == 1027 then
         key.kind == "ec" and key.curve == "p256" and ecdsa_verify("p256", key.pub, "sha256", content, sig)

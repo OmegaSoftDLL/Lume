@@ -1,0 +1,313 @@
+## httpd2_ok.src -- std/httpd with TLS 1.3 and HTTP/2 running: frames that may not be, one by one, with the code each has to get; the limits; the
+## clients of Lume (`tls`, `grpc`), of Node, curl and OpenSSL when they are here.
+use httpd
+use tlsd
+use tls
+use grpc
+use h2wire
+use lchameleon
+use netctl
+use fs_sha256_file
+
+## a root, a certificate for localhost and 127.0.0.1 under it, and its key in both forms: made for this test, trusted by nobody
+fn h9_ca() = """-----BEGIN CERTIFICATE-----
+MIIBhjCCAS2gAwIBAgIUJI3j/rV/J0/8fZvVCll3SHEBCMYwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAZMRcwFQYDVQQDDA5MdW1lIHRlc3Qgcm9vdDBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABJVUYjlj+MIYJHHUSa05BK6rXrmWumtcYjCI4QLaFmk9
+CvTbVxiBfbr/TavFMy3zJmv+FyAR4uhpHXZHCK8t3SijUzBRMB0GA1UdDgQWBBQI
+Talro7xsfK9fEs23tBOYnpUQ7zAfBgNVHSMEGDAWgBQITalro7xsfK9fEs23tBOY
+npUQ7zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIB60wC8MeUbe
+HXCMZC04U24t8WPrnM4G/L+hN/Bw/TMOAiA9EIRMEqMgxVJBBnIvD0xSL83yEZu1
+LirDzxTSGfxoXA==
+-----END CERTIFICATE-----
+"""
+fn h9_leaf() = """-----BEGIN CERTIFICATE-----
+MIIBjjCCATOgAwIBAgIUJ5ym6yWqNLUoCSF+Ag2jsg5QwFkwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAATebILKBYlJ3uLu2POtohHfpOduMDv4O7Zg1HdZvIAHgUK9IMu4
+r/pMIfk9gwstIgv4xZqYZ81jlIQyYtZkEYteo14wXDAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwHQYDVR0OBBYEFAB+mfGYxjt3I0D4pc5ThcCMReyeMB8GA1Ud
+IwQYMBaAFAhNqWujvGx8r18Szbe0E5ielRDvMAoGCCqGSM49BAMCA0kAMEYCIQC/
+FSCmDImdN2mrL+QgE5QQpRnHi64oF2DThRXCD9e/TQIhAKbwipKtyx25zF8bjb66
+waHzbF8rke1EmjsAqZ7icZkt
+-----END CERTIFICATE-----
+"""
+fn h9_key() = """-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgOADw/6YkXZUa2JVf
+RDGGKY16sPsXSXvr6M4Z2b+bEYChRANCAATebILKBYlJ3uLu2POtohHfpOduMDv4
+O7Zg1HdZvIAHgUK9IMu4r/pMIfk9gwstIgv4xZqYZ81jlIQyYtZkEYte
+-----END PRIVATE KEY-----
+"""
+fn h9_sec1() = """-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIDgA8P+mJF2VGtiVX0QxhimNerD7F0l76+jOGdm/mxGAoAoGCCqGSM49
+AwEHoUQDQgAE3myCygWJSd7i7tjzraIR36TnbjA7+Du2YNR3WbyAB4FCvSDLuK/6
+TCH5PYMLLSIL+MWamGfNY5SEMmLWZBGLXg==
+-----END EC PRIVATE KEY-----
+"""
+fn h9_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + h9_rep(s, n - 1) else let h = h9_rep(s, n / 2) in h + h
+fn h9_boom(s) = if s == "boom" then ctfail("a piece that cannot be\n") else count(s)
+fn h9_app() = httpd_app([
+    httpd_route("GET", "/hello", fn(q) => httpd_with(httpd_text(200, "hello " + httpd_query(q, "n")), "X-Secure", str(httpd_secure(q)))),
+    httpd_route("GET", "/orders/<id:int>", fn(q) => httpd_text(200, str(httpd_int(q, "id") * 2))),
+    httpd_route("GET", "/told", fn(q) => httpd_text(200, httpd_header(q, "cookie") + "|" + httpd_header(q, "host") + "|" + httpd_header(q, "x-a"))),
+    httpd_route("POST", "/echo", fn(q) => httpd_answer(200, "application/octet-stream", q.body)),
+    httpd_route("GET", "/trap", fn(q) => httpd_text(200, str(([1, 2])[count(q.path)]))),
+    httpd_route("GET", "/slow", fn(q) => let z = os_sleep_ms(500) in httpd_text(200, "slow")),
+    httpd_route("GET", "/none", fn(q) => httpd_answer(204, "", "")),
+    httpd_route("GET", "/raw", fn(q) => httpd_answer(200, "application/octet-stream", h9_rep("0123456789abcde\n", 300000))),
+    httpd_stream("POST", "/count", 100000000, {start: fn(q) => 0, piece: fn(n, s) => n + h9_boom(s), done: fn(q, n) => httpd_text(200, str(n)), drop: fn(n) => fs_append_sync("httpd2_ok_drop.txt", str(n) + "\n")}),
+    httpd_upload("PUT", "/files", 60000000, fn(q) => httpd_text(201, str(q.size) + " " + fs_sha256_file(q.file)))
+  ], [fn(q, next) => if httpd_header(q, "x-key") == "no" then httpd_text(401, "who are you?\n") else next(q)])
+fn h9_port(f, n) = let p = toint(fs_read_file(f)) in if p > 0 or n == 0 then p else let z = os_sleep_ms(50) in h9_port(f, n - 1)
+fn h9_name(x) = "httpd2_ok_" + str(os_getpid()) + x
+fn h9_files() = fs_write_sync(h9_name(".pem"), h9_leaf() + h9_ca()) + fs_write_sync(h9_name(".key"), h9_sec1()) + fs_write_sync(h9_name(".ca"), h9_ca())
+fn h9_unfiles() = fs_remove(h9_name(".pem")) + fs_remove(h9_name(".key")) + fs_remove(h9_name(".ca")) + fs_remove(h9_name(".port"))
+## the port is told before the process that answers is there
+fn h9_up(p, n) = let r = h9_raw(p, ["x\r\n\r\n"], 1000) in not r.open or n > 0 and h9_up(p, n - 1)
+fn h9_run(tls, test) =
+    let f = h9_name(".port") in
+    let a = fs_remove(f) + h9_files() in
+    let o = {httpd_options("127.0.0.1", 0) with workers: 1, log: 0, wait: 1500, idle: 2500, drain: 3000, ready: fn(p) => fs_write_sync(f, str(p)), tls: if tls then [httpd_cert(h9_name(".pem"), h9_name(".key"))] else Nil} in
+    let pid = os_fork() in
+    if pid == 0 then
+        (let r = httpd_run(o, h9_app()) in let z = os_fd_write(2, r + "\n") in let e = os_exit(if r == "stopped" then 7 else 1) in false)
+    else
+        let p = h9_port(f, 200) in
+        let r = p > 0 and h9_up(p, 40) and test({port: p, pid: pid}) in
+        let z = os_kill(pid, 9) + os_waitpid(pid) + h9_unfiles() in
+        r
+fn h9_is(got, want) = if got == want then true else let z = os_fd_write(2, "got:  " + slice(got, 0, 700) + "\nwant: " + slice(want, 0, 700) + "\n") in false
+
+## --- raw frames. What comes back is told in short: H1:200 the status of request 1, D1:6 its bytes, "." its end, R1:8 it was cut with the
+## code 8, G1 the connection was with the code 1, P a ping came back, "+" the connection stayed open ---------------------------------------
+fn h9_sends(fd, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let a = net_send_str(fd, h) in let z = (if t == Nil then 0 else os_sleep_ms(60)) in h9_sends(fd, t)
+fn h9_all(ep, fd, ms, acc) =
+    let e = epoll_wait_ev(ep, ms) in
+    if e.tag < 0 then
+        {s: str_join(h2_rev(acc, Nil), ""), open: true}
+    else
+        let r = net_recv_some(fd, 65536) in
+        if r.n == 0 - 2 then h9_all(ep, fd, ms, acc) else if r.n <= 0 then {s: str_join(h2_rev(acc, Nil), ""), open: false} else h9_all(ep, fd, ms, Cons(r.data, acc))
+fn h9_raw(p, xs, ms) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 2000) in
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, fd, 1, 1) + h9_sends(fd, xs) in
+    let r = h9_all(ep, fd, ms, Nil) in
+    let z = net_close(ep) + net_close(fd) in
+    r
+fn h9_tell(s, i, hp, d, acc) =
+    let dd = (if d.n > 0 then "D" + str(d.sid) + ":" + str(d.n) + " " else "") in
+    if i + 9 > count(s) then
+        acc + dd
+    else
+        let n = h2_g24(s, i) in
+        let ft = ord_at(s, i + 3) in
+        let fl = ord_at(s, i + 4) in
+        let sid = h2_g32(s, i + 5) in
+        let p = slice(s, i + 9, i + 9 + n) in
+        let e = (if (ft == 0 or ft == 1) and h2_flag(fl, 1) then ". " else "") in
+        let none = {sid: 0, n: 0} in
+        if ft == 0 then
+            let m = {sid: sid, n: n + (if d.sid == sid then d.n else 0)} in
+            let k = (if d.sid == sid then "" else dd) in
+            if e == "" then h9_tell(s, i + 9 + n, hp, m, acc + k) else h9_tell(s, i + 9 + n, hp, none, acc + k + "D" + str(sid) + ":" + str(m.n) + e)
+        else if ft == 1 then
+            let h = hp_decode(p, 0, hp, Nil) in
+            let f = h.hs[0] in
+            h9_tell(s, i + 9 + n, h.st, none, acc + dd + "H" + str(sid) + ":" + f.v + (if e == "" then " " else e))
+        else if ft == 3 then
+            h9_tell(s, i + 9 + n, hp, none, acc + dd + "R" + str(sid) + ":" + str(h2_g32(p, 0)) + " ")
+        else if ft == 6 then
+            h9_tell(s, i + 9 + n, hp, none, acc + dd + "P ")
+        else if ft == 7 then
+            h9_tell(s, i + 9 + n, hp, none, acc + dd + "G" + str(h2_g32(p, 4)) + " ")
+        else
+            h9_tell(s, i + 9 + n, hp, d, acc)
+fn h9_pre() = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+fn h9_set() = h2_frame_bytes(4, 0, 0, "")
+fn h9_say(p, xs) = let r = h9_raw(p, xs, 250) in h9_tell(r.s, 0, hp_new(), {sid: 0, n: 0}, "") + (if r.open then "+" else "")
+fn h9_c(p, name, x, want) = let got = h9_say(p, [h9_pre() + h9_set() + x]) in h9_is(name + ": " + got, name + ": " + want)
+fn h9_f(ft, fl, sid, p) = h2_frame_bytes(ft, fl, sid, p)
+fn h9_kv(k, v) = {k: k, v: v}
+fn h9_hp(hs) = match hs
+    Nil        => ""
+    Cons(h, t) => h2_b(0) + hp_enc_int(count(h.k), 7, 0) + h.k + hp_enc_int(count(h.v), 7, 0) + h.v + h9_hp(t)
+fn h9_h(sid, fl, hs) = h9_f(1, fl, sid, h9_hp(hs))
+fn h9_q(m, path, more) = Cons(h9_kv(":method", m), Cons(h9_kv(":scheme", "http"), Cons(h9_kv(":path", path), Cons(h9_kv(":authority", "t"), more))))
+fn h9_get(sid, path) = h9_h(sid, 5, h9_q("GET", path, Nil))
+fn h9_with(k, v) = h9_h(1, 5, h9_q("GET", "/hello", [h9_kv(k, v)]))
+fn h9_post(sid, more) = h9_h(sid, 4, h9_q("POST", "/echo", more))
+fn h9_many(n, f, acc) = if n == 0 then str_join(acc, "") else h9_many(n - 1, f, Cons(f(n), acc))
+fn h9_ok() = "H1:200 D1:6. +"
+
+fn h9_requests(p) =
+    h9_c(p, "one", h9_get(1, "/hello"), h9_ok()) and
+    h9_c(p, "two and one that fails", h9_get(1, "/trap") + h9_get(3, "/hello") + h9_get(5, "/nowhere"), "H1:500 D1:35. H3:200 D3:6. H5:404 D5:23. +") and
+    h9_c(p, "no bytes", h9_get(1, "/none"), "H1:204. +") and h9_c(p, "HEAD", h9_h(1, 5, h9_q("HEAD", "/hello", Nil)), "H1:200. +") and
+    h9_c(p, "te", h9_with("te", "trailers"), h9_ok()) and h9_c(p, "host that agrees", h9_with("host", "t"), h9_ok()) and
+    h9_c(p, "a type that is not known", h9_f(77, 0, 0, "abc") + h9_get(1, "/hello"), h9_ok()) and h9_c(p, "priorities", h9_f(2, 0, 3, "12345") + h9_get(1, "/hello"), h9_ok()) and
+    h9_c(p, "padding", h9_f(1, 45, 1, h2_b(3) + "12345" + h9_hp(h9_q("GET", "/hello", Nil)) + "xyz"), h9_ok()) and
+    h9_c(p, "in three pieces", (let b = h9_hp(h9_q("GET", "/hello", Nil)) in h9_f(1, 1, 1, slice(b, 0, 5)) + h9_f(9, 0, 1, slice(b, 5, 20)) + h9_f(9, 4, 1, slice(b, 20, count(b)))), h9_ok()) and
+    h9_c(p, "ping", h9_f(6, 0, 0, "12345678") + h9_f(6, 1, 0, "12345678"), "P +") and h9_c(p, "a 401 before the body", h9_h(1, 4, h9_q("POST", "/count", [h9_kv("x-key", "no")])), "H1:401 D1:13. R1:0 +") and
+    h9_c(p, "a body", h9_post(1, Nil) + h9_f(0, 0, 1, "abc") + h9_f(0, 8, 1, h2_b(2) + "dexy") + h9_f(0, 1, 1, ""), "H1:200 D1:5. +") and
+    h9_c(p, "a body with its length and what comes after it", h9_post(1, [h9_kv("content-length", "3"), h9_kv("expect", "100-continue")]) + h9_f(0, 0, 1, "abc") + h9_h(1, 5, [h9_kv("x-sum", "1")]), "H1:100 H1:200 D1:3. +") and
+    h9_c(p, "two bodies at once", h9_post(1, Nil) + h9_post(3, Nil) + h9_f(0, 0, 1, "ab") + h9_f(0, 1, 3, "xyz") + h9_f(0, 1, 1, "c"), "H1:200 D1:3. H3:200 D3:3. +")
+fn test_http2_requests() = h9_run(false, fn(s) => h9_requests(s.port))
+
+## what could mean two things ends the request (RFC 9113 8.1.1); what breaks the protocol ends the connection, with the code of 5.4 and 6
+fn h9_malformed(p) =
+    let bad = "R1:1 +" in
+    h9_c(p, "a capital", h9_with("X-A", "1"), bad) and h9_c(p, "connection", h9_with("connection", "close"), bad) and h9_c(p, "transfer-encoding", h9_with("transfer-encoding", "chunked"), bad) and h9_c(p, "upgrade", h9_with("upgrade", "x"), bad) and
+    h9_c(p, "te", h9_with("te", "gzip"), bad) and h9_c(p, "a line end", h9_with("x-a", "1\r\nhost: b"), bad) and h9_c(p, "a line feed", h9_with("x-a", "1\nb"), bad) and h9_c(p, "a zero", h9_with("x-a", "1" + chr(0)), bad) and
+    h9_c(p, "a blank before", h9_with("x-a", " 1"), bad) and h9_c(p, "a blank after", h9_with("x-a", "1 "), bad) and h9_c(p, "a name with a blank", h9_with("x a", "1"), bad) and h9_c(p, "a name with :", h9_with("x:", "1"), bad) and h9_c(p, "no name", h9_with("", "1"), bad) and
+    h9_c(p, "another host", h9_with("host", "b"), bad) and h9_c(p, "two hosts", h9_h(1, 5, h9_q("GET", "/hello", [h9_kv("host", "t"), h9_kv("host", "t")])), bad) and h9_c(p, "a second path", h9_with(":path", "/x"), bad) and
+    h9_c(p, "an unknown one", h9_with(":x", "1"), bad) and h9_c(p, "path after the others", h9_h(1, 5, [h9_kv(":method", "GET"), h9_kv(":scheme", "http"), h9_kv("x", "1"), h9_kv(":path", "/hello")]), bad) and
+    h9_c(p, "no path", h9_h(1, 5, [h9_kv(":method", "GET"), h9_kv(":scheme", "http"), h9_kv(":authority", "t")]), bad) and h9_c(p, "a path without /", h9_h(1, 5, h9_q("GET", "hello", Nil)), bad) and
+    h9_c(p, "a user in the host", h9_h(1, 5, [h9_kv(":method", "GET"), h9_kv(":scheme", "http"), h9_kv(":path", "/hello"), h9_kv(":authority", "a@t")]), bad) and
+    h9_c(p, "a method that is two lines", h9_h(1, 5, h9_q("GET / HTTP/1.1\r\nx:", "/hello", Nil)), bad) and h9_c(p, "a path with a blank", h9_h(1, 5, h9_q("GET", "/hello x", Nil)), "H1:400 D1:25. +") and
+    h9_c(p, "no host", h9_h(1, 5, [h9_kv(":method", "GET"), h9_kv(":scheme", "http"), h9_kv(":path", "/hello")]), "H1:400 D1:25. +") and
+    h9_c(p, "two lengths", h9_post(1, [h9_kv("content-length", "3"), h9_kv("content-length", "3")]), "H1:400 D1:25. R1:0 +") and
+    h9_c(p, "fewer bytes than told", h9_post(1, [h9_kv("content-length", "5")]) + h9_f(0, 1, 1, "abc"), bad) and h9_c(p, "more bytes than told", h9_post(1, [h9_kv("content-length", "2")]) + h9_f(0, 0, 1, "abc"), bad) and
+    h9_c(p, "a length and no body", h9_h(1, 5, h9_q("POST", "/echo", [h9_kv("content-length", "2")])), bad) and h9_c(p, "headers after the body that do not end it", h9_post(1, Nil) + h9_h(1, 4, [h9_kv("x", "1")]), bad) and
+    h9_c(p, ":path after the body", h9_post(1, Nil) + h9_h(1, 5, [h9_kv(":path", "1")]), bad)
+fn test_http2_requests_that_may_not_be() = h9_run(false, fn(s) => h9_malformed(s.port))
+fn h9_sets(k, v) = h9_f(4, 0, 0, h2_u16(k) + h2_u32(v))
+fn h9_broken(p) =
+    h9_c(p, "an even number", h9_get(2, "/hello"), "G1 ") and h9_c(p, "number 0", h9_get(0, "/hello"), "G1 ") and h9_c(p, "data of no request", h9_f(0, 0, 1, "a"), "G1 ") and h9_c(p, "data on 0", h9_f(0, 0, 0, "a"), "G1 ") and
+    h9_c(p, "a window of 0", h9_f(8, 0, 0, h2_u32(0)), "G1 ") and h9_c(p, "a window past the end", h9_f(8, 0, 0, h2_u32(2147483647)), "G3 ") and h9_c(p, "a window of no request", h9_f(8, 0, 1, h2_u32(1)), "G1 ") and h9_c(p, "a short window", h9_f(8, 0, 0, "abc"), "G6 ") and
+    h9_c(p, "a short setting", h9_f(4, 0, 0, "abc"), "G6 ") and h9_c(p, "an answer with bytes", h9_f(4, 1, 0, "abcdef"), "G6 ") and h9_c(p, "settings of a request", h9_f(4, 0, 1, ""), "G1 ") and h9_c(p, "iws", h9_sets(4, 2147483648), "G3 ") and
+    h9_c(p, "a frame size", h9_sets(5, 16383), "G1 ") and h9_c(p, "push", h9_sets(2, 2), "G1 ") and h9_c(p, "a short ping", h9_f(6, 0, 0, "1234567"), "G6 ") and h9_c(p, "a long frame", h9_f(0, 0, 1, h9_rep("a", 16385)), "G6 ") and
+    h9_c(p, "nothing to go on", h9_f(9, 4, 1, "a"), "G1 ") and h9_c(p, "cut by a ping", h9_f(1, 1, 1, "") + h9_f(6, 0, 0, "12345678"), "G1 ") and h9_c(p, "cut by another", h9_f(1, 1, 1, "") + h9_f(9, 4, 3, ""), "G1 ") and
+    h9_c(p, "a table that is not there", h9_f(1, 5, 1, h2_b(254)), "G9 ") and h9_c(p, "a table too large", h9_f(1, 5, 1, h2_b(63) + h2_b(255) + h2_b(127)), "G9 ") and h9_c(p, "a cut header", h9_f(1, 5, 1, h2_b(0) + h2_b(9)), "G9 ") and
+    h9_c(p, "push from a client", h9_f(5, 4, 1, "abcd"), "G1 ") and h9_c(p, "padding past the end", h9_f(1, 13, 1, h2_b(9) + "abc"), "G1 ") and h9_c(p, "a cut that never was", h9_f(3, 0, 1, h2_u32(8)), "G1 ") and h9_c(p, "a short cut", h9_f(3, 0, 1, "abc"), "G6 ") and
+    h9_c(p, "a priority of three bytes", h9_f(2, 0, 1, "abc"), "R1:6 +") and h9_c(p, "goaway of a request", h9_f(7, 0, 1, "abcdefgh"), "G1 ") and
+    h9_is(h9_say(p, [h9_pre() + h9_f(6, 0, 0, "12345678")]), "G1 ") and h9_is(h9_say(p, ["PRI * HTTP/2.0\r\n\r\nSM\r\n\rx"]), "") and h9_is(h9_say(p, ["PRI * HTTP/2.0\r\n\r", "\nSM\r", "\n\r\n" + h9_set() + slice(h9_get(1, "/hello"), 0, 7), slice(h9_get(1, "/hello"), 7, 99)]), h9_ok())
+fn test_http2_connections_that_may_not_be() = h9_run(false, fn(s) => h9_broken(s.port))
+
+## --- limits -------------------------------------------------------------------------------------------------------------------------------
+## the answers so far, then the end with code 11. The points go down with time: the count at the end is not the same at each run
+fn h9_calm(p, name, x) = let g = h9_say(p, [h9_pre() + h9_set() + x]) in let n = count(g) in if n > 3 and slice(g, n - 4, n) == "G11 " then true else h9_is(name + ": " + slice(g, if n > 60 then n - 60 else 0, n), name + ": G11 ")
+fn h9_limits(p) =
+    h9_calm(p, "pings", h9_many(3000, fn(i) => h9_f(6, 0, 0, "12345678"), Nil)) and h9_calm(p, "settings", h9_many(3000, fn(i) => h9_set(), Nil)) and h9_calm(p, "requests made and cut", h9_many(3000, fn(i) => h9_post(i * 2 - 1, Nil) + h9_f(3, 0, i * 2 - 1, h2_u32(8)), Nil)) and
+    h9_calm(p, "empty data", h9_post(1, Nil) + h9_many(3000, fn(i) => h9_f(0, 0, 1, ""), Nil)) and h9_calm(p, "requests that break a rule", h9_many(3000, fn(i) => h9_h(i * 2 - 1, 5, [h9_kv("x", "1")]), Nil)) and
+    h9_c(p, "headers without an end", h9_f(1, 1, 1, "") + h9_many(5, fn(i) => h9_f(9, 0, 1, h9_rep("a", 16384)), Nil), "G11 ") and h9_calm(p, "headers without an end and empty", h9_f(1, 1, 1, "") + h9_many(3000, fn(i) => h9_f(9, 0, 1, ""), Nil)) and
+    h9_c(p, "headers of 40000 bytes", (let b = h9_hp(h9_q("GET", "/hello", [h9_kv("x-a", h9_rep("a", 40000))])) in h9_f(1, 1, 1, slice(b, 0, 16384)) + h9_f(9, 0, 1, slice(b, 16384, 32768)) + h9_f(9, 4, 1, slice(b, 32768, count(b)))) + h9_get(3, "/hello"), "H1:431 D1:45. H3:200 D3:6. +") and
+    h9_c(p, "a small block that opens to much", h9_f(1, 5, 1, h9_hp(h9_q("GET", "/hello", Nil)) + h2_b(64) + h2_b(1) + "x" + hp_enc_int(4000, 7, 0) + h9_rep("a", 4000) + h9_rep(h2_b(190), 12000)), "H1:431 D1:45. +") and
+    h9_c(p, "101 at once", h9_many(101, fn(i) => h9_post(i * 2 - 1, Nil), Nil), "R201:7 +") and
+    h9_c(p, "a body past the limit", h9_post(1, [h9_kv("content-length", "1048577")]), "H1:413 D1:31. R1:0 +") and h9_c(p, "a body past it without a length", h9_post(1, Nil) + h9_many(65, fn(i) => h9_f(0, 0, 1, h9_rep("a", 16384)), Nil), "H1:413 D1:31. R1:0 +") and
+    h9_c(p, "data after the end", h9_h(1, 5, h9_q("GET", "/raw", Nil)) + h9_f(0, 0, 1, "a"), "R1:5 +") and h9_c(p, "a number already used", h9_get(3, "/hello") + h9_get(1, "/hello"), "H3:200 D3:6. +")
+fn test_http2_limits() = h9_run(false, fn(s) => h9_limits(s.port))
+## the answer goes out as the client opens its windows, and one request does not wait for the other
+fn h9_windows(p) =
+    let w = fn(sid, n) => h9_f(8, 0, sid, h2_u32(n)) in
+    h9_c(p, "the window of the connection", h9_get(1, "/raw"), "H1:200 D1:65535 +") and h9_c(p, "no window, then 10", h9_sets(4, 0) + h9_get(1, "/raw") + w(1, 10), "H1:200 D1:10 +") and
+    h9_c(p, "the window of the connection when that of the request is larger", h9_sets(4, 90000) + h9_get(1, "/raw"), "H1:200 D1:65535 +") and
+    h9_c(p, "a window made smaller", h9_get(1, "/raw") + h9_sets(4, 100), "H1:200 D1:100 +") and
+    h9_c(p, "all of it", w(0, 10000000) + h9_sets(4, 10000000) + h9_get(1, "/raw"), "H1:200 D1:4800000. +") and
+    h9_c(p, "the window of one request past the end", h9_sets(4, 0) + h9_get(1, "/raw") + w(1, 2147483647) + w(1, 1), "R1:3 +") and h9_c(p, "a setting that makes a window too large", h9_get(1, "/raw") + w(1, 2147418112) + h9_sets(4, 65536), "G3 ") and
+    h9_is(h9_say(p, [h9_pre() + h9_sets(4, 0) + h9_get(1, "/raw") + h9_get(3, "/hello"), w(3, 6), w(1, 5)]), "H1:200 H3:200 D3:6. D1:5 +")
+fn test_http2_windows() = h9_run(false, fn(s) => h9_windows(s.port))
+## wait is 1.5 s here and idle 2.5 s
+fn h9_slow(p, name, x, want) = let t = os_monotonic_ns() in let r = h9_raw(p, [h9_pre() + h9_set() + x], 5000) in let ms = (os_monotonic_ns() - t) / 1000000 in h9_is(name + ": " + h9_tell(r.s, 0, hp_new(), {sid: 0, n: 0}, "") + (if r.open then "+" else ""), name + ": " + want) and ms > 1300 and ms < 6500
+fn h9_times(p) =
+    let d = "httpd2_ok_drop.txt" in
+    let z = fs_remove(d) in
+    h9_slow(p, "silence", "", "G0 ") and h9_slow(p, "half a frame", "abc", "G0 ") and h9_slow(p, "half the headers", h9_f(1, 1, 1, "abc"), "G0 ") and h9_slow(p, "a body that does not come", h9_post(1, Nil) + h9_f(0, 0, 1, "ab"), "H1:408 D1:29. R1:0 G0 ") and
+    h9_slow(p, "an answer nobody takes", h9_sets(4, 0) + h9_get(1, "/raw"), "H1:200 R1:8 G0 ") and
+    h9_c(p, "a piece that fails", h9_h(1, 4, h9_q("POST", "/count", Nil)) + h9_f(0, 0, 1, "ab") + h9_f(0, 0, 1, "boom") + h9_get(3, "/hello"), "H1:500 D1:35. R1:0 H3:200 D3:6. +") and
+    h9_c(p, "cut by the client", h9_h(1, 4, h9_q("POST", "/count", Nil)) + h9_f(0, 0, 1, "abc") + h9_f(3, 0, 1, h2_u32(8)), "+") and h9_c(p, "in pieces", h9_h(1, 4, h9_q("POST", "/count", Nil)) + h9_f(0, 0, 1, "abc") + h9_f(0, 1, 1, "de"), "H1:200 D1:1. +") and
+    h9_c(p, "the connection ends with one open", h9_h(1, 4, h9_q("POST", "/count", Nil)) + h9_f(0, 0, 1, "abcd") + h9_f(6, 0, 0, ""), "G6 ") and h9_is(fs_read_file(d), "2\n3\n4\n") and fs_remove(d) == 1
+fn test_http2_time_is_limited() = h9_run(false, fn(s) => h9_times(s.port))
+## asked to stop: no request after it, and the one that was made has its answer
+fn h9_stop(s) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", s.port, 2000) in
+    let ep = epoll_create_fd() in
+    let w = epoll_add(ep, fd, 1, 1) + net_send_str(fd, h9_pre() + h9_set() + h9_post(1, Nil) + h9_f(0, 0, 1, "ab")) + os_sleep_ms(300) + os_kill(s.pid, 15) + os_sleep_ms(800) + net_send_str(fd, h9_get(3, "/hello") + h9_f(0, 1, 1, "c")) in
+    let r = h9_all(ep, fd, 3000, Nil) in
+    let e = os_waitpid_status(s.pid) in
+    let z = net_close(ep) + net_close(fd) in
+    h9_is(h9_tell(r.s, 0, hp_new(), {sid: 0, n: 0}, "") + (if r.open then "+" else "") + str(e), "G0 H1:200 D1:3. 1792")
+fn test_http2_ends_without_cutting_an_answer() = if os_platform() == "windows" then true else h9_run(false, fn(s) => h9_stop(s))
+
+## --- TLS ------------------------------------------------------------------------------------------------------------------------------------
+fn h9_tls(p, alpn) = tls_upgrade_roots(net_tcp_connect_addr_timeout("127.0.0.1", p, 2000), "localhost", 5000, alpn, h9_ca())
+fn h9_take(c, acc, ms) = let r = tls_recv(c, 65536, ms) in if r.ok != 1 or r.closed == 1 then acc else h9_take(c, acc + r.data, ms)
+fn h9_ask1(p) =
+    let t = h9_tls(p, "http/1.1") in
+    let s = (if t.ok == 1 then tls_send(t.conn, "GET /hello?n=1 HTTP/1.1\r\nHost: localhost\r\n\r\nGET /orders/4 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") else {ok: 0, err: t.err}) in
+    let r = (if s.ok == 1 then h9_take(t.conn, "", 3000) else s.err) in
+    let n = count(r) in
+    h9_is(slice(r, 0, 15) + (if n > 10 then slice(r, n - 5, n) else ""), "HTTP/1.1 200 OK\r\n\r\n8")
+fn h9_ask2(p) =
+    let t = h9_tls(p, "h2") in
+    if t.ok != 1 then
+        h9_is(t.err, "")
+    else
+        let c = h2_start({kind: "tls", c: t.conn, fd: 0 - 1, ep: 0 - 1}, "localhost", "https") in
+        let big = h9_rep("0123456789abcdef", 62500) in
+        let a = http2_request(c, "GET", "/hello?n=2", Nil, "", 5000) in
+        let b = http2_request(a.conn, "POST", "/echo", [h9_kv("x-a", "b")], big, 20000) in
+        let d = http2_request(b.conn, "GET", "/told", [h9_kv("cookie", "a=1"), h9_kv("cookie", "b=2"), h9_kv("x-a", "1"), h9_kv("x-a", "2")], "", 5000) in
+        let e = http2_request(d.conn, "GET", "/raw", Nil, "", 20000) in
+        let z = http2_close(e.conn) in
+        h9_is(str(a.status) + a.data + http2_header(a, "x-secure") + " " + str(b.status) + str(b.data == big) + " " + d.data + " " + str(count(e.data)) + a.err + b.err + d.err + e.err, "200hello 21 2001 a=1; b=2|localhost|1, 2 4800000")
+## what is not TLS is told so; a client of HTTP/2 that speaks HTTP/1.1 after it agreed on h2 is cut; the plain port stays as it was
+## who agreed on HTTP/2 and then speaks HTTP/1.1 gets no answer
+fn h9_other(p) = let t = h9_tls(p, "h2") in if t.ok != 1 then h9_is(t.err, "") else let a = tls_send(t.conn, "GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n") in let r = h9_take(t.conn, "", 3000) in let z = tls_close(t.conn) in h9_is(if h9_has(r, "hello", 0) or h9_has(r, "HTTP/1.1", 0) then "it answered" else "", "")
+fn h9_nottls(p) = h9_is(lcs_hex((h9_raw(p, ["GET / HTTP/1.1\r\n\r\n"], 2000)).s), "1503030002020a") and h9_is((h9_raw(p, [h2_b(22) + h2_b(3) + h2_b(1)], 4000)).s, "")
+fn test_tls_with_the_clients_of_lume() = h9_run(true, fn(s) => h9_ask1(s.port) and h9_ask2(s.port) and h9_other(s.port) and h9_nottls(s.port))
+fn h9_node() = """const h2 = require('http2'), https = require('https'), tls = require('tls'), crypto = require('crypto'), p = +process.argv[1], ca = require('fs').readFileSync(process.argv[2]), sec = process.argv[3] === '1', out = [];
+const url = (sec ? 'https' : 'http') + '://localhost:' + p;
+const ask = (c, h, body) => new Promise((ok, no) => {{ const r = c.request(h, {{ endStream: !body }), b = []; let st; r.on('response', x => st = x[':status']); r.on('data', d => b.push(d)); r.on('end', () => ok([st, Buffer.concat(b)])); r.on('error', no); if (body) {{ for (const x of body) r.write(x); r.end(); } });
+(async () => {{
+  const c = h2.connect(url, {{ ca, lookup: (h, o, f) => o.all ? f(null, [{{ address: '127.0.0.1', family: 4 }]) : f(null, '127.0.0.1', 4) }); c.on('error', e => {{ console.log('failed ' + e); process.exit(1); });
+  const all = await Promise.all([...Array(1000).keys()].map(i => ask(c, {{ ':path': '/orders/' + i, 'x-n': 'v' + i % 7, 'user-agent': 'node' })));
+  out.push(all.every((a, i) => a[0] === 200 && a[1].toString() === String(i * 2)));
+  const big = crypto.randomBytes(900000), file = crypto.randomBytes(7000000), sum = crypto.createHash('sha256').update(file).digest('hex');
+  const m = await Promise.all([ask(c, {{ ':path': '/echo', ':method': 'POST' }, [big.subarray(0, 10), big.subarray(10)]), ask(c, {{ ':path': '/raw' }), ask(c, {{ ':path': '/files', ':method': 'PUT' }, [file]), ask(c, {{ ':path': '/hello' })]);
+  out.push(m[0][1].equals(big), m[1][1].length, m[2][1].toString() === '7000000 ' + sum, m[3][1].toString());
+  const x = c.request({{ ':path': '/raw' }); await new Promise(ok => x.once('data', ok)); x.close(h2.constants.NGHTTP2_CANCEL); await new Promise(ok => x.on('close', ok));
+  out.push((await ask(c, {{ ':path': '/none' }))[0]); await new Promise(ok => c.close(ok));
+  if (sec) {{ const agent = new https.Agent({{ ca, keepAlive: true, maxSockets: 4, host: '127.0.0.1' }); const r = await Promise.all([...Array(40).keys()].map(i => new Promise((ok, no) => https.get({{ host: '127.0.0.1', port: p, path: '/orders/' + i, agent }, a => {{ let b = ''; a.on('data', d => b += d); a.on('end', () => ok(b === String(i * 2))); }).on('error', no)))); out.push(r.every(v => v)); }
+  console.log(out.join(' ')); process.exit(0); })().catch(e => {{ console.log('failed ' + e); process.exit(1); });
+"""
+fn h9_exec(prog, args) = let f = h9_name(".out") in let r = os_run_capture_timeout(prog, args, f, f, 60000) in let o = fs_read_file(f) in let z = fs_remove(f) in o
+fn h9_nodes(p, sec) = let node = chameleon_runtime("node") in node == "" or h9_is(h9_exec(node, ["-e", h9_node(), str(p), h9_name(".ca"), sec]), "true true 4800000 true hello  204" + (if sec == "1" then " true" else "") + "\n")
+fn test_http2_with_node() = h9_run(false, fn(s) => h9_nodes(s.port, "0")) and h9_run(true, fn(s) => h9_nodes(s.port, "1"))
+fn h9_has(s, w, i) = i + count(w) <= count(s) and (slice(s, i, i + count(w)) == w or h9_has(s, w, i + 1))
+## the suites, the curves (the second asks the client to begin again) and what must be refused, with OpenSSL
+fn h9_ossl(p) =
+    let o = (if os_platform() == "windows" then "" else hio_which("openssl")) in
+    let go = fn(more, w) => let r = h9_exec(o, h2_cat(["s_client", "-connect", "127.0.0.1:" + str(p), "-servername", "localhost", "-verify_return_error", "-CAfile", h9_name(".ca")], more)) in if h9_has(r, w, 0) then true else h9_is(r, w) in
+    o == "" or go(["-ciphersuites", "TLS_AES_128_GCM_SHA256"], "Cipher is TLS_AES_128_GCM_SHA256") and go(["-ciphersuites", "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"], "Cipher is TLS_CHACHA20_POLY1305_SHA256") and go(["-groups", "P-256"], "Verification: OK") and go(["-groups", "P-384:P-256"], "Verification: OK") and go(["-alpn", "x,h2"], "ALPN protocol: h2") and
+    go(["-alpn", "x"], "alert number 120") and go(["-tls1_2"], "alert number 70") and go(["-groups", "P-521"], "alert number 40") and go(["-ciphersuites", "TLS_AES_256_GCM_SHA384"], "alert number 40") and go(["-sigalgs", "rsa_pss_rsae_sha256"], "alert number 40")
+fn test_tls_with_openssl() = h9_run(true, fn(s) => h9_ossl(s.port))
+
+## --- the first message of a client, cut and spoiled at every byte: an answer or a reason, never a program that stops ----------------------------
+fn h9_hello() =
+    let l = net_tcp_listen_addr("127.0.0.1", 0) in
+    let p = net_local_port(l) in
+    let pid = os_fork() in
+    if pid == 0 then
+        (let t = h9_tls(p, "h2") in let e = os_exit(0) in "")
+    else
+        let fd = net_tcp_accept(l) in
+        let r = net_recv_some(fd, 65536) in
+        let z = net_close(fd) + net_close(l) + os_waitpid(pid) in
+        r.data
+fn h9_feed(t, s, i, k, acc) = if i >= count(s) then {t: t, out: acc} else let r = tlsd_in(t, slice(s, i, i + k)) in h9_feed(r.t, s, i + k, k, acc + r.out)
+fn h9_new() = tlsd_new([tlsd_key(h9_leaf(), h9_key())], ["h2"])
+fn h9_flip(s, i) = slice(s, 0, i) + chr(bit_xor(ord_at(s, i), 1)) + slice(s, i + 1, count(s))
+fn h9_flips(s, i, cut) = if i >= count(s) then cut else let r = tlsd_in(h9_new(), h9_flip(s, i)) in if r.t.closed == 1 and (r.t.err == "" or r.out == "") or r.data != "" then 0 - 1000000 else h9_flips(s, i + 1, cut + r.t.closed)
+fn test_tls_first_message() =
+    let h = h9_hello() in
+    let a = h9_feed(h9_new(), h, 0, 1, "") in
+    let b = h9_feed(h9_new(), slice(h, 0, count(h) - 1), 0, 7, "") in
+    count(h) > 150 and a.t.closed == 0 and a.t.alpn == "h2" and a.t.sni == "localhost" and count(a.out) > 500 and b.out == "" and b.t.closed == 0 and h9_flips(h, 0, 0) > 20
+fn test_tls_keys() =
+    let bad = tlsd_key(h9_ca(), h9_key()) in
+    (tlsd_key(h9_leaf() + h9_ca(), h9_key())).ok == 1 and (tlsd_key(h9_leaf(), h9_sec1())).ok == 1 and h9_is(bad.err, "the key is not that of the certificate") and (tlsd_key("", h9_key())).ok == 0 and (tlsd_key(h9_leaf(), "")).ok == 0 and (tlsd_key(h9_key(), h9_leaf())).ok == 0

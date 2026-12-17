@@ -1,0 +1,51 @@
+## tlsrec.src -- what the two sides of TLS 1.3 have in common (RFC 8446): the key schedule, the records, the bytes of a message. `tls` is the
+## client and `tlsd` the server; a program uses one of them, not this module.
+use tlspki
+use lcrypto_tls
+
+fn tl_byte(v) = pki_byte(v)
+fn tl_u16(v) = tl_byte(bit_shr(v, 8)) + tl_byte(bit_and(v, 255))
+fn tl_u24(v) = tl_byte(bit_shr(v, 16)) + tl_u16(bit_and(v, 65535))
+fn tl_vec8(s) = tl_byte(count(s)) + s
+fn tl_vec16(s) = tl_u16(count(s)) + s
+fn tl_g16(s, i) = ord_at(s, i) * 256 + ord_at(s, i + 1)
+fn tl_g24(s, i) = ord_at(s, i) * 65536 + ord_at(s, i + 1) * 256 + ord_at(s, i + 2)
+fn tl_rand(n) = let r = lct_random_bytes_checked(n) in if r.ok == 0 then "" else lcs_l2s(r.bytes)
+
+## --- HKDF and the key schedule (SHA-256) -----------------------------------------------------------------------------
+fn tl_extract(salt, ikm) = lcs_hmac_sha256(if salt == "" then pki_zeros(32) else salt, ikm)
+fn tl_expand(prk, info, len) = tl_expgo(prk, info, len, 1, "", "")
+fn tl_expgo(prk, info, len, i, prev, acc) =
+    if count(acc) >= len then
+        slice(acc, 0, len)
+    else
+        let t = lcs_hmac_sha256(prk, prev + info + tl_byte(i)) in
+        tl_expgo(prk, info, len, i + 1, t, acc + t)
+fn tl_label(secret, label, ctx, len) = tl_expand(secret, tl_u16(len) + tl_vec8("tls13 " + label) + tl_vec8(ctx), len)
+fn tl_derive(secret, label, transcript) = tl_label(secret, label, pki_sha256(transcript), 32)
+fn tl_keys(secret, keylen) = {key: tl_label(secret, "key", "", keylen), iv: tl_label(secret, "iv", "", 12), seq: 0}
+
+## --- records ---------------------------------------------------------------------------------------------------------
+fn tl_nonce(iv, seq) = pki_xor(iv, pki_zeros(4) + lcs_be64s(seq))
+fn tl_seal(suite, k, ctype, data) =
+    let pt = data + tl_byte(ctype) in
+    let hdr = tl_byte(23) + tl_u16(771) + tl_u16(count(pt) + 16) in
+    let ct = if suite == 4865 then lcs_aes128_gcm_seal(k.key, tl_nonce(k.iv, k.seq), hdr, pt) else lcs_aead_seal(k.key, tl_nonce(k.iv, k.seq), hdr, pt) in
+    {rec: hdr + ct, k: {key: k.key, iv: k.iv, seq: k.seq + 1}}
+fn tl_open(suite, k, rec) =
+    let hdr = slice(rec, 0, 5) in
+    let body = slice(rec, 5, count(rec)) in
+    let r = if suite == 4865 then lcs_aes128_gcm_open(k.key, tl_nonce(k.iv, k.seq), hdr, body) else lcs_aead_open(k.key, tl_nonce(k.iv, k.seq), hdr, body) in
+    if r.ok == 0 then
+        {ok: 0, ctype: 0, data: "", k: k}
+    else
+        let p = tl_unpad(r.plain, count(r.plain) - 1) in
+        {ok: if p < 0 then 0 else 1, ctype: if p < 0 then 0 else ord_at(r.plain, p), data: if p < 0 then "" else slice(r.plain, 0, p), k: {key: k.key, iv: k.iv, seq: k.seq + 1}}
+fn tl_unpad(s, i) = if i < 0 then 0 - 1 else if ord_at(s, i) != 0 then i else tl_unpad(s, i - 1)
+
+## --- pieces of the handshake -----------------------------------------------------------------------------------------
+fn tl_ext(t, body) = tl_u16(t) + tl_vec16(body)
+fn tl_hrr() = lcs_unhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
+fn tl_cvcontent(th) = pki_ffs32() + "TLS 1.3, server CertificateVerify" + pki_zeros(1) + th
+fn pki_ffs32() = tl_spaces(64)
+fn tl_spaces(n) = if n == 0 then "" else " " + tl_spaces(n - 1)
