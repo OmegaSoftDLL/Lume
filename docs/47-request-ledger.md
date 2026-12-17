@@ -214,19 +214,19 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 125 | The whole language on `wasm32-web-dom`: records, lists, match, strings. Today integers only | open |
+| 125 | The whole language on `wasm32-web-dom`: records, lists, match, strings. Today integers only | done: `lwasm.src`, the same front end and runtime; 120 test files give the native counts in Node, the 56 that need processes, sockets or hardware are refused when building ([T0902]) |
 | 126 | DEFECT: `print "text"` on that target compiles and prints 0; it must be a compile error until it works | done: [T0900] on every target that prints integers only |
-| 127 | `.wasm` plus the generated HTML loader with `-o site/`; `lume targets` must not say shipped before it is | open |
-| 128 | DOM elements, attributes, classes, text; events; animation frame. Acceptance: a button that shows "Cliques: N" | open |
-| 129 | Declarative `view(state)` with a DOM diff | open |
-| 130 | fetch, WebSocket, SSE | open |
-| 131 | canvas / WebGL, WebCodecs, clipboard, storage, WebAuthn, notifications, service worker | open |
-| 132 | Client routes; server rendering with hydration | open |
-| 133 | Scoped styles and accessible components | open |
-| 134 | Hot reload in the browser | open |
-| 135 | A simple application under 200 KB compressed | open |
-| 136 | Counter, login and table examples on Chrome, Edge and Firefox | open |
-| 137 | 73: the LumeDesk web client (WebSocket, video, keyboard) | open |
+| 127 | `.wasm` plus the generated HTML loader with `-o site/`; `lume targets` must not say shipped before it is | done: `-o site/` writes index.html, app.wasm, lume.js, sw.js and copies `public/`; `lume targets` says what the target covers |
+| 128 | DOM elements, attributes, classes, text; events; animation frame. Acceptance: a button that shows "Cliques: N" | done: `use std/web`; `examples/web/counter.lume` |
+| 129 | Declarative `view(state)` with a DOM diff | done: only what changed is written; a keyed row is moved, not drawn again |
+| 130 | fetch, WebSocket, SSE | done: `web_fetch`, `web_socket`, `web_events`; the server side is `std/websocket` and `web_serve_live` |
+| 131 | canvas / WebGL, WebCodecs, clipboard, storage, WebAuthn, notifications, service worker | done: canvas, WebGL, WebCodecs, storage and the service worker in `tests/web`; clipboard, notifications and passkeys tried by hand with the developer protocol of Chrome and Edge |
+| 132 | Client routes; server rendering with hydration | done: `web_go`, `web_on_route`; `web_page` on the server, taken over in the page |
+| 133 | Scoped styles and accessible components | done: `web_styled`, `web_field`, `web_dialog`, `web_tabs`, `web_live` |
+| 134 | Hot reload in the browser | done: `lume serve` builds at every change and the open pages load again, or show the error of the compiler |
+| 135 | A simple application under 200 KB compressed | done: the counter is 34 KB with gzip, loader and page included |
+| 136 | Counter, login and table examples on Chrome, Edge and Firefox | done: `scripts/web_selftest.src`, Chrome 159 and Edge 159 (Windows), Firefox 162 (macOS) |
+| 137 | 73: the LumeDesk web client (WebSocket, video, keyboard) | part: what it needs exists and is tried by `examples/web/remote.lume` (H.264 over a WebSocket, keys, mouse); the client of LumeDesk itself is written in the LumeDesk project |
 
 ## Q. Databases (request 83 section 2)
 

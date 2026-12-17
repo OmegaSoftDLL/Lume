@@ -37,6 +37,7 @@ hardware/OS targets without a C toolchain, and inspected interactively.
   3. types      (tipos)        Primitives, Records, ADTs, Ownership, Decimal, Money, Tensor
   4. contracts  (contratos)    Formal Verification (requires, ensures, law, QF_LIA, WCET)
   5. effects    (efeitos)      Algebraic Effects (/ pure), Scoped Arenas & E-Capsules
+     web        (navegador)    Lume in the browser: pages, commands, server, limits (`lume manual web`)
   6. stdlib     (biblioteca)   Standard Library & Sovereign Modules (`lume manual chameleon`)
   7. targets    (alvos)        27 Universal Targets, MIR SSA, APK/IPA/ISO/UEFI & Silicon RTL
   8. commands   (comandos)     Full CLI Reference across Phases 1-5 & Waves 1-10 (`lume chameleon`)
@@ -1111,7 +1112,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                   `--protect max` P33 Anti-REA `XOR 0xB2 = 178`, `PYXH` MBA prologue, and `.lsym` vault)
 - Mobile/Store:   `aarch64-android-elf`, `aarch64-ios-macho`
 - Bare-Metal/OS:  `x86_64-uefi-pe`, `x86_64-none-raw`, `x86_64-none-mbr`, `x86_64-none-ihex`
-- Web/Bytecode:   `wasm32-wasi` (with `@wasm-sandbox` `[I0275]`), `lumb`
+- Web/Bytecode:   `wasm32-wasi` (with `@wasm-sandbox` `[I0275]`), `lumb`, `wasm32-web-dom` (the whole
+                  language in a page: `lume manual web`)
 - GPU/Accelerators: `nvptx64-nvidia-cuda` (PTX 8.0), `spirv64-vulkan-compute` (SPIR-V 1.6)
 - Silicon/Hardware: `verilog-rtl` (IEEE 1364), `vhdl-rtl` (IEEE 1076)
 - Quantum & Bio:  `qasm3-quantum` (OpenQASM 3.0), `dna-quaternary` (`A,C,G,T` codec). In `qasm3-quantum`
@@ -1137,6 +1139,92 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
 - `lume package apk|ipa|iso|uefi <src> -o <out>`    Build store/bootable images in one command.
 - `lume neural-kernel [--json] <source.src>`        Synthesize PTX + SPIR-V + Verilog + VHDL
                                                     with 3-way hardware equivalence proof.
+
+# LUME IN THE BROWSER (`use std/web`, `--target wasm32-web-dom`)
+
+## The first page
+```lume
+use std/web
+
+type Msg = enum More | Less
+
+fn update(n, msg) = match msg
+    More => n + 1
+    Less => n - 1
+
+fn view(n) = h_main(Nil, [
+  h_button([h_click(More)], [h_text("Clicks: " + str(n))]),
+  h_button([h_click(Less)], [h_text("-")])
+])
+
+web_app("#app", 0, update, view)
+```
+  lume serve app.lume                                  build, open http://127.0.0.1:8080 and build again at every change
+  lume build app.lume --target wasm32-web-dom -o site/ the files to publish: index.html, app.wasm, lume.js, sw.js
+  lume build app.lume --target wasm32-web-dom -o a.wasm   the module alone
+  lume run app.lume --target wasm32-web-dom            a program without a page, run in Node (also `lume test`)
+
+The program is a state, a function that answers the next state and a function that shows it. After every message
+`view` runs again and only what changed since the last one is written to the page. Declare the messages with
+`type Msg = enum ..`: a message `update` forgets is then an error when building ([T1002]), and one without a
+declaration is refused ([T1001]).
+
+## What a site is
+  index.html   written the first time only: change it as you like (the element `#app` is where the program draws)
+  lume.js      the loader; no library of other people is in it
+  app.wasm     the program. The counter above is 34 KB with gzip, loader and page included
+  sw.js        the service worker, used only by a program that asks for `web_offline()`
+  public/      a folder next to the source: its files are copied to the site as they are
+Any server of static files can give the site; `.wasm` must be sent as `application/wasm`. Paths without an extension
+are routes of the program: the server should answer them with index.html.
+
+## Things to do: `web_do(state, commands)`
+`update` never waits. It answers `web_do(state, [..])`, and what a command brings comes back as a message:
+```lume
+fn update(st, msg) = match msg
+    Ask    => web_do(st, [web_get("/api/me", fn(r) => Got(r))])
+    Got(r) => if r.ok == 1 then {st with name: r.body} else {st with err: "no answer"}
+```
+  time      web_after(ms, msg), web_every(name, ms, msg), web_frame(fn(ms) => msg), web_stop_named(name)
+  network   web_get, web_post_json, web_fetch, web_fetch_bytes, web_socket and web_socket_send, web_events
+  page      web_go(path), web_on_route(f), web_title, web_focus(name), web_listen(name, target, event, paths, f)
+  storage   web_store(key, text), web_stored(key, f), web_copy(text), web_paste(f)
+  more      web_notify, web_offline, web_worker, web_video (H.264, VP8, VP9, AV1 through WebCodecs),
+            web_passkey_create, web_passkey_get
+  the rest  web_ask(target, name, args, paths, f) calls any function of the browser that answers a promise; js_get,
+            js_set, js_call and js_new reach any object at once (canvas, WebGL, audio)
+The whole list is the header of the module: `lume manual ref`, module `web`.
+
+## Forms, components, styles
+`web_field`, `web_dialog`, `web_tabs` and `web_live` carry the labels, roles, focus and keys a screen reader needs.
+`h_key(k)` names an item of a list, so that it is moved and not drawn again. `web_styled(css, node)` applies rules to
+that node only. Text given to `h_text` and to attributes is never read as HTML.
+
+## One program on the server and in the page
+Run natively, `web_page(title, head, view(state))` is the text of a whole page; built for the web, `web_app` takes the
+same page over without drawing it again (then `#app` has `data-lume="live"`). `os_platform()` is "web" in a page.
+
+## A server in Lume: `use std/webserve`
+`web_serve_with(port, dirs, answer, tick, st)` gives files and your own answers; `web_serve_live(port, dirs, answer,
+sock, ms, tick, st)` adds WebSockets. Both listen on this computer only (127.0.0.1) and refuse a request that comes
+from a page of another site. For a connection of your own, such as TLS, `use std/websocket` is the protocol alone.
+
+## Limits
+- Browsers: run by the tests on Chrome 159, Edge 159 and Firefox 162. The module needs WebAssembly tail calls and
+  exceptions, which Safari has since 18.2 (not run by the tests).
+- Recursion that is not a tail call goes about 8 000 levels deep in a page (the browser's own stack), then the program
+  stops with "lume: stack overflow", exit 12. Under Node it goes as deep as a native program. Use a tail call or `seq_*`.
+- Files are in the memory of the page and go with it; keep what must stay with `web_store`.
+- No processes, sockets of the system or hardware: such a builtin is refused when building, [T0902]. The facts of the
+  machine (`sysinfo`) are absent.
+- Constant time: the compiler keeps the rules for secrets ([C0009]), but the browser compiles the module again and
+  promises nothing about time. Keep long-lived keys out of a page; passkeys stay in the authenticator.
+- One thread. `web_worker` runs another script next to the program.
+
+## Examples
+`examples/web`: counter, table, login (with its server, `login_server.lume`) and remote (a screen drawn on a server, sent
+as H.264 video over a WebSocket, moved by the keys and the mouse). `scripts/web_selftest.src` tries them in the browsers
+named by LUME_TEST_BROWSERS.
 
 # CHAPTER 8: COMPLETE CLI COMMAND REFERENCE (PHASES 1-5 & WAVES 1-10)
 
@@ -1670,10 +1758,11 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume exports <source.src>    [stable]
   lume explain <name>    [stable]
   lume fix [--imports] [--check] [file|dir]...    [experimental]
+  lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
-  lume run [--json] [--timings] [--memory] [--profile] <source.src> [program-arguments]    [stable]
-  lume test [--json] [--timings] [--changed] [--watch] [--own] [--filter <value>] [--jobs <value>] <source.src>...    [stable]
+  lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]
+  lume test [--json] [--timings] [--changed] [--watch] [--own] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]

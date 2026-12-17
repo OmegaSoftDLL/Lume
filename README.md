@@ -432,6 +432,7 @@ lume build --target x86_64-windows-gui app.src -o gui.exe # Clean Generic Win64 
 lume build --target aarch64-macos-macho app.src -o app    # Native Apple Silicon Mach-O 64 (16 KiB page-aligned)
 lume build --target x86_64-macos-macho app.src -o app     # Native macOS Intel Mach-O 64
 lume build --target wasm32-wasi app.src -o app.wasm       # WebAssembly WASI (with [I0275] linear memory sandbox)
+lume build --target wasm32-web-dom app.lume -o site/     # a web application (lume serve app.lume while you write it)
 lume build --target safetensors --entry f k.src -o f.safetensors # Verified neural weight cartridge
 lume build --target nvptx64-nvidia-cuda k.src -o k.ptx    # NVIDIA CUDA PTX 8.0 compute kernel
 lume build --target spirv64-vulkan-compute k.src -o k.spv # Vulkan SPIR-V 1.6 compute shader
