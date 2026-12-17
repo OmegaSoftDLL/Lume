@@ -29,6 +29,20 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- WASM AGAINST NATIVE, THE REAL NUMBERS (2026-12-17, Mac, 205 programs, at 1047f0ac): 200 same, 3 refused with [T0902], 2 different and
+  both explained (own_ok.src: `lume run` took any @freestanding function for a kernel, fixed; I0004: the limit of 6 C parameters is of
+  x86-64 only). The earlier "204 same, 1 different" was WORTHLESS: `lume run FILE --target wasm32-web-dom`, the order the manual
+  shows, ignored the option and ran the native program, so native was compared with native. Fixed (`ld_run_after`, devloop_selftest).
+- DATABASES (requests 138, 140 to 143): `pgsql`, `pgschema`, `pgtenant`, `persist` (docs/49); `lume db new|up|down|status|check|queries|tenants`.
+  Real servers: PostgreSQL 17 on the Mac only (`~/lume-pg/pgt2.sh TEST MODULE`, names without .src; `dbt.sh`). NOT run against a
+  server on Linux or Windows. 139 (MySQL, Redis) has no server to test with.
+- INTEGRATIONS (request 147): `webhook`, `s3`, `smtp` (docs/50), tested against servers in Node, no real provider. `tls`: ALPN "none".
+- HTTP CLIENT, DEFECTS FIXED: a redirect to another scheme, host or port carried Authorization, Cookie and API keys; a body shorter than its
+  Content-Length was a success; a broken connection made the reading loop for ever at 100 % CPU.
+- MAC ROUNDS: `mac_prog.sh` refuses a second round (`build/macos-native/mac_run.pid`). Check that none runs BEFORE a push + merge there, in
+  a separate command.
+- VALIDATION OF 1567289e: Acer 438 ok, 1 failed (track-R: `lume run x.wasm`, fixed in a1ae3a26), every extra rc=0; Mac 175 of 176 files,
+  0 failed (the last one was cut short). Rounds on 1047f0ac were running when this was written.
 - TARGETS (request 160, 2026-12-17): `qasm3` compiles the program (`lqasm.src`, `lq_*`: each integer function is a reversible
   circuit `lume_f`; `lqs_*` simulates it; [T0901] when the recursion depth depends on an input; `LUME_QASM_BITS`).
   `ltgproof.src` (`tp_*` Fourier-Motzkin with a 2^30 range check, `ts_*` for `requires` at the call sites): a target leaves
