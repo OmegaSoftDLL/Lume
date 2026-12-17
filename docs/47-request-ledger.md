@@ -19,7 +19,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 2 | The test universe on the Mac | done: 175 files clean on db16c1c2 |
 | 3 | PostgreSQL client library on Linux and Windows | done: PostgreSQL 18.7 on the Acer, Linux (`postgres_ok.src` 25/0) and Windows (`db_windows_ok.src`) |
 | 4 | DuckDB on Linux and Windows | done: DuckDB 2.0.1 on the Acer, Linux (`duckdb_ok.src` 20/0) and Windows (`db_windows_ok.src`) |
-| 5 | Go session on Linux and Windows | confirm: only the Acer has Go |
+| 5 | Go session on Linux and Windows | done on Linux (the Acer, Go 1.26) and macOS; on Windows no machine has Go |
 | 6 | F#, Octave, MATLAB, Swift through the isolated door | done on the Mac: F# (.NET 10.0.405), Octave 10.3 (`matlab` is the same program), Swift 6.2.4; `lchameleon.src` 135/0 |
 | 7 | Every installed language on the Acer | done: lchameleon 135/0 |
 | 8 | Windows Hello, WebAuthn prompt, XInput pad, Wintun adapter, elevated NRPT | outside: hardware or an elevated session |
@@ -30,7 +30,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | N | Item | Status |
 |---|---|---|
 | 10 | In-process hosts (CPython, JNI, N-API, .NET) | confirm |
-| 11 | `lume bind` from a C header or an export table | confirm |
+| 11 | `lume bind` from a C header or an export table | done: `lbind.src` 17/0 and the modules of `lume adapt` built and called on the Acer (`adapt_ok.src`) |
 | 12 | The nine ecosystems of manual 6.2.1 | done: nothing invented, each flag is its check |
 | 13 | Virtual game pad (requests 68, 71) | outside: no pad to test; ViGEmBus is the owner's decision |
 | 14 | USB redirection | outside: third-party driver, the owner's decision |
@@ -270,3 +270,4 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 158 | `lume new saas`: login, PostgreSQL, panel, deployment; under 10 minutes to deploy | open |
 | 159 | The official multi-tenant SaaS example, checked, tested and proved | open |
 | 160 | Found here: the `qasm3` target writes one fixed circuit whatever the program is | open |
+| 161 | Found here: on Linux a program with the JVM inside did its work and never ended; the battery hid it behind a time limit | done: `exit_group`; `test_exit_ends_foreign_threads`; the battery prints the exit status and HUNG |

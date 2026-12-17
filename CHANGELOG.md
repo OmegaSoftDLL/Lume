@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Manual: the list of reserved words is the compiler's own.
 - `lume verify`: the prove step uses what the check step just proved for the same text (`lume prove --lean`); it proved
   and compiled the whole program a second time.
+- Fixed: on Linux a program that had loaded a library with threads of its own (the JVM through `use std/jvm`) did its
+  work and never ended, on a normal end, `os_exit` and a runtime error alike: the runtime ended the thread (`exit`), not
+  the process (`exit_group`).
 - Chameleon: F# (.NET 10) and Octave 10.3 (`octave` = `matlab`) ran for real through the isolated door; DuckDB 2.0.1 and
   PostgreSQL 18.7 through the C ABI door on Linux and Windows too (`tests/chameleon/db/db_windows_ok.src`).
 - `lume certify` does not generate the program's code any more; the certificates are the same bytes.

@@ -32,6 +32,10 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - VALIDATION OF 0e7609ff (2026-12-16 evening): Acer 439 passed, 0 failed, and every chameleon extra clean; Mac 175 files,
   5039 tests, 0 failed. C:\Lume is at it; C:\Lume\previous holds db16c1c2 (runnable; `<prefix>/DELIVERY.txt` names the
   version).
+- PROCESS END (2026-12-16): the runtime and the code generator end with exit_group (231), never exit (60): with the JVM in
+  the process `exit` ended only the main thread and the program hung. Test: cabi.src `test_exit_ends_foreign_threads`.
+  The Acer battery printed "234 passed" for adapt_ok while it hung 20 minutes under `timeout`: LOOK AT THE EXIT STATUS
+  of a test run, not only at the count (the script prints rc and HUNG now).
 - CHAMELEON, SWIFT: it HAS run: `chameleon_run("swift", ..)` with Apple Swift 6.2.4 on the Mac (Xcode, /usr/bin/swift): Foundation,
   stdout, stderr and exit status 5 come back; test_every_installed_language_runs covers it there. `matlab` is an alias of
   Octave by the manual. F# and Octave ran on
@@ -40,7 +44,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   `/root/lume-langs/duckdb`; Windows: `C:\lume-langs` (portable PostgreSQL, duckdb.dll, a Lume tree, `run_db.ps1`).
 - VERIFY: 21 real modules on the Acer, `--jobs=1`: 408 s -> 141 s; 52 s of what is left is lchameleon.src running the
   installed languages. `certify` asks for the lean check (LUME_CHECK_LEAN in `lcert_certify`): same certificates.
-- REQUEST LEDGER: `docs/47-request-ledger.md`, one numbered table of everything asked for (160 items, status per
+- REQUEST LEDGER: `docs/47-request-ledger.md`, one numbered table of everything asked for (161 items, status per
   item). Update the status in the same commit that closes an item.
 - TESTS ONCE PER RUN: ltest used to run every `fn test_` of the whole bundle, so `lume verify` ran a module's tests
   again for each file that imports it. The driver (`lts_*`) names the modules another file of the run covers
