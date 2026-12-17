@@ -477,20 +477,159 @@ fn ld_tm_total() = let t0 = ld_tm_env("LUME_TM_T0") in if ld_tm_on() == false or
 fn ld_exit(code) = let z = ld_tm_total() in os_exit(code)
 ## a command that ends with a refusal writes the total too
 fn ld_tfail(msg) = let z = ld_tm_total() in ctfail(msg)
-## --- `lume test --changed [<file|dir>...]`: run the test files whose bundle is not the one that last passed ------
-## As `lume check --changed`: the bundle is the file plus every module it imports, so an edit in a module reruns the
-## files that use it and nothing else. A file that fails is never remembered. A test that depends on something
+## --- `lume test --changed [<file|dir>...]`: run the tests of the modules that did not pass as they are ------
+## A module whose test fails is never remembered, and neither is one that was not run whole. A test that depends on something
 ## outside its bundle (a file, the network, the clock) is not rerun by this: `lume test <file>` always runs.
 fn lt_keep(fs) = match fs
     Nil        => Nil
     Cons(h, t) => let x = fs_read_file(h) in if ld_uf_has(x, count(x), 0, "fn test_", "pub fn test_") == 1 then Cons(h, lt_keep(t)) else lt_keep(t)
-fn lt_cid(root, f) = let bm = ld_bundle_text_map(root, f, "tchg") in lc_sha256("test-ok-v2:" + lts_skip(root, bm.map) + ":" + ld_bsha(root, lc_sha256(bm.text), bm.text) + ":" + ld_tool_id(root, "lumec") + ld_tool_id(root, "lasm") + ld_tool_id(root, "ltest"))
-## 0 unchanged, 1 ran and passed, 2 failed
-fn lt_one(root, self, f) = let cid = lt_cid(root, f) in let hit = ld_cache_lookup(root, "testok", cid) in if hit.hit == 1 then 0 else let rc = ld_wait_exit(hio_osrun(self, Cons("test", Cons(f, Nil)))) in if rc == 0 then (let s = ld_cache_store(root, "testok", cid, "passed " + f + "\n") in 1) else 2
-fn lt_run(root, self, fs, acc) = match fs
+## What is remembered is a module: its tests passed with this text of it and of everything it imports, straight or through others, and
+## with these tools. So a file is run for the modules that changed, or that use one that did, and the tests of the others
+## are left out of it (LUME_TEST_COVERED), also when a file of the same command ran them a moment ago.
+## ms: the file and its modules in the order of their digests: {path, h, t (it has tests), deps (paths)}
+fn ltm_entry(root, dir, sr, path) =
+    let x = ld_rwemb(fs_read_file(path), ld_dir(path)) in
+    {path: path, h: ld_bsha(root, lc_sha256(x), x), t: ld_uf_has(x, count(x), 0, "fn test_", "pub fn test_"), deps: ltm_deps(root, dir, sr, ld_dir(path), ld_imports_text(x))}
+fn ltm_deps(root, dir, sr, idir, names) = match names
+    Nil        => Nil
+    Cons(h, t) => Cons((ld_rc_res(sr, root, idir, dir, h)).p, ltm_deps(root, dir, sr, idir, t))
+fn ltm_entries(root, dir, sr, seen, acc) = match seen
     Nil        => acc
-    Cons(f, t) => let st = lt_one(root, self, f) in let w = (if st == 2 then os_fd_write(2, "FAIL " + f + "\n") else 0) in lt_run(root, self, t, {same: acc.same + (if st == 0 then 1 else 0), done: acc.done + (if st == 1 then 1 else 0), bad: acc.bad + (if st == 2 then 1 else 0)})
-fn ld_test_changed(root, args) = let r0 = lg_roots(args) in let fs = lt_keep(lg_all(if ld_isnil_list(r0) == 1 then Cons(".", Nil) else r0)) in let n = lv_len(fs) in let cov = ld_scratch(root, "tcov") in let zc = lts_cover(fs, cov) in let a = lt_run(root, os_arg_at(0), fs, {same: 0, done: 0, bad: 0}) in let zu = lts_uncover(cov) in let w = ldj_out(str(n) + (if n == 1 then " test file: " else " test files: ") + str(a.done) + " ran and passed, " + str(a.same) + " unchanged, " + str(a.bad) + " failed") in ld_exit(if a.bad > 0 then 1 else 0)
+    Cons(h, t) => ltm_entries(root, dir, sr, t, ltm_put(ltm_entry(root, dir, sr, h.path), acc))
+fn ltm_less(a, b, i) = if i >= count(a) then false else if ord_at(a, i) != ord_at(b, i) then ord_at(a, i) < ord_at(b, i) else ltm_less(a, b, i + 1)
+fn ltm_put(m, xs) = match xs
+    Nil        => Cons(m, Nil)
+    Cons(h, t) => if ltm_less(h.h, m.h, 0) then Cons(h, ltm_put(m, t)) else Cons(m, xs)
+fn ltm_index(ms, p, i) = match ms
+    Nil        => 0 - 1
+    Cons(h, t) => if h.path == p then i else ltm_index(t, p, i + 1)
+## a byte for each pair: row i, place j is 1 when i needs j. w: the bytes of a row, a multiple of 8
+fn ltm_mark(b, at, ms, deps) = match deps
+    Nil        => 0
+    Cons(h, t) => let k = ltm_index(ms, h, 0) in let z = (if k < 0 then b else buf_set(b, at + k, 1)) in ltm_mark(b, at, ms, t)
+fn ltm_rows(b, w, all, ms, i) = match ms
+    Nil        => b
+    Cons(h, t) => let z = buf_set(b, i * w + i, 1) in let y = ltm_mark(b, i * w, all, h.deps) in ltm_rows(b, w, all, t, i + 1)
+fn ltm_or(b, to, from, i, w) = if i >= w then 0 else let z = buf_set_u64le(b, to + i, bit_or(buf_get_u64le(b, to + i), buf_get_u64le(b, from + i))) in ltm_or(b, to, from, i + 8, w)
+fn ltm_close(b, w, n, k, i) = if k >= n then b else if i >= n then ltm_close(b, w, n, k + 1, 0) else let z = (if i != k and buf_get(b, i * w + k) == 1 then ltm_or(b, i * w, k * w, 0, w) else 0) in ltm_close(b, w, n, k, i + 1)
+fn ltm_digests(b, at, ms, j) = match ms
+    Nil        => Nil
+    Cons(h, t) => if buf_get(b, at + j) == 1 then Cons(h.h, ltm_digests(b, at, t, j + 1)) else ltm_digests(b, at, t, j + 1)
+fn ltm_keys(b, w, all, ms, i, tools) = match ms
+    Nil        => Nil
+    Cons(h, t) => let rest = ltm_keys(b, w, all, t, i + 1, tools) in if h.t == 0 then rest else Cons({path: h.path, key: lc_sha256("testmod-v1:" + tools + h.h + "\n" + ld_join_nl(ltm_digests(b, i * w, all, 0)))}, rest)
+fn ltm_tools(root) = ld_tool_id(root, "lumec") + ld_tool_id(root, "lasm") + ld_tool_id(root, "ltest") + ld_tool_id(root, "lmod")
+## {ok, keys: [{path, key}] of those that have tests}; ok 0: a module is missing, the run of the file says which
+fn ltm_of(root, f) =
+    if __lume_try_begin() == 0 then
+        let dir = ld_dir(f) in
+        let cm = ld_collect_mem(root, dir, ld_imports_text(fs_read_file(f)), Nil) in
+        let sr = {seen: Nil, rc: cm.rc, bs: cm.bs} in
+        let e = ltm_entry(root, dir, sr, f) in
+        let ms = ltm_entries(root, dir, sr, cm.seen, Cons({path: e.path, h: lc_sha256(e.h + ltm_helpers(root, ld_probe_dir(f), ld_lines(fs_read_file(f), 0))), t: 1, deps: e.deps}, Nil)) in
+        let n = lv_len(ms) in
+        let w = (n + 7) / 8 * 8 in
+        let b = ltm_close(ltm_rows(buf_new(n * w), w, ms, ms, 0), w, n, 0, 0) in
+        let ks = ltm_keys(b, w, ms, ms, 0, ltm_tools(root)) in
+        let z = __lume_try_end() in
+        {ok: 1, keys: ks}
+    else
+        {ok: 0, keys: Nil}
+## the programs and libraries that a test file has built for it (`## @probe`, `## @library`) are of it too
+fn ltm_helpers(root, dir, lines) = ltm_helped(root, dir, ld_list_append(ld_probe_specs(lines), ld_lib_specs(lines)))
+fn ltm_helped(root, dir, specs) = match specs
+    Nil        => ""
+    Cons(h, t) =>
+        let p = dir + "/" + ld_trim(slice(h, ld_find_sub(h, "=", 0) + 1, count(h))) in
+        let x = ld_bundle_text(root, p, "thelp") in
+        lc_sha256(x) + ltm_helped(root, dir, t)
+## those that are to be run: without a record of their own, not of the library, and not a file of this command (it has its turn)
+fn ltm_todo(root, f, ks, lib, cov) = match ks
+    Nil        => Nil
+    Cons(h, t) =>
+        let p = lts_norm(h.path) in
+        let rest = ltm_todo(root, f, t, lib, cov) in
+        if h.path != f and (ld_starts(p, lib) == 1 or ld_contains_at(cov, "\n" + p + "\n", 0) == 1) then rest
+        else if (ld_cache_lookup(root, "testmod", h.key)).hit == 1 then rest
+        else Cons({path: h.path, norm: p, key: h.key}, rest)
+fn ltm_in(xs, p) = match xs
+    Nil        => false
+    Cons(h, t) => h.path == p or ltm_in(t, p)
+fn ltm_rest(ks, todo, acc) = match ks
+    Nil        => acc
+    Cons(h, t) => ltm_rest(t, todo, if ltm_in(todo, h.path) then acc else Cons(lts_norm(h.path), acc))
+fn ltm_keep(root, todo, all, text) = match todo
+    Nil        => 0
+    Cons(h, t) => let z = (if all == 1 or ld_contains_at(text, "\n" + h.norm + "\n", 0) == 1 then ld_cache_store(root, "testmod", h.key, "passed " + h.path + "\n") else 0) in ltm_keep(root, t, all, text)
+## the child of a file: the options that concern a run go with it
+fn ltm_args(args) = match args
+    Nil        => Nil
+    Cons(h, t) => if ld_starts(h, "--jobs=") == 1 or h == "--slow" or ld_starts(h, "--slow=") == 1 then Cons(h, ltm_args(t)) else if h == "--jobs" then Cons("--jobs=" + ld_cb_head(t), ltm_args(ld_cb_tail(t))) else ltm_args(t)
+fn ltm_files(args) = match args
+    Nil        => Nil
+    Cons(h, t) => if h == "--jobs" then ltm_files(ld_cb_tail(t)) else if ld_starts(h, "-") == 1 then ltm_files(t) else Cons(h, ltm_files(t))
+## {st: 0 unchanged, 1 ran and passed, 2 failed; left: how many modules were left out}
+fn lt_one(root, self, f, opts, cov) =
+    let m = ltm_of(root, f) in
+    let base = fs_read_file(cov) in
+    let todo = ltm_todo(root, f, m.keys, lts_norm(root + "/compiler/stage1") + "/", base) in
+    if m.ok == 1 and ld_isnil_list(todo) == 1 then
+        {st: 0, left: 0}
+    else
+        let left = ltm_rest(m.keys, todo, Nil) in
+        let res = cov + ".res" in
+        let w = fs_write_sync(cov, base + ld_join_nl(left) + "\n") + ld_remove_if_present(res) in
+        let rc = ld_wait_exit(hio_osrun(self, Cons("test", Cons("--results=" + res, ld_list_append(opts, Cons(f, Nil)))))) in
+        let text = (if fs_path_exists(res) == 1 then fs_read_file(res) else "") in
+        let z = ltm_keep(root, todo, if rc == 0 then 1 else 0, text) + fs_write_sync(cov, base) + ld_remove_if_present(res) in
+        {st: if rc == 0 then 1 else 2, left: lv_len(left)}
+fn lt_run(root, self, fs, opts, cov, acc) = match fs
+    Nil        => acc
+    Cons(f, t) => let r = lt_one(root, self, f, opts, cov) in let w = (if r.st == 2 then os_fd_write(2, "FAIL " + f + "\n") else 0) in lt_run(root, self, t, opts, cov, {same: acc.same + (if r.st == 0 then 1 else 0), done: acc.done + (if r.st == 1 then 1 else 0), bad: acc.bad + (if r.st == 2 then 1 else 0)})
+fn ld_test_changed(root, args) = let zf = (if ld_w14_opt(args, "--filter") != "" or ld_contains_at(" " + ld_join_nl(args), "--filter=", 0) == 1 then ctfail("lume test: --changed remembers whole modules and does not go with --filter\n") else 0) in let r0 = ltm_files(args) in let fs = lt_keep(lg_all(if ld_isnil_list(r0) == 1 then Cons(".", Nil) else r0)) in let n = lv_len(fs) in let cov = ld_scratch(root, "tcov") in let zc = lts_cover(fs, cov) in let a = lt_run(root, os_arg_at(0), fs, ltm_args(args), cov, {same: 0, done: 0, bad: 0}) in let zu = lts_uncover(cov) in let w = ldj_out(str(n) + (if n == 1 then " test file: " else " test files: ") + str(a.done) + " ran and passed, " + str(a.same) + " unchanged, " + str(a.bad) + " failed") in ld_exit(if a.bad > 0 then 1 else 0)
+
+## --- in the child: which modules passed whole (--results=PATH, one path to a line), and the slowest tests (--slow[=n]) ---
+fn ltm_opt(args, name) = match args
+    Nil        => ""
+    Cons(h, t) => if ld_starts(h, name + "=") == 1 then slice(h, count(name) + 1, count(h)) else ltm_opt(t, name)
+fn ltm_word(s, i) = if i < count(s) and (let c = ord_at(s, i) in c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 95) then ltm_word(s, i + 1) else i
+## the name of a test that begins on this line, as ltest finds it
+fn ltm_test(h) = let k = (if ld_starts(h, "fn test_") == 1 then 3 else if ld_starts(h, "pub fn test_") == 1 then 7 else 0) in if k == 0 then "" else let e = ltm_word(h, k) in if e > k + 5 and slice(h, e, e + 2) == "()" then slice(h, k, e) else ""
+fn ltm_mark_of(h) = if ld_starts(h, "## --- module ") == 1 then slice(h, 14, ldt_word_end(h, 14)) else if ld_starts(h, "## --- entry ") == 1 then "@entry" else ""
+fn ltm_path(ls, name) = match ls
+    Nil        => ""
+    Cons(h, t) => let p = ld_tab_at(h, 0) in if slice(h, 0, p) == name then lts_norm(ld_chomp_cr(slice(h, p + 1, count(h)))) else ltm_path(t, name)
+## st: 0 no test yet, 1 all passed, 2 one that failed or was not run
+fn ltm_passed(lines, recs, name, st, map, acc) = match lines
+    Nil        => ltm_flush(name, st, map, acc)
+    Cons(h, t) => ltm_passed1(h, t, recs, name, st, map, acc)
+fn ltm_flush(name, st, map, acc) = if st == 1 then acc + ltm_path(map, name) + "\n" else acc
+fn ltm_passed1(h, t, recs, name, st, map, acc) =
+    let m = ltm_mark_of(h) in
+    let nm = (if m == "" then ltm_test(h) else "") in
+    if m != "" then ltm_passed(t, recs, m, 0, map, ltm_flush(name, st, map, acc)) else if nm == "" then ltm_passed(t, recs, name, st, map, acc) else ltm_passed2(nm, t, recs, name, st, map, acc)
+fn ltm_passed2(nm, t, recs, name, st, map, acc) = match recs
+    Nil        => ltm_passed(t, Nil, name, 2, map, acc)
+    Cons(r, u) => if r.name == nm then ltm_passed(t, u, name, if r.ok == 1 and st != 2 then 1 else 2, map, acc) else ltm_passed(t, recs, name, 2, map, acc)
+fn ltm_results(btext, mtext, recs) = let p = ltm_opt(ld_args_raw(2), "--results") in if p == "" then 0 else fs_write_sync(p, "\n" + ltm_passed(ld_lines(btext, 0), recs, "@entry", 0, ld_lines(mtext, 0), ""))
+fn ltm_slow_n() = let a = ld_args_raw(2) in let v = ltm_opt(a, "--slow") in if v != "" then ld_num_go(v, 0, 0, 0) else if ld_cb_has(a, "--slow") == 1 then 10 else 0
+fn ltm_ins(r, xs, n) = if n == 0 then Nil else match xs
+    Nil        => Cons(r, Nil)
+    Cons(h, t) => if r.ns > h.ns then Cons(r, ltm_cut(xs, n - 1)) else Cons(h, ltm_ins(r, t, n - 1))
+fn ltm_cut(xs, n) = if n == 0 then Nil else match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h, ltm_cut(t, n - 1))
+fn ltm_top(recs, n, acc) = match recs
+    Nil        => acc
+    Cons(r, t) => ltm_top(t, n, ltm_ins(r, acc, n))
+fn ltm_total(recs, s) = match recs
+    Nil        => s
+    Cons(r, t) => ltm_total(t, s + r.ns)
+fn ltm_pad(s, n) = if count(s) >= n then s else ltm_pad(" " + s, n)
+fn ltm_slow_lines(recs) = match recs
+    Nil        => ""
+    Cons(r, t) => ltm_pad(ldt_ms(r.ns), 14) + " ms  " + r.name + "\n" + ltm_slow_lines(t)
+fn ltm_slow(recs) = let n = ltm_slow_n() in if n < 1 or ld_isnil_list(recs) == 1 then "" else "slowest tests, of " + str(ldt_len(recs)) + " that took " + ldt_ms(ltm_total(recs, 0)) + " ms:\n" + ltm_slow_lines(ltm_top(recs, n, Nil))
 ## --- `lume build --report`: how many bytes of the program each source file occupies ---------------------------
 ## The compiler already writes, for the stack trace, a table of the program's functions in address order
 ## (`__lume_fntab`: n, the end of the user code, then {address, name, file, line} per function). With --report the
@@ -2106,7 +2245,7 @@ fn ldt_len(xs) = match xs
     Cons(h, t) => 1 + ldt_len(t)
 fn ldt_opts(args, o) = match args
     Nil        => {files: ldt_rev(o.files, Nil), json: o.json, filter: o.filter, jobs: o.jobs}
-    Cons(h, t) => if h == "--own" then ldt_opts(t, o) else if h == "--json" then ldt_opts(t, {files: o.files, json: 1, filter: o.filter, jobs: o.jobs}) else if h == "--filter" then ldt_opts(ld_cb_tail(t), {files: o.files, json: o.json, filter: ld_cb_head(t), jobs: o.jobs}) else if ld_starts(h, "--filter=") == 1 then ldt_opts(t, {files: o.files, json: o.json, filter: slice(h, 9, count(h)), jobs: o.jobs}) else if h == "--jobs" then ldt_opts(ld_cb_tail(t), {files: o.files, json: o.json, filter: o.filter, jobs: lv_num(ld_cb_head(t))}) else if ld_starts(h, "--jobs=") == 1 then ldt_opts(t, {files: o.files, json: o.json, filter: o.filter, jobs: lv_num(slice(h, 7, count(h)))}) else ldt_opts(t, {files: Cons(h, o.files), json: o.json, filter: o.filter, jobs: o.jobs})
+    Cons(h, t) => if h == "--own" or h == "--slow" or ld_starts(h, "--slow=") == 1 or ld_starts(h, "--results=") == 1 then ldt_opts(t, o) else if h == "--json" then ldt_opts(t, {files: o.files, json: 1, filter: o.filter, jobs: o.jobs}) else if h == "--filter" then ldt_opts(ld_cb_tail(t), {files: o.files, json: o.json, filter: ld_cb_head(t), jobs: o.jobs}) else if ld_starts(h, "--filter=") == 1 then ldt_opts(t, {files: o.files, json: o.json, filter: slice(h, 9, count(h)), jobs: o.jobs}) else if h == "--jobs" then ldt_opts(ld_cb_tail(t), {files: o.files, json: o.json, filter: o.filter, jobs: lv_num(ld_cb_head(t))}) else if ld_starts(h, "--jobs=") == 1 then ldt_opts(t, {files: o.files, json: o.json, filter: o.filter, jobs: lv_num(slice(h, 7, count(h)))}) else ldt_opts(t, {files: Cons(h, o.files), json: o.json, filter: o.filter, jobs: o.jobs})
 ## the selection a nested `lume test` must not inherit is reset; the filter is this run's
 fn ldt_env(filter) = let a = os_unsetenv("LUME_TEST_REPORT") in let b = os_unsetenv("LUME_TEST_SHARD") in let c = os_unsetenv("LUME_TEST_SHARDS") in if filter == "" then os_unsetenv("LUME_TEST_FILTER") else os_setenv("LUME_TEST_FILTER", filter)
 fn ldt_ms(ns) = let us = (if ns < 0 then 0 else ns) / 1000 in str(us / 1000) + "." + lv_pad3(us % 1000)
@@ -2145,7 +2284,7 @@ fn ldt_run_shards(binary, stem, n, serial) = let l = if serial == 1 then ld_lock
 fn ldt_none(source, ntests) = {file: source, rc: 0, diags: "", recs: Nil, extra: "", err: "", st: 0, planned: 0, ntests: ntests}
 ## one test file: {file, rc (the build status), diags, recs (the results in source order), extra (output outside the
 ## tests), err (the processes' stderr), st (the first non-zero exit status of a process), planned, ntests}
-fn ldt_file(root, source, o) = if fs_path_exists(source) == 0 then {file: source, rc: 1, diags: ldj_diag("", source, 0, 0, "cannot read " + source, "check the path of the test file"), recs: Nil, extra: "", err: "", st: 1, planned: 0, ntests: 0} else let stem = ld_scratch(root, "test") in let g = ld_test_gen(root, source, stem) in let ntests = (if g.skip != "" then g.ntests else ld_sp_count(g.btext, "\nfn test_", 0, 0) + ld_sp_count(g.btext, "\npub fn test_", 0, 0)) in let harness = stem + "-harness.src" in let written = fs_write_sync(harness, g.generated + "\n") in if written != 1 then ctfail("native test cannot write generated harness\n") else let binary = ld_exe(stem + "-bin") in let lspecs = ld_lib_specs(ld_lines(fs_read_file(source), 0)) in let ldir = stem + "-libs" in let lmk = if ld_isnil_list(lspecs) == 1 then 1 else fs_mkdir(ldir) in let libs = ld_libs_build(root, ld_probe_dir(source), ldir, lspecs) in let lenv = if ld_isnil_list(libs) == 1 then 1 else ld_libs_env(ldir) in let b = ldj_build(root, harness, binary, libs, stem + ".diag") in let r = if b.rc != 0 then {file: source, rc: b.rc, diags: ldj_source_diags(root, source, b.msg), recs: Nil, extra: "", err: "", st: b.rc, planned: 0, ntests: ntests} else let probes = ld_probes_build(root, ld_probe_dir(source), stem, ld_probe_specs(ld_lines(fs_read_file(source), 0))) in let serial = ld_test_serial(g.btext, 0) in let n0 = if serial == 1 then 1 else o.jobs in let n = if n0 > ntests then (if ntests < 1 then 1 else ntests) else n0 in let c = ldt_run_shards(binary, stem, n, serial) in let zp = ld_probes_clean(probes) in {file: source, rc: 0, diags: "", recs: c.recs, extra: c.extra, err: c.err, st: c.st, planned: c.planned, ntests: ntests} in let z1 = ld_build_clean(binary) in let z2 = fs_remove(harness) in let z3 = ld_remove_if_present(stem + "-harness.map") in let zl = ld_libs_clean(libs) in let zd = if ld_isnil_list(lspecs) == 1 then 1 else fs_rmdir(ldir) in r
+fn ldt_file(root, source, o) = if fs_path_exists(source) == 0 then {file: source, rc: 1, diags: ldj_diag("", source, 0, 0, "cannot read " + source, "check the path of the test file"), recs: Nil, extra: "", err: "", st: 1, planned: 0, ntests: 0} else let stem = ld_scratch(root, "test") in let g = ld_test_gen(root, source, stem) in let ntests = (if g.skip != "" then g.ntests else ld_sp_count(g.btext, "\nfn test_", 0, 0) + ld_sp_count(g.btext, "\npub fn test_", 0, 0)) in let harness = stem + "-harness.src" in let written = fs_write_sync(harness, g.generated + "\n") in if written != 1 then ctfail("native test cannot write generated harness\n") else let binary = ld_exe(stem + "-bin") in let lspecs = ld_lib_specs(ld_lines(fs_read_file(source), 0)) in let ldir = stem + "-libs" in let lmk = if ld_isnil_list(lspecs) == 1 then 1 else fs_mkdir(ldir) in let libs = ld_libs_build(root, ld_probe_dir(source), ldir, lspecs) in let lenv = if ld_isnil_list(libs) == 1 then 1 else ld_libs_env(ldir) in let b = ldj_build(root, harness, binary, libs, stem + ".diag") in let r = if b.rc != 0 then {file: source, rc: b.rc, diags: ldj_source_diags(root, source, b.msg), recs: Nil, extra: "", err: "", st: b.rc, planned: 0, ntests: ntests} else let probes = ld_probes_build(root, ld_probe_dir(source), stem, ld_probe_specs(ld_lines(fs_read_file(source), 0))) in let serial = ld_test_serial(g.btext, 0) in let n0 = if serial == 1 then 1 else o.jobs in let n = if n0 > ntests then (if ntests < 1 then 1 else ntests) else n0 in let c = ldt_run_shards(binary, stem, n, serial) in let zp = ld_probes_clean(probes) in let zr = ltm_results(g.btext, fs_read_file(stem + "-harness.map"), c.recs) in {file: source, rc: 0, diags: "", recs: c.recs, extra: c.extra, err: c.err, st: c.st, planned: c.planned, ntests: ntests} in let z1 = ld_build_clean(binary) in let z2 = fs_remove(harness) in let z3 = ld_remove_if_present(stem + "-harness.map") in let zl = ld_libs_clean(libs) in let zd = if ld_isnil_list(lspecs) == 1 then 1 else fs_rmdir(ldir) in r
 fn ldt_count(recs, want) = match recs
     Nil        => 0
     Cons(r, t) => (if r.ok == want then 1 else 0) + ldt_count(t, want)
@@ -2155,7 +2294,7 @@ fn ldt_file_ok(f) = if f.rc == 0 and f.st == 0 and ldt_count(f.recs, 0) == 0 the
 fn ldt_lines(recs) = match recs
     Nil        => ""
     Cons(r, t) => r.out + r.line + "\n" + ldt_lines(t)
-fn ldt_human(f) = if f.ntests > 0 and f.planned == 0 then "" else ldt_lines(f.recs) + f.extra + (if f.planned > 0 then str(ldt_count(f.recs, 1)) + " passed, " + str(ldt_count(f.recs, 0)) + " failed\n" else "")
+fn ldt_human(f) = if f.ntests > 0 and f.planned == 0 then "" else ldt_lines(f.recs) + f.extra + (if f.planned > 0 then str(ldt_count(f.recs, 1)) + " passed, " + str(ldt_count(f.recs, 0)) + " failed\n" else "") + ltm_slow(f.recs)
 fn ldt_msg(r) = let k = ld_find_sub(r.line, " (aborted: ", 0) in let q = ld_find_sub(r.line, " (no result: ", 0) in if r.ok == 1 then "" else if k < count(r.line) then slice(r.line, k + 2, count(r.line) - 1) else if q < count(r.line) then slice(r.line, q + 2, count(r.line) - 1) else "the test returned false"
 fn ldt_json_recs(file, recs) = match recs
     Nil        => ""
@@ -2232,8 +2371,8 @@ fn ld_web_rest(args) = match args
 fn ld_web_wants(args) = let t = ld_w14_opt(args, "--target") in if t == "" then false else if ld_web_target(t) then true else ctfail("lume: run and test take --target wasm32-web-dom only (it runs in Node); build the other targets and run them where they belong\n")
 fn ld_test_entry(root, args) = if ld_web_wants(args) then ld_exit(ld_web_tests(root, lv_files(ld_web_rest(args)), 0)) else if ld_cb_has(args, "--changed") == 1 then ld_test_changed(root, args) else let o = ldt_opts(args, {files: Nil, json: 0, filter: "", jobs: 1}) in let ze = ldt_env(o.filter) in ldt_entry(root, o, o.files)
 fn ldt_entry(root, o, files) = match files
-    Nil        => ctfail("usage: lume_driver test [--json] [--filter <substring>] [--jobs <n>] <source.src>...\n")
-    Cons(h, t) => if o.json == 1 or o.jobs > 1 or (o.filter != "" and ld_isnil_list(t) == 0) then ldt_rendered(root, o.files, o) else if ld_isnil_list(t) == 1 then ld_exit(ld_test(root, h)) else ld_exit(ld_test_many(root, o.files, 0))
+    Nil        => ctfail("usage: lume_driver test [--json] [--filter <substring>] [--jobs <n>] [--own] [--slow[=<n>]] <source.src>...\n       lume_driver test --changed [--jobs <n>] [--slow[=<n>]] [<file or directory>...]\n")
+    Cons(h, t) => if o.json == 1 or o.jobs > 1 or ltm_slow_n() > 0 or ltm_opt(ld_args_raw(2), "--results") != "" or (o.filter != "" and ld_isnil_list(t) == 0) then ldt_rendered(root, o.files, o) else if ld_isnil_list(t) == 1 then ld_exit(ld_test(root, h)) else ld_exit(ld_test_many(root, o.files, 0))
 
 fn ld_fmt_stdout_all(root, sources) = match sources
     Nil        => ""
@@ -2725,7 +2864,7 @@ fn ld_cmd_table_text() = "" +
 "build;build;--json --timings --report --watch -o= --target= --incremental --memory --protect --profile= --lsym= --link= -l= -l* --emit-c-header= --build-timeout-ms= --subsystem= --manifest= --icon= --version-info= --dwarf -g --keep-proven-checks --critical --entry= --cert --cert-thin;;none|standard|hardened|max|debug|release|ship;;;<source.src>\n" +
 "debug;debug;--commands= -x= --dap;;;;L;<source.src> [program-arguments]\n" +
 "run;run;--json --timings --memory --profile --target=;;;;L;<source.src> [program-arguments]\n" +
-"test;test;--json --timings --changed --watch --own --filter= --jobs= --target=;;;ltest;;<source.src>...\n" +
+"test;test;--json --timings --changed --watch --own --slow --results= --filter= --jobs= --target=;;;ltest;;<source.src>...\n" +
 "check;check;--json --timings --lex --changed --if-changed --full --watch;;;lcaas;;<source.src>\n" +
 "compile;compile;--json --run;;;;;<source.src>\n" +
 "fmt;fmt;--check --stdout;;;lfmt;;<source.src>...\n" +
