@@ -1,0 +1,127 @@
+## pgtenant.src -- one PostgreSQL database for many customers (tenants), and the proof that none sees the rows of another
+## (`use std/pgtenant`; `lume db tenants` is the check on the command line).
+##
+## The server keeps them apart, not the `where` of each statement: each table has a column that says whose the row is, and a
+## policy (row level security) that compares it with the tenant of the transaction. What this module adds is the check that
+## nothing in the database goes around the policies for the role the program uses.
+##
+##   pgtenant_run(db, tenant, body) -> {ok, out, err, code}      a transaction (pgsql_tx) of that tenant; body(d) -> {ok, ..}. When
+##                                                    out is what the body answered, also when it gave up. When
+##                                                    it ends the connection belongs to no tenant: one that comes back to a pool
+##                                                    carries nothing. Inside the transaction of a tenant, another one is refused
+##   pgtenant_sql(table, column, type, role) -> sql   what a migration says for a table: the policy, and what the role of the
+##                                                    program may do. type: integer, bigint, uuid or text
+##   pgtenant_check(db, column, shared) -> {ok, tables, problems, notes, err}
+##                                                    looks at everything the role of this connection can reach. shared: the
+##                                                    names of the tables, views and functions that are for every tenant, with
+##                                                    commas. tables: how many are kept apart; problems: what could show or
+##                                                    change rows of another tenant; notes: what tells only that a value exists
+##
+## What ok 1 says: for any tenant t, a statement of this role in a transaction of t reads, changes and removes only rows
+## whose column is t, and writes only such rows; with no tenant it reaches none. The reasons, each one checked:
+##   the role is not a superuser, has no BYPASSRLS, and cannot become a role that is or has;
+##   each table it can reach has the column, not null, and row level security that also binds its owner (FORCE);
+##   each permissive policy that applies to the role is the comparison above, character for character, for reading and for
+##   writing (restrictive policies only take rows away); the types, the operator and the function are those of pg_catalog;
+##   the role has no TRUNCATE, REFERENCES or TRIGGER on them, which policies do not govern, and does not own them;
+##   each view runs with the rights of who reads it (security_invoker), and there is no materialized view, foreign table or
+##   function with the rights of its owner (security definer) that is not in `shared`;
+##   no rule on those tables (it runs with the rights of their owner), and no tenant left in the settings of the session;
+##   each foreign key between two such tables has the column on both sides.
+## It trusts PostgreSQL, and it trusts the program to set the tenant only through pgtenant_run: a statement made of text from
+## outside could say `set lume.tenant`, so values go as $1, as everywhere.
+use pgsql
+
+fn tn_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => tn_len(t, n + 1)
+fn tn_first(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h
+fn tn_row(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => h
+fn tn_col(rows) = match rows
+    Nil        => Nil
+    Cons(h, t) => Cons(tn_first(h), tn_col(t))
+
+## --- a transaction of one tenant ------------------------------------------------------------------------------------------
+fn tn_set(d, tenant) =
+    let q = pgsql_query(d, "select pg_catalog.current_setting('lume.tenant', true)", Nil) in
+    let now = tn_first(tn_row(q.rows)) in
+    if q.ok != 1 then
+        q.err
+    else if now != "" and now != tenant then
+        "this transaction belongs to another tenant"
+    else
+        let s = pgsql_query(d, "select pg_catalog.set_config('lume.tenant', $1, true)", [tenant]) in s.err
+fn tn_none(err) = {ok: 0, err: err}
+fn pgtenant_run(db, tenant, body) =
+    if tenant == "" then
+        {ok: 0, out: tn_none("no tenant"), err: "no tenant", code: "22023"}
+    else
+        let t = pgsql_tx(db, fn(d) => let e = tn_set(d, tenant) in if e != "" then {ok: 0, err: e, out: tn_none(e)} else let r = body(d) in {ok: r.ok, err: "", out: r}) in
+        {ok: t.ok, out: t.out.out, err: (if t.ok != 1 and t.out.err != "" then t.out.err else t.err), code: t.code}
+
+## --- what a migration says ----------------------------------------------------------------------------------------------------
+fn tn_type(t) = t == "integer" or t == "bigint" or t == "uuid" or t == "text"
+fn tn_compare(column, type) = pgsql_ident(column) + " = nullif(current_setting('lume.tenant', true), '')::" + type
+fn pgtenant_sql(table, column, type, role) =
+    if not tn_type(type) then
+        ctfail("pgtenant_sql: the type of the column is integer, bigint, uuid or text\n")
+    else
+        let t = pgsql_ident(table) in
+        "alter table " + t + " enable row level security;\nalter table " + t + " force row level security;\n" +
+        "create policy lume_tenant on " + t + " using (" + tn_compare(column, type) + ") with check (" + tn_compare(column, type) + ");\n" +
+        "revoke all on " + t + " from " + pgsql_ident(role) + ";\ngrant select, insert, update, delete on " + t + " to " + pgsql_ident(role) + ";\n"
+
+## --- the check ----------------------------------------------------------------------------------------------------------------------
+## r: what the role can reach and is not shared. $1 the column, $2 the shared names
+fn tn_reach() = "with me as (select oid, rolname, rolsuper, rolbypassrls from pg_roles where pg_has_role(current_user, oid, 'member')), " +
+    "shared as (select unnest(string_to_array(replace($2::text, ' ', ''), ',')) as name), " +
+    "r as (select c.oid, c.relkind, c.relowner, c.relrowsecurity, c.relforcerowsecurity, c.reloptions, n.nspname || '.' || c.relname as name from pg_class c join pg_namespace n on n.oid = c.relnamespace " +
+    "where n.nspname !~ '^pg_' and n.nspname <> 'information_schema' and c.relkind in ('r', 'p', 'f', 'm', 'v') and has_schema_privilege(n.oid, 'usage') " +
+    "and (has_table_privilege(c.oid, 'select, insert, update, delete, truncate, references, trigger') or has_any_column_privilege(c.oid, 'select, insert, update, references')) " +
+    "and not exists (select 1 from shared s where s.name = c.relname or s.name = n.nspname || '.' || c.relname)), " +
+    "a as (select r.oid, r.name, t.attnum, t.attnotnull, format_type(t.atttypid, t.atttypmod) as type, quote_ident(t.attname) as col from r join pg_attribute t on t.attrelid = r.oid and t.attname = $1::text and t.attnum > 0 and not t.attisdropped), " +
+    "want as (select a.oid, '(' || a.col || ' = ' || case when a.type = 'text' then 'NULLIF(current_setting(''lume.tenant''::text, true), ''''::text)' else '(NULLIF(current_setting(''lume.tenant''::text, true), ''''::text))::' || a.type end || ')' as expr from a), " +
+    "p as (select r.name, r.oid, l.polname, l.polcmd, l.polpermissive, pg_get_expr(l.polqual, l.polrelid) as qual, pg_get_expr(l.polwithcheck, l.polrelid) as chk, want.expr from pg_policy l join r on r.oid = l.polrelid left join want on want.oid = r.oid where exists (select 1 from unnest(l.polroles) x(o) where o = 0 or o in (select oid from me))) "
+fn tn_problems() = tn_reach() + "select x from (" +
+    "select 'the role ' || current_user || ' is, or can become, ' || rolname || ', ' || case when rolsuper then 'a superuser' else 'which has BYPASSRLS' end || ': policies do not bind it' as x from me where rolsuper or rolbypassrls union all " +
+    "select name || ' has no column ' || $1::text from r where relkind in ('r', 'p') and oid not in (select oid from a) union all " +
+    "select name || ': the column ' || $1::text || ' may be null' from a where not attnotnull and oid in (select oid from r where relkind in ('r', 'p')) union all " +
+    "select name || ': the column ' || $1::text || ' is ' || type || ' (it must be integer, bigint, uuid or text)' from a where type not in ('integer', 'bigint', 'uuid', 'text') and oid in (select oid from r where relkind in ('r', 'p')) union all " +
+    "select name || ' has no row level security' from r where relkind in ('r', 'p') and not relrowsecurity union all " +
+    "select name || ': the policies do not bind its owner (force row level security)' from r where relkind in ('r', 'p') and relrowsecurity and not relforcerowsecurity union all " +
+    "select name || ' belongs to ' || me.rolname || ', which this role is or can become: it can take the policies away' from r join me on me.oid = r.relowner where relkind in ('r', 'p') union all " +
+    "select name || ': the role has ' || k || ' on it, which no policy governs' from r, unnest(array['TRUNCATE', 'REFERENCES', 'TRIGGER']) k where relkind in ('r', 'p') and has_table_privilege(r.oid, k) and r.relowner not in (select oid from me) union all " +
+    "select name || ': the policy ' || polname || ' lets read ' || coalesce(qual, 'every row') || ', not only the rows of the tenant' from p where polpermissive and polcmd <> 'a' and qual is distinct from expr union all " +
+    "select name || ': the policy ' || polname || ' lets write ' || coalesce(chk, 'every row') || ', not only rows of the tenant' from p where polpermissive and (polcmd = 'a' and chk is distinct from expr or polcmd in ('w', '*') and chk is not null and chk is distinct from expr) union all " +
+    "select name || ' is a view that runs with the rights of its owner (security_invoker = true is missing)' from r where relkind = 'v' and not exists (select 1 from unnest(reloptions) o where lower(o) in ('security_invoker=true', 'security_invoker=on', 'security_invoker=1', 'security_invoker=yes')) union all " +
+    "select name || case when relkind = 'm' then ' is a materialized view' else ' is a foreign table' end || ': it has no policies' from r where relkind in ('m', 'f') union all " +
+    "select f.oid::regprocedure::text || ' runs with the rights of its owner (security definer)' from pg_proc f join pg_namespace n on n.oid = f.pronamespace where f.prosecdef and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' and has_schema_privilege(n.oid, 'usage') and has_function_privilege(f.oid, 'execute') and not exists (select 1 from shared s where s.name = f.proname or s.name = n.nspname || '.' || f.proname) union all " +
+    "select 'lume.tenant has the value ' || current_setting('lume.tenant', true) || ' outside of any transaction (alter role, alter database, or a set of the session)' where coalesce(current_setting('lume.tenant', true), '') <> '' union all " +
+    "select r.name || ': the rule ' || w.rulename || ' runs with the rights of the owner of the table' from pg_rewrite w join r on r.oid = w.ev_class where r.relkind in ('r', 'p') union all " +
+    "select x.name || ': the foreign key ' || k.conname || ' to ' || y.name || ' does not have the column ' || $1::text || ' on both sides: a row could point to one of another tenant' from pg_constraint k join a x on x.oid = k.conrelid join a y on y.oid = k.confrelid where k.contype = 'f' and not exists (select 1 from unnest(k.conkey, k.confkey) u(c, f) where u.c = x.attnum and u.f = y.attnum)" +
+    ") q order by x collate \"C\""
+fn tn_notes() = tn_reach() + "select a.name || ': ' || i.indexrelid::regclass::text || ' is unique without the column ' || $1::text || ': the error of a repeated value tells that some tenant has it' from pg_index i join a on a.oid = i.indrelid where i.indisunique and not (a.attnum = any (i.indkey::int2[])) and a.oid in (select oid from r where relkind in ('r', 'p')) order by 1"
+fn tn_count() = tn_reach() + "select count(*) from r where relkind in ('r', 'p') and oid in (select oid from a)"
+fn tn_bad(err) = {ok: 0, tables: 0, problems: Nil, notes: Nil, err: err}
+fn tn_look(d, column, shared) =
+    let s = pgsql_exec(d, "set local search_path to pg_catalog") in
+    let p = pgsql_query(d, tn_problems(), [column, shared]) in
+    let n = pgsql_query(d, tn_notes(), [column, shared]) in
+    let c = pgsql_query(d, tn_count(), [column, shared]) in
+    let e = (if s.ok != 1 then s.err else if p.ok != 1 then p.err else if n.ok != 1 then n.err else c.err) in
+    if e != "" then
+        {ok: 1, r: tn_bad(e)}
+    else
+        {ok: 1, r: {ok: (if tn_len(p.rows, 0) == 0 then 1 else 0), tables: toint(tn_first(tn_row(c.rows))), problems: tn_col(p.rows), notes: tn_col(n.rows), err: ""}}
+fn pgtenant_check(db, column, shared) =
+    let b = pgsql_exec(db, "begin transaction isolation level repeatable read read only") in
+    if pgsql_status(db) != "transaction" or b.ok != 1 then
+        tn_bad(if b.ok == 1 then "the connection is " + pgsql_status(db) else b.err)
+    else
+        let r = tn_look(db, column, shared) in
+        let z = pgsql_exec(db, "rollback") in
+        r.r

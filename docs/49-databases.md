@@ -109,3 +109,38 @@ They work together when the program must go on without the network: what happens
 PostgreSQL when it answers. `examples/data/offline_orders.lume` does that. Three rules make it safe: the key is made on the
 computer, the insert says `on conflict (id) do nothing`, and a row leaves the file only after the server has committed it.
 Do not put the file on a network folder: the lock and the flush are only certain on a disk of the computer.
+
+## Many customers in one database: `use std/pgtenant`
+
+Each table has a column with the customer (tenant) of the row, and the server compares it with the tenant of the transaction.
+A `where` that somebody forgot shows nothing of another customer.
+
+```sql
+-- up                                  what pgtenant_sql("invoice", "tenant_id", "uuid", "shop_app") writes, after the table itself
+create table invoice (tenant_id uuid not null, id bigint not null, total numeric(12, 2), primary key (tenant_id, id));
+alter table "invoice" enable row level security;
+alter table "invoice" force row level security;
+create policy lume_tenant on "invoice" using ("tenant_id" = nullif(current_setting('lume.tenant', true), '')::uuid)
+    with check ("tenant_id" = nullif(current_setting('lume.tenant', true), '')::uuid);
+revoke all on "invoice" from "shop_app";
+grant select, insert, update, delete on "invoice" to "shop_app";
+```
+
+```lume
+let r = pgtenant_run(db, tenant, fn(d) =>
+    let q = pgsql_query(d, "select id, total from invoice", Nil) in {ok: q.ok, rows: q.rows})
+```
+
+Two roles: one owns the tables and runs `lume db up`; the program uses another one, which owns nothing. Then, with
+DATABASE_URL naming the role of the program:
+
+```
+lume db tenants --shared=country,plan
+```
+
+It ends with status 0 only when nothing the role can reach goes around the policies. The header of
+`compiler/stage1/pgtenant.src` lists each condition; what it takes for granted is PostgreSQL itself, and that the program sets
+the tenant only with `pgtenant_run`. Run it in the tests of the program after the migrations. `note:` lines tell of unique
+values without the tenant in them: they show no row, but the error of a repeated value says that some customer has it.
+
+The tenant comes from the session of the user, checked by the program, never from a field of the request.

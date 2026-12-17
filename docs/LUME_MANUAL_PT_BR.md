@@ -1290,6 +1290,9 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          esquema e desfaz tudo: status 1 quando `down` nao o traz de volta.
   lume db queries [<arquivo|pasta>]...   Da ao servidor cada comando escrito nos fontes para entender e mostra
                                          ARQUIVO:LINHA:COL dos errados, antes de o programa rodar.
+  lume db tenants [--column=tenant_id] [--shared=a,b]  Procura todo caminho pelo qual o papel de DATABASE_URL poderia
+                                         chegar a linhas de outro inquilino (tabelas, politicas, visoes, funcoes,
+                                         chaves, direitos): status 1 quando ha um.
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
   lume manual ai [<modulo>]              A folha para um modelo: todo builtin (chamada, o que responde) e uma linha
@@ -1735,7 +1738,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume explain <name>    [stable]
   lume fix [--imports] [--check] [file|dir]...    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
-  lume db [--dir <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]...    [experimental]
+  lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]

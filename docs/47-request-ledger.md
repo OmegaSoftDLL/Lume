@@ -237,7 +237,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 140 | Queries checked against the schema | done for PostgreSQL: `lume db queries` (`pgschema_queries`, docs/49): the server itself understands each statement written in the sources, with the migrations not applied yet; a text put together while the program runs is listed as not checked |
 | 141 | `lume db migrate` with a way back | done for PostgreSQL: `lume db new`, `up`, `down`, `status`, `check` (`std/pgschema`, docs/49); `check` applies, undoes and applies each file again and compares the schema; `pgschema_ok.src`, `scripts/db_selftest.src` |
 | 142 | `persist table` documented with an example, and how it lives beside PostgreSQL | done: `use std/persist` (the snapshots of `table.src` wrote the whole table at every commit), docs/49, `examples/data/offline_orders.lume`; `persist_ok.src` cuts a record at every byte, damages every byte, kills the writer 25 times, and runs four writers together, on the three systems |
-| 143 | Tenant isolation proved | open |
+| 143 | Tenant isolation proved | done for PostgreSQL: `use std/pgtenant`, `lume db tenants` (docs/49): row level security whose every condition is checked in the catalog; `pgtenant_ok.src` attacks a database that passes, and opens 17 ways around it one by one, each told: 15 are used to leak or to lift a protection, 2 only told (a role it could become, a missing FORCE); a tenant left in the session is told too |
 
 ## R. Integrations (request 83 section 3)
 

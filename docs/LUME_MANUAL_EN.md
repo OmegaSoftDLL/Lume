@@ -1311,6 +1311,9 @@ named by LUME_TEST_BROWSERS.
                                          and undoes everything: status 1 when `down` does not bring it back.
   lume db queries [<file|dir>]...        Gives the server each statement written in the sources to understand, and
                                          shows FILE:LINE:COL of the wrong ones, before the program runs.
+  lume db tenants [--column=tenant_id] [--shared=a,b]  Looks for every way the role of DATABASE_URL could reach rows
+                                         of another tenant (tables, policies, views, functions, keys, rights):
+                                         status 1 when there is one.
   lume exports <source.src>              The functions another module can call in that file (not `priv`, not a
                                          test): the signature as written and the `##` comment above each one.
   lume manual ai [<module>]              The sheet for a model: every builtin (call, what it answers) and one line
@@ -1768,7 +1771,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume explain <name>    [stable]
   lume fix [--imports] [--check] [file|dir]...    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
-  lume db [--dir <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]...    [experimental]
+  lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]
