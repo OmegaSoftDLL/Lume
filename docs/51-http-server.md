@@ -63,13 +63,51 @@ The middlewares of these routes run before the body is read: a client that may n
 
 | | | default |
 |---|---|---|
-| `workers` | processes; 0 is one for each processor | 0 |
+| `workers` | processes; 0 is one for each processor the program may use (`cpu_limit()`: the limit of the container counts) | 0 |
 | `body`, `head` | the longest body kept in memory, the longest head | 1 MiB, 32 KiB |
 | `wait` | ms for a request to arrive or an answer to be taken; a body must also come at 1 KB a second | 20000 |
 | `idle`, `conns` | ms a connection may stay silent; connections of each process | 60000, 10000 |
-| `drain` | ms the open requests have when the first process ends | 10000 |
+| `drain` | ms the open requests have when the server is asked to stop | 10000 |
 | `gzip`, `log` | compress the answers; a line for each request on the standard output | 1, 1 |
 | `setup`, `ready` | `fn(k) => value` once in each process (a connection to the database: `q.env`); `fn(port) => 0` when it listens | |
+
+## Stopping
+
+SIGTERM (what Docker, Kubernetes and systemd send) and Ctrl-C ask the server to stop: it takes no new connection, gives the open
+requests their answers within `drain`, ends its processes, and `httpd_run` returns `"stopped"`; the program then ends with status 0. On
+Windows the same happens with Ctrl-C, when the window closes and when the machine shuts down. Kubernetes waits 30 s and Docker 10 s
+before they kill: keep `drain` below that.
+
+Another program that stays running does it with `os_stop_catch()` once and `os_stop_asked()` in its loop (0, 2 or 15).
+
+## In a container
+
+```
+lume package docker app.src -o app.tar --name shop:1.0 --expose 8080 --env PORT=8080
+docker load -i app.tar
+docker run -p 8080:8080 shop:1.0
+```
+
+The image is made in Lume, on Linux, Windows or macOS, without Docker. It holds the program (compiled for Linux, x86-64), the trusted
+certificates, `/tmp` and a user that is not root: no shell, no package, nothing else. The server above is about 220 KB. The listening
+address must be `0.0.0.0`, not `127.0.0.1`.
+
+| option | |
+|---|---|
+| `--name` | name and tag; by default the name of the file, `latest` |
+| `--expose`, `--env NAME=value` | a port, a variable; given again for more |
+| `--add FROM:TO` | a file or a folder of this machine, and its place in the image: `--add migrations:/migrations` |
+| `--user` | `65532:65532` by default; a port below 1024 may need `0:0` |
+| `--certs FILE`, `--certs none` | another PEM file, or none; by default the roots of the machine that makes the image |
+
+Keys and passwords do not belong in `--env`: whoever has the image reads them. Give them when it starts (`docker run -e`).
+
+- The same files give the same bytes, on the three systems, when the certificates are the same (`--certs FILE`).
+- A program that uses a library of the system (a `## @link` line) is refused: the image has none.
+- `podman load` and `skopeo copy oci-archive:app.tar docker://...` read the same file: it is an OCI image layout and the form of
+  `docker save` in one.
+- Checked by `scripts/docker_selftest.src`: the `tar` of the system reads it, and on Linux the program runs with the layer as its whole
+  file system, as process 1 of a process space and as that user. Loading it into Docker itself was not run: no test machine has one.
 
 ## What happens when something goes wrong
 
@@ -84,6 +122,5 @@ The middlewares of these routes run before the body is read: a client that may n
 
 - TLS, HTTP/2 and HTTP/3: put a proxy that has the certificate in front (Caddy, nginx, a load balancer).
 - A handler that waits (a slow query, a call to another service) holds the other requests of its own process. Use more `workers`.
-- SIGTERM ends the first process at once; the workers then finish what is open within `drain`.
 - WebSocket and answers sent in pieces are not there.
 - Its speed against other servers was not measured yet.

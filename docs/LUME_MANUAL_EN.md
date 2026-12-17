@@ -447,6 +447,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `net_interfaces()` -> a list of records (name, index, mac, up, addresses: ip, prefix, family; no loopback;
             index is the kernel interface index route_add / route6_add take)
             `cpu_cores()` -> `{logical, performance, efficiency}` (hybrid CPUs: P / E cores; all alike: efficiency 0)
+            `cpu_limit()` -> the processors this program may use (the limit of its container, pod or systemd unit)
             `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (seconds since boot),
             `cpu_times()` -> `{user, system, idle, total}` ms since boot over all CPUs (sample twice for a ratio),
             `process_names()` -> a list of `{pid, name}`; `fs_size(path)` -> bytes (0 if missing),
@@ -610,6 +611,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                        `str_lines` / `str_line(s, n)` (only "\n" breaks a line, as sed and awk count),
                        `str_line_with`, `str_hex_tokens(s)` (hex words, 0x dropped, `00 10` / `00:10` joined),
                        `str_hex_after(line, "quic key:")` for test vectors read from RFC text;
+                       `str_replace(s, old, new)`, `str_split(s, sep)`,
                        `str_join(xs, sep)` and the text builder `strb_new()`, `strb_add(b, s)` (answers the
                        builder), `strb_len(b)`, `strb_text(b)`: `acc + piece` in a loop copies the whole text
                        at every step, the builder costs the length of the text
@@ -1137,6 +1139,13 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   `"verified-core-subset"`).
 - `lume mir <target> <source.src>`                  Inspect target-independent SSA `LumeMIR`.
 - `lume package apk|ipa|iso|uefi <src> -o <out>`    Build store/bootable images in one command.
+- `lume package docker <src> -o <image.tar>`        A container image with the program, compiled for Linux on any system; no
+                                                    Docker is needed to make it. `docker load -i image.tar`, `podman load` and
+                                                    `skopeo copy oci-archive:image.tar ...` read it. `--name shop:1.0`,
+                                                    `--expose 8080`, `--env NAME=value` and `--add FROM:TO` (a file or a folder,
+                                                    given again for more), `--user 65532:65532` (the default: not root),
+                                                    `--certs FILE|none` (the trusted roots; by default those of this machine).
+                                                    The same files give the same bytes. See docs/51.
 - `lume neural-kernel [--json] <source.src>`        Synthesize PTX + SPIR-V + Verilog + VHDL
                                                     with 3-way hardware equivalence proof.
 
@@ -1809,7 +1818,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [experimental]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [experimental]
   lume pack|unpack [-o <value>] <in>    [experimental]
-  lume package <apk|ipa|iso|uefi> [-o <value>] <source.src>    [experimental]
+  lume package <apk|ipa|iso|uefi|docker> [-o <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] <source.src>    [experimental]
   lume mir <target> <source.src>    [experimental]
   lume genesis <app-name> [domain]    [research]
   lume neural-kernel [--json] <source.src>    [research]

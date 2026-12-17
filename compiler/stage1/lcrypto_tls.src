@@ -1159,11 +1159,10 @@ fn lct_tls13_secrets(st) = let s = st.sec in if lct_tls13_connected(st) == 1 the
 fn lct_tls13_holds_nothing(st) = let s = st.sec in let c = st.cfg in let r = st.rd in let w = st.wr in if lct_isnil(s.hs) == 1 and lct_isnil(s.c_hs) == 1 and lct_isnil(s.s_hs) == 1 and lct_isnil(s.c_ap) == 1 and lct_isnil(s.s_ap) == 1 and lct_isnil(s.exp_master) == 1 and lct_isnil(c.x_priv) == 1 and lct_isnil(c.seed) == 1 and lct_isnil(r.key) == 1 and lct_isnil(r.iv) == 1 and lct_isnil(w.key) == 1 and lct_isnil(w.iv) == 1 and r.live == 0 and w.live == 0 and lct_isnil(st.tr) == 1 and lct_isnil(st.hbuf) == 1 then 1 else 0
 
 ## --- OS entropy and its health check ----------------------------------------------------------------------------------
-## `lct_os_random(n)` -> {ok, bytes}: exactly n bytes of the kernel CSPRNG, read from /dev/urandom. The runtime has no
-## bounded multi-byte read (`fs_read_file` on a device that never ends would never return), so each byte is one
-## `fs_read_byte` = open + lseek + read(1) + close: four system calls per byte, about 2 microseconds. No process is
-## spawned. A failed or short read gives ok == 0 and no bytes. (/dev/urandom does not block before the kernel pool is
-## initialised; that early-boot window is the operating system's to close, it cannot be seen from here.)
+## `lct_os_random(n)` -> {ok, bytes}: exactly n bytes of the kernel CSPRNG. On Linux by getrandom, which needs no file (a
+## container made from nothing may have no /dev, a busy server no descriptor left) and waits until the kernel pool is
+## initialised; elsewhere, or on a kernel without it, read from /dev/urandom (the Windows layer answers that name from
+## BCryptGenRandom). No process is spawned. A failed or short read gives ok == 0 and no bytes.
 ##
 ## `lct_entropy_check(bytes, n)` is a pure function of the bytes: 0 = no defect seen, else the first defect:
 ##   1 the length is not n (short read)             2 every byte is zero          3 every byte has the same value
@@ -1182,8 +1181,27 @@ fn lct_tls13_holds_nothing(st) = let s = st.sec in let c = st.cfg in let r = st.
 ## `lct_random_bytes_checked(n)` -> {ok, err, bytes} reads two blocks of max(n, 512) bytes, so that every check above
 ## (the 512-byte window included) runs on every draw, applies `lct_entropy_check2` and returns the first n bytes of the
 ## second block, or nothing (fail closed). A healthy source is refused about once per 10^9 draws (9.3e-10); retry then.
-fn lct_os_read_acc(n, acc) = if n <= 0 then {ok: 1, bytes: acc} else let b = fs_read_byte("/dev/urandom", 0) in if b < 0 or b > 255 then {ok: 0, bytes: Nil} else lct_os_read_acc(n - 1, Cons(b, acc))
-fn lct_os_random(n) = if n < 0 or n > 1048576 then {ok: 0, bytes: Nil} else lct_os_read_acc(n, Nil)
+fn lct_os_random(n) =
+    if n < 0 or n > 1048576 then
+        {ok: 0, bytes: Nil}
+    else if n == 0 then
+        {ok: 1, bytes: Nil}
+    else
+        let b = buf_new(n) in
+        if lct_os_call(b, 0, n) or lct_os_device(b, n) then {ok: 1, bytes: lct_os_take(b, n - 1, Nil)} else {ok: 0, bytes: Nil}
+## the bytes as a list; the buffer keeps none
+fn lct_os_take(b, i, acc) = if i < 0 then acc else let v = buf_get(b, i) in let z = buf_set(b, i, 0) in lct_os_take(b, i - 1, Cons(v, acc))
+fn lct_os_call(b, i, n) = if i >= n then true else let r = sys_call(318, buf_addr(b) + i, n - i, 0, 0, 0) in r > 0 and lct_os_call(b, i + r, n)
+fn lct_os_device(b, n) =
+    let p = buf_from_str("/dev/urandom" + chr(0)) in
+    let fd = sys_call(2, buf_addr(p), 524288, 0, 0, 0) in
+    if fd < 0 then
+        false
+    else
+        let r = lct_os_rest(fd, b, 0, n) in
+        let z = sys_call(3, fd, 0, 0, 0, 0) in
+        r
+fn lct_os_rest(fd, b, i, n) = if i >= n then true else let r = sys_call(0, fd, buf_addr(b) + i, n - i, 0, 0) in r > 0 and lct_os_rest(fd, b, i + r, n)
 ## 1 when a == b, for non-negative ints, without a branch
 fn lct_eqbit(a, b) = lct_k_eqbit(a, b)
 ## max(a, b) without a branch, for counts below 2^32
@@ -2183,3 +2201,4 @@ fn lct_ed_bmul(scalar) = lcs_s2l(crypto_ed25519_base(lcs_l2s32(scalar)))
 fn lcs_ed25519_public(seed) = if count(seed) != 32 then "" else lcs_l2s(lct_ed25519_public_key(lcs_s2l(seed)))
 fn lcs_ed25519_sign(seed, msg) = if count(seed) != 32 then "" else lcs_l2s(lct_ed25519_sign(lcs_s2l(seed), lcs_s2l(msg)))
 fn lcs_ed25519_verify(pk, msg, sig) = if count(pk) != 32 or count(sig) != 64 then 0 else lct_ed25519_verify(lcs_s2l(pk), lcs_s2l(msg), lcs_s2l(sig))
+fn test_lct_os_random_both_ways() = let a = buf_new(600) in let b = buf_new(600) in let d = lct_os_device(b, 600) in let c = (lct_os_call(a, 0, 600) or os_platform() != "linux") in d and c and lct_entropy_check(lct_os_take(b, 599, Nil), 600) == 0 and buf_get(b, 0) == 0 and (lct_os_random(0)).ok == 1 and (lct_os_random(0 - 1)).ok == 0

@@ -29,6 +29,16 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- `lume package docker` AND THE GRACEFUL STOP (request 155, 2026-12-17): `ocimage.src` (`oci_*`) writes an image as OCI layout + docker-save
+  in one tar; driver `ldk_*` (lumec `--linux`, lasm `--elf`: on macOS both default to the Mac form). `os_stop_catch` / `os_stop_asked`
+  (rt_fs.src, raw handler `__rt_on_stop`); on Windows the layer turns Ctrl-C / Ctrl-Break / close / shutdown into 2 / 15, and
+  `wait4(-1)` waits for any child. Tests: `scripts/docker_selftest.src`, `scripts/stop_selftest.src`. No machine has Docker: `docker load`
+  itself was never run.
+- NO FOLDER OF THE BUILD MACHINE IN A PROGRAM: the stack-trace table held the whole path of every library module (so the same source gave
+  other bytes on another machine). `lst_short` (05_codegen): `std/NAME.src`, or the path from the folder of the entry; the debugger
+  (LUME_DEBUG) keeps the paths. A Linux program is now the same bytes whether Linux, Windows or macOS compiles it.
+- RANDOM BYTES: `lct_os_random` asks getrandom on Linux (no /dev needed, no descriptor), /dev/urandom elsewhere.
+
 - A FRESH CLONE LACKED TOOLS (2026-12-17): the `lume` script builds the tools from a list of its own, and lwasm, lstack, lsmt, ltv_rt, lx509,
   lquery, lneural_cartridge and lproof_cache were not in it: `--target wasm32-web-dom` worked only where somebody had built lwasm by
   hand. A tool the driver calls goes into that list. `mem/_w29.sh` builds a clean copy as a user does and tries it.

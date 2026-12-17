@@ -430,6 +430,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   index, MAC, up, enderecos com prefixo; sem loopback; index e o indice de interface do kernel que
                   o route_add / route6_add recebem), `cpu_cores()` -> `{logical,
                   performance, efficiency}` (CPUs hibridos: nucleos P / E; todos iguais: efficiency 0),
+                  `cpu_limit()` -> os processadores que este programa pode usar (o limite do container, pod ou unidade systemd),
                   `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (segundos desde o
                   boot), `cpu_times()` -> `{user, system, idle, total}` em ms desde o boot somando todas as CPUs
                   (amostre duas vezes para uma taxa), `process_names()` -> lista de `{pid, name}`;
@@ -579,6 +580,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                        `str_trim`, `str_lines` / `str_line(s, n)` (so "\n" quebra linha, como sed e awk),
                        `str_line_with`, `str_hex_tokens(s)` (palavras hex, sem 0x, `00 10` / `00:10` unidos),
                        `str_hex_after(linha, "quic key:")` para vetores de teste lidos do texto de RFCs;
+                       `str_replace(s, old, new)`, `str_split(s, sep)`,
                        `str_join(xs, sep)` e o construtor de texto `strb_new()`, `strb_add(b, s)` (devolve o
                        construtor), `strb_len(b)`, `strb_text(b)`: `acc + pedaco` num laco copia o texto todo
                        a cada passo, o construtor custa o tamanho do texto
@@ -1113,6 +1115,13 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   `"verified-core-subset"`).
 - `lume mir <alvo> <arq.src>`                     Inspeciona a IR SSA universal `LumeMIR`.
 - `lume package apk|ipa|iso|uefi <src> -o <out>`  Gera pacotes prontos para Android/iOS/BIOS/UEFI.
+- `lume package docker <src> -o <image.tar>`      Uma imagem de container com o programa, compilado para Linux em qualquer
+                                                  sistema; nao e preciso ter Docker para gera-la. `docker load -i image.tar`,
+                                                  `podman load` e `skopeo copy oci-archive:image.tar ...` leem. `--name shop:1.0`,
+                                                  `--expose 8080`, `--env NAME=value` e `--add FROM:TO` (arquivo ou pasta,
+                                                  repetida para mais), `--user 65532:65532` (o padrao: nao e root),
+                                                  `--certs FILE|none` (os certificados raiz; por padrao os desta maquina).
+                                                  Os mesmos arquivos dao os mesmos bytes. Veja docs/51.
 - `lume neural-kernel [--json] <arq.src>`         Sintetiza PTX + SPIR-V + Verilog + VHDL com
                                                   prova de equivalencia de hardware em 3 vias.
 
@@ -1776,7 +1785,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [experimental]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [experimental]
   lume pack|unpack [-o <value>] <in>    [experimental]
-  lume package <apk|ipa|iso|uefi> [-o <value>] <source.src>    [experimental]
+  lume package <apk|ipa|iso|uefi|docker> [-o <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] <source.src>    [experimental]
   lume mir <target> <source.src>    [experimental]
   lume genesis <app-name> [domain]    [research]
   lume neural-kernel [--json] <source.src>    [research]

@@ -8,8 +8,9 @@
 ##   ], [fn(q, next) => if httpd_header(q, "authorization") == key then next(q) else httpd_text(401, "who are you?\n")])
 ##   print httpd_run(httpd_options("0.0.0.0", 8080), app)
 ##
-##   httpd_run(options, app) -> text    does not come back while the server runs; the text says why it could not start
-##   httpd_options(ip, port)            change with {o with ..}: workers (processes; 0: one for each processor), body (the longest body
+##   httpd_run(options, app) -> text    comes back when the server was asked to stop (SIGTERM, Ctrl-C) and the open requests have their
+##                                      answers ("stopped"), or at once with the reason why it could not start
+##   httpd_options(ip, port)            change with {o with ..}: workers (processes; 0: one for each processor this program may use), body (the longest body
 ##                                      kept in memory, 1 MiB), head (32 KiB), wait (ms for a request to arrive or an answer to be
 ##                                      taken, 20000; a body must also come at 1 KB a second), idle (ms a connection may stay silent,
 ##                                      60000), conns (connections of each process, 10000), drain (ms the open requests have when the server
@@ -41,6 +42,7 @@ use json
 use deflate
 use datetime
 use lcrypto_tls
+use sysinfo
 
 ## --- small things -----------------------------------------------------------------------------------------------------------
 fn hd_rev(xs, acc) = match xs
@@ -718,7 +720,9 @@ fn hd_serve(o, app, l, pipe, k) =
     hd_loop({o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, n: 0, now: hd_ms(), sweep: 0, sec: sec, date: hd_date(sec), env: env, paused: false, stop: false, end: 0, again: 0 - 1})
 
 ## --- the processes -----------------------------------------------------------------------------------------------------------------
-## the first process listens, starts the others and starts again the ones that die; each of them ends when the first is no more
+## the first process listens, starts the others and starts again the ones that die; each of them ends when the first is no more. Asked to
+## stop (os_stop_catch), the first closes its pipe, which tells the others, and stays until they are gone: in a container, where it is
+## process 1, its end is the end of all.
 fn hd_fork(o, app, l, p, k) = let pid = os_fork() in if pid == 0 then (let z = net_close(p % 10000) in let e = hd_serve(o, app, l, p / 10000, k) in os_exit(0)) else pid
 fn hd_spawn(o, app, l, p, k, acc) = if k < 0 then acc else hd_spawn(o, app, l, p, k - 1, Cons({pid: hd_fork(o, app, l, p, k), k: k, t: hd_ms()}, acc))
 fn hd_swap(ws, pid, w) = match ws
@@ -727,15 +731,39 @@ fn hd_swap(ws, pid, w) = match ws
 fn hd_which(ws, pid) = match ws
     Nil        => Nil
     Cons(h, t) => if h.pid == pid then [h] else hd_which(t, pid)
+fn hd_ended() = let b = buf_new(8) in sys_call(61, 0 - 1, buf_addr(b), 1, 0, 0)
 fn hd_watch(o, app, l, p, ws) =
-    let pid = os_waitpid(0 - 1) in
+    let pid = hd_ended() in
     let w = hd_which(ws, pid) in
-    if w != Nil then
+    if os_stop_asked() != 0 then
+        let z = net_close(l) + net_close(p % 10000) in
+        hd_endall(if w == Nil then ws else hd_drop(ws, pid), hd_ms() + o.drain + 2000)
+    else if pid == 0 then
+        let s = os_sleep_ms(100) in
+        hd_watch(o, app, l, p, ws)
+    else if w != Nil then
         hd_watch(o, app, l, p, hd_swap(ws, pid, hd_reborn(o, app, l, p, w[0])))
     else if pid < 0 then
         "the processes of the server are gone (error " + str(0 - pid) + ")"
     else
         hd_watch(o, app, l, p, ws)
+fn hd_drop(ws, pid) = match ws
+    Nil        => Nil
+    Cons(h, t) => if h.pid == pid then t else Cons(h, hd_drop(t, pid))
+fn hd_endall(ws, end) =
+    let pid = (if ws == Nil then 0 else hd_ended()) in
+    if ws == Nil or pid < 0 then
+        "stopped"
+    else if pid > 0 then
+        hd_endall(hd_drop(ws, pid), end)
+    else if hd_ms() > end then
+        (let k = hd_kill(ws) in "stopped; " + str(count(ws)) + " of its processes did not end in time")
+    else
+        let s = os_sleep_ms(20) in
+        hd_endall(ws, end)
+fn hd_kill(ws) = match ws
+    Nil        => 0
+    Cons(h, t) => let k = os_kill(h.pid, 9) + os_waitpid(h.pid) in hd_kill(t)
 fn hd_reborn(o, app, l, p, w) =
     let a = os_fd_write(2, "httpd: process " + str(w.pid) + " ended, another takes its place\n") in
     let b = (if hd_ms() - w.t < 1000 then os_sleep_ms(1000) else 0) in
@@ -749,7 +777,8 @@ fn httpd_run(o, app) =
         let f = o.ready in
         let y = f(net_local_port(l)) in
         let p = os_pipe_new() in
-        hd_watch(o, app, l, p, hd_spawn(o, app, l, p, (if o.workers > 0 then o.workers else os_cpu_count()) - 1, Nil))
+        let c = os_stop_catch() in
+        hd_watch(o, app, l, p, hd_spawn(o, app, l, p, (if o.workers > 0 then o.workers else cpu_limit()) - 1, Nil))
 
 ## --- tests of the reading (the server itself: httpd_ok.src) -----------------------------------------------------------------------
 fn hd_t(s) = let h = hd_head(s) in h.status

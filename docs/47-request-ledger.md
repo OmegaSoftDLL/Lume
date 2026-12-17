@@ -259,7 +259,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 152 | Typed HTML templates with escaping by construction | open |
 | 153 | Shared cache and session, NATS / Kafka / RabbitMQ, distributed lock | open |
 | 154 | Prometheus, OpenTelemetry, JSON logs that redact secrets, `/health`, `/ready` | open |
-| 155 | `lume package docker`, graceful stop on SIGTERM | open |
+| 155 | `lume package docker`, graceful stop on SIGTERM | part, 2026-12-17: the stop is done on Linux, Windows and macOS (`os_stop_catch`, `scripts/stop_selftest.src`); the image is made on the three with the same bytes, read by the system's `tar` and run on Linux as process 1 of a chroot (`scripts/docker_selftest.src`, [docs/51](51-http-server.md)). Left: `docker load` in a real Docker, which no machine here has |
 | 156 | Typed configuration, Vault / KMS | open |
 | 157 | Requests per second at least those of Go net/http | open |
 
