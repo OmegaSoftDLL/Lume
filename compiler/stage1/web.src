@@ -1,0 +1,530 @@
+## web.src -- applications that run in a web page (`use std/web`), written in Lume: a program is a state, a function that
+## changes it and a function that shows it. Build with `lume build app.src --target wasm32-web-dom -o site/`.
+##
+##   fn update(n, msg) = match msg
+##       Inc => n + 1
+##       _   => n
+##   fn view(n) = h_button([h_click(Inc)], [h_text("Clicks: " + str(n))])
+##   web_app("#app", 0, update, view)
+##
+## THE APPLICATION
+##   web_app(selector, init, update, view)   starts in the element the selector finds. update(state, msg) answers the next
+##                                     state, or web_do(state, commands); init may be web_do(..) too. view(state)
+##                                     answers a node; only what changed since the last one is written to the page.
+##                                     An element with data-lume="ssr" (see web_page) is taken over as it is.
+##   web_do(state, commands)           a state and things to do: the commands below, in order
+## NODES       h_el(tag, attrs, kids), h_text(s), h_none() and one function per common tag: h_div, h_span, h_p, h_h1, h_h2,
+##             h_h3, h_button, h_input, h_label, h_form, h_ul, h_li, h_a, h_img, h_main, h_nav, h_section, h_header,
+##             h_table, h_canvas, h_video; h_map(f, node): the messages of a part of the page go through f
+## ATTRIBUTES  h_attr(name, text), h_flag(name, on), h_prop(name, js), h_class(s), h_id(s), h_style(s), h_value(s),
+##             h_checked(on), h_key(k) (which item of a list this is), h_ref(name) (the element gets a name: JsName(name))
+## EVENTS      h_click(msg), h_submit(msg) (the page is not left), h_input_to(fn(text) => msg), h_change_to(fn(text) => msg),
+##             h_check_to(fn(on) => msg), h_key_to(fn(key) => msg), h_on(event, msg), h_on_with(event, options, paths, fn(values) => msg):
+##             paths name what is read from the event ("target.value", "clientX"), options is a sum of web_prevent(),
+##             web_stop(), web_once(), web_passive()
+## COMMANDS    web_send(msg), web_after(ms, msg), web_every(name, ms, msg), web_frame(fn(ms) => msg), web_stop_named(name),
+##             web_fetch(method, url, headers, body, fn(r) => msg) with r = {ok, status, body, err}, web_get(url, f),
+##             web_post_json(url, text, f), web_fetch_bytes(url, f),
+##             web_socket(name, url, fn(ev) => msg) with ev = {kind, data}, web_socket_send(name, js), web_close(name),
+##             web_events(name, url, f) (server-sent events), web_listen(name, target, event, paths, f),
+##             web_go(path), web_on_route(fn(path) => msg), web_store(key, text), web_stored(key, fn(text) => msg),
+##             web_copy(text), web_paste(f), web_notify(title, text), web_worker(url, f) (service worker), web_title(text),
+##             web_focus(name), web_run(requests), web_ask(target, name, args, paths, fn(r) => msg) for any other
+##             function of the browser that answers a promise, r = {ok, vals, err}
+## THE BROWSER js_get(target, path), js_set(target, name, v), js_call(target, name, args), js_new(name, args), js_free(v),
+##             js_named(name, v): at once, for code that draws or needs an answer. Values: JsUndef, JsNull, JsBool(0/1),
+##             JsInt(n), JsNum(text), JsStr(s), JsBytes(buf), JsList(xs), JsObj(list of {{key, val}}), JsName(name),
+##             JsGlobal(path) and JsRef(n), an object of the browser: js_window(), js_document() or an answer
+##             (give it back with js_free). js_text(v), js_int(v), js_bool(v) read them.
+## ON A SERVER web_html(node) is the text of a node, web_page(title, head, node) a whole page that web_app takes over.
+## STYLE       web_styled(css, node): the rules of css apply to this node and what is inside it, and to nothing else
+
+use text
+
+## --- values of the browser ------------------------------------------------------------------------------------------------
+fn js_window() = JsRef(0)
+fn js_document() = JsRef(1)
+fn js_field(k, v) = {key: k, val: v}
+fn wb_s(s) = "s" + str(count(s)) + ":" + s
+fn wb_cat(xs) = str_join(xs, "")
+fn wb_vals(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(wb_enc(h), wb_vals(t))
+fn wb_list(xs) = "a" + str(count(xs)) + ";" + wb_cat(wb_vals(xs))
+fn wb_fields(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(wb_s(h.key) + wb_enc(h.val), wb_fields(t))
+fn wb_strs(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(wb_s(h), wb_strs(t))
+fn wb_paths(xs) = "a" + str(count(xs)) + ";" + wb_cat(wb_strs(xs))
+fn wb_enc(v) = match v
+    JsUndef          => "u"
+    JsNull           => "n"
+    JsBool(b)        => if b == 1 or b == true then "t" else "f"
+    JsInt(n)         => "i" + str(n) + ";"
+    JsNum(s)         => "d" + s + ";"
+    JsStr(s)         => wb_s(s)
+    JsBytes(b)       => "b" + str(buf_len(b)) + ":" + buf_to_str(b, 0, buf_len(b))
+    JsRef(n)         => "h" + str(n) + ";"
+    JsName(s)        => "k" + str(count(s)) + ":" + s
+    JsGlobal(s)      => "g" + str(count(s)) + ":" + s
+    JsList(xs)       => wb_list(xs)
+    JsObj(xs)        => "o" + str(count(xs)) + ";" + wb_cat(wb_fields(xs))
+    JsFn(id, how, p) => "c" + str(id) + ";" + str(how) + ";" + wb_paths(p)
+    _                => ctfail("web: this is not a value for the browser (use JsStr, JsInt, JsList ...): " + str(v) + "\n")
+
+## reading: wb_dec(s, i) -> {v, i}, i the place after the value
+fn wb_to(s, i, c) = if ord_at(s, i) == c then i else wb_to(s, i + 1, c)
+fn wb_dec(s, i) = wb_dec2(s, i + 1, ord_at(s, i))
+fn wb_dec2(s, i, c) = if c == 117 then {v: JsUndef, i: i} else if c == 110 then {v: JsNull, i: i} else if c == 116 then {v: JsBool(1), i: i} else if c == 102 then {v: JsBool(0), i: i} else if c == 105 or c == 100 or c == 104 or c == 97 or c == 111 then wb_dec3(s, i, c, wb_to(s, i, 59)) else wb_dec4(s, c, wb_to(s, i, 58), i)
+fn wb_dec3(s, i, c, e) = let t = slice(s, i, e) in if c == 105 then {v: JsInt(toint(t)), i: e + 1} else if c == 100 then {v: JsNum(t), i: e + 1} else if c == 104 then {v: JsRef(toint(t)), i: e + 1} else if c == 97 then wb_dlist(s, e + 1, toint(t), Nil) else wb_dobj(s, e + 1, toint(t), Nil)
+fn wb_dec4(s, c, e, i) = let n = toint(slice(s, i, e)) in let t = slice(s, e + 1, e + 1 + n) in {v: (if c == 98 then JsBytes(buf_from_str(t)) else JsStr(t)), i: e + 1 + n}
+fn wb_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => wb_rev(t, Cons(h, acc))
+fn wb_dlist(s, i, n, acc) = if n == 0 then {v: JsList(wb_rev(acc, Nil)), i: i} else let r = wb_dec(s, i) in wb_dlist(s, r.i, n - 1, Cons(r.v, acc))
+fn wb_dobj(s, i, n, acc) = if n == 0 then {v: JsObj(wb_rev(acc, Nil)), i: i} else let k = wb_dec(s, i) in let r = wb_dec(s, k.i) in wb_dobj(s, r.i, n - 1, Cons({key: js_text(k.v), val: r.v}, acc))
+fn js_text(v) = match v
+    JsStr(s)   => s
+    JsInt(n)   => str(n)
+    JsNum(s)   => s
+    JsBool(b)  => if b == 1 then "true" else "false"
+    JsBytes(b) => buf_to_str(b, 0, buf_len(b))
+    _          => ""
+fn wb_digits(s, i, n) = if i >= n then i else if ord_at(s, i) < 48 or ord_at(s, i) > 57 then i else wb_digits(s, i + 1, n)
+fn wb_whole(s) = let a = (if at(s, 0) == "-" then 1 else 0) in let e = wb_digits(s, a, count(s)) in if e == a or e - a > 18 then 0 else toint(slice(s, 0, e))
+fn js_int(v) = match v
+    JsInt(n)  => n
+    JsBool(b) => b
+    JsNum(s)  => wb_whole(s)
+    JsStr(s)  => wb_whole(s)
+    _         => 0
+fn js_bool(v) = match v
+    JsBool(b) => b == 1
+    JsInt(n)  => n != 0
+    JsStr(s)  => s != ""
+    JsUndef   => false
+    JsNull    => false
+    _         => true
+
+## --- requests -------------------------------------------------------------------------------------------------------------------
+## the reply of the page (or what an event brought): n bytes, copied into this program
+fn wb_reply(n) = let b = buf_new(n) in let k = sys_call(1061, buf_addr(b), n, 0, 0, 0) in buf_to_str(b, 0, n)
+fn wb_send(req) = let b = buf_from_str(req) in let n = sys_call(1060, buf_addr(b), count(req), 0, 0, 0) in if n < 0 then ctfail("web: there is no page here: build the program with `lume build <file> --target wasm32-web-dom -o <folder>/` and open it in a browser\n") else wb_dec(wb_reply(n), 0).v
+fn wb_get(d, t, p) = "G" + d + wb_enc(t) + wb_s(p)
+fn wb_set(t, p, v) = "S" + wb_enc(t) + wb_s(p) + wb_enc(v)
+fn wb_call(d, t, p, xs) = "C" + d + wb_enc(t) + wb_s(p) + wb_list(xs)
+fn wb_new(d, p, xs) = "N" + d + wb_s(p) + wb_list(xs)
+fn js_get(t, path) = wb_send(wb_get("h0;", t, path))
+fn js_set(t, name, v) = wb_send(wb_set(t, name, v))
+fn js_call(t, name, args) = wb_send(wb_call("h0;", t, name, args))
+fn js_new(name, args) = wb_send(wb_new("h0;", name, args))
+fn js_named(name, v) = let r = wb_send("K" + wb_enc(JsName(name)) + wb_enc(v)) in JsName(name)
+fn js_free(v) = match v
+    JsRef(n)  => wb_free("R" + wb_enc(v))
+    JsName(s) => wb_free("R" + wb_enc(v))
+    _         => 0
+fn wb_free(q) = let r = wb_send(q) in 1
+
+## --- nodes and attributes -------------------------------------------------------------------------------------------------------
+fn h_el(tag, attrs, kids) = WebEl(tag, attrs, kids)
+fn h_text(s) = WebText(s)
+fn h_none() = WebText("")
+fn h_div(a, k) = WebEl("div", a, k)
+fn h_span(a, k) = WebEl("span", a, k)
+fn h_p(a, k) = WebEl("p", a, k)
+fn h_h1(a, k) = WebEl("h1", a, k)
+fn h_h2(a, k) = WebEl("h2", a, k)
+fn h_h3(a, k) = WebEl("h3", a, k)
+fn h_button(a, k) = WebEl("button", a, k)
+fn h_input(a) = WebEl("input", a, Nil)
+fn h_label(a, k) = WebEl("label", a, k)
+fn h_form(a, k) = WebEl("form", a, k)
+fn h_ul(a, k) = WebEl("ul", a, k)
+fn h_li(a, k) = WebEl("li", a, k)
+fn h_a(a, k) = WebEl("a", a, k)
+fn h_img(a) = WebEl("img", a, Nil)
+fn h_main(a, k) = WebEl("main", a, k)
+fn h_nav(a, k) = WebEl("nav", a, k)
+fn h_section(a, k) = WebEl("section", a, k)
+fn h_header(a, k) = WebEl("header", a, k)
+fn h_table(a, k) = WebEl("table", a, k)
+fn h_canvas(a) = WebEl("canvas", a, Nil)
+fn h_video(a) = WebEl("video", a, Nil)
+fn h_attr(name, v) = WebAt(name, v)
+fn h_flag(name, on) = WebFlag(name, if on == true or on == 1 then 1 else 0)
+fn h_prop(name, v) = WebProp(name, v)
+fn h_class(s) = WebAt("class", s)
+fn h_id(s) = WebAt("id", s)
+fn h_style(s) = WebAt("style", s)
+fn h_value(s) = WebProp("value", JsStr(s))
+fn h_checked(on) = WebProp("checked", JsBool(if on == true or on == 1 then 1 else 0))
+fn h_key(k) = WebKey(k)
+fn h_ref(name) = WebRef(name)
+fn web_prevent() = 1
+fn web_stop() = 2
+fn web_once() = 4
+fn web_passive() = 8
+fn wb_head(xs) = match xs
+    Nil        => JsUndef
+    Cons(h, t) => h
+fn h_on_with(event, how, paths, f) = WebOn(event, how, paths, f)
+fn h_on(event, msg) = WebOn(event, 0, Nil, fn(vs) => msg)
+fn h_click(msg) = h_on("click", msg)
+fn h_submit(msg) = WebOn("submit", 1, Nil, fn(vs) => msg)
+fn h_input_to(f) = WebOn("input", 0, ["target.value"], fn(vs) => f(js_text(wb_head(vs))))
+fn h_change_to(f) = WebOn("change", 0, ["target.value"], fn(vs) => f(js_text(wb_head(vs))))
+fn h_check_to(f) = WebOn("change", 0, ["target.checked"], fn(vs) => f(js_bool(wb_head(vs))))
+fn h_key_to(f) = WebOn("keydown", 0, ["key"], fn(vs) => f(js_text(wb_head(vs))))
+fn h_map(f, node) = match node
+    WebEl(tag, attrs, kids) => WebEl(tag, wb_mapa(f, attrs), wb_mapk(f, kids))
+    _                       => node
+fn wb_mapk(f, kids) = match kids
+    Nil        => Nil
+    Cons(h, t) => Cons(h_map(f, h), wb_mapk(f, t))
+fn wb_mapa(f, attrs) = match attrs
+    Nil        => Nil
+    Cons(h, t) => Cons(wb_map1(f, h), wb_mapa(f, t))
+fn wb_map1(f, a) = match a
+    WebOn(ev, how, paths, g) => WebOn(ev, how, paths, fn(vs) => f(g(vs)))
+    _                        => a
+
+## --- what is on the page: WebLive(id, tag, attrs, kids) and WebLiveT(id, text); id is the number the page knows the node by.
+## c = {o: requests, last first, n: the next number}
+fn wb_o(c, s) = {o: Cons(s, c.o), n: c.n}
+fn wb_h(id) = JsRef(id)
+fn wb_d(id) = "h" + str(id) + ";"
+fn wb_fix(a) = match a
+    WebKey(k) => k
+    _         => ""
+fn wb_keyof(attrs) = match attrs
+    Nil        => ""
+    Cons(h, t) => let k = wb_fix(h) in if k != "" then k else wb_keyof(t)
+fn wb_ns(tag, ns) = if tag == "svg" then "http://www.w3.org/2000/svg" else if tag == "math" then "http://www.w3.org/1998/Math/MathML" else ns
+fn wb_nskids(tag, ns) = if tag == "foreignObject" then "" else ns
+fn wb_make(c, node, ns0) = match node
+    WebText(s)              => {c: wb_o({o: c.o, n: c.n + 1}, wb_call(wb_d(c.n), JsRef(1), "createTextNode", [JsStr(s)])), v: WebLiveT(c.n, s)}
+    WebEl(tag, attrs, kids) => wb_make2({o: c.o, n: c.n + 1}, c.n, tag, attrs, kids, wb_ns(tag, ns0))
+    _                       => ctfail("web: a view answers nodes (h_el, h_text ...), not " + str(node) + "\n")
+fn wb_make2(c, id, tag, attrs, kids, ns) = let c1 = wb_o(c, if ns == "" then wb_call(wb_d(id), JsRef(1), "createElement", [JsStr(tag)]) else wb_call(wb_d(id), JsRef(1), "createElementNS", [JsStr(ns), JsStr(tag)])) in let k = wb_makes(c1, kids, wb_nskids(tag, ns), Nil, Nil) in let c2 = (if count(k.ids) == 0 then k.c else wb_o(k.c, wb_call("h0;", wb_h(id), "append", k.ids))) in let a = wb_attrs(c2, id, attrs, Nil, Nil) in {c: a.c, v: WebLive(id, tag, a.v, k.vs)}
+fn wb_makes(c, kids, ns, vs, ids) = match kids
+    Nil        => {c: c, vs: wb_rev(vs, Nil), ids: wb_rev(ids, Nil)}
+    Cons(h, t) => let r = wb_make(c, h, ns) in wb_makes(r.c, t, ns, Cons(r.v, vs), Cons(wb_h(wb_id(r.v)), ids))
+fn wb_id(v) = match v
+    WebLive(id, tag, attrs, kids) => id
+    WebLiveT(id, s)               => id
+
+## attributes: each one against the one of the same kind and name that is there
+fn wb_aid(a) = match a
+    WebAt(k, v)             => "a" + k
+    WebFlag(k, v)           => "a" + k
+    WebProp(k, v)           => "p" + k
+    WebOn(ev, how, ps, f)   => "o" + ev
+    WebHas(id, ev, how, ps, f) => "o" + ev
+    WebKey(k)               => "k"
+    WebRef(s)               => "r"
+    _                       => ctfail("web: this is not an attribute (use h_attr, h_on ...): " + str(a) + "\n")
+fn wb_afind(olds, k) = match olds
+    Nil        => WebNone
+    Cons(h, t) => if wb_aid(h) == k then h else wb_afind(t, k)
+fn wb_attrs(c, id, news, olds, acc) = match news
+    Nil        => {c: c, v: wb_rev(acc, Nil)}
+    Cons(h, t) => let r = wb_attr(c, id, h, wb_afind(olds, wb_aid(h))) in wb_attrs(r.c, id, t, olds, Cons(r.v, acc))
+fn wb_attr(c, id, a, was) = match a
+    WebAt(k, v)           => {c: (if was == a then c else wb_o(c, wb_call("h0;", wb_h(id), "setAttribute", [JsStr(k), JsStr(v)]))), v: a}
+    WebFlag(k, v)         => {c: (if was == a then c else wb_o(c, wb_call("h0;", wb_h(id), "toggleAttribute", [JsStr(k), JsBool(v)]))), v: a}
+    WebProp(k, v)         => {c: (if was == a and k != "value" and k != "checked" then c else wb_o(c, wb_set(wb_h(id), k, v))), v: a}
+    WebOn(ev, how, ps, f) => wb_on(c, id, ev, how, ps, f, was)
+    WebRef(s)             => {c: (if was == a then c else wb_o(c, "K" + wb_enc(JsName(s)) + wb_enc(wb_h(id)))), v: a}
+    _                     => {c: c, v: a}
+fn wb_on(c, id, ev, how, ps, f, was) = match was
+    WebHas(lid, ev2, how2, ps2, f2) => if how == how2 and ps == ps2 then {c: c, v: WebHas(lid, ev, how, ps, f)} else wb_on2(c, id, ev, how, ps, f, lid)
+    _                               => wb_on2({o: c.o, n: c.n + 1}, id, ev, how, ps, f, c.n)
+fn wb_on2(c, id, ev, how, ps, f, lid) = {c: wb_o(c, wb_lis(wb_h(id), ev, lid, how, ps)), v: WebHas(lid, ev, how, ps, f)}
+## a listener: the page keeps it by its number and event name
+fn wb_lis(t, ev, lid, how, ps) = "L" + wb_enc(t) + wb_s(ev) + wb_enc(JsFn(lid, how, ps)) + str(lid) + ";" + str(how) + ";"
+fn wb_gone(c, id, olds, news) = match olds
+    Nil        => c
+    Cons(h, t) => wb_gone((if wb_has(news, wb_aid(h)) then c else wb_unset(c, id, h)), id, t, news)
+fn wb_has(news, k) = match news
+    Nil        => false
+    Cons(h, t) => wb_aid(h) == k or wb_has(t, k)
+fn wb_unset(c, id, a) = match a
+    WebAt(k, v)                => wb_o(c, wb_call("h0;", wb_h(id), "removeAttribute", [JsStr(k)]))
+    WebFlag(k, v)              => wb_o(c, wb_call("h0;", wb_h(id), "removeAttribute", [JsStr(k)]))
+    WebProp(k, v)              => wb_o(c, wb_set(wb_h(id), k, if k == "checked" then JsBool(0) else if k == "value" then JsStr("") else JsNull))
+    WebHas(lid, ev, how, ps, f) => wb_o(c, "U" + wb_enc(wb_h(id)) + wb_s(ev) + str(lid) + ";")
+    WebRef(s)                  => wb_o(c, "R" + wb_enc(JsName(s)))
+    _                          => c
+
+## a node that leaves the page: the page forgets its number, its listeners and everything inside it
+fn wb_drop(c, v) = match v
+    WebLiveT(id, s)               => wb_o(c, "R" + wb_enc(wb_h(id)))
+    WebLive(id, tag, attrs, kids) => wb_drops(wb_o(wb_dropa(c, id, attrs), "R" + wb_enc(wb_h(id))), kids)
+fn wb_drops(c, kids) = match kids
+    Nil        => c
+    Cons(h, t) => wb_drops(wb_drop(c, h), t)
+fn wb_dropa(c, id, attrs) = match attrs
+    Nil        => c
+    Cons(h, t) => wb_dropa(wb_dropa1(c, id, h), id, t)
+fn wb_dropa1(c, id, a) = match a
+    WebHas(lid, ev, how, ps, f) => wb_unset(c, id, a)
+    WebRef(s)                   => wb_unset(c, id, a)
+    _                           => c
+fn wb_remove(c, v) = wb_drop(wb_o(c, wb_call("h0;", wb_h(wb_id(v)), "remove", Nil)), v)
+
+## --- the difference between what is there and what should be ------------------------------------------------------------------
+fn wb_same(node, v) = match node
+    WebText(s)              => wb_istext(v)
+    WebEl(tag, attrs, kids) => wb_sameel(tag, wb_keyof(attrs), v)
+fn wb_istext(v) = match v
+    WebLiveT(id, s) => true
+    _               => false
+fn wb_sameel(tag, k, v) = match v
+    WebLive(id, t2, attrs, kids) => t2 == tag and wb_keyof(attrs) == k
+    _                            => false
+fn wb_patch(c, node, v, ns) = match v
+    WebLiveT(id, s)               => wb_ptext(c, node, id, s)
+    WebLive(id, tag, attrs, kids) => wb_pel(c, node, id, attrs, kids, wb_ns(tag, ns))
+fn wb_ptext(c, node, id, was) = match node
+    WebText(s) => {c: (if s == was then c else wb_o(c, wb_set(wb_h(id), "data", JsStr(s)))), v: WebLiveT(id, s)}
+fn wb_pel(c, node, id, oattrs, okids, ns) = match node
+    WebEl(tag, attrs, kids) => wb_pel2(wb_gone(c, id, oattrs, attrs), id, tag, attrs, oattrs, wb_kids(wb_gone(c, id, oattrs, attrs), id, okids, kids, wb_nskids(tag, ns)))
+fn wb_pel2(c, id, tag, attrs, oattrs, k) = let a = wb_attrs(k.c, id, attrs, oattrs, Nil) in {c: a.c, v: WebLive(id, tag, a.v, k.vs)}
+## children: every new one takes the first old one it fits (tag and key), the rest leave, then each goes to its place
+fn wb_kids(c, pid, olds, news, ns) = let m = wb_match(news, olds, Nil) in let c1 = wb_leave(c, m.left) in wb_place(c1, pid, m.got, wb_stay(olds, m.left), ns, Nil)
+fn wb_match(news, olds, acc) = match news
+    Nil        => {got: wb_rev(acc, Nil), left: olds}
+    Cons(h, t) => let r = wb_take(h, olds, Nil) in wb_match(t, r.rest, Cons({node: h, old: r.v}, acc))
+fn wb_take(node, olds, seen) = match olds
+    Nil        => {v: WebNone, rest: wb_rev(seen, Nil)}
+    Cons(h, t) => if wb_same(node, h) then {v: h, rest: wb_rev(seen, t)} else wb_take(node, t, Cons(h, seen))
+fn wb_leave(c, olds) = match olds
+    Nil        => c
+    Cons(h, t) => wb_leave(wb_remove(c, h), t)
+## the numbers of the old children that stay, in the order the page has them (left is in that order too)
+fn wb_stay(olds, left) = match olds
+    Nil        => Nil
+    Cons(h, t) => wb_stay2(wb_id(h), t, left)
+fn wb_stay2(id, t, left) = match left
+    Nil         => Cons(id, wb_stay(t, Nil))
+    Cons(l, lt) => if wb_id(l) == id then wb_stay(t, lt) else Cons(id, wb_stay(t, left))
+fn wb_place(c, pid, got, cur, ns, acc) = match got
+    Nil        => {c: c, vs: wb_rev(acc, Nil)}
+    Cons(h, t) => let r = wb_place1(c, h.node, h.old, ns) in let id = wb_id(r.v) in if wb_first(cur) == id then wb_place(r.c, pid, t, wb_tail(cur), ns, Cons(r.v, acc)) else wb_place(wb_o(r.c, wb_call("h0;", wb_h(pid), "insertBefore", [wb_h(id), if wb_first(cur) == 0 then JsNull else wb_h(wb_first(cur))])), pid, t, wb_without(cur, id, Nil), ns, Cons(r.v, acc))
+fn wb_place1(c, node, was, ns) = match was
+    WebNone => wb_make(c, node, ns)
+    _       => wb_patch(c, node, was, ns)
+fn wb_first(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => h
+fn wb_tail(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => t
+fn wb_without(xs, id, acc) = match xs
+    Nil        => wb_rev(acc, Nil)
+    Cons(h, t) => if h == id then wb_rev(acc, t) else wb_without(t, id, Cons(h, acc))
+
+## --- taking over a page made by web_page: the nodes are there, only listeners, properties and names are missing
+fn wb_adopt(c, node, pid, i, ns) = match node
+    WebText(s)              => {c: wb_o({o: c.o, n: c.n + 1}, "A" + str(c.n) + ";" + wb_enc(wb_h(pid)) + str(i) + ";3;"), v: WebLiveT(c.n, s)}
+    WebEl(tag, attrs, kids) => wb_adopt2({o: c.o, n: c.n + 1}, c.n, pid, i, tag, attrs, kids)
+fn wb_adopt2(c, id, pid, i, tag, attrs, kids) = let c1 = wb_o(c, "A" + str(id) + ";" + wb_enc(wb_h(pid)) + str(i) + ";1;") in let k = wb_adopts(c1, kids, id, 0, 0, Nil) in let a = wb_attrs(k.c, id, attrs, wb_still(attrs), Nil) in {c: a.c, v: WebLive(id, tag, a.v, k.vs)}
+fn wb_still(attrs) = match attrs
+    Nil        => Nil
+    Cons(h, t) => wb_still2(h, wb_still(t))
+fn wb_still2(a, rest) = match a
+    WebAt(k, v)   => Cons(a, rest)
+    WebFlag(k, v) => Cons(a, rest)
+    _             => rest
+## two texts side by side have a comment between them in the page (a browser would read them as one)
+fn wb_adopts(c, kids, pid, i, wastext, vs) = match kids
+    Nil        => {c: c, vs: wb_rev(vs, Nil)}
+    Cons(h, t) => let tx = wb_isnodetext(h) in let j = i + (if tx and wastext == 1 then 1 else 0) in let r = wb_adopt(c, h, pid, j, "") in wb_adopts(r.c, t, pid, j + 1, (if tx then 1 else 0), Cons(r.v, vs))
+fn wb_isnodetext(node) = match node
+    WebText(s) => true
+    _          => false
+
+## --- the application ------------------------------------------------------------------------------------------------------------------
+fn web_do(state, cmds) = WebDo(state, cmds)
+fn wb_state(r) = match r
+    WebDo(s, cmds) => s
+    _              => r
+fn wb_cmds(r) = match r
+    WebDo(s, cmds) => cmds
+    _              => Nil
+## the code generator of the target keeps this value between two events
+fn web_root(app) = if "web_step" == "" then 0 else app
+fn web_app(selector, init, update, view) = web_root(wb_start(selector, init, update, view))
+fn wb_start(selector, init, update, view) = let r = wb_send("M" + wb_call("h2;", JsRef(1), "querySelector", [JsStr(selector)]) + "K" + "h0;" + wb_enc(JsList([JsRef(2)]))) in if r == JsList([JsNull]) then ctfail("web_app: the page has no element for '" + selector + "'\n") else wb_start2(init, update, view, js_text(js_get(JsRef(2), "dataset.lume")))
+fn wb_start2(init, update, view, made) = let s = wb_state(init) in let node = view(s) in let r = (if made == "ssr" then wb_adopt({o: Nil, n: 3}, node, 2, 0, "") else wb_first_make(node)) in let z = wb_flush(r.c) in wb_do_all({update: update, view: view, state: s, tree: r.v, n: r.c.n, subs: Nil}, wb_cmds(init))
+fn wb_first_make(node) = let r = wb_make({o: [wb_call("h0;", JsRef(2), "replaceChildren", Nil)], n: 3}, node, "") in {c: wb_o(r.c, wb_call("h0;", JsRef(2), "append", [wb_h(wb_id(r.v))])), v: r.v}
+fn wb_flush(c) = match c.o
+    Nil        => 0
+    Cons(h, t) => wb_free(wb_cat(wb_rev(c.o, Nil)))
+fn wb_show(app) = let f = app.view in let node = f(app.state) in if wb_same(node, app.tree) then wb_show2(app, wb_patch({o: Nil, n: app.n}, node, app.tree, "")) else wb_show2(app, wb_swap(wb_make({o: Nil, n: app.n}, node, ""), app.tree))
+fn wb_swap(r, old) = {c: wb_drop(wb_o(r.c, wb_call("h0;", wb_h(wb_id(old)), "replaceWith", [wb_h(wb_id(r.v))])), old), v: r.v}
+fn wb_show2(app, r) = let z = wb_flush(r.c) in {app with tree: r.v, n: r.c.n}
+fn wb_msg(app, msg) = match msg
+    WebIgnore => app
+    _         => wb_msg2(app, msg)
+fn wb_msg2(app, msg) = let f = app.update in let r = f(app.state, msg) in wb_do_all(wb_show({app with state: wb_state(r)}), wb_cmds(r))
+fn wb_do_all(app, cmds) = match cmds
+    Nil        => app
+    Cons(h, t) => wb_do_all(wb_do1(app, h), t)
+fn wb_do1(app, cmd) = match cmd
+    WebSend(msg)            => wb_msg(app, msg)
+    WebRun(q)               => wb_do2(app, q)
+    WebWith(name, once, mk, f) => wb_do3(app, name, once, mk(app.n), f)
+    WebEnd(name, q)         => wb_do2({app with subs: wb_subs_off(app.subs, name)}, q)
+    _                       => ctfail("web: this is not a command (use web_fetch, web_after ...): " + str(cmd) + "\n")
+fn wb_do2(app, q) = let z = wb_free(q) in app
+fn wb_do3(app, name, once, q, f) = let z = wb_free(q) in {app with n: app.n + 1, subs: Cons({id: app.n, name: name, once: once, f: f}, wb_subs_off(app.subs, name))}
+fn wb_subs_off(subs, name) = match subs
+    Nil        => Nil
+    Cons(h, t) => if name != "" and h.name == name then wb_subs_off(t, name) else Cons(h, wb_subs_off(t, name))
+
+## an event: id is the listener's number, n the length of what it brought
+fn web_step(app, id, n) = let vs = wb_items(wb_dec(wb_reply(n), 0).v) in let s = wb_sub(app.subs, id) in wb_step2(app, s, vs, id)
+fn wb_items(v) = match v
+    JsList(xs) => xs
+    _          => Nil
+fn wb_sub(subs, id) = match subs
+    Nil        => WebNone
+    Cons(h, t) => if h.id == id then WebSub(h) else wb_sub(t, id)
+fn wb_step2(app, s, vs, id) = match s
+    WebSub(h) => wb_msg((if h.once == 1 then {app with subs: wb_sub_del(app.subs, id)} else app), wb_apply(h.f, vs))
+    _         => wb_step3(app, wb_find(app.tree, id), vs)
+fn wb_apply(f, vs) = f(vs)
+fn wb_sub_del(subs, id) = match subs
+    Nil        => Nil
+    Cons(h, t) => if h.id == id then t else Cons(h, wb_sub_del(t, id))
+fn wb_step3(app, a, vs) = match a
+    WebHas(lid, ev, how, ps, f) => wb_msg(app, f(vs))
+    _                           => app
+fn wb_find(v, id) = match v
+    WebLive(n, tag, attrs, kids) => wb_find2(wb_finda(attrs, id), kids, id)
+    _                            => WebNone
+fn wb_finda(attrs, id) = match attrs
+    Nil        => WebNone
+    Cons(h, t) => if wb_lid(h) == id then h else wb_finda(t, id)
+fn wb_lid(a) = match a
+    WebHas(lid, ev, how, ps, f) => lid
+    _                           => 0
+fn wb_find2(a, kids, id) = match a
+    WebNone => wb_findk(kids, id)
+    _       => a
+fn wb_findk(kids, id) = match kids
+    Nil        => WebNone
+    Cons(h, t) => wb_findk2(wb_find(h, id), t, id)
+fn wb_findk2(a, t, id) = match a
+    WebNone => wb_findk(t, id)
+    _       => a
+
+## --- commands -----------------------------------------------------------------------------------------------------------------------------
+fn web_send(msg) = WebSend(msg)
+fn web_run(q) = WebRun(q)
+fn web_set(t, name, v) = WebRun(wb_set(t, name, v))
+fn web_call(t, name, args) = WebRun(wb_call("h0;", t, name, args))
+fn web_after(ms, msg) = WebWith("", 1, fn(id) => wb_call("h0;", JsRef(0), "setTimeout", [JsFn(id, 0, Nil), JsInt(ms)]), fn(vs) => msg)
+fn web_every(name, ms, msg) = WebWith(name, 0, fn(id) => wb_call("h0;", JsRef(0), "clearInterval", [JsName(name)]) + wb_call(wb_enc(JsName(name)), JsRef(0), "setInterval", [JsFn(id, 0, Nil), JsInt(ms)]), fn(vs) => msg)
+fn web_stop_named(name) = WebEnd(name, wb_call("h0;", JsRef(0), "clearInterval", [JsName(name)]) + "R" + wb_enc(JsName(name)))
+fn web_frame(f) = WebWith("", 1, fn(id) => wb_call("h0;", JsRef(0), "requestAnimationFrame", [JsFn(id, 0, [""])]), fn(vs) => f(js_int(wb_head(vs))))
+fn web_listen(name, t, event, paths, f) = WebWith(name, 0, fn(id) => wb_lis(t, event, id, 0, paths), f)
+## a function of the browser that answers a promise; paths are read from its result ("" is the result itself)
+fn web_ask(t, name, args, paths, f) = WebWith("", 1, fn(id) => "Q" + wb_s(name) + wb_list(args) + str(id) + ";" + wb_paths(paths) + wb_enc(t), fn(vs) => f(wb_answer(vs)))
+fn wb_answer(vs) = match vs
+    Nil        => {ok: 0, vals: Nil, err: "no answer"}
+    Cons(h, t) => if js_int(h) == 1 then {ok: 1, vals: t, err: ""} else {ok: 0, vals: Nil, err: wb_err(t)}
+fn wb_err(vs) = match vs
+    Nil        => ""
+    Cons(h, t) => js_text(h) + ": " + js_text(wb_head(t))
+fn wb_nth(xs, i) = match xs
+    Nil        => JsUndef
+    Cons(h, t) => if i == 0 then h else wb_nth(t, i - 1)
+fn wb_headers(hs) = match hs
+    Nil        => Nil
+    Cons(h, t) => Cons({key: h.key, val: JsStr(h.val)}, wb_headers(t))
+fn wb_fetch_args(method, url, headers, body) = [JsStr(url), JsObj(app2([{key: "method", val: JsStr(method)}, {key: "headers", val: JsObj(wb_headers(headers))}], if body == "" then Nil else [{key: "body", val: JsStr(body)}]))]
+fn app2(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, app2(t, b))
+## headers is a list of {key, val} texts; r.status is 0 when there was no answer (r.err says why)
+fn web_fetch(method, url, headers, body, f) = web_ask(JsRef(0), "fetch", wb_fetch_args(method, url, headers, body), ["ok", "status", "text()"], fn(a) => f({ok: js_int(wb_nth(a.vals, 0)), status: js_int(wb_nth(a.vals, 1)), body: js_text(wb_nth(a.vals, 2)), err: a.err}))
+fn web_fetch_bytes(url, f) = web_ask(JsRef(0), "fetch", wb_fetch_args("GET", url, Nil, ""), ["ok", "status", "arrayBuffer()"], fn(a) => f({ok: js_int(wb_nth(a.vals, 0)), status: js_int(wb_nth(a.vals, 1)), body: wb_nth(a.vals, 2), err: a.err}))
+fn web_get(url, f) = web_fetch("GET", url, Nil, "", f)
+fn web_post_json(url, text, f) = web_fetch("POST", url, [{key: "content-type", val: "application/json"}], text, f)
+## sockets: ev.kind is open, message, close or error; ev.data a value of the browser (JsStr or JsBytes)
+fn wb_lises(t, evs, id, ps) = match evs
+    Nil        => ""
+    Cons(h, t2) => wb_lis(t, h, id, 0, ps) + wb_lises(t, t2, id, ps)
+fn wb_stream(name, cls, url, evs, f) = WebWith(name, 0, fn(id) => wb_new(wb_enc(JsName(name)), cls, [JsStr(url)]) + wb_set(JsName(name), "binaryType", JsStr("arraybuffer")) + wb_lises(JsName(name), evs, id, ["type", "data"]), fn(vs) => f({kind: js_text(wb_head(vs)), data: wb_nth(vs, 1)}))
+fn web_socket(name, url, f) = wb_stream(name, "WebSocket", url, ["open", "message", "close", "error"], f)
+fn web_socket_send(name, v) = web_call(JsName(name), "send", [v])
+fn web_events(name, url, f) = wb_stream(name, "EventSource", url, ["open", "message", "error"], f)
+fn web_close(name) = WebEnd(name, wb_call("h0;", JsName(name), "close", Nil) + "R" + wb_enc(JsName(name)))
+## routes: web_go changes the address without loading a page and tells web_on_route, as the back button does
+fn web_on_route(f) = WebWith("web:route", 0, fn(id) => wb_lis(JsRef(0), "popstate", id, 0, ["target.location.pathname"]), fn(vs) => f(js_text(wb_head(vs))))
+fn web_go(path) = WebRun(wb_call("h0;", JsRef(0), "history.pushState", [JsNull, JsStr(""), JsStr(path)]) + wb_new("k6:web:ps", "PopStateEvent", [JsStr("popstate")]) + wb_call("h0;", JsRef(0), "dispatchEvent", [JsName("web:ps")]) + "Rk6:web:ps")
+fn web_path() = js_text(js_get(JsRef(0), "location.pathname"))
+fn web_store(key, text) = web_call(JsRef(0), "localStorage.setItem", [JsStr(key), JsStr(text)])
+fn web_forget(key) = web_call(JsRef(0), "localStorage.removeItem", [JsStr(key)])
+fn web_read_store(key) = js_text(js_call(JsRef(0), "localStorage.getItem", [JsStr(key)]))
+fn web_stored(key, f) = web_ask(JsRef(0), "localStorage.getItem", [JsStr(key)], [""], fn(a) => f(js_text(wb_head(a.vals))))
+fn web_copy(text) = web_ask(JsRef(0), "navigator.clipboard.writeText", [JsStr(text)], Nil, fn(a) => WebIgnore)
+fn web_paste(f) = web_ask(JsRef(0), "navigator.clipboard.readText", Nil, [""], fn(a) => f(js_text(wb_head(a.vals))))
+fn web_worker(url, f) = web_ask(JsRef(0), "navigator.serviceWorker.register", [JsStr(url)], ["scope"], f)
+fn web_title(text) = web_set(JsRef(1), "title", JsStr(text))
+fn web_focus(name) = web_call(JsName(name), "focus", Nil)
+
+## --- the text of a page ------------------------------------------------------------------------------------------------------------------
+fn wb_esc(s, i, k, n, acc) = if i >= n then str_join(wb_rev(Cons(slice(s, k, n), acc), Nil), "") else let c = ord_at(s, i) in if c == 38 then wb_esc(s, i + 1, i + 1, n, Cons("&amp;", Cons(slice(s, k, i), acc))) else if c == 60 then wb_esc(s, i + 1, i + 1, n, Cons("&lt;", Cons(slice(s, k, i), acc))) else if c == 62 then wb_esc(s, i + 1, i + 1, n, Cons("&gt;", Cons(slice(s, k, i), acc))) else if c == 34 then wb_esc(s, i + 1, i + 1, n, Cons("&quot;", Cons(slice(s, k, i), acc))) else wb_esc(s, i + 1, k, n, acc)
+fn web_escape(s) = wb_esc(s, 0, 0, count(s), Nil)
+fn wb_void(t) = t == "input" or t == "img" or t == "br" or t == "hr" or t == "meta" or t == "link" or t == "source" or t == "area" or t == "base" or t == "col" or t == "embed" or t == "track" or t == "wbr"
+fn web_html(node) = match node
+    WebText(s)              => web_escape(s)
+    WebEl(tag, attrs, kids) => "<" + tag + wb_hattrs(attrs) + ">" + (if wb_void(tag) then "" else wb_hkids(kids, if tag == "style" or tag == "script" then 2 else 0, Nil) + "</" + tag + ">")
+fn wb_hkids(kids, mode, acc) = match kids
+    Nil        => str_join(wb_rev(acc, Nil), "")
+    Cons(h, t) => if mode == 2 then wb_hkids(t, 2, Cons(wb_rawtext(h), acc)) else let tx = wb_isnodetext(h) in wb_hkids(t, (if tx then 1 else 0), Cons((if tx and mode == 1 then "<!---->" else "") + web_html(h), acc))
+fn wb_rawtext(node) = match node
+    WebText(s) => s
+    _          => ""
+fn wb_hattrs(attrs) = match attrs
+    Nil        => ""
+    Cons(h, t) => wb_hattr(h) + wb_hattrs(t)
+fn wb_hattr(a) = match a
+    WebAt(k, v)   => " " + k + "=\"" + web_escape(v) + "\""
+    WebFlag(k, v) => if v == 1 then " " + k else ""
+    WebProp(k, v) => if k == "value" then " value=\"" + web_escape(js_text(v)) + "\"" else if k == "checked" and js_bool(v) then " checked" else ""
+    _             => ""
+## a page whose content is already there; web_app("#app", ..) of the same view takes it over without drawing it again
+fn web_page(title, head, node) = "<!doctype html>\n<html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>" + web_escape(title) + "</title>" + head + "</head><body><div id=\"app\" data-lume=\"ssr\">" + web_html(node) + "</div><script type=\"module\">import {{ boot }} from \"./lume.js\"; boot(\"./app.wasm\");</script></body></html>\n"
+
+## --- rules for one part of the page: each selector of css is tied to an attribute only the elements of this part have
+fn wb_hash(s, i, n, h) = if i >= n then h else wb_hash(s, i + 1, n, (h * 131 + ord_at(s, i)) % 1000000007)
+fn web_styled(css, node) = let k = "data-w" + str(wb_hash(css, 0, count(css), 7)) in wb_styled2(wb_mark(k, node), WebEl("style", Nil, [WebText(web_scope(css, "[" + k + "]"))]))
+fn wb_styled2(node, st) = match node
+    WebEl(tag, attrs, kids) => WebEl(tag, attrs, Cons(st, kids))
+    _                       => node
+fn wb_mark(k, node) = match node
+    WebEl(tag, attrs, kids) => if tag == "style" then node else WebEl(tag, Cons(WebAt(k, ""), attrs), wb_marks(k, kids))
+    _                       => node
+fn wb_marks(k, kids) = match kids
+    Nil        => Nil
+    Cons(h, t) => Cons(wb_mark(k, h), wb_marks(k, t))
+fn web_scope(css, mark) = wb_rules(css, 0, count(css), mark, Nil).s
+fn wb_find_c(s, i, n, a, b) = if i >= n then n else if ord_at(s, i) == a or ord_at(s, i) == b then i else wb_find_c(s, i + 1, n, a, b)
+## rules up to the end or the brace that closes the group: {s, i}
+fn wb_rules(s, i, n, mark, acc) = let e = wb_find_c(s, i, n, 123, 125) in if e >= n then {s: str_join(wb_rev(Cons(slice(s, i, n), acc), Nil), ""), i: n} else if ord_at(s, e) == 125 then {s: str_join(wb_rev(Cons(slice(s, i, e + 1), acc), Nil), ""), i: e + 1} else wb_rule(s, i, e, n, mark, acc, wb_skip_ws(s, i, e))
+fn wb_skip_ws(s, i, n) = if i < n and ord_at(s, i) <= 32 then wb_skip_ws(s, i + 1, n) else i
+fn wb_rule(s, i, e, n, mark, acc, b) = if at(s, b) == "@" then (if slice(s, b, b + 6) == "@media" or slice(s, b, b + 9) == "@supports" or slice(s, b, b + 6) == "@layer" or slice(s, b, b + 10) == "@container" then (let r = wb_rules(s, e + 1, n, mark, Nil) in wb_rules(s, r.i, n, mark, Cons(slice(s, i, e + 1) + r.s, acc))) else (let r = wb_close(s, e + 1, n, 1) in wb_rules(s, r, n, mark, Cons(slice(s, i, r), acc)))) else let c = wb_find_c(s, e + 1, n, 125, 125) in wb_rules(s, c + 1, n, mark, Cons(slice(s, i, b) + wb_sels(s, b, e, mark) + slice(s, e, c + 1), acc))
+fn wb_close(s, i, n, d) = if i >= n or d == 0 then i else wb_close(s, i + 1, n, if ord_at(s, i) == 123 then d + 1 else if ord_at(s, i) == 125 then d - 1 else d)
+fn wb_comma(s, i, n, d) = if i >= n then n else let c = ord_at(s, i) in if c == 44 and d == 0 then i else wb_comma(s, i + 1, n, if c == 40 or c == 91 then d + 1 else if c == 41 or c == 93 then d - 1 else d)
+fn wb_sels(s, i, e, mark) = let k = wb_comma(s, i, e, 0) in wb_sel(s, i, wb_back(s, i, k), mark) + (if k >= e then " " else ", " + wb_sels(s, wb_skip_ws(s, k + 1, e), e, mark))
+fn wb_back(s, i, e) = if e > i and ord_at(s, e - 1) <= 32 then wb_back(s, i, e - 1) else e
+## the mark goes after the last name of the selector, before its : or ::
+fn wb_sel(s, i, e, mark) = let w = wb_lastword(s, i, e, e, 0) in let p = wb_pseudo(s, w, e, 0) in slice(s, i, p) + mark + slice(s, p, e)
+fn wb_lastword(s, i, j, e, d) = if j <= i then i else let c = ord_at(s, j - 1) in if d == 0 and (c == 32 or c == 62 or c == 43 or c == 126) then j else wb_lastword(s, i, j - 1, e, if c == 41 or c == 93 then d + 1 else if c == 40 or c == 91 then d - 1 else d)
+fn wb_pseudo(s, i, e, d) = if i >= e then e else let c = ord_at(s, i) in if c == 58 and d == 0 then i else wb_pseudo(s, i + 1, e, if c == 40 or c == 91 then d + 1 else if c == 41 or c == 93 then d - 1 else d)

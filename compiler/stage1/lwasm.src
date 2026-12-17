@@ -1,0 +1,570 @@
+## lwasm.src -- the WebAssembly code generator: the whole language, not only integers.
+##
+## The program goes through the compiler of the native targets (`use lumec`: the same parser, the same checks, the same
+## lowering) up to the tree the x86-64 generator receives, and here that tree becomes a WebAssembly module. Values are
+## the 64-bit words of the native targets (an int is 2n + 1, a string of up to 7 bytes is the word itself, anything
+## else is the address of a cell), so the runtime is the same one too: the sources of compiler/stage1/rt, compiled
+## function by function from their Lume text, with rt_wasm.src in the place of what is assembly or kernel calls there.
+## Only the functions the program reaches are in the module.
+##
+## THE COLLECTOR cannot read the locals of WebAssembly. A function that can reach a collection keeps a frame in a
+## second stack, in the memory of the module (the shadow stack): every value that may be a cell is stored there when it
+## is bound, and a temporary is stored when something evaluated after it can collect. The collector scans that stack as
+## the native one scans the machine stack; cells never move, so nothing is read back.
+##
+## MEMORY: runtime tables, the shadow stack, the static data of the program, then the heap, which grows.
+@capability {io, fs, sys}
+use lumec
+use lwebjs
+
+## --- bytes ----------------------------------------------------------------------------------------------------------------
+fn wl_u(n) = if n < 128 then chr(n) else chr(n % 128 + 128) + wl_u(n / 128)
+fn wl_s(n) = let b = (n % 128 + 128) % 128 in wl_s2(b, (n - b) / 128)
+fn wl_s2(b, r) = if (r == 0 and b < 64) or (r == 0 - 1 and b >= 64) then chr(b) else chr(b + 128) + wl_s(r)
+fn wl_byte(n) = (n % 256 + 256) % 256
+fn wl_le(n, k) = if k <= 0 then "" else let b = wl_byte(n) in chr(b) + wl_le((n - b) / 256, k - 1)
+fn wl_q(n) = wl_le(n, 8)
+fn wl_vec(s) = wl_u(count(s)) + s
+
+fn op_c64(n) = chr(66) + wl_s(n)
+fn op_c32(n) = chr(65) + wl_s(n)
+fn op_get(i) = chr(32) + wl_u(i)
+fn op_set(i) = chr(33) + wl_u(i)
+fn op_tee(i) = chr(34) + wl_u(i)
+fn op_gget(i) = chr(35) + wl_u(i)
+fn op_gset(i) = chr(36) + wl_u(i)
+fn op_load(off) = chr(41) + chr(3) + wl_u(off)
+fn op_store(off) = chr(55) + chr(3) + wl_u(off)
+fn op_wrap() = chr(167)
+fn op_ext() = chr(173)
+fn op_block() = chr(2) + chr(64)
+fn op_blockv() = chr(2) + chr(126)
+fn op_loop() = chr(3) + chr(64)
+fn op_if() = chr(4) + chr(64)
+fn op_ifv() = chr(4) + chr(126)
+fn op_ifc() = chr(4) + chr(127)
+fn op_else() = chr(5)
+fn op_end() = chr(11)
+fn op_br(n) = chr(12) + wl_u(n)
+fn op_brif(n) = chr(13) + wl_u(n)
+fn op_call(i) = chr(16) + wl_u(i)
+fn op_rcall(i) = chr(18) + wl_u(i)
+fn op_stop() = chr(0)
+## the tag test: 1 when the word on the stack is not a small int
+fn op_boxed() = op_wrap() + op_c32(1) + chr(113) + chr(69)
+
+## --- the state: o the code of the function being written (last piece first), m the labels of the static data, at the next
+## free address, ch the data written, fx the functions met (key -> index), fq the ones not yet compiled, nf the next
+## function index, nl / ns the next local and the next slot of the shadow frame, ic the read sites, mx the widest call
+fn wo(st, s) = {st with o: Cons(s, st.o)}
+fn ws_new(at, nf) = {o: Nil, m: Nil, at: at, ch: Nil, fx: Nil, fq: Nil, nf: nf, nl: 0, ns: 0, ic: 0, mx: 6}
+fn ws_local(st) = {st with nl: st.nl + 1}
+fn ws_al8(n) = (n + 7) / 8 * 8
+
+## --- static data ----------------------------------------------------------------------------------------------------------
+fn wd_get(st, key) = match sm_get(st.m, key)
+    Nil        => 0 - 1
+    Cons(h, t) => h
+fn wd_put(st, key, bytes) = let a = ws_al8(st.at) in {a: a, st: {st with m: sm_put(st.m, key, a), at: a + count(bytes), ch: Cons({a: a, s: bytes}, st.ch)}}
+fn wd_cstr(st, v) = let k = "z:" + v in let a = wd_get(st, k) in if a >= 0 then {a: a, st: st} else wd_put(st, k, v + chr(0))
+fn wd_key(st, nm) = let k = "k:" + nm in let a = wd_get(st, k) in if a >= 0 then {a: a, st: st} else wd_put(st, k, nm + chr(0))
+fn wd_ctor(st, nm, n) = let k = "c:" + nm + "/" + str(n) in let a = wd_get(st, k) in if a >= 0 then {a: a, st: st} else wd_put(st, k, wl_q(ws_al8(st.at)) + wl_q(n * 256 + 2) + nm + chr(0))
+fn wd_strcell(st, v) = let k = "s:" + v in let a = wd_get(st, k) in if a >= 0 then {a: a, st: st} else wd_put(st, k, wl_q(count(v) * 256 + 1) + v + chr(0))
+fn wd_str(st, v) = let n = count(v) in if n <= 7 then {a: lsso_word(v, n), st: st} else wd_strcell(st, v)
+fn wd_keys(st, names, acc, lab) = match names
+    Nil        => {b: acc, lab: lab, st: st}
+    Cons(h, t) => let k = wd_key(st, h) in wd_keys(k.st, t, acc + wl_q(k.a), lab + h + ",")
+## a record shape: the descriptor of the records with these keys in this order
+fn wd_shape(st0, names) = let r = wd_keys(st0, names, "", "r:") in let a = wd_get(r.st, r.lab) in if a >= 0 then {a: a, st: r.st} else wd_put(r.st, r.lab, wl_q(ws_al8(r.st.at)) + wl_q(len(names) * 256 + 4) + r.b)
+fn wd_names(items) = match items
+    Nil        => Nil
+    Cons(h, t) => Cons(h.key, wd_names(t))
+## the word of a constant: {a, st}
+fn wd_word(e, st) = match e
+    Num(n)          => {a: lintword(n), st: st}
+    Str(v)          => wd_str(st, v)
+    Call(nm, args)  => wd_list(args, st)
+    Rec(items)      => wd_rec(items, st)
+    RecT(tn, items) => wd_rec(items, st)
+    _               => wd_ctor(st, "Nil", 0)
+fn wd_list(args, st) = match args
+    Nil        => wd_ctor(st, "Nil", 0)
+    Cons(h, t) => wd_list2(args, st, "l:" + lcl_repr(args))
+fn wd_list2(args, st, k) = let a = wd_get(st, k) in if a >= 0 then {a: a, st: st} else wd_cells(args, st, k)
+fn wd_cells(args, st, k) = match args
+    Nil        => wd_ctor(st, "Nil", 0)
+    Cons(h, t) => wd_cells2(wd_word(h, st), t, k)
+fn wd_cells2(w, t, k) = let r = wd_cells(t, w.st, k + "+") in let d = wd_ctor(r.st, "Cons", 2) in wd_put(d.st, k, wl_q(d.a) + wl_q(w.a) + wl_q(r.a))
+fn wd_rec(items, st) = let k = "v:" + lcl_rrepr(items) in let a = wd_get(st, k) in if a >= 0 then {a: a, st: st} else let d = wd_shape(st, wd_names(items)) in if isnil(items) == 1 then d else let w = wd_words(items, d.st, "") in wd_put(w.st, k, wl_q(d.a) + w.b)
+fn wd_words(items, st, acc) = match items
+    Nil        => {b: acc, st: st}
+    Cons(h, t) => let w = wd_word(h.val, st) in wd_words(t, w.st, acc + wl_q(w.a))
+
+## --- the labels of the runtime: the sizes of its .bss and the bytes of its .rodata, read from the same texts the native
+## targets assemble
+fn wt_line(s, i, n) = if i >= n then n else if ord_at(s, i) == 10 then i else wt_line(s, i + 1, n)
+fn wt_pre(s, p) = count(s) >= count(p) and slice(s, 0, count(p)) == p
+fn wt_comma(s, i) = if at(s, i) == "," or i >= count(s) then i else wt_comma(s, i + 1)
+fn wt_bss(text, i, a, m) = if i >= count(text) then {m: m, a: a} else let e = wt_line(text, i, count(text)) in let l = slice(text, i, e) in if wt_pre(l, "    .lcomm ") then wt_bss2(text, e + 1, a, m, slice(l, 11, count(l))) else wt_bss(text, e + 1, a, m)
+fn wt_bss2(text, i, a, m, d) = let c = wt_comma(d, 0) in wt_bss(text, i, a + ws_al8(toint(slice(d, c + 2, count(d)))), sm_put(m, slice(d, 0, c), a))
+## label -> the directives after it, last first
+fn wt_ro(text, i, lab, acc, m) = if i >= count(text) then wt_rokeep(m, lab, acc) else let e = wt_line(text, i, count(text)) in wt_ro2(text, e + 1, slice(text, i, e), lab, acc, m)
+fn wt_ro2(text, i, l, lab, acc, m) = if wt_pre(l, "    ") then wt_ro(text, i, lab, Cons(slice(l, 4, count(l)), acc), m) else if count(l) > 1 and at(l, count(l) - 1) == ":" then wt_ro(text, i, slice(l, 0, count(l) - 1), Nil, wt_rokeep(m, lab, acc)) else wt_ro(text, i, lab, acc, m)
+fn wt_rokeep(m, lab, acc) = if lab == "" then m else sm_put(m, lab, rev(acc))
+fn wt_unesc(s, i, n, acc) = if i >= n then acc else if at(s, i) == chr(92) then wt_unesc(s, i + 2, n, acc + (let c = at(s, i + 1) in if c == "n" then chr(10) else if c == "t" then chr(9) else if c == "r" then chr(13) else c)) else wt_unesc(s, i + 1, n, acc + at(s, i))
+fn wt_bytes(s, i, acc) = if i >= count(s) then acc else let c = wt_comma(s, i) in wt_bytes(s, (if at(s, c + 1) == " " then c + 2 else c + 1), acc + chr(wl_byte(toint(slice(s, i, c)))))
+fn wt_dir(d, acc) = if wt_pre(d, ".asciz ") then acc + wt_unesc(slice(d, 8, count(d) - 1), 0, count(d) - 9, "") + chr(0) else if wt_pre(d, ".quad ") then acc + wl_q(toint(slice(d, 6, count(d)))) else if wt_pre(d, ".byte ") then acc + wt_bytes(slice(d, 6, count(d)), 0, "") else acc
+fn wt_dirs(ds, acc) = match ds
+    Nil        => acc
+    Cons(h, t) => wt_dirs(t, wt_dir(h, acc))
+fn wt_fail(what) = ctfail("lume: WebAssembly error [T0902]: " + what + "\n")
+## the address of a runtime symbol
+fn wt_sym(nm, pm, st) = match sm_get(pm.bss, nm)
+    Cons(h, t) => {a: h, st: st}
+    Nil        => wt_sym2(nm, pm, st, wd_get(st, "y:" + nm))
+fn wt_sym2(nm, pm, st, a) = if a >= 0 then {a: a, st: st} else if nm == "__r_hs" then wd_shape(st, Cons("used", Cons("cap", Cons("allocs", Nil)))) else wt_sym3(nm, st, sm_get(pm.ro, nm))
+fn wt_sym3(nm, st, got) = match got
+    Cons(h, t) => wd_put(st, "y:" + nm, wt_dirs(h, ""))
+    Nil        => wt_fail("the runtime names '" + nm + "', which has no place in a WebAssembly module")
+
+## --- the program: pm = {uf, rf: the functions of the program and of the runtime (name -> {ps, body, dv}), gc: the keys
+## that can reach a collection, bss, ro}. The key of a runtime function is its name after `r!`.
+fn wp_user(stmts, m, dv) = match stmts
+    Nil        => m
+    Cons(h, t) => wp_user1(h, t, m, dv)
+fn wp_user1(s, t, m, dv) = match s
+    Fn(nm, ps, body)     => wp_user(t, sm_put(m, nm, {ps: ps, body: lsra_expr(lalpha(lcf(body), ps)), dv: dv}), Nil)
+    Sig(nm, ps, tys, rt) => wp_user(t, m, ldecimal_params(ps, tys))
+    _                    => wp_user(t, m, Nil)
+fn wp_raw(stmts, m) = match stmts
+    Nil        => m
+    Cons(h, t) => wp_raw(t, wp_raw1(h, m))
+fn wp_raw1(s, m) = match s
+    Fn(nm, ps, body) => sm_put(m, nm, {ps: ps, body: body, dv: Nil})
+    _                => m
+fn wp_raws(texts, m) = match texts
+    Nil        => m
+    Cons(h, t) => wp_raws(t, wp_raw(lumec_parse(h), m))
+fn wp_ukey(pm, nm) = if sm_has(pm.uf, nm) == 1 then nm else if sm_has(pm.rf, nm) == 1 then "r!" + nm else ""
+fn wp_rkey(pm, nm) = if sm_has(pm.rf, nm) == 1 then "r!" + nm else if sm_has(pm.uf, nm) == 1 then nm else ""
+fn wp_israw(key) = count(key) > 2 and slice(key, 0, 2) == "r!"
+fn wp_of(pm, key) = match (if wp_israw(key) then sm_get(pm.rf, slice(key, 2, count(key))) else sm_get(pm.uf, key))
+    Cons(h, t) => h
+    Nil        => wt_fail("there is no function '" + key + "'")
+
+## --- who can collect -------------------------------------------------------------------------------------------------------
+## the functions a body calls, as keys. The routines that only stop the program, or leave for the handler of a try, are
+## not followed: they make their message with the collector off (rt_wasm.src).
+fn wk_cut(nm) = nm == "__rt_die3" or nm == "__rt_die_now" or nm == "__rt_nofield_text" or nm == "ctfail" or nm == "__rt_try_fail" or nm == "__rt_alloc_oom" or nm == "__rt_cap_oom" or nm == "__w_stkov"
+fn wk_add(key, acc) = if key == "" then acc else Cons(key, acc)
+fn wk_us(xs, pm, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => wk_us(t, pm, wk_u(h, pm, acc))
+fn wk_items(xs, pm, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => wk_items(t, pm, wk_u(h.val, pm, acc))
+fn wk_arms(xs, pm, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => wk_arms(t, pm, wk_u(h.body, pm, acc))
+fn wk_op(op) = if op == "+" then "r!addv" else if op == "-" then "r!__rt_sub" else if op == "*" then "r!__rt_mul" else if op == "==" or op == "!=" then "r!eqv" else if op == "and" or op == "or" then "" else if op == "<" or op == ">" or op == "<=" or op == ">=" then "r!cmpv" else "r!" + lbin_rt(op)
+fn wk_call(nm, n, pm, acc) = if isctor(nm) then (if n == 0 then acc else Cons("r!alloc", acc)) else if wk_cut(nm) then acc else if nm == "_constlist_" then acc else if lis_bv2_call(nm) or lis_bv1_call(nm) or nm == "ct_select" or nm == "buf_addr" or nm == "sys_call" or nm == "__lume_try_begin" then Cons("r!alloc", acc) else if nm == "forall_range" or nm == "exists_range" then Cons("r!__rt_qnext", Cons("r!cmpv", acc)) else wk_add(wp_ukey(pm, nm), acc)
+fn wk_u(e, pm, acc) = match e
+    Bin(op, l, r)   => wk_u(l, pm, wk_u(r, pm, wk_add(wk_op(op), if ldec_expr(l, Nil) then Cons("r!alloc", acc) else acc)))
+    If(c, t, x)     => wk_u(c, pm, wk_u(t, pm, wk_u(x, pm, acc)))
+    LetIn(nm, v, b) => wk_u(v, pm, wk_u(b, pm, acc))
+    Call(nm, args)  => wk_us(args, pm, wk_call(nm, len(args), pm, acc))
+    Rec(items)      => if lconst_elems(lvalsof(items)) == 1 then acc else wk_items(items, pm, Cons("r!alloc", acc))
+    RecT(tn, items) => if lconst_elems(lvalsof(items)) == 1 then acc else wk_items(items, pm, Cons("r!alloc", acc))
+    Field(o, k)     => wk_u(o, pm, Cons("r!__rt_recget_ic", acc))
+    Match(sc, arms) => wk_u(sc, pm, wk_arms(arms, pm, acc))
+    _               => acc
+fn wk_rs(xs, pm, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => wk_rs(t, pm, wk_r(h, pm, acc))
+## a kernel call whose number is a literal goes to the host at once, unless it is about memory
+fn wk_host(args) = match args
+    Nil        => false
+    Cons(h, t) => wk_hostn(h)
+fn wk_hostn(e) = match e
+    Num(n) => not (n == 9 or n == 10 or n == 11 or n == 13 or n == 28 or n == 131)
+    _      => false
+## one about memory that never takes chunks
+fn wk_memcall(args) = match args
+    Nil        => false
+    Cons(h, t) => wk_memn(h)
+fn wk_memn(e) = match e
+    Num(n) => n == 10 or n == 11 or n == 13 or n == 28 or n == 131
+    _      => false
+fn wk_prim(nm) = rw_mem(nm) or rw_isbit(nm) or wt_pre(nm, "fp_") or nm == "sym_addr" or nm == "frame_ptr" or nm == "ret2" or nm == "long_jump" or nm == "w_host" or nm == "w_sp" or nm == "w_top" or nm == "w_heap0" or nm == "w_pages" or nm == "w_grow" or nm == "w_throw"
+fn wk_r(e, pm, acc) = match e
+    Bin(op, l, r)   => wk_r(l, pm, wk_r(r, pm, acc))
+    If(c, t, x)     => wk_r(c, pm, wk_r(t, pm, wk_r(x, pm, acc)))
+    LetIn(nm, v, b) => wk_r(v, pm, wk_r(b, pm, acc))
+    Call(nm, args)  => wk_rs(args, pm, if wk_prim(nm) or wk_cut(nm) then acc else if nm == "sys_call" then (if wk_host(args) or wk_memcall(args) then acc else Cons("r!__w_sys", acc)) else wk_add(wp_rkey(pm, nm), acc))
+    _               => acc
+## callee -> its callers
+fn wk_edges(refs, key, m) = match refs
+    Nil        => m
+    Cons(h, t) => wk_edges(t, key, sm_put(m, h, Cons(key, wk_or(sm_get(m, h)))))
+fn wk_or(got) = match got
+    Nil        => Nil
+    Cons(h, t) => h
+fn wk_umap(stmts, pm, m) = match stmts
+    Nil        => m
+    Cons(h, t) => wk_umap(t, pm, wk_umap1(h, pm, m))
+fn wk_umap1(s, pm, m) = match s
+    Fn(nm, ps, body) => wk_edges(wk_u(wp_of(pm, nm).body, pm, Nil), nm, m)
+    _                => m
+fn wk_rmaps(texts, pm, m) = match texts
+    Nil        => m
+    Cons(h, t) => wk_rmaps(t, pm, wk_rmap(lumec_parse(h), pm, m))
+fn wk_rmap(stmts, pm, m) = match stmts
+    Nil        => m
+    Cons(h, t) => wk_rmap(t, pm, wk_rmap1(h, pm, m))
+fn wk_rmap1(s, pm, m) = match s
+    Fn(nm, ps, body) => wk_edges(wk_r(wp_of(pm, "r!" + nm).body, pm, Nil), "r!" + nm, m)
+    _                => m
+fn wk_reach(todo, rm, seen) = match todo
+    Nil        => seen
+    Cons(h, t) => if sm_has(seen, h) == 1 then wk_reach(t, rm, seen) else wk_reach(app(wk_or(sm_get(rm, h)), t), rm, sm_put(seen, h, 1))
+fn wk_has(xs, gc) = match xs
+    Nil        => false
+    Cons(h, t) => sm_has(gc, h) == 1 or wk_has(t, gc)
+## whether evaluating e can collect
+fn wk_ugc(e, pm) = if lisleaf(e) == 1 then false else wk_has(wk_u(e, pm, Nil), pm.gc)
+fn wk_rgc(e, pm) = if lisleaf(e) == 1 then false else wk_has(wk_r(e, pm, Nil), pm.gc)
+
+## --- functions ---------------------------------------------------------------------------------------------------------------
+## cx = {e: name -> local, dep: blocks between here and the start of the function, tl: 1 in tail position, key, np, fr: 1
+## when the function keeps a frame in the shadow stack, raw, pr: 1 when cells are reused in place, dv}
+## The locals of a function: its parameters, the caller's shadow stack pointer, its own frame, three scratch words, then
+## one for every name and temporary.
+fn wx_sp0(cx) = cx.np
+fn wx_fp(cx) = cx.np + 1
+fn wx_x(cx) = cx.np + 2
+fn wx_y(cx) = cx.np + 3
+fn wx_r(cx) = cx.np + 4
+fn wx_in(cx, k) = {cx with dep: cx.dep + k}
+fn wx_val(cx) = if cx.tl == 0 then cx else {cx with tl: 0}
+fn wx_fidx(key, st) = match sm_get(st.fx, key)
+    Cons(h, t) => {i: h, st: st}
+    Nil        => {i: st.nf, st: {st with fx: sm_put(st.fx, key, st.nf), fq: Cons(key, st.fq), nf: st.nf + 1}}
+fn wx_callk(key, st) = let f = wx_fidx(key, st) in wo(f.st, op_call(f.i))
+## a call in tail position gives its shadow frame back and replaces the frame of the machine stack
+fn wx_call(key, cx, st) = if cx.tl == 0 then wx_callk(key, st) else let f = wx_fidx(key, st) in wo(f.st, (if cx.fr == 1 then op_get(wx_sp0(cx)) + op_gset(0) else "") + op_rcall(f.i))
+fn wx_rt(nm, st) = wx_callk("r!" + nm, st)
+## keeps local l in the next slot of the frame
+fn wx_keep(l, cx, st) = if cx.fr == 0 then st else wo({st with ns: st.ns + 1}, op_get(wx_fp(cx)) + op_get(l) + op_store(8 * st.ns))
+fn wx_keepat(l, slot, cx, st) = if cx.fr == 0 then st else wo(st, op_get(wx_fp(cx)) + op_get(l) + op_store(8 * slot))
+## whether a value can be a cell that nothing else keeps
+fn wx_ptr(e, raw) = match e
+    Num(n)          => false
+    Str(v)          => false
+    Var(x)          => false
+    Bin(op, l, r)   => if op == "+" or op == "-" or op == "*" or op == "/" or op == "%" or op == "+%" or op == "-%" or op == "*%" then true else false
+    If(c, t, x)     => wx_ptr(t, raw) or wx_ptr(x, raw)
+    LetIn(nm, v, b) => true
+    Call(nm, args)  => if raw == 1 then not (nm == "store64" or nm == "store8" or nm == "store32" or nm == "load8" or nm == "sym_addr") else not (nm == "count" or nm == "ord" or nm == "_constlist_")
+    _               => true
+fn wx_env(cx, nm) = match sm_get(cx.e, nm)
+    Cons(h, t) => h
+    Nil        => 0 - 1
+fn wx_bind(cx, nm, l) = {cx with e: sm_put(cx.e, nm, l)}
+
+## --- arguments: left to right. A computed argument that something after it can collect goes to a local and to the shadow
+## frame; the rest stay on the operand stack
+fn wa_gc(e, cx, pm) = if cx.fr == 0 then false else if cx.raw == 1 then wk_rgc(e, pm) else wk_ugc(e, pm)
+fn wa_last(xs, i, k, cx, pm) = match xs
+    Nil        => k
+    Cons(h, t) => wa_last(t, i + 1, (if wa_gc(h, cx, pm) then i else k), cx, pm)
+fn wa_e(e, cx, pm, st) = if cx.raw == 1 then wr_e(e, wx_val(cx), pm, st) else wu_e(e, wx_val(cx), pm, st)
+fn wa_args(xs, cx, pm, st) = wa_args2(xs, (if cx.fr == 0 then 0 - 1 else wa_last(xs, 0, 0 - 1, cx, pm)), cx, pm, st)
+fn wa_args2(xs, k, cx, pm, st) = if k <= 0 then wa_push(xs, cx, pm, st) else let s = wa_save(xs, 0, k, cx, pm, st, Nil) in wa_push(s.xs, cx, pm, s.st)
+fn wa_push(xs, cx, pm, st) = match xs
+    Nil        => st
+    Cons(h, t) => wa_push(t, cx, pm, wa_one(h, cx, pm, st))
+## `#l` is a local that already holds the argument
+fn wa_one(h, cx, pm, st) = match h
+    Var(x) => if ord_at(x, 0) == 35 then wo(st, op_get(toint(slice(x, 1, count(x))))) else wa_e(h, cx, pm, st)
+    _      => wa_e(h, cx, pm, st)
+fn wa_save(xs, i, k, cx, pm, st, acc) = match xs
+    Nil        => {xs: rev(acc), st: st}
+    Cons(h, t) => if i >= k or lisleaf(h) == 1 then wa_save(t, i + 1, k, cx, pm, st, Cons(h, acc)) else let l = wa_tmp(h, cx, pm, st) in wa_save(t, i + 1, k, cx, pm, l.st, Cons(Var("#" + str(l.l)), acc))
+fn wa_tmp(h, cx, pm, st) = let a = wa_e(h, cx, pm, st) in let l = a.nl in let b = wo(ws_local(a), op_set(l)) in {l: l, st: if wx_ptr(h, cx.raw) then wx_keep(l, cx, b) else b}
+## a cell is made after its fields are worked out, and making it can collect: every computed field is kept
+fn wa_all(xs, cx, pm, st) = wa_save(xs, 0, 1000000, cx, pm, st, Nil)
+
+## --- expressions of the program ---------------------------------------------------------------------------------------------
+fn wu_const(n, st) = if lfits63(n) then wo(st, op_c64(lintword(n))) else wx_rt("mkint", wo(st, op_c64(n)))
+fn wu_at(r) = wo(r.st, op_c64(r.a))
+fn wu_var(nm, cx, st) = if isctor(nm) then wu_at(wd_ctor(st, nm, 0)) else let l = wx_env(cx, nm) in if l >= 0 then wo(st, op_get(l)) else if nm == "true" then wo(st, op_c64(3)) else if nm == "false" then wo(st, op_c64(1)) else ctfail("lume: codegen error [C0002]: '" + nm + "' has no value here\n")
+fn wu_bool(st) = wo(st, op_ext() + op_c64(1) + chr(134) + op_c64(1) + chr(132))
+fn wu_e(e, cx, pm, st) = match e
+    Num(n)          => wu_const(n, st)
+    Str(v)          => wu_at(wd_str(st, v))
+    Var(nm)         => wu_var(nm, cx, st)
+    Bin(op, l, r)   => wu_bin(op, l, r, e, wx_val(cx), pm, st)
+    If(c, t, x)     => wu_if(c, t, x, cx, pm, st)
+    LetIn(nm, v, b) => wu_let(nm, v, b, cx, pm, st)
+    Call(nm, args)  => wu_call(nm, args, cx, pm, st)
+    Rec(items)      => wu_rec(items, e, wx_val(cx), pm, st)
+    RecT(tn, items) => wu_rec(items, e, wx_val(cx), pm, st)
+    Field(o, k)     => wu_field(o, k, wx_val(cx), pm, st)
+    Match(sc, arms) => wu_match(sc, arms, cx, pm, st)
+    _               => ctfail("lume: codegen error [C0001]: unsupported expression in the WebAssembly code generator\n")
+fn wu_let(nm, v, b, cx, pm, st) = let a = wu_e(v, wx_val(cx), pm, st) in let l = a.nl in let s = wo(ws_local(a), op_set(l)) in let k = (if wx_ptr(v, 0) then wx_keep(l, cx, s) else s) in let dv = (if ldec_expr(v, cx.dv) then Cons(nm, ldec_remove(cx.dv, nm)) else ldec_remove(cx.dv, nm)) in wu_e(b, {wx_bind(cx, nm, l) with dv: dv}, pm, k)
+## a chain of `else if` is one block with an exit for each arm
+fn wu_if(c, t, x, cx, pm, st) = if wy_is(c) then wy_try(t, x, cx, pm, st) else wo(wu_ifs(c, t, x, wx_in(cx, 1), pm, wo(st, op_blockv())), op_end())
+fn wu_ifs(c, t, x, cx, pm, st) = let a = wo(wc_e(c, wx_val(cx), pm, st), op_if()) in let b = wo(wu_e(t, wx_in(cx, 1), pm, a), op_br(1) + op_end()) in wu_else(x, cx, pm, b)
+fn wu_else(x, cx, pm, st) = match x
+    If(c, t, y) => if wy_is(c) then wu_e(x, cx, pm, st) else wu_ifs(c, t, y, cx, pm, st)
+    _           => wu_e(x, cx, pm, st)
+
+## --- conditions: an i32, 1 or 0
+fn wc_e(e, cx, pm, st) = match e
+    Bin(op, l, r) => if op == "and" then wo(wc_e(r, wx_in(cx, 1), pm, wo(wc_e(l, cx, pm, st), op_ifc())), op_else() + op_c32(0) + op_end()) else if op == "or" then wo(wc_e(r, wx_in(cx, 1), pm, wo(wc_e(l, cx, pm, st), op_ifc() + op_c32(1) + op_else())), op_end()) else if wc_iscmp(op) and not (ldec_expr(l, cx.dv) and ldec_expr(r, cx.dv)) then wc_cmp(op, l, r, cx, pm, st) else wc_val(wu_e(e, cx, pm, st), cx)
+    Call(nm, args) => if nm == "__lume_is_err" and len(args) == 1 then wo(wu_e(e, cx, pm, st), op_c64(1) + chr(82)) else wc_val(wu_e(e, cx, pm, st), cx)
+    _             => wc_val(wu_e(e, cx, pm, st), cx)
+fn wc_val(st, cx) = wo(wx_rt("__rt_cond", st), op_c64(1) + chr(82))
+fn wc_iscmp(op) = op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">="
+fn wc_op(op) = if op == "==" then chr(81) else if op == "!=" then chr(82) else if op == "<" then chr(83) else if op == ">" then chr(85) else if op == "<=" then chr(87) else chr(89)
+fn wc_cmp(op, l, r, cx, pm, st) = if op == "==" or op == "!=" then wc_eq(op, l, r, cx, pm, st) else if lsmallnum(r) == 1 then wc_cmpk(op, lintword(lnumval(r)), cx, wa_e(l, cx, pm, st)) else let a = wo(wa_args(Cons(l, Cons(r, Nil)), cx, pm, st), op_set(wx_y(cx)) + op_tee(wx_x(cx)) + op_get(wx_y(cx)) + chr(131) + op_boxed() + op_ifc() + op_get(wx_x(cx)) + op_get(wx_y(cx))) in wo(wx_rt("cmpv", a), op_c64(0) + wc_op(op) + op_else() + op_get(wx_x(cx)) + op_get(wx_y(cx)) + wc_op(op) + op_end())
+fn wc_cmpk(op, w, cx, a) = wo(wx_rt("cmpv", wo(a, op_tee(wx_x(cx)) + op_boxed() + op_ifc() + op_get(wx_x(cx)) + op_c64(w))), op_c64(0) + wc_op(op) + op_else() + op_get(wx_x(cx)) + op_c64(w) + wc_op(op) + op_end())
+fn wc_eq(op, l, r, cx, pm, st) = if limm(r) == 1 then wo(wa_e(l, cx, pm, st), op_c64(limmword(r)) + wc_op(op)) else if limm(l) == 1 then wo(wa_e(r, cx, pm, st), op_c64(limmword(l)) + wc_op(op)) else wo(wx_rt("eqv", wa_args(Cons(l, Cons(r, Nil)), cx, pm, st)), op_c64(1) + wc_op(op))
+
+## --- operators: two small ints are worked out in place (one test of both tags, one of the overflow), the rest by the runtime
+fn wu_bin(op, l, r, e, cx, pm, st) = if op == "and" or op == "or" then wu_bool(wc_e(e, cx, pm, st)) else if op == "+" and lstr_chain_head(l) == 1 then wu_chain(l, r, e, cx, pm, st) else wu_bin2(op, l, r, e, cx, pm, st)
+fn wu_chain(l, r, e, cx, pm, st) = let c = lstr_chain(e, Nil) in if c.ok == 1 then wu_at(wd_str(st, joinall(own c.acc))) else wu_bin2("+", l, r, e, cx, pm, st)
+fn wu_bin2(op, l, r, e, cx, pm, st) = if ldec_expr(l, cx.dv) and ldec_expr(r, cx.dv) then wu_dec(op, wa_args(Cons(l, Cons(r, Nil)), cx, pm, st)) else if wc_iscmp(op) then wu_bool(wc_e(e, cx, pm, st)) else if (op == "/" or op == "%") and ldm_lit(r) == 1 then wu_divk(op, lnumval(r), cx, wa_e(l, cx, pm, st)) else if (op == "+" or op == "-") and lsmallnum(r) == 1 then wu_addk(op, lnumval(r), cx, wa_e(l, cx, pm, st)) else wu_arith(op, cx, wa_args(Cons(l, Cons(r, Nil)), cx, pm, st))
+fn wu_dec(op, st) = if op == "+" then wx_callk("decimal_add", st) else if op == "-" then wx_callk("decimal_sub", st) else if op == "*" then wx_callk("decimal_mul", st) else if op == "/" then wx_callk("decimal_div", st) else wu_bool(wo(wx_callk("decimal_compare", st), op_c64(1) + wc_op(op)))
+fn wu_divk(op, k, cx, a) = wo(wx_rt(lbin_rt(op), wo(a, op_tee(wx_x(cx)) + op_boxed() + op_ifv() + op_get(wx_x(cx)) + op_c64(lintword(k)))), op_else() + op_get(wx_x(cx)) + op_c64(1) + chr(135) + op_c64(k) + (if op == "/" then chr(127) else chr(129)) + op_c64(1) + chr(134) + op_c64(1) + chr(132) + op_end())
+## x + k and x - k: the sum left the word exactly when it moved the wrong way
+fn wu_addk(op, k, cx, a) = let x = wx_x(cx) in let y = wx_r(cx) in let d = (if op == "+" then 2 * k else 0 - 2 * k) in wo(wx_rt((if op == "+" then "addv" else "__rt_sub"), wo(a, op_set(x) + op_blockv() + op_block() + op_get(x) + op_boxed() + op_brif(0) + op_get(x) + op_c64(d) + chr(124) + op_tee(y) + op_get(x) + (if d >= 0 then chr(83) else chr(85)) + op_brif(0) + op_get(y) + op_br(1) + op_end() + op_get(x) + op_c64(lintword(k)))), op_end())
+fn wu_arith(op, cx, a) = if op == "+" or op == "-" or op == "*" then wu_arith2(op, wx_x(cx), wx_y(cx), wx_r(cx), a) else wx_rt(lbin_rt(op), a)
+fn wu_arith2(op, x, y, r, a) = wo(wx_rt((if op == "+" then "addv" else if op == "-" then "__rt_sub" else "__rt_mul"), wo(a, op_set(y) + op_set(x) + op_blockv() + op_block() + op_get(x) + op_get(y) + chr(131) + op_boxed() + op_brif(0) + wu_fast(op, x, y, r) + op_br(1) + op_end() + op_get(x) + op_get(y))), op_end())
+fn wu_fast(op, x, y, r) = if op == "+" then op_get(x) + op_c64(1) + chr(125) + op_get(y) + chr(124) + op_tee(r) + op_get(x) + chr(133) + op_get(r) + op_get(y) + chr(133) + chr(131) + op_c64(0) + chr(83) + op_brif(0) + op_get(r) else if op == "-" then op_get(x) + op_get(y) + chr(125) + op_tee(r) + op_get(x) + chr(133) + op_get(x) + op_get(y) + chr(133) + chr(131) + op_c64(0) + chr(83) + op_brif(0) + op_get(r) + op_c64(1) + chr(124) else op_get(x) + op_c64(1) + chr(135) + op_tee(r) + op_c64(1073741824) + chr(124) + op_c64(2147483648) + chr(90) + op_get(y) + op_c64(2147483648) + chr(124) + op_c64(4294967296) + chr(90) + chr(114) + op_brif(0) + op_get(r) + op_get(y) + op_c64(1) + chr(125) + chr(126) + op_c64(1) + chr(124)
+
+## --- cells
+fn wu_cell(desc, vals, cx, pm) = let s = wa_all(vals, cx, pm, desc.st) in let a = wx_rt("alloc", wo(s.st, op_c64(8 * (len(vals) + 1)))) in let p = a.nl in wo(wu_fields(s.xs, 8, p, cx, pm, wo(ws_local(a), op_tee(p) + op_wrap() + op_c64(desc.a) + op_store(0))), op_get(p))
+fn wu_fields(xs, off, p, cx, pm, st) = match xs
+    Nil        => st
+    Cons(h, t) => wu_fields(t, off + 8, p, cx, pm, wo(wa_one(h, cx, pm, wo(st, op_get(p) + op_wrap())), op_store(off)))
+fn wu_rec(items, e, cx, pm, st) = if lconst_elems(lvalsof(items)) == 1 then wu_at(wd_word(e, st)) else wu_cell(wd_shape(st, wd_names(items)), lvalsof(items), cx, pm)
+## r.name: each read site remembers the shape it saw last and the place of the field in it (16 bytes of __w_ic)
+fn wu_field(o, k, cx, pm, st) = let a = wu_e(o, cx, pm, st) in let d = wd_key(a, k) in let ic = wt_sym("__w_ic", pm, d.st) in let c = ic.a + 16 * (ic.st.ic % 32768) in let x = wx_x(cx) in wo(wx_rt("__rt_recget_ic", wo({ic.st with ic: ic.st.ic + 1}, op_set(x) + op_blockv() + op_block() + op_get(x) + op_wrap() + op_c32(7) + chr(113) + op_brif(0) + op_get(x) + chr(80) + op_brif(0) + op_get(x) + op_wrap() + op_load(0) + op_c32(c) + op_load(0) + chr(82) + op_brif(0) + op_get(x) + op_wrap() + op_c32(c) + op_load(8) + op_wrap() + chr(106) + op_load(0) + op_br(1) + op_end() + op_get(x) + op_c64(d.a) + op_c64(c))), op_end())
+
+## --- calls
+fn wu_bv(nm) = if nm == "bit_and" or nm == "bv_and" then "__w_and" else if nm == "bit_or" or nm == "bv_or" then "__w_or" else if nm == "bit_xor" or nm == "bv_xor" then "__w_xor" else if nm == "bit_shl" or nm == "bv_shl" then "__w_shl" else if nm == "bit_shr" or nm == "bv_shr" then "__w_shr" else if nm == "bv_add_u8" then "__w_add8" else if nm == "bv_sub_u8" then "__w_sub8" else "__w_mul8"
+## and / or / xor of two small ints are the same operation on their words
+fn wu_bits(nm, args, cx, pm, st) = let h = wu_bv(nm) in let a = wa_args(args, cx, pm, st) in if h == "__w_and" or h == "__w_or" or h == "__w_xor" then wu_bits2(h, wx_x(cx), wx_y(cx), a) else wx_rt(h, a)
+fn wu_bits2(h, x, y, a) = wo(wx_rt(h, wo(a, op_set(y) + op_tee(x) + op_get(y) + chr(131) + op_boxed() + op_ifv() + op_get(x) + op_get(y))), op_else() + op_get(x) + op_get(y) + (if h == "__w_and" then chr(131) else if h == "__w_or" then chr(132) else chr(133) + op_c64(1) + chr(132)) + op_end())
+fn wu_call(nm, args, cx, pm, st) = let n = len(args) in if isctor(nm) then (if n == 0 then wu_at(wd_ctor(st, nm, 0)) else wu_cell(wd_ctor(st, nm, n), args, wx_val(cx), pm)) else if nm == "_constlist_" then wu_at(wd_list(args, st)) else if nm == cx.key and n == cx.np and cx.tl == 1 then wu_self(args, cx, pm, st) else if sm_has(pm.uf, nm) == 1 then wu_known(nm, n, args, cx, pm, st) else wu_prim(nm, n, args, cx, pm, st)
+fn wu_known(nm, n, args, cx, pm, st) = let k = len(wp_of(pm, nm).ps) in if k != n then ctfail("lume: codegen error [R0202]: '" + nm + "' takes " + str(k) + " arguments, not " + str(n) + "\n") else wx_call(nm, cx, wa_args(args, wx_val(cx), pm, st))
+fn wu_prim(nm, n, args, cx, pm, st) = if nm == "sys_call" and n == 6 then wx_rt("__w_usys", wa_args(args, wx_val(cx), pm, st)) else if nm == "buf_addr" and n == 1 then wx_rt("__w_bufaddr", wa_args(args, wx_val(cx), pm, st)) else if nm == "__lume_is_err" and n == 1 then wu_iserr(args, cx, pm, st) else if nm == "__perceus_reuse_2" then wx_rt("__w_reuse2", wa_args(args, wx_val(cx), pm, st)) else if nm == "__perceus_reuse_1" then wx_rt("__w_reuse1", wa_args(args, wx_val(cx), pm, st)) else if nm == "ord" and n == 1 and lord_at_args(args).ok == 1 then (let oa = lord_at_args(args) in wx_call("r!ord_at", cx, wa_args(Cons(oa.s, Cons(oa.i, Nil)), wx_val(cx), pm, st))) else wu_prim2(nm, n, args, cx, pm, st)
+fn wu_prim2(nm, n, args, cx, pm, st) = if lis_bv2_call(nm) and n == 2 then wu_bits(nm, args, wx_val(cx), pm, st) else if lis_bv1_call(nm) and n == 1 then wx_rt((if nm == "bv_u8" then "__w_u8" else "__w_not8"), wa_args(args, wx_val(cx), pm, st)) else if nm == "ct_eq" and n == 2 then wx_rt("__w_cteq", wa_args(args, wx_val(cx), pm, st)) else if nm == "ct_select" and n == 3 then wx_rt("__w_ctsel", wa_args(args, wx_val(cx), pm, st)) else if (nm == "forall_range" or nm == "exists_range") and n == 4 then wu_quant(nm, args, wx_val(cx), pm, st) else if sm_has(pm.rf, nm) == 1 then wu_rtcall(nm, n, args, cx, pm, st) else wt_fail("'" + nm + "' is not available in a WebAssembly module (it needs the operating system or the hardware of the native targets)")
+fn wu_rtcall(nm, n, args, cx, pm, st) = let k = len(wp_of(pm, "r!" + nm).ps) in if k != n then ctfail("lume: codegen error [R0202]: '" + nm + "' takes " + str(k) + " arguments, not " + str(n) + "\n") else wx_call("r!" + nm, cx, wa_args(args, wx_val(cx), pm, st))
+fn wu_iserr(args, cx, pm, st) = let a = wa_args(args, wx_val(cx), pm, st) in let d1 = wd_ctor(a, "Err", 1) in let d0 = wd_ctor(d1.st, "Err", 0) in wx_rt("__w_iserr", wo(d0.st, op_c64(d1.a) + op_c64(d0.a) + op_c64(if cx.key == "run_errdefer" then 1 else 0)))
+## a call of the function itself in tail position: the parameters that change are written, then back to the start
+fn wu_self(args, cx, pm, st) = let k = wu_moved(args, 0, cx) in let a = wa_args(wu_pick(args, 0, cx), wx_val(cx), pm, st) in wo(wu_setps(rev(k), cx, a), op_br(cx.dep))
+fn wu_stays(e, i, cx) = match e
+    Var(x) => if isctor(x) then false else wx_env(cx, x) == i
+    _      => false
+fn wu_moved(xs, i, cx) = match xs
+    Nil        => Nil
+    Cons(h, t) => if wu_stays(h, i, cx) then wu_moved(t, i + 1, cx) else Cons({i: i, p: wu_ptrarg(h, cx)}, wu_moved(t, i + 1, cx))
+## a variable that moves to another parameter must be kept in that parameter's slot (its own slot may be written next)
+fn wu_ptrarg(h, cx) = match h
+    Var(x) => not (isctor(x))
+    _      => wx_ptr(h, cx.raw)
+fn wu_pick(xs, i, cx) = match xs
+    Nil        => Nil
+    Cons(h, t) => if wu_stays(h, i, cx) then wu_pick(t, i + 1, cx) else Cons(h, wu_pick(t, i + 1, cx))
+fn wu_setps(ks, cx, st) = match ks
+    Nil        => st
+    Cons(h, t) => let a = wo(st, op_set(h.i)) in wu_setps(t, cx, if h.p then wx_keepat(h.i, h.i, cx, a) else a)
+## forall_range(k, lo, hi, p) and exists_range
+fn wu_quant(nm, args, cx, pm, st) = let v = lqvar(lqhead(args)) in let a1 = lqrest(args) in let a2 = lqrest(a1) in let all = (if nm == "forall_range" then 1 else 0) in let lo = wa_tmp(lqhead(a1), cx, pm, st) in let hi = wa_tmp(lqhead(a2), cx, pm, lo.st) in let b = wx_rt("cmpv", wo(hi.st, op_blockv() + op_loop() + op_get(lo.l) + op_get(hi.l))) in let c = wo(b, op_c64(0) + chr(85) + op_if() + op_c64(if all == 1 then 3 else 1) + op_br(2) + op_end()) in let p = wc_e(lqhead(lqrest(a2)), wx_bind(wx_in(cx, 2), v, lo.l), pm, c) in let q = wx_rt("__rt_qnext", wo(p, (if all == 1 then chr(69) else "") + op_if() + op_c64(if all == 1 then 1 else 3) + op_br(2) + op_end() + op_get(lo.l))) in wo(q, op_tee(lo.l) + chr(80) + op_if() + op_c64(if all == 1 then 3 else 1) + op_br(2) + op_end() + op_br(0) + op_end() + op_stop() + op_end())
+
+## --- match: one block per arm, left at the first test that fails. The word that tells a constructor (the descriptor the
+## cell points at; a constructor without fields is its own descriptor) is read once for the value itself.
+fn wm_hasctor(arms) = match arms
+    Nil        => false
+    Cons(h, t) => wm_isctor(h.pat) or wm_hasctor(t)
+fn wm_isctor(p) = match p
+    PCons(tag, subs) => true
+    _                => false
+fn wm_scrut(sc, cx) = match sc
+    Var(x) => if isctor(x) then 0 - 1 else wx_env(cx, x)
+    _      => 0 - 1
+## the head word of the value on the stack
+fn wm_head(x) = op_tee(x) + op_wrap() + op_c32(7) + chr(113) + chr(4) + chr(126) + op_get(x) + op_else() + op_get(x) + op_wrap() + op_load(0) + op_end()
+fn wu_match(sc, arms, cx, pm, st) = let l0 = wm_scrut(sc, cx) in if l0 >= 0 then wu_match2(l0, arms, cx, pm, st) else let a = wa_tmp(sc, wx_val(cx), pm, st) in wu_match2(a.l, arms, cx, pm, a.st)
+fn wu_match2(l, arms, cx, pm, st) = if wm_hasctor(arms) then let h = st.nl in wu_match3(l, h, arms, cx, pm, wo(ws_local(st), op_get(l) + wm_head(wx_x(cx)) + op_set(h))) else wu_match3(l, 0 - 1, arms, cx, pm, st)
+fn wu_match3(l, h, arms, cx, pm, st) = let a = wm_arms(l, h, arms, cx, pm, wo(st, op_blockv())) in wo(wx_rt("__rt_no_match", a), op_end())
+fn wm_arms(l, h, arms, cx, pm, st) = match arms
+    Nil        => st
+    Cons(a, t) => let s1 = wm_test(a.pat, op_get(l), h, cx, wo(st, op_block())) in let s2 = wm_binds(a.pat, op_get(l), cx, s1) in let s3 = wu_e(a.body, wx_in(s2.cx, 2), pm, s2.st) in wm_arms(l, h, t, cx, pm, wo(s3, op_br(1) + op_end()))
+fn wm_sub(acc, k) = acc + op_wrap() + op_load(8 * (k + 1))
+fn wm_test(p, acc, h, cx, st) = match p
+    PInt(n)          => if lfits63(n) then wo(st, acc + op_c64(lintword(n)) + chr(82) + op_brif(0)) else wo(wx_rt("eqv", wx_rt("mkint", wo(st, acc + op_c64(n)))), op_c64(1) + chr(82) + op_brif(0))
+    PStr(v)          => if count(v) <= 7 then wo(st, acc + op_c64(lsso_word(v, count(v))) + chr(82) + op_brif(0)) else let d = wd_strcell(st, v) in wo(wx_rt("eqv", wo(d.st, acc + op_c64(d.a))), op_c64(1) + chr(82) + op_brif(0))
+    PCons(tag, subs) => wm_tsubs(subs, 0, acc, cx, wm_tag(wd_ctor(st, tag, len(subs)), acc, h, cx))
+    _                => st
+fn wm_tag(d, acc, h, cx) = wo(d.st, (if h >= 0 then op_get(h) else acc + wm_head(wx_x(cx))) + op_c64(d.a) + chr(82) + op_brif(0))
+fn wm_tsubs(subs, k, acc, cx, st) = match subs
+    Nil        => st
+    Cons(h, t) => wm_tsubs(t, k + 1, acc, cx, wm_test(h, wm_sub(acc, k), 0 - 1, cx, st))
+## the names a pattern binds. The cell they come from is kept, so they need no slot of their own, except in a function
+## that writes a cell again (a reused cell gives other fields)
+fn wm_binds(p, acc, cx, st) = match p
+    PBind(nm)        => let l = st.nl in let a = wo(ws_local(st), acc + op_set(l)) in {cx: wx_bind(cx, nm, l), st: if cx.pr == 1 then wx_keep(l, cx, a) else a}
+    PCons(tag, subs) => wm_bsubs(subs, 0, acc, cx, st)
+    _                => {cx: cx, st: st}
+fn wm_bsubs(subs, k, acc, cx, st) = match subs
+    Nil        => {cx: cx, st: st}
+    Cons(h, t) => let r = wm_binds(h, wm_sub(acc, k), cx, st) in wm_bsubs(t, k + 1, acc, r.cx, r.st)
+
+## --- the runtime: machine words ------------------------------------------------------------------------------------------------
+fn wr_e(e, cx, pm, st) = match e
+    Num(n)          => wo(st, op_c64(n))
+    Str(v)          => wu_at(wd_cstr(st, v))
+    Var(x)          => let l = wx_env(cx, x) in if l >= 0 then wo(st, op_get(l)) else wt_fail("unknown name '" + x + "' in '" + cx.key + "'")
+    Bin(op, a, b)   => if op == "and" or op == "or" or wc_iscmp(op) then wo(wq_e(e, wx_val(cx), pm, st), op_ext()) else wo(wa_args(Cons(a, Cons(b, Nil)), wx_val(cx), pm, st), wr_op(op))
+    If(c, t, x)     => wo(wr_ifs(c, t, x, wx_in(cx, 1), pm, wo(st, op_blockv())), op_end())
+    LetIn(nm, v, b) => let a = wr_e(v, wx_val(cx), pm, st) in let l = a.nl in let s = wo(ws_local(a), op_set(l)) in wr_e(b, wx_bind(cx, nm, l), pm, if wx_ptr(v, 1) then wx_keep(l, cx, s) else s)
+    Call(g, args)   => wr_call(g, len(args), args, cx, pm, st)
+    _               => wt_fail("'" + cx.key + "' uses a value that is not a machine word")
+fn wr_op(op) = if op == "+" or op == "+%" then chr(124) else if op == "-" or op == "-%" then chr(125) else if op == "*" or op == "*%" then chr(126) else if op == "/" then chr(127) else chr(129)
+fn wr_ifs(c, t, x, cx, pm, st) = let a = wo(wq_e(c, wx_val(cx), pm, st), op_if()) in let b = wo(wr_e(t, wx_in(cx, 1), pm, a), op_br(1) + op_end()) in wr_else(x, cx, pm, b)
+fn wr_else(x, cx, pm, st) = match x
+    If(c, t, y) => wr_ifs(c, t, y, cx, pm, st)
+    _           => wr_e(x, cx, pm, st)
+fn wq_e(e, cx, pm, st) = match e
+    Bin(op, l, r) => if op == "and" then wo(wq_e(r, wx_in(cx, 1), pm, wo(wq_e(l, cx, pm, st), op_ifc())), op_else() + op_c32(0) + op_end()) else if op == "or" then wo(wq_e(r, wx_in(cx, 1), pm, wo(wq_e(l, cx, pm, st), op_ifc() + op_c32(1) + op_else())), op_end()) else if wc_iscmp(op) then wo(wa_args(Cons(l, Cons(r, Nil)), cx, pm, st), wc_op(op)) else wq_val(wr_e(e, cx, pm, st))
+    _             => wq_val(wr_e(e, cx, pm, st))
+fn wq_val(st) = wo(st, op_c64(0) + chr(82))
+fn wr_name(e) = match e
+    Str(v) => v
+    _      => wt_fail("sym_addr takes a string literal")
+## an address: a constant added to it goes into the instruction
+fn wr_addr(e, cx, pm, st) = match e
+    Bin(op, a, b) => if op == "+" and wr_small(b) then {off: lnumval(b), st: wo(wa_e(a, cx, pm, st), op_wrap())} else {off: 0, st: wo(wa_e(e, cx, pm, st), op_wrap())}
+    _             => {off: 0, st: wo(wa_e(e, cx, pm, st), op_wrap())}
+fn wr_small(e) = match e
+    Num(n) => n >= 0 and n < 1048576
+    _      => false
+fn wr_mem(g, args, cx, pm, st) = let a = wr_addr(lqhead(args), wx_val(cx), pm, st) in if g == "load8" then wo(a.st, chr(49) + chr(0) + wl_u(a.off)) else if g == "load32" then wo(a.st, chr(53) + chr(0) + wl_u(a.off)) else if g == "load64" then wo(a.st, chr(41) + chr(0) + wl_u(a.off)) else if wa_gc(lqhead(lqrest(args)), cx, pm) then wr_store2(g, args, cx, pm, st) else wo(wa_e(lqhead(lqrest(args)), cx, pm, a.st), wr_stop(g) + wl_u(a.off) + op_c64(0))
+fn wr_stop(g) = if g == "store8" then chr(60) + chr(0) else if g == "store32" then chr(62) + chr(0) else chr(55) + chr(0)
+## a stored value whose computation can collect: the address is worked out again into a local first
+fn wr_store2(g, args, cx, pm, st) = let v = wa_args(args, wx_val(cx), pm, st) in wo(v, op_set(wx_y(cx)) + op_wrap() + op_get(wx_y(cx)) + wr_stop(g) + wl_u(0) + op_c64(0))
+fn wr_bit(g) = if g == "bit_and" then chr(131) else if g == "bit_or" then chr(132) else if g == "bit_xor" then chr(133) else if g == "bit_shl" then chr(134) else chr(135)
+fn wr_fp(g, cx) = let tof = chr(191) in if g == "fp_sqrt" then tof + chr(159) + chr(189) else if g == "fp_of_int" then chr(185) + chr(189) else if g == "fp_trunc" then tof + op_tee(wx_y(cx)) else ""
+fn wr_fp2(g) = chr(189)
+fn wr_fpbin(g) = if g == "fp_add" then chr(160) else if g == "fp_sub" then chr(161) else if g == "fp_mul" then chr(162) else chr(163)
+fn wr_f2(cx) = op_set(wx_y(cx)) + chr(191) + op_get(wx_y(cx)) + chr(191)
+fn wr_fpcall(g, args, cx, pm, st) = let a = wa_args(args, wx_val(cx), pm, st) in if g == "fp_sqrt" then wo(a, chr(191) + chr(159) + chr(189)) else if g == "fp_of_int" then wo(a, chr(185) + chr(189)) else if g == "fp_trunc" then wo(a, wr_trunc(cx)) else if g == "fp_cmp" then wo(a, wr_fcmp(cx)) else wo(a, wr_f2(cx) + wr_fpbin(g) + chr(189))
+## cvttsd2si: a value outside the int range (and a NaN) gives the most negative int
+fn wr_trunc(cx) = let x = wx_x(cx) in op_tee(x) + chr(191) + chr(153) + chr(68) + chr(0) + chr(0) + chr(0) + chr(0) + chr(0) + chr(0) + chr(224) + chr(67) + chr(99) + op_ifv() + op_get(x) + chr(191) + chr(252) + chr(6) + op_else() + op_c64(0 - 9223372036854775807 - 1) + op_end()
+## -1, 0, 1, or 2 when either is a NaN
+fn wr_fcmp(cx) = let x = wx_x(cx) in let y = wx_y(cx) in let a = op_get(x) + chr(191) + op_get(y) + chr(191) in op_set(y) + op_set(x) + a + chr(99) + op_ifv() + op_c64(0 - 1) + op_else() + a + chr(100) + op_ifv() + op_c64(1) + op_else() + a + chr(97) + op_ifv() + op_c64(0) + op_else() + op_c64(2) + op_end() + op_end() + op_end()
+fn wr_call(g, n, args, cx, pm, st) = if rw_mem(g) then wr_mem(g, args, cx, pm, st) else if rw_isbit(g) and n == 2 then wo(wa_args(args, wx_val(cx), pm, st), wr_bit(g)) else if g == "sym_addr" then wu_at(wt_sym(wr_name(lqhead(args)), pm, st)) else if g == "sys_call" then wr_sys(args, n, cx, pm, st) else if wt_pre(g, "fp_") then wr_fpcall(g, args, cx, pm, st) else if wk_prim(g) then wr_special(g, args, cx, pm, st) else wr_fn(g, n, args, cx, pm, st)
+fn wr_pad(args, k) = if k <= 0 then args else app(args, Cons(Num(0), wr_pad(Nil, k - 1)))
+fn wr_sys(args, n, cx, pm, st) = let a = wa_args(wr_pad(args, 6 - n), wx_val(cx), pm, st) in if wk_host(args) then wo(a, op_call(0)) else wx_call((if wk_memcall(args) then "r!__w_sysm" else "r!__w_sys"), cx, a)
+fn wr_special(g, args, cx, pm, st) = if g == "w_host" then wo(wa_args(args, wx_val(cx), pm, st), op_call(0)) else if g == "w_sp" then wo(st, op_gget(0) + op_ext()) else if g == "w_top" then wo(st, op_c64(pm.data)) else if g == "w_heap0" then wo(st, op_gget(1)) else if g == "w_pages" then wo(st, chr(63) + chr(0) + op_ext()) else if g == "w_grow" then wo(wa_args(args, wx_val(cx), pm, st), op_wrap() + chr(64) + chr(0) + chr(172)) else if g == "w_throw" then wo(st, chr(8) + chr(0)) else if g == "ret2" then wa_e(lqhead(args), cx, pm, st) else wt_fail("'" + g + "' has no form in WebAssembly (in '" + cx.key + "')")
+## a routine called with fewer arguments than it takes found the rest in registers it does not read: they are 0 here
+fn wr_fn(g, n, args, cx, pm, st) = let key = wp_rkey(pm, g) in if key == "" then wt_fail("the runtime routine '" + g + "' (called by '" + cx.key + "') has no WebAssembly form") else let k = len(wp_of(pm, key).ps) in if key == cx.key and cx.tl == 1 and n == cx.np then wu_self(args, cx, pm, st) else wx_call(key, cx, wa_args(wr_pad(rw_take(args, k), k - n), wx_val(cx), pm, st))
+fn rw_take(xs, k) = match xs
+    Nil        => Nil
+    Cons(h, t) => if k <= 0 then Nil else Cons(h, rw_take(t, k - 1))
+
+## --- try: `if __lume_try_begin() == 0 then A else B` is the form the language gives (A closes the try itself). A failure
+## throws the tag of the module; the handler is the one whose try is the innermost open one.
+fn wy_is(c) = match c
+    Bin(op, l, r) => op == "==" and wy_begin(l) and lnumval(r) == 0
+    _             => false
+fn wy_begin(e) = match e
+    Call(nm, args) => nm == "__lume_try_begin"
+    _              => false
+## the whole expression: {level = __rt_try_n; try begin; A catch: B when __rt_try_n is the level again, else on to the next}
+fn wy_try(a, b, cx, pm, st) = let t = wt_sym("__rt_try_n", pm, st) in let l = t.st.nl in let s1 = wx_rt("__lume_try_begin", wo(ws_local(t.st), op_c32(t.a) + op_load(0) + op_set(l))) in let s2 = wu_e(a, wx_in(wx_val(cx), 1), pm, wo(s1, chr(26) + chr(6) + chr(126))) in let s3 = wo(s2, chr(7) + chr(0) + op_c32(t.a) + op_load(0) + op_get(l) + chr(82) + op_if() + chr(9) + wl_u(1) + op_end() + (if cx.fr == 1 then op_get(wx_fp(cx)) + op_gset(0) else "")) in wo(wu_e(b, wx_in(wx_val(cx), 1), pm, s3), op_end())
+
+## --- one function ----------------------------------------------------------------------------------------------------------------
+fn wf_env(ps, i, m) = match ps
+    Nil        => m
+    Cons(h, t) => wf_env(t, i + 1, sm_put(m, h, i))
+fn wf_keep(i, n, cx, st) = if i >= n then st else wf_keep(i + 1, n, cx, wx_keepat(i, i, cx, st))
+fn wf_one(key, pm, st0) = let f = wp_of(pm, key) in let np = len(f.ps) in let raw = (if wp_israw(key) then 1 else 0) in let fr = sm_has(pm.gc, key) in let cx = {e: wf_env(f.ps, 0, Nil), dep: 0, tl: 1, key: key, np: np, fr: fr, raw: raw, pr: wf_reuses(f.body, raw), dv: f.dv} in let st = {st0 with o: Nil, nl: np + 5, ns: np} in let b = (if raw == 1 then wr_e(f.body, cx, pm, st) else wu_e(f.body, cx, pm, st)) in wf_wrap(cx, np, wf_enter(cx, pm, b), b)
+fn wf_reuses(body, raw) = if raw == 1 then 0 else wf_has(dfe_e(body, Nil))
+fn wf_has(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if h == "__perceus_reuse_2" or h == "__perceus_reuse_1" then 1 else wf_has(t)
+## the entry: a frame in the shadow stack, the parameters in it
+fn wf_enter(cx, pm, b) = if cx.fr == 0 then {b with o: Nil} else let s = wx_rt("__w_stkov", wo({b with o: Nil}, op_gget(0) + op_tee(wx_sp0(cx)) + op_c32(8 * b.ns) + chr(107) + op_tee(wx_fp(cx)) + op_tee(wx_fp(cx)) + op_gset(0) + op_get(wx_fp(cx)) + op_c32(pm.slim) + chr(72) + op_if())) in wf_keep(0, cx.np, cx, wo(s, chr(26) + op_end()))
+fn wf_wrap(cx, np, p, b) = let code = joinall(own rev(p.o)) + chr(3) + chr(126) + joinall(own rev(b.o)) + op_end() + (if cx.fr == 1 then op_get(wx_sp0(cx)) + op_gset(0) else "") + op_end() in let locals = wl_u(2) + wl_u(2) + chr(127) + wl_u(b.nl - np - 2) + chr(126) in {code: wl_vec(locals + code), st: {p with o: Nil}}
+
+## --- the module --------------------------------------------------------------------------------------------------------------------
+## the functions in the order of their indices: each pass compiles the ones the last pass met
+fn wf_all(pm, st, acc) = match st.fq
+    Nil        => {codes: rev(acc), st: st}
+    Cons(h, t) => wf_wave(rev(st.fq), pm, {st with fq: Nil}, acc)
+fn wf_wave(keys, pm, st, acc) = match keys
+    Nil        => wf_all(pm, st, acc)
+    Cons(h, t) => let r = wf_one(h, pm, st) in wf_wave(t, pm, r.st, Cons({c: r.code, n: len(wp_of(pm, h).ps), k: h}, acc))
+fn wm_sec(id, body) = chr(id) + wl_vec(body)
+fn wm_types(k, mx) = if k > mx then "" else chr(96) + wl_u(k) + wm_rep(chr(126), k) + wl_u(1) + chr(126) + wm_types(k + 1, mx)
+fn wm_rep(s, k) = if k <= 0 then "" else s + wm_rep(s, k - 1)
+fn wm_max(fs, m) = match fs
+    Nil        => m
+    Cons(h, t) => wm_max(t, if h.n > m then h.n else m)
+fn wm_tys(fs, acc) = match fs
+    Nil        => joinall(own rev(acc))
+    Cons(h, t) => wm_tys(t, Cons(wl_u(h.n + 1), acc))
+fn wm_codes(fs, acc) = match fs
+    Nil        => joinall(own rev(acc))
+    Cons(h, t) => wm_codes(t, Cons(h.c, acc))
+fn wm_name(s) = wl_vec(s)
+fn wm_exp(nm, kind, i) = wm_name(nm) + chr(kind) + wl_u(i)
+## the static data is one segment: the pieces in order, the holes between them filled with zeros
+fn wm_data(ch, at, acc) = match ch
+    Nil        => joinall(own rev(acc))
+    Cons(h, t) => wm_data(t, h.a + count(h.s), Cons(h.s, Cons(wm_rep(chr(0), h.a - at), acc)))
+fn wm_names(fs, i, acc) = match fs
+    Nil        => joinall(own rev(acc))
+    Cons(h, t) => wm_names(t, i + 1, Cons(wl_u(i) + wm_name(if wp_israw(h.k) then "rt:" + slice(h.k, 2, count(h.k)) else h.k), acc))
+fn wm_namesec(fs, nimp) = let s = wl_u(len(fs)) + wm_names(fs, nimp, Nil) in wm_sec(0, wm_name("name") + chr(1) + wl_vec(s))
+fn wm_start(i) = let b = wl_u(0) + op_call(i) + chr(26) + op_end() in wl_vec(b)
+## an event of the page: `lume_event(id, n)` is web_step(the state kept, id, n); the shadow stack starts empty
+fn wm_event(i, top) = let b = wl_u(0) + op_c32(top) + op_gset(0) + op_get(0) + op_get(1) + op_call(i) + op_end() in wl_vec(b)
+## {wasm, n}: types (0: nothing to nothing, k + 1: k words to a word), the host call, the functions, memory, the tag of a
+## failure inside a try, the shadow stack pointer and the first address of the heap
+fn wm_module(r, pm, names) = let fs = r.codes in let mx = wm_max(fs, 6) in let data = wm_data(rev(r.st.ch), pm.data, Nil) in let heap0 = ws_al8(r.st.at) in let pages = heap0 / 65536 + 1 in let ms = wx_fidx("__wasm_main", r.st) in let ev = (if sm_has(pm.uf, "__wasm_event") == 1 then 1 else 0) in joinall(own Cons(chr(0) + "asm" + chr(1) + chr(0) + chr(0) + chr(0), Cons(wm_sec(1, wl_u(mx + 2) + chr(96) + chr(0) + chr(0) + wm_types(0, mx)), Cons(wm_sec(2, wl_u(1) + wm_name("lume") + wm_name("host") + chr(0) + wl_u(7)), Cons(wm_sec(3, wl_u(len(fs) + 1 + ev) + wm_tys(fs, Nil) + wl_u(0) + (if ev == 1 then wl_u(3) else "")), Cons(wm_sec(5, wl_u(1) + chr(0) + wl_u(pages)), Cons(wm_sec(13, wl_u(1) + chr(0) + wl_u(0)), Cons(wm_sec(6, wl_u(2) + chr(127) + chr(1) + op_c32(pm.data) + op_end() + chr(126) + chr(0) + op_c64(heap0) + op_end()), Cons(wm_sec(7, wl_u(2 + ev) + wm_exp("memory", 2, 0) + wm_exp("_start", 0, 1 + len(fs)) + (if ev == 1 then wm_exp("lume_event", 0, 2 + len(fs)) else "")), Cons(wm_sec(10, wl_u(len(fs) + 1 + ev) + wm_codes(fs, Nil) + wm_start(ms.i) + (if ev == 1 then wm_event(wx_fidx("__wasm_event", r.st).i, pm.data) else "")), Cons(wm_sec(11, wl_u(1) + chr(0) + op_c32(pm.data) + op_end() + wl_vec(data)), Cons(if names == 1 then wm_namesec(fs, 1) else "", Nil))))))))))))
+
+## --- the program as a function: the top-level statements in order
+fn wp_main(stmts) = match stmts
+    Nil        => Call("__w_end", Nil)
+    Cons(h, t) => wp_main1(h, wp_main(t))
+fn wp_main1(s, rest) = match s
+    Print(v) => LetIn("_top", Call("printval", Cons(v, Nil)), rest)
+    ExprS(v) => LetIn("_top", v, rest)
+    _        => rest
+## an application of a page (web.src): web_root keeps its state for the next event and the event runs web_step on it
+fn wp_app(prog) = if lhas_fn(prog, "web_root") == 1 and lhas_fn(prog, "web_step") == 1 then Cons(Fn("__wasm_event", Cons("id", Cons("n", Nil)), LetIn("_e", Call("__w_keep", Cons(Call("web_step", Cons(Call("__w_kept", Nil), Cons(Var("id"), Cons(Var("n"), Nil)))), Nil)), Call("__w_end", Nil))), wp_appr(prog)) else prog
+fn wp_appr(prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => Cons(wp_appr1(h), wp_appr(t))
+fn wp_appr1(s) = match s
+    Fn(nm, Cons(p, q), body) => if nm == "web_root" then Fn(nm, Cons(p, q), Call("__w_keep", Cons(Var(p), Nil))) else s
+    _                => s
+fn wp_stub_f64() = "fn __rt_anyf(a, b) = 0\nfn __rt_fadd(a, b) = 0\nfn __rt_fsub(a, b) = 0\nfn __rt_fmul(a, b) = 0\nfn __rt_fdiv(a, b) = 0\nfn __rt_fcmp(a, b) = 0\nfn __rt_eqvf(a, b) = 0\nfn __rt_fstr(v) = 0\n"
+fn wp_stub_dec() = "fn __rt_anyd(a, b) = 0\nfn __rt_dadd(a, b) = 0\nfn __rt_dsub(a, b) = 0\nfn __rt_dmul(a, b) = 0\nfn __rt_ddiv(a, b) = 0\nfn __rt_dcmp(a, b) = 0\n"
+fn wp_texts(f64, dec) = Cons(comptime embed("rt/rt_text.src"), Cons(comptime embed("rt/rt_sys.src"), Cons(comptime embed("rt/rt_fail.src"), Cons(comptime embed("rt/rt_gc.src"), Cons(comptime embed("rt/rt_buf.src"), Cons(comptime embed("rt/rt_io.src"), Cons(comptime embed("rt/rt_fs.src"), Cons(comptime embed("rt/rt_mem.src"), Cons(comptime embed("rt/rt_arena.src"), Cons(comptime embed("rt/rt_pack.src"), Cons(comptime embed("rt/rt_video.src"), Cons(comptime embed("rt/rt_crypto_blocks.src"), Cons(comptime embed("rt/rt_x25519.src"), Cons(comptime embed("rt/rt_ed25519.src"), Cons(if f64 == 1 then comptime embed("rt/rt_f64.src") + comptime embed("rt/rt_wasm_x87.src") else wp_stub_f64(), Cons(if dec == 1 then comptime embed("rt/rt_dec.src") + "fn __rt_anyd(a, b) = if __rt_isd1(a) == 1 then 1 else __rt_isd1(b)\n" else wp_stub_dec(), Cons(comptime embed("rt/rt_wasm.src"), Nil)))))))))))))))))
+fn wp_bss() = runtime_bss_head() + runtime_bss_gc() + "    .lcomm .Lrt_ar_table, 96\n    .lcomm __w_msf, 8\n    .lcomm __w_tab, 524288\n    .lcomm __w_ms, 524288\n    .lcomm __w_ic, 524288\n    .lcomm __w_cw, 8\n    .lcomm __w_fx, 256\n    .lcomm __w_wl, 8\n    .lcomm __w_wlc, 8\n    .lcomm __w_root, 8\n"
+fn wp_rodata() = runtime_rodata_head() + runtime_rodata_gc() + rt_crypto_rodata()
+fn wp_shadow() = 8388608
+fn wp_compile(prog, names) = let main = Fn("__wasm_main", Nil, LetIn("_top", Call("__w_init", Nil), wp_main(prog))) in let all = Cons(main, cdt_prog(wp_app(prog))) in let texts = wp_texts(luses_f64_prog(prog), lhas_fn(prog, "__lume_dyn_add")) in let b = wt_bss(wp_bss(), 0, 1024, Nil) in let top = ws_al8(b.a) + wp_shadow() in let pm0 = {uf: wp_user(all, Nil, Nil), rf: wp_raws(texts, Nil), gc: Nil, bss: b.m, ro: wt_ro(wp_rodata(), 0, "", Nil, Nil), slim: ws_al8(b.a) + 1024, data: top} in let rm = wk_rmaps(texts, pm0, wk_umap(all, pm0, Nil)) in let pm = {pm0 with gc: wk_reach(Cons("r!__gc_collect", Nil), rm, Nil)} in let s0 = wx_fidx("__wasm_main", ws_new(top, 1)).st in let st = (if sm_has(pm.uf, "__wasm_event") == 1 then wx_fidx("__wasm_event", s0).st else s0) in wm_module(wf_all(pm, st, Nil), pm, names)
+
+## `lwasm [--names] < program > module`: the bundled program on standard input
+fn wz_names() = os_arg_count() >= 2 and os_arg_at(1) == "--names"
+## `lwasm --loader` and `lwasm --index TITLE`: the JavaScript that starts the module and the page that holds it
+fn wz_arg(i) = if os_arg_count() > i then os_arg_at(i) else ""
+emit(if wz_arg(1) == "--loader" then web_js_loader() else if wz_arg(1) == "--index" then web_js_index(wz_arg(2)) else wp_compile(dfe_prog(nf_late(lumec_expand(readall()))), if wz_names() then 1 else 0))

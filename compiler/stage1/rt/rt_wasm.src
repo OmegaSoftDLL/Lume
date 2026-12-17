@@ -1,0 +1,729 @@
+## rt_wasm.src -- what the runtime needs on WebAssembly and has in another form (or in assembly) on the native systems.
+## Read by lwasm.src after the other runtime sources: a function here replaces the one with the same name there. Same
+## language as every file of this folder (`lumec --raw`: 64-bit machine words), plus the words only a WebAssembly
+## module has: w_host(nr, a, b, c, d, e) calls the page (or Node), w_sp() is the top of the shadow stack (where the
+## functions keep the values the collector must see) and w_top() its end, w_heap0() is the first address after the static data,
+## w_pages() / w_grow(n) are memory.size and memory.grow (64 KiB pages), w_throw() ends the innermost try.
+
+## --- the system calls: memory is answered here, everything else by the host -------------------------------------------
+fn __w_sys(nr, a, b, c, d, e) =
+    if nr == 9 then
+        __w_map(b)
+    else if nr == 10 or nr == 11 or nr == 13 or nr == 28 or nr == 131 then
+        __w_sysm(nr, a, b, c, d, e)
+    else
+        w_host(nr, a, b, c, d, e)
+fn __w_sysm(nr, a, b, c, d, e) =
+    if nr == 11 then
+        __w_unmap(a, b)
+    else if nr == 28 then
+        __w_zero(a, a + b)
+    else
+        0
+fn __w_zero(p, hi) =
+    if p >= hi then
+        0
+    else
+        let z = store64(p, 0) in
+        __w_zero(p + 8, hi)
+## a mapping is a run of 64 KiB chunks of the heap that the collector neither marks nor frees: its first entry in the
+## chunk table is 3 + 8 * (number of chunks), the others are the continuation entries of a large object
+fn __w_map(n) =
+    if n <= 0 or n >= 4294967296 then
+        0 - 12
+    else
+        __w_map2((n + 65535) / 65536)
+fn __w_map2(k) =
+    let i = __gc_take_chunks(k) in
+    if i < 0 then
+        __w_map2(k)
+    else
+        let t = store64(load64(sym_addr("__gc_tab")) + i * 8, 3 + 8 * k) in
+        let r = __w_cont(load64(sym_addr("__gc_tab")), i, 1, k) in
+        load64(sym_addr("__gc_lo")) + i * 65536
+fn __w_cont(tab, i, j, n) =
+    if j >= n then
+        0
+    else
+        let s = store64(tab + (i + j) * 8, bit_xor(i, 0 - 1)) in
+        __w_cont(tab, i, j + 1, n)
+fn __w_unmap(a, n) =
+    let i = (a - load64(sym_addr("__gc_lo"))) / 65536 in
+    let e = load64(load64(sym_addr("__gc_tab")) + i * 8) in
+    if bit_and(e, 7) != 3 then
+        0 - 22
+    else
+        let k = e / 8 in
+        let z = __w_zero(a, a + k * 65536) in
+        let t = __gc_sweep_zero_tab(load64(sym_addr("__gc_tab")), i, k) in
+        let f = store64(sym_addr("__gc_nfree"), load64(sym_addr("__gc_nfree")) + k) in
+        0
+
+## --- the allocator ------------------------------------------------------------------------------------------------------
+## alloc(n) is n bytes of words the collector scans, __lume_alloc_a(n) bytes it does not. The common case is a pop of
+## the free list of the size class (a link is stored as its complement, so that it never looks like a pointer).
+fn alloc(n) =
+    if n < 0 or n > 32480 then
+        __gc_slow_alloc(n, 0)
+    else
+        let c = load64(sym_addr("__gc_map_s") + bit_and(n + 7, 0 - 8)) in
+        if c == 0 then
+            __gc_slow_alloc(n, 0)
+        else
+            let p = load64(c) in
+            if p == 0 then
+                __gc_slow_alloc(n, 0)
+            else
+                let u = store64(sym_addr(".Lrt_heap_used"), load64(sym_addr(".Lrt_heap_used")) + n) in
+                let k = store64(sym_addr(".Lrt_heap_allocs"), load64(sym_addr(".Lrt_heap_allocs")) + 1) in
+                let l = store64(c, bit_xor(load64(p), 0 - 1)) in
+                let z = store64(p, 0) in
+                p
+fn __lume_alloc_a(n) =
+    if n < 0 or n > 32480 then
+        __gc_slow_alloc(n, 1)
+    else
+        let c = load64(sym_addr("__gc_map_a") + bit_and(n + 7, 0 - 8)) in
+        if c == 0 then
+            __gc_slow_alloc(n, 1)
+        else
+            let p = load64(c) in
+            if p == 0 then
+                __gc_slow_alloc(n, 1)
+            else
+                let u = store64(sym_addr(".Lrt_heap_used"), load64(sym_addr(".Lrt_heap_used")) + n) in
+                let k = store64(sym_addr(".Lrt_heap_allocs"), load64(sym_addr(".Lrt_heap_allocs")) + 1) in
+                let l = store64(c, bit_xor(load64(p), 0 - 1)) in
+                let z = store64(p, 0) in
+                p
+## atom 1: no pointers inside
+fn __gc_slow_alloc(n, atom) =
+    if n < 0 or n >= 4294967296 then
+        __rt_alloc_oom()
+    else
+        let r = store64(sym_addr("__gc_retry"), 0) in
+        let u = store64(sym_addr(".Lrt_heap_used"), load64(sym_addr(".Lrt_heap_used")) + n) in
+        let k = store64(sym_addr(".Lrt_heap_allocs"), load64(sym_addr(".Lrt_heap_allocs")) + 1) in
+        let z = bit_and(n + 7, 0 - 8) in
+        if z > 32480 then
+            __w_large(z, atom)
+        else
+            __w_small(z, atom, __w_class(sym_addr("__gc_cls") + atom * 2064, z))
+fn __w_class(c, z) = if load64(c + 24) >= z then c else __w_class(c + 48, z)
+## LUME_GC_STRESS=n collects at every n-th allocation: the class is then never written in the map, so that every
+## allocation comes here
+fn __w_small(z, atom, c) =
+    if load64(sym_addr("__gc_stress")) != 0 then
+        let s = __w_stress() in
+        __w_take(c)
+    else
+        let m = store64((if atom == 1 then sym_addr("__gc_map_a") else sym_addr("__gc_map_s")) + z, c) in
+        __w_take(c)
+fn __w_stress() =
+    let d = store64(sym_addr("__gc_st_ctr"), load64(sym_addr("__gc_st_ctr")) - 1) in
+    if load64(sym_addr("__gc_st_ctr")) > 0 then
+        0
+    else
+        let s = store64(sym_addr("__gc_st_ctr"), load64(sym_addr("__gc_stress"))) in
+        __gc_collect()
+fn __w_take(c) =
+    let p = load64(c) in
+    if p == 0 then
+        __w_fill(c)
+    else
+        let l = store64(c, bit_xor(load64(p), 0 - 1)) in
+        let z = store64(p, 0) in
+        let y = if load64(sym_addr("__gc_stress")) != 0 then __w_zero(p, p + load64(c + 24)) else 0 in
+        p
+fn __w_fill(c) =
+    let ch = load64(c + 40) in
+    if ch != 0 then
+        let n = store64(c + 40, load64(ch + 56)) in
+        let s = __gc_sweep_chunk(ch, c) in
+        __w_take(c)
+    else if load64(c + 8) < load64(c + 16) then
+        __w_carve(c)
+    else
+        let g = __w_maybe_collect() in
+        if load64(c) != 0 or load64(c + 40) != 0 then
+            __w_take(c)
+        else if load64(c + 8) < load64(c + 16) then
+            __w_carve(c)
+        else
+            __w_newchunk(c, __gc_take_chunks(1))
+fn __w_newchunk(c, i) =
+    if i < 0 then
+        __w_take(c)
+    else
+        let es = load64(c + 24) in
+        let k = 65472 / (es + 1) in
+        let d = bit_and(k + 71, 0 - 8) in
+        __w_newchunk2(c, i, es, (if k * es + d > 65536 then k - 1 else k), d)
+fn __w_newchunk2(c, i, es, k, d) =
+    let b = load64(sym_addr("__gc_lo")) + i * 65536 in
+    let z = __w_bytes0(b + 64, k) in
+    let a0 = store64(b, es) in
+    let a1 = store64(b + 8, k) in
+    let a2 = store64(b + 24, d) in
+    let a3 = store64(b + 32, c) in
+    let a4 = store64(b + 40, load64(c + 32)) in
+    let a5 = store64(b + 48, 0) in
+    let t = store64(load64(sym_addr("__gc_tab")) + i * 8, 1) in
+    let c1 = store64(c + 8, b + d) in
+    let c2 = store64(c + 16, b + d + k * es) in
+    __w_carve(c)
+fn __w_bytes0(p, k) =
+    if k == 0 then
+        0
+    else
+        let z = store8(p, 0) in
+        __w_bytes0(p + 1, k - 1)
+## about 4 KiB of the fresh part of a chunk becomes the free list
+fn __w_carve(c) =
+    let a = load64(c + 8) in
+    let l = store64(c, a) in
+    let e = __w_links(a, load64(c + 24), (if a + 4096 <= load64(c + 16) then a + 4096 else load64(c + 16))) in
+    let s = store64(c + 8, e) in
+    __w_take(c)
+fn __w_links(a, es, hi) =
+    if a + es >= hi then
+        let z = store64(a, 0 - 1) in
+        a + es
+    else
+        let z = store64(a, bit_xor(a + es, 0 - 1)) in
+        __w_links(a + es, es, hi)
+fn __w_large(z, atom) =
+    let s = if load64(sym_addr("__gc_stress")) != 0 then __w_stress() else 0 in
+    let g = __w_maybe_collect() in
+    __w_large2(z, atom, (z + 65607) / 65536)
+fn __w_large2(z, atom, k) =
+    let i = __gc_take_chunks(k) in
+    if i < 0 then
+        __w_large2(z, atom, k)
+    else
+        let b = load64(sym_addr("__gc_lo")) + i * 65536 in
+        let a0 = store64(b, z) in
+        let a1 = store64(b + 8, 1) in
+        let a2 = store64(b + 24, 72) in
+        let a3 = store64(b + 40, atom) in
+        let a4 = store64(b + 48, 0) in
+        let a5 = store64(b + 56, k) in
+        let a6 = store8(b + 64, 0) in
+        let t = store64(load64(sym_addr("__gc_tab")) + i * 8, 2) in
+        let r = __w_cont(load64(sym_addr("__gc_tab")), i, 1, k) in
+        b + 72
+fn __w_maybe_collect() =
+    if load64(sym_addr("__gc_off")) == 0 and load64(sym_addr(".Lrt_heap_used")) > load64(sym_addr("__gc_limit")) then
+        __gc_collect()
+    else
+        0
+
+## --- chunks -------------------------------------------------------------------------------------------------------------
+## the index of n free chunks in a row; -1 when a collection ran instead (the caller tries again)
+fn __gc_take_chunks(n) =
+    if load64(sym_addr(".Lrt_heap_cap")) != 0 and (load64(sym_addr("__gc_nchunks")) - load64(sym_addr("__gc_nfree")) + n) * 65536 + load64(sym_addr("__gc_arena_mapped")) > load64(sym_addr(".Lrt_heap_cap")) then
+        __w_full()
+    else if n > load64(sym_addr("__gc_nfree")) then
+        __w_more(n)
+    else
+        __w_find(n, load64(sym_addr("__gc_cursor")), 0, 0)
+fn __w_find(n, i, seen, run) =
+    if seen >= load64(sym_addr("__gc_nchunks")) then
+        __w_more(n)
+    else if i >= load64(sym_addr("__gc_nchunks")) then
+        __w_find2(n, 0, seen, 0)
+    else
+        __w_find2(n, i, seen, run)
+fn __w_find2(n, i, seen, run) =
+    if load64(load64(sym_addr("__gc_tab")) + i * 8) != 0 then
+        __w_find(n, i + 1, seen + 1, 0)
+    else if run + 1 < n then
+        __w_find(n, i + 1, seen + 1, run + 1)
+    else
+        let c = store64(sym_addr("__gc_cursor"), i + 1) in
+        let f = store64(sym_addr("__gc_nfree"), load64(sym_addr("__gc_nfree")) - n) in
+        let r = load64(sym_addr("__gc_rfree")) - n in
+        let s = store64(sym_addr("__gc_rfree"), if r < 0 then 0 else r) in
+        i + 1 - n
+fn __w_more(n) = if __w_room(n) == 1 then __gc_take_chunks(n) else __w_full()
+fn __w_full() =
+    if load64(sym_addr("__gc_off")) != 0 or load64(sym_addr("__gc_retry")) != 0 then
+        (if load64(sym_addr(".Lrt_heap_cap")) != 0 then __rt_cap_oom() else __rt_alloc_oom())
+    else
+        let r = store64(sym_addr("__gc_retry"), 1) in
+        let g = __gc_collect() in
+        0 - 1
+## room for n more chunks: half as much again as the heap has (16 chunks at least), or exactly n when the engine or
+## the cap refuses that
+fn __w_room(n) = if __w_grow(__w_max(n, __w_max(load64(sym_addr("__gc_nchunks")) / 2, 16))) == 1 then 1 else __w_grow(n)
+fn __w_max(a, b) = if a > b then a else b
+fn __w_grow(n) =
+    let top = load64(sym_addr("__gc_lo")) / 65536 + load64(sym_addr("__gc_nchunks")) + n in
+    if top > 65535 then
+        0
+    else if load64(sym_addr(".Lrt_heap_cap")) != 0 and (load64(sym_addr("__gc_nchunks")) + n) * 65536 + load64(sym_addr("__gc_arena_mapped")) > load64(sym_addr(".Lrt_heap_cap")) then
+        0
+    else if top > w_pages() and w_grow(top - w_pages()) < 0 then
+        0
+    else
+        let a = store64(sym_addr("__gc_nchunks"), load64(sym_addr("__gc_nchunks")) + n) in
+        let b = store64(sym_addr("__gc_nfree"), load64(sym_addr("__gc_nfree")) + n) in
+        let c = store64(sym_addr("__gc_span"), load64(sym_addr("__gc_nchunks")) * 65536) in
+        let d = store64(sym_addr(".Lrt_brk_end"), load64(sym_addr("__gc_lo")) + load64(sym_addr("__gc_span"))) in
+        1
+
+## --- the collector: the marker and the sweeper of rt_gc.src with a mark stack of fixed size -----------------------------
+## The native mark stack is a lazy mapping big enough for every object; here an object that does not fit is marked and
+## left out, and while that happened the heap is walked again for the marked objects (their fields push what is left).
+fn __gc_collect() = __gc_collect_lume(w_sp())
+fn __w_push(top, obj) =
+    if top >= sym_addr("__w_ms") + 524288 then
+        let f = store64(sym_addr("__w_msf"), 1) in
+        top
+    else
+        let w = store64(top, obj) in
+        top + 8
+fn __gc_mark(w, top) =
+    let lo = load64(sym_addr("__gc_lo")) in
+    let off = w - lo in
+    if off < 0 then
+        top
+    else if off >= load64(sym_addr("__gc_span")) then
+        top
+    else
+        let e = load64(load64(sym_addr("__gc_tab")) + bit_shr(off, 16) * 8) in
+        if e == 1 then
+            __gc_mark_small(bit_and(off, 0 - 65536) + lo, bit_and(off, 65535), top)
+        else if e == 0 then
+            top
+        else if e == 2 then
+            __gc_mark_large(bit_shr(off, 16), off, lo, top)
+        else if e > 0 then
+            top
+        else if load64(load64(sym_addr("__gc_tab")) + bit_xor(e, 0 - 1) * 8) == 2 then
+            __gc_mark_large(bit_xor(e, 0 - 1), off, lo, top)
+        else
+            top
+fn __gc_mark_large(hidx, off, lo, top) =
+    let head = hidx * 65536 + lo in
+    let d = off - hidx * 65536 - 72 in
+    if d < 0 or d >= load64(head) then
+        top
+    else if load8(head + 64) != 0 then
+        top
+    else
+        let m = store8(head + 64, 1) in
+        let c = store64(head + 48, load64(head + 48) + 1) in
+        if load64(head + 40) != 0 then
+            top
+        else
+            __w_push(top, head + 72)
+fn __gc_mark_small(base, offreg, top) =
+    let d = offreg - load64(base + 24) in
+    if d < 0 then
+        top
+    else
+        let slot = d / load64(base) in
+        if slot >= load64(base + 8) then
+            top
+        else if load8(base + 64 + slot) != 0 then
+            top
+        else
+            let m = store8(base + 64 + slot, 1) in
+            let c = store64(base + 48, load64(base + 48) + 1) in
+            if load64(base + 40) != 0 then
+                top
+            else
+                __w_push(top, base + load64(base + 24) + slot * load64(base))
+fn __gc_collect_lume(sp) =
+    let n = store64(sym_addr("__gc_count"), load64(sym_addr("__gc_count")) + 1) in
+    let pk = __rt_peak() in
+    let um = __gc_unmark() in
+    let base = sym_addr("__w_ms") in
+    let t1 = __gc_scan(sp, load64(sym_addr("__gc_stack_top")), base) in
+    let t2 = __gc_scan(sym_addr("__gc_bss_lo"), sym_addr("__gc_bss_hi"), t1) in
+    let t3 = __gc_scan_arenas(sym_addr(".Lrt_ar_table"), sym_addr("__rt_az"), sym_addr(".Lrt_ar_table") + 96, t2) in
+    let t4 = __gc_drain(base, __gc_scan(sym_addr("__w_root"), sym_addr("__w_root") + 8, t3)) in
+    let ov = __w_again(base) in
+    let sw = __gc_sweep() in
+    __rt_az_tick()
+fn __w_again(base) =
+    if load64(sym_addr("__w_msf")) == 0 then
+        0
+    else
+        let z = store64(sym_addr("__w_msf"), 0) in
+        let w = __w_rescan(0, base) in
+        __w_again(base)
+## every marked object with pointers, scanned once more (its chunk`s objects one by one, the stack drained after each)
+fn __w_rescan(i, base) =
+    if i >= load64(sym_addr("__gc_nchunks")) then
+        0
+    else
+        let e = load64(load64(sym_addr("__gc_tab")) + i * 8) in
+        let b = load64(sym_addr("__gc_lo")) + i * 65536 in
+        let r = if e == 1 and load64(b + 40) == 0 and load64(b + 48) != 0 then __w_rescan_small(b, 0, load64(b + 8), base) else if e == 2 and load64(b + 40) == 0 and load8(b + 64) != 0 then __gc_drain(base, __gc_scan(b + 72, b + 72 + load64(b), base)) else 0 in
+        __w_rescan(i + 1, base)
+fn __w_rescan_small(b, k, n, base) =
+    if k >= n then
+        0
+    else
+        let o = b + load64(b + 24) + k * load64(b) in
+        let r = if load8(b + 64 + k) != 0 then __gc_drain(base, __gc_scan(o, o + load64(b), base)) else 0 in
+        __w_rescan_small(b, k + 1, n, base)
+## the walk of rt_gc.src that also steps over the mappings
+fn __gc_sweep_loop(i, used) =
+    if i >= load64(sym_addr("__gc_nchunks")) then
+        used
+    else
+        let e = load64(load64(sym_addr("__gc_tab")) + i * 8) in
+        if e == 0 then
+            __gc_sweep_loop(i + 1, used)
+        else if bit_and(e, 7) == 3 then
+            let f = __gc_flush(i) in
+            __gc_sweep_loop(i + e / 8, used)
+        else
+            let base = i * 65536 + load64(sym_addr("__gc_lo")) in
+            if e == 2 then
+                __gc_sweep_large(i, base, used)
+            else
+                __gc_sweep_small(i, base, used)
+## the dead slots of a chunk go to the free list of its class, the marks are cleared
+fn __gc_sweep_chunk(ch, c) =
+    let es = load64(ch) in
+    let k = load64(ch + 8) in
+    let l = __w_sweep_slots(ch, k - 1, ch + load64(ch + 24) + (k - 1) * es, es, load64(c)) in
+    let s = store64(c, l) in
+    store64(ch + 48, 0)
+fn __w_sweep_slots(ch, k, p, es, l) =
+    if k < 0 then
+        l
+    else if load8(ch + 64 + k) != 0 then
+        let m = store8(ch + 64 + k, 0) in
+        __w_sweep_slots(ch, k - 1, p - es, es, l)
+    else
+        let f = __w_fillw(p, p + es, load64(sym_addr("__gc_poison"))) in
+        let s = store64(p, bit_xor(l, 0 - 1)) in
+        __w_sweep_slots(ch, k - 1, p - es, es, p)
+fn __w_fillw(p, hi, w) =
+    if p >= hi then
+        0
+    else
+        let z = store64(p, w) in
+        __w_fillw(p + 8, hi, w)
+
+## --- the start ------------------------------------------------------------------------------------------------------------
+## the host writes the command line and the environment as the kernel lays them out (the count, the argument pointers, 0,
+## the environment pointers, 0, the texts); a page has none
+fn __w_init() =
+    let lo = bit_and(w_heap0() + 65535, 0 - 65536) in
+    let a = store64(sym_addr("__gc_lo"), lo) in
+    let b = store64(sym_addr(".Lrt_heap_base"), lo) in
+    let c = store64(sym_addr("__gc_tab"), sym_addr("__w_tab")) in
+    let d = store64(sym_addr("__gc_tabcap"), 65536) in
+    let e = store64(sym_addr("__gc_stack_top"), w_top()) in
+    let f = __w_classes(sym_addr("__gc_cls"), 16, 8, 64) in
+    let g = __w_args(w_host(1050, 0, 0, 0, 0, 0)) in
+    let h = __rt_env_cap() in
+    __w_gcenv()
+fn __w_args(n) =
+    if n <= 0 then
+        0
+    else
+        let p = __w_map(n) in
+        let r = w_host(1050, p, n, 0, 0, 0) in
+        let a = store64(sym_addr(".Lrt_os_argc"), load64(p)) in
+        store64(sym_addr(".Lrt_os_argv"), p + 8)
+## 43 sizes from 16 to 32480 bytes, eight steps per doubling; the second half of the table is for bytes without pointers
+fn __w_classes(c, z, step, next) =
+    let a = store64(c + 24, z) in
+    let b = store64(c + 2064 + 24, z) in
+    let d = store64(c + 2064 + 32, 1) in
+    if z >= 32480 then
+        0
+    else if z + step >= next then
+        __w_classes(c + 48, (if z + step > 32480 then 32480 else z + step), step * 2, next * 2)
+    else
+        __w_classes(c + 48, (if z + step > 32480 then 32480 else z + step), step, next)
+## LUME_GC=off and LUME_GC_STRESS=n, as on the other systems
+fn __w_gcenv() =
+    let o = __w_env("LUME_GC=") in
+    let a = if o != 0 and load8(o) == 111 and load8(o + 1) == 102 then store64(sym_addr("__gc_off"), 1) else 0 in
+    let s = __w_env("LUME_GC_STRESS=") in
+    let n = if s == 0 then 0 else __w_dec(s, 0) in
+    let b = store64(sym_addr("__gc_stress"), n) in
+    let c = store64(sym_addr("__gc_st_ctr"), n) in
+    store64(sym_addr("__gc_poison"), if n > 0 then 0 - 606348328 else 0)
+fn __w_dec(p, n) = if load8(p) < 48 or load8(p) > 57 then n else __w_dec(p + 1, n * 10 + load8(p) - 48)
+fn __w_env(k) = if load64(sym_addr(".Lrt_os_argv")) == 0 then 0 else __w_env2(load64(sym_addr(".Lrt_os_argv")) + (load64(sym_addr(".Lrt_os_argc")) + 1) * 8, k)
+fn __w_env2(v, k) =
+    if load64(v) == 0 then
+        0
+    else if __w_pre(load64(v), k) == 1 then
+        load64(v) + strlen(k)
+    else
+        __w_env2(v + 8, k)
+fn __w_pre(s, k) = if load8(k) == 0 then 1 else if load8(s) != load8(k) then 0 else __w_pre(s + 1, k + 1)
+fn __w_end() = let f = flush() in 0
+## the state of an application of a page (web.src) between two events: kept in a root of its own
+fn __w_keep(v) = let x = store64(sym_addr("__w_root"), v) in v
+fn __w_kept() = load64(sym_addr("__w_root"))
+fn __w_stkov() =
+    let w = __w_sys(1, 2, "lume: stack overflow (the recursion is too deep)\n", 49, 0, 0) in
+    __w_sys(231, 12, 0, 0, 0, 0)
+
+## --- errors and try -----------------------------------------------------------------------------------------------------
+## No collection runs on the way to a stop or to the handler of a try (the functions in between keep values the
+## collector cannot see), so the message is made with the collector off.
+fn __w_keepoff(old, v) = let s = store64(sym_addr("__gc_off"), old) in v
+fn __w_mkstr(m) =
+    let o = load64(sym_addr("__gc_off")) in
+    let s = store64(sym_addr("__gc_off"), 1) in
+    __w_keepoff(o, mkstr(m))
+fn __rt_die3(a, b, c, d, m) =
+    if load64(sym_addr("__rt_try_n")) == 0 then
+        __rt_die_now(0, 0, 0, 0, m)
+    else
+        __rt_try_fail(__w_mkstr(m))
+fn __rt_die_now(a, b, c, d, m) =
+    let f = flush() in
+    let w = __w_sys(1, 2, m, strlen(m), 0, 0) in
+    let t = w_host(1051, 0, 0, 0, 0, 0) in
+    __w_sys(231, 3, 0, 0, 0, 0)
+fn __rt_nofield_text(key, kind) =
+    let o = load64(sym_addr("__gc_off")) in
+    let s = store64(sym_addr("__gc_off"), 1) in
+    let pre = if kind == 1 then "lume: record update `with`: the record has no field '" else "lume: this value has no field '" in
+    let suf = if kind == 1 then "' (fix-it: update only the fields the record has, or build a new record that adds it)\n" else "' (fix-it: read a field the record has, or check the value's type)\n" in
+    let p = __lume_alloc_a(strlen(pre) + strlen(key) + strlen(suf) + 1) in
+    let a = rt_copy(p, pre, 0) in
+    let b = rt_copy(p + a, key, 0) in
+    let c = rt_copy(p + a + b, suf, 0) in
+    let z = store8(p + a + b + c, 0) in
+    __w_keepoff(o, p)
+fn __lume_try_begin() =
+    if load64(sym_addr("__rt_try_n")) >= 16 then
+        __rt_try_deep()
+    else
+        let d = store64(sym_addr("__rt_try_n"), load64(sym_addr("__rt_try_n")) + 1) in
+        1
+fn __rt_try_fail(msg) =
+    let a = store64(sym_addr("__rt_try_msg"), msg) in
+    let b = store64(sym_addr("__rt_try_n"), load64(sym_addr("__rt_try_n")) - 1) in
+    w_throw()
+
+## --- what the code generator of a native target writes in place ----------------------------------------------------------
+fn __rt_cond(v) = if bit_and(v, 1) == 1 then v else if bit_and(v, 7) != 0 or v == 0 then __rt_not_bool() else if load8(v) != 3 then __rt_not_bool() else 3
+fn __rt_uint(v) = rt_int(v)
+fn __w_and(a, b) = mkint(bit_and(rt_int(a), rt_int(b)))
+fn __w_or(a, b) = mkint(bit_or(rt_int(a), rt_int(b)))
+fn __w_xor(a, b) = mkint(bit_xor(rt_int(a), rt_int(b)))
+fn __w_shc(k) = if k < 0 or k > 63 then __rt_shc() else k
+fn __w_shl(a, b) = mkint(bit_shl(rt_int(a), __w_shc(rt_int(b))))
+fn __w_shr(a, b) = mkint(bit_shr(rt_int(a), __w_shc(rt_int(b))))
+fn __w_add8(a, b) = mkint(bit_and(rt_int(a) + rt_int(b), 255))
+fn __w_sub8(a, b) = mkint(bit_and(rt_int(a) - rt_int(b), 255))
+fn __w_mul8(a, b) = mkint(bit_and(rt_int(a) * rt_int(b), 255))
+fn __w_u8(a) = mkint(bit_and(rt_int(a), 255))
+fn __w_not8(a) = mkint(bit_and(bit_xor(rt_int(a), 0 - 1), 255))
+fn __w_cteq(a, b) = __w_cteq2(bit_xor(rt_int(a), rt_int(b)))
+fn __w_cteq2(x) = 3 + 2 * bit_shr(bit_or(x, 0 - x), 63)
+fn __w_ctsel(m, a, b) = mkint(bit_xor(rt_int(b), bit_and(bit_xor(rt_int(a), rt_int(b)), rt_int(m))))
+fn __w_iserr(v, d1, d0, neg) =
+    if bit_and(v, 7) != 0 then
+        (if neg == 1 and bit_and(v, 1) == 1 and v < 0 then 3 else 1)
+    else if v == 0 then
+        1
+    else if load64(v) == d1 or v == d0 then
+        3
+    else
+        1
+fn __w_reuse1(p, a) = let x = store64(p + 8, a) in p
+fn __w_reuse2(p, a, b) = let x = store64(p + 8, a) in let y = store64(p + 16, b) in p
+fn __w_bufaddr(b) =
+    if b == 0 or bit_and(b, 7) != 0 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_nbuf_msg"))
+    else if load8(b) != 15 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_nbuf_msg"))
+    else
+        mkint(b + 8)
+fn __w_usys(nr, a, b, c, d, e) =
+    if bit_and(bit_and(bit_and(bit_and(nr, a), bit_and(b, c)), bit_and(d, e)), 1) == 0 then
+        __rt_need_int()
+    else
+        mkint(__w_sys(bit_shr(nr, 1), bit_shr(a, 1), bit_shr(b, 1), bit_shr(c, 1), bit_shr(d, 1), bit_shr(e, 1)))
+## records and constructors compared with the same test as on the native targets: is this cell a decimal record?
+fn __rt_isd1(v) =
+    if bit_and(v, 7) != 0 or v == 0 then
+        0
+    else if bit_and(load64(v), 1) == 1 then
+        0
+    else if load64(load64(v) + 8) != 772 then
+        0
+    else
+        streq(load64(load64(v) + 16), "coefficient") * streq(load64(load64(v) + 24), "scale")
+fn __lume_isdec(v) = 1 + 2 * __rt_isd1(v)
+fn mkarray(v) = let n = rt_int(v) in if n <= 0 then mklist(0, 0) else if n > 536870911 then __rt_alloc_oom() else __w_mkarr(n, alloc(n * 8))
+fn __w_mkarr(n, p) = let f = __w_fillw(p, p + n * 8, 1) in mklist(n, p)
+fn lset(a, iv, v) =
+    let i = rt_int(iv) in
+    if bit_and(a, 7) != 0 or a == 0 then
+        1
+    else if load8(a) != 5 then
+        1
+    else if i < 0 or i >= bit_shr(load64(a), 8) then
+        1
+    else
+        let s = store64(load64(a + 8) + i * 8, v) in
+        v
+
+## --- shared cells (rc, arc, weak, promise, signal): the routines of 05_codegen.src, for one thread ----------------------
+fn __w_cell4(k, n, v) =
+    let p = alloc(32) in
+    let a = store64(p, k) in
+    let b = store64(p + 8, n) in
+    let c = store64(p + 16, 0) in
+    let d = store64(p + 24, v) in
+    p
+fn __w_cell3(k, n, v) =
+    let p = alloc(24) in
+    let a = store64(p, k) in
+    let b = store64(p + 8, n) in
+    let c = store64(p + 16, v) in
+    p
+fn __w_tag(p) = if bit_and(p, 7) != 0 or p == 0 then 0 else load8(p)
+fn __w_uaf() = ctfail(mkstr("lume: ownership error [O0001]: use of dropped rc/arc reference\n"))
+fn __lume_rc_new(v) = __w_cell4(7, 1, v)
+fn __lume_arc_new(v) = __w_cell4(9, 1, v)
+fn __w_isrc(p) = if __w_tag(p) == 7 or __w_tag(p) == 9 then 1 else 0
+fn __w_rcadd(p, d) = if load64(p + 8) <= 0 then __w_uaf() else store64(p + 8, load64(p + 8) + d)
+fn __lume_rc_clone(p) = if __w_isrc(p) == 0 then p else let a = __w_rcadd(p, 1) in p
+fn __lume_rc_drop(p) = if __w_isrc(p) == 0 then 1 else let a = __w_rcadd(p, 0 - 1) in mkint(load64(p + 8))
+fn __lume_rc_strong_count(p) = if __w_isrc(p) == 0 then 1 else mkint(load64(p + 8))
+fn __lume_rc_get(p) =
+    if __w_tag(p) == 13 then
+        load64(p + 16)
+    else if __w_isrc(p) == 0 then
+        p
+    else
+        let a = __w_rcadd(p, 0) in
+        load64(p + 24)
+fn __lume_weak_downgrade(p) =
+    let a = store64(p + 16, load64(p + 16) + 1) in
+    __w_cell3(11, p, 0)
+fn __lume_weak_upgrade(w, d) =
+    if __w_tag(w) != 11 then
+        d
+    else if load64(load64(w + 8) + 8) <= 0 then
+        d
+    else
+        load64(load64(w + 8) + 24)
+fn __lume_promise_new(v) = __w_cell3(13, 1, v)
+fn __lume_promise_resolve(p, v) =
+    let a = store64(p + 8, 1) in
+    let b = store64(p + 16, v) in
+    p
+fn __lume_signal_new(v) = __w_cell3(13, 0, v)
+fn __lume_signal_set(p, v) =
+    let a = store64(p + 8, load64(p + 8) + 1) in
+    let b = store64(p + 16, v) in
+    p
+fn __lume_signal_version(p) = if __w_tag(p) == 13 then mkint(load64(p + 8)) else 1
+
+## --- the builtins of the system group that mean something in a page ---------------------------------------------------
+fn bit_not(v) = mkint(bit_xor(rt_int(v), 0 - 1))
+fn mem_copy(d, s, n) = let a = __w_mcpy(rt_int(d), rt_int(s), rt_int(n)) in n
+fn __w_mcpy(d, s, n) =
+    if n <= 0 then
+        0
+    else
+        let a = store8(d, load8(s)) in
+        __w_mcpy(d + 1, s + 1, n - 1)
+fn mem_set(d, v, n) = let a = __w_mset(rt_int(d), rt_int(v), rt_int(n)) in n
+fn __w_mset(d, v, n) =
+    if n <= 0 then
+        0
+    else
+        let a = store8(d, v) in
+        __w_mset(d + 1, v, n - 1)
+fn atomic_xadd64(p, d) = __w_xadd(rt_int(p), rt_int(d))
+fn __w_xadd(p, d) =
+    let o = load64(p) in
+    let s = store64(p, o + d) in
+    mkint(o)
+fn spinlock_acquire(p) = let a = store64(rt_int(p), 1) in 3
+fn spinlock_release(p) = let a = store64(rt_int(p), 0) in 3
+fn os_exit(n) = __w_sys(231, rt_int(n), 0, 0, 0, 0)
+fn os_getpid() = mkint(__w_sys(39, 0, 0, 0, 0, 0))
+fn os_self_maxrss_kb() = mkint(w_pages() * 64)
+fn os_sleep_ms(n) = let s = __w_sys(1052, rt_int(n), 0, 0, 0, 0) in 3
+fn os_monotonic_ns() =
+    let p = sym_addr(".Lrt_pbuf") in
+    if __w_sys(228, 1, p, 0, 0, 0) < 0 then
+        mkint(0 - 1)
+    else
+        mkint(load64(p) * 1000000000 + load64(p + 8))
+## a string as the kernel takes it: its bytes with a 0 after them
+fn __rt_cstr(v) = if rt_isstrv(v) == 0 then __rt_not_str() else let n = rt_slen(v) in __w_cstr2(__lume_alloc_a(n + 1), rt_sptr(v, sym_addr("__rt_sb0")), n)
+fn __w_cstr2(p, s, n) =
+    let a = __w_mcpy(p, s, n) in
+    let z = store8(p + n, 0) in
+    p
+
+## --- equality of deep values ----------------------------------------------------------------------------------------------
+## The walk of rt_text.src keeps its place on the machine stack, which a page has little of: here the pairs still to be
+## compared are in a list of their own (a mapping that doubles; __w_wl is its address, __w_wlc its size in bytes).
+fn rt_eqgo(a, b) = if a == b then 1 else if bit_and(bit_or(a, b), 7) != 0 then 0 else __w_eqrun(__w_eqpair(a, b, 0))
+fn __w_eqrun(top) =
+    if top <= 0 then
+        top + 1
+    else
+        let p = load64(sym_addr("__w_wl")) + top - 16 in
+        __w_eqrun(__w_eqpair(load64(p), load64(p + 8), top - 16))
+## one pair: the new length of the list, or -1 when they differ
+fn __w_eqpair(a, b, top) =
+    if a == b then
+        top
+    else if bit_and(bit_or(a, b), 7) != 0 then
+        0 - 1
+    else
+        __w_eqp2(a, b, load64(a), load64(b), top)
+fn __w_eqp2(a, b, ha, hb, top) =
+    if bit_and(ha, 1) == 1 then
+        (if ha != hb then 0 - 1 else if bit_and(ha, 255) == 5 then __w_eqpush(load64(a + 8), load64(b + 8), bit_shr(ha, 8), top) else if eqv(a, b) == 1 then top else 0 - 1)
+    else if bit_and(hb, 1) == 1 then
+        0 - 1
+    else if ha == hb then
+        __w_eqpush(a + 8, b + 8, bit_shr(load64(ha + 8), 8), top)
+    else if load8(ha + 8) != 4 or load64(ha + 8) != load64(hb + 8) then
+        0 - 1
+    else
+        __w_eqkeys(a, b, bit_shr(load64(ha + 8), 8), top)
+fn __w_eqput(a, b, top) =
+    let r = if top + 16 > load64(sym_addr("__w_wlc")) then __w_eqmore(load64(sym_addr("__w_wl")), load64(sym_addr("__w_wlc"))) else 0 in
+    let p = load64(sym_addr("__w_wl")) + top in
+    let x = store64(p, a) in
+    let y = store64(p + 8, b) in
+    top + 16
+fn __w_eqmore(old, n) =
+    let o = load64(sym_addr("__gc_off")) in
+    let s = store64(sym_addr("__gc_off"), 1) in
+    let p = __w_map(if n == 0 then 65536 else n * 2) in
+    let c = __w_mcpyw(p, old, n) in
+    let u = if n == 0 then 0 else __w_unmap(old, n) in
+    let w = store64(sym_addr("__w_wl"), p) in
+    let z = store64(sym_addr("__w_wlc"), if n == 0 then 65536 else n * 2) in
+    store64(sym_addr("__gc_off"), o)
+fn __w_mcpyw(d, s, n) =
+    if n <= 0 then
+        0
+    else
+        let a = store64(d, load64(s)) in
+        __w_mcpyw(d + 8, s + 8, n - 8)
+## the last field first, so that the first one is compared first
+fn __w_eqpush(pa, pb, n, top) = if n <= 0 then top else __w_eqpush(pa, pb, n - 1, __w_eqput(load64(pa + n * 8 - 8), load64(pb + n * 8 - 8), top))
+fn __w_eqkeys(a, b, n, top) =
+    if n <= 0 then
+        top
+    else
+        let v = __rt_recfind(b, load64(load64(a) + 8 + n * 8)) in
+        if v == 0 then 0 - 1 else __w_eqkeys(a, b, n - 1, __w_eqput(load64(a + n * 8), v, top))
