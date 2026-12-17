@@ -27,7 +27,26 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-17, afternoon (read this first; what is below is older)
+## State on 2026-12-17, night (read this first; what is below is older)
+
+- WHERE: branch `windows-native-toolchain` (local commits, never pushed). INSTALLED in C:\Lume: **16836a97** (parity 0 differ); the two
+  homes wait for the owner's `!` run of `_reinstall_homes2.sh`. Commits after it (http form fix, Keycloak / OpenBao / OpenTelemetry tests) are
+  not installed. Worktree `L:\lume-w3` (detached HEAD), merged with `git -C L:/lume merge --ff-only <commit>`. Acer battery of 26acf568 started
+  19:38 (`/root/acer_summary.log`).
+- DONE TODAY: 166 (H.264 builtins), 167 (`lume test --changed` per module, `--slow`), 163 / 164 (`check --full` in up to 3 processes), 165 (TLS
+  refusal reasons), 33, 139 part (MySQL client `mysql.src`, 19/0 against MySQL 8.4 on the Acer), AES-GCM / RSA / P-384 in the runtime
+  (`rt_aes.src`, `rt_mont.src`: TLS bulk 25x faster), 150 (OIDC against Keycloak 26.8.3; `http` no longer sends a form again after 301 / 302),
+  156 (vault against OpenBao 2.7.3, MySQL users from its database engine), 154 done (otelcol-contrib 0.167.0 + Prometheus 3.17.0,
+  `scripts/observe_real_selftest.src`).
+- NEXT: the client tests from WINDOWS against the real servers: a Windows Lume tree on the Acer at `C:\lume-langs\lume` (tools of C:\Lume +
+  worktree sources), nats-server.exe in `C:\lume-langs\natsw`; `/root/srvw.sh` (WSL) starts every server and sleeps, `C:\lume-langs\tw.ps1`
+  starts it and runs redis_ok nats_ok amqp_ok kafka_ok mysql_ok oidc_ok secrets_ok http_ok with lume.exe. Run it AFTER the battery. Then:
+  macOS round, multi-broker Kafka, 149 (HTTP/3, ACME, RSA server keys, client certificates), 157, 158, 159; httpd_ok intermittent on Windows.
+- ACER SERVERS (gone when their WSL session ends: start them inside the same script): MySQL 13306 (`/root/lume-srv/mysql`, TLS with ca.pem),
+  Keycloak 18080 (realm lume, client shop / shop-key-1, user ana / "ana pw 1"), OpenBao dev 18200 (root token "root", AppRole shop), otelcol
+  14318 + Prometheus 19090 (configs written by the test script), redis 16379, RabbitMQ 5672, Kafka 19092 / 19094.
+
+## State on 2026-12-17, afternoon
 
 - WHERE: the branch `windows-native-toolchain` holds everything (local commits, never pushed). INSTALLED in C:\Lume and in both homes:
   **9e023d32** (parity checked; battery of it on the Acer: 439 ok, 0 failed). The commits after it add library modules only and are NOT
