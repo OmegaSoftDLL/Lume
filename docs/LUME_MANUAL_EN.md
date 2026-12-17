@@ -1316,6 +1316,7 @@ named by LUME_TEST_BROWSERS.
                                          status 1 when there is one.
   lume exports <source.src>              The functions another module can call in that file (not `priv`, not a
                                          test): the signature as written and the `##` comment above each one.
+  lume manual ai for [<word>]             For each need, the module to use and what goes along in the deployment
   lume manual ai [<module>]              The sheet for a model: every builtin (call, what it answers) and one line
                                          per library module; with a module, that module's functions.
   lume explain <name>                    One name: the row of the reference when it is a builtin, and for every

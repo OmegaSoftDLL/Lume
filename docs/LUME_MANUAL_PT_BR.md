@@ -1295,6 +1295,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          chaves, direitos): status 1 quando ha um.
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
+  lume manual ai for [<palavra>]          Para cada necessidade, o modulo a usar e o que vai junto na implantacao
   lume manual ai [<modulo>]              A folha para um modelo: todo builtin (chamada, o que responde) e uma linha
                                          por modulo da biblioteca; com um modulo, as funcoes dele.
   lume explain <nome>                    Um nome: a linha da referencia quando e builtin e, para cada modulo da
