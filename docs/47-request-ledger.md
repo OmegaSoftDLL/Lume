@@ -232,7 +232,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 138 | PostgreSQL protocol in Lume over TLS: parameters, pool, transactions, LISTEN / NOTIFY | open |
+| 138 | PostgreSQL protocol in Lume over TLS: parameters, pool, transactions, LISTEN / NOTIFY | done: `use std/pgsql` (docs/49); `pgsql_ok.src` against PostgreSQL 17 with five ways in (unix socket, trust, MD5, SCRAM, SCRAM tied to TLS) and nine connections that must be refused |
 | 139 | MySQL, embedded SQLite, Redis | open |
 | 140 | Queries checked against the schema | open |
 | 141 | `lume db migrate` with a way back | open |

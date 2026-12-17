@@ -1,0 +1,1091 @@
+## pgsql.src -- a PostgreSQL client in Lume (`use std/pgsql`): the wire protocol itself (version 3.0), no libpq and no
+## foreign library, the same on Linux, Windows and macOS.
+##
+##   pgsql_open(conninfo, ms) -> {ok, db, err}    "postgres://user:password@host:5432/dbname?sslmode=..." or the words of
+##                                                libpq, "host=... port=... user=... password='...' dbname=...". A host that
+##                                                starts with / is the folder of a unix socket. ms is the longest silence of
+##                                                the server this connection accepts, here and in every call
+##   pgsql_close(db) -> 1/0        pgsql_reopen(db) -> {ok, db, err}: the same handle over a new connection
+##   pgsql_exec(db, sql) -> {ok, err, code}       statements without results (several, separated by ;)
+##   pgsql_query(db, sql, params) -> {ok, cols, rows, changed, err, code}
+##                                                one statement; params: a list of strings for $1 $2 ..., sent apart from the
+##                                                text; rows: lists of strings (NULL is ""); code: the SQLSTATE of an error
+##   pgsql_query_typed(db, sql, params)           the same, a cell is {t, v}: t "null" "bool" "int" "float" "numeric"
+##                                                "text" "bytea" "date" "time" "timestamp" "json" "uuid" "other"
+##   pgsql_query_args(db, sql, args)              the same as _typed with args made by pgsql_null(), pgsql_text(s),
+##                                                pgsql_int(n), pgsql_bool(b), pgsql_bytes(s)
+##   pgsql_prepared(db, sql, args)                the same; the server keeps the statement ready, by its text
+##   pgsql_each(db, sql, args, acc, f) -> {ok, acc, changed, err, code}
+##                                                f(acc, row) for each row as it arrives: an answer larger than memory
+##   pgsql_many(db, sql, rows) -> {ok, changed, err, code}       one statement for each list of args, all or nothing
+##   pgsql_copy_rows(db, table, cols, rows) -> {ok, changed, err, code}          the same with COPY, the fastest way in
+##   pgsql_copy_in(db, sql, text) / pgsql_copy_out(db, sql) -> {ok, data, err, code}       COPY .. FROM STDIN / TO STDOUT
+##   pgsql_tx(db, body) -> {ok, out, err, code}   body(db) inside a transaction: committed when its answer has ok 1, else
+##                                                undone; out is that answer. Inside another one it is a savepoint
+##   pgsql_tx_level(db, level, tries, body)       "read committed" | "repeatable read" | "serializable"; a conflict with
+##                                                another transaction (40001, 40P01) runs the body again, `tries` times at most
+##   pgsql_listen(db, channel) / pgsql_unlisten(db, channel) / pgsql_notify(db, channel, text) -> {ok, err, code}
+##   pgsql_wait(db, ms) -> {ok, got, lost, err}   the notifications that arrived, {channel, text, pid}, waiting at most ms
+##                                                for the first; lost: how many did not fit while nobody asked
+##   pgsql_fd(db)                                 the socket, for epoll_add: readable means pgsql_wait(db, 0) has work
+##   pgsql_cancel(db) -> 1/0                      asks the server to stop what this connection is running
+##   pgsql_pool(conninfo, size, ms) -> {ok, dbs, err}      connections opened when first needed
+##   pgsql_with(pool, f)                          f(db) with a free connection of the pool, one that is alive; what f
+##                                                answers. A transaction f leaves open is undone
+##   pgsql_version(db)  pgsql_status(db) ("idle" "transaction" "failed" "closed")  pgsql_ident(name)  quoted name
+##   pgsql_bytea(v) -> {ok, bytes}                pgsql_array(v) -> {ok, items}: the items {null, v} of '{a,"b c",NULL}'
+##
+## SAFETY. Outside this computer the connection is TLS 1.3 with the certificate and the name of the host checked, whatever
+## libpq would accept for the same sslmode (`require`, `prefer`); `sslrootcert=FILE` names the authority of a private
+## server; only `sslmode=disable` sends without it. Passwords: SCRAM-SHA-256 (tied to the TLS connection when the server
+## can), MD5, and in the clear only under TLS or on this computer. A process made by os_fork does not touch the connection
+## of its parent: there the handle is closed until pgsql_reopen (a pool does it alone).
+use tls
+use hash
+use encoding
+
+## --- small things ----------------------------------------------------------------------------------------------------
+fn pq_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pq_rev(t, Cons(h, acc))
+fn pq_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => pq_len(t, n + 1)
+## a list of strings in one, joined in pairs: the cost is linear
+fn pq_join(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => pq_join2(h, t)
+fn pq_join2(h, t) = match t
+    Nil        => h
+    Cons(a, b) => pq_join(pq_pairs(Cons(h, t), Nil))
+fn pq_pairs(xs, acc) = match xs
+    Nil        => pq_rev(acc, Nil)
+    Cons(a, t) => pq_pairs2(a, t, acc)
+fn pq_pairs2(a, t, acc) = match t
+    Nil        => pq_rev(Cons(a, acc), Nil)
+    Cons(b, u) => pq_pairs(u, Cons(a + b, acc))
+fn pq_i32(v) = lcs_be32s(bit_and(v, 4294967295))
+fn pq_i16(v) = chr(bit_and(bit_shr(v, 8), 255)) + chr(bit_and(v, 255))
+fn pq_g32(s, i) = lcs_be32(s, i)
+fn pq_g16(s, i) = ord_at(s, i) * 256 + ord_at(s, i + 1)
+fn pq_z(s) = s + chr(0)
+fn pq_find(s, c, i, e) = if i >= e then 0 - 1 else if ord_at(s, i) == c then i else pq_find(s, c, i + 1, e)
+fn pq_findlast(s, c, i) = if i < 0 then 0 - 1 else if ord_at(s, i) == c then i else pq_findlast(s, c, i - 1)
+fn pq_starts(s, p) = count(s) >= count(p) and slice(s, 0, count(p)) == p
+fn pq_from(s, i) = slice(s, i, count(s))
+fn pq_has0(s) = pq_find(s, 0, 0, count(s)) >= 0
+fn pq_number(s) = if s == "" or count(s) > 9 then 0 - 1 else pq_digits(s, 0, 0)
+fn pq_digits(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let c = ord_at(s, i) in
+        if c < 48 or c > 57 then
+            0 - 1
+        else
+            pq_digits(s, i + 1, acc * 10 + c - 48)
+fn pq_m(kind, body) = kind + pq_i32(count(body) + 4) + body
+
+## --- where to connect ------------------------------------------------------------------------------------------------
+fn pq_conf0() = {ok: 1, err: "", host: "", port: 5432, user: "", password: "", name: "", mode: "", roots: "", app: "lume", opts: Nil, bind: ""}
+fn pq_bad(err) = {pq_conf0() with ok: 0, err: err}
+fn pq_hexv(c) =
+    if c >= 48 and c <= 57 then
+        c - 48
+    else if c >= 65 and c <= 70 then
+        c - 55
+    else if c >= 97 and c <= 102 then
+        c - 87
+    else
+        0 - 1
+fn pq_unpct(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else if at(s, i) == "%" and i + 2 < count(s) and pq_hexv(ord_at(s, i + 1)) >= 0 and pq_hexv(ord_at(s, i + 2)) >= 0 then
+        pq_unpct(s, i + 3, acc + chr(pq_hexv(ord_at(s, i + 1)) * 16 + pq_hexv(ord_at(s, i + 2))))
+    else
+        pq_unpct(s, i + 1, acc + at(s, i))
+fn pq_dec(s) = if pq_find(s, 37, 0, count(s)) < 0 then s else pq_unpct(s, 0, "")
+fn pq_setport(c, v) =
+    let p = pq_number(v) in
+    if p < 1 or p > 65535 then
+        pq_bad("the port is a number from 1 to 65535, not '" + v + "'")
+    else
+        {c with port: p}
+fn pq_mode(c, v) =
+    if v == "disable" or v == "allow" or v == "prefer" or v == "require" or v == "verify-ca" or v == "verify-full" then
+        {c with mode: v}
+    else
+        pq_bad("unknown sslmode '" + v + "'")
+## one word of the connection; what is not known is refused: a misspelt sslmode must not pass in silence
+fn pq_word(c, k, v) =
+    if c.ok != 1 then c
+    else if k == "host" or k == "hostaddr" then {c with host: v}
+    else if k == "port" then pq_setport(c, v)
+    else if k == "user" then {c with user: v}
+    else if k == "password" then {c with password: v}
+    else if k == "dbname" then {c with name: v}
+    else if k == "sslmode" then pq_mode(c, v)
+    else if k == "sslrootcert" then {c with roots: (if v == "system" then "" else v)}
+    else if k == "channel_binding" then (if v == "require" or v == "prefer" or v == "disable" then {c with bind: v} else pq_bad("unknown channel_binding '" + v + "'"))
+    else if k == "application_name" then {c with app: v}
+    else if k == "connect_timeout" or k == "gssencmode" or k == "target_session_attrs" and v == "any" then c
+    else if k == "client_encoding" then (if v == "UTF8" or v == "utf8" or v == "auto" then c else pq_bad("the text of this connection is UTF8, not " + v))
+    else if k == "options" or k == "statement_timeout" or k == "search_path" or k == "timezone" or k == "replication" and v == "false" then {c with opts: Cons({k: k, v: v}, c.opts)}
+    else pq_bad("unknown word '" + k + "' in the connection text")
+fn pq_params(c, s) =
+    if s == "" or c.ok != 1 then
+        c
+    else
+        let e0 = pq_find(s, 38, 0, count(s)) in
+        let e = if e0 < 0 then count(s) else e0 in
+        let q = pq_find(s, 61, 0, e) in
+        if q < 0 then
+            pq_bad("'" + slice(s, 0, e) + "' in the connection text has no value")
+        else
+            pq_params(pq_word(c, pq_dec(slice(s, 0, q)), pq_dec(slice(s, q + 1, e))), pq_from(s, e + 1))
+fn pq_hostport(c, s) =
+    if s == "" then
+        c
+    else if at(s, 0) == "[" then
+        let e = pq_find(s, 93, 0, count(s)) in
+        if e < 0 then pq_bad("an address with [ and no ]") else pq_hp2({c with host: slice(s, 1, e)}, pq_from(s, e + 1))
+    else
+        let k = pq_find(s, 58, 0, count(s)) in
+        if k < 0 then {c with host: pq_dec(s)} else pq_hp2({c with host: pq_dec(slice(s, 0, k))}, pq_from(s, k))
+fn pq_hp2(c, s) =
+    if s == "" then
+        c
+    else if at(s, 0) != ":" then
+        pq_bad("the host is followed by '" + s + "'")
+    else
+        pq_setport(c, pq_from(s, 1))
+fn pq_url(s) =
+    let q0 = pq_find(s, 63, 0, count(s)) in
+    let q = (if q0 < 0 then count(s) else q0) in
+    let b0 = pq_find(s, 47, 0, q) in
+    let b = (if b0 < 0 then q else b0) in
+    let auth = slice(s, 0, b) in
+    let k = pq_findlast(auth, 64, count(auth) - 1) in
+    let who = (if k < 0 then "" else slice(auth, 0, k)) in
+    let w = pq_find(who, 58, 0, count(who)) in
+    let c = pq_conf0() in
+    let c1 = {c with user: pq_dec(if w < 0 then who else slice(who, 0, w)), password: pq_dec(if w < 0 then "" else pq_from(who, w + 1)), name: pq_dec(slice(s, b + 1, q))} in
+    pq_params(pq_hostport(c1, pq_from(auth, k + 1)), pq_from(s, q + 1))
+fn pq_blank(c) = c == 32 or c == 9 or c == 10 or c == 13
+fn pq_skip(s, i) = if i < count(s) and pq_blank(ord_at(s, i)) then pq_skip(s, i + 1) else i
+## the value at i, with the quotes and backslashes of libpq
+fn pq_value(s, i, quoted, acc) =
+    if i >= count(s) then
+        {ok: (if quoted then 0 else 1), v: acc, i: i}
+    else
+        let c = at(s, i) in
+        if c == "\\" and i + 1 < count(s) then pq_value(s, i + 2, quoted, acc + at(s, i + 1))
+        else if quoted and c == "'" then {ok: 1, v: acc, i: i + 1}
+        else if not quoted and pq_blank(ord(c)) then {ok: 1, v: acc, i: i}
+        else pq_value(s, i + 1, quoted, acc + c)
+fn pq_words(c, s, i0) =
+    let i = pq_skip(s, i0) in
+    if i >= count(s) or c.ok != 1 then
+        c
+    else
+        let q = pq_find(s, 61, i, count(s)) in
+        if q < 0 then
+            pq_bad("'" + pq_from(s, i) + "' in the connection text has no value")
+        else
+            let a = pq_skip(s, q + 1) in
+            let v = if at(s, a) == "'" then pq_value(s, a + 1, true, "") else pq_value(s, a, false, "") in
+            if v.ok != 1 then
+                pq_bad("a quote that does not close in the connection text")
+            else
+                pq_words(pq_word(c, pq_trimr(slice(s, i, q)), v.v), s, v.i)
+fn pq_trimr(s) = if count(s) > 0 and pq_blank(ord_at(s, count(s) - 1)) then pq_trimr(slice(s, 0, count(s) - 1)) else s
+fn pq_here(host) = host == "localhost" or host == "::1" or pq_starts(host, "127.") or pq_starts(host, "/")
+fn pq_conf(text) =
+    let c = (if pq_starts(text, "postgres://") then pq_url(pq_from(text, 11)) else if pq_starts(text, "postgresql://") then pq_url(pq_from(text, 13)) else pq_words(pq_conf0(), text, 0)) in
+    if c.ok != 1 then c
+    else if c.user == "" then pq_bad("the connection text names no user")
+    else if pq_has0(c.user + c.password + c.name + c.app + c.host) then pq_bad("a zero byte in the connection text")
+    else if c.bind == "require" and not pq_tls(c) then pq_bad("channel_binding=require needs TLS, and this connection has none")
+    else {c with host: (if c.host == "" then "localhost" else c.host), name: (if c.name == "" then c.user else c.name)}
+## TLS: always, except on this computer when nothing was said, through a unix socket, or when it was turned off
+fn pq_tls(c) =
+    if c.mode == "disable" or pq_starts(c.host, "/") then
+        false
+    else if c.mode == "" then
+        not(pq_here(c.host) or c.host == "")
+    else
+        true
+
+## --- the handle ------------------------------------------------------------------------------------------------------
+## db = {st, tls, c, ms}: c the settings; tls the state of the TLS connection (empty without TLS); st a buffer, so that the
+## same handle goes on after a reconnection:
+##   0 open   8 socket   16 transaction (73 idle, 84 inside, 69 failed)   24 statements kept   32 server process
+##   40 the process that opened it   48 bytes of notifications   56 notifications lost   64 bytes read and not used
+##   72 lent by the pool   80 depth of savepoints   88 length of the cancel key   96 of the error   104 of the version
+##   112 TLS (1)   120 the last statement that failed: its SQLSTATE (5)   256 cancel key   512 version   768 error   1024 names of the statements kept (256 of 16 bytes)
+##   5120 notifications (65536)   70656 bytes read and not used (196608)
+fn pq_stsize() = 267264
+fn pq_g(db, o) = buf_get_u64le(db.st, o)
+fn pq_s(db, o, v) = let w = buf_set_u64le(db.st, o, v) in 0
+fn pq_put(db, lenat, o, max, text) =
+    let t = slice(text, 0, max) in
+    let a = pq_s(db, lenat, count(t)) in
+    if count(t) == 0 then
+        0
+    else
+        let b = buf_copy(db.st, o, t, 0, count(t)) in
+        0
+fn pq_fault(db, err, code) =
+    let a = pq_put(db, 96, 768, 255, err) in
+    let b = buf_copy(db.st, 120, slice(code + "     ", 0, 5), 0, 5) in
+    0
+fn pq_text(db, lenat, o) = buf_to_str(db.st, o, pq_g(db, lenat))
+fn pq_handle(c, ms) = {st: buf_new(pq_stsize()), tls: buf_new(if pq_tls(c) then tl_h_size() else 0), c: c, ms: if ms < 1 then 1 else ms}
+## the connection is over: the reason stays in the handle
+fn pq_down(db, err) =
+    let was = pq_g(db, 0) in
+    let a = pq_s(db, 0, 0) + pq_s(db, 64, 0) + pq_s(db, 24, 0) + pq_s(db, 80, 0) + pq_put(db, 96, 768, 255, err) in
+    if was != 1 then
+        0
+    else if pq_g(db, 112) == 1 and pq_g(db, 40) == os_getpid() then
+        tls_close(db.tls)
+    else
+        net_close(pq_g(db, 8))
+fn pq_up(db) =
+    if pq_g(db, 0) != 1 then
+        false
+    else if pq_g(db, 40) == os_getpid() then
+        true
+    else
+        let z = pq_down(db, "the connection belongs to the process that opened it: pgsql_reopen gives this one its own") in
+        false
+fn pq_why(db) = let e = pq_text(db, 96, 768) in if e == "" then "the connection is closed" else e
+
+## --- bytes from and to the server --------------------------------------------------------------------------------------
+fn pq_poll(fd, events, ms) =
+    let pb = nc_put(buf_new(8), 0, nc_app(nc_le32(fd), [events, 0, 0, 0])) in
+    let r = sys_call(7, buf_addr(pb), 1, ms, 0, 0) in
+    if r == 0 - 4 then pq_poll(fd, events, ms) else if r > 0 and buf_get(pb, 6) > 0 then 1 else 0
+fn pq_sendgo(fd, data, i, ms) =
+    if i >= count(data) then
+        true
+    else if pq_poll(fd, 4, ms) == 0 then
+        false
+    else
+        let e = if i + 65536 < count(data) then i + 65536 else count(data) in
+        let n = net_send_some(fd, slice(data, i, e)) in
+        if n < 0 then
+            false
+        else
+            pq_sendgo(fd, data, i + n, ms)
+fn pq_send(db, data) =
+    if pq_g(db, 112) == 1 then
+        (tls_send(db.tls, data)).ok == 1
+    else
+        pq_sendgo(pq_g(db, 8), data, 0, db.ms)
+## some bytes, at most max: {ok, data, late}; late: nothing came within ms
+fn pq_recv(db, max, ms) =
+    if pq_g(db, 112) == 1 then
+        let r = tls_recv(db.tls, if max > 16384 then 16384 else max, ms) in
+        {ok: r.ok, data: r.data, late: r.timed_out, err: r.err}
+    else if pq_poll(pq_g(db, 8), 1, ms) == 0 then
+        {ok: 0, data: "", late: 1, err: "nothing came within " + str(ms) + " ms"}
+    else
+        let r = net_recv_some(pq_g(db, 8), max) in
+        if r.n > 0 then
+            {ok: 1, data: r.data, late: 0, err: ""}
+        else if r.n == 0 - 2 then
+            pq_recv(db, max, ms)
+        else
+            {ok: 0, data: "", late: 0, err: "the server ended the connection"}
+## r = {s, i}: what was read and the place in it. After pq_need at least n bytes are there
+fn pq_need(db, r, n) =
+    let have = count(r.s) - r.i in
+    if have >= n then
+        {ok: 1, r: r, late: 0, err: ""}
+    else if n > 65536 then
+        let b = buf_new(n) in
+        let a = if have > 0 then buf_copy(b, 0, r.s, r.i, have) else b in
+        pq_big(db, b, have, n)
+    else
+        let g = pq_recv(db, 65536, db.ms) in
+        if g.ok != 1 then
+            {ok: 0, r: r, late: g.late, err: g.err}
+        else
+            pq_need(db, {s: if have == 0 then g.data else pq_from(r.s, r.i) + g.data, i: 0}, n)
+fn pq_big(db, b, have, n) =
+    if have >= n then
+        {ok: 1, r: {s: buf_to_str(b, 0, n), i: 0}, late: 0, err: ""}
+    else
+        let g = pq_recv(db, if n - have > 262144 then 262144 else n - have, db.ms) in
+        if g.ok != 1 then
+            {ok: 0, r: {s: "", i: 0}, late: g.late, err: g.err}
+        else
+            let a = buf_copy(b, have, g.data, 0, count(g.data)) in
+            pq_big(db, b, have + count(g.data), n)
+fn pq_start(db) =
+    let n = pq_g(db, 64) in
+    if n == 0 then
+        {s: "", i: 0}
+    else
+        let t = buf_to_str(db.st, 70656, n) in
+        let z = pq_s(db, 64, 0) in
+        {s: t, i: 0}
+fn pq_keep(db, r) =
+    let n = count(r.s) - r.i in
+    if n > 196608 then
+        pq_down(db, "the server sent more than this connection holds")
+    else
+        let z = pq_s(db, 64, n) in
+        if n == 0 then
+            0
+        else
+            let a = buf_copy(db.st, 70656, r.s, r.i, n) in
+            0
+
+## --- messages of the server --------------------------------------------------------------------------------------------
+## the next message: {ok, t, s, i, e, r}: type t, its body in s from i to e. Notices, settings and notifications may come
+## at any moment and never reach the caller; a silence or an end closes the connection, and the reason is in the handle
+fn pq_nomsg(r) = {ok: 0, t: 0, s: "", i: 0, e: 0, r: r}
+fn pq_next(db, r) =
+    let h = pq_need(db, r, 5) in
+    if h.ok != 1 then
+        pq_lost(db, h)
+    else
+        let n = pq_g32(h.r.s, h.r.i + 1) in
+        if n < 4 or n > 1073741824 then
+            let z = pq_down(db, "the server sent a message that is not of this protocol") in
+            pq_nomsg(r)
+        else
+            let b = pq_need(db, h.r, n + 1) in
+            if b.ok != 1 then
+                pq_lost(db, b)
+            else
+                let t = ord_at(b.r.s, b.r.i) in
+                let i = b.r.i + 5 in
+                let e = b.r.i + 1 + n in
+                let r2 = {s: b.r.s, i: e} in
+                if t == 78 then
+                    pq_next(db, r2)
+                else if t == 83 then
+                    let z = pq_setting(db, b.r.s, i, e) in
+                    pq_next(db, r2)
+                else if t == 65 then
+                    let z = pq_notified(db, slice(b.r.s, i, e)) in
+                    pq_next(db, r2)
+                else
+                    {ok: 1, t: t, s: b.r.s, i: i, e: e, r: r2}
+fn pq_lost(db, h) =
+    let pid = pq_g(db, 32) in
+    let z = if h.late == 1 and pid > 0 then pq_cancel2(db) else 0 in
+    let d = pq_down(db, h.err) in
+    pq_nomsg(h.r)
+## the text that ends with a zero byte at i; i2 the place after it
+fn pq_cstr(s, i, e) =
+    let k = pq_find(s, 0, i, e) in
+    if k < 0 then
+        {v: slice(s, i, e), i2: e}
+    else
+        {v: slice(s, i, k), i2: k + 1}
+fn pq_setting(db, s, i, e) =
+    let k = pq_cstr(s, i, e) in
+    if k.v == "server_version" then
+        pq_put(db, 104, 512, 255, (pq_cstr(s, k.i2, e)).v)
+    else
+        0
+fn pq_notified(db, body) =
+    let used = pq_g(db, 48) in
+    let one = pq_i32(count(body)) + body in
+    if used + count(one) > 65536 then
+        pq_s(db, 56, pq_g(db, 56) + 1)
+    else
+        let a = buf_copy(db.st, 5120 + used, one, 0, count(one)) in
+        pq_s(db, 48, used + count(one))
+fn pq_notes(s, i, acc) =
+    if i + 4 > count(s) then
+        pq_rev(acc, Nil)
+    else
+        let n = pq_g32(s, i) in
+        let e = i + 4 + n in
+        let c = pq_cstr(s, i + 8, e) in
+        pq_notes(s, e, Cons({channel: c.v, text: (pq_cstr(s, c.i2, e)).v, pid: pq_g32(s, i + 4)}, acc))
+fn pq_noerr() = {err: "", code: "", detail: "", hint: "", constraint: ""}
+fn pq_errof(s, i, e, a) =
+    if i >= e or ord_at(s, i) == 0 then
+        {a with err: a.err + (if a.detail == "" then "" else " (" + a.detail + ")") + (if a.hint == "" then "" else " [hint: " + a.hint + "]")}
+    else
+        let c = pq_cstr(s, i + 1, e) in
+        let k = at(s, i) in
+        pq_errof(s, c.i2, e, if k == "M" then {a with err: c.v} else if k == "C" then {a with code: c.v} else if k == "D" then {a with detail: c.v} else if k == "H" then {a with hint: c.v} else if k == "n" then {a with constraint: c.v} else a)
+
+## --- login -------------------------------------------------------------------------------------------------------------
+fn pq_socket(c, ms) =
+    if pq_starts(c.host, "/") then
+        net_unix_connect_timeout(c.host + "/.s.PGSQL." + str(c.port), ms)
+    else
+        dns_tcp_connect_timeout(c.host, c.port, ms)
+fn pq_place(c) = if pq_starts(c.host, "/") then c.host + "/.s.PGSQL." + str(c.port) else c.host + ":" + str(c.port)
+## a connection up to the point where the first message goes out: the socket, and TLS over it when asked for. Exactly one
+## byte is read before TLS: what came after it would not be protected
+fn pq_dial(db) =
+    let c = db.c in
+    let fd = pq_socket(c, db.ms) in
+    let z0 = pq_s(db, 112, 0) + pq_s(db, 64, 0) in
+    if fd < 0 then
+        "cannot connect to " + pq_place(c)
+    else if not pq_tls(c) then
+        let a = (if pq_starts(c.host, "/") then 0 else net_tcp_nodelay(fd, 1)) in
+        let z = pq_s(db, 8, fd) + pq_s(db, 0, 1) in
+        ""
+    else
+        let a = net_tcp_nodelay(fd, 1) in
+        let s = pq_sendgo(fd, pq_i32(8) + pq_i32(80877103), 0, db.ms) in
+        let g = (if s and pq_poll(fd, 1, db.ms) == 1 then (net_recv_some(fd, 1)).data else "") in
+        if g != "S" then
+            (let z = net_close(fd) in if g == "N" then "the server at " + pq_place(c) + " has no TLS (sslmode=disable connects without it)" else "the server at " + pq_place(c) + " did not answer the request for TLS")
+        else
+            let u = (if c.roots == "" then tls_upgrade_alpn(fd, c.host, db.ms, "postgresql") else tls_upgrade_roots(fd, c.host, db.ms, "postgresql", fs_read_file(c.roots))) in
+            if u.ok != 1 then
+                "TLS with " + pq_place(c) + ": " + u.err
+            else
+                let w = buf_copy(db.tls, 0, u.conn, 0, tl_h_size()) in
+                let q = buf_copy(u.conn, 0, pki_zeros(136), 0, 136) in
+                let z = pq_s(db, 8, fd) + pq_s(db, 112, 1) + pq_s(db, 0, 1) in
+                ""
+fn pq_optgo(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => pq_z(h.k) + pq_z(h.v) + pq_optgo(t)
+fn pq_hello(c) =
+    let body = pq_i32(196608) + pq_z("user") + pq_z(c.user) + pq_z("database") + pq_z(c.name) + pq_z("application_name") + pq_z(c.app) + pq_z("client_encoding") + pq_z("UTF8") + pq_z("DateStyle") + pq_z("ISO") + pq_optgo(c.opts) + chr(0) in
+    pq_i32(count(body) + 4) + body
+fn pq_login(db) =
+    let e = pq_dial(db) in
+    if e != "" then
+        e
+    else
+        let a = pq_s(db, 16, 73) + pq_s(db, 24, 0) + pq_s(db, 32, 0) + pq_s(db, 40, os_getpid()) + pq_s(db, 48, 0) + pq_s(db, 56, 0) + pq_s(db, 80, 0) + pq_s(db, 96, 0) in
+        if pq_send(db, pq_hello(db.c)) then
+            pq_auth(db, {s: "", i: 0}, {step: 0, sign: "", nonce: "", first: ""})
+        else
+            pq_stop(db, "the server ended the connection")
+fn pq_stop(db, e) = let z = pq_down(db, e) in e
+fn pq_ended(db) = "login: " + pq_why(db)
+## st.step: 0 before the password, 1 and 2 inside SCRAM, 3 the server let us in. After SCRAM began only its end counts: a
+## server that says "ok" without its signature does not know the password
+fn pq_auth(db, r, st) =
+    let m = pq_next(db, r) in
+    if m.ok != 1 then
+        pq_ended(db)
+    else if m.t == 69 then
+        let x = pq_errof(m.s, m.i, m.e, pq_noerr()) in
+        pq_stop(db, x.err + (if x.code == "" then "" else " [" + x.code + "]"))
+    else if m.t == 82 and m.e - m.i >= 4 then
+        pq_auth2(db, m, st, pq_g32(m.s, m.i))
+    else if st.step != 3 then
+        pq_stop(db, "the server sent a message that is not of the login")
+    else if m.t == 75 and m.e - m.i >= 8 then
+        let z = pq_s(db, 32, pq_g32(m.s, m.i)) + pq_put(db, 88, 256, 256, slice(m.s, m.i + 4, m.e)) in
+        pq_auth(db, m.r, st)
+    else if m.t == 90 then
+        let z = pq_keep(db, m.r) in
+        ""
+    else if m.t == 118 then
+        pq_auth(db, m.r, st)
+    else
+        pq_stop(db, "the server sent a message that is not of the login")
+fn pq_auth2(db, m, st, k) =
+    let c = db.c in
+    let body = slice(m.s, m.i + 4, m.e) in
+    if k == 0 then
+        (if st.step == 1 or st.step == 2 and st.sign != "" then pq_stop(db, "the server did not prove that it knows the password") else if c.bind == "require" and st.step != 2 then pq_stop(db, "the server did not tie the login to the connection (channel_binding=require)") else pq_auth(db, m.r, {st with step: 3}))
+    else if st.step == 3 then
+        pq_stop(db, "the server asked for a password after the login")
+    else if (k == 3 or k == 5 or k == 10) and c.password == "" then
+        pq_stop(db, "the server asks for a password and the connection text has none")
+    else if k == 3 then
+        (if pq_g(db, 112) != 1 and not pq_here(c.host) then pq_stop(db, "the server asks for the password in the clear and the connection has no TLS") else pq_answer(db, m.r, st, pq_z(c.password)))
+    else if k == 5 and count(body) >= 4 then
+        pq_answer(db, m.r, st, pq_z(pq_md5(c.user, c.password, slice(body, 0, 4))))
+    else if k == 10 and st.step == 0 then
+        pq_sasl(db, m.r, st, body)
+    else if k == 11 and st.step == 1 then
+        (let p = pq_scram_proof(c.password, st, body) in if p.err != "" then pq_stop(db, p.err) else pq_answer(db, m.r, {st with step: 2, sign: p.sign}, p.text))
+    else if k == 12 and st.step == 2 and st.sign != "" then
+        (if pq_starts(body, "v=") and pq_same(pq_from(body, 2), st.sign) then pq_auth(db, m.r, {st with sign: ""}) else pq_stop(db, "the server did not prove that it knows the password"))
+    else
+        pq_stop(db, "the server asks for a way to log in this client does not have (" + str(k) + ")")
+fn pq_answer(db, r, st, body) =
+    if st.step == 0 and db.c.bind == "require" then
+        pq_stop(db, "the server did not tie the login to the connection (channel_binding=require)")
+    else if pq_send(db, pq_m("p", body)) then
+        pq_auth(db, r, st)
+    else
+        pq_stop(db, "the server ended the connection")
+fn pq_same(a, b) = count(a) == count(b) and lcs_ct_diff(a, b, 0, 0) == 0
+fn pq_md5(user, password, salt) = "md5" + md5(md5(password + user) + salt)
+## SCRAM-SHA-256 (RFC 5802, RFC 7677). `n` this client ties nothing, `y` it could and the server does not offer it, `p=` the
+## login is tied to the certificate of this TLS connection
+fn pq_offers(body, name, i) =
+    let c = pq_cstr(body, i, count(body)) in
+    if c.v == "" then
+        false
+    else if c.v == name then
+        true
+    else if c.i2 >= count(body) then
+        false
+    else
+        pq_offers(body, name, c.i2)
+fn pq_sasl(db, r, st, body) =
+    let b = (if pq_g(db, 112) == 1 and db.c.bind != "disable" then tls_server_binding(db.tls) else "") in
+    let plus = b != "" and pq_offers(body, "SCRAM-SHA-256-PLUS", 0) in
+    let rnd = tl_rand(18) in
+    if not plus and not pq_offers(body, "SCRAM-SHA-256", 0) then
+        pq_stop(db, "the server offers no way to log in this client has")
+    else if not plus and db.c.bind == "require" then
+        pq_stop(db, "the server cannot tie the login to the connection (channel_binding=require)")
+    else if count(rnd) != 18 then
+        pq_stop(db, "no random numbers from the system")
+    else
+        let nonce = base64_encode(rnd) in
+        let gs = (if plus then "p=tls-server-end-point,," else if b != "" then "y,," else "n,,") in
+        let first = "n=,r=" + nonce in
+        let msg = pq_z(if plus then "SCRAM-SHA-256-PLUS" else "SCRAM-SHA-256") + pq_i32(count(gs + first)) + gs + first in
+        if pq_send(db, pq_m("p", msg)) then pq_auth(db, r, {step: 1, sign: "", nonce: nonce, first: base64_encode(gs + (if plus then b else "")) + "," + first}) else pq_stop(db, "the server ended the connection")
+## the value of `k=` in a message of SCRAM
+fn pq_attr(s, k) =
+    let i = pq_attrat(s, k, 0) in
+    if i < 0 then
+        ""
+    else
+        let e = pq_find(s, 44, i, count(s)) in
+        slice(s, i + 2, if e < 0 then count(s) else e)
+fn pq_attrat(s, k, i) =
+    if slice(s, i, i + 2) == k + "=" then
+        i
+    else
+        let e = pq_find(s, 44, i, count(s)) in
+        if e < 0 then
+            0 - 1
+        else
+            pq_attrat(s, k, e + 1)
+fn pq_scram_fail(e) = {err: e, text: "", sign: ""}
+fn pq_scram_proof(password, st, server) =
+    let nonce = pq_attr(server, "r") in
+    let salt = base64_decode(pq_attr(server, "s")) in
+    let rounds = pq_number(pq_attr(server, "i")) in
+    if not pq_starts(nonce, st.nonce) or count(nonce) <= count(st.nonce) then pq_scram_fail("the server changed the nonce of the login")
+    else if salt.ok != true or count(salt.bytes) == 0 then pq_scram_fail("the server sent a salt that cannot be read")
+    else if rounds < 1 or rounds > 10000000 then pq_scram_fail("the server asks for " + pq_attr(server, "i") + " rounds of the password")
+    else
+        let k = pq_find(st.first, 44, 0, count(st.first)) in
+        let bare = pq_from(st.first, k + 1) in
+        let fin = "c=" + slice(st.first, 0, k) + ",r=" + nonce in
+        let auth = bare + "," + server + "," + fin in
+        let salted = lcs_pbkdf2_sha256(password, salt.bytes, rounds) in
+        let ck = lcs_hmac_sha256(salted, "Client Key") in
+        let sig = lcs_hmac_sha256(lcs_sha256(ck), auth) in
+        {err: "", text: fin + ",p=" + base64_encode(pki_xor(ck, sig)), sign: base64_encode(lcs_hmac_sha256(lcs_hmac_sha256(salted, "Server Key"), auth))}
+
+fn pgsql_open(conninfo, ms) =
+    let c = pq_conf(conninfo) in
+    let db = pq_handle(c, ms) in
+    if c.ok != 1 then
+        let z = pq_down(db, c.err) in
+        {ok: 0, db: db, err: c.err}
+    else
+        pgsql_reopen(db)
+fn pgsql_reopen(db) =
+    if db.c.ok != 1 then
+        {ok: 0, db: db, err: db.c.err}
+    else
+        let z = if pq_g(db, 0) == 1 then pgsql_close(db) else 0 in
+        let e = pq_login(db) in
+        let w = if e == "" then 0 else pq_put(db, 96, 768, 255, e) in
+        {ok: if e == "" then 1 else 0, db: db, err: e}
+fn pgsql_close(db) =
+    if not pq_up(db) then
+        0
+    else
+        let s = pq_send(db, pq_m("X", "")) in
+        let z = pq_down(db, "the connection is closed") in
+        1
+fn pgsql_version(db) = pq_text(db, 104, 512)
+fn pgsql_status(db) =
+    if not pq_up(db) then
+        "closed"
+    else
+        let t = pq_g(db, 16) in
+        if t == 73 then
+            "idle"
+        else if t == 84 then
+            "transaction"
+        else
+            "failed"
+fn pgsql_fd(db) = if pq_up(db) then pq_g(db, 8) else 0 - 1
+## the request goes through a connection of its own, as the protocol asks
+fn pq_cancel2(db) =
+    let side = pq_handle(db.c, if db.ms > 5000 then 5000 else db.ms) in
+    if pq_dial(side) != "" then
+        0
+    else
+        let o = pq_s(side, 40, os_getpid()) in
+        let body = pq_i32(80877102) + pq_i32(pq_g(db, 32)) + pq_text(db, 88, 256) in
+        let s = pq_send(side, pq_i32(count(body) + 4) + body) in
+        let g = if s then (pq_recv(side, 1, side.ms)).ok else 0 in
+        let z = pq_down(side, "") in
+        if s then
+            1
+        else
+            0
+fn pgsql_cancel(db) = if pq_g(db, 0) != 1 or pq_g(db, 32) == 0 then 0 else pq_cancel2(db)
+
+## --- statements --------------------------------------------------------------------------------------------------------
+fn pgsql_null() = {null: 1, v: ""}
+fn pgsql_text(s) = {null: 0, v: s}
+fn pgsql_int(n) = {null: 0, v: str(n)}
+fn pgsql_bool(b) = {null: 0, v: if b then "t" else "f"}
+fn pgsql_bytes(s) = {null: 0, v: "\\x" + hex_encode(s)}
+fn pq_args(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({null: 0, v: h}, pq_args(t))
+fn pq_type(oid) =
+    if oid == 16 then
+        "bool"
+    else if oid == 20 or oid == 21 or oid == 23 or oid == 26 then
+        "int"
+    else if oid == 700 or oid == 701 then
+        "float"
+    else if oid == 1700 then
+        "numeric"
+    else if oid == 25 or oid == 1043 or oid == 1042 or oid == 18 or oid == 19 then
+        "text"
+    else if oid == 17 then
+        "bytea"
+    else if oid == 1082 then
+        "date"
+    else if oid == 1083 or oid == 1266 then
+        "time"
+    else if oid == 1114 or oid == 1184 then
+        "timestamp"
+    else if oid == 114 or oid == 3802 then
+        "json"
+    else if oid == 2950 then
+        "uuid"
+    else
+        "other"
+## RowDescription: the columns, {name, t}
+fn pq_colsof(s, i, e, n) =
+    if n <= 0 or i >= e then
+        Nil
+    else
+        let c = pq_cstr(s, i, e) in
+        if c.i2 + 18 > e then
+            Nil
+        else
+            Cons({name: c.v, t: pq_type(pq_g32(s, c.i2 + 6))}, pq_colsof(s, c.i2 + 18, e, n - 1))
+fn pq_names(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h.name, pq_names(t))
+## a row is whole: each length stays inside the message
+fn pq_rowok(s, i, e, n) =
+    if n <= 0 then
+        i == e
+    else if i + 4 > e then
+        false
+    else
+        let k = pq_g32(s, i) in
+        if k == 4294967295 then
+            pq_rowok(s, i + 4, e, n - 1)
+        else if i + 4 + k > e then
+            false
+        else
+            pq_rowok(s, i + 4 + k, e, n - 1)
+fn pq_plain(s, i, e, t, null) = if null == 1 then "" else slice(s, i, e)
+fn pq_typed(s, i, e, t, null) = if null == 1 then {t: "null", v: ""} else {t: t, v: slice(s, i, e)}
+fn pq_row(s, i, cols, cell) = match cols
+    Nil        => Nil
+    Cons(h, t) => let k = pq_g32(s, i) in
+        if k == 4294967295 then
+            Cons(cell(s, i, i, h.t, 1), pq_row(s, i + 4, t, cell))
+        else
+            Cons(cell(s, i + 4, i + 4 + k, h.t, 0), pq_row(s, i + 4 + k, t, cell))
+## the number a command tag ends with, for the commands that change rows
+fn pq_changed(tag) =
+    if pq_starts(tag, "INSERT ") or pq_starts(tag, "UPDATE ") or pq_starts(tag, "DELETE ") or pq_starts(tag, "MERGE ") or pq_starts(tag, "COPY ") then
+        let k = pq_findlast(tag, 32, count(tag) - 1) in
+        let n = pq_number(pq_from(tag, k + 1)) in
+        if n < 0 then
+            0
+        else
+            n
+    else
+        0
+fn pq_w0() = {cols: Nil, changed: 0, tag: "", err: "", code: "", constraint: "", parsed: 0, data: Nil, copy: 0}
+## everything up to ReadyForQuery. `f(acc, row)` for each row. After an error the rest of the answers is read too
+fn pq_loop(db, r, ext, cell, f, acc, w) =
+    let m = pq_next(db, r) in
+    if m.ok != 1 then
+        {ok: 0, acc: acc, w: {w with err: pq_why(db), code: "08006"}}
+    else if m.t == 68 then
+        (if w.err != "" then
+            pq_loop(db, m.r, ext, cell, f, acc, w)
+        else if m.e - m.i < 2 or not pq_rowok(m.s, m.i + 2, m.e, pq_g16(m.s, m.i)) or pq_g16(m.s, m.i) != pq_len(w.cols, 0) then
+            let z = pq_down(db, "the server sent a row that cannot be read") in
+            {ok: 0, acc: acc, w: {w with err: pq_why(db), code: "08P01"}}
+        else
+            pq_loop(db, m.r, ext, cell, f, f(acc, pq_row(m.s, m.i + 2, w.cols, cell)), w))
+    else if m.t == 84 then
+        pq_loop(db, m.r, ext, cell, f, acc, {w with cols: (if m.e - m.i < 2 then Nil else pq_colsof(m.s, m.i + 2, m.e, pq_g16(m.s, m.i)))})
+    else if m.t == 67 then
+        (let tag = (pq_cstr(m.s, m.i, m.e)).v in pq_loop(db, m.r, ext, cell, f, acc, {w with tag: tag, changed: w.changed + pq_changed(tag)}))
+    else if m.t == 69 then
+        (let x = pq_errof(m.s, m.i, m.e, pq_noerr()) in let z = (if w.err == "" then pq_fault(db, x.err, x.code) else 0) in pq_loop(db, m.r, ext, cell, f, acc, if w.err != "" then w else {w with err: x.err, code: x.code, constraint: x.constraint}))
+    else if m.t == 90 then
+        (let z = pq_s(db, 16, ord_at(m.s, m.i)) + pq_keep(db, m.r) in {ok: (if w.err == "" then 1 else 0), acc: acc, w: w})
+    else if m.t == 49 then
+        pq_loop(db, m.r, ext, cell, f, acc, {w with parsed: 1})
+    else if m.t == 71 then
+        ## data is asked for and there is none to give here; the Sync that followed the statement was spent by the copy
+        (let s = pq_send(db, pq_m("f", pq_z("COPY FROM STDIN needs pgsql_copy_in")) + (if ext == 1 then pq_m("S", "") else "")) in pq_loop(db, m.r, ext, cell, f, acc, w))
+    else if m.t == 100 and w.copy == 1 then
+        pq_loop(db, m.r, ext, cell, f, acc, {w with data: Cons(slice(m.s, m.i, m.e), w.data)})
+    else
+        pq_loop(db, m.r, ext, cell, f, acc, w)
+fn pq_drop(acc, row) = acc
+fn pq_gather(acc, row) = Cons(row, acc)
+fn pq_off(db, e, code) = {ok: 0, acc: Nil, w: {pq_w0() with err: e, code: code}}
+fn pq_simple(db, sql, w) =
+    if not pq_up(db) then pq_off(db, pq_why(db), "08003")
+    else if pq_has0(sql) then pq_off(db, "a zero byte in the statement", "22021")
+    else if not pq_send(db, pq_m("Q", pq_z(sql))) then (let z = pq_down(db, "the server ended the connection") in pq_off(db, pq_why(db), "08006"))
+    else pq_loop(db, pq_start(db), 0, pq_plain, pq_drop, Nil, w)
+fn pgsql_exec(db, sql) = let o = pq_simple(db, sql, pq_w0()) in {ok: o.ok, err: o.w.err, code: o.w.code}
+
+fn pq_argbytes(xs, acc) = match xs
+    Nil        => pq_join(pq_rev(acc, Nil))
+    Cons(h, t) => pq_argbytes(t, Cons(if h.null == 1 then pq_i32(4294967295) else pq_i32(count(h.v)) + h.v, acc))
+## Bind (everything as text), Execute (all rows)
+fn pq_bind(name, args) = pq_m("B", chr(0) + pq_z(name) + pq_i16(0) + pq_i16(pq_len(args, 0)) + pq_argbytes(args, Nil) + pq_i16(0))
+fn pq_parse(name, sql) = pq_m("P", pq_z(name) + pq_z(sql) + pq_i16(0))
+fn pq_run1(db, name, parse, sql, args, cell, f, acc) =
+    let text = (if parse == 1 then pq_parse(name, sql) else "") + pq_bind(name, args) + pq_m("D", "P" + chr(0)) + pq_m("E", chr(0) + pq_i32(0)) + pq_m("S", "") in
+    if not pq_send(db, text) then (let z = pq_down(db, "the server ended the connection") in {ok: 0, acc: acc, w: {pq_w0() with err: pq_why(db), code: "08006"}})
+    else pq_loop(db, pq_start(db), 1, cell, f, acc, pq_w0())
+fn pq_fold(db, sql, args, keep, cell, f, acc) =
+    if not pq_up(db) then {ok: 0, acc: acc, w: {pq_w0() with err: pq_why(db), code: "08003"}}
+    else if pq_has0(sql) then {ok: 0, acc: acc, w: {pq_w0() with err: "a zero byte in the statement", code: "22021"}}
+    else if pq_len(args, 0) > 65535 then {ok: 0, acc: acc, w: {pq_w0() with err: "more than 65535 values in one statement", code: "54000"}}
+    else if keep == 1 then pq_kept(db, sql, args, cell, f, acc)
+    else pq_run1(db, "", 1, sql, args, cell, f, acc)
+## the statements the server keeps: the name is 16 bytes of the SHA-256 of the text, and the handle has the list of them
+fn pq_keptat(db, key, i, n) =
+    if i >= n then
+        0 - 1
+    else if buf_to_str(db.st, 1024 + i * 16, 16) == key then
+        i
+    else
+        pq_keptat(db, key, i + 1, n)
+fn pq_kept(db, sql, args, cell, f, acc) =
+    let key = slice(lcs_sha256(sql), 0, 16) in
+    let n = pq_g(db, 24) in
+    let k = pq_keptat(db, key, 0, n) in
+    let name = (if k < 0 and n >= 256 then "" else "lume_" + hex_encode(key)) in
+    let idle = pq_g(db, 16) == 73 in
+    let o = pq_run1(db, name, (if k < 0 then 1 else 0), sql, args, cell, f, acc) in
+    if k < 0 then
+        (let z = (if name != "" and o.w.parsed == 1 and pq_g(db, 0) == 1 then (let a = buf_copy(db.st, 1024 + n * 16, key, 0, 16) in pq_s(db, 24, n + 1)) else 0) in o)
+    else if o.ok != 1 and idle and (o.w.code == "26000" or o.w.code == "0A000") then
+        ## the server forgot it (DISCARD ALL, a pooler), or the table changed under it: from the beginning, once
+        (let z = pq_s(db, 24, 0) in let d = pgsql_exec(db, "deallocate all") in pq_run1(db, "", 1, sql, args, cell, f, acc))
+    else
+        o
+fn pq_rows(o) = {ok: o.ok, cols: pq_names(o.w.cols), rows: if o.ok == 1 then pq_rev(o.acc, Nil) else Nil, changed: o.w.changed, err: o.w.err, code: o.w.code}
+fn pgsql_query(db, sql, params) = pq_rows(pq_fold(db, sql, pq_args(params), 0, pq_plain, pq_gather, Nil))
+fn pgsql_query_typed(db, sql, params) = pq_rows(pq_fold(db, sql, pq_args(params), 0, pq_typed, pq_gather, Nil))
+fn pgsql_query_args(db, sql, args) = pq_rows(pq_fold(db, sql, args, 0, pq_typed, pq_gather, Nil))
+fn pgsql_prepared(db, sql, args) = pq_rows(pq_fold(db, sql, args, 1, pq_typed, pq_gather, Nil))
+fn pgsql_each(db, sql, args, acc, f) =
+    let o = pq_fold(db, sql, args, 0, pq_typed, f, acc) in
+    {ok: o.ok, acc: o.acc, changed: o.w.changed, err: o.w.err, code: o.w.code}
+
+## --- many at once -------------------------------------------------------------------------------------------------------
+## 100 statements go out before the answers are read: few enough for the answers to wait in the sockets
+fn pq_batch(rows, n, acc) = match rows
+    Nil        => {text: pq_join(pq_rev(acc, Nil)), rest: Nil}
+    Cons(h, t) => if n <= 0 then
+            {text: pq_join(pq_rev(acc, Nil)), rest: rows}
+        else
+            pq_batch(t, n - 1, Cons(pq_bind("", h) + pq_m("E", chr(0) + pq_i32(0)), acc))
+fn pq_batches(db, rows, first, changed) = match rows
+    Nil        => {ok: 1, changed: changed, err: "", code: ""}
+    Cons(h, t) =>
+        let b = pq_batch(rows, 100, Nil) in
+        if not pq_send(db, first + b.text + pq_m("S", "")) then
+            (let z = pq_down(db, "the server ended the connection") in {ok: 0, changed: 0, err: pq_why(db), code: "08006"})
+        else
+            let o = pq_loop(db, pq_start(db), 1, pq_plain, pq_drop, Nil, {pq_w0() with err: ""}) in
+            if o.ok != 1 then {ok: 0, changed: 0, err: o.w.err, code: o.w.code} else pq_batches(db, b.rest, "", changed + o.w.changed)
+fn pq_txout(t) = if t.ok == 1 then t.out else {ok: 0, changed: 0, err: t.err, code: t.code}
+fn pgsql_many(db, sql, rows) =
+    if pq_has0(sql) then
+        {ok: 0, changed: 0, err: "a zero byte in the statement", code: "22021"}
+    else
+        pq_txout(pgsql_tx(db, fn(d) => pq_batches(d, rows, pq_parse("", sql), 0)))
+
+## --- COPY ----------------------------------------------------------------------------------------------------------------
+fn pq_copysend(db, text, i) =
+    if i >= count(text) then
+        pq_send(db, pq_m("c", ""))
+    else
+        let e = if i + 65536 < count(text) then i + 65536 else count(text) in
+        if pq_send(db, pq_m("d", slice(text, i, e))) then
+            pq_copysend(db, text, e)
+        else
+            false
+## the first answer of COPY FROM STDIN: 1 the server waits for the data, else what went wrong is in the messages to come
+fn pgsql_copy_in(db, sql, text) =
+    if not pq_up(db) or pq_has0(sql) then
+        {ok: 0, changed: 0, err: (if pq_has0(sql) then "a zero byte in the statement" else pq_why(db)), code: "08003"}
+    else if not pq_send(db, pq_m("Q", pq_z(sql))) then
+        (let z = pq_down(db, "the server ended the connection") in {ok: 0, changed: 0, err: pq_why(db), code: "08006"})
+    else
+        let r = pq_start(db) in
+        let m = pq_next(db, r) in
+        if m.ok != 1 then
+            {ok: 0, changed: 0, err: pq_why(db), code: "08006"}
+        else if m.t == 71 and not pq_copysend(db, text, 0) then
+            (let z = pq_down(db, "the server ended the connection") in {ok: 0, changed: 0, err: pq_why(db), code: "08006"})
+        else
+            let o = pq_loop(db, (if m.t == 71 then m.r else {s: m.s, i: m.i - 5}), 0, pq_plain, pq_drop, Nil, pq_w0()) in
+            if o.ok == 1 and m.t != 71 then {ok: 0, changed: 0, err: "the statement is not a COPY .. FROM STDIN", code: "42601"} else {ok: o.ok, changed: o.w.changed, err: o.w.err, code: o.w.code}
+fn pgsql_copy_out(db, sql) = let o = pq_simple(db, sql, {pq_w0() with copy: 1}) in {ok: o.ok, data: (if o.ok == 1 then pq_join(pq_rev(o.w.data, Nil)) else ""), err: o.w.err, code: o.w.code}
+## a value in the text format of COPY
+fn pq_cpval(s, i, from, acc) =
+    if i >= count(s) then
+        (if from == 0 then s else acc + slice(s, from, i))
+    else
+        let c = ord_at(s, i) in
+        let e = if c == 92 then "\\\\" else if c == 9 then "\\t" else if c == 10 then "\\n" else if c == 13 then "\\r" else "" in
+        if e == "" then
+            pq_cpval(s, i + 1, from, acc)
+        else
+            pq_cpval(s, i + 1, i + 1, acc + slice(s, from, i) + e)
+fn pq_cprow(xs, acc) = match xs
+    Nil        => acc + "\n"
+    Cons(h, t) => pq_cprow(t, (if acc == "" then "" else acc) + (if h.null == 1 then "\\N" else pq_cpval(h.v, 0, 0, "")) + pq_tab(t))
+fn pq_tab(t) = match t
+    Nil        => ""
+    Cons(a, b) => "\t"
+fn pq_cprows(rows, acc) = match rows
+    Nil        => pq_join(pq_rev(acc, Nil))
+    Cons(h, t) => pq_cprows(t, Cons(pq_cprow(h, ""), acc))
+fn pq_idents(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => pgsql_ident(h) + pq_idents2(t)
+fn pq_idents2(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => ", " + pgsql_ident(h) + pq_idents2(t)
+fn pgsql_copy_rows(db, table, cols, rows) = pgsql_copy_in(db, "copy " + pgsql_ident(table) + " (" + pq_idents(cols) + ") from stdin", pq_cprows(rows, Nil))
+## a name inside quotes; a dot parts the schema from the table
+fn pgsql_ident(name) = "\"" + pq_quote(name, 0, "") + "\""
+fn pq_quote(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let c = at(s, i) in
+        pq_quote(s, i + 1, acc + (if c == "\"" then "\"\"" else if c == "." then "\".\"" else c))
+
+## --- transactions ---------------------------------------------------------------------------------------------------------
+fn pq_level(level) = if level == "" then "begin" else "begin isolation level " + level
+fn pgsql_tx(db, body) = pq_tx(db, "", 1, body)
+fn pgsql_tx_level(db, level, tries, body) =
+    if level != "read committed" and level != "repeatable read" and level != "serializable" then
+        pq_txfail(db, body, "unknown isolation level '" + level + "'", "22023")
+    else
+        pq_tx(db, level, if tries < 1 then 1 else tries, body)
+## the body never ran: its place in the answer is an answer that failed
+fn pq_txfail(db, body, err, code) = {ok: 0, out: {ok: 0, err: err}, err: err, code: code}
+fn pq_tx(db, level, tries, body) =
+    let inside = pq_up(db) and pq_g(db, 16) != 73 in
+    let depth = pq_g(db, 80) + 1 in
+    let mark = "lume_" + str(depth) in
+    let b = pgsql_exec(db, if inside then "savepoint " + mark else pq_level(level)) in
+    if b.ok != 1 then
+        pq_txfail(db, body, b.err, b.code)
+    else
+        let d1 = pq_s(db, 80, depth) + pq_fault(db, "", "") in
+        let out = body(db) in
+        let good = out.ok == 1 and pq_g(db, 16) == 84 in
+        let said = {err: pq_text(db, 96, 768), code: buf_to_str(db.st, 120, 5)} in
+        let e = (if good then pq_simple(db, (if inside then "release savepoint " + mark else "commit"), pq_w0()) else pq_simple(db, (if inside then "rollback to savepoint " + mark + "; release savepoint " + mark else "rollback"), pq_w0())) in
+        let d2 = pq_s(db, 80, depth - 1) in
+        if good and e.ok == 1 and (inside or e.w.tag == "COMMIT") then
+            {ok: 1, out: out, err: "", code: ""}
+        else
+            let why = (if good then {err: (if e.ok == 1 then "the server undid the transaction" else e.w.err), code: (if e.ok == 1 then "40000" else e.w.code)} else if out.ok == 1 then {err: "a statement of the transaction failed and the body went on", code: "25P02"} else if said.err == "" then {err: "the body gave the transaction up", code: ""} else said) in
+            if not inside and tries > 1 and pq_g(db, 0) == 1 and (why.code == "40001" or why.code == "40P01") then pq_tx(db, level, tries - 1, body) else {ok: 0, out: out, err: why.err, code: why.code}
+
+## --- notifications ---------------------------------------------------------------------------------------------------------
+fn pq_chan(name) = "\"" + pq_quote2(name, 0, "") + "\""
+fn pq_quote2(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let c = at(s, i) in
+        pq_quote2(s, i + 1, acc + (if c == "\"" then "\"\"" else c))
+fn pgsql_listen(db, channel) = pgsql_exec(db, "listen " + pq_chan(channel))
+fn pgsql_unlisten(db, channel) = pgsql_exec(db, "unlisten " + pq_chan(channel))
+fn pgsql_notify(db, channel, text) =
+    let o = pgsql_query(db, "select pg_notify($1, $2)", [channel, text]) in
+    {ok: o.ok, err: o.err, code: o.code}
+fn pq_take(db) =
+    let got = pq_notes(buf_to_str(db.st, 5120, pq_g(db, 48)), 0, Nil) in
+    let lost = pq_g(db, 56) in
+    let z = pq_s(db, 48, 0) + pq_s(db, 56, 0) in
+    {ok: 1, got: got, lost: lost, err: ""}
+## whole messages already here; what is left of the last one waits
+fn pq_idle(db, r) =
+    if count(r.s) - r.i < 5 or count(r.s) - r.i < pq_g32(r.s, r.i + 1) + 1 then
+        pq_keep(db, r)
+    else
+        let t = ord_at(r.s, r.i) in
+        let e = r.i + 1 + pq_g32(r.s, r.i + 1) in
+        if t == 69 then
+            let x = pq_errof(r.s, r.i + 5, e, pq_noerr()) in
+            pq_down(db, x.err)
+        else if e < r.i + 5 then
+            pq_down(db, "the server sent a message that is not of this protocol")
+        else
+            let z = if t == 65 then pq_notified(db, slice(r.s, r.i + 5, e)) else if t == 83 then pq_setting(db, r.s, r.i + 5, e) else 0 in
+            pq_idle(db, {s: r.s, i: e})
+fn pgsql_wait(db, ms) =
+    if not pq_up(db) then
+        {ok: 0, got: Nil, lost: 0, err: pq_why(db)}
+    else if pq_g(db, 48) > 0 or pq_g(db, 56) > 0 then
+        pq_take(db)
+    else
+        pq_waitgo(db, os_monotonic_ns() / 1000000 + ms)
+fn pq_waitgo(db, until) =
+    let left = until - os_monotonic_ns() / 1000000 in
+    let g = pq_recv(db, 65536, if left < 0 then 0 else left) in
+    if g.ok != 1 and g.late == 1 then
+        pq_take(db)
+    else if g.ok != 1 then
+        let z = pq_down(db, g.err) in
+        {ok: 0, got: Nil, lost: 0, err: pq_why(db)}
+    else
+        let old = pq_start(db) in
+        let z = pq_idle(db, {s: old.s + g.data, i: 0}) in
+        if pq_g(db, 0) != 1 then
+            {ok: 0, got: Nil, lost: 0, err: pq_why(db)}
+        else if pq_g(db, 48) > 0 then
+            pq_take(db)
+        else
+            pq_waitgo(db, until)
+
+## --- pool ----------------------------------------------------------------------------------------------------------------------
+fn pq_handles(c, ms, n) = if n <= 0 then Nil else Cons(pq_handle(c, ms), pq_handles(c, ms, n - 1))
+fn pgsql_pool(conninfo, size, ms) =
+    let c = pq_conf(conninfo) in
+    {ok: c.ok, dbs: pq_handles(c, ms, if size < 1 then 1 else size), err: c.err}
+## a free handle: an open one first. The list is never empty
+fn pq_free(dbs, open) = match dbs
+    Nil        => Nil
+    Cons(h, t) => if pq_g(h, 72) == 0 and (open == 0 or pq_g(h, 0) == 1) then Cons(h, Nil) else pq_free(t, open)
+fn pq_first(a, b) = match a
+    Nil        => b
+    Cons(h, t) => a
+## an idle connection has nothing to read; one the server closed reads as ended
+fn pq_alive(db) = pq_up(db) and (if pq_poll(pq_g(db, 8), 1, 0) == 0 then true else (pgsql_wait(db, 0)).ok == 1)
+fn pgsql_with(pool, f) = match pq_first(pq_free(pool.dbs, 1), pq_free(pool.dbs, 0))
+    Nil        => f(pq_none("every connection of the pool is in use"))
+    Cons(h, t) => pq_with(h, f)
+fn pq_none(err) = let db = pq_handle(pq_bad(err), 1) in let z = pq_down(db, err) in db
+fn pq_with(db, f) =
+    let a = if pq_alive(db) then 1 else (pgsql_reopen(db)).ok in
+    let b = pq_s(db, 72, 1) in
+    let out = f(db) in
+    let c = if pq_g(db, 0) == 1 and pq_g(db, 16) != 73 then (pgsql_exec(db, "rollback")).ok else 1 in
+    let d = pq_s(db, 72, 0) + pq_s(db, 80, 0) in
+    out
+fn pq_closeall(dbs, n) = match dbs
+    Nil        => n
+    Cons(h, t) => pq_closeall(t, n + pgsql_close(h))
+fn pgsql_pool_close(pool) = pq_closeall(pool.dbs, 0)
+
+## --- values -------------------------------------------------------------------------------------------------------------------------
+fn pgsql_bytea(v) = if pq_starts(v, "\\x") then hex_decode(pq_from(v, 2)) else {ok: false, bytes: ""}
+## '{a,"b c",NULL}': one dimension; an array of arrays gives its inner arrays as text
+fn pgsql_array(v) =
+    let a = if at(v, 0) == "[" then pq_find(v, 123, 0, count(v)) else 0 in
+    if a < 0 or at(v, a) != "\{" or at(v, count(v) - 1) != "}" then
+        {ok: 0, items: Nil}
+    else if count(v) == a + 2 then
+        {ok: 1, items: Nil}
+    else
+        pq_arr(v, a + 1, count(v) - 1, Nil)
+fn pq_arr(v, i, e, acc) =
+    let q = at(v, i) == "\"" in
+    let x = (if q then pq_arrq(v, i + 1, e, "") else pq_arrw(v, i, e, 0, i)) in
+    let item = {null: (if not q and x.v == "NULL" then 1 else 0), v: (if not q and x.v == "NULL" then "" else x.v)} in
+    if x.ok != 1 then {ok: 0, items: Nil}
+    else if x.i >= e then {ok: 1, items: pq_rev(Cons(item, acc), Nil)}
+    else if at(v, x.i) != "," then {ok: 0, items: Nil}
+    else pq_arr(v, x.i + 1, e, Cons(item, acc))
+fn pq_arrq(v, i, e, acc) =
+    if i >= e then
+        {ok: 0, v: "", i: i}
+    else
+        let c = at(v, i) in
+        if c == "\\" then
+            pq_arrq(v, i + 2, e, acc + at(v, i + 1))
+        else if c == "\"" then
+            {ok: 1, v: acc, i: i + 1}
+        else
+            pq_arrq(v, i + 1, e, acc + c)
+fn pq_arrw(v, i, e, deep, from) =
+    if i >= e then
+        {ok: if deep == 0 then 1 else 0, v: slice(v, from, e), i: e}
+    else
+        let c = at(v, i) in
+        if c == "," and deep == 0 then
+            {ok: 1, v: slice(v, from, i), i: i}
+        else
+            pq_arrw(v, i + 1, e, if c == "\{" then deep + 1 else if c == "}" then deep - 1 else deep, from)
+
+## --- tests ----------------------------------------------------------------------------------------------------------------------------
+## (against real servers: pgsql_ok.src)
+fn pq_t_c(s) =
+    let c = pq_conf(s) in
+    if c.ok != 1 then
+        "refused"
+    else
+        c.user + "|" + c.password + "|" + c.host + "|" + str(c.port) + "|" + c.name + "|" + (if pq_tls(c) then "tls" else "plain")
+fn test_connection_text() = pq_t_c("postgres://ana:a%40b%3Ac@db.example:6000/shop?application_name=x") == "ana|a@b:c|db.example|6000|shop|tls" and pq_t_c("postgresql://ana@[::1]/shop") == "ana||::1|5432|shop|plain" and pq_t_c("postgres:///shop?host=/run/pg&user=ana") == "ana||/run/pg|5432|shop|plain" and pq_t_c("host=db.example user=ana password='a b\\'c' sslmode=disable") == "ana|a b'c|db.example|5432|ana|plain" and pq_t_c("postgres://u:p@h:1/d?sslmode=prefer") == "u|p|h|1|d|tls"
+fn test_connection_text_refused() = pq_t_c("postgres://u@h/d?sslmod=require") == "refused" and pq_t_c("postgres://u@h/d?sslmode=no") == "refused" and pq_t_c("postgres://h/d") == "refused" and pq_t_c("postgres://u@h:0/d") == "refused" and pq_t_c("host=h user='a") == "refused" and pq_t_c("postgres://u@h/d?sslmode=disable&channel_binding=require") == "refused" and pq_t_c("postgres://u%00x@h/d") == "refused"
+## RFC 7677 section 3; there the name is in the message, so the first message is the one of the document
+fn test_scram_of_the_standard() =
+    let st = {step: 1, sign: "", nonce: "rOprNGfwEbeRWgbNEkqO", first: "biws,n=user,r=rOprNGfwEbeRWgbNEkqO"} in
+    let server = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096" in
+    let p = pq_scram_proof("pencil", st, server) in
+    p.err == "" and p.text == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=" and p.sign == "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+fn test_scram_refusals() =
+    let st = {step: 1, sign: "", nonce: "abc", first: "biws,n=,r=abc"} in
+    (pq_scram_proof("p", st, "r=abd1,s=W22Z,i=4096")).err != "" and (pq_scram_proof("p", st, "r=abc,s=W22Z,i=4096")).err != "" and (pq_scram_proof("p", st, "r=abc1,s=,i=4096")).err != "" and (pq_scram_proof("p", st, "r=abc1,s=W22Z,i=0")).err != "" and (pq_scram_proof("p", st, "r=abc1,s=W22Z,i=99999999")).err != ""
+fn test_md5_login() = pq_md5("ana", "pw", "1234") == "md5" + md5(md5("pwana") + "1234") and count(pq_md5("a", "b", "cdef")) == 35
+fn pq_t_items(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => (if h.null == 1 then "<null>" else "<" + h.v + ">") + pq_t_items(t)
+fn pq_t_arr(s) = let a = pgsql_array(s) in if a.ok != 1 then "refused" else pq_t_items(a.items)
+fn test_arrays() = pq_t_arr("\{a,\"b \\\"c\\\\\",NULL,\"NULL\"}") == "<a><b \"c\\><null><NULL>" and pq_t_arr("\{}") == "" and pq_t_arr("[0:1]=\{1,2}") == "<1><2>" and pq_t_arr("\{\{1,2},\{3,4}" + "}") == "<\{1,2}><\{3,4}>" and pq_t_arr("\{\"a}") == "refused" and pq_t_arr("x") == "refused"
+fn test_copy_text() = pq_cprow([pgsql_text("a\tb\\c\nd"), pgsql_null(), pgsql_int(7)], "") == "a\\tb\\\\c\\nd\t\\N\t7\n" and pq_cprow([pgsql_text("")], "") == "\n"
+fn test_names() = pgsql_ident("a\"b") == "\"a\"\"b\"" and pgsql_ident("s.t") == "\"s\".\"t\"" and pq_chan("a.b") == "\"a.b\""
+fn test_bytes_both_ways() =
+    let v = pgsql_bytes("a\x00\xff") in
+    v.v == "\\x6100ff" and (pgsql_bytea(v.v)).bytes == "a\x00\xff" and not (pgsql_bytea("abc")).ok
+fn test_a_row_stays_inside_its_message() = pq_rowok("\x00\x00\x00\x01a\xff\xff\xff\xff", 0, 9, 2) and not pq_rowok("\x00\x00\x00\x09a", 0, 5, 1) and not pq_rowok("\x00\x00", 0, 2, 1) and not pq_rowok("\x7f\xff\xff\xffa", 0, 5, 1)
+fn test_nothing_listens() =
+    let o = pgsql_open("postgres://u@127.0.0.1:1/d", 500) in
+    let q = pgsql_query(o.db, "select 1", Nil) in
+    o.ok == 0 and o.err == "cannot connect to 127.0.0.1:1" and q.ok == 0 and q.code == "08003" and pgsql_status(o.db) == "closed" and pgsql_close(o.db) == 0

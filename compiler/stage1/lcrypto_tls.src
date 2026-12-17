@@ -1981,6 +1981,15 @@ fn lcs_sha256_init() = {h: lcs_s256_iv(), pend: "", n: 0}
 fn lcs_sha256_update(st, d) = let m = count(d) in let p = count(st.pend) in if p + m < 64 then {h: st.h, pend: st.pend + d, n: st.n + m} else let need = if p == 0 then 0 else 64 - p in let h1 = if p == 0 then lcs_s256_copy(st.h) else crypto_sha256_blocks(lcs_s256_copy(st.h), st.pend + slice(d, 0, need), 0, 64) in let full = need + ((m - need) / 64) * 64 in let h2 = crypto_sha256_blocks(h1, d, need, full) in {h: h2, pend: slice(d, full, m), n: st.n + m}
 fn lcs_sha256_final(st) = let rest = count(st.pend) in let tail = st.pend + chr(128) + lcs_zeros(if rest < 56 then 55 - rest else 119 - rest) + lcs_be64s(st.n * 8) in lcs_s256_digest(crypto_sha256_blocks(lcs_s256_copy(st.h), tail, 0, count(tail)))
 ## incremental HMAC-SHA256 (RFC 2104): lcs_hmac_sha256_init(key), lcs_hmac_sha256_update(state, data), lcs_hmac_sha256_final(state)
+## PBKDF2 with HMAC-SHA-256 (RFC 8018), one block: the 32 bytes of `iters` rounds. The two states of the key are worked out
+## once, and each round is two compressions
+fn lcs_pbkdf2_sha256(key, salt, iters) = let k = if count(key) > 64 then lcs_sha256(key) else key in let ist = crypto_sha256_blocks(lcs_s256_iv(), buf_to_str(lcs_xorpad(k, 0, 54, buf_new(64)), 0, 64), 0, 64) in let ost = crypto_sha256_blocks(lcs_s256_iv(), buf_to_str(lcs_xorpad(k, 0, 92, buf_new(64)), 0, 64), 0, 64) in let u1 = lcs_hmac_sha256(key, salt + lcs_be32s(1)) in lcs_pb_go(ist, ost, lcs_pb_block(u1), buf_from_str(u1), buf_new(32), iters - 1)
+## a message of 32 bytes after a block of 64: the padding never changes
+fn lcs_pb_block(u) = let b = buf_new(64) in let a = buf_copy(b, 0, u, 0, 32) in let c = buf_set(b, 32, 128) in buf_set(b, 62, 3)
+fn lcs_pb_put(b, st, i) = if i >= 32 then b else let w = buf_set(b, i, buf_get(st, i + 3)) in let x = buf_set(b, i + 1, buf_get(st, i + 2)) in let y = buf_set(b, i + 2, buf_get(st, i + 1)) in let z = buf_set(b, i + 3, buf_get(st, i)) in lcs_pb_put(b, st, i + 4)
+fn lcs_pb_xor(t, b, i) = if i >= 32 then t else lcs_pb_xor(buf_set(t, i, bit_xor(buf_get(t, i), buf_get(b, i))), b, i + 1)
+fn lcs_pb_go(ist, ost, blk, t, st, n) = if n <= 0 then buf_to_str(t, 0, 32) else let a = buf_copy(st, 0, ist, 0, 32) in let b = crypto_sha256_blocks(st, buf_to_str(blk, 0, 64), 0, 64) in let c = lcs_pb_put(blk, st, 0) in let d = buf_copy(st, 0, ost, 0, 32) in let e = crypto_sha256_blocks(st, buf_to_str(blk, 0, 64), 0, 64) in let f = lcs_pb_put(blk, st, 0) in lcs_pb_go(ist, ost, blk, lcs_pb_xor(t, blk, 0), st, n - 1)
+fn test_lcs_pbkdf2_sha256_vectors() = lcs_hex(lcs_pbkdf2_sha256("password", "salt", 1)) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b" and lcs_hex(lcs_pbkdf2_sha256("password", "salt", 4096)) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
 fn lcs_hmac_sha256_init(key) = let k = if count(key) > 64 then lcs_sha256(key) else key in let ip = buf_to_str(lcs_xorpad(k, 0, 54, buf_new(64)), 0, 64) in let op = buf_to_str(lcs_xorpad(k, 0, 92, buf_new(64)), 0, 64) in {inner: lcs_sha256_update(lcs_sha256_init(), ip), op: op}
 fn lcs_hmac_sha256_update(st, d) = {inner: lcs_sha256_update(st.inner, d), op: st.op}
 fn lcs_hmac_sha256_final(st) = lcs_sha256(st.op + lcs_sha256_final(st.inner))
@@ -2146,6 +2155,10 @@ fn lcs_p256_sign_raw(priv, msg) = let x = p256_sign_rs(priv, msg) in if x.ok == 
 fn p256_strip(s) = if count(s) > 1 and ord_at(s, 0) == 0 then p256_strip(slice(s, 1, count(s))) else s
 fn p256_dint(v) = let b = p256_strip(pk_bytes(v)) in let c = if ord_at(b, 0) >= 128 then chr(0) + b else b in chr(2) + chr(count(c)) + c
 fn lcs_p256_sign(priv, msg) = let x = p256_sign_rs(priv, msg) in if x.ok == 0 then "" else let body = p256_dint(x.r) + p256_dint(x.s) in chr(48) + chr(count(body)) + body
+## ECDH (NIST SP 800-56A): the x of priv * point, 32 bytes; ok 0 when the point is not on the curve or the key is out of
+## range. For keys used once: the time depends on the bits of priv
+fn lcs_p256_noshare() = {ok: 0, secret: ""}
+fn lcs_p256_shared(priv, pub) = if count(priv) != 32 or p256_pubok(pub) == false then lcs_p256_noshare() else let f = pk_ctx(p256_p()) in let d = pk_from(priv, 0, 32) in let qx = pk_from(pub, 1, 32) in let qy = pk_from(pub, 33, 32) in if pk_inrange(d, p256_n()) == 0 or pk_cmp(qx, f.m) >= 0 or pk_cmp(qy, f.m) >= 0 or p256_oncurve(qx, qy, f) == 0 then lcs_p256_noshare() else let q = pj_aff(qx, qy, f) in let r = pj_two(q, q, q, d, pk_small(0), f, 255, pj_inf()) in if pk_zero(r.z) then lcs_p256_noshare() else {ok: 1, secret: pk_bytes(pj_x(r, f))}
 fn lcs_p256_public(priv) = let n = p256_n() in let d = pk_from(priv, 0, 32) in if count(priv) != 32 or pk_inrange(d, n) == 0 then "" else let f = pk_ctx(p256_p()) in let q = p256_kg(d, f) in chr(4) + pk_bytes(pj_x(q, f)) + pk_bytes(pj_y(q, f))
 
 ## --- X25519 over strings (RFC 7748), by the runtime routine crypto_x25519 (written in Lume: rt/rt_x25519.src) ----------
