@@ -29,6 +29,14 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- TARGETS (request 160, 2026-12-17): `qasm3` compiles the program (`lqasm.src`, `lq_*`: each integer function is a reversible
+  circuit `lume_f`; `lqs_*` simulates it; [T0901] when the recursion depth depends on an input; `LUME_QASM_BITS`).
+  `ltgproof.src` (`tp_*` Fourier-Motzkin with a 2^30 range check, `ts_*` for `requires` at the call sites): a target leaves
+  a contract check out only with a proof; before, samples were called "proven". Checked with the official openqasm3
+  parser and a separate simulator (Mac, `~/lume-langs/qasm`).
+- CONFINED BOX ON macOS: a granted folder (or JAVA_HOME) named by a symlink is resolved (`cf_linked`, fcntl F_GETPATH).
+  The Mac test home `build/macos-native/home` needs the link `.m2` -> the real one (confined clojure finds its jars there).
+- VALIDATION OF d351ce3f: Acer 439 passed, 0 failed, every chameleon extra with exit status 0.
 - IN-PROCESS HOSTS (request 10, 2026-12-17): `clr.src` (.NET 8+ through hostfxr; the bridge assembly is PE/CLI bytes made
   in Lume) and `napi.src` (a Node addon written in Lume; loaded with `require`, never process.dlopen with a bare object).
   Tests: clr_ok (LUME_TEST_DOTNET = the root of a user-installed .NET), clr_win_ok, napi_ok (LUME_TEST_NAPI, LUME_TEST_RT_node).

@@ -1114,7 +1114,16 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
 - Web/Bytecode:   `wasm32-wasi` (with `@wasm-sandbox` `[I0275]`), `lumb`
 - GPU/Accelerators: `nvptx64-nvidia-cuda` (PTX 8.0), `spirv64-vulkan-compute` (SPIR-V 1.6)
 - Silicon/Hardware: `verilog-rtl` (IEEE 1364), `vhdl-rtl` (IEEE 1076)
-- Quantum & Bio:  `qasm3-quantum` (OpenQASM 3.0), `dna-quaternary` (`A,C,G,T` codec)
+- Quantum & Bio:  `qasm3-quantum` (OpenQASM 3.0), `dna-quaternary` (`A,C,G,T` codec). In `qasm3-quantum`
+                  each integer function is a reversible circuit (`x`, `cx`, `ccx`): `def lume_f(qubit[64] a0, ..,
+                  qubit[64] r, qubit t, qubit[N] w)` does r ^= f(a0, ..) and t ^= 1 where the program would stop
+                  (overflow, division by zero, a broken contract), and gives the arguments and the work qubits back
+                  as they were. `print` number K is measured into `outK` and `trapK`. `LUME_QASM_BITS=4..64` makes
+                  the integers narrower (fewer qubits, an earlier stop). A recursion works over constants only: one
+                  whose depth depends on an input has no circuit, [T0901]. The program text has no `h` gate: the
+                  superposition is made by the circuit that calls `lume_f`
+- Contracts on every target: an `ensures` proven for every input, with no step that can leave the machine word, has
+                  no check in the code; a `requires` has none when every call in the program is proven to respect it
 - In-Weights Neural VM & NPU: `lumeputer-rv32im-weights` (aliases `lumeputer`, `lumepu`, `qwenputer`,
                   `rv32im-weights` — compiles `.src` directly into a 13-layer `RV32IM_Zba + BMAC + VX VMAT`
                   weight-compiled neural processor manifest with Ballast `B = 10000` and Gated-DeltaNet RAM)

@@ -1090,7 +1090,16 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - Web / Bytecode:   `wasm32-wasi` (com `@wasm-sandbox` `[I0275]`), `lumb`
 - GPUs / IA:        `nvptx64-nvidia-cuda` (CUDA PTX 8.0), `spirv64-vulkan-compute` (SPIR-V 1.6)
 - Silicio / FPGA:   `verilog-rtl` (IEEE 1364), `vhdl-rtl` (IEEE 1076)
-- Quantico e Bio:   `qasm3-quantum` (OpenQASM 3.0), `dna-quaternary` (`A,C,G,T`)
+- Quantico e Bio:   `qasm3-quantum` (OpenQASM 3.0), `dna-quaternary` (`A,C,G,T`). Em `qasm3-quantum` cada
+                    funcao de inteiros e um circuito reversivel (`x`, `cx`, `ccx`): `def lume_f(qubit[64] a0, ..,
+                    qubit[64] r, qubit t, qubit[N] w)` faz r ^= f(a0, ..) e t ^= 1 onde o programa pararia (estouro,
+                    divisao por zero, contrato quebrado), e devolve os argumentos e os qubits de trabalho como
+                    estavam. O `print` numero K e medido em `outK` e `trapK`. `LUME_QASM_BITS=4..64` estreita os
+                    inteiros (menos qubits, parada mais cedo). Recursao so sobre constantes: se a profundidade
+                    depende da entrada nao ha circuito, [T0901]. O texto nao tem porta `h`: a superposicao e feita
+                    pelo circuito que chama `lume_f`
+- Contratos em todo alvo: um `ensures` provado para toda entrada, sem passo que possa sair da palavra da maquina, nao
+                    tem verificacao no codigo; um `requires` nao tem quando toda chamada do programa esta provada
 - VM Neural e NPU nos Pesos: `lumeputer-rv32im-weights` (aliases `lumeputer`, `lumepu`, `qwenputer`,
                     `rv32im-weights` — compila `.src` diretamente para o manifesto de processador neural
                     de 13 camadas `RV32IM_Zba + BMAC + VX VMAT` com Ballast `B = 10000` e RAM `Gated DeltaNet`)
