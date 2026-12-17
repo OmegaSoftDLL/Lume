@@ -29,6 +29,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-15 (newest first)
 
+- HTML (request 152, 2026-12-17): the rules are in `web.src` (`wb_aname`, `wb_safe`, `wb_closed`: names, addresses that run a program, the text
+  of a script), so a view in the browser has them too; `html.src` (`hm_*`) is what a server needs. `WebRaw` (h_trusted) is for web_html only.
+  FIXED ON WINDOWS: `-o site/` named lwasm without `.exe` as the input of the tool (status 127, always); web_selftest gave the browser a
+  profile folder written `/l/..`. Both browsers pass natively on Windows now. `--virtual-time-budget` of Chrome hangs on a page with frames.
+
 - LOGIN (request 150, 2026-12-17): `jwt.src` (`jw_*`: the algorithm is the key's, never the token's), `cookie.src` (`ck_*`), `session.src`
   (`se_*`: sealed with a key made for each message from 24 random bytes; a map in memory would not do, the workers are processes),
   `oidc.src` (`od_*`: what the service says is in a shared buffer with a digest; the token address is asked with `ht_go(.., 5)`, which
