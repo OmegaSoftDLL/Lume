@@ -54,4 +54,9 @@ let opened = kms_unseal(c, "alias/shop", sealed.data, [{k: "tenant", v: "7"}])
 ## What was tested
 
 The signatures of the examples Amazon publishes for services other than S3, and `secrets_ok.src`: a server in Node that answers as the API documents
-say and checks every request with its own code, on Linux and Windows. No real Vault and no account of Amazon were used.
+say and checks every request with its own code, on Linux and Windows.
+
+On 2026-12-17, with `LUME_TEST_VAULT`, against OpenBao 2.7.3 on Linux (`test_vault_with_openbao`): a login with AppRole and the renewal of its
+token; a secret that does not exist, its first version, a second writer refused by check-and-set, the next version; the secret as a source of
+`std/config`; the 256 byte values through the transit engine and a text it refuses; a user of MySQL made by the database engine, which logs
+in, whose lease is renewed and revoked, and which no longer logs in after that. No HashiCorp Vault itself and no account of Amazon were used.
