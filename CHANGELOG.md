@@ -36,8 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - macOS: a folder granted to a confined program by the name of a link to it was not granted (Linux followed the link).
 - The `qasm3-quantum` target wrote one fixed circuit whatever the program was. It compiles the program's integer functions to
   reversible circuits now (`LUME_QASM_BITS`, [T0901] for what has no circuit).
-- `lume build --target`: contract checks were left out of the code when a few sample inputs agreed with them. `requires` is
-  always checked now and `ensures` is left out only with a proof for every input.
+- `lume build --target`: contract checks were left out of the code when a few sample inputs agreed with them. Now an
+  `ensures` is left out only with a proof for every input, a `requires` only when every call is proven to respect it.
 - Windows: a Lume library loaded by a program took that program's own memory faults for errors and ended it, and a Lume
   program that hosts Java or .NET ended at a division by zero inside them. The fault handler answers for its own code only.
 - Linux: libraries and dynamically linked programs no longer ask for an executable stack (Node and others refused them).
