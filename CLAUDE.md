@@ -27,7 +27,27 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-18, morning (read this first)
+## State on 2026-12-18, noon (read this first; what is below is older)
+
+- INSTALLED: C:\Lume at db7f3376 (50 tools, 0 differ): ACME, faster RSA, HTTP/3, `lane`, the `.exe` name on every system. The two homes are at
+  fdf267af: the owner must run `_reinstall_homes2.sh`. NO whole battery since 9e023d32.
+- IN PROGRESS, request 168 (byte loops at most 2x of C -O2): branch `wip-tight-loops` (197510f6, also the HEAD of L:\lume-w3), NOT merged, NOT
+  installed. The tier is 05_codegen `tl_*` (plain numbers in registers, intervals, one bounds test per group; `LUME_TL=off` turns it off), plus `cmovCC`
+  in lasm (lasm_gate: 27 families pass). Measured on the Acer, Linux, best of 30: blur 4.7 ms (C 3.7), gain 3.6 (C 1.95), sum 11.5 (C 7.3); without
+  the tier 38.5 / 12.5 / 13.1. NOT measured on Windows.
+- IN THAT BRANCH, two OLDER defects fixed, both still in the installed version: (1) a self tail call with more than 6 parameters skipped the guard of the
+  specialized body (`lcall_tail`, now `ifp_tgt`): a number that does not fit 63 bits (`buf_get_u64le`, `bit_shl`) was then taken by its address, a silent
+  wrong answer; (2) `k5_eval_bin` (06b_phase3) stopped the compiler with an integer overflow on large constants.
+- HOW IT IS TESTED: random programs, the tier on against off (scripts in `build/windows-native/mem/tl168/`, git-ignored: `w2a.sh X.sh` sends the worktree to
+  the Acer and runs X.sh there; `t7.sh` = build lumec, tests/runtime/tight_loops_ok.src on and off, 902 seeds). Last run BEFORE the last two fixes: 900 of
+  902 seeds same; the other two are the two older defects above. The run AFTER the fixes was going when this was written: run `t7.sh` again.
+- NEXT: t7.sh clean; gates again (`t6.sh`: seed_safe, lasm_gate, the compiler built by itself); Windows measure; small records without allocation (the other
+  half of 168); manual, CHANGELOG, ledger; merge; `mem/_w82.sh`, `_w81.sh`, `_w83.sh`, install, parity; homes command to the owner; ONE battery on the Acer.
+  Then 170 (stable channel), 157 (compare with Go), Kafka of several servers, httpd_ok intermittent on Windows, the macOS round (no answer).
+- OWED: the message to the LumeDesk developer (ACME, RSA, HTTP/3, lane with docs/57, `.exe` from Linux, browser example examples/web/remote.lume, badssl is out
+  of service for curl too, his `buf_copy` correction noted, the > 6 parameters defect, plan of 168 and 170).
+
+## State on 2026-12-18, morning
 
 - INSTALLED: C:\Lume at the commit that follows 7697783a; the two homes at fdf267af until the owner runs `_reinstall_homes2.sh` again
   (the tools are the same; only a test of examples/apps/saas and documents differ).
