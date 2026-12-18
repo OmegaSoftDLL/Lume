@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `crypto_modexp(b, e, m)`: powers modulo an odd number in the runtime, words of 64 bits, constant time. An RSA-2048 signature takes 6.3 ms
+  where it took 24 (i7-7700HQ); `bn_modexp` and the RSA of `tlspki` are written on it. `lumec --raw`: `mac64`; lasm: `adc`, `sbb`.
 - `examples/apps/saas`: the official multi-tenant SaaS example (PostgreSQL row level security checked at start, Argon2id sign-in,
   plans counted under a lock, deployment in the README). `pgschema_from`, `pgschema_up_from`, `pgschema_check_from`: migrations
   held by the program as `{name, text}` records.
