@@ -39,9 +39,9 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   specialized body (`lcall_tail`, now `ifp_tgt`): a number that does not fit 63 bits (`buf_get_u64le`, `bit_shl`) was then taken by its address, a silent
   wrong answer; (2) `k5_eval_bin` (06b_phase3) stopped the compiler with an integer overflow on large constants.
 - HOW IT IS TESTED: random programs, the tier on against off (scripts in `build/windows-native/mem/tl168/`, git-ignored: `w2a.sh X.sh` sends the worktree to
-  the Acer and runs X.sh there; `t7.sh` = build lumec, tests/runtime/tight_loops_ok.src on and off, 902 seeds). Last run BEFORE the last two fixes: 900 of
-  902 seeds same; the other two are the two older defects above. The run AFTER the fixes was going when this was written: run `t7.sh` again.
-- NEXT: t7.sh clean; gates again (`t6.sh`: seed_safe, lasm_gate, the compiler built by itself); Windows measure; small records without allocation (the other
+  the Acer and runs X.sh there; `t7.sh` = build lumec, tests/runtime/tight_loops_ok.src on and off, 902 seeds). Run on 197510f6, after every fix: 902 of 902 seeds same
+  (5530 tight bodies), tight_loops_ok 10/0 with the tier on and off (the two FAIL lines are of the child processes the tests make fail on purpose).
+- NEXT: gates again (`t6.sh`: seed_safe, lasm_gate, the compiler built by itself); Windows measure; small records without allocation (the other
   half of 168); manual, CHANGELOG, ledger; merge; `mem/_w82.sh`, `_w81.sh`, `_w83.sh`, install, parity; homes command to the owner; ONE battery on the Acer.
   Then 170 (stable channel), 157 (compare with Go), Kafka of several servers, httpd_ok intermittent on Windows, the macOS round (no answer).
 - OWED: the message to the LumeDesk developer (ACME, RSA, HTTP/3, lane with docs/57, `.exe` from Linux, browser example examples/web/remote.lume, badssl is out
