@@ -27,7 +27,19 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-17, late night (read this first)
+## State on 2026-12-18, morning (read this first)
+
+- INSTALLED: C:\Lume at the commit that follows 7697783a; the two homes at fdf267af until the owner runs `_reinstall_homes2.sh` again
+  (the tools are the same; only a test of examples/apps/saas and documents differ).
+- RUN ON THE ACER (Linux) ON THE TREE OF 0f8d87aa: tls, tlspki_ok, tlscert_ok 16 and httpd2_ok 14 (certificates of clients, with Node and OpenSSL), http_ok,
+  grpc_ok, password, pgschema_ok 12, saas_ok 2 against PostgreSQL 18 over TCP, new_selftest 7 of 7 from an installed tree, and the
+  clients against their servers: redis 15, nats 16, amqp 15, kafka 18, mysql 19, oidc 3, secrets 3. All passed, 0 failed.
+- NOT DONE: the battery (the one of 26acf568 died with a restart of the Acer; the last whole one is 9e023d32, 439 ok), the same clients from Windows
+  (`C:\lume-langs\tw.ps1`), the macOS round (the Mac does not answer), HTTP/3, ACME, 157 (compare with Go), a Kafka of several servers,
+  the speed of an RSA signature (about 25 ms), `httpd_ok` intermittent on Windows.
+- `saas_ok.src` needs a role that may create roles: `root` of the Acer's cluster may not; make a cluster for it (`%TEMP%\e2\r12.sh`).
+
+## State on 2026-12-17, late night
 
 - INSTALLED in C:\Lume: **0f8d87aa** (parity: 551 sources and 50 tools, 0 differ). The two homes wait for the owner's `!` run of
   `_reinstall_homes2.sh`. In it, NOT yet run on a server (the Acer and the Mac were unreachable from ~23:10): mTLS (efbfa445: tlscert_ok,
