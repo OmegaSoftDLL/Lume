@@ -521,6 +521,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - Buffers de bytes (mutaveis): `buf_new(n)`, `buf_len(b)`, `buf_get(b, i)` (0..255), `buf_set(b, i, v)` (devolve b),
                   `buf_copy(dst, d_off, src, s_off, n)` (src: buffer ou string), `buf_slice(b, off, n)`, `buf_from_str(s)`, `buf_to_str(b, off,
                   n)`, `buf_addr(b)`; buf_get / buf_set com indice pequeno viram codigo de maquina inline (sem chamada)
+                  um laco sobre bytes se escreve como funcao que termina chamando a si mesma, com buffers e inteiros como
+                  parametros e so contas, `if`, `let`, `bit_*`, `buf_get` / `buf_set` dentro: os numeros ficam em
+                  registradores e um teste de limite serve a um grupo de leituras (filtro 3x3 em 1080p: 4,7 ms, C -O2 3,7);
+                  mesmas respostas e mesmos erros de sempre. Uma chamada de outra funcao no laco desliga isso nele
                   memoria compartilhada: `buf_shared(n)` (buffer que os filhos de os_fork compartilham); `use par` roda
                   um job em n processos ao mesmo tempo: par_pool(n, fn(k, job) => ...), par_run, par_slice, par_queue / par_take, par_close
                   video: `buf_bgra_to_i420(src, stride, w, h, dst)` e `buf_i420_to_bgra(src, w, h, dst, stride)` (BT.601

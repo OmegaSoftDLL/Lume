@@ -543,6 +543,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             (returns b), `buf_copy(dst, d_off, src, s_off, n)` (src: buffer or string), `buf_slice(b, off, n)`, `buf_from_str(s)`,
             `buf_to_str(b, off, n)`, `buf_addr(b)` (address of byte 0, for system calls); buf_get / buf_set on a
             small index are inline machine code (no call), an out-of-range index stops with the same message
+            a loop over bytes is written as a function that ends by calling itself, with buffers and whole numbers as
+            parameters and only arithmetic, `if`, `let`, `bit_*`, `buf_get` / `buf_set` inside: its numbers stay in
+            processor registers and one limit check serves a group of reads (a 3x3 filter at 1080p: 4.7 ms, C -O2 3.7);
+            same answers and same errors as always. A call of another function in the loop turns this off for it
             shared memory: `buf_shared(n)` (a buffer the os_fork children share); `use par` runs one job on n
             worker processes at once: par_pool(n, fn(k, job) => ...), par_run(pool, job), par_slice, par_queue / par_take, par_close
             video: `buf_bgra_to_i420(src, stride, w, h, dst)` and `buf_i420_to_bgra(src, w, h, dst, stride)` (BT.601
