@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Loops over bytes keep plain numbers in processor registers, with one limit check for a group of reads (functions that end by calling
+  themselves, with buffers and whole numbers as parameters). At 1080p on an i7-7700HQ: a 3x3 filter 4.7 ms (it took 38.5; C with -O2 3.7), a
+  gain 3.6 ms (12.5; C 1.95), a sum with a remainder 11.5 ms (13.1; C 7.3). `LUME_TL=off` at build time turns it off. lasm: `cmovCC`.
 - `lane` (`use std/lane`, docs/57): work on other processors while the program goes on. Places of shared memory change hands without a copy;
   a place is a `resource type`, so the compiler refuses to use it after it was sent. `lane_all` runs computations at the same time.
 - `httpd`: HTTP/3, the option `http3: 1` (QUIC on the UDP port of the same number, `Alt-Svc` in every answer), with the same routes, limits and
@@ -70,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A function that ends by calling itself with more than 6 parameters took a whole number that does not fit 63 bits (from `buf_get_u64le`,
+  `bit_shl`) for an address after the first turn: a wrong answer without an error. The turn goes through the check of the numbers again.
+- The compiler stopped with an integer overflow on arithmetic between very large constants.
 - On Linux and macOS, `lume build app.src -o app.exe` writes the program compiled for Windows. It wrote a fixed window that had nothing of the program.
   The build cache keeps the two forms of one source apart. `scripts/devloop_selftest.src`.
 - Ownership: the parameters of a resource type of one function made every function treat those names as resources, so a program that declared a
