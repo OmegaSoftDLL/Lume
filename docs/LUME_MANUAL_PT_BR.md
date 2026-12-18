@@ -1297,6 +1297,10 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          (a atual por padrao) se chama NOME. `use std/NOME` vai direto a
                                          biblioteca. Um nome que o projeto tambem tem e mantido e listado.
                                          `--check` nao grava nada e termina com status 1 se algum fonte mudaria.
+  lume new saas <pasta>                  Um projeto novo a partir de examples/apps/saas: um servico de varios
+                                         inquilinos sobre PostgreSQL (cadastro, entrada, painel, API JSON, planos)
+                                         com seus testes, provas e README.md, que o implanta em minutos. A pasta
+                                         tem de ser nova ou vazia; o pacote leva o nome dela.
   lume db new <nome>                     Grava o proximo arquivo da pasta `migrations` (--dir=): NNNN_nome.sql com
                                          as partes `-- up` e `-- down` (`-- down: none`: sem volta).
   lume db up [N] | down [N] | status     Aplica o que falta, desfaz a ultima (ou N), mostra o estado. O banco
@@ -1753,6 +1757,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume exports <source.src>    [stable]
   lume explain <name>    [stable]
   lume fix [--imports] [--check] [file|dir]...    [experimental]
+  lume new saas <directory>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]

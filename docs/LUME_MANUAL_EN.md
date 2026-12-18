@@ -1318,6 +1318,10 @@ named by LUME_TEST_BROWSERS.
                                          current one by default) is called NAME. `use std/NAME` goes straight to
                                          the library. A name the project has too is kept and listed. `--check`
                                          writes nothing and ends with status 1 when a source would change.
+  lume new saas <directory>              A new project from examples/apps/saas: a multi-tenant service on
+                                         PostgreSQL (sign-up, sign-in, a panel, a JSON API, plans) with its
+                                         tests, its proofs and README.md, which deploys it in minutes. The
+                                         directory must be new or empty; the package takes its name.
   lume db new <name>                     Writes the next file of the folder `migrations` (--dir=): NNNN_name.sql
                                          with the parts `-- up` and `-- down` (`-- down: none`: no way back).
   lume db up [N] | down [N] | status     Applies what is missing, undoes the last one (or N), shows the state. The
@@ -1786,6 +1790,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume exports <source.src>    [stable]
   lume explain <name>    [stable]
   lume fix [--imports] [--check] [file|dir]...    [experimental]
+  lume new saas <directory>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
