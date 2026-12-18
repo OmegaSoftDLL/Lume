@@ -27,7 +27,23 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-18, noon (read this first; what is below is older)
+## State on 2026-12-18, night (read this first; what is below is older)
+
+- INSTALLED: C:\Lume at 0867e01d (50 tools, 0 differ), with the version 2026.51 in C:\Lume\versions and the channel `daily` on it. The branch, the worktree
+  L:\lume-w3 and `wip-tight-loops` are merged. The two homes are at fdf267af: the owner must run `_reinstall_homes2.sh`. NO whole battery since 9e023d32.
+- DONE TODAY: 168 part 2 (small records in loops without memory), 170 the mechanism (`lume channel`, docs/58; `stable` needs the reports of a whole battery on
+  Linux AND on Windows), 172 (Winsock accept waits for ever when another process took the connection: `net_tcp_accept_now`; it was the intermittent failure
+  of httpd_ok on Windows), 173 (`stack_limit`, `os_stack_limit`, httpd option `stack`), 174 (UDP from `::` to IPv4 on macOS).
+- TESTED ON THE INSTALLED VERSION, Windows: channel_ok 6, channel_selftest, small_records 12, tight_loops 10, record_chain 6, sysinfo 27, netctl_ok 36, httpd_ok 12,
+  builtins_regress 70, 0 failed. The same modules pass on Linux (WSL) and macOS (~/w3m there).
+- THE ACER IS OFFLINE since 19:07 of 2026-12-18. When it answers: ONE battery (`mem/_acer_send.sh`), `%TEMP%\e2\b2.sh` (times of the records), t6.sh, the cost of the new
+  passes in compile time; then the whole battery on its Windows, for `lume channel set stable 2026.51`.
+- MAC: a round of 461 files at 149841fb runs (193 done, only failures explained and fixed: builtins_regress, httpd2_ok, httpd_ok, all of the tests themselves).
+- LEFT: 157 (compare with Go), Kafka of several servers, the placement of large buffers on Windows (filter 12.6 ms at some places, 4.6 at others).
+- TESTS: one that opens thousands of connections leaves ports in TIME_WAIT on Linux and breaks the tests after it that use fixed ports. A round in the background has
+  SIGINT ignored: a test that sends it must look first. `mem/_w3gen.sh TESTS` makes runtime and builtin lists again in a copy and tests.
+
+## State on 2026-12-18, noon
 
 - INSTALLED: C:\Lume at db7f3376 (50 tools, 0 differ): ACME, faster RSA, HTTP/3, `lane`, the `.exe` name on every system. The two homes are at
   fdf267af: the owner must run `_reinstall_homes2.sh`. NO whole battery since 9e023d32.
