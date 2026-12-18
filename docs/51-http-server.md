@@ -70,6 +70,7 @@ The middlewares of these routes run before the body is read: a client that may n
 | `drain` | ms the open requests have when the server is asked to stop | 10000 |
 | `linger` | ms the server still takes connections after it was asked to stop, while `/readyz` answers 503 | 0 |
 | `tls` | `[httpd_cert("chain.pem", "key.pem")]`: the server speaks TLS (below) | none |
+| `acme` | `[acme(names, mail, dir)]`: the server asks for its certificate and renews it (below) | none |
 | `http2` | 0: only HTTP/1.1 | 1 |
 | `gzip`, `log` | compress the answers; a line for each request on the standard output (2: JSON) | 1, 1 |
 | `obs` | `[otlp(obs_new("shop"))]`: metrics, traces and the log of `observe` | none |
@@ -84,10 +85,36 @@ print httpd_run(o, shop())
 
 `fullchain.pem` has the certificate first and then the ones that sign it, as `certbot` writes it. The key is an EC P-256 key (`BEGIN PRIVATE KEY`, `BEGIN EC PRIVATE KEY`; with certbot, `--key-type ecdsa`, its
 default) or an RSA key of 2048 bits or more (`BEGIN PRIVATE KEY`, `BEGIN RSA PRIVATE KEY`), which signs with RSA-PSS in constant time; an RSA key
-costs about 25 ms of processor a connection, an EC key less than 2. With several certificates the one is taken that has the name the client asks
+costs about 6 ms of processor a connection, an EC key less than 2. With several certificates the one is taken that has the name the client asks
 for, among those whose signature the client takes: an EC and an RSA certificate for the same names serve every client. A missing file, or a key that is not the one of the certificate, is said before the server starts.
 When the files change, the server reads them again within 5 seconds: a renewal needs no restart, and files that cannot be read leave the old
 certificate in its place, with a line on the standard error.
+
+### A certificate by itself (ACME)
+
+```
+use std/httpd
+use std/acme
+
+let a = acme(["shop.example", "www.shop.example"], "ops@shop.example", "/var/lib/shop/acme")
+print httpd_run({httpd_options("0.0.0.0", 443) with acme: [a]}, shop())
+```
+
+The server asks Let's Encrypt for the certificate when it starts, proves the names on its own port 443 (`tls-alpn-01`: port 80 may stay
+closed), and asks for another when a third of its life is left. No restart, no second program, no task of the system. Until the first one
+arrives, in seconds, a browser is told that there is none yet. To use an authority is to agree to its terms.
+
+- Everything is in the directory (made for the user of the server only): the key of the account, and one file with the certificate and its key,
+  which the server looks at every 5 seconds. Keep it between two versions of the program: a new certificate at every start ends in the limits of
+  the authority. One server for each directory.
+- A failure is written to the standard error with the words of the authority, and tried again after 1, 5, 30 and 60 minutes and then every 6
+  hours, or when the authority says; a restart does not begin again at once. The certificate there is stays in use meanwhile.
+- `acme_with({acme_options(names, mail, dir) with ..})`: `url: acme_staging()` to try (its certificates are not trusted by browsers) or the
+  directory of another authority (https; its root in `SSL_CERT_FILE` when it is your own); `eab_kid`, `eab_key` for one that wants an account
+  made before; `kind: "http-01"` with a route that answers `acme_http`, or `kind: "dns-01"` with `dns: [fn(name, value, add) => err]`,
+  which writes the record: the only one for `*.shop.example`.
+- `acme_renew(a)` is one look without `httpd`, for a program that has its own hours.
+- The time of the renewal is counted from the certificate; the authority is not asked for it (RFC 9773 is not there).
 
 Certificates of clients (TLS with a certificate on both sides): the option `clients` names the PEM file of the authorities whose
 certificates are taken (read once, at the start; a file that holds none, or `clients` without `tls`, keeps the server from starting). A client must give one that leads to one of them, is in its time and, when it names its uses, names the use
@@ -198,7 +225,7 @@ Keys and passwords do not belong in `--env`: whoever has the image reads them. G
 
 ## What it does not do
 
-- HTTP/3, and getting certificates by itself (ACME): use `certbot` or another client, which writes the files this server reads.
+- HTTP/3.
 - A handler that waits (a slow query, a call to another service) holds the other requests of its own process. Use more `workers`.
 - WebSocket and answers sent in pieces are not there.
 - Its speed against other servers was not measured yet.

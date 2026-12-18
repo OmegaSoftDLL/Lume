@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `acme`: the certificates of Let's Encrypt, or of another authority of ACME (RFC 8555), asked for, proven and renewed by the program itself;
+  `httpd` has it as the option `acme` (tls-alpn-01, nothing on port 80), `http-01` and `dns-01` with a function, external account binding.
 - `crypto_modexp(b, e, m)`: powers modulo an odd number in the runtime, words of 64 bits, constant time. An RSA-2048 signature takes 6.3 ms
   where it took 24 (i7-7700HQ); `bn_modexp` and the RSA of `tlspki` are written on it. `lumec --raw`: `mac64`; lasm: `adc`, `sbb`.
 - `examples/apps/saas`: the official multi-tenant SaaS example (PostgreSQL row level security checked at start, Argon2id sign-in,
