@@ -396,6 +396,9 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - Controle de rede: `use netctl` -> `net_tcp_connect_addr_timeout(ip, porta, ms)` (o socket, ou -1 se recusado,
                    inalcancavel ou calado alem de ms), `net_tcp_nodelay(fd, ligado)` (1 se aplicado); `use dns` ->
                    `dns_tcp_connect_timeout(host, porta, ms)`. Escritos em Lume sobre as duas primitivas abaixo.
+                   `net_tcp_accept_now(l)` (uma conexao que espera no socket de escuta, -11 se nao ha nenhuma; nunca
+                   espera, mesmo com varios processos no mesmo socket, caso em que `net_tcp_accept` pode esperar
+                   para sempre no Windows).
                    Um laco atendendo muitos clientes: `net_set_nonblocking(fd, ligado)`, `net_send_some(fd, dados)`
                    (bytes aceitos, 0 com o buffer cheio, -1 no erro; sem SIGPIPE), `net_recv_some(fd, max)` -> n > 0 /
                    0 fechado / -2 nada agora / -1 erro, `epoll_add(ep, fd, tag, eventos)`, `epoll_mod`,
@@ -434,6 +437,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (segundos desde o
                   boot), `cpu_times()` -> `{user, system, idle, total}` em ms desde o boot somando todas as CPUs
                   (amostre duas vezes para uma taxa), `process_names()` -> lista de `{pid, name}`;
+                  `stack_limit(bytes)` -> 1: as chamadas deste processo podem ocupar essa memoria (todo programa pode
+                  ocupar 4 GiB; o `httpd` da 256 MiB a cada processo seu, opcao `stack`),
                   `fs_size(caminho)` -> bytes (0 se ausente),
                   `fs_is_dir(caminho)` -> 1 / 0 (no Windows aceita um caminho `/tmp` ou `/c/...`),
                   `fs_mtime_ns(caminho)` -> quando foi gravado por ultimo, em nanossegundos desde 1970 UTC
@@ -524,7 +529,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   um laco sobre bytes se escreve como funcao que termina chamando a si mesma, com buffers e inteiros como
                   parametros e so contas, `if`, `let`, `bit_*`, `buf_get` / `buf_set` dentro: os numeros ficam em
                   registradores e um teste de limite serve a um grupo de leituras (filtro 3x3 em 1080p: 4,7 ms, C -O2 3,7);
-                  mesmas respostas e mesmos erros de sempre. Uma chamada de outra funcao no laco desliga isso nele
+                  mesmas respostas e mesmos erros de sempre. Funcoes pequenas que so fazem contas entram no lugar da
+                  chamada; uma chamada que fica desliga isso nele. Registros pequenos e tuplas nao gastam memoria ali:
+                  feitos de bytes, passados por funcoes, escolhidos por um `if`, guardados como estado do laco, mudados
+                  com `with`, ou uma imagem `{buffer, largura, altura}` que o laco so le
                   memoria compartilhada: `buf_shared(n)` (buffer que os filhos de os_fork compartilham); `use par` roda
                   um job em n processos ao mesmo tempo: par_pool(n, fn(k, job) => ...), par_run, par_slice, par_queue / par_take, par_close
                   video: `buf_bgra_to_i420(src, stride, w, h, dst)` e `buf_i420_to_bgra(src, w, h, dst, stride)` (BT.601
@@ -1305,6 +1313,16 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          inquilinos sobre PostgreSQL (cadastro, entrada, painel, API JSON, planos)
                                          com seus testes, provas e README.md, que o implanta em minutos. A pasta
                                          tem de ser nova ou vazia; o pacote leva o nome dela.
+  lume channel [list]                    As versoes do Lume guardadas lado a lado e os canais que nomeiam uma delas.
+  lume +stable <comando> ...             O comando pelas ferramentas da versao que `stable` nomeia (qualquer canal ou
+                                         versao; LUME_CHANNEL=stable faz isso em todo comando). Uma versao nunca e
+                                         regravada: uma nova nunca muda a que esta em uso.
+  lume channel add <versao> [--from=PASTA]  Copia uma instalacao (esta, se nada for dito) como versao, cada
+                                         arquivo relido; docs/what-may-break.md precisa ter um texto para ela.
+  lume channel set <canal> <versao>      Move um canal. `stable` pede os relatorios de duas baterias completas
+                                         daquela versao sem falha (--linux=ARQ --windows=ARQ), uma vez por semana
+                                         (--urgent=MOTIVO para uma correcao); --back volta a uma que ja foi stable.
+  lume channel check | breaks | remove <nome>   Cada arquivo contra seu SHA-256; o que pode quebrar; remove.
   lume db new <nome>                     Grava o proximo arquivo da pasta `migrations` (--dir=): NNNN_nome.sql com
                                          as partes `-- up` e `-- down` (`-- down: none`: sem volta).
   lume db up [N] | down [N] | status     Aplica o que falta, desfaz a ultima (ou N), mostra o estado. O banco
@@ -1762,6 +1780,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume explain <name>    [stable]
   lume fix [--imports] [--check] [file|dir]...    [experimental]
   lume new saas <directory>    [experimental]
+  lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]

@@ -728,6 +728,7 @@ argument). The child inherits the environment as `os_setenv` left it, and stdin 
 | `os_waitpid_status(pid)` | waits for that child, answers its status, or -errno | stable |
 | `os_kill(pid, sig)` | sends the signal: 0, or -errno (-3, ESRCH: no such process). Signal 0 only checks that the process exists | stable; Windows ends a child of this process (any nonzero sig, reported by the wait as that signal) or this process itself |
 | `os_stop_catch()` | from here on SIGTERM and SIGINT (Ctrl-C) do not end this program; answers 1. On Windows: Ctrl-C, Ctrl-Break, the end of the window, of the session and of the system (Windows gives it some seconds). A signal already ignored (nohup) stays ignored | experimental |
+| `os_stack_limit(bytes)` | calls inside calls may take that much memory in this process from here on (every program may take 4 GiB); past it the program ends with `stack overflow`; 1 when it was set. Windows: 0, use `stack_limit` of `std/sysinfo`, which works on every system | experimental |
 | `os_stop_asked()` | 0, or the signal that asked this program to stop (2 or 15) after `os_stop_catch()`: end when the work is done | experimental |
 | `os_sleep_ms(ms)` | sleeps ms milliseconds, answers 1 (`0` returns at once) | stable; a negative ms sleeps practically for ever on Linux and returns at once on Windows |
 | `os_last_timed_out()` | 1 when the last `os_run_capture_timeout` / `os_run_input_capture_timeout` killed its child, 0 when it ended in time; the other launchers leave it unchanged | stable; read it right after the call (see the note below) |

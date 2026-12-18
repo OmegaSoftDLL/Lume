@@ -413,6 +413,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - Network control: `use netctl` -> `net_tcp_connect_addr_timeout(ip, port, ms)` (the socket, or -1 when refused,
             unreachable or silent past ms), `net_tcp_nodelay(fd, on)` (1 when set); `use dns` ->
             `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.
+            `net_tcp_accept_now(l)` (a connection that waits on the listener, -11 when none does; it never waits, also when
+            several processes share the listener, where `net_tcp_accept` may wait for ever on Windows).
             One loop serving many clients: `net_set_nonblocking(fd, on)`, `net_send_some(fd, data)` (bytes taken,
             0 when the buffer is full, -1 on error; no SIGPIPE), `net_recv_some(fd, max)` -> n > 0 / 0 closed /
             -2 nothing now / -1 error, `epoll_add(ep, fd, tag, events)`, `epoll_mod`, `epoll_del(ep, fd)`,
@@ -453,7 +455,9 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `process_names()` -> a list of `{pid, name}`; `fs_size(path)` -> bytes (0 if missing),
             `fs_is_dir(path)` -> 1 / 0 (a `/tmp` or `/c/...` path is accepted on Windows), `fs_mtime_ns(path)` ->
             when it was last written, in nanoseconds since 1970 UTC (0 if missing). All of it on Linux,
-            Windows and macOS (there: sysctl, and a Mach message to the host port for the CPU counters)
+            Windows and macOS (there: sysctl, and a Mach message to the host port for the CPU counters).
+            `stack_limit(bytes)` -> 1: the calls of this process may take that much memory (every program may take 4 GiB;
+            `httpd` gives each of its processes 256 MiB, option `stack`)
 - Apple system (`use cocoa`; macOS, a program built with `--link objc` or `[ffi] libs = ["objc"]`; elsewhere every
             answer is "absent"): `cocoa_open()` -> `{ok, err, ms, gc, sr, st, fp}`, `cocoa_class(c, name)`, `cocoa_sel(c, name)`,
             `cocoa_send(c, obj, sel, args)` / `cocoa_msg(c, obj, selname, args)` (objc_msgSend with words),
@@ -546,7 +550,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             a loop over bytes is written as a function that ends by calling itself, with buffers and whole numbers as
             parameters and only arithmetic, `if`, `let`, `bit_*`, `buf_get` / `buf_set` inside: its numbers stay in
             processor registers and one limit check serves a group of reads (a 3x3 filter at 1080p: 4.7 ms, C -O2 3.7);
-            same answers and same errors as always. A call of another function in the loop turns this off for it
+            same answers and same errors as always. Small functions that only compute are put in the loop's place;
+            a call that stays turns this off for it. Small records and tuples cost no memory there: made from bytes,
+            passed through functions, chosen by an `if`, kept as the state of the loop, changed with `with`, or a
+            picture `{buffer, width, height}` that the loop only reads
             shared memory: `buf_shared(n)` (a buffer the os_fork children share); `use par` runs one job on n
             worker processes at once: par_pool(n, fn(k, job) => ...), par_run(pool, job), par_slice, par_queue / par_take, par_close
             video: `buf_bgra_to_i420(src, stride, w, h, dst)` and `buf_i420_to_bgra(src, w, h, dst, stride)` (BT.601
@@ -1326,6 +1333,16 @@ named by LUME_TEST_BROWSERS.
                                          PostgreSQL (sign-up, sign-in, a panel, a JSON API, plans) with its
                                          tests, its proofs and README.md, which deploys it in minutes. The
                                          directory must be new or empty; the package takes its name.
+  lume channel [list]                    The versions of Lume kept side by side and the channels that name one.
+  lume +stable <command> ...             The command by the tools of the version that `stable` names (any channel or
+                                         version; LUME_CHANNEL=stable does it for every command). A version is never
+                                         written again, so a new one never changes the one in use.
+  lume channel add <version> [--from=DIR]   Copies an installation (this one by default) as a version, each file
+                                         read back; docs/what-may-break.md must have a text for it.
+  lume channel set <channel> <version>   Moves a channel. `stable` asks for the reports of two whole batteries of
+                                         that version without a failure (--linux=FILE --windows=FILE), once a week
+                                         (--urgent=REASON for a correction); --back returns to one that was stable.
+  lume channel check | breaks | remove <name>   Every file against its SHA-256; what may break in it; takes it away.
   lume db new <name>                     Writes the next file of the folder `migrations` (--dir=): NNNN_name.sql
                                          with the parts `-- up` and `-- down` (`-- down: none`: no way back).
   lume db up [N] | down [N] | status     Applies what is missing, undoes the last one (or N), shows the state. The
@@ -1795,6 +1812,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume explain <name>    [stable]
   lume fix [--imports] [--check] [file|dir]...    [experimental]
   lume new saas <directory>    [experimental]
+  lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]

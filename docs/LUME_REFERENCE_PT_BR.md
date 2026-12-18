@@ -734,6 +734,7 @@ salvo indicacao contraria.
 | `os_waitpid_status(pid)` | espera aquele filho, responde o status dele, ou -errno | estavel |
 | `os_kill(pid, sig)` | envia o sinal: 0, ou -errno (-3, ESRCH: processo inexistente). O sinal 0 so verifica se o processo existe | estavel; o Windows encerra um filho deste processo (qualquer sig diferente de 0, informado pelo wait como aquele sinal) ou o proprio processo |
 | `os_stop_catch()` | daqui em diante SIGTERM e SIGINT (Ctrl-C) nao terminam este programa; responde 1. No Windows: Ctrl-C, Ctrl-Break, o fim da janela, da sessao e do sistema (o Windows da alguns segundos). Um sinal ja ignorado (nohup) continua ignorado | experimental |
+| `os_stack_limit(bytes)` | daqui em diante as chamadas dentro de chamadas deste processo podem ocupar essa memoria (todo programa pode ocupar 4 GiB); alem dela o programa termina com `stack overflow`; 1 quando foi definido. Windows: 0, use `stack_limit` de `std/sysinfo`, que vale em todo sistema | experimental |
 | `os_stop_asked()` | 0, ou o sinal que pediu a este programa para parar (2 ou 15) depois de `os_stop_catch()`: termine quando o trabalho acabar | experimental |
 | `os_sleep_ms(ms)` | dorme ms milissegundos, responde 1 (`0` volta na hora) | estavel; um ms negativo dorme praticamente para sempre no Linux e volta na hora no Windows |
 | `os_last_timed_out()` | 1 quando o ultimo `os_run_capture_timeout` / `os_run_input_capture_timeout` matou o filho, 0 quando ele terminou a tempo; os outros lancadores nao o alteram | estavel; leia logo depois da chamada (veja a nota abaixo) |
