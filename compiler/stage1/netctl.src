@@ -82,6 +82,9 @@ fn net_tcp_nodelay(fd, on) = let v = nc_put(buf_new(4), 0, nc_le32(if on != 0 th
 
 ## --- sockets that never block the process (one loop serving many clients with epoll) ---
 ## net_set_nonblocking(fd, on) -> 1 when the mode was set (on != 0) or cleared
+## net_tcp_accept_now(l) -> a connection that waits on the listener l, or a negative number when none does (-11: look again when
+##     epoll says so). It never waits, also when several processes have the same listener: net_tcp_accept may wait there on Windows,
+##     where another process can take the connection between the look and the call, whatever net_set_nonblocking was told.
 ## net_send_some(fd, data) -> the bytes the kernel took (maybe fewer than count(data): send the rest later), 0 when the
 ##     socket's buffer is full (EAGAIN: wait for epoll_out), -1 on an error (a reset peer). A broken pipe is an error,
 ##     never a signal that ends the process.
@@ -95,6 +98,60 @@ fn epoll_in() = 1
 fn epoll_out() = 4
 fn epoll_err() = 8
 fn epoll_hup() = 16
+## Windows, net_tcp_accept_now: accept() of a non-blocking socket looks whether a connection waits and then waits for it without a limit,
+## two steps between which another process may take it. AcceptEx is one request that can be taken back, and after CancelIoEx the system
+## tells which of the two happened, so no connection is lost.
+fn nc_wargs(b, xs, o) = match xs
+    Nil        => b
+    Cons(h, t) => let w = buf_set_u64le(b, o, h) in nc_wargs(b, t, o + 8)
+fn nc_wcall(dll, name, xs) =
+    let d = nc_un_cz(dll) in
+    let nm = nc_un_cz(name) in
+    let fp = sys_call(1010, buf_addr(d), buf_addr(nm), 0, 0, 0) in
+    let n = count(xs) in
+    let a = nc_wargs(buf_new(8 * n + 8), xs, 0) in if fp <= 0 then 0 - 1 else sys_call(1011, fp, buf_addr(a), n, 0, 0)
+## the state of an overlapped request: 259 (STATUS_PENDING) while it goes on, 0 when it was done
+fn nc_ovst(b) = buf_get(b, 256) + buf_get(b, 257) * 256 + buf_get(b, 258) * 65536 + buf_get(b, 259) * 16777216
+fn nc_acc_wait(h, b, ev) =
+    if nc_ovst(b) != 259 then
+        0
+    else
+        let a = nc_wcall("kernel32.dll", "WaitForSingleObject", Cons(ev, Cons(20, Nil))) in
+        if nc_ovst(b) != 259 then
+            0
+        else
+            let c = nc_wcall("kernel32.dll", "CancelIoEx", Cons(h, Cons(buf_addr(b) + 256, Nil))) in nc_wcall("kernel32.dll", "WaitForSingleObject", Cons(ev, Cons(4294967295, Nil)))
+fn nc_acc_win(l, fam) =
+    let h = sys_call(1013, l, 0, 0, 0, 0) in
+    let s = nc_wcall("ws2_32.dll", "WSASocketW", Cons(fam, Cons(1, Cons(6, Cons(0, Cons(0, Cons(129, Nil))))))) in
+    let ev = nc_wcall("kernel32.dll", "CreateEventW", Cons(0, Cons(1, Cons(0, Cons(0, Nil))))) in
+    let b = nc_un_zero(buf_new(296), 0, 296) in
+    let w1 = buf_set_u64le(b, 256, 0 - 1) in
+    let w2 = buf_set_u64le(b, 280, ev) in
+    let w3 = buf_set_u64le(b, 288, h) in
+    let p = buf_addr(b) in
+    if s <= 0 or ev <= 0 then
+        let z = (if s > 0 then nc_wcall("ws2_32.dll", "closesocket", Cons(s, Nil)) else 0) + (if ev > 0 then nc_wcall("kernel32.dll", "CloseHandle", Cons(ev, Nil)) else 0) in 0 - 24
+    else
+        let r = nc_wcall("mswsock.dll", "AcceptEx", Cons(h, Cons(s, Cons(p, Cons(0, Cons(44, Cons(44, Cons(p + 200, Cons(p + 256, Nil))))))))) in
+        let g = nc_acc_wait(h, b, ev) in
+        let st = nc_ovst(b) in
+        let z = nc_wcall("kernel32.dll", "CloseHandle", Cons(ev, Nil)) in
+        let u = (if st == 0 then nc_wcall("ws2_32.dll", "setsockopt", Cons(s, Cons(65535, Cons(28683, Cons(p + 288, Cons(8, Nil)))))) else 0 - 1) in
+        let fd = (if u == 0 then sys_call(1012, s, 5, 0, 0, 0) else 0 - 11) in
+        let x = (if fd < 0 then nc_wcall("ws2_32.dll", "closesocket", Cons(s, Nil)) else 0) in fd
+fn nc_waits(l) = let p = nc_put(nc_un_zero(buf_new(8), 0, 8), 0, nc_app(nc_le32(l), Cons(1, Nil))) in sys_call(7, buf_addr(p), 1, 0, 0, 0)
+fn net_tcp_accept_now(l) =
+    let w = nc_waits(l) in
+    if w <= 0 then
+        if w == 0 then 0 - 11 else w
+    else if os_platform() == "windows" then
+        let a = nc_un_zero(buf_new(128), 0, 128) in
+        let n = nc_put(buf_new(4), 0, nc_le32(128)) in
+        let r = sys_call(51, l, buf_addr(a), buf_addr(n), 0, 0) in
+        let f = buf_get(a, 0) in if r == 0 and (f == 2 or f == 10) then nc_acc_win(l, if f == 10 then 23 else 2) else net_tcp_accept(l)
+    else
+        net_tcp_accept(l)
 fn net_set_nonblocking(fd, on) = let fl = sys_call(72, fd, 3, 0, 0, 0) in if fl < 0 then 0 else if sys_call(72, fd, 4, if on != 0 then bit_or(fl, 2048) else bit_and(fl, 0 - 2049), 0, 0) == 0 then 1 else 0
 ## MSG_NOSIGNAL on Linux (a peer that closed gives EPIPE, not SIGPIPE); Winsock raises no signal
 fn nc_send_flags() = if os_platform() == "windows" then 0 else 16384

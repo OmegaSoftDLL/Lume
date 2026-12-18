@@ -68,6 +68,7 @@ The middlewares of these routes run before the body is read: a client that may n
 | `wait` | ms for a request to arrive or an answer to be taken; a body must also come at 1 KB a second | 20000 |
 | `idle`, `conns` | ms a connection may stay silent; connections of each process | 60000, 10000 |
 | `drain` | ms the open requests have when the server is asked to stop | 10000 |
+| `stack` | bytes that calls inside calls may take in a process; a request that goes past them ends its process, which is started again | 268435456 |
 | `linger` | ms the server still takes connections after it was asked to stop, while `/readyz` answers 503 | 0 |
 | `tls` | `[httpd_cert("chain.pem", "key.pem")]`: the server speaks TLS (below) | none |
 | `acme` | `[acme(names, mail, dir)]`: the server asks for its certificate and renews it (below) | none |

@@ -17,6 +17,7 @@ Since 1.2.0.
 - `buf_addr(f(x))`, where `f` makes the buffer, is refused ([R0207]): give the buffer a name first, or its memory may be taken back too early.
 - `fs_path_exists` answers 1 for a path that is there and cannot be opened. It answered 0.
 - `pty_spawn_as` on Windows refuses to start a shell for another user. It started it as the user who called.
+- A handler of `httpd` that calls itself very deep (more than 256 MiB of calls) ends its process. Give more with the option `stack`.
 - `lume verify` runs the tests of a module once, in the file that covers it: the number of tests of a file is smaller than before.
 - `http` does not send `Authorization`, `Cookie` and the API keys on after a redirect to another scheme, host or port. Ask the new address with them
   by hand when that is what you want.

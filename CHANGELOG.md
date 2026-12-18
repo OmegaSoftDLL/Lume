@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lume channel` and `lume +NAME <command>` (docs/58): versions of Lume side by side that are never written to again, and channels that name one.
   `stable` moves at most once a week and only with the reports of two whole batteries of that version, Linux and Windows, without a failure,
   and with a text of what may break (docs/what-may-break.md).
+- Fixed, Windows: a process of `httpd` could stay for ever inside the call that accepts a connection, when another process took that
+  connection first; what it was serving stopped with it. `net_tcp_accept_now(l)` (`use std/netctl`) never waits; use it in a program
+  whose processes share a listener that does not block.
+- `stack_limit(bytes)` (`use std/sysinfo`): the memory that calls inside calls of a process may take, on Linux, Windows and macOS. `httpd` sets
+  it in each of its processes (option `stack`, 256 MiB): a request that calls itself without end took the 4 GiB every program may take
+  before its process was started again.
 - `lane` (`use std/lane`, docs/57): work on other processors while the program goes on. Places of shared memory change hands without a copy;
   a place is a `resource type`, so the compiler refuses to use it after it was sent. `lane_all` runs computations at the same time.
 - `httpd`: HTTP/3, the option `http3: 1` (QUIC on the UDP port of the same number, `Alt-Svc` in every answer), with the same routes, limits and
