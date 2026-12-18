@@ -151,7 +151,7 @@ packets and for phones that change of network; on a good road HTTP/2 over TCP co
 - When 64 connections of a process have not proven their address, the next ones must do it before anything is kept of them (Retry). Until an
   address is proven at most three times what came from it is sent to it. A packet of a connection that is gone is answered with its reset.
 - No early data (0-RTT), no server push, no dynamic table of QPACK (which a server may leave out), congestion control NewReno.
-- Checked by `httpd3_ok.src` with the QUIC of OpenSSL as client: requests, bodies of megabytes, 24 ways of being wrong each with its
+- Checked by `httpd3_ok.src` and `httpd3_win_ok.src` (Linux, Windows) with the QUIC of OpenSSL as client: requests, bodies of megabytes, 24 ways of being wrong each with its
   code, a road that loses 4 % of the packets, repeats and turns them round, a change of address, four processes, the end of the server.
 
 ## Being watched

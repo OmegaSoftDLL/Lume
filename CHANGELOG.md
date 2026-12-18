@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lane` (`use std/lane`, docs/57): work on other processors while the program goes on. Places of shared memory change hands without a copy;
+  a place is a `resource type`, so the compiler refuses to use it after it was sent. `lane_all` runs computations at the same time.
 - `httpd`: HTTP/3, the option `http3: 1` (QUIC on the UDP port of the same number, `Alt-Svc` in every answer), with the same routes, limits and
   middlewares. In Lume without a library: `quicwire` (packets and keys, RFC 9001), `quic` (the connection: streams, loss, congestion, change
   of address, Retry), `h3wire` (frames and QPACK); `tlsd` gives the handshake of TLS without its records (`tlsd_quic`, `tlsd_qin`).
@@ -67,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the last two programs that passed, so that an edit taken back does not make the next check a full one.
 
 ### Fixed
+
+- Ownership: the parameters of a resource type of one function made every function treat those names as resources, so a program that declared a
+  `resource type` was refused for code of the library that has nothing to do with it ([O0013]); and a function that makes a resource from a
+  parameter declared `int`, `bool`, `str` or `f64` was refused as one that returns what it borrowed ([O0002]).
 - `http`: after a 301 or 302 answer to a POST, the next request is a GET without the body, as in a browser; the body went again,
   to wherever the server pointed (a login form sent its password on). `http_ok.src` `test_a_form_is_not_sent_again`.
 - macOS: a folder granted to a confined program by the name of a link to it was not granted (Linux followed the link).
