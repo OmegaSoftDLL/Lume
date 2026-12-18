@@ -1,0 +1,142 @@
+## quicwire.src -- the bytes of QUIC version 1 (RFC 9000, RFC 9001): numbers of one to eight bytes, the heads of packets, their protection.
+## It holds no state and no socket. `quic` is the connection; a program uses `httpd` with its option http3, not this module.
+use tlsrec
+use lcrypto_tls
+
+## --- numbers (RFC 9000, 16) -----------------------------------------------------------------------------------------------------
+fn qw_u16(v) = chr(v / 256) + chr(v % 256)
+fn qw_u32(v) = qw_u16(v / 65536) + qw_u16(v % 65536)
+fn qw_v(n) = if n < 64 then chr(n) else if n < 16384 then qw_u16(16384 + n) else if n < 1073741824 then qw_u32(2147483648 + n) else qw_u32(3221225472 + n / 4294967296) + qw_u32(n % 4294967296)
+fn qw_vlen(n) = if n < 64 then 1 else if n < 16384 then 2 else if n < 1073741824 then 4 else 8
+## the number at i -> {v, i}: the next place; v -1 when it is not whole before end
+fn qw_int(s, i, end) =
+    if i < 0 or i >= end then
+        {v: 0 - 1, i: 0 - 1}
+    else
+        let b = ord_at(s, i) in
+        let n = (if b < 64 then 1 else if b < 128 then 2 else if b < 192 then 4 else 8) in
+        if i + n > end then {v: 0 - 1, i: 0 - 1} else {v: qw_big(s, i + 1, i + n, b % 64), i: i + n}
+fn qw_big(s, i, end, v) = if i >= end then v else qw_big(s, i + 1, end, v * 256 + ord_at(s, i))
+
+## --- keys (RFC 9001, 5) ---------------------------------------------------------------------------------------------------------
+## suite: 4865 TLS_AES_128_GCM_SHA256, 4867 TLS_CHACHA20_POLY1305_SHA256; hp covers the head, and stays when the others are renewed
+fn qw_klen(suite) = if suite == 4865 then 16 else 32
+fn qw_keys(suite, secret) = {suite: suite, secret: secret, key: tl_label(secret, "quic key", "", qw_klen(suite)), iv: tl_label(secret, "quic iv", "", 12), hp: tl_label(secret, "quic hp", "", qw_klen(suite))}
+fn qw_next(k) = let s = tl_label(k.secret, "quic ku", "", 32) in {k with secret: s, key: tl_label(s, "quic key", "", qw_klen(k.suite)), iv: tl_label(s, "quic iv", "", 12)}
+## the keys of the first packets come from the first identifier the client chose: {client, server}
+fn qw_salt() = lcs_unhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+fn qw_first(cid) = let s = tl_extract(qw_salt(), cid) in {client: qw_keys(4865, tl_label(s, "client in", "", 32)), server: qw_keys(4865, tl_label(s, "server in", "", 32))}
+fn qw_seal(k, pn, head, data) = if k.suite == 4865 then lcs_aes128_gcm_seal(k.key, tl_nonce(k.iv, pn), head, data) else lcs_aead_seal(k.key, tl_nonce(k.iv, pn), head, data)
+fn qw_open(k, pn, head, data) = if k.suite == 4865 then lcs_aes128_gcm_open(k.key, tl_nonce(k.iv, pn), head, data) else lcs_aead_open(k.key, tl_nonce(k.iv, pn), head, data)
+fn qw_mask(k, s) =
+    if k.suite == 4865 then
+        lcs_aes128_ecb_encrypt(k.hp, s)
+    else
+        lcs_chacha20(k.hp, slice(s, 4, 16), ord_at(s, 0) + 256 * ord_at(s, 1) + 65536 * ord_at(s, 2) + 16777216 * ord_at(s, 3), qw_zero5())
+fn qw_zero5() = chr(0) + chr(0) + chr(0) + chr(0) + chr(0)
+## the number of a packet in n bytes, and the whole number from them: the one nearest to what is expected after `big` (A.3)
+fn qw_pn(pn, n) = if n == 1 then chr(pn % 256) else if n == 2 then qw_u16(pn % 65536) else if n == 3 then chr(pn / 65536 % 256) + qw_u16(pn % 65536) else qw_u32(pn % 4294967296)
+fn qw_whole(big, part, n) =
+    let win = (if n == 1 then 256 else if n == 2 then 65536 else if n == 3 then 16777216 else 4294967296) in
+    let want = big + 1 in
+    let c = want - want % win + part in
+    if c + win / 2 <= want and c + win < 4611686018427387904 then c + win else if c > want + win / 2 and c >= win then c - win else c
+## a packet: first is its first byte without the length of the number, mid what is between that byte and the number, n 1 to 4. The data has
+## 4 - n bytes at least, so that there is something to take the cover of the head from
+fn qw_packet(k, first, mid, pn, n, data) =
+    let num = qw_pn(pn, n) in
+    let ct = qw_seal(k, pn, chr(first + n - 1) + mid + num, data) in
+    let m = qw_mask(k, slice(ct, 4 - n, 20 - n)) in
+    chr(bit_xor(first + n - 1, bit_and(ord_at(m, 0), if first >= 128 then 15 else 31))) + mid + qw_cover(num, m, 0, "") + ct
+fn qw_cover(num, m, i, acc) = if i >= count(num) then acc else qw_cover(num, m, i + 1, acc + chr(bit_xor(ord_at(num, i), ord_at(m, i + 1))))
+## the head of a packet without its cover: s from i to end, its number at p -> {ok, first, n, pn, head, at: where the data begins}
+fn qw_uncover(k, s, i, p, end, big) =
+    if p + 20 > end then
+        {ok: false, first: 0, n: 0, pn: 0, head: "", at: 0}
+    else
+        let m = qw_mask(k, slice(s, p + 4, p + 20)) in
+        let b = ord_at(s, i) in
+        let first = bit_xor(b, bit_and(ord_at(m, 0), if b >= 128 then 15 else 31)) in
+        let n = first % 4 + 1 in
+        let num = qw_cover(slice(s, p, p + n), m, 0, "") in
+        {ok: true, first: first, n: n, pn: qw_whole(big, qw_big(num, 0, n, 0), n), head: chr(first) + slice(s, i + 1, p) + num, at: p + n}
+
+## --- heads (RFC 9000, 17) -------------------------------------------------------------------------------------------------------
+## the packet at i -> {ok, kind, ver, dcid, scid, token, p: where its number is, end}. kind: 0 Initial, 1 0-RTT, 2 Handshake, 3 Retry, 4 the
+## short one (its identifier has 8 bytes: those of this server), 5 a version that is not 1
+fn qw_nohead() = {ok: false, kind: 0, ver: 0, dcid: "", scid: "", token: "", p: 0, end: 0}
+fn qw_head(s, i) =
+    let end = count(s) in
+    let b = (if i < end then ord_at(s, i) else 0) in
+    if i >= end then
+        qw_nohead()
+    else if b < 128 then
+        (if b < 64 or i + 9 > end then qw_nohead() else {qw_nohead() with ok: true, kind: 4, dcid: slice(s, i + 1, i + 9), p: i + 9, end: end})
+    else
+        let dl = (if i + 5 < end then ord_at(s, i + 5) else 0) in
+        let a = i + 6 + dl in
+        let sl = (if a < end then ord_at(s, a) else 0) in
+        let c = a + 1 + sl in
+        if c > end then
+            qw_nohead()
+        else
+            let h = {qw_nohead() with ok: true, ver: qw_big(s, i + 1, i + 5, 0), dcid: slice(s, i + 6, a), scid: slice(s, a + 1, c), end: end} in
+            let kind = b / 16 % 4 in
+            if h.ver != 1 then
+                {h with kind: 5}
+            else if b < 192 or dl > 20 or sl > 20 then
+                qw_nohead()
+            else if kind == 3 then
+                {h with kind: 3}
+            else
+                let t = (if kind == 0 then qw_int(s, c, end) else {v: 0, i: c}) in
+                let n = (if t.v < 0 or t.i + t.v > end then {v: 0 - 1, i: 0} else qw_int(s, t.i + t.v, end)) in
+                if n.v < 0 or n.i + n.v > end then qw_nohead() else {h with kind: kind, token: slice(s, t.i, t.i + t.v), p: n.i, end: n.i + n.v}
+fn qw_cid(c) = chr(count(c)) + c
+## what is between the first byte and the number of a long head. The length has two bytes always
+fn qw_mid(kind, dcid, scid, len) = qw_u32(1) + qw_cid(dcid) + qw_cid(scid) + (if kind == 0 then chr(0) else "") + qw_u16(16384 + len)
+## the client speaks another version: those of this server (6), with a reserved one so that nobody counts on the list being short
+fn qw_versions(dcid, scid) = chr(202) + qw_u32(0) + qw_cid(dcid) + qw_cid(scid) + qw_u32(1) + qw_u32(439041101)
+## come again with this token, which shows that the address is yours (8.1.2); old: the identifier the client had chosen
+fn qw_retry(first, old, dcid, scid, token) =
+    let r = chr(first) + qw_u32(1) + qw_cid(dcid) + qw_cid(scid) + token in
+    r + lcs_aes128_gcm_seal(lcs_unhex("be0c690b9f66575a1d766b54e368c84e"), lcs_unhex("461599d35d632bf2239825bb"), qw_cid(old) + r, "")
+
+## --- the examples of RFC 9001, Appendix A ------------------------------------------------------------------------------------------
+fn qw_tcid() = lcs_unhex("8394c8f03e515708")
+fn test_quic_numbers() =
+    qw_v(37) == lcs_unhex("25") and qw_v(15293) == lcs_unhex("7bbd") and qw_v(494878333) == lcs_unhex("9d7f3e7d") and qw_v(151288809941952652) == lcs_unhex("c2197c5eff14e88c") and (qw_int(qw_v(151288809941952652), 0, 8)).v == 151288809941952652 and (qw_int(lcs_unhex("4025"), 0, 2)).v == 37 and
+    (qw_int(lcs_unhex("9d7f3e"), 0, 3)).v == 0 - 1
+## A.3 of RFC 9000: after 0xa82f30ea, the two bytes 0x9b32 are 0xa82f9b32
+fn test_quic_packet_numbers() = qw_whole(2821665002, 39730, 2) == 2821692210 and qw_whole(0 - 1, 0, 1) == 0 and qw_whole(255, 0, 1) == 256 and qw_whole(256, 255, 1) == 255 and qw_whole(10, 11, 4) == 11
+fn test_quic_first_keys() =
+    let k = qw_first(qw_tcid()) in
+    let c = k.client in
+    let s = k.server in
+    lcs_hex(c.key) == "1f369613dd76d5467730efcbe3b1a22d" and lcs_hex(c.iv) == "fa044b2f42a3fd3b46fb255c" and lcs_hex(c.hp) == "9f50449e04a0e810283a1e9933adedd2" and lcs_hex(s.key) == "cf3a5331653c364c88f0f379b6067e37" and lcs_hex(s.iv) == "0ac1493ca1905853b0bba03e" and lcs_hex(s.hp) == "c206b8d9b9f0f37644430b490eeaa314"
+fn qw_thello() = lcs_unhex("060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e86804fe3a47f06a2b69484c00000413011302010000c000000010000e00000b6578616d706c652e636f6dff01000100000a00080006001d0017001800100007000504616c706e000500050100000000003300260024001d00209370b2c9caa47fbabaf4559fedba753de171fa71f50f1ce15d43e994ec74d748002b0003020304000d0010000e0403050306030203080408050806002d00020101001c00024001003900320408ffffffffffffffff05048000ffff07048000ffff0801100104800075300901100f088394c8f03e51570806048000ffff")
+fn test_quic_client_initial() =
+    let k = qw_first(qw_tcid()) in
+    let d = qw_thello() + qw_tzeros(1162 - count(qw_thello()), "") in
+    let p = qw_packet(k.client, 192, lcs_unhex("00000001088394c8f03e5157080000449e"), 2, 4, d) in
+    let h = qw_head(p, 0) in
+    let u = qw_uncover(k.client, p, 0, h.p, h.end, 0 - 1) in
+    let o = qw_open(k.client, u.pn, u.head, slice(p, u.at, h.end)) in
+    count(p) == 1200 and lcs_hex(slice(p, 0, 50)) == "c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11d242b123dc9bd8bab936b47d92ec356c0bab" and lcs_hex(slice(p, 1184, 1200)) == "e221af44860018ab0856972e194cd934" and
+    h.ok and h.kind == 0 and h.dcid == qw_tcid() and h.scid == "" and h.token == "" and h.end == 1200 and u.ok and u.pn == 2 and u.first == 195 and o.ok == 1 and o.plain == d
+fn qw_tzeros(n, acc) = if n <= 0 then acc else qw_tzeros(n - 1, acc + chr(0))
+fn test_quic_server_initial() =
+    let k = qw_first(qw_tcid()) in
+    let d = lcs_unhex("02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf73988cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00020304") in
+    let mid = qw_mid(0, "", lcs_unhex("f067a5502a4262b5"), count(d) + 18) in
+    lcs_hex(qw_packet(k.server, 192, mid, 1, 2, d)) == "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc42158407dd074ee"
+fn test_quic_retry() = lcs_hex(qw_retry(255, qw_tcid(), "", lcs_unhex("f067a5502a4262b5"), "token")) == "ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba"
+fn test_quic_chacha20_short() =
+    let k = qw_keys(4867, lcs_unhex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")) in
+    let p = qw_packet(k, 64, "", 654360564, 3, chr(1)) in
+    let u = qw_uncover(k, p, 0, 1, 21, 654360563) in
+    let n = qw_next(k) in
+    lcs_hex(k.key) == "c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8" and lcs_hex(n.secret) == "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9" and lcs_hex(p) == "4cfe4189655e5cd55c41f69080575d7999c25a5bfb" and
+    u.pn == 654360564 and u.n == 3 and (qw_open(k, u.pn, u.head, slice(p, u.at, 21))).plain == chr(1)
+fn test_quic_heads_refused() =
+    not (qw_head("", 0)).ok and not (qw_head(chr(192), 0)).ok and not (qw_head(chr(192) + qw_u32(1) + chr(8) + "abc", 0)).ok and not (qw_head(chr(192) + qw_u32(1) + chr(0) + chr(0) + chr(0) + qw_v(50) + "abc", 0)).ok and (qw_head(chr(192) + qw_u32(7) + chr(1) + "a" + chr(0), 0)).kind == 5 and not (qw_head(chr(10) + "12345678901234", 0)).ok

@@ -1,6 +1,6 @@
 # An HTTP server: `use std/httpd`
 
-A server for production written in Lume: HTTP/1.1 and HTTP/2, TLS 1.3, typed routes, middlewares, checked JSON, uploads that never sit whole in memory,
+A server for production written in Lume: HTTP/1.1, HTTP/2 and HTTP/3, TLS 1.3, typed routes, middlewares, checked JSON, uploads that never sit whole in memory,
 compression and several processes. It needs no library of another language.
 
 ```lume
@@ -135,6 +135,24 @@ when it gave none. A client in Lume gives its own with `tls_identity(cert, key)`
   Lume.
 - A new connection costs one P-256 signature and one key agreement, about 3 ms of processor together. The key is used without a branch or an
   address that depends on it.
+
+## HTTP/3
+
+```
+let o = {httpd_options("0.0.0.0", 443) with tls: [httpd_cert("fullchain.pem", "privkey.pem")], http3: 1}
+```
+
+The same routes over QUIC (RFC 9000, 9001, 9002, 9114 and 9204), on the UDP port of the same number: open it in the firewall too. A browser
+comes by HTTP/2 first, reads the header `Alt-Svc` that every answer then has, and uses HTTP/3 from there on. It helps on roads that lose
+packets and for phones that change of network; on a good road HTTP/2 over TCP costs less processor. With `tls` or `acme` only.
+
+- All the processes of the server share the port. A packet says in its first byte whose it is, and goes to that process wherever it was read.
+- A client whose address changes (a phone, a router that forgot it) goes on with the same connection once the new address is proven.
+- When 64 connections of a process have not proven their address, the next ones must do it before anything is kept of them (Retry). Until an
+  address is proven at most three times what came from it is sent to it. A packet of a connection that is gone is answered with its reset.
+- No early data (0-RTT), no server push, no dynamic table of QPACK (which a server may leave out), congestion control NewReno.
+- Checked by `httpd3_ok.src` with the QUIC of OpenSSL as client: requests, bodies of megabytes, 24 ways of being wrong each with its
+  code, a road that loses 4 % of the packets, repeats and turns them round, a change of address, four processes, the end of the server.
 
 ## Being watched
 

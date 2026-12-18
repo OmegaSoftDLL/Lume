@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `httpd`: HTTP/3, the option `http3: 1` (QUIC on the UDP port of the same number, `Alt-Svc` in every answer), with the same routes, limits and
+  middlewares. In Lume without a library: `quicwire` (packets and keys, RFC 9001), `quic` (the connection: streams, loss, congestion, change
+  of address, Retry), `h3wire` (frames and QPACK); `tlsd` gives the handshake of TLS without its records (`tlsd_quic`, `tlsd_qin`).
 - `acme`: the certificates of Let's Encrypt, or of another authority of ACME (RFC 8555), asked for, proven and renewed by the program itself;
   `httpd` has it as the option `acme` (tls-alpn-01, nothing on port 80), `http-01` and `dns-01` with a function, external account binding.
 - `crypto_modexp(b, e, m)`: powers modulo an odd number in the runtime, words of 64 bits, constant time. An RSA-2048 signature takes 6.3 ms
