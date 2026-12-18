@@ -27,6 +27,15 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-17, late night (read this first)
+
+- INSTALLED in C:\Lume: **0f8d87aa** (parity: 551 sources and 50 tools, 0 differ). The two homes wait for the owner's `!` run of
+  `_reinstall_homes2.sh`. In it, NOT yet run on a server (the Acer and the Mac were unreachable from ~23:10): mTLS (efbfa445: tlscert_ok,
+  httpd2_ok; the EKU check touches every TLS client: run tls, http_ok, grpc_ok, mysql_ok, kafka_ok), `password` (4/0 here), the SaaS
+  example `examples/apps/saas` (rules 3/3 proven; saas_ok without a database passes here; with PostgreSQL: `%TEMP%\e2\r9.sh` on the Acer),
+  `lume new saas` (checked from C:\Lume: project made, rules 5/0, main checks, saas_ok 2/0 without a server).
+- NEXT when the Acer answers: `bash "$TEMP/e2/w2a.sh" "$TEMP/e2/r9.sh"`, fix what it finds, then MySQL / Kafka clients and tw.ps1.
+
 ## State on 2026-12-17, night (read this first; what is below is older)
 
 - WHERE: branch `windows-native-toolchain` (local commits, never pushed). INSTALLED in C:\Lume: **16836a97** (parity 0 differ); the two
