@@ -27,7 +27,8 @@ fn one(l, n) =
 - The worker has a copy of what the program held when the lane was opened. Open lanes first, before windows, devices and connections, and
   keep them: opening costs a fork, sending a few microseconds.
 
-`examples/parallel/capture_encode.src` has a capture, two workers and the measure. On four processors (Linux): 20 pictures of 8 MB in 2.4 s one
-after the other and 1.1 s with the lane; two equal computations in 407 ms and 212 ms.
+`examples/parallel/capture_encode.src` has a capture, two workers and the measure. Measured on four processors: 20 pictures of 8 MB in 2.4 s one after the
+other and 1.1 s with the lane, on Linux and on Windows; two equal computations one after the other and at the same time in 1601 and 822 ms on Linux,
+1859 and 1007 ms on Windows. `lane_all` starts a process for each computation, 50 to 100 ms on Windows: for short work keep a lane open instead.
 
 `par` is for one picture cut into parts: the same function on n workers over shared buffers, and the program waits for all of them.

@@ -70,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Linux and macOS, `lume build app.src -o app.exe` writes the program compiled for Windows. It wrote a fixed window that had nothing of the program.
+  The build cache keeps the two forms of one source apart. `scripts/devloop_selftest.src`.
 - Ownership: the parameters of a resource type of one function made every function treat those names as resources, so a program that declared a
   `resource type` was refused for code of the library that has nothing to do with it ([O0013]); and a function that makes a resource from a
   parameter declared `int`, `bool`, `str` or `f64` was refused as one that returns what it borrowed ([O0002]).
