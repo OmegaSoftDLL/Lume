@@ -1,0 +1,230 @@
+## Versions of Lume side by side, and the channels that name one of them (docs/58-channels.md, the command `lume channel`).
+## A version is a folder of its own, `<store>/<id>`, that nothing writes to again: the daily installation changes, a version does not. A
+## channel is a file with the id of a version. `lume +stable build app.src` runs the tools of the version that `stable` names. Who started
+## with one version ends with it: moving the channel writes one small file and touches no tool.
+use hostio
+use fs_sha256_file
+use text
+
+const CHN_LIST: str = "VERSION.sha256"
+
+fn chn_exe(p) = if os_platform() == "windows" then p + ".exe" else p
+fn chn_in(xs, x) = match xs
+    Nil        => false
+    Cons(h, t) => h == x or chn_in(t, x)
+fn chn_cat(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => Cons(h, chn_cat(t, ys))
+
+## an id: letters, digits, `.`, `-`, `_`, starting with a letter or a digit, 40 at most (2026.51, 2026.51.1)
+fn chn_alnum(c) = c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122
+fn chn_id_go(s, i) = if i >= count(s) then true else let c = ord_at(s, i) in (chn_alnum(c) or c == 46 or c == 45 or c == 95) and chn_id_go(s, i + 1)
+fn chn_id_ok(s) = count(s) >= 1 and count(s) <= 40 and chn_alnum(ord_at(s, 0)) and chn_id_go(s, 1)
+
+## the store: LUME_VERSIONS, else `versions` beside the tools; a version finds the store that it is in
+fn chn_store(root) =
+    let e = os_getenv("LUME_VERSIONS") in
+    let up = hio_slash_before(root, count(root) - 1) in
+    if e != "" then hio_posix(e) else if fs_path_exists(root + "/" + CHN_LIST) == 1 and up > 0 then slice(root, 0, up) else root + "/versions"
+fn chn_line(path) = match hio_lines(fs_read_file(path), 0, count(fs_read_file(path)))
+    Nil        => ""
+    Cons(h, t) => if count(h) > 0 and ord_at(h, count(h) - 1) == 13 then slice(h, 0, count(h) - 1) else h
+fn chn_named(store, channel) = if chn_id_ok(channel) then chn_line(store + "/channels/" + channel) else ""
+fn chn_is_version(store, id) = chn_id_ok(id) and fs_path_exists(store + "/" + id + "/" + CHN_LIST) == 1
+## a name on the command line: a channel, else a version; "" when there is none
+fn chn_resolve(store, name) = let c = chn_named(store, name) in if c != "" and chn_is_version(store, c) then c else if chn_is_version(store, name) then name else ""
+
+## --- the files of a version ---
+## what an installation holds that is not part of a version: copies kept aside, caches, other versions, what a build left
+fn chn_top() = ["bin", "build", "compiler", "stdlib", "scripts", "bootstrap", "docs", "examples", "evolve", "lume", "lume.exe", "VERSION", "DELIVERY.txt"]
+fn chn_has(s, sub) = str_find(s, sub, 0) >= 0
+fn chn_ends(s, e) = count(s) >= count(e) and slice(s, count(s) - count(e), count(s)) == e
+fn chn_tool_file(n) = not chn_has(n, ".old-") and (chn_ends(n, ".exe") or not chn_has(n, "."))
+fn chn_keep(rel, n, dir) = if rel == "" then chn_in(chn_top(), n) else if rel == "build" then n == "bin" else if rel == "bin" or rel == "build/bin" then not dir and chn_tool_file(n) else n != "lume_modules"
+fn chn_walk(base, rel, names, acc) = match names
+    Nil        => acc
+    Cons(h, t) =>
+        let r = (if rel == "" then h else rel + "/" + h) in
+        let d = hio_is_dir(base + "/" + r) in
+        let a = (if not chn_keep(rel, h, d) then acc else if d then chn_walk(base, r, hio_sort(hio_entries(base + "/" + r)), acc) else Cons(r, acc)) in
+        chn_walk(base, rel, t, a)
+fn chn_files(base) = hio_rev(chn_walk(base, "", hio_sort(hio_entries(base)), Nil), Nil)
+
+## copies the files one by one and answers the list with the SHA-256 of each copy as it was read back, or why not
+fn chn_copy(from, dst, files, acc) = match files
+    Nil        => {err: "", list: acc}
+    Cons(h, t) =>
+        let to = dst + "/" + h in
+        let m = hio_mkdir_p(slice(to, 0, hio_slash_before(to, count(to) - 1))) in
+        let c = (if m == 1 then fs_copy(from + "/" + h, to) else 0) in
+        let a = fs_sha256_file(from + "/" + h) in
+        let b = (if c == 1 then fs_sha256_file(to) else "") in
+        if c != 1 then {err: "cannot write " + to, list: Nil} else if a != b then {err: "the copy of " + h + " is not the same as the file", list: Nil} else chn_copy(from, dst, t, Cons(b + "  " + h, acc))
+fn chn_text(lines) = str_join(hio_rev(lines, Nil), "\n") + "\n"
+
+## a virus scanner may hold a new file for a moment: the folder gets its name in up to 20 tries
+fn chn_rename(a, b, tries) = if fs_rename_noreplace(a, b) == 1 then 1 else if fs_path_exists(b) == 1 or tries <= 0 then 0 else let z = os_sleep_ms(500) in chn_rename(a, b, tries - 1)
+fn chn_missing(files, need) = match need
+    Nil        => ""
+    Cons(h, t) => if chn_in(files, h) then chn_missing(files, t) else h
+
+## --- what may break ---
+## docs/what-may-break.md holds a heading `## <id>` for every version; "nothing known" is written, not left out
+fn chn_section(lines, id, on, acc) = match lines
+    Nil        => hio_rev(acc, Nil)
+    Cons(h, t) =>
+        if on and hio_prefix(h, "## ") then hio_rev(acc, Nil)
+        else if on then chn_section(t, id, true, Cons(h, acc))
+        else chn_section(t, id, h == "## " + id or hio_prefix(h, "## " + id + " "), acc)
+fn chn_breaks(base, id) = let s = fs_read_file(base + "/docs/what-may-break.md") in str_join(chn_section(hio_lines(s, 0, count(s)), id, false, Nil), "\n")
+
+## --- the commands: {rc, out} ---
+fn chn_no(why) = {rc: 1, out: "lume channel: " + why + "\n"}
+fn chn_yes(s) = {rc: 0, out: s + "\n"}
+
+fn chn_add(store, id, from) =
+    let dst = store + "/" + id in
+    let tmp = store + "/.new-" + id + "-" + str(os_getpid()) in
+    if not chn_id_ok(id) then chn_no("a version is named like 2026.51 (letters, digits, `.`, `-`, `_`)")
+    else if id == "channels" or chn_named(store, id) != "" then chn_no(id + " is the name of a channel")
+    else if fs_path_exists(dst) == 1 then chn_no("the version " + id + " exists, and a version does not change: use another id, as " + id + ".1")
+    else if chn_breaks(from, id) == "" then chn_no(from + "/docs/what-may-break.md has no text under `## " + id + "`: write what may break, or that nothing is known to")
+    else
+        let files = chn_files(from) in
+        let miss = chn_missing(files, [chn_exe("bin/lume"), chn_exe("build/bin/lumec"), chn_exe("build/bin/lasm"), "DELIVERY.txt"]) in
+        if miss != "" then chn_no(from + " is no installation of Lume: " + miss + " is not there")
+        else if hio_mkdir_p(tmp) != 1 then chn_no("cannot write in " + store)
+        else
+            let c = chn_copy(from, tmp, files, Nil) in
+            let w = (if c.err == "" then fs_write_sync(tmp + "/" + CHN_LIST, chn_text(c.list)) else 0) in
+            if c.err != "" or w != 1 then (let z = hio_remove_tree(tmp) in chn_no(if c.err != "" then c.err else "cannot write in " + store))
+            else if chn_rename(tmp, dst, 20) != 1 then (let z = hio_remove_tree(tmp) in chn_no("cannot give the version its name in " + store))
+            else chn_yes("version " + id + " (" + chn_line(dst + "/DELIVERY.txt") + "), " + str(count(files)) + " files, in " + dst)
+
+## every file of the version against its list
+fn chn_bad(base, lines, acc) = match lines
+    Nil        => hio_rev(acc, Nil)
+    Cons(h, t) =>
+        let p = slice(h, 66, count(h)) in
+        let ok = count(h) > 66 and slice(h, 64, 66) == "  " and fs_sha256_file(base + "/" + p) == slice(h, 0, 64) in
+        chn_bad(base, t, if ok then acc else Cons(p, acc))
+fn chn_check(store, name) =
+    let id = chn_resolve(store, name) in
+    if id == "" then chn_no("no channel or version named " + name)
+    else
+        let s = fs_read_file(store + "/" + id + "/" + CHN_LIST) in
+        let lines = hio_lines(s, 0, count(s)) in
+        let bad = chn_bad(store + "/" + id, lines, Nil) in
+        if bad == Nil and lines != Nil then chn_yes("version " + id + ": " + str(count(lines)) + " files, all as delivered") else chn_no("version " + id + ", changed or missing: " + str_join(bad, ", "))
+
+## --- moving a channel ---
+## the report of a battery: lines `key: value` with version, system, passed, failed. `stable` takes a version only with two, of Linux and of
+## Windows, made with the same version, where something passed and nothing failed
+fn chn_field(lines, key) = match lines
+    Nil        => ""
+    Cons(h, t) => if hio_prefix(h, key + ": ") then (let v = slice(h, count(key) + 2, count(h)) in if count(v) > 0 and ord_at(v, count(v) - 1) == 13 then slice(v, 0, count(v) - 1) else v) else chn_field(t, key)
+fn chn_digits(s, i) = if i >= count(s) then i > 0 else ord_at(s, i) >= 48 and ord_at(s, i) <= 57 and chn_digits(s, i + 1)
+fn chn_report(path, system, git) =
+    if path == "" then "the report of the battery on " + system + " is missing (--" + system + "=FILE)"
+    else
+        let s = fs_read_file(path) in
+        let l = hio_lines(s, 0, count(s)) in
+        let p = chn_field(l, "passed") in
+        if s == "" then "cannot read " + path
+        else if chn_field(l, "system") != system then path + " is not of " + system
+        else if git == "" or chn_field(l, "version") != git then path + " is of version " + chn_field(l, "version") + ", not of " + git
+        else if chn_field(l, "failed") != "0" then path + " has failures: " + chn_field(l, "failed")
+        else if count(p) > 9 or not chn_digits(p, 0) or toint(p) < 1 then path + " does not say what passed"
+        else ""
+## the last move is the last line of channels/<name>.log: `seconds id reason`
+fn chn_last(lines, dflt) = match lines
+    Nil        => dflt
+    Cons(h, t) => chn_last(t, h)
+fn chn_moved(store, channel) = let s = fs_read_file(store + "/channels/" + channel + ".log") in let l = chn_last(hio_lines(s, 0, count(s)), "0") in let e = hio_sep_end(l, 0, " ") in if e <= 12 and chn_digits(slice(l, 0, e), 0) then toint(slice(l, 0, e)) else 0
+fn chn_point(store, channel, id, why, now) =
+    let d = store + "/channels" in
+    let t = d + "/." + channel + "-" + str(os_getpid()) in
+    let m = hio_mkdir_p(d) in
+    let was = chn_named(store, channel) in
+    let w = fs_write_sync(t, id + "\n") in
+    if m != 1 or w != 1 or fs_rename(t, d + "/" + channel) != 1 then chn_no("cannot write " + d + "/" + channel)
+    else let a = fs_append_sync(d + "/" + channel + ".log", str(now) + " " + id + " " + why + "\n") in chn_yes(channel + " is " + id + (if was == "" or was == id then "" else " (it was " + was + ", which stays: lume channel set " + channel + " " + was + " --back)"))
+
+## o: {linux, windows, urgent, back}
+fn chn_set(store, channel, id, o, now) =
+    let base = store + "/" + id in
+    let git = chn_line(base + "/DELIVERY.txt") in
+    let r1 = chn_report(o.linux, "linux", git) in
+    let r2 = chn_report(o.windows, "windows", git) in
+    let kept = fs_path_exists(store + "/channels/reports/" + id + "-linux.txt") == 1 and fs_path_exists(store + "/channels/reports/" + id + "-windows.txt") == 1 in
+    let days = (now - chn_moved(store, channel)) / 86400 in
+    if not chn_id_ok(channel) or channel == "reports" or chn_is_version(store, channel) then chn_no("a channel has a name like stable or daily")
+    else if not chn_is_version(store, id) then chn_no("there is no version " + id + " in " + store)
+    else if channel != "stable" then chn_point(store, channel, id, "set", now)
+    else if o.back then (if kept then chn_point(store, channel, id, "back", now) else chn_no("the version " + id + " was never stable"))
+    else if r1 != "" then chn_no(r1)
+    else if r2 != "" then chn_no(r2)
+    else if days < 6 and o.urgent == "" then chn_no("stable moves once a week and moved " + str(days) + " days ago; --urgent=REASON for a correction that cannot wait")
+    else
+        let d = store + "/channels/reports" in
+        let m = hio_mkdir_p(d) in
+        let a = fs_copy(o.linux, d + "/" + id + "-linux.txt") in
+        let b = fs_copy(o.windows, d + "/" + id + "-windows.txt") in
+        if a != 1 or b != 1 then chn_no("cannot keep the reports in " + d) else chn_point(store, channel, id, if o.urgent == "" then "weekly" else "urgent: " + o.urgent, now)
+
+fn chn_list_versions(store, names, acc) = match names
+    Nil        => hio_rev(acc, Nil)
+    Cons(h, t) => chn_list_versions(store, t, if chn_is_version(store, h) then Cons(h, acc) else acc)
+fn chn_versions(store) = chn_list_versions(store, hio_sort(hio_entries(store)), Nil)
+fn chn_list_channels(store, names, acc) = match names
+    Nil        => hio_rev(acc, Nil)
+    Cons(h, t) => chn_list_channels(store, t, if chn_id_ok(h) and h != "reports" and not chn_ends(h, ".log") and chn_named(store, h) != "" then Cons(h, acc) else acc)
+fn chn_channels(store) = chn_list_channels(store, hio_sort(hio_entries(store + "/channels")), Nil)
+fn chn_show_c(store, cs) = match cs
+    Nil        => ""
+    Cons(h, t) => h + " -> " + chn_named(store, h) + "\n" + chn_show_c(store, t)
+fn chn_show_v(store, vs) = match vs
+    Nil        => ""
+    Cons(h, t) => h + " (" + chn_line(store + "/" + h + "/DELIVERY.txt") + ")\n" + chn_show_v(store, t)
+fn chn_show(store) = let v = chn_versions(store) in if v == Nil then chn_yes("no versions in " + store) else {rc: 0, out: "channels:\n" + chn_show_c(store, chn_channels(store)) + "versions in " + store + ":\n" + chn_show_v(store, v)}
+
+fn chn_used(store, cs, id) = match cs
+    Nil        => ""
+    Cons(h, t) => if chn_named(store, h) == id then h else chn_used(store, t, id)
+## a version that a channel names stays. The folder loses its name first: one that is in use on Windows is refused whole, not taken by halves
+fn chn_remove(store, id) =
+    let u = chn_used(store, chn_channels(store), id) in
+    let tmp = store + "/.gone-" + id + "-" + str(os_getpid()) in
+    if not chn_is_version(store, id) then chn_no("there is no version " + id + " in " + store)
+    else if u != "" then chn_no("the channel " + u + " names " + id)
+    else if fs_rename_noreplace(store + "/" + id, tmp) != 1 then chn_no("the version " + id + " is in use")
+    else let z = hio_remove_tree(tmp) in chn_yes("version " + id + " removed")
+
+fn chn_tell_breaks(store, name) =
+    let id = chn_resolve(store, name) in
+    if id == "" then chn_no("no channel or version named " + name) else chn_yes("what may break in " + id + ":\n" + chn_breaks(store + "/" + id, id))
+
+fn chn_opt(args, name) = match args
+    Nil        => ""
+    Cons(h, t) => if hio_prefix(h, name + "=") then slice(h, count(name) + 1, count(h)) else chn_opt(t, name)
+fn chn_words(args) = match args
+    Nil        => Nil
+    Cons(h, t) => if hio_prefix(h, "--") then chn_words(t) else Cons(h, chn_words(t))
+fn chn_usage() = "usage: lume channel [list] | add <version> [--from=DIR] | set <channel> <version> [--linux=FILE --windows=FILE] [--urgent=REASON] [--back] | check <name> | breaks <name> | remove <version>"
+fn chn_do(root, args, now) =
+    let s = chn_store(root) in
+    let f = chn_opt(args, "--from") in
+    let o = {linux: chn_opt(args, "--linux"), windows: chn_opt(args, "--windows"), urgent: chn_opt(args, "--urgent"), back: chn_in(args, "--back")} in
+    match chn_words(args)
+        Nil           => chn_show(s)
+        Cons(c, rest) => match rest
+            Nil         => if c == "list" then chn_show(s) else chn_no(chn_usage())
+            Cons(a, r2) => match r2
+                Nil       => if c == "add" then chn_add(s, a, if f == "" then root else hio_trim_end(hio_posix(f))) else if c == "check" then chn_check(s, a) else if c == "breaks" then chn_tell_breaks(s, a) else if c == "remove" then chn_remove(s, a) else chn_no(chn_usage())
+                Cons(b, _) => if c == "set" then chn_set(s, a, b, o, now) else chn_no(chn_usage())
+
+## `lume +NAME ...`: the program of that version, or why not
+fn chn_program(root, name) =
+    let s = chn_store(root) in
+    let id = chn_resolve(s, name) in
+    if id == "" then {err: "lume: no channel or version named " + name + " in " + s + " (lume channel list)\n", path: ""} else {err: "", path: chn_exe(s + "/" + id + "/bin/lume")}

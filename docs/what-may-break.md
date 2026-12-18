@@ -1,0 +1,22 @@
+# What may break, version by version
+
+What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
+
+## 2026.51
+
+Since 1.2.0.
+
+- `http`: after a 301 or 302 answer to a POST the next request is a GET without the body, as in a browser. Who counted on the body going again
+  asks the new address by hand.
+- `lume build --target` refuses the `print` of a text on the targets that print integers only ([T0900]). It compiled, and printed 0.
+- A name that two visible modules define is refused also inside the hole of a text, `"{f(x)}"` ([W0003]); a name that `use m (a, b)` does not list
+  is refused there too ([R0208]). Write `module.name`, or add it to the list.
+- A `+` between a text and a number is refused ([T0604]) where the types show it, also without annotations: write `str(n)`.
+- The word of a pattern or of a parameter that starts with a capital letter is refused ([P0002], [R0206]): it always meant a constructor, and stopped
+  the program when it ran.
+- `buf_addr(f(x))`, where `f` makes the buffer, is refused ([R0207]): give the buffer a name first, or its memory may be taken back too early.
+- `fs_path_exists` answers 1 for a path that is there and cannot be opened. It answered 0.
+- `pty_spawn_as` on Windows refuses to start a shell for another user. It started it as the user who called.
+- `lume verify` runs the tests of a module once, in the file that covers it: the number of tests of a file is smaller than before.
+- `http` does not send `Authorization`, `Cookie` and the API keys on after a redirect to another scheme, host or port. Ask the new address with them
+  by hand when that is what you want.

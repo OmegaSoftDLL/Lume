@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the loop, changed with `with`, or a picture `{buffer, width, height}` that reaches the loop through a closure or a list. Over a
   1080p picture of 3 bytes a pixel: a pixel to grey 87 -> 5 ms, a mean of two pixels 345 -> 8 ms, a picture read as a record 68 -> 6.5 ms.
   `tests/runtime/small_records_ok.src` counts the collections: none.
+- `lume channel` and `lume +NAME <command>` (docs/58): versions of Lume side by side that are never written to again, and channels that name one.
+  `stable` moves at most once a week and only with the reports of two whole batteries of that version, Linux and Windows, without a failure,
+  and with a text of what may break (docs/what-may-break.md).
 - `lane` (`use std/lane`, docs/57): work on other processors while the program goes on. Places of shared memory change hands without a copy;
   a place is a `resource type`, so the compiler refuses to use it after it was sent. `lane_all` runs computations at the same time.
 - `httpd`: HTTP/3, the option `http3: 1` (QUIC on the UDP port of the same number, `Alt-Svc` in every answer), with the same routes, limits and
