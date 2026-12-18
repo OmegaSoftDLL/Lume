@@ -1304,9 +1304,66 @@ fn tl_usesl(xs, x) = match xs
 
 ## --- a write goes as late as it can: the arithmetic after it is done first, and a path that leaves is chosen before it ---
 fn tl_norm(e, w) = match e
-    LetIn(x, v, b) => let b2 = tl_norm(b, w) in if tl_iseff(v) == 1 then tl_sink(x, v, b2, w) else LetIn(x, v, b2)
-    If(c, t, e2)   => If(c, tl_norm(t, w), tl_norm(e2, w))
+    LetIn(x, v, b) => if tl_isoff(v) == 1 and rsr_svok(x, tl_offv(v), b) == 1 then tl_norm(rsr_sv(x, v, b), w) else let b2 = tl_norm(b, w) in if tl_iseff(v) == 1 then tl_sink(x, tl_normv(v, w), b2, w) else tl_once(x, tl_normv(v, w), b2, w, 1)
+    If(c, t, e2)   => If(tl_normv(c, w), tl_norm(t, w), tl_norm(e2, w))
+    _              => tl_normv(e, w)
+## the same for a value (an inlined function leaves its names inside an expression)
+fn tl_normv(e, w) = match e
+    LetIn(x, v, b) => if tl_isoff(v) == 1 and rsr_svok(x, tl_offv(v), b) == 1 then tl_normv(rsr_sv(x, v, b), w) else if tl_iseff(v) == 1 then LetIn(x, tl_normv(v, w), tl_normv(b, w)) else tl_once(x, tl_normv(v, w), tl_normv(b, w), w, 0)
+    Bin(op, l, r)  => Bin(op, tl_normv(l, w), tl_normv(r, w))
+    If(c, t, e2)   => If(tl_normv(c, w), tl_normv(t, w), tl_normv(e2, w))
+    Call(f, args)  => Call(f, tl_normvl(args, w))
     _              => e
+fn tl_normvl(xs, w) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(tl_normv(h, w), tl_normvl(t, w))
+## a name plus or minus a constant stands wherever it is used: an address takes the constant for nothing, and the places
+## around one name (`i`, `i + 3`) become one group with one test
+fn tl_offv(e) = match e
+    Bin(op, l, r) => tl_var(l)
+    _             => ""
+fn tl_isoff(e) = match e
+    Bin(op, l, r) => if (op == "+" or op == "-") and tl_var(l) != "" and tl_isnum(r) == 1 then tl_small(lnumval(r)) else 0
+    _             => 0
+## A value used once is worked out where it is used: held by a name it keeps a register until the end of the turn (the
+## fields of small records are such names, a dozen in a turn). It never goes past a write (a read would see the new byte,
+## and nothing may leave after one), nor into a side of a value that depends on a condition when it is more than a
+## read: that side would need a branch. Nothing in here stops the program, so the order of the values is free.
+fn tl_once(x, v, b, w, tail) = if tl_quiet(v) == 0 or tl_cnt(x, b) != 1 then LetIn(x, v, b) else let r = tl_fw(b, {x: x, v: v, fr: rxq_names(v, Nil), big: (if ifp_size(v) > 6 then 1 else 0), w: w}, tail) in if r.ok == 1 then r.e else LetIn(x, v, b)
+fn tl_cnt(x, e) = match e
+    Var(y)         => if y == x then 1 else 0
+    Num(k)         => 0
+    Bin(op, l, r)  => tl_cnt(x, l) + tl_cnt(x, r)
+    If(c, t, e2)   => tl_cnt(x, c) + tl_cnt(x, t) + tl_cnt(x, e2)
+    LetIn(y, v, b) => tl_cnt(x, v) + (if y == x then 0 else tl_cnt(x, b))
+    Call(f, args)  => tl_cntl(x, args)
+    _              => 2
+fn tl_cntl(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => tl_cnt(x, h) + tl_cntl(x, t)
+## arithmetic and reads
+fn tl_quiet(e) = match e
+    Num(k)         => 1
+    Var(x)         => 1
+    Bin(op, l, r)  => if tl_quiet(l) == 1 then tl_quiet(r) else 0
+    If(c, t, e2)   => if tl_quiet(c) == 1 and tl_quiet(t) == 1 then tl_quiet(e2) else 0
+    Call(f, args)  => if tl_isbit(f, len(args)) == 1 or tl_isget(f, len(args)) == 1 then (if tl_quiet(ifp_nth0(args)) == 1 then tl_quiet(ifp_nth1(args)) else 0) else if f == "buf_len" and len(args) == 1 then 1 else 0
+    _              => 0
+fn tl_fwno() = {ok: 0, e: Num(0)}
+fn tl_anyeff(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if tl_iseff(h) == 1 then 1 else tl_anyeff(t)
+## m = {x, v, fr: the names in v, big, w}; tail: 1 where a turn ends
+fn tl_fw(e, m, tail) = match e
+    Var(y)         => {ok: 1, e: m.v}
+    Bin(op, l, r)  => if tl_cnt(m.x, l) == 1 then (let a = tl_fw(l, m, 0) in {ok: a.ok, e: Bin(op, a.e, r)}) else let b = tl_fw(r, m, 0) in {ok: b.ok, e: Bin(op, l, b.e)}
+    If(c, t, e2)   => if tl_cnt(m.x, c) == 1 then (let a = tl_fw(c, m, 0) in {ok: a.ok, e: If(a.e, t, e2)}) else if tail == 0 and m.big == 1 then tl_fwno() else if tl_cnt(m.x, t) == 1 then (let b = tl_fw(t, m, tail) in {ok: b.ok, e: If(c, b.e, e2)}) else let d = tl_fw(e2, m, tail) in {ok: d.ok, e: If(c, t, d.e)}
+    LetIn(y, q, b) => if tl_cnt(m.x, q) == 1 then (let a = tl_fw(q, m, 0) in {ok: a.ok, e: LetIn(y, a.e, b)}) else if tl_iseff(q) == 1 or omem(y, m.fr) == 1 then tl_fwno() else let d = tl_fw(b, m, tail) in {ok: d.ok, e: LetIn(y, q, d.e)}
+    Call(f, args)  => if tl_anyeff(args) == 1 then tl_fwno() else let a = tl_fwl(args, m) in {ok: a.ok, e: Call(f, a.xs)}
+    _              => tl_fwno()
+fn tl_fwl(xs, m) = match xs
+    Nil        => {ok: 1, xs: Nil}
+    Cons(h, t) => if tl_cnt(m.x, h) == 1 then (let a = tl_fw(h, m, 0) in {ok: a.ok, xs: Cons(a.e, t)}) else let b = tl_fwl(t, m) in {ok: b.ok, xs: Cons(h, b.xs)}
 fn tl_sink(z, v, b, w) = match b
     LetIn(x, q, b3) => if tl_pure(q) == 1 and tl_uses(q, z) == 0 then LetIn(x, q, tl_sink(z, v, b3, w)) else LetIn(z, v, b)
     If(c, t, e2)    => if tl_pure(c) == 1 and tl_uses(c, z) == 0 and ifp_tself(t, w.nm, w.n) + ifp_tself(e2, w.nm, w.n) == 1 then If(c, tl_sink(z, v, t, w), tl_sink(z, v, e2, w)) else LetIn(z, v, b)
@@ -1357,12 +1414,14 @@ fn tl_fbase(fx, k) = match fx
     Nil        => {r: 0 - 1, lo: 0, hi: 0}
     Cons(h, t) => if h.k == k then h else tl_fbase(t, k)
 ## the test of base + mn .. base + mx against a buffer; v is the base (o 2: there is none, only the constant)
-fn tl_chk(v, b, mn, mx, c) = let nc = "    cmpq " + b.sl + ", %rax\n    jnc " + tl_bail(c) + "\n" in if v.o == 2 then (if v.lo + mn < 0 then "    jmp " + tl_bail(c) + "\n" else "    movq $" + str(v.lo + mx) + ", %rax\n" + nc) else (if mn == mx or v.lo + mn >= 0 then "" else "    leaq " + str(mn) + "(" + tl_r(v.r) + "), %rax\n    testq %rax, %rax\n    js " + tl_bail(c) + "\n") + "    leaq " + str(mx) + "(" + tl_r(v.r) + "), %rax\n" + nc
+fn tl_chk(v, b, mn, mx, c) = let nc = "    cmpq " + b.sl + ", %rax\n    jnc " + tl_bail(c) + "\n" in if v.o == 2 then (if v.lo + mn < 0 then "    jmp " + tl_bail(c) + "\n" else "    movq $" + str(v.lo + mx) + ", %rax\n" + nc) else (if mn == mx or v.lo + mn >= 0 then "" else "    " + (if mn == 0 then "testq " + tl_r(v.r) + ", " + tl_r(v.r) else "leaq " + str(mn) + "(" + tl_r(v.r) + "), %rax\n    testq %rax, %rax") + "\n    js " + tl_bail(c) + "\n") + (if mx == 0 then "    cmpq " + b.sl + ", " + tl_r(v.r) + "\n    jnc " + tl_bail(c) + "\n" else "    leaq " + str(mx) + "(" + tl_r(v.r) + "), %rax\n" + nc)
 ## the groups of a stretch of code, tested where it begins: {a, c, d, n}
 fn tl_region(e, c, d, n) = tl_groups(tl_acc(e, c, Nil), c, d, n, "")
 fn tl_groups(gs, c, d, n, a) = match gs
     Nil        => {a: a, c: c, d: d, n: n}
-    Cons(g, t) => if tl_fact(c.fx, g.b, g.k, g.mn, g.mx) == 1 then tl_groups(t, c, d, n, a) else let p = tl_fbase(c.fx, g.k) in let v = (if p.r >= 0 then tl_v("", p.r, 0, p, n) else tl_base(g.be, c, d, n)) in tl_groups(t, tl_ctx(c, c.env, Cons({b: g.b, k: g.k, mn: g.mn, mx: g.mx, r: (if v.o == 2 then 0 - 1 else v.r), lo: v.lo, hi: v.hi}, c.fx), c.st), tl_at(v, d), v.n, a + v.a + tl_chk(v, tl_bfind(c.bf, g.b), g.mn, g.mx, c))
+    Cons(g, t) => if tl_fact(c.fx, g.b, g.k, g.mn, g.mx) == 1 then tl_groups(t, c, d, n, a) else let p = tl_fbase(c.fx, g.k) in let v = (if p.r >= 0 then tl_v("", p.r, 0, p, n) else tl_base(g.be, c, d, n)) in let lo = (if v.o == 2 then v.lo else tl_hi2(v.lo, 0 - g.mn)) in let hi = (if v.o == 2 then v.hi else tl_lo2(v.hi, 1099511627775 - g.mx)) in tl_groups(t, tl_ctx(c, tl_envg(tl_var(g.be), v, lo, hi, c.env), Cons({b: g.b, k: g.k, mn: g.mn, mx: g.mx, r: (if v.o == 2 then 0 - 1 else v.r), lo: lo, hi: hi}, c.fx), c.st), tl_at(v, d), v.n, a + v.a + tl_chk(v, tl_bfind(c.bf, g.b), g.mn, g.mx, c))
+## what the test says of a name: base + mn is not negative and base + mx is below the length (2^40 at most)
+fn tl_envg(x, v, lo, hi, env) = if x == "" or v.o == 2 or lo > hi then env else Cons({n: x, r: v.r, lo: lo, hi: hi}, env)
 fn tl_base(be, c, d, n) = let v = tl_e(be, c, d, n) in if v.o == 2 and tl_isnum(be) == 0 then tl_mat(v, d) else v
 
 ## --- values ---
@@ -1959,8 +2018,7 @@ fn runtime_krn_tail() = rt_krn_head() + rt_idiv() + rt_rec_update() + rt_boxes()
 ## (prefix rxq_: functions named lfl_* were miscompiled by the seed code generator, data_asm_cc.lume, a name clash)
 ## A small non-recursive function (tiny, or returning a record literal; Num / Str / Var / Bin / If / LetIn / Call /
 ## Field / Rec only) is inlined where it is called: its parameters become fresh lets holding the arguments (call-by-value, evaluated in
-## order; at most one argument that is not a variable, a number, a string or a field of a variable, so no effect
-## changes order) and its own lets are renamed fresh. Then a record that only has its fields read is replaced by one
+## order) and its own lets are renamed fresh. Then a record that only has its fields read is replaced by one
 ## local per field: `let r = {a: x, b: y} in r.a + r.b`, `({a: x}).a`, a record returned by an inlined helper and read
 ## by an inlined consumer. Nothing is inlined into or out of @secret functions or kernels, into a function whose
 ## locals share a name with what the callee calls, or across a node the pass does not know (match, closures...):
@@ -2030,15 +2088,6 @@ fn rxq_binders_items(xs, acc) = match xs
 fn rxq_any_in(xs, ys) = match xs
     Nil        => 0
     Cons(h, t) => if omem(h, ys) == 1 then 1 else rxq_any_in(t, ys)
-fn rxq_simple(e) = match e
-    Num(n)      => 1
-    Str(s)      => 1
-    Var(x)      => 1
-    Field(o, k) => rxq_simple(o)
-    _           => 0
-fn rxq_complex_args(xs) = match xs
-    Nil        => 0
-    Cons(h, t) => (if rxq_simple(h) == 1 then 0 else 1) + rxq_complex_args(t)
 fn rxq_len(xs) = match xs
     Nil        => 0
     Cons(h, t) => 1 + rxq_len(t)
@@ -2064,8 +2113,66 @@ fn rxq_table(prog, cts) = match prog
     Nil        => Nil
     Cons(h, t) => rxq_table1(h, cts, rxq_table(t, cts))
 fn rxq_table1(s0, cts, rest) = match s0
-    Fn(nm, ps, body) => if (not rxq_secret(nm, cts)) and rxq_ok(body) == 1 and ((rxq_size(body) <= 12 and rxq_builtins_only(rxq_calls(body, Nil)) == 1) or (rxq_returns_rec(body) == 1 and rxq_size(body) <= 200)) and omem(nm, rxq_names(body, Nil)) == 0 and rxq_any_in(rxq_calls(body, Nil), rxq_binders(body, ps)) == 0 then Cons({nm: nm, ps: ps, body: body, ext: rxq_minus(rxq_names(body, Nil), rxq_binders(body, ps))}, rest) else rest
+    Fn(nm, ps, body) => if (not rxq_secret(nm, cts)) and rxq_ok(body) == 1 and ((rxq_size(body) <= 12 and rxq_builtins_only(rxq_calls(body, Nil)) == 1) or (rxq_returns_rec(body) == 1 and rxq_size(body) <= 200)) and omem(nm, rxq_names(body, Nil)) == 0 and rxq_any_in(rxq_calls(body, Nil), rxq_binders(body, ps)) == 0 then Cons({nm: nm, ps: ps, body: body, ext: rxq_minus(rxq_names(body, Nil), rxq_binders(body, ps)), bm: 0}, rest) else rest
     _                => rest
+## BYTE ARITHMETIC IN A LOOP. A function that only computes (numbers, buffers, records of them; calls of byte builtins and of
+## the candidates above; 60 nodes at most) is also inlined, but only into a function that calls itself and works on
+## a buffer: a call in such a loop keeps its numbers out of the registers (tl_ below). bm: 1 such a function that
+## reads or writes a buffer itself, 2 one that only computes; lp of the caller: 0 does not call itself, 1 does, 2 does
+## and names a byte builtin. At most about 400 fresh names in one function.
+fn rxq_isbuf(nm) = nm == "buf_get" or nm == "buf_set" or nm == "buf_get_u64le" or nm == "buf_set_u64le" or nm == "buf_len"
+fn rxq_isbyte(nm) = rxq_isbuf(nm) or nm == "bit_and" or nm == "bit_or" or nm == "bit_xor" or nm == "bit_shl" or nm == "bit_shr"
+fn rxq_anybuf(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if rxq_isbuf(h) then 1 else rxq_anybuf(t)
+fn rxq_bytecalls(xs, tbl) = match xs
+    Nil        => 1
+    Cons(h, t) => if rxq_isbyte(h) or sm_has(tbl, h) == 1 then rxq_bytecalls(t, tbl) else 0
+fn rxq_nostr(e) = match e
+    Str(s)          => 0
+    Bin(op, l, r)   => if rxq_nostr(l) == 1 then rxq_nostr(r) else 0
+    If(c, t, e2)    => if rxq_nostr(c) == 1 and rxq_nostr(t) == 1 then rxq_nostr(e2) else 0
+    LetIn(nm, v, b) => if rxq_nostr(v) == 1 then rxq_nostr(b) else 0
+    _               => 1
+fn rxq_table_bm(prog, cts, tbl, acc) = match prog
+    Nil        => acc
+    Cons(h, t) => rxq_table_bm(t, cts, tbl, rxq_table_bm1(h, cts, tbl, acc))
+fn rxq_table_bm1(s0, cts, tbl, acc) = match s0
+    Fn(nm, ps, body) => if (not rxq_secret(nm, cts)) and sm_has(tbl, nm) == 0 and rxq_ok(body) == 1 and rxq_size(body) <= 60 and rxq_nostr(body) == 1 and omem(nm, rxq_names(body, Nil)) == 0 and rxq_any_in(rxq_calls(body, Nil), rxq_binders(body, ps)) == 0 and rxq_bytecalls(rxq_calls(body, Nil), tbl) == 1 then Cons({nm: nm, ps: ps, body: body, ext: rxq_minus(rxq_names(body, Nil), rxq_binders(body, ps)), bm: (if rxq_anybuf(rxq_calls(body, Nil)) == 1 then 1 else 2)}, acc) else acc
+    _                => acc
+fn rxq_lp(nm, body) = if rsr_hascall(body, nm) == 0 then 0 else if rxq_anybuf(rxq_calls(body, Nil)) == 1 then 2 else 1
+fn rxq_bmno(f, cx, k) = if f.bm == 0 then 0 else if cx.lp == 0 or cx.lp < f.bm or k - 1000000 > 400 then 1 else 0
+## what the walk needs to know of one function
+fn rxq_cxf(nm, ps, body, tbl) = {tbl: tbl, binders: rxq_binders(body, ps), depth: 0, lp: rxq_lp(nm, body)}
+fn rxq_cxe(v, tbl) = {tbl: tbl, binders: rxq_binders(v, Nil), depth: 0, lp: 0}
+## a record of a declared type is laid out as any other record: from here on one node for both
+fn rxq_unt(e) = match e
+    RecT(tn, items) => Rec(rxq_unt_items(items))
+    Rec(items)      => Rec(rxq_unt_items(items))
+    Bin(op, l, r)   => Bin(op, rxq_unt(l), rxq_unt(r))
+    If(c, t, e2)    => If(rxq_unt(c), rxq_unt(t), rxq_unt(e2))
+    LetIn(nm, v, b) => LetIn(nm, rxq_unt(v), rxq_unt(b))
+    Call(nm, args)  => Call(nm, rxq_unt_args(args))
+    Field(o, k)     => Field(rxq_unt(o), k)
+    Match(sc, arms) => Match(rxq_unt(sc), rxq_unt_arms(arms))
+    _               => e
+fn rxq_unt_args(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(rxq_unt(h), rxq_unt_args(t))
+fn rxq_unt_items(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({key: h.key, val: rxq_unt(h.val)}, rxq_unt_items(t))
+fn rxq_unt_arms(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({pat: h.pat, body: rxq_unt(h.body)}, rxq_unt_arms(t))
+fn rxq_unt_prog(prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => Cons(rxq_unt_s(h), rxq_unt_prog(t))
+fn rxq_unt_s(s0) = match s0
+    Fn(nm, ps, body) => Fn(nm, ps, rxq_unt(body))
+    Print(v)         => Print(rxq_unt(v))
+    ExprS(v)         => ExprS(rxq_unt(v))
+    _                => s0
 ## the names a body calls (a call of a parameter or a let is a closure call: such a body is not inlined)
 fn rxq_calls(e, acc) = match e
     Bin(op, l, r)   => rxq_calls(l, rxq_calls(r, acc))
@@ -2137,7 +2244,7 @@ fn rxq_in(e, cx, k) = match e
 ## inside an arm the names its pattern binds are the caller's too (a callee naming one of them stays a call)
 fn rxq_in_arms(xs, cx, k) = match xs
     Nil        => {xs: Nil, k: k, nl: Nil}
-    Cons(h, t) => let a = rxq_in(h.body, {tbl: cx.tbl, binders: rsr_pbs(h.pat, cx.binders), depth: cx.depth}, k) in let b = rxq_in_arms(t, cx, a.k) in {xs: Cons({pat: h.pat, body: a.e}, b.xs), k: b.k, nl: rxq_nl2(a.nl, b.nl)}
+    Cons(h, t) => let a = rxq_in(h.body, {tbl: cx.tbl, binders: rsr_pbs(h.pat, cx.binders), depth: cx.depth, lp: cx.lp}, k) in let b = rxq_in_arms(t, cx, a.k) in {xs: Cons({pat: h.pat, body: a.e}, b.xs), k: b.k, nl: rxq_nl2(a.nl, b.nl)}
 fn rxq_in_args(xs, cx, k) = match xs
     Nil        => {xs: Nil, k: k, nl: Nil}
     Cons(h, t) => let a = rxq_in(h, cx, k) in let b = rxq_in_args(t, cx, a.k) in {xs: Cons(a.e, b.xs), k: b.k, nl: rxq_nl2(a.nl, b.nl)}
@@ -2147,8 +2254,8 @@ fn rxq_in_items(xs, cx, k) = match xs
 ## ar: the arguments already walked ({xs, k, nl})
 fn rxq_call(nm, ar, found, cx) = match found
     Nil        => {e: Call(nm, ar.xs), k: ar.k, nl: ar.nl}
-    Cons(f, t) => if cx.depth >= 2 or ar.k - 1000000 > 4000 or omem(nm, cx.binders) == 1 or rxq_len(f.ps) != rxq_len(ar.xs) or rxq_complex_args(ar.xs) > 1 or rxq_any_in(f.ext, cx.binders) == 1 then {e: Call(nm, ar.xs), k: ar.k, nl: ar.nl} else let x = rxq_expand(f, ar.xs, cx, ar.k) in {e: x.e, k: x.k, nl: rxq_nl2(ar.nl, x.nl)}
-fn rxq_expand(f, args, cx, k) = let pm = rxq_pmap(f.ps, k) in let rb = rxq_ren(f.body, pm.m, pm.k) in let inner = rxq_in(rb.e, {tbl: cx.tbl, binders: cx.binders, depth: cx.depth + 1}, rb.k) in {e: rxq_wrap(pm.m, args, inner.e), k: inner.k, nl: Cons(f.nm, inner.nl)}
+    Cons(f, t) => if cx.depth >= 2 or ar.k - 1000000 > 4000 or omem(nm, cx.binders) == 1 or rxq_len(f.ps) != rxq_len(ar.xs) or rxq_any_in(f.ext, cx.binders) == 1 or rxq_bmno(f, cx, ar.k) == 1 then {e: Call(nm, ar.xs), k: ar.k, nl: ar.nl} else let x = rxq_expand(f, ar.xs, cx, ar.k) in {e: x.e, k: x.k, nl: rxq_nl2(ar.nl, x.nl)}
+fn rxq_expand(f, args, cx, k) = let pm = rxq_pmap(f.ps, k) in let rb = rxq_ren(f.body, pm.m, pm.k) in let inner = rxq_in(rb.e, {tbl: cx.tbl, binders: cx.binders, depth: cx.depth + 1, lp: cx.lp}, rb.k) in {e: rxq_wrap(pm.m, args, inner.e), k: inner.k, nl: Cons(f.nm, inner.nl)}
 ## scalar replacement after inlining
 fn rxq_is_fresh(x) = count(x) > 3 and slice(x, 0, 3) == "_fl"
 fn rxq_has_key(items, k) = match items
@@ -2205,7 +2312,7 @@ fn rxq_simp(e, k) = match e
     Field(o, f)     => let a = rxq_simp(o, k) in rxq_field(a.e, f, a.k)
     Bin(op, l, r)   => let a = rxq_simp(l, k) in let b = rxq_simp(r, a.k) in {e: Bin(op, a.e, b.e), k: b.k}
     If(c, t, e2)    => let a = rxq_simp(c, k) in let b = rxq_simp(t, a.k) in let d = rxq_simp(e2, b.k) in {e: If(a.e, b.e, d.e), k: d.k}
-    Call(nm, args)  => let a = rxq_simp_args(args, k) in rxq_lidx(nm, a.xs, a.k)
+    Call(nm, args)  => let a = rxq_simp_args(args, k) in rxq_upd(nm, a.xs, a.k)
     Rec(items)      => let a = rxq_simp_items(items, k) in {e: Rec(a.xs), k: a.k}
     Match(sc, arms) => let a = rxq_simp(sc, k) in let b = rxq_simp_arms(arms, a.k) in {e: Match(a.e, b.xs), k: b.k}
     _               => {e: e, k: k}
@@ -2220,13 +2327,51 @@ fn rxq_simp_items(xs, k) = match xs
     Cons(h, t) => let a = rxq_simp(h.val, k) in let b = rxq_simp_items(t, a.k) in {xs: Cons({key: h.key, val: a.e}, b.xs), k: b.k}
 ## let x = (let y = v in b) in body -> let y = v in let x = b in body (y fresh, so nothing is captured)
 fn rxq_let(nm, v, body, k) = match v
-    LetIn(y, v2, b2) => if rxq_is_fresh(y) then rxq_let(y, v2, LetIn(nm, b2, body), k) else rxq_let2(nm, v, body, k)
+    LetIn(y, v2, b2) => if rxq_is_fresh(y) then (let r = rxq_let(nm, b2, body, k) in rxq_let2(y, v2, r.e, r.k)) else rxq_let2(nm, v, body, k)
     _                => rxq_let2(nm, v, body, k)
 fn rxq_let2(nm, v, body, k) = match v
-    Rec(items) => if rxq_fields_only(nm, items, body) == 1 then (let fm = rxq_fmap(items, k) in rxq_simp(rxq_fwrap(fm.m, items, rxq_sub(nm, fm.m, body)), fm.k)) else {e: LetIn(nm, v, body), k: k}
+    Rec(items) => if rxq_fields_only(nm, items, body) == 1 then (let fm = rxq_fmap(items, k) in rxq_simp(rxq_fwrap(fm.m, items, rxq_sub(nm, fm.m, body)), fm.k)) else if rxq_wok(nm, items, body) == 1 then rxq_whole(nm, items, rxq_fmap(items, k), body) else {e: LetIn(nm, v, body), k: k}
     Call(f, xs) => if f == "_tylist_" and len(xs) >= 1 and rxq_idx_only(nm, len(xs), body) == 1 then (let items = rxq_litems(xs, 0) in let fm = rxq_fmap(items, k) in rxq_simp(rxq_fwrap(fm.m, items, rxq_lsub(nm, fm.m, body)), fm.k)) else {e: LetIn(nm, v, body), k: k}
     If(c, a, b) => if rxq_size(body) <= 40 and rxq_brok(nm, a, body) == 1 and rxq_brok(nm, b, body) == 1 then rxq_letif(nm, c, a, b, body, k) else {e: LetIn(nm, v, body), k: k}
     _          => {e: LetIn(nm, v, body), k: k}
+## A record that is also used whole, once at most on any way through the body (given to a function, answered by a branch,
+## the base of a `with`): its fields go to locals all the same and the literal is written again where the whole is
+## used. No way through makes more records than before, and one that only reads fields makes none. A literal of constants
+## stays: it is static data already.
+fn rxq_wok(nm, items, body) = if lconst_elems(lvalsof(items)) == 1 or len(items) > 8 or rsr_uniq(rsr_keys(items)) == 0 then 0 else if rxq_wuse(nm, items, body) <= 1 then 1 else 0
+fn rxq_wmax(a, b) = if a > b then a else b
+fn rxq_wuse(x, items, e) = match e
+    Var(y)          => if y == x then 1 else 0
+    Num(n)          => 0
+    Str(s)          => 0
+    Field(o, k)     => if rxq_isvar(o, x) == 1 then (if rxq_has_key(items, k) == 1 then 0 else 100) else rxq_wuse(x, items, o)
+    Bin(op, l, r)   => rxq_wuse(x, items, l) + rxq_wuse(x, items, r)
+    If(c, t, e2)    => rxq_wuse(x, items, c) + rxq_wmax(rxq_wuse(x, items, t), rxq_wuse(x, items, e2))
+    LetIn(nm, v, b) => rxq_wuse(x, items, v) + (if nm == x then 0 else rxq_wuse(x, items, b))
+    Call(nm, args)  => if nm == x then 100 else if nm == "__perceus_reuse_1" or nm == "__perceus_reuse_2" then (if omentions_var(x, e) == 1 then 100 else 0) else rxq_wuse_args(x, items, args)
+    Rec(its)        => rxq_wuse_args(x, items, lvalsof(its))
+    _               => if omentions_var(x, e) == 1 then 100 else 0
+fn rxq_wuse_args(x, items, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => rxq_wuse(x, items, h) + rxq_wuse_args(x, items, t)
+fn rxq_watom(v, nm) = match v
+    Num(n) => v
+    Str(s) => v
+    _      => Var(nm)
+fn rxq_witems(m, items) = match items
+    Nil        => Nil
+    Cons(h, t) => Cons({key: h.key, val: rxq_watom(h.val, rxq_lookup(h.key, m))}, rxq_witems(m, t))
+fn rxq_whole(nm, items, fm, body) = rxq_simp(rxq_fwrap(fm.m, items, rsr_sv(nm, Rec(rxq_witems(fm.m, items)), rxq_sub(nm, fm.m, body))), fm.k)
+## `{r with k: v}` of a literal of atoms: the new values in order, then the literal with them in their places
+fn rxq_allin(us, items) = match us
+    Nil        => 1
+    Cons(h, t) => if rxq_has_key(items, h.key) == 1 then rxq_allin(t, items) else 0
+fn rxq_merge(items, um) = match items
+    Nil        => Nil
+    Cons(h, t) => Cons({key: h.key, val: rxq_merge1(h, rxq_lookup(h.key, um))}, rxq_merge(t, um))
+fn rxq_merge1(h, to) = if to == h.key then h.val else Var(to)
+fn rxq_upd(nm, xs, k) = if nm == "__lume_rec_update" and len(xs) == 2 then rxq_upd1(xs, rsr_recitems(rsr_hd(xs)), rsr_recitems(ifp_nth(xs, 1)), k) else rxq_lidx(nm, xs, k)
+fn rxq_upd1(xs, items, us, k) = if isnil(items) == 1 or isnil(us) == 1 or rsr_atoms(lvalsof(items)) == 0 or rsr_uniq(rsr_keys(us)) == 0 or rxq_allin(us, items) == 0 then {e: Call("__lume_rec_update", xs), k: k} else let um = rxq_fmap(us, k) in {e: rxq_fwrap(um.m, us, Rec(rxq_merge(items, um.m))), k: um.k}
 ## a list literal used as a tuple: `let t = [a, b] in t[0] + t[1]` keeps one local per element, as a record
 ## (2026-11-21). The elements are the items {key: "0", val: a}, {key: "1", val: b}, ... of the record code above.
 fn rxq_litems(xs, i) = match xs
@@ -2290,7 +2435,9 @@ fn rxq_field(o, f, k) = match o
 
 ## the whole program (kernels untouched)
 ## LUME_FL=off turns the pass off; LUME_FL_LIMIT=N keeps only the first N candidates (for bisecting a miscompile)
-fn rxq_prog(prog, cts) = if os_getenv("LUME_FL") == "off" or ldbg_on() then prog else rxq_prog2(prog, rxq_take(rxq_table(prog, cts), rxq_limit()), cts)
+fn rxq_prog(prog, cts) = if os_getenv("LUME_FL") == "off" or ldbg_on() then prog else rxq_prog1(rxq_unt_prog(prog), cts)
+fn rxq_prog1(prog, cts) = rxq_prog2(prog, rxq_cands(prog, cts), cts)
+fn rxq_cands(prog, cts) = let t1 = rxq_table(prog, cts) in rxq_take(rxq_table_bm(prog, cts, sm_by_nm(t1), t1), rxq_limit())
 fn rxq_limit() = let v = os_getenv("LUME_FL_LIMIT") in if v == "" then 1000000 else toint(v)
 fn rxq_take(xs, n) = if n <= 0 then Nil else match xs
     Nil        => Nil
@@ -2302,16 +2449,17 @@ fn rxq_stmts(prog, tbl, cts) = match prog
     Nil        => Nil
     Cons(h, t) => Cons(rxq_stmt(h, tbl, cts), rxq_stmts(t, tbl, cts))
 fn rxq_stmt(s0, tbl, cts) = match s0
-    Fn(nm, ps, body) => if rxq_secret(nm, cts) or cdt_is(nm) then s0 else Fn(nm, ps, rxq_body(body, tbl, rxq_binders(body, ps), 0 - 1))
-    Print(v)         => Print(rxq_body(v, tbl, rxq_binders(v, Nil), 0 - 1))
-    ExprS(v)         => ExprS(rxq_body(v, tbl, rxq_binders(v, Nil), 0 - 1))
+    Fn(nm, ps, body) => if rxq_secret(nm, cts) or cdt_is(nm) then s0 else Fn(nm, ps, rxq_body(body, rxq_cxf(nm, ps, body, tbl)))
+    Print(v)         => Print(rxq_body(v, rxq_cxe(v, tbl)))
+    ExprS(v)         => ExprS(rxq_body(v, rxq_cxe(v, tbl)))
     _                => s0
 ## the functions inlined into each function of the program: {n: the function, xs: the names, each once, in the order
 ## met}. Only for the stack-trace table (LUME_SRC_MAP), from the same walk the pass itself makes
 fn rxq_uniq(xs, acc) = match xs
     Nil        => rev(acc)
     Cons(h, t) => if omem(h, acc) == 1 then rxq_uniq(t, acc) else rxq_uniq(t, Cons(h, acc))
-fn rxq_notes(prog, cts) = if os_getenv("LUME_SRC_MAP") == "" or os_getenv("LUME_FL") == "off" or ldbg_on() then Nil else rxq_notes2(prog, rxq_take(rxq_table(prog, cts), rxq_limit()), cts)
+fn rxq_notes(prog, cts) = if os_getenv("LUME_SRC_MAP") == "" or os_getenv("LUME_FL") == "off" or ldbg_on() then Nil else rxq_notes1(rxq_unt_prog(prog), cts)
+fn rxq_notes1(prog, cts) = rxq_notes2(prog, rxq_cands(prog, cts), cts)
 fn rxq_notes2(prog, tbl, cts) = match tbl
     Nil        => Nil
     Cons(h, t) => let m = sm_by_nm(tbl) in rxq_tnotes(prog, m, 0, rxq_notes3(prog, m, cts))
@@ -2323,14 +2471,16 @@ fn rxq_tnote1(s0, t, tbl, k, acc) = match s0
     Print(v) => rxq_tnotes(t, tbl, k + 1, rxq_tnote2(v, tbl, k, acc))
     ExprS(v) => rxq_tnotes(t, tbl, k + 1, rxq_tnote2(v, tbl, k, acc))
     _        => rxq_tnotes(t, tbl, k, acc)
-fn rxq_tnote2(v, tbl, k, acc) = let a = rxq_in(v, {tbl: tbl, binders: rxq_binders(v, Nil), depth: 0}, 1000000) in if isnil(a.nl) == 1 then acc else Cons({n: "#_" + str(k), xs: rxq_uniq(a.nl, Nil)}, acc)
+fn rxq_tnote2(v, tbl, k, acc) = let a = rxq_in(v, rxq_cxe(v, tbl), 1000000) in if isnil(a.nl) == 1 then acc else Cons({n: "#_" + str(k), xs: rxq_uniq(a.nl, Nil)}, acc)
 fn rxq_notes3(prog, tbl, cts) = match prog
     Nil        => Nil
     Cons(h, t) => rxq_note1(h, tbl, cts, rxq_notes3(t, tbl, cts))
 fn rxq_note1(s0, tbl, cts, rest) = match s0
-    Fn(nm, ps, body) => if rxq_secret(nm, cts) then rest else let a = rxq_in(body, {tbl: tbl, binders: rxq_binders(body, ps), depth: 0}, 1000000) in if isnil(a.nl) == 1 then rest else Cons({n: nm, xs: rxq_uniq(a.nl, Nil)}, rest)
+    Fn(nm, ps, body) => if rxq_secret(nm, cts) then rest else let a = rxq_in(body, rxq_cxf(nm, ps, body, tbl), 1000000) in if isnil(a.nl) == 1 then rest else Cons({n: nm, xs: rxq_uniq(a.nl, Nil)}, rest)
     _                => rest
-fn rxq_body(e, tbl, binders, unused) = let a = rxq_in(e, {tbl: tbl, binders: binders, depth: 0}, 1000000) in let s1 = rxq_simp(a.e, a.k) in (rxq_simp(s1.e, s1.k)).e
+## (rsr_cp: a name the inliner gave to a variable or a number is that variable or number: two readers of one record each got
+## a name of their own for it, and a loop that names its buffer twice stayed out of the registers)
+fn rxq_body(e, cx) = let a = rxq_in(e, cx, 1000000) in let s1 = rxq_simp(a.e, a.k) in let s2 = rxq_simp(rsr_cp(s1.e), s1.k) in rsr_cp(s2.e)
 ## --- record and tuple parameters split into scalars (2026-11-21) ----------------------------------------------------
 ## A parameter that only has its fields read (r.k) or its constant elements read (t[0]: a list used as a tuple) does
 ## not need its value built. After record flattening (rxq_ above) a function f gets a clone __rsr_f whose parameters
@@ -2344,7 +2494,7 @@ fn rxq_body(e, tbl, binders, unused) = let a = rxq_in(e, {tbl: tbl, binders: bin
 ##     itself, never in one that does not, so the clone allocates no more than f did.
 ## In the clone p.k is a parameter, a call of f by itself is the clone's own call with the literal's values as its
 ## arguments (arguments are evaluated left to right, so effects keep their order), and p passed unchanged passes its
-## fields. A call of f anywhere else whose split arguments are literals of their shapes calls the clone the same way.
+## fields; computed arguments before a literal that has lets in front of it go to lets too, in order. A call of f anywhere else whose split arguments are literals of their shapes calls the clone the same way.
 ## A function that calls itself keeps its body behind a guard: when every split argument has exactly its shape (the
 ## same record descriptor, or a list of exactly that length) it calls the clone with the fields, else it runs its old
 ## body; so a loop entered with a record built elsewhere still runs without allocating from its first iteration on.
@@ -2611,7 +2761,17 @@ fn rsr_dist_arms(xs, k) = match xs
     Cons(h, t) => Cons({pat: h.pat, body: rsr_dist(h.body, k)}, rsr_dist_arms(t, k))
 fn rsr_dcall(args, pre, k) = match args
     Nil        => Call(k.nm, rev(pre))
-    Cons(h, t) => if rsr_isprod(h) == 0 and rsr_prodish(h) == 1 and rsr_atoms(pre) == 1 and rsr_small(t) == 1 then rsr_d1(h, pre, t, k) else rsr_dcall(t, Cons(h, pre), k)
+    Cons(h, t) => if rsr_isprod(h) == 0 and rsr_prodish(h) == 1 and rsr_small(t) == 1 then (let z = rsr_atz(rev(pre), app(pre, args), 0) in rsr_wrap(z.lets, rsr_d1(h, rev(z.xs), t, k))) else rsr_dcall(t, Cons(h, pre), k)
+## the arguments xs in order, every one that is not an atom moved to a let with a name that `others` do not mention:
+## {lets, xs}
+fn rsr_tmpk(k, others) = if rsr_mentions("_rt" + str(k), others) == 1 then rsr_tmpk(k + 1, others) else k
+fn rsr_atz(xs, others, k) = match xs
+    Nil        => {lets: Nil, xs: Nil}
+    Cons(h, t) => if rsr_atom(h) == 1 then (let r = rsr_atz(t, others, k) in {lets: r.lets, xs: Cons(h, r.xs)}) else rsr_atz1(h, t, others, rsr_tmpk(k, others))
+fn rsr_atz1(h, t, others, k) = let r = rsr_atz(t, others, k + 1) in {lets: Cons({nm: "_rt" + str(k), v: h}, r.lets), xs: Cons(Var("_rt" + str(k)), r.xs)}
+fn rsr_prevs(pre) = match pre
+    Nil        => Nil
+    Cons(h, t) => Cons(Var(h.nm), Cons(h.v, rsr_prevs(t)))
 fn rsr_d1(h, pre, t, k) = match h
     If(c, a, b)    => If(c, rsr_dist(Call(k.nm, app(rev(pre), Cons(a, t))), k), rsr_dist(Call(k.nm, app(rev(pre), Cons(b, t))), k))
     LetIn(y, v, b) => if y != k.nm and rsr_mentions(y, pre) == 0 and rsr_mentions(y, t) == 0 then LetIn(y, v, rsr_dist(Call(k.nm, app(rev(pre), Cons(b, t))), k)) else Call(k.nm, app(rev(pre), Cons(h, t)))
@@ -2680,7 +2840,7 @@ fn rsr_splits(ps, i, f, acc) = match ps
     Nil        => rev(acc)
     Cons(p, t) => rsr_splits(t, i + 1, f, rsr_split1(p, i, f, acc))
 fn rsr_split1(p, i, f, acc) = let ss = rsr_ss(f.body, {nm: f.nm, n: f.n}, p, i, {st: 0, pr: rsr_none()}) in if ss.st == 2 then acc else rsr_split2(p, i, f, (if ss.st == 1 then ss.pr else rsr_extpr(f.ext, f.nm, i)), acc)
-fn rsr_split2(p, i, f, sh, acc) = if sh.ok == 0 then acc else rsr_split3(p, i, sh, rsr_use(p, sh, f.body, {nm: f.nm, n: f.n, i: i}), f.rec, acc)
+fn rsr_split2(p, i, f, sh, acc) = if sh.ok == 0 then rsr_split4(p, i, f, acc) else rsr_split3(p, i, sh, rsr_use(p, sh, f.body, {nm: f.nm, n: f.n, i: i}), f.rec, acc)
 fn rsr_split3(p, i, sh, u, maxu, acc) = if u < 0 or u > maxu then acc else Cons({i: i, p: p, sh: sh, fv: rsr_fvs(i, 0, sh.n)}, acc)
 fn rsr_spat(sps, j) = match sps
     Nil        => rsr_nosp()
@@ -2688,6 +2848,60 @@ fn rsr_spat(sps, j) = match sps
 fn rsr_spp(sps, y) = match sps
     Nil        => rsr_nosp()
     Cons(h, t) => if h.p == y then h else rsr_spp(t, y)
+## A record a loop over bytes passes to itself unchanged and only reads (a picture {buffer, width, height}): no literal may
+## reach the calls (it came through a closure, or out of a list), so its shape is taken from the literals of the
+## program, the shortest that has every field read. The guard compares the record itself: a wrong guess costs one test.
+fn rsr_reads(p, e, acc) = match e
+    Field(o, k)     => if rxq_isvar(o, p) == 1 then Cons(k, acc) else rsr_reads(p, o, acc)
+    Bin(op, l, r)   => rsr_reads(p, l, rsr_reads(p, r, acc))
+    If(c, t, e2)    => rsr_reads(p, c, rsr_reads(p, t, rsr_reads(p, e2, acc)))
+    LetIn(nm, v, b) => rsr_reads(p, v, rsr_reads(p, b, acc))
+    Call(nm, args)  => rsr_reads_args(p, args, acc)
+    Rec(items)      => rsr_reads_args(p, lvalsof(items), acc)
+    Match(sc, arms) => rsr_reads(p, sc, rsr_reads_arms(p, arms, acc))
+    _               => acc
+fn rsr_reads_args(p, xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => rsr_reads(p, h, rsr_reads_args(p, t, acc))
+fn rsr_reads_arms(p, xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => rsr_reads(p, h.body, rsr_reads_arms(p, t, acc))
+fn rsr_shape_go(ks, shs, best) = match shs
+    Nil        => best
+    Cons(h, t) => rsr_shape_go(ks, t, (if rsr_subset(ks, h.keys) == 1 and (best.ok == 0 or h.n < best.n) then h else best))
+fn rsr_subset(xs, ys) = match xs
+    Nil        => 1
+    Cons(h, t) => if omem(h, ys) == 1 then rsr_subset(t, ys) else 0
+fn rsr_split4(p, i, f, acc) = if isnil(f.shs) == 1 then acc else let ks = rsr_reads(p, f.body, Nil) in if isnil(ks) == 1 then acc else let sh = rsr_shape_go(ks, f.shs, rsr_none()) in if sh.ok == 0 then acc else rsr_split3(p, i, sh, rsr_use(p, sh, f.body, {nm: f.nm, n: f.n, i: i}), 0, acc)
+## every record shape of the program, each once: {seen (a set of the signatures), xs}
+fn rsr_shs_prog(prog, cts, acc) = match prog
+    Nil        => acc
+    Cons(h, t) => rsr_shs_prog(t, cts, rsr_shs_s(h, cts, acc))
+fn rsr_shs_s(s0, cts, acc) = match s0
+    Fn(nm, ps, body) => if rxq_secret(nm, cts) then acc else rsr_shs_e(body, acc)
+    Print(v)         => rsr_shs_e(v, acc)
+    ExprS(v)         => rsr_shs_e(v, acc)
+    _                => acc
+fn rsr_shs_e(e, acc) = match e
+    Bin(op, l, r)   => rsr_shs_e(r, rsr_shs_e(l, acc))
+    If(c, t, e2)    => rsr_shs_e(e2, rsr_shs_e(t, rsr_shs_e(c, acc)))
+    LetIn(nm, v, b) => rsr_shs_e(b, rsr_shs_e(v, acc))
+    Call(f, args)   => rsr_shs_args(args, acc)
+    Field(o, f)     => rsr_shs_e(o, acc)
+    Rec(items)      => rsr_shs_args(lvalsof(items), rsr_shs_add(rsr_recp(items), acc))
+    Match(sc, arms) => rsr_shs_arms(arms, rsr_shs_e(sc, acc))
+    _               => acc
+fn rsr_shs_args(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => rsr_shs_args(t, rsr_shs_e(h, acc))
+fn rsr_shs_arms(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => rsr_shs_arms(t, rsr_shs_e(h.body, acc))
+fn rsr_shs_add(pr, acc) = if pr.ok == 0 then acc else if sm_has(acc.seen, pr.sig) == 1 then acc else {seen: sm_put(acc.seen, pr.sig, 1), xs: Cons(pr, acc.xs)}
+fn rsr_anyloop(cs) = match cs
+    Nil        => 0
+    Cons(h, t) => if h.bl == 1 then 1 else rsr_anyloop(t)
+fn rsr_shapes(prog, cts, cs) = if rsr_anyloop(cs) == 0 then Nil else (rsr_shs_prog(prog, cts, {seen: sm_set(Nil), xs: Nil})).xs
 ## the clone's parameters, and how many
 fn rsr_cps(ps, j, sps) = match ps
     Nil        => Nil
@@ -2703,7 +2917,8 @@ fn rsr_fl(xs, j, st, cx) = match xs
     Cons(h, t) => if st.ok == 0 then rsr_fl(Nil, j, st, cx) else rsr_fl(t, j + 1, rsr_fl1(h, rsr_spat(cx.sps, j), t, st, cx), cx)
 fn rsr_flbad() = {ok: 0, acc: Nil, lets: Nil}
 fn rsr_fl1(h, sp, t, st, cx) = if sp.i < 0 then {ok: 1, acc: Cons(rsr_s(h, cx), st.acc), lets: st.lets} else if cx.inc == 1 and rxq_isvar(h, sp.p) == 1 then {ok: 1, acc: rsr_pushv(sp.fv, st.acc), lets: st.lets} else if cx.inc == 1 and rsr_isupd(h, sp.p) == 1 then rsr_flupd(sp, rsr_recitems(ifp_nth(rsr_cargs(h), 1)), st, cx) else rsr_fl2(rsr_prod(h), sp, t, st, cx)
-fn rsr_fl2(pr, sp, t, st, cx) = if pr.ok == 0 or pr.sig != sp.sh.sig then rsr_flbad() else if isnil(pr.pre) == 1 then {ok: 1, acc: rsr_pushs(pr.vals, st.acc, cx), lets: st.lets} else if (rsr_atoms(st.acc) == 1 or rsr_preatoms(pr.pre) == 1) and rsr_precap(pr.pre, st.acc, t) == 0 and rsr_prebind(pr.pre, cx) == 0 then {ok: 1, acc: rsr_pushs(pr.vals, st.acc, cx), lets: rsr_pushl(pr.pre, st.lets, cx)} else rsr_flbad()
+fn rsr_fl2(pr, sp, t, st, cx) = if pr.ok == 0 or pr.sig != sp.sh.sig then rsr_flbad() else if isnil(pr.pre) == 1 then {ok: 1, acc: rsr_pushs(pr.vals, st.acc, cx), lets: st.lets} else if rsr_precap(pr.pre, st.acc, t) == 1 or rsr_prebind(pr.pre, cx) == 1 then rsr_flbad() else if rsr_atoms(st.acc) == 1 or rsr_preatoms(pr.pre) == 1 then {ok: 1, acc: rsr_pushs(pr.vals, st.acc, cx), lets: rsr_pushl(pr.pre, st.lets, cx)} else rsr_fl3(pr, st, rsr_atz(rev(st.acc), app(st.acc, app(t, app(pr.vals, rsr_prevs(pr.pre)))), 0), cx)
+fn rsr_fl3(pr, st, z, cx) = {ok: 1, acc: rsr_pushs(pr.vals, rev(z.xs), cx), lets: rsr_pushl(pr.pre, rsr_pushr(z.lets, st.lets), cx)}
 fn rsr_preatoms(pre) = match pre
     Nil        => 1
     Cons(h, t) => if rsr_atom(h.v) == 1 then rsr_preatoms(t) else 0
@@ -2853,7 +3068,7 @@ fn rsr_cand1(s0, prev, cts, names, rest) = match s0
     Fn(nm, ps, body) => if rxq_secret(nm, cts) or rsr_decsig(prev) == 1 or len(ps) < 1 or len(ps) > 8 or sm_has(names, "__rsr_" + nm) == 1 or rsr_known(body) == 0 or rsr_size(body) > 400 then rest else rsr_cand2(nm, ps, body, rsr_binders(body, ps), rest)
     _                => rest
 fn rsr_cand2(nm, ps, body, bs, rest) = if rsr_isrq(bs) == 1 or omem(nm, bs) == 1 then rest else rsr_cand3(nm, ps, rsr_norm(body, nm, len(ps)), rest)
-fn rsr_cand3(nm, ps, nb, rest) = if rsr_size(nb) > 800 then rest else Cons({nm: nm, ps: ps, n: len(ps), body: nb, rec: rsr_hascall(nb, nm)}, rest)
+fn rsr_cand3(nm, ps, nb, rest) = if rsr_size(nb) > 800 then rest else Cons({nm: nm, ps: ps, n: len(ps), body: nb, rec: rsr_hascall(nb, nm), bl: (if rxq_lp(nm, nb) == 2 then 1 else 0)}, rest)
 fn rsr_cnames(cs) = match cs
     Nil        => Nil
     Cons(h, t) => Cons(h.nm, rsr_cnames(t))
@@ -2893,9 +3108,9 @@ fn rsr_ext_add(f, j, pr, acc) = if pr.ok == 0 then acc else if (rsr_extpr(acc, f
 fn rsr_nflat(sps, acc) = match sps
     Nil        => acc
     Cons(h, t) => rsr_nflat(t, acc + h.sh.n - 1)
-fn rsr_clones(cs, ext) = match cs
+fn rsr_clones(cs, ext, shs) = match cs
     Nil        => Nil
-    Cons(c, t) => rsr_clone1(c, rsr_splits(c.ps, 0, {nm: c.nm, n: c.n, body: c.body, ext: ext, rec: c.rec}, Nil), rsr_clones(t, ext))
+    Cons(c, t) => rsr_clone1(c, rsr_splits(c.ps, 0, {nm: c.nm, n: c.n, body: c.body, ext: ext, rec: c.rec, shs: (if c.bl == 1 then shs else Nil)}, Nil), rsr_clones(t, ext, shs))
 fn rsr_clone1(c, sps, rest) = if isnil(sps) == 1 or rsr_nflat(sps, c.n) > 10 then rest else rsr_clone2(c, sps, {cl: "__rsr_" + c.nm, inc: 1, sps: sps, nm: c.nm, n: c.n}, rest)
 fn rsr_clone2(c, sps, cx, rest) = if rsr_selfok(c.body, cx) == 0 then rest else Cons({nm: c.nm, cl: cx.cl, n: c.n, sps: sps, ps: c.ps, rec: c.rec, cbody: rsr_s(c.body, cx), cps: rsr_cps(c.ps, 0, sps)}, rest)
 ## the program rewritten: each function with a clone is followed by it
@@ -2904,9 +3119,7 @@ fn rsr_prog(prog, cts) = if os_getenv("LUME_RSR") == "off" or os_getenv("LUME_FL
 ## a literal of its fields, so the function it calls gets its shape only then: a record handed down a chain of loops
 ## (rows -> row -> dot) was split in the first one alone, and the inner loops, the hot ones, kept reading fields
 ## of a record rebuilt at every call. A function is split once (a name that has a clone is not a candidate).
-fn rsr_iter(prog, cts, k) = let cs = rsr_cands(prog, ExprS(Num(0)), cts, sm_set(rsr_fnames(prog))) in if isnil(cs) == 1 then prog else let cl = rsr_clones(cs, rsr_ext(prog, sm_set(rsr_cnames(cs)), cts, Nil)) in if isnil(cl) == 1 then prog else if k <= 1 then rsr_stmts(prog, sm_by_nm(cl), cts) else rsr_iter(rsr_stmts(prog, sm_by_nm(cl), cts), cts, k - 1)
-fn rsr_prog2(prog, cts, cs) = if isnil(cs) == 1 then prog else rsr_prog3(prog, cts, rsr_clones(cs, rsr_ext(prog, sm_set(rsr_cnames(cs)), cts, Nil)))
-fn rsr_prog3(prog, cts, cl) = if isnil(cl) == 1 then prog else rsr_stmts(prog, sm_by_nm(cl), cts)
+fn rsr_iter(prog, cts, k) = let cs = rsr_cands(prog, ExprS(Num(0)), cts, sm_set(rsr_fnames(prog))) in if isnil(cs) == 1 then prog else let cl = rsr_clones(cs, rsr_ext(prog, sm_set(rsr_cnames(cs)), cts, Nil), rsr_shapes(prog, cts, cs)) in if isnil(cl) == 1 then prog else if k <= 1 then rsr_stmts(prog, sm_by_nm(cl), cts) else rsr_iter(rsr_stmts(prog, sm_by_nm(cl), cts), cts, k - 1)
 fn rsr_stmts(prog, cl, cts) = match prog
     Nil        => Nil
     Cons(h, t) => app(rsr_stmt(h, cl, cts), rsr_stmts(t, cl, cts))

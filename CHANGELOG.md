@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Loops over bytes keep plain numbers in processor registers, with one limit check for a group of reads (functions that end by calling
   themselves, with buffers and whole numbers as parameters). At 1080p on an i7-7700HQ: a 3x3 filter 4.7 ms (it took 38.5; C with -O2 3.7), a
   gain 3.6 ms (12.5; C 1.95), a sum with a remainder 11.5 ms (13.1; C 7.3). `LUME_TL=off` at build time turns it off. lasm: `cmovCC`.
+- Small records and tuples in such loops take no memory of their own: made from bytes, passed through functions, chosen by an `if`, the state
+  of the loop, changed with `with`, or a picture `{buffer, width, height}` that reaches the loop through a closure or a list. Over a
+  1080p picture of 3 bytes a pixel: a pixel to grey 87 -> 5 ms, a mean of two pixels 345 -> 8 ms, a picture read as a record 68 -> 6.5 ms.
+  `tests/runtime/small_records_ok.src` counts the collections: none.
 - `lane` (`use std/lane`, docs/57): work on other processors while the program goes on. Places of shared memory change hands without a copy;
   a place is a `resource type`, so the compiler refuses to use it after it was sent. `lane_all` runs computations at the same time.
 - `httpd`: HTTP/3, the option `http3: 1` (QUIC on the UDP port of the same number, `Alt-Svc` in every answer), with the same routes, limits and
