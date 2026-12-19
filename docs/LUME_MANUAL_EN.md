@@ -128,6 +128,11 @@ In `.src` files compiled by `lumec`, every top-level item must be one of:
 - `use std/NAME` names the standard library's module NAME even when the project has a NAME.src (`use std/h264`).
 
 ## 2.2 Expressions, Destructuring & Ergonomic Operators (10/10 DX)
+- **Loops**: `for i in lo..hi with acc = init do body` is the last value of `acc`; `body` is its next value, `hi` is left out.
+  `for x in xs with acc = 0 do acc + x` goes over a list, `with (a, b) = (0, 1)` keeps two values, and without `with`
+  the body is run for what it does: `for i in 0..buf_len(b) do buf_set(b, i, 0)`. The body reaches as far as it can: put the
+  whole `for` between parentheses when something follows it. It becomes a function that calls itself at its end: no list, no
+  closure, no stack. Use `seq_while` (`std/seq`) to stop before the end.
 - Local binding:      `let x = 10 in let y = 20 in x + y`
 - Tuple destructure:  `let (a, b) = (10, 20) in a + b`
 - Record destructure: `let {x, y} = point in x + y`
@@ -316,6 +321,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 # CHAPTER 5: ALGEBRAIC EFFECTS, DETERMINISTIC MEMORY, ARENAS & CAPSULES
 
 ## 5.1 Row-Polymorphic Algebraic Effects (`/ pure`, `/ {io, fs, net}`)
+- `@capability {fs, net}` in the file of the program limits what the whole program may do to the effects named
+  (`fs`, `net`, `io`, `sys` are asked for; the others are free); without the line nothing is limited.
+  `comptime embed("file")` needs `@capability fs` in the module that writes it, or in the program.
+  In an imported module the line counts for that module's `embed` only: it limits nobody and lends nothing.
 - Functions marked `/ pure` cannot perform I/O, network, process execution, or raw
   global arena mutation; violations fail closed with `[E0200]`.
 - The effect list is optional: a function without `/ ...` has its effects inferred. A
@@ -1288,6 +1297,7 @@ named by LUME_TEST_BROWSERS.
                                          --slow go with it.
                                          A test that depends on a file, the network or the clock is not rerun.
   lume test --slow[=<n>] <src.src>...    After the results, the n slowest tests (10) with their times
+  lume test --together <src.src>...      The tests of all the files in one program: a module they share is compiled once
   lume test --no-skip <src.src>...       A test that says it cannot run here (`skip_test`, module testing) counts
                                          as failed; without it, it is told apart: `P passed, F failed, S skipped`
   lume test --coverage[=<mod>,..] <src.src>...  What the tests never run: per module the share that ran, and the
@@ -1840,7 +1850,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]
-  lume test [--json] [--timings] [--changed] [--watch] [--own] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
+  lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
   lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]

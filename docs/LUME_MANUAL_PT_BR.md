@@ -126,6 +126,11 @@ Em um arquivo `.src`, tudo no nivel de topo deve ser uma das seguintes declaraco
 - `use std/NOME` nomeia o modulo NOME da biblioteca padrao mesmo quando o projeto tem um NOME.src (`use std/h264`).
 
 ## 2.2 Expressoes, Desestruturacao e Operadores Ergonomicos (DX 10/10)
+- **Lacos**: `for i in lo..hi with acc = init do corpo` e o ultimo valor de `acc`; `corpo` e o proximo valor, `hi` fica de fora.
+  `for x in xs with acc = 0 do acc + x` percorre uma lista, `with (a, b) = (0, 1)` guarda dois valores, e sem `with` o
+  corpo roda pelo que faz: `for i in 0..buf_len(b) do buf_set(b, i, 0)`. O corpo vai ate onde puder: ponha o `for` inteiro
+  entre parenteses quando algo vier depois. Ele vira uma funcao que chama a si mesma no fim: sem lista, sem funcao anonima,
+  sem pilha. Use `seq_while` (`std/seq`) para parar antes do fim.
 - Variavel local (`let..in`): `let a = 10 in let b = 20 in a + b`
 - Desestruturacao de tupla:   `let (a, b) = (10, 20) in a + b`
 - Desestruturacao de record:  `let {x, y} = ponto in x + y`
@@ -298,6 +303,10 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
 # CAPITULO 5: EFEITOS ALGEBRICOS, MEMORIA DETERMINISTICA E ARENAS
 
 ## 5.1 Efeitos Algebricos (`/ pure`, `/ {io, fs, net}`)
+- `@capability {fs, net}` no arquivo do programa limita o que o programa inteiro pode fazer aos efeitos citados
+  (`fs`, `net`, `io`, `sys` precisam ser pedidos; os outros sao livres); sem a linha, nada e limitado.
+  `comptime embed("arquivo")` precisa de `@capability fs` no modulo que o escreve, ou no programa.
+  Num modulo importado a linha vale so para o `embed` daquele modulo: nao limita ninguem nem empresta nada.
 - Funcoes marcadas com `/ pure` sao matematicamente puras: nao podem acessar disco,
   rede, processos ou mutar estado externo. Qualquer violacao gera `[E0200]`.
 - A lista de efeitos e opcional: sem `/ ...` os efeitos sao inferidos. Uma funcao que
@@ -312,7 +321,7 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
 ## 5.2 Memoria Automatica, SRA Zero-Heap e Arenas (`std.arena`)
 A Lume recupera memoria sozinha: o runtime nativo tem um coletor mark-sweep nao movel que
 devolve memoria ao sistema. A pausa e proporcional ao heap vivo, nao ao lixo; um programa
-abaixo de 64 MiB nunca coleta. `own`, borrows e `resource type` sao regras de compilacao e nao
+abaixo de 8 MiB nunca coleta. `own`, borrows e `resource type` sao regras de compilacao e nao
 dependem do coletor (`docs/38-memory-management.md`). Ele nao substitui as otimizacoes abaixo:
 reuso estatico Perceus onde a unicidade e provada + Escape Analysis / Scalar Replacement of
 Aggregates (`lsra_expr`: registros locais `let r = {k1: v1, ...} in corpo` que nao escapam sao
@@ -1268,6 +1277,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          --slow valem junto.
                                          Teste que depende de arquivo, rede ou relogio nao e rodado de novo.
   lume test --slow[=<n>] <src.src>...    Depois dos resultados, os n testes mais lentos (10) com o tempo
+  lume test --together <src.src>...      Os testes de todos os arquivos num so programa: o modulo comum e compilado uma vez
   lume test --no-skip <src.src>...       Teste que diz que nao pode rodar aqui (`skip_test`, modulo testing) conta
                                          como falha; sem isso sai separado: `P passed, F failed, S skipped`
   lume test --coverage[=<mod>,..] <src.src>...  O que os testes nunca executam: por modulo, a parte que rodou e a
@@ -1808,7 +1818,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]
-  lume test [--json] [--timings] [--changed] [--watch] [--own] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
+  lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
   lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
