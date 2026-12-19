@@ -79,8 +79,8 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 40 | Stack intrinsics for `ctfail`, `__lume_try_*`, `__rt_die*` | open |
-| 41 | Value-model builtins and `printval` / `showval` in Lume | open |
+| 40 | Stack intrinsics for `ctfail`, `__lume_try_*`, `__rt_die*` | done: `frame_ptr` and `long_jump` of the raw language; all of them, and since 2026-12-19 the fault handler, are in `compiler/stage1/rt/rt_fail.src` |
+| 41 | Value-model builtins and `printval` / `showval` in Lume | done: all of them in `compiler/stage1/rt/rt_text.src`. Left as assembly on purpose: the converters of a value word that take and answer it in `%rax` (`__rt_uint`, `__rt_cond`, `__rt_isstr` ..: no calling convention of Lume; `lume tv-rt` proves them), and `mkarray` / `lset`, which only the Stage-0 generator calls |
 | 42 | `fs_is_private` on a service file | done |
 | 43 | `pty_spawn_as` on Windows | done: refuses instead of running as the caller |
 | 44 | UDP `::ffff` on Windows | done 2026-12-17: a `::` socket sends to an IPv4 address written either way (`netctl_ok.src`) |
@@ -170,7 +170,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 98 | Sampling profiler, flame graph, memory profile | open |
 | 99 | Race and deadlock detector for actors | open |
 | 100 | `--sanitize` | open |
-| 101 | Readable crash dump | open |
+| 101 | Readable crash dump | done (2026-12-19): the calls also after a stack overflow, an invalid access and the heap cap (`__rt_trace_uc`; `__rt_on_segv` is Lume now), a repeated line counted, and `LUME_CRASH_FILE` keeps every stop; `scripts/trace_selftest.src` 13 cases |
 
 ## M. Large code and traps for who writes (requests 78, 82 section 4)
 

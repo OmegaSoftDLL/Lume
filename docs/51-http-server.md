@@ -277,6 +277,9 @@ Keys and passwords do not belong in `--env`: whoever has the image reads them. G
   before `:`. That is what request smuggling through a proxy uses.
 - A client that sends or reads too slowly loses its connection after `wait`.
 
+`LUME_CRASH_FILE=/var/lib/shop/stops.txt` in the environment of the service keeps every stop of its processes in one file (its owner alone reads it): the
+program, the process, the time, the message and the calls that led to it.
+
 ## What it does not do
 
 - Calls of gRPC over HTTP/3 (they are HTTP/2 everywhere else too), and the reflection service of gRPC.

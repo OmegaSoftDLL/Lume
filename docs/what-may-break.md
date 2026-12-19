@@ -7,6 +7,9 @@ What a program that compiled and ran with the version before may have to change.
 Since 2026.51.8.
 
 - `lume channel add` refuses a version that lost a function of the manual when this file does not name it.
+- The calls after an error: a line that would repeat the one above it is counted (`  (the line above, 261935 times more)`), and they are written also after a
+  stack overflow, an invalid memory access and the heap cap. Who reads stderr of these three finds more lines than before. The exit status is the same.
+- `LUME_CRASH_FILE` is a new variable; without it nothing is written to a file.
 
 ## 2026.51.8
 
