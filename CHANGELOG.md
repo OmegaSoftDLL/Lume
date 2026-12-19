@@ -117,6 +117,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `fs_rename_noreplace` of a directory answered 0 on file systems without the no-replace flag (a disk of Windows under WSL): `lume channel add` could not
+  make a version in an installation there.
 - `http`: a port, a status, a `Content-Length` or the size of a piece with twenty digits, all written by the other side, stopped the program with an
   integer overflow; `http_parse_url` refuses a port past 65535. The same overflow in the numbers of a `regex` pattern, a `TZ` rule, a version.
 - `redact`: a token that stands where a name does (`xoxb-..: value`) stayed in the text, and so did a JWT at the end of a sentence.
