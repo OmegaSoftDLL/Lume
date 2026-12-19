@@ -16,12 +16,30 @@ fn li_send(framed, body) = if framed == 1 then fs_append_sync("/dev/stdout", "Co
 
 fn li_contains_at(text, part, i) = if i + count(part) > count(text) then 0 else if slice(text, i, i + count(part)) == part then 1 else li_contains_at(text, part, i + 1)
 fn li_contains(text, part) = li_contains_at(text, part, 0)
-fn li_tool(root, name) = let b = root + "/build/bin/" + name in if fs_path_exists(b) == 1 then b else root + "/bin/" + name
+fn li_tool(root, name) = let b = root + "/build/bin/" + name in if fs_path_exists(b) == 1 or fs_path_exists(b + ".exe") == 1 then b else root + "/bin/" + name
 fn li_chomp(text) = if count(text) > 0 and at(text, count(text) - 1) == "\n" then slice(text, 0, count(text) - 1) else text
 fn li_source_path(root, tag) = root + "/build/lume-interactive-" + tag + "-" + str(os_getpid()) + ".src"
-fn li_bundle_source(root, tag, source) = let path = li_source_path(root, tag) in let written = fs_write_sync(path, source) in if written != 1 then ctfail("native interactive session cannot write source\n") else path
+## the file of a source, its modules joined into it by `lume bundle` when it has a `use` line; {ok: 0, text: the error} when one of them is not there
+fn li_has_use(s) = if lj_startswith(s, "use ") == 1 then 1 else li_contains(s, "\nuse ")
+fn li_bundle_source(root, tag, source) = let path = li_source_path(root, tag) in let written = fs_write_sync(path, source) in if written != 1 then ctfail("native interactive session cannot write source\n") else if li_has_use(source) == 0 then {ok: 1, path: path, text: source} else li_bundle_mods(root, path)
+fn li_bundle_mods(root, path) =
+    let out = path + ".bnd" in
+    let err = path + ".bnderr" in
+    let st = hio_osrun_ct(li_tool(root, "lume_driver"), Cons("bundle", Cons(path, Nil)), out, err, 120000) in
+    let b = lj_trim(fs_read_file(out)) in
+    let e = fs_read_file(err) in
+    let z1 = fs_remove(out) in
+    let z2 = fs_remove(err) in
+    if st != 0 or b == "" or fs_path_exists(b) == 0 then {ok: 0, path: path, text: li_chomp(e)} else
+    let text = fs_read_file(b) in
+    let z3 = fs_remove(b) in
+    let z4 = fs_write_sync(path, text) in {ok: 1, path: path, text: text}
+fn li_no_module(msg) =
+    let d = "[\{\"code\":\"R0300\",\"severity\":\"error\",\"phase\":\"resolve\",\"message\":\"" + lj_escape_text(msg, 0) + "\"}]" in
+    let r = "\"diagnostics\":" + d + ",\"holes\":[],\"proofs\":[],\"symbols\":[]" in
+    "\{\"ok\":false,\"result\":\"\"," + r + ",\"data\":\{\"mime\":\"text/plain\",\"has_first_class_table\":false," + r + "}" + "}"
 fn li_request(root, request) = let base = root + "/build/lume-interactive-request-" + str(os_getpid()) in let input = base + ".in" in let output = base + ".out" in let errors = base + ".err" in let written = fs_write_sync(input, request) in if written != 1 then ctfail("native interactive session cannot write analysis request\n") else let status = os_run_input_capture_timeout(li_tool(root, "lcaas"), Nil, input, output, errors, 120000) in if status != 0 then ctfail("native interactive analysis failed:\n" + fs_read_file(errors)) else li_chomp(fs_read_file(output))
-fn li_analysis(root, tag, mode, source) = let bundled = li_bundle_source(root, tag, source) in lj_parse(li_request(root, (if mode == "" then "" else "@mode " + mode + "\n") + fs_read_file(bundled)))
+fn li_analysis(root, tag, mode, source) = let bundled = li_bundle_source(root, tag, source) in if bundled.ok == 0 then lj_parse(li_no_module(bundled.text)) else lj_parse(li_request(root, (if mode == "" then "" else "@mode " + mode + "\n") + bundled.text))
 fn li_lsp_analysis(root, source) = li_analysis(root, "lsp", "lsp", source)
 fn li_dap_analysis(root, source) = li_analysis(root, "dap", "dap", source)
 fn li_repl_analysis(root, tag, source) = li_analysis(root, tag, "", source)
@@ -48,7 +66,7 @@ fn li_definition(line) = lj_startswith(line, "use ") == 1 or lj_startswith(line,
 fn li_definitions_at(text, i) = if i >= count(text) then "" else let end = li_line_end(text, i) in let line = slice(text, i, end) in let rest = li_definitions_at(text, end + 1) in if li_definition(lj_ltrim(line, 0)) == 1 then line + "\n" + rest else rest
 fn li_repl_expression_source(defs, line) = defs + (if lj_startswith(line, "print ") == 1 then line + "\n" else "print (" + line + ")\n")
 fn li_build_bin(root, path, binary) = let asm = binary + ".s" in let cerr = binary + ".cerr" in let aerr = binary + ".aerr" in let c = os_run_input_capture_timeout(li_tool(root, "lumec"), Nil, path, asm, cerr, 120000) in if c != 0 then 1 else let a = hio_osrun_ct(li_tool(root, "lasm"), Cons("--strict", Cons(asm, Nil)), binary, aerr, 120000) in if a != 0 then 1 else hio_run("chmod", Cons("+x", Cons(binary, Nil)))
-fn li_runtime(root, tag, source) = let path = li_source_path(root, tag) in let written = fs_write_sync(path, source) in if written != 1 then ctfail("native interactive runtime cannot write source\n") else let binary = root + "/build/lume-interactive-" + tag + "-" + str(os_getpid()) + "-bin" + (if os_platform() == "windows" then ".exe" else "") in let built = li_build_bin(root, path, binary) in let output = binary + ".out" in let errors = binary + ".err" in let status = hio_osrun_ct(binary, Nil, output, errors, 120000) in {status: status, output: fs_read_file(output), errors: fs_read_file(errors)}
+fn li_runtime(root, tag, source) = let bs = li_bundle_source(root, tag, source) in if bs.ok == 0 then {status: 1, output: "", errors: bs.text} else let path = bs.path in let binary = root + "/build/lume-interactive-" + tag + "-" + str(os_getpid()) + "-bin" + (if os_platform() == "windows" then ".exe" else "") in let built = li_build_bin(root, path, binary) in let output = binary + ".out" in let errors = binary + ".err" in let status = hio_osrun_ct(binary, Nil, output, errors, 120000) in {status: status, output: fs_read_file(output), errors: fs_read_file(errors)}
 fn li_repl_print_result(root, analysis, source) = let result = (lj_get(analysis, "result")).text in if li_contains(result, "<runtime>") == 1 or result == "" then let ran = li_runtime(root, "repl-run", source) in if ran.status == 0 then fs_append_sync("/dev/stdout", ran.output) else fs_append_sync("/dev/stdout", ran.output + ran.errors) else fs_append_sync("/dev/stdout", result + "\n")
 fn li_chameleon_cmd(line) = line == ":chameleon" or line == ":camaleao" or lj_startswith(line, ":chameleon ") == 1 or lj_startswith(line, ":camaleao ") == 1
 fn li_chameleon_arg(line) = if lj_startswith(line, ":chameleon ") == 1 then lj_trim(slice(line, 11, count(line))) else if lj_startswith(line, ":camaleao ") == 1 then lj_trim(slice(line, 10, count(line))) else ""

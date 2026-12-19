@@ -324,7 +324,7 @@ checks a proof covers 85, inlining 86, vectors 37 and 87, collector pauses 88, b
 | 203 | Owner: every debt to the languages Lume was made from goes into this list (docs/01, "Lume takes"; docs/03). Items 205 to 248; this one closes when they do | open |
 | 204 | `lume test` on Windows of a module that is for Linux and macOS (`cabi`, `clr_ok`, `cpython_ok`, `duckdb_ok`, `httpd3_ok`) ends with 127 and `undefined symbol: dlopen`; it should say that the module is not for this system | open |
 
-## L. What the other languages have and Lume said it would take
+## V. What the other languages have and Lume said it would take
 
 Tried on 2026-12-19 with 163 small programs on the installed compiler (2026.51.17), each with the answer it had to give.
 The order inside is the order of work. A debt closes with a test that runs on the three systems, the manual in both
