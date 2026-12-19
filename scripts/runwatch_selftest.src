@@ -1,0 +1,64 @@
+# runwatch_selftest.src -- a 100% Lume self-test: `lume run --watch FILE [args]`.
+#   Usage:  lume run scripts/runwatch_selftest.src     (LUME_BIN names the driver, LUME_SELFTEST_DIR the scratch)
+#   A server goes on when a source is written with a mistake and changes to the next build that passes, with no new first process; a
+#   program that is not a server ends and starts again.
+use std/netctl
+use std/text
+
+fn rw_bin() = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn rw_work() = let e = os_getenv("LUME_SELFTEST_DIR") in if e == "" then "lume_runwatch_selftest" else e
+fn rw_path(name) = rw_work() + "/" + name
+fn rw_mark(name, ok, why) = let z = os_fd_write(1, (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + why) + "\n") in if ok then 0 else 1
+fn rw_seen() = fs_read_file(rw_path("w.out")) + fs_read_file(rw_path("w.err"))
+fn rw_says(s, left) = if str_find(rw_seen(), s, 0) >= 0 then true else if left <= 0 then false else let z = os_sleep_ms(100) in rw_says(s, left - 1)
+fn rw_text(f, left) = let s = fs_read_file(f) in if s != "" or left <= 0 then s else let z = os_sleep_ms(100) in rw_text(f, left - 1)
+fn rw_start(name, args) = os_spawn_capture(rw_bin(), Cons("run", Cons("--watch", Cons(rw_path(name), args))), rw_path("w.out"), rw_path("w.err"))
+fn rw_server(body) = "use std/httpd\nuse rwm\nfn opts() = \{httpd_options(\"127.0.0.1\", 0) with workers: 2, log: 0, drain: 1000, ready: fn(p) => fs_append_sync(os_arg_at(1) + \".pids\", str(os_getpid()) + \" \") + fs_write_sync(os_arg_at(1), str(p))\}\nprint httpd_run(opts(), httpd_app([httpd_route(\"GET\", \"/\", fn(q) => httpd_text(200, " + body + "))], Nil))\n"
+fn rw_ask(port) =
+    let fd = net_tcp_connect_addr_timeout("127.0.0.1", port, 2000) in
+    if fd < 0 then
+        ""
+    else
+        let s = net_send_str(fd, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") in
+        let r = net_recv_str(fd, 4096) in
+        let z = net_close(fd) in
+        str_after(r, "\r\n\r\n")
+## asks without a pause until the answer is the one that is wanted; how many requests had none
+fn rw_until(port, want, left, lost) = let r = rw_ask(port) in if r == want or left <= 0 then {r: r, lost: lost} else let z = os_sleep_ms(20) in rw_until(port, want, left - 1, if r == "" then lost + 1 else lost)
+fn rw_gone(port, left) = if rw_ask(port) == "" then true else let z = os_sleep_ms(50) in left > 0 and rw_gone(port, left - 1)
+fn rw_server_cases() =
+    let a = fs_write_sync(rw_path("rwm.src"), "fn rwm_word() = \"one\"\n") + fs_write_sync(rw_path("srv.src"), rw_server("rwm_word()")) + fs_remove(rw_path("port")) + fs_remove(rw_path("port.pids")) in
+    let pid = rw_start("srv.src", [rw_path("port")]) in
+    let port = toint("0" + rw_text(rw_path("port"), 1800)) in
+    let one = rw_until(port, "one", 50, 0) in
+    let f1 = rw_mark("the server runs with its arguments", one.r == "one", rw_seen()) in
+    let b = os_sleep_ms(1100) + fs_write_sync(rw_path("rwm.src"), "fn rwm_word() = \"two\" +\n") in
+    let said = rw_says("the program before goes on", 1800) in
+    let still = rw_ask(port) in
+    let f2 = rw_mark("a mistake is shown and the server goes on", said and still == "one", rw_seen()) in
+    let c = os_sleep_ms(1100) + fs_write_sync(rw_path("rwm.src"), "fn rwm_word() = \"three\"\n") in
+    let three = rw_until(port, "three", 9000, 0) in
+    let f3 = rw_mark("its correction is served at the same port, with no request refused", three.r == "three" and three.lost == 0, str(three.lost) + " lost, \"" + three.r + "\"; " + rw_seen()) in
+    # on Windows the driver is ended at once here, not asked: its server goes on, and is ended by its number
+    let e = os_kill(pid, if os_platform() == "windows" then 9 else 15) in
+    if os_platform() == "windows" then
+        let w = os_waitpid(pid) + os_kill(toint("0" + str_before(fs_read_file(rw_path("port.pids")), " ")), 9) in
+        f1 + f2 + f3
+    else
+        let st = os_waitpid_status(pid) in
+        f1 + f2 + f3 + rw_mark("asked to stop, both end", st == 0 and rw_gone(port, 20), "status " + str(st) + "; " + rw_seen())
+fn rw_plain_cases() =
+    let a = fs_write_sync(rw_path("p.src"), "print fs_append_sync(os_arg_at(1), \"one;\")\nprint str(os_sleep_ms(60000))\n") + fs_remove(rw_path("log")) in
+    let pid = rw_start("p.src", [rw_path("log")]) in
+    let one = rw_text(rw_path("log"), 1800) in
+    let b = os_sleep_ms(1100) + fs_write_sync(rw_path("p.src"), "print fs_append_sync(os_arg_at(1), \"two;\")\n") in
+    let ended = rw_says("the program ended, exit 0", 1800) in
+    let all = fs_read_file(rw_path("log")) in
+    let k = os_kill(pid, if os_platform() == "windows" then 9 else 15) + os_waitpid(pid) in
+    rw_mark("a program that is not a server ends and starts again", one == "one;" and ended and all == "one;two;", all + "; " + rw_seen())
+fn rw_main() =
+    let d = fs_mkdir(rw_work()) in
+    let f = rw_plain_cases() + rw_server_cases() in
+    if f == 0 then "all passed" else ctfail(str(f) + " failed\n")
+
+print rw_main()

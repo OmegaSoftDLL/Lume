@@ -233,6 +233,9 @@ echo /srv/shop/shop-42 > /srv/shop/current.new && mv /srv/shop/current.new /srv/
 - The new program must listen on the same address: another address is a stop and a start. It does not go with `http3: 1` or inside `supervise_run`.
   Whoever may write in that file chooses what runs: keep it, and its folder, for the account that deploys.
 
+While you write it, `lume run --watch server.src` does the same by itself: a source is written, the program is built beside, and the server changes
+to it; a mistake is shown and the server goes on as it was.
+
 `scripts/httpd_next_selftest.src` does it under four clients that ask without a pause (Windows, Linux, macOS): no request is lost.
 
 ## gRPC
