@@ -2,6 +2,15 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.14
+
+Since 2026.51.13.
+
+- `lume build -g`: the line table names the sources as they were written, no longer the one file `<out>.bundled.src`. A script that looked for that name finds the modules.
+- `lume build --critical` keeps every function of the source, also those nothing calls, so that `lume tv` can look at each one: the program is larger.
+- `-g` together with `--protect`, `--incremental` or a wasm target is refused. Before it was refused with other words or not written.
+- Windows: `fs_real_path` of a relative path answers the whole path, as on the other systems.
+
 ## 2026.51.13
 
 Since 2026.51.12.

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume build -g` for every native program and library: the file and the line of each statement, the path of each module. On Windows it writes a `.pdb`
+  (WinDbg, Visual Studio) and the table the system walks the stack with; on Linux and macOS DWARF, now in programs with C libraries and in shared libraries too.
 - A stack trace names the line of the statement that was running in each function, not the line of the function; a contract that does not hold tells the calls too.
 - `lume run --watch FILE [args]`: built again when a source is written and started again; a server of `std/httpd` changes to the new build without a pause.
 - A server of `std/httpd` changes its program while it serves (option `next`): the new program takes the socket (that of HTTP/3 too), the old one ends after its answers.

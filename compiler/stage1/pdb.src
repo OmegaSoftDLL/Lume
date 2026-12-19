@@ -1,0 +1,843 @@
+## pdb.src -- debug symbols of Windows programs: the .pdb file a debugger reads, written in Lume.
+##
+## `lume build -g x.src -o x.exe` writes x.pdb next to x.exe: the name and the place of every function (the program's and
+## the runtime's), the file and the line of every statement, and in the executable itself the record that names the .pdb
+## and the table the system walks the stack with (.pdata). WinDbg, Visual Studio and the system's dbghelp.dll read them.
+##
+##   pdb_plan(asm, path)          what has to be added to the assembly of a program before `lasm --pe` so that the .pdb at
+##                                `path` can be made: {text, ...}; append `text` to the assembly
+##   pdb_finish(plan, exe, pdb)   after lasm: writes `pdb` and completes `exe`; answers "" or what went wrong
+##   pdb_bytes(x)                 the bytes of a .pdb for {guid, secs, files, funcs, pubs} (see below)
+##
+## Where the facts come from: the table a program carries for its stack traces (__lume_fntab: address, name, file and
+## line of each function, address and line of each statement), the named labels of the assembly, and the instructions at
+## the beginning of each function.
+##
+## The format is the one of the Microsoft tools, as the LLVM project documents it ("The PDB File Format"): an MSF
+## container of 4096-byte blocks, the streams 1 to 4 (information, types, modules, ids), one module with its CodeView
+## records (S_GPROC32, the C13 line tables), the names, the two hash tables that find a symbol by its name, the symbol
+## records and a copy of the section headers.
+use text
+use fs_sha256_file
+
+## --- bytes, in a buffer that doubles -----------------------------------------------------------------------------------
+fn pd_new() = {buf: buf_new(256), len: 0}
+fn pd_put(b, v, n) =
+    let dst = txt_room(b, b.len + n) in
+    let z = pd_put_go(dst, b.len, v, n) in
+    {buf: dst, len: b.len + n}
+fn pd_put_go(buf, at0, v, n) =
+    if n == 0 then
+        0
+    else
+        let z = buf_set(buf, at0, bit_and(v, 255)) in
+        pd_put_go(buf, at0 + 1, bit_shr(v, 8), n - 1)
+fn pd_u8(b, v) = pd_put(b, v, 1)
+fn pd_u16(b, v) = pd_put(b, v, 2)
+fn pd_u32(b, v) = pd_put(b, v, 4)
+fn pd_s(b, s) = strb_add(b, s)
+fn pd_z(b, s) = pd_u8(strb_add(b, s), 0)
+fn pd_pad(b) = if b.len % 4 == 0 then b else pd_pad(pd_u8(b, 0))
+fn pd_words(b, xs) = match xs
+    Nil        => b
+    Cons(h, t) => pd_words(pd_u32(b, h), t)
+fn pd_halves(b, xs) = match xs
+    Nil        => b
+    Cons(h, t) => pd_halves(pd_u16(b, h), t)
+fn pd_same(b, v, n) = if n <= 0 then b else pd_same(pd_u32(b, v), v, n - 1)
+## writes over 4 bytes that are there
+fn pd_fix(b, at0, v) = let z = pd_put_go(b.buf, at0, v, 4) in b
+
+## --- the hash of a name ------------------------------------------------------------------------------------------------
+fn pd_hash(s) =
+    let h = bit_or(pd_hash_go(s, 0, count(s), 0), 538976288) in
+    let g = bit_xor(h, bit_shr(h, 11)) in
+    bit_xor(g, bit_shr(g, 16))
+fn pd_hash_go(s, i, n, acc) =
+    if n - i >= 4 then
+        pd_hash_go(s, i + 4, n, bit_xor(acc, ord_at(s, i) + 256 * ord_at(s, i + 1) + 65536 * ord_at(s, i + 2) + 16777216 * ord_at(s, i + 3)))
+    else if n - i >= 2 then
+        pd_hash_go(s, i + 2, n, bit_xor(acc, ord_at(s, i) + 256 * ord_at(s, i + 1)))
+    else if n - i == 1 then
+        bit_xor(acc, ord_at(s, i))
+    else
+        acc
+
+## --- lists -------------------------------------------------------------------------------------------------------------
+fn pd_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pd_rev(t, Cons(h, acc))
+fn pd_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => pd_len(t, n + 1)
+## a list in the order of `le`, equal ones as they were
+fn pd_sort(xs, le) = (pd_sort_n(xs, pd_len(xs, 0), le)).s
+fn pd_sort_n(xs, n, le) =
+    if n == 0 then
+        {s: Nil, rest: xs}
+    else if n == 1 then
+        match xs
+            Nil => {s: Nil, rest: Nil}
+            Cons(h, t) => {s: [h], rest: t}
+    else
+        let a = pd_sort_n(xs, n / 2, le) in
+        let b = pd_sort_n(a.rest, n - n / 2, le) in
+        {s: pd_merge(a.s, b.s, le, Nil), rest: b.rest}
+fn pd_merge(a, b, le, acc) = match a
+    Nil        => pd_rev(acc, b)
+    Cons(x, t) => match b
+        Nil        => pd_rev(acc, a)
+        Cons(y, u) => if le(x, y) then pd_merge(t, b, le, Cons(x, acc)) else pd_merge(a, u, le, Cons(y, acc))
+
+## --- the container: streams of bytes in blocks of 4096 -----------------------------------------------------------------
+## Block 0 is the head; the blocks 1 and 2 of every 4096 are the two maps of the free blocks. The streams are laid one after
+## the other, then the directory (how long each stream is and its blocks) and the list of the blocks of the directory.
+fn pd_blk() = 4096
+fn pd_next(i) = let r = i % 4096 in if r == 1 then i + 2 else if r == 2 then i + 1 else i
+fn pd_take(i, n, acc) =
+    if n <= 0 then
+        {next: i, bs: pd_rev(acc, Nil)}
+    else
+        let j = pd_next(i) in
+        pd_take(j + 1, n - 1, Cons(j, acc))
+fn pd_need(len) = (len + pd_blk() - 1) / pd_blk()
+fn pd_place(ss, i, acc) = match ss
+    Nil        => {next: i, xs: pd_rev(acc, Nil)}
+    Cons(h, t) => let r = pd_take(i, pd_need(h.len), Nil) in pd_place(t, r.next, Cons({b: h, bs: r.bs}, acc))
+fn pd_sizes(b, xs) = match xs
+    Nil        => b
+    Cons(h, t) => pd_sizes(pd_u32(b, h.b.len), t)
+fn pd_blocks(b, xs) = match xs
+    Nil        => b
+    Cons(h, t) => pd_blocks(pd_words(b, h.bs), t)
+fn pd_lay(out, b, off, bs) = match bs
+    Nil        => 0
+    Cons(h, t) => let n = if b.len - off < pd_blk() then b.len - off else pd_blk() in
+        let z = buf_copy(out, h * pd_blk(), b.buf, off, n) in
+        pd_lay(out, b, off + n, t)
+fn pd_lay_all(out, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let z = pd_lay(out, h.b, 0, h.bs) in pd_lay_all(out, t)
+## a bit for each block: 1 is free. `n` blocks are in use, all from the first one on
+fn pd_maps(out, n, k) =
+    if k * 4096 >= n then
+        0
+    else
+        let z = pd_map(out, (k * 4096 + 1) * pd_blk(), k * 32768, n, 0) in
+        let y = pd_map(out, (k * 4096 + 2) * pd_blk(), k * 32768, n, 0) in
+        pd_maps(out, n, k + 1)
+fn pd_map(out, at0, first, n, i) =
+    if i >= 4096 then
+        0
+    else
+        let used = n - (first + i * 8) in
+        let z = buf_set(out, at0 + i, if used >= 8 then 0 else if used <= 0 then 255 else 256 - bit_shl(1, used)) in
+        pd_map(out, at0, first, n, i + 1)
+fn pd_msf(streams) =
+    let p = pd_place(streams, 3, Nil) in
+    let dir = pd_blocks(pd_sizes(pd_u32(pd_new(), pd_len(streams, 0)), p.xs), p.xs) in
+    let d = pd_take(p.next, pd_need(dir.len), Nil) in
+    let l = pd_take(d.next, 1, Nil) in
+    let total = l.next in
+    let out = buf_new(total * pd_blk()) in
+    let lst = pd_words(pd_new(), d.bs) in
+    let head = pd_words(pd_s(pd_new(), "Microsoft C/C++ MSF 7.00\r\n" + chr(26) + "DS" + chr(0) + chr(0) + chr(0)), [pd_blk(), 1, total, dir.len, 0, l.next - 1]) in
+    let z1 = buf_copy(out, 0, head.buf, 0, head.len) in
+    let z2 = pd_maps(out, total, 0) in
+    let z3 = pd_lay_all(out, p.xs) in
+    let z4 = pd_lay(out, dir, 0, d.bs) in
+    let z5 = pd_lay(out, lst, 0, l.bs) in
+    buf_to_str(out, 0, total * pd_blk())
+
+## --- the table of names (/names): the texts one after the other, and a hash table of where each begins ------------------
+fn pd_names_go(xs, b, acc) = match xs
+    Nil        => {b: b, at: pd_rev(acc, Nil)}
+    Cons(h, t) => pd_names_go(t, pd_z(b, h), Cons({nm: h, o: b.len}, acc))
+fn pd_probe(slots, n, i) = if buf_get_u64le(slots, i * 8) == 0 then i else pd_probe(slots, n, (i + 1) % n)
+fn pd_slots(slots, n, at0) = match at0
+    Nil        => 0
+    Cons(h, t) => let z = buf_set_u64le(slots, pd_probe(slots, n, pd_hash(h.nm) % n) * 8, h.o) in pd_slots(slots, n, t)
+fn pd_slots_out(b, slots, n, i) =
+    if i >= n then
+        b
+    else
+        pd_slots_out(pd_u32(b, buf_get_u64le(slots, i * 8)), slots, n, i + 1)
+fn pd_names(xs) =
+    let r = pd_names_go(xs, pd_u8(pd_new(), 0), Nil) in
+    let n = pd_len(xs, 0) in
+    let m = n * 2 + 1 in
+    let slots = buf_new(m * 8) in
+    let z = pd_slots(slots, m, r.at) in
+    let h = pd_words(pd_new(), [4026462206, 1, r.b.len]) in
+    let t = buf_to_str(r.b.buf, 0, r.b.len) in
+    {b: pd_u32(pd_slots_out(pd_u32(pd_s(h, t), m), slots, m, 0), n), at: r.at}
+
+## --- stream 1: which program this is, and that the names are the stream `names` ------------------------------------------
+fn pd_info(guid, names) =
+    let h = pd_s(pd_words(pd_new(), [20000404, 1, 1]), guid) in
+    let s = pd_z(pd_u32(h, 7), "/names") in
+    let slot = bit_and(pd_hash("/names"), 65535) % 8 in
+    pd_words(s, [1, 8, 1, bit_shl(1, slot), 0, 0, names, 0, 20140508])
+
+## --- streams 2 and 4: no type is described -----------------------------------------------------------------------------
+fn pd_types() = pd_words(pd_halves(pd_words(pd_new(), [20040203, 56, 4096, 4096, 0]), [65535, 65535]), [4, 262143, 0, 0, 0, 0, 0, 0])
+
+## --- the records of the symbols ------------------------------------------------------------------------------------------
+## a record is its length without these two bytes, its kind, what it says, and zeros up to a multiple of 4
+fn pd_rec(b, kind) = pd_u16(pd_u16(b, 0), kind)
+fn pd_end(b, start) = let c = pd_pad(b) in let z = pd_put_go(c.buf, start, c.len - start - 2, 2) in c
+## the module: its name, what made it, then the functions, each with the place of its own end
+fn pd_mod_head() =
+    let a = pd_u32(pd_new(), 4) in
+    let o = pd_end(pd_z(pd_u32(pd_rec(a, 4353), 0), "lume"), a.len) in
+    pd_end(pd_z(pd_halves(pd_u32(pd_rec(o, 4412), 3), [208, 1, 0, 0, 0, 1, 0, 0, 0]), "Lume"), o.len)
+fn pd_procs(b, fs, acc) =
+    match fs
+        Nil => {b: b, at: pd_rev(acc, Nil)}
+        Cons(f, t) =>
+            let s = b.len in
+            let r = pd_words(pd_rec(b, 4368), [0, 0, 0, f.n, 0, f.n, 0, f.o]) in
+            let e = pd_end(pd_z(pd_u8(pd_u16(r, 1), 0), f.nm), s) in
+            let x = pd_fix(e, s + 8, e.len) in
+            let d = pd_end(pd_rec(x, 6), x.len) in
+            pd_procs(d, t, Cons({nm: f.nm, o: s}, acc))
+## where a file is in the table of the files of the module: its name and, when it can be read, the SHA-256 of what it has
+fn pd_files(b, fs, at0, acc) = match fs
+    Nil        => {b: b, at: pd_rev(acc, Nil)}
+    Cons(f, t) => match at0
+        Nil        => {b: b, at: pd_rev(acc, Nil)}
+        Cons(n, u) => let h = pd_u32(b, n.o) in
+            let r = pd_pad(if count(f.sha) == 32 then pd_s(pd_u8(pd_u8(h, 32), 3), f.sha) else pd_u16(h, 0)) in
+            pd_files(r, t, u, Cons(b.len, acc))
+fn pd_nth(xs, i, d) = match xs
+    Nil        => d
+    Cons(h, t) => if i == 0 then h else pd_nth(t, i - 1, d)
+fn pd_line_rows(b, ls, base) = match ls
+    Nil        => b
+    Cons(l, t) => pd_line_rows(pd_u32(pd_u32(b, l.o - base), 2147483648 + l.l), t, base)
+## the lines of one function: where it is, its file, then {offset, line} for each statement
+fn pd_lines(b, fs, files) =
+    match fs
+        Nil => b
+        Cons(f, t) =>
+            let n = pd_len(f.ls, 0) in
+            let h = pd_words(b, [242, 24 + 8 * n]) in
+            let g = pd_u32(pd_halves(pd_u32(h, f.o), [1, 0]), f.n) in
+            pd_lines(pd_line_rows(pd_words(g, [pd_nth(files, f.f, 0), n, 12 + 8 * n]), f.ls, f.o), t, files)
+fn pd_module(x, names) =
+    let p = pd_procs(pd_mod_head(), x.funcs, Nil) in
+    let c = pd_files(pd_new(), x.files, names, Nil) in
+    let h = pd_s(pd_words(p.b, [244, c.b.len]), buf_to_str(c.b.buf, 0, c.b.len)) in
+    let l = pd_lines(h, x.funcs, c.at) in
+    {b: pd_u32(l, 0), syms: p.b.len, c13: l.len - p.b.len, at: p.at}
+
+## --- finding a symbol by its name ----------------------------------------------------------------------------------------
+## The records of the functions and of the labels are in one stream; each of the two tables has {place + 1, 1} for its
+## records in the order of 4096 groups, a bit for each group that has some, and where each of those begins.
+fn pd_refs(b, ps, acc) =
+    match ps
+        Nil => {b: b, at: acc}
+        Cons(p, t) =>
+            let s = b.len in
+            let r = pd_z(pd_u16(pd_words(pd_rec(b, 4389), [0, p.o]), 1), p.nm) in
+            pd_refs(pd_end(r, s), t, Cons({h: pd_hash(p.nm) % 4096, nm: p.nm, o: s, a: 0}, acc))
+fn pd_pubs(b, ps, acc) =
+    match ps
+        Nil => {b: b, at: acc}
+        Cons(p, t) =>
+            let s = b.len in
+            let r = pd_z(pd_u16(pd_words(pd_rec(b, 4366), [2, p.o]), 1), p.nm) in
+            pd_pubs(pd_end(r, s), t, Cons({h: pd_hash(p.nm) % 4096, nm: p.nm, o: s, a: p.o}, acc))
+fn pd_low(c) = if c >= 65 and c <= 90 then c + 32 else c
+fn pd_le_txt(a, b, i) =
+    if i >= count(a) then
+        true
+    else
+        let x = pd_low(ord_at(a, i)) in
+        let y = pd_low(ord_at(b, i)) in
+        if x == y then
+            pd_le_txt(a, b, i + 1)
+        else
+            x < y
+fn pd_le_name(a, b) =
+    if a.h != b.h then
+        a.h < b.h
+    else if count(a.nm) != count(b.nm) then
+        count(a.nm) < count(b.nm)
+    else
+        pd_le_txt(a.nm, b.nm, 0)
+fn pd_gsi_recs(b, rs) = match rs
+    Nil        => b
+    Cons(r, t) => pd_gsi_recs(pd_u32(pd_u32(b, r.o + 1), 1), t)
+fn pd_gsi_bits(bits, rs, i, last, acc) = match rs
+    Nil        => pd_rev(acc, Nil)
+    Cons(r, t) => if r.h == last then
+            pd_gsi_bits(bits, t, i + 1, last, acc)
+        else
+            let k = r.h / 8 in
+            let z = buf_set(bits, k, bit_or(buf_get(bits, k), bit_shl(1, r.h % 8))) in
+            pd_gsi_bits(bits, t, i + 1, r.h, Cons(i * 12, acc))
+fn pd_gsi(b, at0) =
+    let rs = pd_sort(at0, pd_le_name) in
+    let n = pd_len(rs, 0) in
+    let bits = buf_new(516) in
+    let starts = pd_gsi_bits(bits, rs, 0, 0 - 1, Nil) in
+    let h = pd_gsi_recs(pd_words(b, [4294967295, 4046391578, n * 8, 516 + 4 * pd_len(starts, 0)]), rs) in
+    pd_words(pd_s(h, buf_to_str(bits, 0, 516)), starts)
+fn pd_addrs(b, rs) = match rs
+    Nil        => b
+    Cons(r, t) => pd_addrs(pd_u32(b, r.o), t)
+fn pd_public(at0, nsec) =
+    let g = pd_gsi(pd_new(), at0) in
+    let n = pd_len(at0, 0) in
+    let h = pd_words(pd_new(), [g.len, n * 4, 0, 0, 0, 0, nsec]) in
+    pd_addrs(pd_s(h, buf_to_str(g.buf, 0, g.len)), pd_sort(at0, fn(a, b) => a.a <= b.a))
+
+## --- stream 3: the modules of the program (one), the sections, the files ----------------------------------------------------
+fn pd_u32at(s, i) = ord_at(s, i) + 256 * (ord_at(s, i + 1) + 256 * (ord_at(s, i + 2) + 256 * ord_at(s, i + 3)))
+fn pd_contrib(b, secs) = pd_words(pd_halves(pd_words(pd_halves(b, [1, 0]), [0, pd_u32at(secs, 8), pd_u32at(secs, 36)]), [0, 0]), [0, 0])
+## the sections of the image: readable 1, writable 2, executable 4, with 32-bit addresses 8; the last one is all the rest
+fn pd_secmap(b, secs, i, n) =
+    if i >= n then
+        pd_words(pd_halves(b, [520, 0, 0, n + 1, 65535, 65535]), [0, 4294967295])
+    else
+        let c = pd_u32at(secs, 40 * i + 36) in
+        let fl = 264 + bit_and(bit_shr(c, 30), 1) + 2 * bit_and(bit_shr(c, 31), 1) + 4 * bit_and(bit_shr(c, 29), 1) in
+        pd_secmap(pd_words(pd_halves(b, [fl, 0, 0, i + 1, 65535, 65535]), [0, pd_u32at(secs, 40 * i + 8)]), secs, i + 1, n)
+fn pd_file_offs(b, fs, o) = match fs
+    Nil        => b
+    Cons(f, t) => pd_file_offs(pd_u32(b, o), t, o + count(f.p) + 1)
+fn pd_file_txt(b, fs) = match fs
+    Nil        => b
+    Cons(f, t) => pd_file_txt(pd_z(b, f.p), t)
+fn pd_cat(b, c) = pd_s(b, buf_to_str(c.buf, 0, c.len))
+## `st` has the numbers of the streams {g, p, r, m, h} and the sizes of the module
+fn pd_dbi(x, st) =
+    let nsec = count(x.secs) / 40 in
+    let nf = pd_len(x.files, 0) in
+    let m0 = pd_contrib(pd_u32(pd_new(), 0), x.secs) in
+    let m1 = pd_words(pd_halves(m0, [0, st.m]), [st.syms, 0, st.c13]) in
+    let mi = pd_pad(pd_z(pd_z(pd_words(pd_halves(m1, [nf, 0]), [0, 0, 0]), "lume"), "lume")) in
+    let sc = pd_contrib(pd_u32(pd_new(), 4046371373), x.secs) in
+    let sm = pd_secmap(pd_halves(pd_new(), [nsec + 1, nsec + 1]), x.secs, 0, nsec) in
+    let fi = pd_pad(pd_file_txt(pd_file_offs(pd_halves(pd_new(), [1, nf, 0, nf]), x.files, 0), x.files)) in
+    let ec = pd_words(pd_u8(pd_words(pd_new(), [4026462206, 1, 1]), 0), [1, 0, 0]) in
+    let op = pd_halves(pd_new(), [65535, 65535, 65535, 65535, 65535, st.h, 65535, 65535, 65535, 65535, 65535]) in
+    let h1 = pd_halves(pd_words(pd_new(), [4294967295, 19990903, 1]), [st.g, 36363, st.p, 0, st.r, 0]) in
+    let h2 = pd_words(h1, [mi.len, sc.len, sm.len, fi.len, 0, 0, op.len, ec.len]) in
+    let h3 = pd_u32(pd_halves(h2, [0, 34404]), 0) in
+    pd_cat(pd_cat(pd_cat(pd_cat(pd_cat(pd_cat(h3, mi), sc), sm), fi), ec), op)
+
+## The bytes of a .pdb. x.guid: 16 bytes; x.secs: the section headers of the image (40 bytes each; the code is the first);
+## x.files: [{p: path, sha: 32 bytes or ""}]; x.funcs: [{nm, o: offset in the code, n: size, f: index of its file,
+## ls: [{o: offset in the code, l: line}]}]; x.pubs: [{nm, o}] every name with an address, the functions too.
+fn pdb_bytes(x) =
+    let names = pd_names(pd_paths(x.files, Nil)) in
+    let m = pd_module(x, names.at) in
+    let r1 = pd_refs(pd_new(), m.at, Nil) in
+    let r2 = pd_pubs(r1.b, x.pubs, Nil) in
+    let nsec = count(x.secs) / 40 in
+    let st = {g: 6, p: 7, r: 8, m: 9, h: 10, syms: m.syms, c13: m.c13} in
+    pd_msf([pd_new(), pd_info(x.guid, 5), pd_types(), pd_dbi(x, st), pd_types(), names.b, pd_gsi(pd_new(), r1.at), pd_public(r2.at, nsec), r2.b, m.b, pd_s(pd_new(), x.secs)])
+fn pd_paths(fs, acc) = match fs
+    Nil        => pd_rev(acc, Nil)
+    Cons(f, t) => pd_paths(t, Cons(f.p, acc))
+
+## --- how a function begins, for the table the system walks the stack with ---------------------------------------------------
+## A function that keeps its frame in %rbp needs two facts, whatever it does later: where %rbp was saved and that it is the
+## stack pointer of that moment. For the others it is every `push` and `sub` at the beginning. "" is a function that has
+## neither: the address to return to is on top of the stack, which is what the system assumes without a record.
+fn pd_eol(s, i, n) = if i >= n then n else if ord_at(s, i) == 10 then i else pd_eol(s, i + 1, n)
+fn pd_at(s, i, w) = i + count(w) <= count(s) and slice(s, i, i + count(w)) == w
+fn pd_regno(r) =
+    if r == "%rbx" then
+        3
+    else if r == "%rbp" then
+        5
+    else if r == "%rsi" then
+        6
+    else if r == "%rdi" then
+        7
+    else if r == "%r12" then
+        12
+    else if r == "%r13" then
+        13
+    else if r == "%r14" then
+        14
+    else if r == "%r15" then
+        15
+    else
+        0
+## what one register pushed is called: a register the callee keeps is restored, another is 8 bytes of the stack
+fn pd_push_code(off, r) = chr(off) + chr(if pd_regno(r) > 0 then 16 * pd_regno(r) else 2)
+fn pd_sub_code(off, k) = chr(off) + (if k <= 128 then chr(2 + 16 * (k / 8 - 1)) else chr(1) + chr(k / 8 % 256) + chr(k / 2048))
+fn pd_prolog(s, i, n, off, codes) =
+    let e = pd_eol(s, i, n) in
+    if e > i and ord_at(s, i) != 32 then
+        (if ord_at(s, i) == 46 then pd_prolog(s, e + 1, n, off, codes) else pd_unwind(off, codes, 0))
+    else if pd_at(s, i, "    pushq %r") then
+        let r = slice(s, i + 10, e) in
+        let o = off + (if pd_at(r, 0, "%r1") or r == "%r8" or r == "%r9" then 2 else 1) in
+        if o > 200 then
+            pd_unwind(off, codes, 0)
+        else
+            pd_prolog(s, e + 1, n, o, pd_push_code(o, r) + codes)
+    else if slice(s, i, e) == "    movq %rsp, %rbp" then
+        pd_unwind(off + 3, chr(off + 3) + chr(3) + codes, 5)
+    else if pd_at(s, i, "    subq $") and pd_at(s, e - 6, ", %rsp") then
+        let k = toint(slice(s, i + 10, e - 6)) in
+        let o = off + (if k < 128 then 4 else 7) in
+        if k < 8 or k % 8 != 0 or k > 524280 then
+            pd_unwind(off, codes, 0)
+        else
+            pd_unwind(o, pd_sub_code(o, k) + codes, 0)
+    else
+        pd_unwind(off, codes, 0)
+fn pd_unwind(off, codes, fp) =
+    if codes == "" then
+        ""
+    else
+        let k = count(codes) / 2 in
+        chr(1) + chr(off) + chr(k) + chr(fp) + codes + (if k % 2 == 1 then chr(0) + chr(0) else "")
+
+## --- the layer that answers the system calls on Windows --------------------------------------------------------------------
+## Its code goes from one function to a piece that lies far behind it, after other functions. Each piece between two labels
+## (a block) takes the frame of the function whose jumps reach it; a label that is called is a function of its own.
+## g = {s, n: blocks, pos: where each begins, idx: the hash table of their names, own: the number of the frame of each + 1,
+## ent: 1 for a function}
+fn pd_blocks_n(s, i, n, k) =
+    if i >= n then
+        k
+    else
+        let e = pd_eol(s, i, n) in
+        pd_blocks_n(s, e + 1, n, if pd_is_label(s, i, e) then k + 1 else k)
+fn pd_is_label(s, i, e) = e - i > 1 and ord_at(s, e - 1) == 58 and ord_at(s, i) != 32 and ord_at(s, i) != 35
+fn pd_blocks_fill(s, i, n, k, pos, idx, m) =
+    if i >= n then
+        buf_set_u64le(pos, 8 * k, n)
+    else
+        let e = pd_eol(s, i, n) in
+        if pd_is_label(s, i, e) then
+            let z = buf_set_u64le(pos, 8 * k, i) in
+            let y = buf_set_u64le(idx, 8 * pd_free(idx, m, pd_hash(slice(s, i, e - 1)) % m), k + 1) in
+            pd_blocks_fill(s, e + 1, n, k + 1, pos, idx, m)
+        else
+            pd_blocks_fill(s, e + 1, n, k, pos, idx, m)
+fn pd_free(idx, m, h) = if buf_get_u64le(idx, 8 * h) == 0 then h else pd_free(idx, m, (h + 1) % m)
+fn pd_block(g, nm) = pd_block_go(g, nm + ":" + chr(10), pd_hash(nm) % g.m)
+fn pd_block_go(g, w, h) =
+    let k = buf_get_u64le(g.idx, 8 * h) in
+    if k == 0 then
+        0 - 1
+    else if pd_at(g.s, buf_get_u64le(g.pos, 8 * (k - 1)), w) then
+        k - 1
+    else
+        pd_block_go(g, w, (h + 1) % g.m)
+fn pd_word2(s, i, e) = if i >= e then "" else if ord_at(s, i) == 32 then slice(s, i + 1, e) else pd_word2(s, i + 1, e)
+## every label after a `call` is the beginning of a function
+fn pd_called(g, i, n) =
+    if i >= n then
+        0
+    else
+        let e = pd_eol(g.s, i, n) in
+        let t = if pd_at(g.s, i, "    call ") then pd_block(g, slice(g.s, i + 9, e)) else 0 - 1 in
+        let z = if t >= 0 then buf_set(g.ent, t, 1) else g.ent in
+        pd_called(g, e + 1, n)
+fn pd_named_ent(g, k) =
+    if k >= g.n then
+        0
+    else
+        let z = if pd_named(ord_at(g.s, buf_get_u64le(g.pos, 8 * k))) then buf_set(g.ent, k, 1) else g.ent in
+        pd_named_ent(g, k + 1)
+## the blocks a block goes to: its jumps, and the next one when nothing ends it
+fn pd_goes(g, k, i, n, fall, acc) =
+    if i >= n then
+        (if fall and k + 1 < g.n then Cons(k + 1, acc) else acc)
+    else
+        let e = pd_eol(g.s, i, n) in
+        if pd_at(g.s, i, "    j") then
+            let t = pd_block(g, pd_word2(g.s, i + 4, e)) in
+            pd_goes(g, k, e + 1, n, not pd_at(g.s, i, "    jmp "), if t >= 0 then Cons(t, acc) else acc)
+        else
+            pd_goes(g, k, e + 1, n, (if e > i and ord_at(g.s, i) == 32 then not (slice(g.s, i, e) == "    ret") else fall), acc)
+fn pd_body(g, k) = pd_eol(g.s, buf_get_u64le(g.pos, 8 * k), count(g.s)) + 1
+fn pd_flow(g, work, fr) = match work
+    Nil        => 0
+    Cons(k, t) => if buf_get_u64le(g.own, 8 * k) != 0 then
+            pd_flow(g, t, fr)
+        else
+            let z = buf_set_u64le(g.own, 8 * k, fr) in
+            pd_flow(g, pd_to(g, pd_goes(g, k, pd_body(g, k), buf_get_u64le(g.pos, 8 * (k + 1)), true, Nil), t), fr)
+fn pd_to(g, ks, work) = match ks
+    Nil        => work
+    Cons(k, t) => pd_to(g, t, if buf_get(g.ent, k) == 1 or buf_get_u64le(g.own, 8 * k) != 0 then work else Cons(k, work))
+## the record of a frame for code after its beginning: everything has happened already
+fn pd_later(u) =
+    if u == "" then
+        ""
+    else
+        slice(u, 0, 1) + chr(0) + slice(u, 2, 4) + pd_later_go(u, 4, 4 + 2 * ord_at(u, 2), "") + slice(u, 4 + 2 * ord_at(u, 2), count(u))
+fn pd_later_go(u, i, n, acc) =
+    if i >= n then
+        acc
+    else if ord_at(u, i + 1) == 1 then
+        pd_later_go(u, i + 4, n, acc + chr(0) + slice(u, i + 1, i + 4))
+    else
+        pd_later_go(u, i + 2, n, acc + chr(0) + slice(u, i + 1, i + 2))
+fn pd_frames(g, k, us, n) =
+    if k >= g.n then
+        {us: us, n: n}
+    else if buf_get(g.ent, k) == 1 then
+        let u = pd_prolog(g.s, pd_body(g, k), count(g.s), 0, "") in
+        let v = pd_later(u) in
+        let j = pd_index_txt(us, v, n) in
+        let z = pd_flow(g, [k], j) in
+        pd_frames(g, k + 1, (if j > n then Cons(v, us) else us), if j > n then j else n)
+    else
+        pd_frames(g, k + 1, us, n)
+## the number of a record: the last one added is first in the list and has the number `n`; a new one gets n + 1
+fn pd_index_txt(us, v, n) = pd_index_go(us, v, n, n)
+fn pd_index_go(us, v, i, n) = match us
+    Nil        => n + 1
+    Cons(h, t) => if h == v then i else pd_index_go(t, v, i - 1, n)
+## a label for each function, and for each block whose frame is not the one of the block before it
+fn pd_pieces(g, k, us, n, cur, acc) =
+    if k >= g.n then
+        pd_rev(acc, Nil)
+    else
+        let p = buf_get_u64le(g.pos, 8 * k) in
+        let nm = slice(g.s, p, pd_body(g, k) - 2) in
+        let fr = buf_get_u64le(g.own, 8 * k) in
+        if buf_get(g.ent, k) == 1 then
+            pd_pieces(g, k + 1, us, n, fr, Cons({nm: nm, u: pd_prolog(g.s, pd_body(g, k), count(g.s), 0, "")}, acc))
+        else if fr == 0 or fr == cur then
+            pd_pieces(g, k + 1, us, n, cur, acc)
+        else
+            pd_pieces(g, k + 1, us, n, fr, Cons({nm: nm, u: pd_nth(us, n - fr, "")}, acc))
+fn pd_layer(s) =
+    let n = pd_blocks_n(s, 0, count(s), 0) in
+    let m = 2 * n + 1 in
+    let g = {s: s, n: n, m: m, pos: buf_new(8 * n + 8), idx: buf_new(8 * m), own: buf_new(8 * n + 8), ent: buf_new(n + 1)} in
+    let z1 = pd_blocks_fill(s, 0, count(s), 0, g.pos, g.idx, m) in
+    let z2 = pd_called(g, 0, count(s)) in
+    let z3 = pd_named_ent(g, 0) in
+    let f = pd_frames(g, 0, Nil, 0) in
+    pd_pieces(g, 0, f.us, f.n, 0, Nil)
+## the labels of a program: the layer begins at __win_syscall, and the code ends where its data begins
+fn pd_all_labels(asm) =
+    let i = pd_find(asm, "\n__win_syscall:\n", 0, count(asm)) + 1 in
+    if i == 0 then
+        pd_labels(asm, 0, count(asm), true, Nil)
+    else
+        pd_join(pd_labels(slice(asm, 0, i), 0, i, true, Nil), pd_layer(pd_only_code(asm, i, count(asm), true, strb_new())))
+fn pd_join(a, b) = pd_rev(pd_rev(a, Nil), b)
+## the text without what is not code
+fn pd_only_code(s, i, n, code, b) =
+    if i >= n then
+        strb_text(b)
+    else
+        let e = pd_eol(s, i, n) in
+        if e - i >= 9 and ord_at(s, i) == 32 and ord_at(s, i + 4) == 46 and pd_is_sect(s, i) then
+            pd_only_code(s, e + 1, n, pd_is_text(s, i, e), b)
+        else
+            pd_only_code(s, e + 1, n, code, if code and e > i then strb_add(b, slice(s, i, e) + "\n") else b)
+
+## --- what is added to the assembly ----------------------------------------------------------------------------------------
+fn pd_is_text(s, i, e) = pd_at(s, i, "    .section .text") or slice(s, i, e) == "    .text"
+fn pd_is_sect(s, i) = pd_at(s, i, "    .section") or pd_at(s, i, "    .text")
+## the named labels of the code, in their order: {nm, u: its record or ""}; the top level of the program is .Lmain_top
+fn pd_labels(s, i, n, code, acc) =
+    if i >= n then
+        pd_rev(acc, Nil)
+    else
+        let e = pd_eol(s, i, n) in
+        if e == i then
+            pd_labels(s, e + 1, n, code, acc)
+        else if ord_at(s, i) == 32 then
+            pd_labels(s, e + 1, n, (if e - i >= 9 and ord_at(s, i + 4) == 46 and pd_is_sect(s, i) then pd_is_text(s, i, e) else code), acc)
+        else if code and ord_at(s, e - 1) == 58 and (pd_named(ord_at(s, i)) or pd_at(s, i, ".Lmain_top:")) and not pd_at(s, i, "__lume_uf_") then
+            pd_labels(s, e + 1, n, code, Cons({nm: slice(s, i, e - 1), u: pd_prolog(s, e + 1, n, 0, "")}, acc))
+        else
+            pd_labels(s, e + 1, n, code, acc)
+fn pd_named(c) = c != 46 and c != 35 and not(c >= 48 and c <= 57)
+## `# file <path>` lines at the head of the assembly: the files of the table, in its order
+fn pd_heads(s, i, acc) =
+    if pd_at(s, i, "# file ") then
+        let e = pd_eol(s, i, count(s)) in
+        pd_heads(s, e + 1, Cons(slice(s, i + 7, e), acc))
+    else
+        pd_rev(acc, Nil)
+fn pd_kinds(ls, acc) = match ls
+    Nil        => pd_rev(acc, Nil)
+    Cons(l, t) => pd_kinds(t, if l.u == "" or pd_has(acc, l.u) then acc else Cons(l.u, acc))
+fn pd_has(xs, x) = match xs
+    Nil        => false
+    Cons(h, t) => h == x or pd_has(t, x)
+fn pd_kind_at(ks, u, o) = match ks
+    Nil        => 0
+    Cons(h, t) => if h == u then o else pd_kind_at(t, u, o + count(h))
+fn pd_framed(ls, n) = match ls
+    Nil        => n
+    Cons(l, t) => pd_framed(t, if l.u == "" then n else n + 1)
+fn pd_sum(ks, n) = match ks
+    Nil        => n
+    Cons(h, t) => pd_sum(t, n + count(h))
+fn pd_quads(b, ls) = match ls
+    Nil        => b
+    Cons(l, t) => pd_quads(strb_add(strb_add(strb_add(b, "    .quad "), l.nm), "\n"), t)
+fn pd_longs(b, n) = if n <= 0 then b else pd_longs(strb_add(b, "    .long 0\n"), n - 1)
+fn pd_bytes_txt(b, s, i) =
+    if i >= count(s) then
+        b
+    else
+        pd_bytes_txt(strb_add(b, "    .byte " + str(ord_at(s, i)) + "\n"), s, i + 1)
+fn pd_kinds_txt(b, ks) = match ks
+    Nil        => b
+    Cons(h, t) => pd_kinds_txt(pd_bytes_txt(b, h, 0), t)
+fn pd_mark() = "LUMEPD" + "B1"
+fn pd_up4(n) = (n + 3) / 4 * 4
+## The data of the plan, at a multiple of 8: the mark (16 bytes), its own address, the one of the table, the ones of the
+## labels, then room for the record that names the .pdb (28 + 24 + the path), the records of the beginnings, and 12
+## bytes for each function that has one.
+fn pdb_plan(asm, path) =
+    let ls = pd_all_labels(asm) in
+    let ks = pd_kinds(ls, Nil) in
+    let dbg = pd_up4(52 + count(path) + 1) in
+    let fr = pd_framed(ls, 0) in
+    let a = strb_add(strb_new(), "\n    .section .rodata\n    .balign 8\n__lume_pdbmark:\n    .asciz \"" + pd_mark() + "\"\n    .balign 8\n    .quad __lume_pdbmark\n    .quad __lume_fntab\n") in
+    let b = pd_kinds_txt(pd_longs(pd_quads(a, ls), dbg / 4), ks) in
+    {text: strb_text(strb_add(pd_longs(b, 3 * fr), "    .section .text\n")), ok: pd_find(asm, "\n__lume_fntab:\n", 0, count(asm)) >= 0, path: path, files: pd_heads(asm, 0, Nil), ls: ls, ks: ks, n: pd_len(ls, 0), dbg: dbg, fr: fr, ksz: pd_sum(ks, 0)}
+fn pd_find(s, w, i, n) =
+    if i + count(w) > n then
+        0 - 1
+    else if ord_at(s, i) == ord_at(w, 0) and slice(s, i, i + count(w)) == w then
+        i
+    else
+        pd_find(s, w, i + 1, n)
+
+fn pd_public_names(ls, acc) = match ls
+    Nil        => pd_rev(acc, Nil)
+    Cons(l, t) => pd_public_names(t, if pd_named(ord_at(l.nm, 0)) then Cons(l, acc) else acc)
+
+## --- after lasm -------------------------------------------------------------------------------------------------------------
+fn pd_u64at(s, i) = pd_u32at(s, i) + 4294967296 * pd_u32at(s, i + 4)
+fn pd_zend(s, i) = if i >= count(s) or ord_at(s, i) == 0 then i else pd_zend(s, i + 1)
+fn pd_zstr(s, i) = slice(s, i, pd_zend(s, i))
+## {nm, o: offset in the code, u} of each label
+fn pd_where(s, i, ls, code, acc) = match ls
+    Nil        => pd_rev(acc, Nil)
+    Cons(l, t) => pd_where(s, i + 8, t, code, Cons({nm: if l.nm == ".Lmain_top" then "__lume_main" else l.nm, o: pd_u64at(s, i) - code, u: l.u}, acc))
+## the rows of the table as {o, nm, f: index of the file or -1, l}; g = {s, d: file offset minus address, code, fp: the addresses of the file names}
+fn pd_rows(g, i, k, acc) =
+    if k == 0 then
+        {i: i, acc: acc}
+    else
+        let fa = pd_u64at(g.s, i + 16) in
+        pd_rows(g, i + 32, k - 1, Cons({o: pd_u64at(g.s, i) - g.code, nm: pd_zstr(g.s, pd_u64at(g.s, i + 8) + g.d), f: if fa == 0 then 0 - 1 else pd_index(g.fp, fa, 0), l: pd_u64at(g.s, i + 24)}, acc))
+fn pd_index(xs, x, i) = match xs
+    Nil        => 0 - 1
+    Cons(h, t) => if h == x then i else pd_index(t, x, i + 1)
+fn pd_lns(g, i, k, acc) =
+    if k == 0 then
+        pd_rev(acc, Nil)
+    else
+        pd_lns(g, i + 16, k - 1, Cons({o: pd_u64at(g.s, i) - g.code, l: pd_u64at(g.s, i + 8)}, acc))
+## the addresses of the names of the files: the first name is at the lowest one, the others follow it
+fn pd_low_file(s, i, k, m) =
+    if k == 0 then
+        m
+    else
+        let a = pd_u64at(s, i + 16) in
+        pd_low_file(s, i + 32, k - 1, if a != 0 and (m == 0 or a < m) then a else m)
+fn pd_file_at(s, d, a, n, acc) =
+    if n == 0 or a == 0 then
+        pd_rev(acc, Nil)
+    else
+        pd_file_at(s, d, pd_zend(s, a + d) - d + 1, n - 1, Cons(a, acc))
+## Each function gets the lines between its place and the next label's. A statement of the top level is a row of its own.
+fn pd_funcs(ls, rows, lns, size, acc) =
+    match ls
+        Nil => pd_rev(acc, Nil)
+        Cons(l, t) =>
+            let e = pd_next_at(t, size) in
+            let r = pd_skip(rows, l.o) in
+            let k = pd_skip(lns, l.o) in
+            match r
+                Nil => pd_rev(acc, Nil)
+                Cons(h, u) =>
+                    if h.o != l.o or e <= l.o then
+                        pd_funcs(t, r, k, size, acc)
+                    else
+                        let home = (if h.f < 0 then pd_first_f(u, e) else h) in
+                        let ln = pd_take_lns(k, u, e, home.l, (if h.f < 0 then Nil else [{o: l.o, l: h.l}])) in
+                        pd_funcs(t, r, k, size, if home.f < 0 then acc else Cons({nm: (if l.nm == "__lume_main" then l.nm else h.nm), o: l.o, n: e - l.o, f: home.f, ls: pd_from(ln, l.o)}, acc))
+fn pd_next_at(ls, size) = match ls
+    Nil        => size
+    Cons(h, t) => h.o
+fn pd_skip(xs, o) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.o < o then pd_skip(t, o) else xs
+fn pd_first_f(rows, e) = match rows
+    Nil        => {o: 0, nm: "", f: 0 - 1, l: 0}
+    Cons(h, t) => if h.o >= e then {o: 0, nm: "", f: 0 - 1, l: 0} else if h.f >= 0 then h else pd_first_f(t, e)
+## the lines below `e`, from the two lists, in the order of their places; line 0 is the one of the function; `acc` has the last first
+fn pd_take_lns(lns, rows, e, mine, acc) =
+    let a = pd_head(lns) in
+    let b = pd_head(rows) in
+    if a.o >= e and b.o >= e then
+        pd_rev(acc, Nil)
+    else if a.o < b.o then
+        pd_take_lns(pd_tail(lns), rows, e, mine, pd_add_ln(acc, a.o, if a.l == 0 then mine else a.l))
+    else
+        pd_take_lns(lns, pd_tail(rows), e, if b.l > 0 then b.l else mine, if b.l > 0 then pd_add_ln(acc, b.o, b.l) else acc)
+fn pd_head(xs) = match xs
+    Nil        => {o: 1152921504606846975, l: 0}
+    Cons(h, t) => {o: h.o, l: h.l}
+fn pd_tail(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => t
+fn pd_add_ln(acc, o, l) =
+    match acc
+        Nil => [{o: o, l: l}]
+        Cons(h, t) => if h.o == o then Cons({o: o, l: l}, t) else if h.l == l then acc else Cons({o: o, l: l}, acc)
+## what comes before the first statement belongs to it
+fn pd_from(ls, o) = match ls
+    Nil        => Nil
+    Cons(h, t) => Cons({o: o, l: h.l}, t)
+## the files as the debugger wants them
+fn pd_path_win(p, i, acc) =
+    if i >= count(p) then
+        acc
+    else
+        pd_path_win(p, i + 1, acc + (if at(p, i) == "/" then chr(92) else at(p, i)))
+fn pd_unhex(h, i, acc) =
+    if i + 1 >= count(h) then
+        acc
+    else
+        pd_unhex(h, i + 2, acc + chr(16 * pd_nib(ord_at(h, i)) + pd_nib(ord_at(h, i + 1))))
+fn pd_nib(c) = if c >= 97 then c - 87 else if c >= 65 then c - 55 else c - 48
+fn pd_srcs(ps, acc) = match ps
+    Nil        => pd_rev(acc, Nil)
+    Cons(p, t) => let w = if count(p) > 2 and at(p, 1) == ":" then pd_path_win(p, 0, "") else p in
+        pd_srcs(t, Cons({p: w, sha: if fs_path_exists(p) == 1 then pd_unhex(fs_sha256_file(p), 0, "") else ""}, acc))
+## 12 bytes for each function that has a record: where it begins, where it ends, where the record is
+fn pd_pdata(b, ls, size, g) =
+    match ls
+        Nil => b
+        Cons(l, t) => pd_pdata((if l.u == "" then b else pd_words(b, [g.rva + l.o, g.rva + pd_next_at(t, size), g.krva + pd_kind_at(g.ks, l.u, 0)])), t, size, g)
+fn pdb_finish(plan, exe, pdb) =
+    let s = fs_read_file(exe) in
+    let m = (if count(s) < 1024 then 0 - 1 else pd_find(s, pd_mark() + chr(0), 0, count(s))) in
+    if not plan.ok then
+        "the program has no table of functions"
+    else if m < 0 then
+        "the mark is not in " + exe
+    else
+        pd_finish2(plan, exe, pdb, s, m)
+fn pd_finish2(plan, exe, pdb, s, m) =
+    let pe = pd_u32at(s, 60) in
+    let nsec = ord_at(s, pe + 6) in
+    let base = pd_u64at(s, pe + 48) in
+    let hd = pe + 24 + ord_at(s, pe + 20) + 256 * ord_at(s, pe + 21) in
+    let secs = slice(s, hd, hd + 40 * nsec) in
+    let code = base + pd_u32at(secs, 12) in
+    let size = pd_u32at(secs, 8) in
+    let d = m - pd_u64at(s, m + 16) in
+    let ls = pd_where(s, m + 32, plan.ls, code, Nil) in
+    let tab = pd_u64at(s, m + 24) + d in
+    let n = pd_u64at(s, tab) in
+    let fps = pd_file_at(s, d, pd_low_file(s, tab + 16, n, 0), pd_len(plan.files, 0), Nil) in
+    let g = {s: s, d: d, code: code, fp: fps} in
+    let rows = pd_rows(g, tab + 16, n, Nil) in
+    let lns = pd_lns(g, rows.i + 8, pd_u64at(s, rows.i), Nil) in
+    let sorted = pd_sort(pd_rev(rows.acc, Nil), fn(a, b) => a.o <= b.o) in
+    let funcs = pd_funcs(ls, sorted, lns, size, Nil) in
+    let files = pd_srcs(plan.files, Nil) in
+    let q = m + 32 + 8 * plan.n in
+    let kq = q + plan.dbg in
+    let pq = kq + plan.ksz in
+    let frva = pd_u64at(s, m + 16) - base - m in
+    let pdata = pd_pdata(pd_new(), ls, size, {rva: code - base, krva: kq + frva, ks: plan.ks}) in
+    let guid = slice(pd_unhex(lc_sha256(s + pdb), 0, ""), 0, 16) in
+    let dir = pd_words(pd_new(), [0, 0, 0, 2, 24 + count(plan.path) + 1, q + 28 + frva, q + 28]) in
+    let rec = pd_z(pd_u32(pd_s(pd_s(dir, "RSDS"), guid), 1), plan.path) in
+    let dd = pe + 24 + 112 in
+    let out = buf_from_str(s) in
+    let z1 = buf_copy(out, q, rec.buf, 0, rec.len) in
+    let z2 = buf_copy(out, pq, pdata.buf, 0, pdata.len) in
+    let z3 = pd_put_go(out, dd + 24, pq + frva, 4) in
+    let z4 = pd_put_go(out, dd + 28, pdata.len, 4) in
+    let z5 = pd_put_go(out, dd + 48, q + frva, 4) in
+    let z6 = pd_put_go(out, dd + 52, 28, 4) in
+    let w1 = fs_write_sync(pdb, pdb_bytes({guid: guid, secs: secs, files: files, funcs: funcs, pubs: pd_public_names(ls, Nil)})) in
+    if w1 != 1 then
+        "cannot write " + pdb
+    else if fs_write_sync(exe, buf_to_str(out, 0, count(s))) != 1 then
+        "cannot write " + exe
+    else
+        ""
+
+## --- tests ------------------------------------------------------------------------------------------------------------------
+fn pd_t_x(funcs, pubs) = {guid: "0123456789abcdef", secs: ".text" + chr(0) + chr(0) + chr(0) + pd_t_le(4096, 4) + pd_t_le(4096, 4) + pd_t_le(0, 20) + pd_t_le(1610612768, 4), files: [{p: "C:\\a\\x.src", sha: ""}], funcs: funcs, pubs: pubs}
+fn pd_t_le(v, n) = if n == 0 then "" else chr(v % 256) + pd_t_le(v / 256, n - 1)
+## the stream `k` of a .pdb, read back through its directory
+fn pd_t_stream(s, k) =
+    let lst = pd_u32at(s, 52) * 4096 in
+    let dsz = pd_u32at(s, 44) in
+    let dir = pd_t_gather(s, lst, pd_need(dsz), dsz, "") in
+    let n = pd_u32at(dir, 0) in
+    let o = pd_t_before(dir, k, 0, 4 + 4 * n) in
+    pd_t_gather2(s, dir, o, pd_need(pd_u32at(dir, 4 + 4 * k)), pd_u32at(dir, 4 + 4 * k), "")
+fn pd_t_before(dir, k, i, o) =
+    if i == k then
+        o
+    else
+        pd_t_before(dir, k, i + 1, o + 4 * pd_need(pd_u32at(dir, 4 + 4 * i)))
+fn pd_t_gather(s, at0, n, left, acc) = pd_t_gather2(s, s, at0, n, left, acc)
+fn pd_t_gather2(s, l, at0, n, left, acc) =
+    if n <= 0 then
+        acc
+    else
+        let b = pd_u32at(l, at0) * 4096 in
+        let k = if left < 4096 then left else 4096 in
+        pd_t_gather2(s, l, at0 + 4, n - 1, left - k, acc + slice(s, b, b + k))
+fn pd_t_many(i, acc) = if i < 0 then acc else pd_t_many(i - 1, Cons({nm: pd_t_long(7, "n") + "_" + str(i), o: i}, acc))
+fn test_container_reads_back() =
+    let s = pdb_bytes(pd_t_x([{nm: "go", o: 16, n: 32, f: 0, ls: [{o: 16, l: 3}, {o: 20, l: 4}]}], [{nm: "go", o: 16}])) in
+    count(s) % 4096 == 0 and pd_u32at(s, 40) * 4096 == count(s) and pd_u32at(pd_t_stream(s, 1), 0) == 20000404 and slice(pd_t_stream(s, 1), 12, 28) == "0123456789abcdef" and count(pd_t_stream(s, 2)) == 56 and pd_u32at(pd_t_stream(s, 3), 4) == 19990903 and count(pd_t_stream(s, 10)) == 40
+fn pd_t_long(k, s) = if k == 0 then s else pd_t_long(k - 1, s + s)
+fn test_more_than_one_map_of_blocks() =
+    let pubs = pd_t_many(130000, Nil) in
+    let s = pdb_bytes(pd_t_x(Nil, pubs)) in
+    let r = pd_t_stream(s, 8) in
+    count(s) > 4096 * 4098 and pd_u32at(s, 40) * 4096 == count(s) and ord_at(s, 4096) == 0 and pd_find(r, "n_130000", count(r) - 64, count(r)) > 0
+fn test_hash_of_a_name() = pd_hash("") == 539231232 and pd_hash("abcd") != pd_hash("abce") and pd_hash("ABCD") == pd_hash("abcd")
+fn test_beginning_of_a_function() =
+    let f = "    pushq %rbp\n    movq %rsp, %rbp\n    subq $48, %rsp\n" in
+    let g = "    pushq %rbx\n    pushq %rax\n    pushq %r12\n    subq $40, %rsp\n    ret\n" in
+    let h = "    subq $264, %rsp\n" in
+    let u = pd_prolog(g, 0, count(g), 0, "") in
+    pd_prolog(f, 0, count(f), 0, "") == chr(1) + chr(4) + chr(2) + chr(5) + chr(4) + chr(3) + chr(1) + chr(80) and u == chr(1) + chr(8) + chr(4) + chr(0) + chr(8) + chr(66) + chr(4) + chr(192) + chr(2) + chr(2) + chr(1) + chr(48) and pd_prolog(h, 0, count(h), 0, "") == chr(1) + chr(7) + chr(2) + chr(0) + chr(7) + chr(1) + chr(33) + chr(0) and pd_prolog("    ret\n", 0, 8, 0, "") == ""
+fn test_frames_follow_the_jumps() =
+    let s = "a:\n    pushq %rbp\n    movq %rsp, %rbp\n    cmpq $1, %rax\n    je .Lfar\n    call .Lhelp\n.Lback:\n    popq %rbp\n    ret\nb:\n    ret\n.Lhelp:\n    subq $40, %rsp\n    jmp .Lhend\n.Lfar:\n    xorq %rax, %rax\n    jmp .Lback\n.Lhend:\n    addq $40, %rsp\n    ret\n" in
+    let a = pd_layer(s) in
+    let f = chr(1) + chr(4) + chr(2) + chr(5) + chr(4) + chr(3) + chr(1) + chr(80) in
+    str_join(pd_t_nms(a), " ") == "a b .Lhelp .Lfar .Lhend" and (pd_nth(a, 0, {nm: "", u: ""})).u == f and (pd_nth(a, 1, {nm: "", u: "x"})).u == "" and (pd_nth(a, 3, {nm: "", u: ""})).u == chr(1) + chr(0) + chr(2) + chr(5) + chr(0) + chr(3) + chr(0) + chr(80) and (pd_nth(a, 4, {nm: "", u: ""})).u == chr(1) + chr(0) + chr(1) + chr(0) + chr(0) + chr(66) + chr(0) + chr(0)
+fn pd_t_nms(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(h.nm, pd_t_nms(t))
+fn test_sort_keeps_the_order_of_equals() =
+    let r = pd_sort([{k: 2, v: 1}, {k: 1, v: 2}, {k: 2, v: 3}, {k: 1, v: 4}, {k: 0, v: 5}], fn(a, b) => a.k <= b.k) in
+    str_join(pd_t_vs(r), "") == "52413"
+fn pd_t_vs(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(str(h.v), pd_t_vs(t))
+fn test_lines_of_a_function() =
+    let ls = [{nm: "f", o: 0, u: ""}, {nm: "rt", o: 40, u: ""}, {nm: "__lume_main", o: 60, u: ""}] in
+    let rows = [{o: 0, nm: "f", f: 0, l: 3}, {o: 60, nm: "<top level>", f: 0 - 1, l: 0}, {o: 64, nm: "p", f: 1, l: 9}] in
+    let fs = pd_funcs(ls, rows, [{o: 4, l: 4}, {o: 8, l: 0}, {o: 12, l: 5}], 100, Nil) in
+    match fs
+        Nil => false
+        Cons(a, t) => match t
+            Nil => false
+            Cons(b, u) => pd_len(u, 0) == 0 and a.nm == "f" and a.n == 40 and pd_len(a.ls, 0) == 4 and b.nm == "__lume_main" and b.f == 1 and b.n == 40 and pd_head(b.ls).o == 60 and pd_head(b.ls).l == 9

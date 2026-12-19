@@ -35,6 +35,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   it (`pty_usual_signals`, `pty_heed`). A test run in the background of a shell has SIGINT ignored: that is how it was found.
 - IN 2026.51.12: 83 without http3 (with it in the version after: `hq_elsewhere`, gen and proof in the identifiers), `httpd` changes its program while it serves (option `next`, `hn_*` in httpd.src: the first process keeps the socket and lends it to
   the next program through LUME_HTTPD_TAKE), `lume run --watch` (`lwr_*` in the driver); `os_kill` is Lume source (rt_fs.src) and reaches any process of the user on Windows.
+- AFTER 2026.51.13 (goes in 2026.51.14): 95, `lume build -g` on the three systems (`pdb.src`: the .pdb and .pdata; `ldf_*` in 07_driver; `dw_*` / `mo_dbg` in lasm;
+  `scripts/symbols_selftest.src`). `--critical` keeps every function. `tests/harness/synergy_gate.src` needs `build/bin/lsafety_envelope.bundled.src`. Requests 177 (say when the battery passed) and 178 (`check --full` slower?).
 - INSTALLED: C:\Lume at the version 2026.51.13 (50 tools, 0 differ), channel `daily` on it. The Mac has the same code. The two homes are at
   fdf267af until the owner runs `_reinstall_homes2.sh`. NO whole battery since 9e023d32; the Acer is offline since 19:07 of 2026-12-18.
 - DONE ON 2026-12-19 (docs/47 has each): 119 coverage, 118 `lume fuzz`, 176, 20, 26, 72, 122 (`channel add` refuses a version with something gone), 101 (calls after a

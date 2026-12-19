@@ -164,7 +164,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 95 | Debug symbols: DWARF in ELF, CodeView / PDB in PE, with source lines | open |
+| 95 | Debug symbols: DWARF in ELF, CodeView / PDB in PE, with source lines | done, 2026-12-19: `lume build -g` on the three systems, in programs, dynamic ones and libraries (`pdb.src`, `ldf_*` in the compiler, `dw_*` / `mo_*` in lasm); `scripts/symbols_selftest.src`. Read with gdb, addr2line, atos, dwarfdump and dbghelp.dll. Left out: the values of the variables; a breakpoint on a function copied into its caller is never met |
 | 96 | `lume debug`: breakpoints, steps, readable lists and ADTs; VS Code | open |
 | 97 | Name and line in every runtime stop | done (2026-12-19): the line where the statement begins (`lln_*` in 05_codegen, `rtt_linen` in rt_trace.src), also for a contract that does not hold; the line of the function where the statement cannot be told for certain, in a tight loop and in an `--incremental` build. `LUME_LINES=off` leaves it out |
 | 98 | Sampling profiler, flame graph, memory profile | done 2026-12-19: `lume run --profile --flame=f.svg --flame-memory=m.svg` (`rt_prof.src`, `flame.src`): the tree of calls is kept exactly, not sampled, the same way on the three systems; SVG or folded stacks, KiB per function in the table. `scripts/flame_selftest.src` |
@@ -286,3 +286,5 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 174 | Found here: macOS refused `net_udp_send_to` with an IPv4 address on a socket bound to `::` (item 162 on the Mac) | done 2026-12-18: `__rt_udp_to` in the runtime writes it as `::ffff:a.b.c.d` |
 | 175 | Found here, in the round on macOS: `kafka_ok` did not compile any more ([C0012], a shift count of -1) | done 2026-12-18: the count became a literal when a call was replaced by the body of the function, in a branch that never runs. The check looks at the text of the program now (`lsh_chk`); `shift_dead_ok.src` |
 | 176 | A test that could not run says so: today the tests of the databases and queues answer `ok` without a server, and nothing of the module ran (found with --coverage) | done, 2026-12-19: `std/testing`, `lume test --no-skip` |
+| 177 | LumeDesk: say when the whole battery has passed on Windows and Linux; their next version is made with that delivery | open, 2026-12-19: the last whole battery is of 9e023d32, and the machine that runs it has been off since 2026-12-18 |
+| 178 | LumeDesk: `check --full` of their program took 25.9 and 23.9 s with fb8407d4; with 53b1052d it was 20.8 and 16.9 s (not measured side by side) | open, 2026-12-19: to measure the two versions on one machine |
