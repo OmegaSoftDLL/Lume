@@ -2,6 +2,16 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.7
+
+Since 2026.51.6.
+
+- `http_parse_url` answers `ok` 0 for a port past 65535 (it answered 1, or stopped with an overflow).
+- `yaml_parse`: `\x41`, `\U0001F600`, `\0`, `\a`, `\b`, `\e`, `\f`, `\v`, `\N`, `\_`, `\L`, `\P` and `\ ` between double quotes are the characters they name; they
+  stayed as they were written.
+- The compiler's [T2101] begins with the function: `[T2101]: in 'name': this value has no field ..`, and is told where the field is read.
+- `lume fuzz` is a new command; functions named `fuzz_..` mean nothing to the other commands.
+
 ## 2026.51.6
 
 Since 2026.51.5.

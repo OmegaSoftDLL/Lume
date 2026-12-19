@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume fuzz <file.src>`: calls each `fn fuzz_name(data)` with inputs it makes, led by the places of the program they reach; an input that fails
+  is shortened, kept and run again with `--replay`. `tests/fuzz/readers_fuzz.src` does it to the readers of the library.
 - `std/testing`: `skip_test(why)`, `skip_without(variable)`: a test that cannot run here is told as `skip` with its reason and counted apart; `lume test
   --no-skip` takes it for a failure. The tests of the library that need a server, a runtime or another system use it: they answered `ok` before.
 - `lume test --coverage[=<module>,..]`: the functions, branches and arms of `match` that no test runs, with their lines; several test files are added up,
@@ -104,6 +106,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `http`: a port, a status, a `Content-Length` or the size of a piece with twenty digits, all written by the other side, stopped the program with an
+  integer overflow; `http_parse_url` refuses a port past 65535. The same overflow in the numbers of a `regex` pattern, a `TZ` rule, a version.
+- `redact`: a token that stands where a name does (`xoxb-..: value`) stayed in the text, and so did a JWT at the end of a sentence.
+- `yaml`: a `\u` without four hexadecimal digits stopped the program; the other escapes of a text between double quotes (`\x41`, `\U0001F600`,
+  `\0`, `\e` .., and the two `\u` of one character) are read.
+- [T2101] (a field a record does not have) was told at the first field of that name in the program, often in a module of the library; it is
+  told where the field is read, with the name of the function.
+- `lume test --coverage=json` measured nothing when the program imports `std/json`.
 - A function that ends by calling itself with more than 6 parameters took a whole number that does not fit 63 bits (from `buf_get_u64le`,
   `bit_shl`) for an address after the first turn: a wrong answer without an error. The turn goes through the check of the numbers again.
 - The compiler stopped with an integer overflow on arithmetic between very large constants.
