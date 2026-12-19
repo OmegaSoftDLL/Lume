@@ -10,6 +10,9 @@ Since 2026.51.8.
 - The calls after an error: a line that would repeat the one above it is counted (`  (the line above, 261935 times more)`), and they are written also after a
   stack overflow, an invalid memory access and the heap cap. Who reads stderr of these three finds more lines than before. The exit status is the same.
 - `LUME_CRASH_FILE` is a new variable; without it nothing is written to a file.
+- The installer waits while a command runs from the folder it would change, and stops with status 3, nothing changed, when that command does not end in
+  600 s. `LUME_INSTALL_WAIT=<seconds>` is another limit; `LUME_INSTALL_WAIT=no` writes at once, as before. It applies from the version after this one:
+  a command of 2026.51.8 does not look at the mark.
 
 ## 2026.51.8
 

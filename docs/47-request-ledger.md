@@ -121,7 +121,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 64 | 86: V0001 in the file of the function | done: `scripts/locate_selftest.src`; the six T2001 of parameters declared `any` beside it are gone (2026-12-17) |
 | 65 | 86: false C1001 of `embed` beside a real error | done: `scripts/locate_selftest.src` |
 | 66 | 84: certify refuses `hi * 2147483648 + lo` | done: coefficients up to 10^15; the false variant stays refused |
-| 67 | Warn before an installation, never in the middle of a run | open |
+| 67 | Warn before an installation, never in the middle of a run | done (2026-12-19): `inuse.src`; the installer names the commands that run from the folder, waits for them (600 s) and changes nothing when they do not end; a command started meanwhile waits (`inuse_ok.src`) |
 | 68 | Every delivery says whether the 439 tests ran, and the result | part: ad09a544, delivered 2026-12-17: not finished when it was installed; the last one that ran whole is b8fdad54, 439 passed, 0 failed, plus the chameleon extras. Every delivery has to repeat it |
 | 69 | Previous version installable side by side, and how to go back in the three folders | part: the install keeps the whole previous version runnable in `<folder>/previous` |
 
