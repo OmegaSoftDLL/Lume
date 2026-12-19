@@ -30,6 +30,8 @@ hardware/OS targets without a C toolchain, and inspected interactively.
   experimental  works and has a test or a gate of its own, on fewer systems or with a narrower use
   research      demonstrations and research material (the `sentience` commands, self-evolution, the agent):
                 not for production
+  A library module says the same in `lume manual ref` (column Status), `lume manual ai`, `lume manual ai <module>`
+  and `lume explain <name>`. One without a row in the reference is experimental.
 
 ## MANUAL CHAPTERS (10 CHAPTERS)
   1. overview   (visao-geral)  Architecture (.lume vs .src), Quickstart & Workflow

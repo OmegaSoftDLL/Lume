@@ -31,6 +31,8 @@ seguranca matematica e controle total da maquina.
   experimental  funciona e tem um teste ou um gate proprio, em menos sistemas ou com uso mais restrito
   research      demonstracoes e material de pesquisa (os comandos `sentience`, autoevolucao, o agente):
                 nao e para producao
+  Um modulo da biblioteca diz o mesmo em `lume manual ref` (coluna Estado), `lume manual ai`, `lume manual ai
+  <modulo>` e `lume explain <nome>`. O que nao tem linha na referencia e experimental.
 
 ## CAPITULOS DO MANUAL (10 CAPITULOS)
   1. visao-geral (overview)   Arquitetura (.lume vs .src), Inicio Rapido e Fluxo
