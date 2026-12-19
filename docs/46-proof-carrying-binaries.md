@@ -3,7 +3,7 @@
 Lume already has three pieces no mainstream language ships together: (1) a self-hosted compiler that **proves**
 contracts and `law`s at compile time (`lcaas`, QF_LIA), (2) an **independent, dependency-free proof kernel**
 (`lcert`) that re-derives the proofs from the source and rejects forgeries — now including general-ADT structural
-induction (see `docs/45` / the induction work), and (3) native code generation. Until now that power was reachable
+induction (see `docs/45-depth-hardening.md` / the induction work), and (3) native code generation. Until now that power was reachable
 only through `lume certify <src>`. Proof-Carrying Binaries release it **onto the binary itself**.
 
 ## What it is

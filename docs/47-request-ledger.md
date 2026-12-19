@@ -104,7 +104,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | N | Item | Status |
 |---|---|---|
 | 54 | 39 model-only and 10 mixed domains into real computation | open |
-| 55 | Gate: the documentation cannot claim what the code does not do | open |
+| 55 | Gate: the documentation cannot claim what the code does not do | part (2026-12-19): `tests/docs/claims_gate.src`, in the battery: every command, function, module, variable, code and file named in the 23 documents in use is there (and `lume channel add` refuses a version that lost one); the examples of the reference are run since before. What a sentence says in words is still read by a person |
 | 56 | False claims of the plan, section 6: build what is missing | open |
 | 57 | `.lume` extension everywhere | open |
 | 58 | Development scripts in Lume | open |

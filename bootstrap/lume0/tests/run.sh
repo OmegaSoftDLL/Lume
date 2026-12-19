@@ -542,6 +542,8 @@ DEPMAIN
     # the official examples: examples/topics pass lume test; every examples/diagnostics/CODE_*.bad reports CODE and its
     # .fixed.src passes (tests/docs/examples_gate.src)
     if LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/docs/examples_gate.src -o ../../build/bin/examples_gate 2>"$ntmp/exg.err" && printf '@root %s\n' "$(cd ../.. && pwd)" | LUME_BIN_DIR="$(cd ../.. && pwd)/build/bin" ../../build/bin/examples_gate >"$ntmp/exg.out" 2>>"$ntmp/exg.err"; then ok "$(cat "$ntmp/exg.out")"; else bad "official examples (examples_gate)"; tail -n 20 "$ntmp/exg.err"; fi
+    # the documentation names only commands, functions, modules, variables, codes and files that are there (tests/docs/claims_gate.src)
+    if LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/docs/claims_gate.src -o ../../build/bin/claims_gate 2>"$ntmp/clg.err" && printf '@root %s\n' "$(cd ../.. && pwd)" | LUME_BIN_DIR="$(cd ../.. && pwd)/build/bin" ../../build/bin/claims_gate >"$ntmp/clg.out" 2>>"$ntmp/clg.err"; then ok "$(cat "$ntmp/clg.out")"; else bad "what the documentation names (claims_gate)"; tail -n 20 "$ntmp/clg.err"; fi
     # run-time error: the call stack with file:line after the message (rt_trace)
     printf 'fn inner(b, i) = buf_get(b, i) + 1\nfn middle(b, i) = inner(b, i) * 2\nfn outer(n) = let b = buf_new(4) in middle(b, n) + 0\nprint outer(9)\n' >"$ntmp/stk.src"
     stk_rc=0; LUME_FL=off LUME_BIN_DIR="$ntmp" ../../lume run "$ntmp/stk.src" >/dev/null 2>"$ntmp/stk.err" || stk_rc=$?

@@ -73,7 +73,7 @@ How the compiler is built, pass by pass, and what to run after each kind of chan
 - `compiler/stage1/` — the self-hosted CLI, standard library, target backends, and tooling.
 - `examples/` — executable examples and application capstones.
 - `tests/conformance/` — normative, stage-tagged conformance cases.
-- `docs/`, `grammar/`, and `formal/` — documentation, grammar, and mechanised formalism.
+- `docs/` and `grammar/` — documentation and grammar.
 
 See `docs/PROJECT_STATE.md` §9 for reserved keywords, interpolation escaping, AST shapes,
 conformance-test naming, and strict-compiler pitfalls.

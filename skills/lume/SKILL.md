@@ -141,7 +141,7 @@ print f"Verified fee: {clamp_fee(250, 10, 100)}"
 
 - **Core Builtins:**
   - Strings & Collections: `count(s_or_list)`, `at(s, i)`, `slice(s, start, end)`, `slicen(s, len, start, end)`, `ord(ch)`, `chr(code)`, `toint(s)`, `str(v)`
-  - Filesystem & OS Process Execution: `fs_read_file(path)`, `fs_write_file(path, data)`, `fs_write_sync(path, data)`, `fs_path_exists(path)`, `fs_read_byte(path, offset)`, `os_run(cmd, args)`, `os_getenv(name)`, `os_argc()`, `os_argv(i)`
+  - Filesystem & OS Process Execution: `fs_read_file(path)`, `fs_write_file(path, data)`, `fs_write_sync(path, data)`, `fs_path_exists(path)`, `fs_read_byte(path, offset)`, `os_run(cmd, args)`, `os_getenv(name)`, `os_arg_count()`, `os_arg_at(i)`
   - Memory, GC & Atomic Compactor (`use arena`): `arena_new(cap)`, `arena_reset(a)`, `arena_destroy(a)`, `mem_pack(s)`, `mem_unpack(b)`, `arena_freeze(a)`, `arena_thaw(a)`, `arena_compact(a)`, `arena_mark_secret(a)`, `heap_stats()`, `heap_peak_used()`, `gc_collect()`, `gc_count()`, CLI `lume pack <in> -o <out>` / `lume unpack <in> -o <out>`
 - **4-Tier Atomic Memory Compactor (`docs/39-memory-saga-and-atomic-compactor-dossier.md`):**
   - **Stage 0 (`.rodata`):** String literals, constructor descriptors, record shapes, and zero-arity constructors (`Nil`, `None` = `0 B` heap) live in `.rodata`.
