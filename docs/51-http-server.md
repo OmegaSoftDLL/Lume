@@ -70,6 +70,7 @@ The middlewares of these routes run before the body is read: a client that may n
 | `drain` | ms the open requests have when the server is asked to stop | 10000 |
 | `stack` | bytes that calls inside calls may take in a process; a request that goes past them ends its process, which is started again | 268435456 |
 | `linger` | ms the server still takes connections after it was asked to stop, while `/readyz` answers 503 | 0 |
+| `next` | a file whose text is the path of the program that serves: write another one there and the server changes to it without a pause (below) | none |
 | `tls` | `[httpd_cert("chain.pem", "key.pem")]`: the server speaks TLS (below) | none |
 | `acme` | `[acme(names, mail, dir)]`: the server asks for its certificate and renews it (below) | none |
 | `http2` | 0: only HTTP/1.1 | 1 |
@@ -205,6 +206,34 @@ two were not run in a test. Kubernetes waits 30 s and Docker 10 s
 before they kill: keep `drain` below that.
 
 Another program that stays running does it with `os_stop_catch()` once and `os_stop_asked()` in its loop (0, 2 or 15).
+
+## Another program in its place, while it serves
+
+```lume
+print httpd_run({httpd_options("0.0.0.0", 8080) with next: "/srv/shop/current"}, app)
+```
+
+`/srv/shop/current` is a small file with one line, the path of the program that serves. A deploy puts the new program beside the old one, under
+another name, and then the line, written to a file beside and renamed:
+
+```
+echo /srv/shop/shop-42 > /srv/shop/current.new && mv /srv/shop/current.new /srv/shop/current
+```
+
+- The first process starts that program with the same arguments and hands it the socket it listens on. The socket is never closed, so no
+  connection is refused.
+- When a process of the new program has done its `setup` (the database answers), the old processes take no more connections and finish the
+  answers they began. A connection that is silent is not cut either: its next request has its answer, which says that the connection ends. They
+  are gone after `drain` ms at most.
+- A program that is missing, that ends, or that is not ready in 60 seconds changes nothing: the one before goes on and the standard error says why.
+  To go back, write the old path.
+- The first process stays for as long as the server lives: for systemd or a container it is one service, with one process number. It starts again a
+  program that breaks, and asked to stop it stops whichever serves.
+- Started again later, the server looks at the file first: it is always the program named there that serves.
+- The new program must listen on the same address: another address is a stop and a start. It does not go with `http3: 1` or inside `supervise_run`.
+  Whoever may write in that file chooses what runs: keep it, and its folder, for the account that deploys.
+
+`scripts/httpd_next_selftest.src` does it under four clients that ask without a pause (Windows, Linux, macOS): no request is lost.
 
 ## gRPC
 

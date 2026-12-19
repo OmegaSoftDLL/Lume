@@ -2,6 +2,13 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.12
+
+Since 2026.51.11.
+
+- Windows: `os_kill(pid, sig)` ends a process that is not a child of the program, where it answered -3 before. A program that used it on an
+  old process number relied on nothing happening.
+
 ## 2026.51.11
 
 Since 2026.51.10.

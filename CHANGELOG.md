@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A server of `std/httpd` changes its program while it serves (option `next`): the new program takes the socket, the old one ends after its answers.
 - `lume fmt` no longer reads a piece of text twice with the compiler when the piece is already as it should be.
 - `lume run --profile --flame=FILE` and `--flame-memory=FILE`: the exact tree of calls as a flame graph (SVG) or folded stacks, by time or by bytes allocated.
 - The battery checks that the documents name only commands, functions, modules, variables, codes and files that exist (`tests/docs/claims_gate.src`).
@@ -123,6 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Windows: `os_kill` reaches any process of the same user, not only the children of the program, as on Linux and macOS.
 - A number, text or truth value read from a declared field of a `resource type` and stored in a record or a list is a copy: using it after the resource was
   consumed is no longer refused ([O0001]).
 - `fs_rename_noreplace` of a directory answered 0 on file systems without the no-replace flag (a disk of Windows under WSL): `lume channel add` could not

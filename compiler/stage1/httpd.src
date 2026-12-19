@@ -15,6 +15,8 @@
 ##                                      taken, 20000; a body must also come at 1 KB a second), idle (ms a connection may stay silent,
 ##                                      60000), conns (connections of each process, 10000), drain (ms the open requests have when the server
 ##                                      is asked to stop, 10000), gzip (1), log (1: a line for each request on the standard output),
+##                                      next (a file whose text is the path of the program that serves: when another one is written there the server changes to it
+##                                      without refusing a connection or cutting an answer; docs/51-http-server.md),
 ##                                      tls ([httpd_cert(chain, key)], files in PEM with an EC P-256 or RSA key; read again when they change),
 ##                                      acme ([acme(names, mail, dir)], of `acme`: certificates of Let's Encrypt or another authority, asked for and renewed
 ##                                      by the server itself; with tls or alone),
@@ -292,7 +294,7 @@ fn httpd_obs(q) = match q.ob
     Nil        => ctfail("httpd: the options have no obs: [obs_new(name)]\n")
     Cons(h, t) => h
 fn httpd_app(routes, uses) = {routes: routes, uses: uses}
-fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, procs: 1, load: buf_new(8), body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, drain: 10000, stack: 268435456, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0, obs: Nil, linger: 0, tls: Nil, acme: Nil, clients: "", clients_required: 1, http2: 1, http3: 0, q: Nil, down: buf_new(1)}
+fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, procs: 1, load: buf_new(8), body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, drain: 10000, stack: 268435456, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0, obs: Nil, linger: 0, tls: Nil, acme: Nil, clients: "", clients_required: 1, http2: 1, http3: 0, q: Nil, down: buf_new(3), next: "", from: Nil}
 fn httpd_cert(cert, key) = {cert: cert, key: key}
 fn httpd_secure(q) = q.secure
 ## the certificate the client gave (DER: x509_parse reads it), "" when it gave none
@@ -1703,7 +1705,8 @@ fn hd_events(s, i, n) =
 fn hd_event(s, v) = match v
     Nil        => s
     Cons(c, t) => if c.st == 3 then hd_flush(s, c) else if c.st == 5 then hh_event(s, c) else if c.wq == "" then hd_read(s, c) else let d = hd_ctlgo(s, c) in hd_read(hd_keepc(s, d), d)
-## no more connections; the silent ones end, the others have their answer first
+## no more connections; the silent ones end, the others have their answer first. When another program takes the place of this one, the silent ones
+## stay as well, for the next request on them may be under way: its answer says that the connection ends
 fn hd_stop(s) = let p = hd_pause(s) in hd_quiet({p with stop: true, end: s.now + s.o.drain}, hd_mlate(s.cs, 0 - 1, Nil))
 ## the first process is no more: its end of the pipe is closed (looked at by itself, so that the wait is for sockets only)
 fn hd_orphan(s) = not s.stop and (epoll_wait_ev(s.pep, 0)).tag >= 0
@@ -1712,7 +1715,7 @@ fn hd_quiet(s, fds) = match fds
     Cons(h, t) => hd_quiet(hd_quiet1(s, hd_mget(s.cs, h)), t)
 fn hd_quiet1(s, v) = match v
     Nil        => s
-    Cons(c, t) => if c.st == 0 and c.buf == "" then hd_gone(s, c) else if c.st == 5 or c.st == 6 then hh_pump(s, c) else s
+    Cons(c, t) => if c.st == 0 and c.buf == "" then (if buf_get(s.o.down, 1) == 1 then s else hd_gone(s, c)) else if c.st == 5 or c.st == 6 then hh_pump(s, c) else s
 fn hd_late(s, fds) = match fds
     Nil        => s
     Cons(h, t) => hd_late(hd_late1(s, hd_mget(s.cs, h)), t)
@@ -1744,6 +1747,7 @@ fn hd_serve(o, app, l, pipe, k) =
     let f = o.setup in
     let none = buf_set_u64le(o.load, k * 8, 0) in
     let env = f(k) in
+    let up = buf_set(o.down, 2, 1) in
     let a = epoll_add(ep, l, l, 1) in
     let b = epoll_add(pep, pipe, 1, 1) in
     let u = (if o.q == Nil then 0 - 1 else let x = epoll_add(ep, o.q[0].u, o.q[0].u, 1) in o.q[0].u) in
@@ -1804,27 +1808,161 @@ fn hd_which(ws, pid) = match ws
     Nil        => Nil
     Cons(h, t) => if h.pid == pid then [h] else hd_which(t, pid)
 fn hd_ended() = let b = buf_new(8) in sys_call(61, 0 - 1, buf_addr(b), 1, 0, 0)
-fn hd_watch(o, app, l, p, ws) =
+fn hd_watch(o, app, l, p, sw, ws) =
     let pid = hd_ended() in
     let w = hd_which(ws, pid) in
-    if os_stop_asked() != 0 or supervise_alone() then
-        let d = buf_set(o.down, 0, 1) in
-        let y = hd_linger(hd_ms() + o.linger) in
-        let z = net_close(l) + net_close(p % 10000) in
+    if os_stop_asked() != 0 or supervise_alone() or hn_replaced(o) then
+        let soft = hn_soft(o) in
+        let d = buf_set(o.down, if soft then 1 else 0, 1) in
+        let gs = hn_gens(sw) in
+        let y = (if sw.mine and not soft then hd_linger(hd_ms() + o.linger) else 0) in
+        let z = net_close(l) + (if sw.mine then net_close(p % 10000) else 0) in
         let left = (if w == Nil then ws else hd_drop(ws, pid)) in
-        let r = hd_endall(hd_half(left, false), hd_ms() + o.drain + 2000) in
+        let r = hd_endall(hd_app(hd_half(left, false), gs), hd_ms() + o.drain + 2000 + (if gs == Nil then 0 else o.linger + 6000)) in
         let t = hd_told(o.obs) in
         let e = hd_endall(hd_half(left, true), hd_ms() + 4000) in
         r
-    else if pid == 0 then
-        let s = os_sleep_ms(100) in
-        hd_watch(o, app, l, p, ws)
+    else if pid == 0 or pid < 0 and o.next != "" then
+        let s = os_sleep_ms(if sw.new == Nil then 100 else 20) in
+        let t = hn_tell(o, sw) in
+        hd_watch(o, app, l, p, hn_turn(o, l, p, t), ws)
+    else if w != Nil and sw.mine then
+        hd_watch(o, app, l, p, sw, hd_swap(ws, pid, hd_reborn(o, app, l, p, w[0])))
     else if w != Nil then
-        hd_watch(o, app, l, p, hd_swap(ws, pid, hd_reborn(o, app, l, p, w[0])))
+        let left = hd_drop(ws, pid) in
+        let t = (if hd_half(left, false) == Nil then hd_told(o.obs) else 0) in
+        hd_watch(o, app, l, p, sw, left)
     else if pid < 0 then
         "the processes of the server are gone (error " + str(0 - pid) + ")"
     else
-        hd_watch(o, app, l, p, ws)
+        hd_watch(o, app, l, p, hn_gen_gone(o, sw, pid), ws)
+
+## --- another program in the place of this one --------------------------------------------------------------------------------------
+## The option `next` names a small file whose text is the path of the program that serves. Once another path is written there, the first
+## process starts that program and hands it the socket it listens on, so that no connection is refused. When one of its processes has done
+## its setup, those of the program before take no more connections, answer what they have and end. A program that does not come
+## up leaves things as they are. The first process stays for as long as the server lives: what started it (systemd, a container) sees one
+## process, and it starts again a program that breaks. What it hands over is in LUME_HTTPD_TAKE: the socket, where to say "ready",
+## the pipe whose end asks to stop, and the address.
+## sw: mine: the processes of this program serve; path: the program that serves now; stamp: of the file, as last looked at;
+##     cur, new: Nil or [{pid, stop, ready, path, until}]; old: the ones that were asked to end; wait: no start before this time
+fn hn_sw0(o) = {mine: true, path: os_arg_at(0), stamp: 0 - 2, cur: Nil, new: Nil, old: Nil, wait: 0, told: o.from == Nil}
+fn hn_words(s, i, from, acc) = if i >= count(s) then hd_rev(Cons(slice(s, from, i), acc), Nil) else if ord_at(s, i) == 32 then hn_words(s, i + 1, i + 1, Cons(slice(s, from, i), acc)) else hn_words(s, i + 1, from, acc)
+## Windows: what goes into another program is the handle behind the descriptor (1013), which is a descriptor there again (1012)
+fn hn_hand(fd) = if os_platform() == "windows" then sys_call(1013, fd, 0, 0, 0, 0) else fd
+fn hn_grip(n, kind) = if os_platform() == "windows" then sys_call(1012, n, kind, 0, 0, 0) else n
+## whether a program started from here has it too
+fn hn_lend(fd, on) =
+    if os_platform() == "windows" then
+        nc_wcall("kernel32.dll", "SetHandleInformation", [hn_hand(fd), 1, on])
+    else
+        sys_call(72, fd, 2, 1 - on, 0, 0)
+fn hn_taken(o, app, ws) =
+    let z = os_unsetenv("LUME_HTTPD_TAKE") + os_unsetenv("LUME_HTTPD_NEXT") in
+    if count(ws) != 5 then
+        "LUME_HTTPD_TAKE is not what a server writes there"
+    else if ws[3] != o.ip or toint(ws[4]) != o.port then
+        "next: the server before this one listens on " + ws[3] + ":" + ws[4] + ", this one on " + o.ip + ":" + str(o.port) + ": start it again to change the address"
+    else if o.http3 == 1 then
+        "next: a server with http3 cannot take the place of another while it runs"
+    else
+        let w = (if os_platform() == "windows" then net_close(sys_call(41, 2, 1, 0, 0, 0)) else 0) in
+        let f = {l: hn_grip(toint(ws[0]), 5), ready: hn_grip(toint(ws[1]), 1), stop: hn_grip(toint(ws[2]), 1)} in
+        let c = hn_lend(f.l, 0) + hn_lend(f.ready, 0) + hn_lend(f.stop, 0) in
+        hd_run({o with next: "", from: [f]}, app)
+fn hn_ended_pipe(fd) =
+    let ep = epoll_create_fd() in
+    let a = epoll_add(ep, fd, 1, 1) in
+    let e = epoll_wait_ev(ep, 0) in
+    let z = net_close(ep) in
+    e.tag >= 0
+fn hn_replaced(o) = match o.from
+    Nil        => false
+    Cons(f, t) => hn_ended_pipe(f.stop)
+## "ready", once, when the first of the processes has done its setup
+fn hn_tell(o, sw) =
+    if sw.told or buf_get(o.down, 2) == 0 then
+        sw
+    else
+        let a = os_fd_write((o.from[0]).ready, "1") in
+        let z = net_close((o.from[0]).ready) in
+        {sw with told: true}
+fn hn_argv(i) = if i >= os_arg_count() then Nil else Cons(os_arg_at(i), hn_argv(i + 1))
+fn hn_line(s, i) = if i >= count(s) or ord_at(s, i) == 10 or ord_at(s, i) == 13 then slice(s, 0, i) else hn_line(s, i + 1)
+fn hn_say(s) = os_fd_write(2, "httpd: " + s + "\n")
+## r: the new program writes there when it is ready; s: its end asks the new program to stop
+fn hn_start(o, l, p, path) =
+    let r = os_pipe_new() in
+    let s = os_pipe_new() in
+    let keep = hn_lend(r / 10000, 0) + hn_lend(s % 10000, 0) + hn_lend(p % 10000, 0) + hn_lend(p / 10000, 0) in
+    let give = hn_lend(r % 10000, 1) + hn_lend(s / 10000, 1) + hn_lend(l, 1) in
+    let e = os_setenv("LUME_HTTPD_TAKE", str(hn_hand(l)) + " " + str(hn_hand(r % 10000)) + " " + str(hn_hand(s / 10000)) + " " + o.ip + " " + str(o.port)) in
+    let args = hn_argv(1) in
+    let pid = sys_call(57, 0, 0, 0, 0, 0) in
+    if pid == 0 then
+        let x = os_exec(path, args) in
+        let y = os_exit(127) in
+        Nil
+    else
+        let z = os_unsetenv("LUME_HTTPD_TAKE") + hn_lend(l, 0) + net_close(r % 10000) + net_close(s / 10000) in
+        if pid < 0 then (let y = net_close(r / 10000) + net_close(s % 10000) in Nil) else [{pid: pid, stop: s % 10000, ready: r / 10000, path: path, until: hd_ms() + 60000, k: 0, t: hd_ms()}]
+fn hn_got1(fd) = let b = buf_new(8) in let n = sys_call(0, fd, buf_addr(b), 1, 0, 0) in if n == 1 then buf_get(b, 0) else 0 - 1
+## replaced by a newer program, and not asked to stop with the whole server
+fn hn_soft(o) = os_stop_asked() == 0 and hn_replaced(o) and hn_got1((o.from[0]).stop) == 110
+## the programs that still run, all asked to stop; one that was not ready yet ends at once
+fn hn_gens(sw) =
+    let a = (if sw.cur == Nil then 0 else net_close((sw.cur[0]).stop)) in
+    let b = (if sw.new == Nil then 0 else os_kill((sw.new[0]).pid, 9) + net_close((sw.new[0]).stop)) in
+    hd_app(sw.cur, hd_app(sw.new, sw.old))
+fn hn_turn(o, l, p, sw) = match sw.new
+    Nil        => if o.next == "" or hd_ms() < sw.wait then sw else hn_look(o, l, p, sw, fs_mtime_ns(o.next))
+    Cons(n, t) =>
+        if hn_ended_pipe(n.ready) then
+            let up = hn_got1(n.ready) in
+            let z = net_close(n.ready) in
+            if up == 49 then hn_up(o, p, sw, n) else hn_fails(sw, n, "ended before it was ready")
+        else if hd_ms() > n.until then
+            let z = net_close(n.ready) in
+            hn_fails(sw, n, "was not ready in 60 seconds")
+        else
+            sw
+fn hn_look(o, l, p, sw, at0) =
+    if at0 != sw.stamp then
+        let path = (if fs_path_exists(o.next) == 1 then hn_line(fs_read_file(o.next), 0) else "") in
+        let s2 = {sw with stamp: at0} in
+        if path == "" or sw.stamp == 0 - 2 and path == sw.path then
+            s2
+        else if fs_path_exists(path) == 0 then
+            let z = hn_say("no program " + path + " (" + o.next + " names it); " + sw.path + " goes on") in
+            s2
+        else
+            hn_begin(o, l, p, s2, path)
+    else if not sw.mine and sw.cur == Nil then
+        hn_begin(o, l, p, sw, sw.path)
+    else
+        sw
+fn hn_begin(o, l, p, sw, path) =
+    let n = hn_start(o, l, p, path) in
+    let z = (if n == Nil then hn_say("no process for " + path) else 0) in
+    {sw with new: n, wait: hd_ms() + 1000}
+fn hn_fails(sw, n, why) =
+    let k = os_kill(n.pid, 9) + net_close(n.stop) in
+    let z = hn_say(n.path + " " + why + (if sw.mine or sw.cur != Nil then "; " + sw.path + " goes on" else "")) in
+    {sw with new: Nil, old: Cons(n, sw.old)}
+## the new one serves: those before have what they began, and end
+fn hn_up(o, p, sw, n) =
+    let z = hn_say(n.path + " serves now (process " + str(n.pid) + ")") in
+    let a = (if sw.mine then buf_set(o.down, 1, 1) else o.down) in
+    let b = (if sw.mine then net_close(p % 10000) else 0) in
+    let c = (if sw.cur == Nil then 0 else os_fd_write((sw.cur[0]).stop, "n") + net_close((sw.cur[0]).stop)) in
+    {sw with mine: false, path: n.path, cur: [n], new: Nil, old: hd_app(sw.cur, sw.old)}
+fn hn_gen_gone(o, sw, pid) =
+    if sw.cur != Nil and (sw.cur[0]).pid == pid then
+        let c = sw.cur[0] in
+        let z = hn_say("process " + str(pid) + " of " + c.path + " ended, another takes its place") + net_close(c.stop) in
+        {sw with cur: Nil, wait: if hd_ms() - c.t < 1000 then hd_ms() + 1000 else 0}
+    else
+        {sw with old: hd_drop(sw.old, pid)}
 fn hd_drop(ws, pid) = match ws
     Nil        => Nil
     Cons(h, t) => if h.pid == pid then t else Cons(h, hd_drop(t, pid))
@@ -1859,13 +1997,16 @@ fn hd_clients_err(o) =
     else
         ""
 fn httpd_run(opts, app) =
-    let o0 = {opts with down: buf_shared(1)} in
-    hd_run(o0, app)
+    let env = (if opts.next == "" then os_getenv("LUME_HTTPD_NEXT") else "") in
+    let o0 = {opts with down: buf_shared(3), next: if opts.next == "" then env else opts.next} in
+    let on = (if env != "" then fs_write_sync(env + ".on", str(os_getpid())) else 0) in
+    let t = os_getenv("LUME_HTTPD_TAKE") in
+    if t != "" then hn_taken(o0, app, hn_words(t, 0, 0, Nil)) else if o0.next == "" then hd_run(o0, app) else if o0.http3 == 1 then "next: a server with http3 cannot change its program while it runs" else if su_mine(os_getenv("LUME_SUPERVISOR")) != "" then "next: not inside supervise_run, the new program would start all of its children again" else hd_run(o0, app)
 fn hd_run(o, app) =
     let k = hd_keys(o.tls, Nil) in
     let ce = hd_clients_err(o) in
     let ae = hd_acerr(o.acme) in
-    let l = (if k.err == "" and ce == "" and ae == "" then net_tcp_listen_addr(o.ip, o.port) else 0 - 1) in
+    let l = (if k.err != "" or ce != "" or ae != "" then 0 - 1 else if o.from != Nil then (o.from[0]).l else net_tcp_listen_addr(o.ip, o.port)) in
     if k.err != "" then
         "tls: " + k.err
     else if ce != "" then
@@ -1886,7 +2027,7 @@ fn hd_run2(o0, app, l) =
     let p = os_pipe_new() in
     let c = os_stop_catch() in
     let ws = hd_spawn(o, app, l, p, procs - 1, Nil) in
-    hd_watch(o, app, l, p, hd_spawn1(o, app, l, p, o.acme != Nil, 0 - 2, hd_spawn1(o, app, l, p, hd_sends(o.obs), 0 - 1, ws)))
+    hd_watch(o, app, l, p, hn_sw0(o), hd_spawn1(o, app, l, p, o.acme != Nil, 0 - 2, hd_spawn1(o, app, l, p, hd_sends(o.obs), 0 - 1, ws)))
 fn hd_spawn1(o, app, l, p, wanted, k, ws) = if wanted then Cons({pid: hd_fork(o, app, l, p, k), k: k, t: hd_ms()}, ws) else ws
 
 ## --- tests of the reading (the server itself: httpd_ok.src) -----------------------------------------------------------------------
