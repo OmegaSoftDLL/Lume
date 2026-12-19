@@ -321,5 +321,64 @@ checks a proof covers 85, inlining 86, vectors 37 and 87, collector pauses 88, b
 | 200 | Editor answers under 200 ms in a project of 262 files; the VS Code extension as a package to install | open |
 | 201 | A profiler with little interference that can be turned on in a program in use | open: `--profile` is chosen at build time (98) |
 | 202 | `lume help` separates the commands of every day from the experimental ones | done, 2026-12-19: `ld_help_short`; `lume help --all` has every command |
-| 203 | What docs/01 says Lume takes from Python and the compiler does not accept (tried 2026-12-19): comprehensions, slices `s[a:b]`, default and named arguments, `using`, `x in xs`, `**`, `print` of a list as it is written (`Cons(2, ..)`) | open |
+| 203 | Owner: every debt to the languages Lume was made from goes into this list (docs/01, "Lume takes"; docs/03). Items 205 to 248; this one closes when they do | open |
 | 204 | `lume test` on Windows of a module that is for Linux and macOS (`cabi`, `clr_ok`, `cpython_ok`, `duckdb_ok`, `httpd3_ok`) ends with 127 and `undefined symbol: dlopen`; it should say that the module is not for this system | open |
+
+## L. What the other languages have and Lume said it would take
+
+Tried on 2026-12-19 with 163 small programs on the installed compiler (2026.51.17), each with the answer it had to give.
+The order inside is the order of work. A debt closes with a test that runs on the three systems, the manual in both
+languages and the line of docs/01 that promised it.
+
+| N | From | What is missing | Status |
+|---|---|---|---|
+| | | **Silent: accepted or answered wrongly** | |
+| 205 | Python, Rust | The precision of a hole, `{x:.2}`, cuts the TEXT: `1.5` gives `1.` and `f64("3.14159")` gives `3.`; it must round to two decimals (`1.50`, `3.14`) | open |
+| 206 | Hazel | A function whose body is the hole `_` compiles and answers 0; `?` (a typed hole, told with the type it needs) does not exist | open |
+| 207 | all | Two dialects: `lume0`, the first interpreter, runs 8 of the 9 beginner examples (`examples/0*.lume`); the native compiler runs none of the 9 (`use std.io`, blocks, `impl`, named arguments). One language: the native compiler reads all that docs/03 specifies, and the examples run on it | open |
+| 208 | all | The six programs of `examples/future/` (query, concurrency, training, LLM agent, kernel, many agents) run on nothing | open |
+| 209 | all | After most parse errors the hint `a match must be the whole body of a function` is printed; it is false (a `match` may be anywhere) and has nothing to do with the error | open |
+| | | **Every day: what a person expects on the first day** | |
+| 210 | Python, Haskell | List and map comprehensions, with `if`: `[x * 2 for x in xs if x > 0]`, `{k: v for ..}` | open |
+| 211 | Python, FORTRAN, Go, Rust | Slices of lists, texts and buffers, `s[a..b]` (docs/03), and a negative index (`xs[-1]` stops the program) | open |
+| 212 | Python, Kotlin, Swift, Ada | Default arguments, `fn f(x, y = 2)`, and named arguments, `f(b: 1, a: 5)`, `P(x: 1, y: 2)` | open |
+| 213 | Python, Go, C | A variable number of arguments, `fn f(xs: ...int)` | open |
+| 214 | Python, Haskell | `print` and holes write a value as it is written: `[1, 2]` (now `Cons(1, Cons(2, Nil))`), `(1, 2)` (now `{_0: 1, _1: 2}`) | open |
+| 215 | Python, FORTRAN | `x in xs`, the power `**`, chained comparisons `0 < x < 10` | open |
+| 216 | Python, C, Rust | Raw texts `r".."`, characters `'a'` and the type `char` | open |
+| 217 | C, Rust, Go, Swift | Numbers of a declared size that can be MADE and computed with: `u8` .. `i32`, `f32`; the names are accepted as types and nothing has them. With them Ada's modular types | open |
+| 218 | Clojure, Rust, C | `var n = 0`, `n += 1`, `while`, `break` / `continue`, `step` in a range, in the native compiler | open |
+| 219 | Rust, Ruby, Smalltalk, dBase | The short closure `\|x\| x * 2` and the trailing closure `xs.each \|x\| ..` | open |
+| 220 | Pascal, Python, JavaScript | A function inside a function; `let {a, b} = f()` at the top level | open |
+| | | **Types and patterns** | |
+| 221 | ML, Rust, Prolog | `match`: guards (`Some(n) if n > 5`), alternatives (`1 \| 2`), lists (`[a, b]`), records (`{x, y}`), `name @ pattern`, ranges | open |
+| 222 | ML, Rust, C++ | Generic functions with declared types and bounds, `fn max[T: Ord](a: T, b: T)`, and numbers in types, `[T; n]` | open |
+| 223 | Smalltalk, Rust, Haskell, Swift | Traits: default methods, associated types and constants, `dyn Trait` (a list of different types with one trait), operators by trait (`impl Add for V`) | open |
+| 224 | Zig, Rust, Swift | Errors as types: `fn f() -> T ! E`, `type E = error ..`, the operator `?`, `fail`, `catch` | open |
+| 225 | Kotlin, Swift, SQL | Optionals: `T?`, `?.`, `??`, `guard`, the type that is known after a check | open |
+| 226 | Pascal, Ada | `type Age = int in 0..150` and `set[Color]` | open |
+| 227 | Nim, Haskell | `type UserId = distinct int`: the same machine word, another type | open |
+| 228 | Delphi, Kotlin, Swift | Properties of a record (`prop balance`: `get`, `set`) | open |
+| 229 | Rust, Haskell, Kotlin | `@derive(Show, Eq, Hash, Ord)`: accepted, and no `show` exists | open |
+| 230 | F# | Units of measure: a mixture is refused already (`f64[m] + f64[s]`), but `f64[m/s]` cannot be written and no unit comes out of a division | open |
+| 231 | F#, Zig | Types from a schema (`type Row = schema "orders.sql"`: SQL, JSON, Protobuf, CSV) | open |
+| | | **Resources, memory and concurrency** | |
+| 232 | Python, C++, Rust | `using h = open(..)` and `Drop`: what is closed at the end of the block by itself | open |
+| 233 | Python, Icon, CLU, Lua | Generators (`yield`), coroutines and lazy values (`lazy`) | open |
+| 234 | Rust, Swift, Nim | `rc`, `arc`, `weak`: `rc(1)` is accepted; that it shares and counts was not shown, and `weak` does not exist | open |
+| 235 | Erlang, Go, Occam, Java | `select` over channels, typed `chan[T]` in the language, `par for`, millions of light tasks in one process, a race detector (`scope` / `spawn`, `async` / `.await` and `shard` work) | open |
+| 236 | Koka, Eff | `handle expr with {..}` as the manual writes it is refused; handlers that resume | open |
+| 237 | Clojure | Persistent vectors and maps with a literal of their own; atomic references | open |
+| | | **Data** | |
+| 238 | SQL, C#, dBase, Progress | `query rows where .. order by .. group by .. join ..` in the native compiler, over lists, `table` and PostgreSQL with the same words | open |
+| 239 | dBase, 4GL | `report`, forms, `index`, `seek` and relations as declared things | open |
+| 240 | Prolog, CLIPS, Datalog | `rule .. when ..` and fixed points over tables | open |
+| 241 | Perl, awk | `re"(?<year>\d{4})"` checked when it is compiled, with typed captures (the library `regex` exists) | open |
+| 242 | Bash, Nushell | `run "ls" \| lines \| filter ..`: pipelines of processes as expressions | open |
+| 243 | FORTRAN, APL, NumPy, Julia | Arrays: `a + b`, `.+`, `@`, axes and slices over `tensor`; a tensor can be named as a type and not made from a list (`[1.0, 2.0]` is refused where a `tensor` is asked) | open |
+| | | **Below and around** | |
+| 244 | Lisp, Nim, Rust | `macro name(x) = quote ..` by the user, `lume expand`, `comptime` blocks with constants, `when` (`quote` / `splice` and `comptime (expr)` work) | open |
+| 245 | C, Zig | `import c "header.h"`; `unsafe` blocks, `ptr[T]` and `asm` inside a program (`extern "c"` needs `-l`) | open |
+| 246 | Jax, Zygote, Stan, Pyro, DSPy | `grad(f)` as a function, `vmap`, `sample` / `observe` / `infer`, `extern llm fn` with a checked answer (`grad(f, x)`, `model` and `llm fn` exist) | open |
+| 247 | Lua | Lume as the scripting language of another program: a library with a C interface that runs source | open |
+| 248 | Lisp, Erlang, Smalltalk, Elm, Nim and the others | Not tried yet, to be tried the same way: functions changed in a running program, a debugger that goes back in time, `lume doc`, `lume publish` refusing a wrong version number, @soa / @packed / @bits having an effect, fusion of pipelines, `undefined`, effects `realtime` / `interrupt`, rank-polymorphic operations, FPGA, embedding in a boot sector | open |
