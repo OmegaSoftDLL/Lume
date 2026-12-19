@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume channel add` refuses a version in which a builtin or a function of the manual is gone, or takes other arguments, when docs/what-may-break.md does not name it.
 - `lume test --together <file.src>...`: the tests of all the files in one program, so that a module they share is compiled once.
 - `for i in 0..n with acc = 0 do acc + i`, `for x in xs with ..`, `with (a, b) = (0, 1)`, and `for i in 0..n do ..` for what it does: a loop that becomes a
   function calling itself at its end, with no list and no closure. `for` stays a legal name.

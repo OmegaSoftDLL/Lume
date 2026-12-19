@@ -44,6 +44,15 @@ Versions are `MAJOR.MINOR.PATCH` (`lume --version`).
   regression test, so it cannot ship.
 - Linux and Windows are released together.
 
+### What holds a version to this
+
+- `lume channel add <version>` compares the library with the version before it. A builtin, or a function that the manual names, that is gone or takes
+  another number of arguments has to be named in the text of the new version in [what-may-break.md](what-may-break.md), or the version is
+  refused (`chn_gone` in `compiler/stage1/channel.src`). A function that keeps its name and its arguments and answers something else is not
+  found this way: the tests and the text are what there is for it.
+- The versions named by a date (`2026.51.7`, [channels](58-channels.md)) are copies of the development line between two releases. The promise of
+  section 1 is of the releases (`1.2`, `1.3`); from one dated version to the next the rule is the weaker one above: nothing goes without being told.
+
 ## 4. Long-term support
 
 - The **1.2** line is the first long-term-support line: it receives defect, security and performance fixes as

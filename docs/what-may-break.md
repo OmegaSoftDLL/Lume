@@ -2,6 +2,12 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.9
+
+Since 2026.51.8.
+
+- `lume channel add` refuses a version that lost a function of the manual when this file does not name it.
+
 ## 2026.51.8
 
 Since 2026.51.7.

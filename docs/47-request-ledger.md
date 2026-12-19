@@ -206,7 +206,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 119 | `lume test --coverage` | done, 2026-12-19: functions, branches and arms with their lines (`testcover.src`); cases in `scripts/devloop_selftest.src` |
 | 120 | Compiler architecture and contributing guide; a second maintainer | open; the person is the owner's decision |
 | 121 | Reproducible build and documented bootstrap | done: doc 43, `trust_root_gate` in the 439 tests |
-| 122 | Compatibility and deprecation policy | open |
+| 122 | Compatibility and deprecation policy | done (2026-12-19): `docs/STABILITY.md`; `## Deprecated:` with [W0005]; `lume channel add` refuses a version that lost a function of the manual without saying so (`chn_gone`, `channel_ok.src`) |
 | 123 | Public CI on Windows and Linux | outside: the billing of the account, the owner's decision |
 | 124 | A physical FIDO2 key with `std/ctap` and `std/webauthn_plugin` | outside: no key |
 
