@@ -365,6 +365,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   - `arena_reset(a)` / `arena_destroy(a)`
   - `heap_stats()`               Query live heap allocations and bytes
   - `lume run --memory <file.src>` Measure peak RSS memory in KB
+  - `LUME_CPU=plain` in the environment of a program keeps the crypto_ and colour builtins from the AES, SHA and
+    vector instructions of the processor (same results, slower; for tests and comparisons).
   - Environment of the program: `LUME_HEAP_CAP=<bytes>` (or `512M`, `6G`, `6GB`) stops it with exit 12
     once the heap would pass that size; `LUME_GC_HEADROOM=<bytes>` (same suffixes) bounds how far the
     heap grows past the live bytes before the next collection (by default the next one comes at three
@@ -1181,7 +1183,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                                                     `--expose 8080`, `--env NAME=value` and `--add FROM:TO` (a file or a folder,
                                                     given again for more), `--user 65532:65532` (the default: not root),
                                                     `--certs FILE|none` (the trusted roots; by default those of this machine).
-                                                    The same files give the same bytes. See docs/51.
+                                                    The same files give the same bytes. See docs/51-http-server.md.
 - `lume neural-kernel [--json] <source.src>`        Synthesize PTX + SPIR-V + Verilog + VHDL
                                                     with 3-way hardware equivalence proof.
 
@@ -1877,7 +1879,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
 
   lume --version|version    [stable]
   lume --help|-h|help [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
-  lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
+  lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us|ai|for)    [stable]
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]
   lume exports <source.src>    [stable]
