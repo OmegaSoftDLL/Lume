@@ -144,6 +144,50 @@ fn cham_hex_low(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i)
 ## the final path of an open file as the loader takes it: the wide text after the \\?\ prefix, 0 when the file is not
 ## on a local drive letter
 fn cham_final_ok(b, n) = n > 6 and n < 2040 and ws_u16(b, 0) == 92 and ws_u16(b, 2) == 92 and ws_u16(b, 4) == 63 and ws_u16(b, 6) == 92 and ws_u16(b, 10) == 58 and ws_u16(b, 12) == 92
+fn cham_final_path(hold) =
+    let b = buf_new(4096) in
+    let n = ws_call("kernel32.dll", "GetFinalPathNameByHandleW", ws_l4(hold, buf_addr(b), 2040, 0)) in
+    if not cham_final_ok(b, n) then
+        ""
+    else
+        ws_wtext(b, 8, 2 * n + 2)
+fn cham_sha256_tail(st, rem, total) =
+    let rest = count(rem) in
+    let bits = total * 8 in
+    let tail = rem + chr(128) + fsh_zeros(if rest < 56 then 55 - rest else 119 - rest) + fsh_be32(bits / 4294967296) + fsh_be32(bits % 4294967296) in
+    fsh_hex(crypto_sha256_blocks(st, tail, 0, count(tail)))
+fn cham_sha256_wloop(hold, st, chunk, got_b, rem, total) =
+    let r = ws_call("kernel32.dll", "ReadFile", ws_l5(hold, buf_addr(chunk), 65536, buf_addr(got_b), 0)) in
+    if r == 0 then
+        ""
+    else
+        let n = buf_get(got_b, 0) + 256 * buf_get(got_b, 1) + 65536 * buf_get(got_b, 2) + 16777216 * buf_get(got_b, 3) in
+        if n == 0 then
+            cham_sha256_tail(st, rem, total)
+        else
+            let data = rem + buf_to_str(chunk, 0, n) in
+            let dn = count(data) in
+            let full = (dn / 64) * 64 in
+            let st2 = (if full > 0 then crypto_sha256_blocks(st, data, 0, full) else st) in
+            cham_sha256_wloop(hold, st2, chunk, got_b, slice(data, full, dn), total + n)
+fn cham_sha256_handle(hold) =
+    let sk = ws_call("kernel32.dll", "SetFilePointerEx", ws_l4(hold, 0, 0, 0)) in
+    if sk == 0 then "" else cham_sha256_wloop(hold, fsh_iv(), buf_new(65536), buf_new(8), "", 0)
+fn cham_sha256_floop(fd, st, chunk, rem, total) =
+    let n = sys_call(0, fd, buf_addr(chunk), 65536, 0, 0) in
+    if n < 0 then
+        ""
+    else if n == 0 then
+        cham_sha256_tail(st, rem, total)
+    else
+        let data = rem + buf_to_str(chunk, 0, n) in
+        let dn = count(data) in
+        let full = (dn / 64) * 64 in
+        let st2 = (if full > 0 then crypto_sha256_blocks(st, data, 0, full) else st) in
+        cham_sha256_floop(fd, st2, chunk, slice(data, full, dn), total + n)
+fn cham_sha256_fd(fd) =
+    let sk = sys_call(8, fd, 0, 0, 0, 0) in
+    if sk < 0 then "" else cham_sha256_floop(fd, fsh_iv(), buf_new(65536), "", 0)
 fn cham_load_held(hold, shown) =
     let b = buf_new(4096) in
     let n = ws_call("kernel32.dll", "GetFinalPathNameByHandleW", ws_l4(hold, buf_addr(b), 2040, 0)) in
@@ -154,7 +198,7 @@ fn cham_load_held(hold, shown) =
         if h == 0 or buf_len(b) != 4096 then cham_lib_fail("LoadLibraryExW failed for " + shown + " (Win32 error " + str(ws_callq("kernel32.dll", "GetLastError", Nil)) + "); a dependency outside System32 must be opened first, under its own pin") else {ok: 1, h: h, err: ""}
 ## open the file for reading with no write or delete sharing: the handle, 0 when it cannot be held
 fn cham_hold(path) = let w = ws_wstr(path) in let h = ws_callq("kernel32.dll", "CreateFileW", ws_l7(buf_addr(w), 2147483648, 1, 0, 3, 128, 0)) in if h == 0 - 1 or h == 0 or buf_len(w) == 0 then 0 else h
-fn cham_unhold(h) = if h == 0 then 0 else ws_call("kernel32.dll", "CloseHandle", ws_l1(h))
+fn cham_unhold(h) = if h <= 0 then 0 else if os_platform() == "windows" then ws_call("kernel32.dll", "CloseHandle", ws_l1(h)) else if h > 2 then sys_call(3, h, 0, 0, 0, 0) else 0
 fn chameleon_c_open_pinned(path, sha256_hex) =
     if os_platform() != "windows" then
         cham_lib_fail("chameleon_c_open_pinned is the Windows C ABI door; on Linux it is cabi_open_pinned (use std/cabi)")
@@ -169,8 +213,8 @@ fn chameleon_c_open_pinned(path, sha256_hex) =
         if hold == 0 then
             cham_lib_fail("refused: " + path + " cannot be opened for reading alone (another program is writing it)")
         else
-            let got = fs_sha256_file(path) in
-            let r = (if got == cham_hex_low(sha256_hex, 0, "") then cham_load_held(hold, path) else cham_lib_fail("refused: " + path + " has SHA-256 " + got + ", not the pinned one")) in
+            let got = cham_sha256_handle(hold) in
+            let r = (if got != "" and got == cham_hex_low(sha256_hex, 0, "") then cham_load_held(hold, path) else cham_lib_fail("refused: " + path + " has SHA-256 " + got + ", not the pinned one")) in
             let c = cham_unhold(hold) in
             r
 ## chameleon_c_open_pinned_set(pins): a pinned library that needs other libraries of its own folder (libpq.dll needs
@@ -721,13 +765,28 @@ fn cham_rt_pinned(pin) =
         cham_rt_fail("refused: " + pin.path + " is not an absolute path without ..")
     else if fs_path_exists(pin.path) == 0 then
         cham_rt_fail("not found: " + pin.path)
-    else
-        let hold = (if os_platform() == "windows" then cham_hold(pin.path) else 0) in
-        if os_platform() == "windows" and hold == 0 then
+    else if os_platform() == "windows" then
+        let hold = cham_hold(pin.path) in
+        if hold == 0 then
             cham_rt_fail("refused: " + pin.path + " cannot be opened for reading alone (another program is writing it)")
         else
-            let got = fs_sha256_file(pin.path) in
-            if got == cham_hex_low(pin.sha, 0, "") then {ok: 1, path: pin.path, hold: hold, err: ""} else (let c = cham_unhold(hold) in cham_rt_fail("refused: " + pin.path + " has SHA-256 " + got + ", not the pinned one"))
+            let final = cham_final_path(hold) in
+            let got = (if final == "" then "" else cham_sha256_handle(hold)) in
+            if final != "" and got != "" and got == cham_hex_low(pin.sha, 0, "") then
+                {ok: 1, path: final, hold: hold, err: ""}
+            else
+                (let c = cham_unhold(hold) in cham_rt_fail("refused: " + pin.path + " has SHA-256 " + got + ", not the pinned one"))
+    else
+        let cz = ws_cz(pin.path) in
+        let fd = sys_call(2, buf_addr(cz), 524288, 0, 0, 0) in
+        if fd < 0 or buf_len(cz) == 0 then
+            cham_rt_fail("refused: " + pin.path + " cannot be opened")
+        else
+            let got = cham_sha256_fd(fd) in
+            if got != "" and got == cham_hex_low(pin.sha, 0, "") then
+                {ok: 1, path: pin.path, hold: fd, err: ""}
+            else
+                (let c = cham_unhold(fd) in cham_rt_fail("refused: " + pin.path + " has SHA-256 " + got + ", not the pinned one"))
 fn cham_app(xs, ys) = match xs
     Nil        => ys
     Cons(h, t) => Cons(h, cham_app(t, ys))
@@ -2256,6 +2315,20 @@ fn test_isolated_c_when_installed() = if chameleon_runtime("c") == "" then skip_
 fn test_isolated_cpp_when_installed() = if chameleon_runtime("cpp") == "" then skip_test("no cpp on this machine that may be run") else let r = chameleon_run("cpp", "#include <iostream>" + chr(10) + "#include <vector>" + chr(10) + "int main() {{ std::vector<int> v(7, 6); int s = 0; for (int x : v) s += x; std::cout << s; return 0; }}", "", 60000) in r.ok == 1 and r.out == "42"
 fn test_isolated_language_table() = (cham_spec("cobol")).kind == "compile" and (cham_spec("clipper")).ext == ".prg" and (cham_spec("klingon")).ok == 0 and (cham_spec("rust")).kind == "compile" and (cham_spec("c++")).ext == ".cpp" and (cham_spec("go")).ext == ".go" and (chameleon_call("ruby", "m", "f", "[]", 1000)).ok == 0 and count(chameleon_languages()) > 40
 fn test_pinned_door_refusals() = let a = chameleon_c_open_pinned("C:" + chr(92) + "x.dll", "abc") in let b = chameleon_c_open_pinned("x.dll", "0000000000000000000000000000000000000000000000000000000000000000") in let c = chameleon_c_open_pinned("C:" + chr(92) + "no" + chr(92) + "such-lume-probe.dll", "0000000000000000000000000000000000000000000000000000000000000000") in a.ok == 0 and b.ok == 0 and c.ok == 0 and a.h == 0
+fn test_sec_c4_handle_hash_and_final_path() =
+    if os_platform() != "windows" then
+        skip_test("only on Windows")
+    else
+        let p = cham_root("SystemRoot") + "system32" + chr(92) + "version.dll" in
+        let want = fs_sha256_file(p) in
+        let h = cham_hold(p) in
+        let got = (if h == 0 then "" else cham_sha256_handle(h)) in
+        let fp = (if h == 0 then "" else cham_final_path(h)) in
+        let u = cham_unhold(h) in
+        let rt = cham_rt_pinned(chameleon_pin(p, want)) in
+        let u2 = (if rt.ok == 1 then cham_unhold(rt.hold) else 0) in
+        let bad = cham_rt_pinned(chameleon_pin(p, "0000000000000000000000000000000000000000000000000000000000000000")) in
+        h != 0 and got == want and cham_abs_path(fp) and rt.ok == 1 and rt.path == fp and bad.ok == 0
 fn test_pinned_door_checks_the_hash() = if os_platform() != "windows" then skip_test("only on Windows") else let p = cham_root("SystemRoot") + "system32" + chr(92) + "version.dll" in let good = fs_sha256_file(p) in let bad = chameleon_c_open_pinned(p, "0000000000000000000000000000000000000000000000000000000000000000") in let ok = chameleon_c_open_pinned(p, good) in bad.ok == 0 and ok.ok == 1 and chameleon_c_sym(ok, "GetFileVersionInfoSizeW") != 0
 ## two libraries of one folder outside System32, the second importing the first (OpenSSL 3 as other programs ship it;
 ## LUME_TEST_PINSET_DIR names another folder that holds libssl-3-x64.dll and libcrypto-3-x64.dll)
