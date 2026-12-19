@@ -393,3 +393,98 @@ languages and the line of docs/01 that promised it.
 | 250 | The `-> int` of a function is not used by the prover when the value comes from `seq_fold`: `bit_and(raw(a), 32767)` does not prove `result < 32768` | open |
 | 251 | `fn sub_two(a, b) requires a >= 0 and a <= b ensures result >= 0 and result <= b = b - a` is proven alone and not with `use std/opus` | open |
 | 252 | The same bool is written `true` or `1` as its type is known or not: `fn via(x) = "x={x}"`, `via(1 == 1)` writes `x=1` (the part left of 214) | open |
+
+## X. The audit of 2026-12-19 (registered 2026-12-19)
+
+An audit of 16abe4e2 (2026.51.18) made by another agent, read whole; each finding is an item, under the name the report gives it. The place, the
+cause and the repair each one proposes are in the report. A finding is closed with a test that failed before the repair, and its line says so.
+Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 targets, qualification and documents. 2026.51.18 does not go to
+`stable` while batch 1 or 2 is open. Where the report proposes to take a claim away, the claim is made true instead (the rule of the owner).
+
+| Item | Finding | Batch | What | Status |
+|---|---|---|---|---|
+| 253 | SEC-C1 | 1 | `[LIVE-CONFIRMED]` Signed 64-bit Integer Overflow in `rtb_rng` -> Arbitrary Relative Memory Read/Write | open |
+| 254 | SEC-C2 | 1 | Unbounded BSS Buffer Overflow in Windows `.Lws_execve` Command-Line Quoting | open |
+| 255 | SEC-C3 | 1 | Integer Overflow in `crypto_argon2id` Memory-Size Allocation (`mp2 * 1024`) | open |
+| 256 | SEC-C4 | 1 | Windows Symlink/Junction TOCTOU Defeats SHA-256 Pinning in `lchameleon.src` | open |
+| 257 | SEC-C5 | 1 | Windows Sandbox Permanently Weakens Global Session Window Station & Desktop DACL/SACL (`6b9ac318`) | open |
+| 258 | SEC-C6 | 1 | macOS Sandbox Profile (SBPL) Injection & Denylist Escape in `confine.src` | open |
+| 259 | SEC-C7 | 1 | X.509 Chain & Trust Anchor Validation Flaws in `tlspki.src` | open |
+| 260 | SEC-H1 | 1 | Signal Masking (Linux/macOS) & Unrestored `PAGE_GUARD` (Windows) Break Recovery After First `try`-Caught Fault | open |
+| 261 | SEC-H2 | 1 | Windows DLL Sideloading, Revocation Bypass, SHA-1 Fallback & Unheld TOCTOU in `lchameleon.src` | open |
+| 262 | SEC-H3 | 1 | Unpinned `DT_NEEDED` Resolution & Constructor-Before-Verify Order in `cabi.src` | open |
+| 263 | SEC-H4 | 1 | Remote OOB Crash / DoS, Non-Constant-Time Finished Check & Missing Nonce Cap in `tls.src` / `tlsd.src` | open |
+| 264 | SEC-H5 | 1 | HTTP Response Header Injection, Duplicate `Content-Length` & Unverified Hot-Reload `os_exec` in `httpd.src` | open |
+| 265 | SEC-H6 | 1 | Constant-Time Violations, Unwiped `.bss` Secrets & `SIGILL` on Pre-SSSE3 CPUs in Crypto Runtime | open |
+| 266 | SEC-H7 | 1 | Conservative GC Stack-Bound Corruption (`gc_library()` / Foreign Threads) & Unchecked Mark-Stack Overflow | open |
+| 267 | SEC-H8 | 1 | Windows `lume test` Cross-OS Failure: Unconditional `extern "c" fn dlopen` in `cabi.src` (Ledger #204) | open |
+| 268 | SEC-M1 | 1 | `win64_layer.s` Ignores `O_NOFOLLOW`, Leaks Inherited Pipe Handles, Leaks >8 `vfork` FDs & Dangling FDT Slots | open |
+| 269 | SEC-M2 | 1 | Sandbox Resource Limits & Process-Tree Escape Gaps (`confine.src`, `process.src`) | open |
+| 270 | SEC-M3 | 1 | `[LIVE-CONFIRMED]` `rt_text.src`: Unvalidated `LumeMap`/`LumeSet` Constructor Spoofing -> `SIGSEGV` | open |
+| 271 | SEC-M4 | 1 | `fs_mkdir_private` Symlink/Owner Check Missing on `EEXIST`; `fs_read_dir` Double-Open TOCTOU | open |
+| 272 | SEC-M5 | 1 | WASM Runtime Drift (`rt_wasm.src` / `lwebjs.src` vs Native) | open |
+| 273 | SEC-M6 | 1 | `__rt_show_str` Permanently Locks Stdout Capture (`__rt_cap_on = 1`) on `try`-Caught Error | open |
+| 274 | SEC-L1 | 1 | (`compiler/stage1/lasm.src:1182-1208`): `blk_next` reads only one line past the 2000-line block boundary, and `bpd_next` does not skip `Skip` (blank/comment) items, omitting 32-byte branch-boundary NOP padding when a comment/blank line sits between `cmpq`/`testq` and `je`. | open |
+| 275 | SEC-L2 | 1 | (`compiler/stage1/rt/rt_debug.src:740-750`): `rtd_output` opens the user path without `O_NOFOLLOW / O_CLOEXEC` (mode `0644`) and leaks the previous output fd. | open |
+| 276 | SEC-L3 | 1 | (`compiler/stage1/lcrypto_tls.src:1080-1120`, `rt_text.src:410-420`): `lct_tls13_client_config_x509` delegates hostname/SAN checks to callers (documented); `rt_dstr` checks `k > 70` but not `k < 0`. | open |
+| 277 | PRV-C1 | 2 | `lcert --check-source` Forgery Bypass via Unchecked `obligations[].obligation` / `proof_terms[].params` & Non-Terminating Circularity | open |
+| 278 | PRV-C2 | 2 | `[REFINED & LIVE-CONFIRMED]` IEEE-754 `f64` `NaN == NaN` Break (Runtime Identity Shortcut + Static `vlin_sub`/`lk_ia_ok_l`) | open |
+| 279 | PRV-C3 | 2 | `[LIVE-CONFIRMED]` Integer-Evidence Bypass via `vty_realp`/`luses_f64_prog` Phase-Order Mismatch + `LUME_PROOF_CACHE` Poisoning | open |
+| 280 | PRV-C4 | 2 | `[NOT REPRODUCED LIVE — Defense-in-Depth]` `pu_env_ps` Marks Scalar-Annotated Params as Uniquely Owned | open |
+| 281 | PRV-C5 | 2 | `[LIVE-CONFIRMED]` Ownership (`[O0002]`) & Perceus Bypass Inside Contract Clauses (`VContractSig`) | open |
+| 282 | PRV-H6 | 2 | (`06b_phase3.src:2513, 2551, 2562`; `rt_text.src:670-674`): `vdf_arith` uses `vdf_isstr(a) == 1 or vdf_isstr(b) == 1` instead of `and` for `+`, allowing trapping `ensures ("a" + x) != "" or true` (for `x = 1`) to be elided. | open |
+| 283 | PRV-H7 | 2 | `[LIVE-CONFIRMED]` (`lcaas.src:2963-2967, 3310, 3805-3807`): `cs_cert_clean_e1` still inlines top-level functions shadowed by params or `let`, and `cs_kp_one` omits `cs_w14_unclean`. Confirmed live (`p13_shadow_prove`): `fn g(x: int) -> int = 1; law bogus(g, x: int) = g(x) == 1` returned `"status":"proven"`. | open |
+| 284 | PRV-H8 | 2 | (`own_flow.src:477-495, 504, 532, 546, 570`): Linear `resource type` leaks & duplications: (1) closures capturing `h` satisfy `omust` without `of_res_value` tracking `LambdaE` (leak and double-close); (2) `omust_fld` omits `of_ctor(nm) == 1` (`ignore(r.h)` leaks `r.h`); (3) `OwnE(i) => omentions_var(x, i)` accepts partial .. | open |
+| 285 | PRV-H9 | 2 | (`own_flow.src:319-330, 350-370`): `[O0013]` live-borrow bypasses: `ols_carries` omits `LambdaE` and `from`-calls; `ols_scan` omits `LambdaE`, `ShardE`, and `WithHandlerE`. | open |
+| 286 | PRV-H10 | 2 | (`lstack.src:209`; `rt_text.src:578, 846`; `05_codegen.src:1177-1200`): `lstack.src` dead-edge rules R5 (`mkint`) and R6 (`eqv`) still match removed asm labels (`.Lrt_mkint_box`, `eqv0`); R2/R3 miss `ifp_fn`'s `.Lgen_`/`.Lo` labels. Any `@no_alloc` function reaching `mkint` or `eqv` is falsely rejected as `unbounded`. | open |
+| 287 | PRV-H11 | 2 | (`lcaas.src:3805-3807`; `lcert.src:1483`; `06b_phase3.src:2814`): Commit `67e8541f` promotes `requires`-only contracts (no `ensures`) to `"status":"proven"` in `lcaas`/`lcert`, diverging from `lumec` and bypassing caller-obligation/integer checks. | open |
+| 288 | PRV-M12 | 2 | (`lcert.src:1314-1334`): `lcert`'s `@bound` cost model (`sb_w_l`) still diverges from `vwcet_e1` (missing `match`, `vwcet_loop`, `Field`, `Rec`, `RecT`, `DeferE`, `WithAllocE`). | open |
+| 289 | PRV-M13 | 2 | (`02_parser.src:827-887`; `04_parser_decls.src:1656-1665`; `own_flow.src:534, 538`): `nfn_go` lifts loop helpers with `TyAny` non-`own` params, causing false-positive `[O0004]` for any valid `resource type` threaded through `while`/`for`. | open |
+| 290 | PRV-M14 | 2 | (`ltv_rt.src:738`; `ltv.src:628`): `tvr_line` does not ignore indented `    #...` comments (only works by coincidence because `#p2align` follows `ret`); `tv_scan` stops at the first `    ret` line (fragile for multi-`ret` functions). | open |
+| 291 | PRV-L15 | 2 | (`04_parser_decls.src:1876-1970`; `02_parser.src:942`; `06b_phase3.src:2063, 2102`): `_vty_ok` checks integer tagness only (not `u8..u64` refinement range when called from untyped code); `T ! E` `ensures` wrappers remain opaque to `vlin_expr` (`runtime_checked`). | open |
+| 292 | LNG-C1 | 3 | `[LIVE-CONFIRMED]` `s_asgd` Skips `s_asg1` on `SLet`, Dropping `xs.pop()` and `mut`-Arg Mutations in Loops/Branches | open |
+| 293 | LNG-C2 | 3 | `[LIVE-CONFIRMED]` `opx_bin` Turns Any `<literal> - x` Into `x.neg()`, Overriding `RSub` | open |
+| 294 | LNG-C3 | 3 | `[LIVE-CONFIRMED]` `dyn Trait` Erased to `TyAny`; Structural Field-Name Collision; `distinct`/`mod N` Never Match | open |
+| 295 | LNG-C4 | 3 | `[LIVE-CONFIRMED]` Generic Trait Bounds Bypassed When `oany(prog) == 0` and Rubber-Stamped `true` by `gn_has` | open |
+| 296 | LNG-C5 | 3 | `[LIVE-CONFIRMED]` `-> T ! E` Erases Both `T` and `E` to `TyAny` | open |
+| 297 | LNG-C6 | 3 | Sized Integers Erase to Unchecked `int`; `u64`/`usize` Truncated to 63 Bits | open |
+| 298 | LNG-C7 | 3 | `[LIVE-CONFIRMED]` Broken `as` Precedence & `as?` Ignoring `?` / Crashing on Non-Strings | open |
+| 299 | LNG-H1 | 3 | (`02_parser.src:630, 720, 848`): `s_vblock` returns `SBlk` for `break`/`continue`, which `t_has` fails to lower inside `ifblock`. | open |
+| 300 | LNG-H2 | 3 | (`02_parser.src:446-467`): `outer: for .. else` with `break outer val` always fails `[P0002]` (`lop_name` resets `hasels = 0`). | open |
+| 301 | LNG-H3 | 3 | (`02_parser.src:75-78, 576, 779-789`): `?` in `lo`/`step` of `for i in lo..hi step k` leaks `Call("__try", ...)`. | open |
+| 302 | LNG-H4 | 3 | (`02_parser.src:357-368`): `s_isst` scans `{` and `then` across the entire indented body, breaking imperative `if` blocks containing `{a: 1}` or inline `if .. then`. | open |
+| 303 | LNG-H5 | 3 | (`02_parser.src:907`; `04_parser_decls.src:1554-1565`): `mu_body` passes `keep = Nil` (shadowed `mut` param returns wrong value/type); `mu_mark` rewrites every `name(` token file-wide. | open |
+| 304 | LNG-H6 | 3 | (`04_parser_decls.src:1309, 1334, 2175`; `06b_phase3.src:4155`): Global `~prop <name>` hijacks unrelated records (`t4_resolve_call` lacks `__pset_` fallback); `kx_props` eats `}` on single-line records. | open |
+| 305 | LNG-H7 | 3 | (`04_parser_decls.src:1063-1114, 1231-1236`): Non-literal record defaults (`tags: [str] = []`, `Some(1)`) emit undefined `__df_<Type>_<idx>`. | open |
+| 306 | LNG-H8 | 3 | (`04_parser_decls.src:1091-1097, 1207-1230`): Named/default args fail on methods (mangled before `ag_map`), drop trailing positional/duplicate named args, and leak `__spread` on non-variadic calls. | open |
+| 307 | LNG-H9 | 3 | (`06b_phase3.src:4062-4073, 4223, 4238`; `04_parser_decls.src:2265, 2278`; `02_parser.src:108`): Operator overloading fails on polymorphic `Neg`/`Index`/`RMul` and record fields (`b.u + 1` bypasses `distinct`); `MatMul` (`@`) is unparsed dead code. | open |
+| 308 | LNG-H10 | 3 | (`04_parser_decls.src:771-792, 1052`; `02_parser.src:46`): `println`/`join`/`to_str` injected after `opx_prog` ignore `impl Show`; `__lume_fmt` ignores `Show` and `bool` formatting (`"{true:>6}"` -> `"     1"`). | open |
+| 309 | LNG-H11 | 3 | (`02_parser.src:962`): Single-line `?`/`fail` in non-`Option`/`Result` fn or top-level leaks raw `__try`/`__fail` instead of `[T0605]`. | open |
+| 310 | LNG-M1 | 3 | (`04_parser_decls.src:2251-2263, 1334`; `01_lexer.src:234`): Associated `type` not validated in `impl`; 1-char/mixed-case `const` fails `kx_allcap`; ALL_CAPS fields hijacked by trait `const`. | open |
+| 311 | LNG-M2 | 3 | (`04_parser_decls.src:2166, 2197`): `@derive(Eq, Ord, Clone)` on `distinct`/`mod N` is a no-op; `@derive(Default)` errors; `@derive(Clone)` emits no `ImplDecl`. | open |
+| 312 | LNG-M3 | 3 | (`02_parser.src:501-512`): Mixing bare `break` and `break val` silently yields `0`. | open |
+| 313 | LNG-M4 | 3 | (`02_parser.src:121`): `cmpchain` calls `add` instead of `addas` (`0 < x < y as int` fails). | open |
+| 314 | LNG-M5 | 3 | (`01_lexer.src:246-250`; `02_parser.src:5`): Negative index only works for literals; uppercase `const` fails `DATA[1..3]`. | open |
+| 315 | LNG-M6 | 3 | (`04_parser_decls.src:1403`): `oc_maps` misses int-keyed maps `{1: "a"}`. | open |
+| 316 | LNG-M7 | 3 | (`04_parser_decls.src:1410-1413`): `LUME_TELL_BOOLS=on` ignores top-level `print`, `ExprS`, `ConstDecl`. | open |
+| 317 | LNG-M8 | 3 | (`04_parser_decls.src:771-792`; `02_parser.src:17`): `INT64_MIN:x` overflows; `:8`/`:0>8` rejected; `"abc":x` prints `"0"`. | open |
+| 318 | LNG-M9 | 3 | (`02_parser.src:811-817`): `t_stay` strips `__lume_tryq` only from first call arg and skips `Bin`. | open |
+| 319 | LNG-M10 | 3 | (`02_parser.src:96`; `06b_phase3.src:47`): Note: `?` is postfix-only (`fn f() -> int = ?` is `[P0002]`); only `_`/`_hole*` act as typed holes. | open |
+| 320 | LNG-L1 | 3 | (`02_parser.src:859`): Dead variable `m2` in `s_joined`. | open |
+| 321 | LNG-L2 | 3 | (`02_parser.src:408`): `guard let x: T = e` fails parse; `guard let x = 5` silently succeeds. | open |
+| 322 | LNG-L3 | 3 | (`04_parser_decls.src:2170, 950`): `type Bad = mod 0` compiles and traps at runtime; `[7; -3]` silently returns `[]`. | open |
+| 323 | DOC-C1 | 4 | Fabricated / Stub Target Backends & Store/Boot Packagers Marked `"status":"shipped"` | open |
+| 324 | DOC-C2 | 4 | Qualification Dossier (`PASS`) & `MANIFEST.sha256` Invalidated Against `v1.2.0` | open |
+| 325 | DOC-C3 | 4 | `[research]` / Model-Only Domains Marketed Without Maturity Caveats + Hardcoded Narrative JSON in `lsentience.src` | open |
+| 326 | DOC-H1 | 4 | (`docs/PROJECT_STATE.md`): Frozen around Nov 2026 — contradicts itself (`:208-212` vs `:305-308`), denies native Windows/macOS toolchains (`:70-73, 296`), denies `.so` output (`:220`), denies Dec 2026 stdlib (`:379-380`). | open |
+| 327 | DOC-H2 | 4 | (`README.md`): Mixes `v1.1.0` (`:29, 151-152, 485`) and `v1.2.0` (`:13, 39, 47`); stale counts (`114`/`226` vs actual `130`/`395` CLI rows/names; `27` vs `38` targets; `24` vs `31` harness gates; `16` vs `18` `examples/apps/`); overstates Windows parity (`:146` vs open ledger `#177`/`#204`). | open |
+| 328 | DOC-H3 | 4 | (`docs/LUME_MANUAL_PT_BR.md` vs `LUME_REFERENCE_PT_BR.md`): Still says `(v1.2.0 / Onda 10)` (`:2`), `bool` printed as `1`/`0` (`:195, 965`), stale Wave 10 OmniProof counts (`700`/`162`/`99`/`112`), and completely omits Section `2a` (`2026.51.18` language). | open |
+| 329 | DOC-H4 | 4 | (`tests/docs/claims_gate.src:13-17, 51, 61, 87-102`): Omits `PROJECT_STATE.md`, `LUME_MANUAL_*`, `QUALIFICATION_DOSSIER.md`, `47-request-ledger.md`, `AGENTS.md`, `CLAUDE.md`; self-pollutes haystack with `/tests/docs`; substring/existence checks only. | open |
+| 330 | DOC-H5 | 4 | (`docs/47-request-ledger.md` & `docs/42-windows-native-toolchain.md`): Ledger `#207` claims 9 examples run natively (`tests/conformance/native/` has 8, missing `08_shell_script.lume`); `#96` and `#45` marked `done` despite untested core criteria; `docs/42` contradicts itself on Part 5 (`:33`), `epoll`/`io_uring`/`shmem` .. | open |
+| 331 | DOC-M1 | 4 | (`scripts/lume_legacy.sh`, `lume:12-13, 62-117`): `lume_legacy.sh` is still 3,192 lines handling non-x86_64 hosts, `.lume`/`.lbe`/`.intent`/`.a`/`.o`, `pkg audit`, non-`.src` `fmt`, and `LUME_HOME` `self`; `lume` is 240 lines (comment claims 136). | open |
+| 332 | DOC-M2 | 4 | (`examples/0*.lume`, `examples/future/*.lume`): `08_shell_script.lume` has no conformance test; all 6 `examples/future/*.lume` run on nothing (ledger `#208`). | open |
+| 333 | DOC-L1 | 4 | License mismatch (`PROJECT_STATE.md:17` `MIT OR Apache-2.0` vs `README.md:23, 628` `Apache-2.0`). | open |
+| 334 | DOC-L2 | 4 | Ledger `#149` (`docs/47:256`) says `"Left: HTTP/3. HTTP/3 (2026-12-18...): httpd3_ok.src 10 tests..."`. | open |
+| 335 | DOC-L3 | 4 | `lume:12-13` line-count comment drift (136 vs 240). | open |
+| 336 | DOC-L4 | 4 | Off-by-one default engine filenames in `compiler/stage1/lsentience.src:546-558` (fixed in `lume_driver.src:3013`, still shifted inside `lsentience.src`). | open |
+| 337 | gate | all | `tests/harness/audit_2026_12_19_gate.src`, part of the battery: the probes p1 to p13 and a test that must fail for each critical finding | open |
