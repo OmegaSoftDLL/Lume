@@ -382,3 +382,14 @@ languages and the line of docs/01 that promised it.
 | 246 | Jax, Zygote, Stan, Pyro, DSPy | `grad(f)` as a function, `vmap`, `sample` / `observe` / `infer`, `extern llm fn` with a checked answer (`grad(f, x)`, `model` and `llm fn` exist) | open |
 | 247 | Lua | Lume as the scripting language of another program: a library with a C interface that runs source | open |
 | 248 | Lisp, Erlang, Smalltalk, Elm, Nim and the others | Not tried yet, to be tried the same way: functions changed in a running program, a debugger that goes back in time, `lume doc`, `lume publish` refusing a wrong version number, @soa / @packed / @bits having an effect, fusion of pipelines, `undefined`, effects `realtime` / `interrupt`, rank-polymorphic operations, FPGA, embedding in a boot sector | open |
+
+## W. The LumeDesk developer on 2026.51.18 (2026-12-19)
+
+490 tests on Windows and 487 on Linux, 0 failed. Of 75 contracts that went from proven to `runtime_checked` since .17, 73 came back with `: int` on the parameters.
+
+| # | Request | State |
+|---|---|---|
+| 249 | Typed and true, not proven: `fn pad(l: int) -> int requires l >= 0 ensures result <= l + 3 = if l % 4 == 0 then l else l + 4 - l % 4` | open |
+| 250 | The `-> int` of a function is not used by the prover when the value comes from `seq_fold`: `bit_and(raw(a), 32767)` does not prove `result < 32768` | open |
+| 251 | `fn sub_two(a, b) requires a >= 0 and a <= b ensures result >= 0 and result <= b = b - a` is proven alone and not with `use std/opus` | open |
+| 252 | The same bool is written `true` or `1` as its type is known or not: `fn via(x) = "x={x}"`, `via(1 == 1)` writes `x=1` (the part left of 214) | open |
