@@ -290,3 +290,34 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 178 | LumeDesk: `check --full` of their program took 25.9 and 23.9 s with fb8407d4; with 53b1052d it was 20.8 and 16.9 s (not measured side by side) | done, 2026-12-19: no loss found. The three versions on one quiet machine (macOS, `check --full` of lume_driver.src, third round): 53b1052d 9.34 s, fb8407d4 9.12 s, 533fb0c4 9.42 s; httpd.src 2.35, 2.30, 2.44 s. The last is 1 to 4 % longer |
 | 179 | LumeDesk, security: `os_kill_tree` on Windows ended a process that is not a child (its last step was `os_kill`, which reaches any process since 2026.51.12) | done, 2026-12-19: only a child not waited for, or its Job Object; the same rule on Linux and macOS; two tests in process.src |
 | 180 | LumeDesk: know on Linux and macOS that a child has ended without taking its status (`os_child_exited`), so that `os_kill_tree` can come before the wait | done, 2026-12-19: on the three systems; tests in process.src |
+
+## U. LumeDesk's five points (2026-12-19)
+
+Their order: stability, safety of memory, compile time, speed, tools. The goals are theirs. What was already in the list keeps its
+number: stable channel 170, sanitizer 100, races 99, incremental 80, resident checker 81, compiler memory 82, registers 84,
+checks a proof covers 85, inlining 86, vectors 37 and 87, collector pauses 88, benchmark 89, small records 168.
+
+| # | Item | Status |
+|---|---|---|
+| 181 | The battery does not wait for a machine that somebody has to turn on | open: needs a machine that is always on, or public CI (123); the owner's decision |
+| 182 | Security fixes are carried to the version in the stable channel | open |
+| 183 | What changes behaviour warns first, and changes only in a new edition | open: today `docs/what-may-break.md` tells it in the version that changes it |
+| 184 | Real projects are compiled and tested before each stable version; LumeDesk offers itself as one | open |
+| 185 | Goal: eight weeks without a serious defect in the stable channel | open: counts from the first stable version |
+| 186 | Every day, random programs give the same result with and without each optimization, also with places outside of a buffer and sums that overflow. Goal: 30 days without a difference | open: the programs exist as scripts outside of the repository (1000 of them, the loops only) |
+| 187 | The code that uses addresses (`sys_call`, `buf_addr`, native calls) is marked and listed | open |
+| 188 | Processes by a safe identifier (a handle on Windows, pidfd on Linux), not by number | open: `os_kill_tree` and `os_child_exited` look only at children not waited for (179, 180) |
+| 189 | A review of memory safety by somebody from outside | outside: the owner's decision |
+| 190 | `--incremental` on a program of the size of LumeDesk, also on Windows: what it reuses, measured. Goals: whole build under 20 s, 2 s after a change in one file | open |
+| 191 | Code generation in several processes, within a limit of memory | open |
+| 192 | `check --full` generates code only when something needs it (13.7 s of 20.8 s there) | open |
+| 193 | `lume run FILE` starts at once (a small program under 0.3 s): only what is used is compiled, or interpreted | open |
+| 194 | `lume run --watch` changes only the function that changed, in the running program | open: the program starts again; `httpd` hands its socket to the next one (83) |
+| 195 | Plain numbers, fields and locals in registers in ordinary code, not only in loops that end by calling themselves. Goal: their H.264 decoder at 1080p under 16.7 ms a picture (24 to 35 now); 1.2 times Rust in the public benchmark | open |
+| 196 | Vector types for programs, and loops turned into vectors by the compiler | open |
+| 197 | `lume debug` and `lume lsp` go from experimental to stable on Windows and Linux | open |
+| 198 | Debug a program that already runs, a Windows service too, and several processes | open |
+| 199 | A crash record opened with function, line and variables, from symbols kept apart from the program | part: the record has the calls with their lines (101), and `build -g` writes the symbols apart on Windows (95); variables open |
+| 200 | Editor answers under 200 ms in a project of 262 files; the VS Code extension as a package to install | open |
+| 201 | A profiler with little interference that can be turned on in a program in use | open: `--profile` is chosen at build time (98) |
+| 202 | `lume help` separates the commands of every day from the experimental ones | open |

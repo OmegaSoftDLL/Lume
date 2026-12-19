@@ -29,8 +29,8 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-19, noon (read this first)
 
-- INSTALLED: C:\Lume at the version 2026.51.17 = 21c8f4c2 (50 tools, 0 differ), channel `daily` on it; the Mac has it and its round passed. The two homes wait for the
-  owner's `!` run of `_reinstall_homes2.sh`. THE ACER IS BACK since 11:43: the whole battery of 21c8f4c2 runs there (`/root/acer_summary.log`).
+- INSTALLED: C:\Lume at the version 2026.51.17 = 21c8f4c2 (50 tools, 0 differ), channel `daily` on it; the Mac has it and its round passed. The two homes have it too (the
+  owner ran `_reinstall_homes2.sh`). THE ACER IS BACK since 11:43: the whole battery of 21c8f4c2 runs there (`/root/acer_summary.log`).
 - IN 2026.51.16: lasm in blocks (a quarter of the memory, 38), word loops, and `os_kill_tree` ends only a child of this process (179; security: on Windows it reached any process).
 - IN 2026.51.17: `os_child_exited` (180; WNOWAIT in the Windows layer's wait4), `os_kill` of a child that ended by itself keeps its status on Windows.
 - COMMITTED, NOT INSTALLED (2026.51.18): UDP multicast in netctl (49).
