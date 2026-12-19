@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume check --undecided FILE`: the places where the check could not tell the type of a value that goes to a declared type ([W0007]).
 - An installation is never changed under a command that uses it (`inuse.src`): the installer says who does and waits, a command started meanwhile waits too.
   `process_info(pid)` and `fs_real_path(path)` in `sysinfo`.
 - The calls (`  at NAME (FILE:LINE)`) also after a stack overflow, an invalid memory access and the heap cap; `LUME_CRASH_FILE=<path>` keeps every stop of a program in a file, with the time and the calls.

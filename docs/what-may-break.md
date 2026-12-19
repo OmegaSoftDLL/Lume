@@ -2,6 +2,12 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.10
+
+Since 2026.51.9.
+
+- `lume check --undecided` and its warning [W0007] are new. Nothing else says it, and no program is refused for it.
+
 ## 2026.51.9
 
 Since 2026.51.8.
