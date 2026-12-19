@@ -36,12 +36,13 @@ fn ho_app() = httpd_app([
   ], [fn(q, next) => httpd_with(next(q), "X-Mw", "1"), fn(q, next) => if count(q.path) > 8 and slice(q.path, 0, 9) == "/private/" and httpd_header(q, "authorization") != "key" then httpd_text(401, "who are you?\n") else next(q)])
 fn ho_opts(f) = {httpd_options("127.0.0.1", 0) with workers: 2, log: 0, wait: 1500, drain: 3000, setup: fn(k) => k + 100, ready: fn(p) => fs_write_sync(f, str(p))}
 fn ho_port(f, n) = let p = toint(fs_read_file(f)) in if p > 0 or n == 0 then p else let z = os_sleep_ms(50) in ho_port(f, n - 1)
-fn ho_with(test) =
+fn ho_with(test) = ho_withn(2, test)
+fn ho_withn(workers, test) =
     let f = "httpd_ok_" + str(os_getpid()) + ".port" in
     let a = fs_remove(f) in
     let pid = os_fork() in
     if pid == 0 then
-        (let r = httpd_run(ho_opts(f), ho_app()) in let z = os_fd_write(2, r + "\n") in let e = os_exit(0) in false)
+        (let r = httpd_run({ho_opts(f) with workers: workers}, ho_app()) in let z = os_fd_write(2, r + "\n") in let e = os_exit(0) in false)
     else
         let p = ho_port(f, 200) in
         let r = p > 0 and test(p) in
@@ -231,3 +232,44 @@ fn test_httpd_ends_without_cutting_an_answer() = ho_drain(9)
 ## a signal that came ignored stays so: a round of tests in the background of a script has SIGINT ignored
 fn ho_ignored(sig) = let b = buf_new(32) in let p = buf_addr(b) in let r = sys_call(13, sig, 0, p, 8, 0) in buf_get_u64le(b, 0) == 1
 fn test_httpd_stops_when_asked() = if os_platform() == "windows" then true else ho_drain(15) and (ho_ignored(2) or ho_drain(2))
+
+## --- the connections are shared out among the processes ---------------------------------------------------------------------------
+fn ho_ask(fd, path) = let s = net_send_str(fd, "GET " + path + " HTTP/1.1\r\nHost: t\r\n\r\n") in let r = net_recv_str(fd, 4000) in let e = str_find(r, "\r\n\r\n", 0) in if e < 0 then "" else slice(r, e + 4, count(r))
+fn ho_opens(p, n) = if n == 0 then Nil else let fd = net_tcp_connect_addr_timeout("127.0.0.1", p, 3000) in let a = ho_ask(fd, "/pid") in let e = str_find(a, " ", 0) in Cons({fd: fd, pid: if e < 0 then "" else slice(a, 0, e)}, ho_opens(p, n - 1))
+fn ho_has(cs, pid) = match cs
+    Nil        => 0
+    Cons(h, t) => (if h.pid == pid then 1 else 0) + ho_has(t, pid)
+fn ho_fullest(all, cs) = match cs
+    Nil        => 0
+    Cons(h, t) => let a = (if h.pid == "" then 1000 else ho_has(all, h.pid)) in let b = ho_fullest(all, t) in if a > b then a else b
+fn ho_aborts(cs) = match cs
+    Nil        => 0
+    Cons(h, t) => let z = net_tcp_abort(h.fd) in ho_aborts(t)
+## the server says that it is ready before its processes exist, and on Windows making one takes time: wait until n of them answer
+fn ho_allup(p, n, tries) =
+    let cs = ho_opens(p, 4 * n) in
+    let k = count(ho_others(cs, "", "")) in
+    let z = ho_aborts(cs) in
+    if k == n then true else if tries == 0 then (let w = os_fd_write(2, "only " + str(k) + " processes answer\n") in false) else let s = os_sleep_ms(100) in ho_allup(p, n, tries - 1)
+## 40 connections and 4 processes: 10 each; one that was busy for a moment may leave some to the others
+fn ho_shares(p) = let cs = ho_opens(p, 40) in let m = ho_fullest(cs, cs) in let z = ho_aborts(cs) in if m <= 14 then true else let w = os_fd_write(2, "one process has " + str(m) + " of 40 connections\n") in false
+fn test_httpd_connections_are_shared_out() = ho_withn(4, fn(p) => ho_allup(p, 4, 200) and ho_shares(p))
+## three processes at work in a request of 700 ms have fewer connections than the fourth, which must not wait for them to take the next ones
+fn ho_slows(cs, n) = match cs
+    Nil        => 0
+    Cons(h, t) => if n == 0 then 0 else let s = net_send_str(h.fd, "GET /slow HTTP/1.1\r\nHost: t\r\n\r\n") in ho_slows(t, n - 1)
+fn ho_others(cs, pid, seen) = match cs
+    Nil        => Nil
+    Cons(h, t) => if h.pid == pid or str_find(seen, " " + h.pid + " ", 0) >= 0 then ho_others(t, pid, seen) else Cons(h, ho_others(t, pid, seen + " " + h.pid + " "))
+fn ho_busy(p) =
+    let cs = ho_opens(p, 16) in
+    let os = ho_others(cs, (cs[0]).pid, "") in
+    let s = ho_slows(os, 3) in
+    let w = os_sleep_ms(50) in
+    let t = os_monotonic_ns() in
+    let more = ho_opens(p, 12) in
+    let ms = (os_monotonic_ns() - t) / 1000000 in
+    let z = ho_aborts(cs) + ho_aborts(more) in
+    let ok = count(os) == 3 and ho_has(more, (cs[0]).pid) == 12 and ms < 500 in
+    if ok then true else let u = os_fd_write(2, "others " + str(count(os)) + ", taken by the free one " + str(ho_has(more, (cs[0]).pid)) + " of 12, " + str(ms) + " ms\n") in false
+fn test_httpd_a_free_process_takes_what_the_busy_ones_leave() = ho_withn(4, fn(p) => ho_allup(p, 4, 200) and ho_busy(p))

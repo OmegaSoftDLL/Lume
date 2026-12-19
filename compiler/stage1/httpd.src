@@ -276,7 +276,7 @@ fn httpd_obs(q) = match q.ob
     Nil        => ctfail("httpd: the options have no obs: [obs_new(name)]\n")
     Cons(h, t) => h
 fn httpd_app(routes, uses) = {routes: routes, uses: uses}
-fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, drain: 10000, stack: 268435456, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0, obs: Nil, linger: 0, tls: Nil, acme: Nil, clients: "", clients_required: 1, http2: 1, http3: 0, q: Nil, down: buf_new(1)}
+fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, procs: 1, load: buf_new(8), body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, drain: 10000, stack: 268435456, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0, obs: Nil, linger: 0, tls: Nil, acme: Nil, clients: "", clients_required: 1, http2: 1, http3: 0, q: Nil, down: buf_new(1)}
 fn httpd_cert(cert, key) = {cert: cert, key: key}
 fn httpd_secure(q) = q.secure
 ## the certificate the client gave (DER: x509_parse reads it), "" when it gave none
@@ -1282,8 +1282,28 @@ fn hq_gone(s, c) =
     {s with cs: hq_cut(s.cs, c.fd), ss: hq_cut(s.ss, c.fd), qi: hq_cut(s.qi, hq_num(z.q.od)), n: s.n - 1, half: if z.half then s.half - 1 else s.half}
 
 ## listening is put aside while the process has all the connections it may have, or cannot take one
-fn hd_listen(s) = if s.paused and not s.stop and s.n < s.o.conns then (let z = epoll_add(s.ep, s.l, s.l, 1) in {s with paused: false}) else s
+fn hd_listen(s) = if s.paused and not s.stop and s.way == 0 and s.n < s.o.conns then (let z = epoll_add(s.ep, s.l, s.l, 1) in {s with paused: false}) else s
 fn hd_pause(s) = if s.paused then s else let z = epoll_del(s.ep, s.l) in {s with paused: true}
+## a connection stays in the process that took it, so the processes share them out: o.load has how many each has, and who has more than the mean
+## (one more at least) leaves the next one to the others. For 2 ms: when it still waits then, the others are at work in a request, and who looked
+## takes it, then 2, 4 .. 64 each time as long as the others take none. Without this one process of 14 had 20 of 64 connections, which waited for each other, and another had one
+fn hd_total(b, i, n) = if i == n then 0 else buf_get_u64le(b, i * 8) + hd_total(b, i + 1, n)
+fn hd_publish(s) = let z = buf_set_u64le(s.o.load, s.k * 8, s.n) in s
+fn hd_rich(s) = s.o.procs > 1 and s.n > 0 and s.n * s.o.procs >= hd_total(s.o.load, 0, s.o.procs) + s.o.procs
+fn hd_take(s, k) =
+    if k == 0 then
+        s
+    else if hd_rich(s) then
+        (let p = hd_pause(s) in {p with way: s.now + 2})
+    else
+        let g = hd_publish(hd_accept(s, 1)) in if g.n > s.n then hd_take(g, k - 1) else g
+fn hd_way(s) =
+    if s.way == 0 or s.now < s.way then
+        s
+    else
+        let g = hd_listen({s with way: 0}) in
+        let a = (if g.paused then g else hd_accept(g, s.most)) in hd_publish({a with most: if a.n == g.n + s.most then hd_min(s.most * 2, 64) else 1})
+fn hd_waits(s) = let m = hq_ms(s) in if s.way == 0 then m else hd_min(m, if s.way > s.now then s.way - s.now else 0)
 fn hd_accept(s, k) =
     if k == 0 then
         s
@@ -1547,7 +1567,7 @@ fn hd_events(s, i, n) =
     else
         let fd = hd_get32(s.ev, i * 12 + 4) in
         if fd == s.l then
-            hd_events(hd_accept(s, 64), i + 1, n)
+            hd_events(hd_take(s, 64), i + 1, n)
         else if fd == s.u or fd == s.ui then
             hd_events(hq_in(s, fd, 256), i + 1, n)
         else
@@ -1582,10 +1602,10 @@ fn hd_clock(s) =
         let g = hd_listen({s with now: now, sweep: now + 500, sec: sec, date: if sec == s.sec then s.date else hd_date(sec), top: if sec == s.sec then s.top else hd_top(s.o, hd_date(sec))}) in
         let l = hd_late(if hd_istls(g.o) and now >= g.klook then hd_rekeys(g) else g, hd_mlate(g.cs, now, Nil)) in
         if hd_orphan(l) then hd_stop(l) else l
-fn hd_wait(s) = let n = sys_call(232, s.ep, buf_addr(s.ev), 64, hq_ms(s), 0) in if n < 0 then 0 else n
+fn hd_wait(s) = let n = sys_call(232, s.ep, buf_addr(s.ev), 64, hd_waits(s), 0) in if n < 0 then 0 else n
 fn hd_loop(s) =
     let n = hd_wait(s) in
-    let g = hq_ticks(hd_events(hd_clock(s), 0, n), 10000) in
+    let g = hd_publish(hq_ticks(hd_way(hd_events(hd_clock(s), 0, n)), 10000)) in
     if g.stop and (g.n == 0 or g.now > g.end) then 0 else hd_loop(g)
 fn hd_serve(o, app, l, pipe, k) =
     let sl = stack_limit(o.stack) in
@@ -1593,13 +1613,14 @@ fn hd_serve(o, app, l, pipe, k) =
     let ep = epoll_create_fd() in
     let pep = epoll_create_fd() in
     let f = o.setup in
+    let none = buf_set_u64le(o.load, k * 8, 0) in
     let env = f(k) in
     let a = epoll_add(ep, l, l, 1) in
     let b = epoll_add(pep, pipe, 1, 1) in
     let u = (if o.q == Nil then 0 - 1 else let x = epoll_add(ep, o.q[0].u, o.q[0].u, 1) in o.q[0].u) in
     let ui = (if o.q == Nil or k >= hq_procs(o) then 0 - 1 else let i = o.q[0].ins[k] in let x = epoll_add(ep, i.u, i.u, 1) in i.u) in
     let sec = os_unix_time() in
-    hd_loop({k: k, u: u, ui: ui, qi: Nil, qh: Nil, half: 0, o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, sec: sec, date: hd_date(sec), top: hd_top(o, hd_date(sec)), env: env, paused: false, stop: false, end: 0, again: 0 - 1, keys: (hd_allkeys(o)).ks, kat: hd_stamp(o), klook: 0, ca: if o.clients == "" then Nil else tlsd_roots(fs_read_file(o.clients))})
+    hd_loop({k: k, u: u, ui: ui, qi: Nil, qh: Nil, half: 0, o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, sec: sec, date: hd_date(sec), top: hd_top(o, hd_date(sec)), env: env, paused: false, way: 0, most: 1, stop: false, end: 0, again: 0 - 1, keys: (hd_allkeys(o)).ks, kat: hd_stamp(o), klook: 0, ca: if o.clients == "" then Nil else tlsd_roots(fs_read_file(o.clients))})
 
 ## --- the processes -----------------------------------------------------------------------------------------------------------------
 ## the first process listens, starts the others and starts again the ones that die; each of them ends when the first is no more. Asked to
@@ -1727,13 +1748,15 @@ fn hd_run(o, app) =
     else
         let h3 = hq_open(o, net_local_port(l)) in
         if h3.err != "" then (let z = net_close(l) in h3.err) else hd_run2({o with q: h3.q}, app, l)
-fn hd_run2(o, app, l) =
+fn hd_run2(o0, app, l) =
+    let procs = (if o0.workers > 0 then o0.workers else cpu_limit()) in
+    let o = {o0 with procs: procs, load: buf_shared(8 * procs)} in
     let z = net_set_nonblocking(l, 1) in
     let f = o.ready in
     let y = f(net_local_port(l)) in
     let p = os_pipe_new() in
     let c = os_stop_catch() in
-    let ws = hd_spawn(o, app, l, p, (if o.workers > 0 then o.workers else cpu_limit()) - 1, Nil) in
+    let ws = hd_spawn(o, app, l, p, procs - 1, Nil) in
     hd_watch(o, app, l, p, hd_spawn1(o, app, l, p, o.acme != Nil, 0 - 2, hd_spawn1(o, app, l, p, hd_sends(o.obs), 0 - 1, ws)))
 fn hd_spawn1(o, app, l, p, wanted, k, ws) = if wanted then Cons({pid: hd_fork(o, app, l, p, k), k: k, t: hd_ms()}, ws) else ws
 

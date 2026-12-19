@@ -2,6 +2,12 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.3
+
+Since 2026.51.2.
+
+- Nothing is known to break. `httpd`: a new connection may wait 2 ms more when every process with fewer connections is at work in a request.
+
 ## 2026.51.2
 
 Since 2026.51.1.

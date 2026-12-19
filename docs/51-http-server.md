@@ -256,4 +256,6 @@ Keys and passwords do not belong in `--env`: whoever has the image reads them. G
   | an object in JSON | 102350 | 96002 | 1.06 | 5.2 ms | 3.2 ms |
   | 1 KB in and out | 85582 | 84961 | 1.00 | 5.2 ms | 3.3 ms |
 
-  The slowest answers take longer than in Go: a connection stays in the process that took it. Not measured yet on Linux and Windows.
+  Those numbers are from before the connections were shared out among the processes (2026-12-18, late): a connection stays in the process that took
+  it, and one process of 14 had 20 of the 64, which made the slowest answers slower than in Go. Now each has between 2 and 6. To be measured again
+  with it, and on Linux and Windows.
