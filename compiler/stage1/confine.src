@@ -415,6 +415,17 @@ fn cf_drop_caps(i) = if i > 63 then 0 else let z = sys_call(157, 24, i, 0, 0, 0)
 ## processor time of one process: what every processor of the machine gives in the time limit
 fn cf_cpu_s(lim) = (lim.timeout_ms / 1000 + 1) * os_cpu_count()
 ## files the program writes: at most 1 GiB each; no core dump (it would hold the program's memory)
+fn cf_nproc_limit() =
+    let b = buf_new(16) in
+    let r = sys_call(97, 6, buf_addr(b), 0, 0, 0) in
+    if r != 0 then
+        0
+    else
+        let soft = buf_get_u64le(b, 0) in
+        let hard = buf_get_u64le(b, 8) in
+        let cap = (if soft < 0 or soft > 1024 then 1024 else soft) in
+        let hcap = (if hard >= 0 and cap > hard then hard else cap) in
+        cf_rlimit(6, hcap, hard)
 fn cf_child_linux(box0, prog, args, env, dirs, lim, wfd) =
     let box = cf_box_high(box0) in
     let g = sys_call(109, 0, 0, 0, 0, 0) in
@@ -427,7 +438,8 @@ fn cf_child_linux(box0, prog, args, env, dirs, lim, wfd) =
     let l0 = cf_must("set the stack limit", cf_stack()) in
     let l4 = cf_must("limit the processor time", cf_rlimit(0, cf_cpu_s(lim), cf_cpu_s(lim) + 1)) in
     let l2 = cf_must("limit the size of files", cf_rlimit(1, 1073741824, 1073741824)) in
-    let l3 = if lim.memory_mb > 0 then cf_must("limit the memory", cf_rlimit(2, lim.memory_mb * 1048576, lim.memory_mb * 1048576)) else 0 in
+    let l3 = if lim.memory_mb > 0 then cf_must("limit the memory", cf_rlimit(9, lim.memory_mb * 1048576, lim.memory_mb * 1048576)) else 0 in
+    let l5 = cf_nproc_limit() in
     let p0 = cf_drop_caps(0) in
     let p1 = cf_must("forbid new privileges", sys_call(157, 38, 1, 0, 0, 0)) in
     let ll = cf_landlock(box, dirs, lim) in
@@ -594,6 +606,18 @@ fn cf_spawn_unix(box, prog, args, lim) =
                 {ok: 0, pid: 0, err: "not confined, not run: " + said}
             else
                 {ok: 1, pid: pid, err: ""}
+fn cf_wait_noreap(pid, deadline, ms) =
+    let si = buf_new(128) in
+    let r = (if os_platform() == "macos" then sys_call(33554605, 1, pid, buf_addr(si), 37, 0) else sys_call(247, 1, pid, buf_addr(si), 16777221, 0)) in
+    if r != 0 and r != 0 - 4 then
+        {done: 1}
+    else if r == 0 and cf_u32(si, 0) != 0 then
+        {done: 1}
+    else if os_monotonic_ns() >= deadline then
+        {done: 0}
+    else
+        let z = os_sleep_ms(ms) in
+        cf_wait_noreap(pid, deadline, if ms < 20 then ms + 1 else 20)
 fn cf_kill_unix(box, pid) = sys_call(62, 0 - pid, 9, 0, 0, 0) + (if os_platform() == "macos" then cf_mac_sweep(cf_mac_name(box), 5) else 0)
 fn cf_run_unix(box, prog, args, lim) =
     let p = cf_spawn_unix(box, prog, args, lim) in
@@ -601,9 +625,9 @@ fn cf_run_unix(box, prog, args, lim) =
         cf_fail(p.err)
     else
         let st = buf_new(8) in
-        let w = cf_wait(p.pid, st, os_monotonic_ns() + lim.timeout_ms * 1000000, 0) in
+        let w = cf_wait_noreap(p.pid, os_monotonic_ns() + lim.timeout_ms * 1000000, 0) in
         let k = cf_kill_unix(box, p.pid) in
-        let w2 = if w.done == 1 then w else cf_wait(p.pid, st, os_monotonic_ns() + 5000000000, 1) in
+        let w2 = cf_wait(p.pid, st, os_monotonic_ns() + 5000000000, 1) in
         cf_answer(box, w2.status, if w.done == 1 then 0 else 1, lim)
 fn cf_start_fail(err) = {ok: 0, err: err, pid: 0, hproc: 0, job: 0, win: 0 - 1, rout: 0 - 1}
 fn cf_start_unix(box, prog, args, lim) =
@@ -795,10 +819,14 @@ fn cf_wfile(path, access, how) =
         0
     else
         h
+fn cf_job_buf(lim) =
+    let flags = 9224 + (if lim.memory_mb > 0 then 768 else 0) in
+    let bytes = lim.memory_mb * 1048576 in
+    let b0 = cf_put32(cf_put32(buf_new(144), 16, flags), 40, 64) in
+    buf_set_u64le(buf_set_u64le(b0, 112, bytes), 120, bytes)
 fn cf_job(lim) =
     let j = ws_callq("kernel32.dll", "CreateJobObjectW", [0, 0]) in
-    let b0 = cf_put32(buf_new(144), 16, 9216 + (if lim.memory_mb > 0 then 256 else 0)) in
-    let b = buf_set_u64le(b0, 112, lim.memory_mb * 1048576) in
+    let b = cf_job_buf(lim) in
     let u = cf_put32(buf_new(8), 0, 255) in
     if j == 0 then
         0
@@ -1132,6 +1160,11 @@ fn test_confine_refusals() =
     (confine_run("sh", Nil, "", l)).ok == 0 and (confine_run(sh, Nil, "", confine_limits(0))).ok == 0 and (confine_run(sh, Nil, "", {l with env: ["A=B"]})).ok == 0 and (confine_run(sh, Nil, "", {l with read: ["relative"]})).ok == 0 and (confine_run(sh, Nil, "", {l with network: 2})).ok == 0 and (confine_run(sh + "/../x", Nil, "", l)).ok == 0
 fn test_confine_never_grants_a_home() = cf_win() or cf_prog_dir("/root/tool") == "/root/tool" and cf_prog_dir("/home/ana/tool") == "/home/ana/tool" and cf_prog_dir("/home/ana/bin/tool") == "/home/ana/bin" and cf_prog_dir("/opt/x/bin/tool") == "/opt/x" and cf_prog_dir("/Users/ana/rt/bin/tool") == "/Users/ana/rt"
 fn test_confine_quotes_a_command_line() = cf_quote("a b") == "\"a b\"" and cf_quote("plain") == "plain" and cf_quote("") == "\"\"" and cf_quote("a\"b") == "\"a\\\"b\"" and cf_quote("a b\\") == "\"a b\\\\\""
+fn test_confine_job_buf_limits() =
+    let b0 = cf_job_buf(confine_limits(1000)) in
+    let b1 = cf_job_buf({confine_limits(1000) with memory_mb: 128}) in
+    cf_u32(b0, 16) == 9224 and cf_u32(b0, 40) == 64 and buf_get_u64le(b0, 112) == 0 and buf_get_u64le(b0, 120) == 0 and
+    cf_u32(b1, 16) == 9992 and cf_u32(b1, 40) == 64 and buf_get_u64le(b1, 112) == 134217728 and buf_get_u64le(b1, 120) == 134217728
 fn test_confine_mac_profile_and_path_guards() =
     let p_cr = if cf_win() then "C:\\a" + chr(13) + "b" else "/a" + chr(13) + "b" in
     let p_ctl = if cf_win() then "C:\\a" + chr(1) + "b" else "/a" + chr(1) + "b" in
