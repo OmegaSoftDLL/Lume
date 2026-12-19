@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Units of measure: `f64[m/s]`, `int[px]`, `unit px`, `unit knot = km/h`, `fn sq[u: unit](x: f64[u]) -> f64[u^2]`; two different units in a sum, a comparison or a call are [T0610].
+- `using h = e` and `using h = e with f` close h at the end of the block; `impl Drop for T` drops each value once where it ends. A `using` that nothing closes is [T0611].
+- `fail "text"` and the error types `str` and `int`.
+
 ### Fixed
 
+- An `f64` and a decimal, or an `f64` and an int, of the same value were never equal: `f64("3.0") == 3.0` answered false, though `<` and `+` worked between them.
+- `count` of a map or a set answered 0.
+- Two types with the same fields were the same type for `match`, traits and printing: `G(n: 2)` could be shown as `F(n: 2)`.
 - Windows: `os_kill` of a child that had already ended by itself and was not waited for yet changed its exit status to that of a signal.
 - `lume test --coverage` left an empty file in `build/` when there was nothing to measure.
 

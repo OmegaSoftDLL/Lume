@@ -2,6 +2,15 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.19
+
+Since 2026.51.18.
+
+- `f64("3.0") == 3.0` and `f64("3.0") == 3` are true; they were false. The other comparisons do not change.
+- `count(m)` of a map or a set is how many it holds; it was 0.
+- `using` and `unit` at the start of a statement are words of the language when a name follows; a variable may still have these names.
+- A type with a trait `Drop` of the program's own is dropped by the compiler now.
+
 ## 2026.51.18
 
 Since 2026.51.17.

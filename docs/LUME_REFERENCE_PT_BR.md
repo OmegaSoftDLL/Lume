@@ -148,6 +148,11 @@ Desde a 2026.51.18. Estas formas valem em todo sistema que o compilador nativo a
 | `[T; n]`, `[v; n]`, `fn dot[n: int](a: [int; n], b: [int; n])` | lista de n elementos, lista preenchida com v, um tamanho com nome |
 | `prop name: T = e`, ou `get = e` e `set(v) requires c = self.f = v` | propriedade de um registro: lida e escrita como um campo |
 | `@derive(Show, Eq, Ord, Hash, Clone, Default)` | as funcoes de sempre, escritas pelo compilador; `Serde` ainda nao existe |
+| `f64[m/s]`, `int[px]`, `unit px`, `unit knot = km/h` | unidades de medida: as do SI e seus multiplos usuais ja existem, as outras se declaram. `*` e `/` fazem a unidade do resultado; `+`, `-` e comparacoes pedem a mesma ([T0610]). `x as f64` tira a unidade; nada dela resta quando o programa roda |
+| `fn sq[u: unit](x: f64[u]) -> f64[u^2]` | uma funcao para qualquer unidade |
+| `using h = open(p)`, `using h = e with f` | fecha h no fim do bloco, seja qual for a saida (`return`, `fail`, `break`), o ultimo primeiro: pelo `drop` do tipo, por um metodo ou funcao `close`, ou por `f(h)`. Um tipo que nada fecha e [T0611] |
+| `impl Drop for T` com `fn drop(self)` | um valor de T e liberado uma vez, quando a variavel, o registro, a lista, o mapa ou a opcao que o guarda acaba ou recebe outro valor; primeiro o seu `drop`, depois o que ele guarda. O que e respondido, guardado ou dado a um parametro `own` muda de dono e e liberado la; qualquer outro parametro so le |
+| `-> T ! str`, `fail "text"` | um erro que e so um texto (ou um `int`) |
 | `trait T`, `impl T for X`, `impl X`, `trait B: A`, `const N: T`, `type U`, `Self.U` | metodos, com corpo proprio quando o `impl` nao da um; constantes e tipos de um trait; um trait que pede outro |
 | `impl Add for X` (`Sub` `Mul` `Div` `Rem` `Neg` `RAdd` `RSub` `RMul` `RDiv` `Eq` `Ord` `Index` `Show`) | os operadores, `x[i]`, e como `print` e `str` escrevem o valor |
 | `fn f[T: Ord + Show](a: T)` | funcao generica; os limites sao conferidos onde ela e chamada |
@@ -363,6 +368,8 @@ pelo gate dos exemplos a cada versao.
 | `T0607` | `requires` / `ensures` / law que nao e bool | compilador | `T0607_clause_not_bool` |
 | `T0608` | valor fora do tipo declarado: `u8`, `i16`, um tipo de faixa, `[T; n]` | compilador, ou o programa ao rodar | - |
 | `T0609` | `as` para um tipo sem conversao | compilador | - |
+| `T0610` | unidade de medida nao declarada, ou duas unidades diferentes numa soma, comparacao, argumento ou resultado | compilador | - |
+| `T0611` | `using` com um valor que nada fecha | compilador | - |
 | `T0900` | construcao fora do fragmento do alvo escolhido | ltarget | - |
 | `T0901` | fonte fora do fragmento de kernel para alvo bare-metal | ltarget | - |
 | `T0902` | o front end lumec recusou a fonte (o diagnostico segue); em `wasm32-web-dom`: o programa precisa do que uma pagina nao tem (processos, sockets do sistema, hardware) | ltarget, lwasm | - |

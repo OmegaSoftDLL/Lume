@@ -148,6 +148,11 @@ Since 2026.51.18. These forms work on every system that the native compiler reac
 | `[T; n]`, `[v; n]`, `fn dot[n: int](a: [int; n], b: [int; n])` | a list of n elements, a list filled with v, a length with a name |
 | `prop name: T = e`, or `get = e` and `set(v) requires c = self.f = v` | a property of a record: read and written as a field |
 | `@derive(Show, Eq, Ord, Hash, Clone, Default)` | the usual functions, written by the compiler; `Serde` is not there yet |
+| `f64[m/s]`, `int[px]`, `unit px`, `unit knot = km/h` | units of measure: the SI ones and their usual multiples are there, others are declared. `*` and `/` make the unit of the answer, `+`, `-` and comparisons want the same one ([T0610]). `x as f64` takes the unit off; nothing is left of it when the program runs |
+| `fn sq[u: unit](x: f64[u]) -> f64[u^2]` | a function for every unit |
+| `using h = open(p)`, `using h = e with f` | closes h at the end of the block, whichever way the block ends (`return`, `fail`, `break`), the last one first: by `drop` of its type, by a method or a function `close`, or by `f(h)`. A type that nothing closes is [T0611] |
+| `impl Drop for T` with `fn drop(self)` | a value of T is dropped once, when the variable, record, list, map or option that holds it ends or gets another value; first its own `drop`, then what it holds. What is answered, stored or given to an `own` parameter moves and is dropped there; any other parameter only reads |
+| `-> T ! str`, `fail "text"` | an error that is only a text (or an `int`) |
 | `trait T`, `impl T for X`, `impl X`, `trait B: A`, `const N: T`, `type U`, `Self.U` | methods, with a body of their own when the `impl` gives none; constants and types of a trait; a trait that asks for another |
 | `impl Add for X` (`Sub` `Mul` `Div` `Rem` `Neg` `RAdd` `RSub` `RMul` `RDiv` `Eq` `Ord` `Index` `Show`) | the operators, `x[i]`, and how `print` and `str` write the value |
 | `fn f[T: Ord + Show](a: T)` | a generic function; the bounds are looked at where it is called |
@@ -363,6 +368,8 @@ both checked by the examples gate on every release.
 | `T0607` | a `requires` / `ensures` / law that is not a bool | compiler | `T0607_clause_not_bool` |
 | `T0608` | a value outside its declared type: `u8`, `i16`, a range type, `[T; n]` | compiler, or the program when it runs | - |
 | `T0609` | `as` to a type there is no conversion to | compiler | - |
+| `T0610` | a unit of measure nobody declared, or two different units in a sum, a comparison, an argument or a result | compiler | - |
+| `T0611` | `using` with a value that nothing closes | compiler | - |
 | `T0900` | construct outside the fragment of the chosen target | ltarget | - |
 | `T0901` | source outside the kernel fragment for a bare-metal target | ltarget | - |
 | `T0902` | the lumec front end rejected the source (its diagnostic follows); on `wasm32-web-dom`: the program needs what a page does not have (processes, sockets of the system, hardware) | ltarget, lwasm | - |
