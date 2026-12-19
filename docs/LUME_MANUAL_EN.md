@@ -1460,7 +1460,11 @@ named by LUME_TEST_BROWSERS.
                                          own lexer reads the code: strings and comments never match
   lume query outline [--json] <FILE>     One line per definition: line, kind, name(params), doc
   lume repl [--kernel|--json]            Interactive Read-Eval-Prove-Print Loop (`--kernel`: Jupyter kernel protocol)
-  lume lsp / lume dap                    Language Server & Debug Adapter Protocol
+  lume lsp --stdio                       Language server for editors: errors while you write (also in text not saved), hover with
+                                         signature, comment and proof status, definition, references, rename, completion,
+                                         signature of a call, symbols, folding, format, the missing `use` as a quick fix
+  lume lsp [--json] <FILE>               The analysis of one file, once, as JSON
+  lume check --diagnostics <FILE>        What the server asks: errors, warnings and proofs as JSON, without code
   lume pkg init|check|lock|verify|tree   Content-addressed package manager
   lume registry publish|resolve|discover Verified component registry
 
@@ -1888,7 +1892,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
-  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
+  lume check [--json] [--diagnostics] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]
   lume doc [--json] <source.src>    [experimental]

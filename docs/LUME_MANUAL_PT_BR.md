@@ -1438,7 +1438,11 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          e comentarios nunca casam
   lume query outline [--json] <ARQUIVO>  Uma linha por definicao: linha, tipo, nome(parametros), doc
   lume repl [--kernel|--json]            REPL interativo com verificacao de contratos (`--kernel`: protocolo de kernel Jupyter)
-  lume lsp / lume dap                    Servidores de IDE (LSP e Debug Adapter)
+  lume lsp --stdio                       Servidor de linguagem para editores: erros enquanto se escreve (tambem no texto nao salvo),
+                                         hover com assinatura, comentario e estado da prova, definicao, referencias, renomear,
+                                         completar, assinatura da chamada, simbolos, dobras, formatar, o `use` que falta como correcao
+  lume lsp [--json] <ARQUIVO>            A analise de um arquivo, uma vez, em JSON
+  lume check --diagnostics <ARQUIVO>     O que o servidor pergunta: erros, avisos e provas em JSON, sem gerar codigo
   lume manual [--pt] [capitulo]          Abre este Manual Interno da Linguagem Lume
 
 ## 8.2 Verificacao Formal, Superpoderes IA e Evolucao (Ondas 1-8)
@@ -1853,7 +1857,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
-  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
+  lume check [--json] [--diagnostics] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]
   lume doc [--json] <source.src>    [experimental]
