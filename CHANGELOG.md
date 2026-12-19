@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume fmt` no longer reads a piece of text twice with the compiler when the piece is already as it should be.
 - `lume run --profile --flame=FILE` and `--flame-memory=FILE`: the exact tree of calls as a flame graph (SVG) or folded stacks, by time or by bytes allocated.
 - The battery checks that the documents name only commands, functions, modules, variables, codes and files that exist (`tests/docs/claims_gate.src`).
 - Examples: an HTTPS server, settings with a vault, a source faster than the work, a fuzzed parser (`examples/idiomatic`).
