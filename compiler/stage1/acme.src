@@ -23,7 +23,8 @@
 ##   a.file                             the certificate, those that sign it and its key (EC P-256), in one file in PEM
 ##   a.err                              why it cannot work ("" when it can): httpd_run says it and does not start
 ##
-## With `httpd` one process of its own does the work: at the start, and when a third of the life of the certificate is left. The others read the
+## With `httpd` one process of its own does the work: at the start, and when the authority says (RFC 9773: it is asked about the
+## certificate when it says, at least once a day) or, when it does not say, when a third of the life of the certificate is left. The others read the
 ## new one without a restart. A failure is written to the standard error and tried again after 1, 5, 30 and 60 minutes and then every 6 hours,
 ## also after a restart: the authorities count the failures. One server for each dir.
 use text
@@ -280,9 +281,16 @@ fn ac_authzs(st, v, i) =
     else
         let r = ac_authz(st, json_str(json_at(v, i))) in
         if r.ok then ac_authzs(r.st, v, i + 1) else r
+## the order says which certificate it takes the place of (RFC 9773, section 5): an authority may put that outside its limits. One that does not
+## take it (another one gave the certificate, or it was replaced already) gets the order without it
+fn ac_neworder(st, old) =
+    let ids = [jv_field("identifiers", jv_arr(ac_ids(st.o.names)))] in
+    let r = ac_post(st, "the order", ac_js(st.dirs, "newOrder"), json_write(jv_obj(if old == "" then ids else Cons(jv_field("replaces", jv_str(old)), ids)))) in
+    let t = ac_js(r.v, "type") in
+    if old != "" and not r.ok and (str_contains(t, "alreadyReplaced") == 1 or str_contains(t, "malformed") == 1) then ac_neworder(r.st, "") else r
 fn ac_order(st) =
     let o = st.o in
-    let r = ac_post(st, "the order", ac_js(st.dirs, "newOrder"), json_write(jv_obj([jv_field("identifiers", jv_arr(ac_ids(o.names)))]))) in
+    let r = ac_neworder(st, if ac_js(st.dirs, "renewalInfo") == "" then "" else ac_certid(ac_leaf(st.file))) in
     let p = (if r.ok and r.loc == "" then ac_no(r.st, "the order: the authority gave no address for it") else if r.ok then ac_authzs(r.st, json_get(r.v, "authorizations"), 0) else r) in
     let d = (if p.ok then ac_newkey(8) else "") in
     if not p.ok then p else if d == "" then ac_no(p.st, "no key: the system gives no random bytes") else ac_finish(p, r.loc, d)
@@ -326,6 +334,89 @@ fn ac_due(o, file, now) =
     let s = (if fs_path_exists(file) == 1 then fs_read_file(file) else "") in
     let k = tlsd_key(s, s) in
     if k.ok != 1 then 0 else if not ac_covers(o.names, k.leaf.dns) or k.leaf.nb > now then 0 else k.leaf.na - (k.leaf.na - k.leaf.nb) / 3
+## --- what the authority says about the time (RFC 9773) ---
+## the first certificate of the file, "" when there is none
+fn ac_leaf(file) = let cs = (if fs_path_exists(file) == 1 then pki_pem_certs(fs_read_file(file)) else Nil) in if cs == Nil then "" else cs[0]
+fn ac_kid(der, xs) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.tag == 128 then slice(der, h.start, h.end) else ac_kid(der, t)
+## the key of who signed it, in the extension authorityKeyIdentifier
+fn ac_aki(der, es) = match es
+    Nil        => ""
+    Cons(h, t) =>
+        let ks = der_kids(der, h.start, h.end) in
+        if oid_hex(der, der_nth(ks, 0)) == "551d23" then
+            (let v = der_nth(ks, der_len_list(ks) - 1) in let q = der_at(der, v.start) in if v.tag == 4 and q.tag == 48 then ac_kid(der, der_kids(der, q.start, q.end)) else "")
+        else
+            ac_aki(der, t)
+fn ac_exts(der, ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => if h.tag == 163 then (let q = der_at(der, h.start) in der_kids(der, q.start, q.end)) else ac_exts(der, t)
+## the name of a certificate there: the key of who signed it and its number, as they are in the certificate; "" when it has no such key
+fn ac_idof(aki, serial) = if aki == "" or serial == "" then "" else ac_b(aki) + "." + ac_b(serial)
+fn ac_certid(der) =
+    if der == "" or (x509_parse(der)).ok != 1 then
+        ""
+    else
+        let top = der_at(der, 0) in
+        let tbs = der_nth(der_kids(der, top.start, top.end), 0) in
+        let ks = der_kids(der, tbs.start, tbs.end) in
+        let n = der_nth(ks, if (der_nth(ks, 0)).tag == 160 then 1 else 0) in
+        ac_idof(ac_aki(der, ac_exts(der, ks)), slice(der, n.start, n.end))
+## a time in the window, by chance, so that not all the certificates come at once
+fn ac_inwin(a, b) =
+    let r = lct_random_bytes_checked(4) in
+    let s = (if r.ok == 1 then lcs_l2s(r.bytes) else pki_zeros(4)) in
+    a + (ord_at(s, 0) * 16777216 + ord_at(s, 1) * 65536 + ord_at(s, 2) * 256 + ord_at(s, 3)) % (b - a)
+## kept beside the certificate: "its name, when to ask for another (0: the authority does not say), when to ask about it again"
+fn ac_told(file, id) =
+    let p = file + ".renew" in
+    let ws = (if fs_path_exists(p) == 1 then str_split(str_trim(fs_read_file(p)), " ") else Nil) in
+    if count(ws) != 3 then {at: 0, again: 0} else if ws[0] != id then {at: 0, again: 0} else {at: ac_secs(ws[1]), again: ac_secs(ws[2])}
+fn ac_tell(file, id, at, again) = let z = fs_write_private(file + ".renew", id + " " + str(at) + " " + str(again) + "\n") in {at: at, again: again}
+fn ac_between(x, lo, hi) = if x < lo then lo else if x > hi then hi else x
+## {at, again} for the certificate in the file. An authority that does not answer, or answers nonsense, changes nothing: it is asked an hour later
+fn ac_info(x, now) =
+    let id = ac_certid(ac_leaf(x.file)) in
+    let t = ac_told(x.file, id) in
+    let f = x.alive in
+    if id == "" then
+        {at: 0, again: now + 86400}
+    else if t.again > now and t.again <= now + 86400 or not f(0) then
+        {at: t.at, again: if t.again > now then t.again else now + 60}
+    else
+        let st = {o: x.o, file: x.file, alive: x.alive, d: "", kid: "", dirs: jv_null(), nonce: ""} in
+        let d = ac_got(st, "the directory", http_request_policy("GET", x.o.url, [ac_agent()], "", ac_policy(x.o))) in
+        let u = ac_js(d.v, "renewalInfo") in
+        if not d.ok then
+            ac_tell(x.file, id, t.at, now + 3600)
+        else if u == "" then
+            ac_tell(x.file, id, 0, now + 86400)
+        else
+            ac_window(x, id, t, now, ac_got(st, "the time", http_request_policy("GET", u + "/" + id, [ac_agent()], "", ac_policy(x.o))))
+fn ac_window(x, id, t, now, r) =
+    let a = dt_parse_iso(json_str(json_pointer(r.v, "/suggestedWindow/start"))) in
+    let b = dt_parse_iso(json_str(json_pointer(r.v, "/suggestedWindow/end"))) in
+    if not r.ok or a < 1 or b <= a or b > 99999999999 then
+        ac_tell(x.file, id, t.at, now + (if r.after > 0 then ac_between(r.after, 60, 86400) else 3600))
+    else
+        let why = ac_clean(ac_js(r.v, "explanationURL"), 0, "") in
+        let same = t.at >= a and t.at < b in
+        let say = x.say in
+        let z = (if why == "" or same then 0 else say("acme: the authority says when to renew the certificate of " + x.o.names[0] + ": " + why)) in
+        ac_tell(x.file, id, if same then t.at else ac_inwin(a, b), now + (if r.after > 0 then ac_between(r.after, 60, 86400) else 21600))
+## when to ask for another, and when to look again. What the authority says counts, but not past the last tenth of the life of the certificate
+fn ac_when(x, now) =
+    let third = ac_due(x.o, x.file, now) in
+    if third == 0 then
+        {due: 0, look: 0}
+    else
+        let i = ac_info(x, now) in
+        let c = x509_parse(ac_leaf(x.file)) in
+        let last = c.na - (c.na - c.nb) / 10 in
+        let due = (if i.at == 0 then third else if i.at < last then i.at else last) in
+        {due: due, look: if due < i.again then due else i.again}
+
 ## the failures, in a file beside the certificate: "what was asked, how many, not before"
 fn ac_what(o) = lcs_hex(lcs_sha256(o.url + " " + o.kind + " " + str_join(o.names, " ")))
 fn ac_secs(s) = if count(s) > 6 and count(s) < 13 and ac_digits(slice(s, 0, 6), 0) and ac_digits(slice(s, 6, count(s)), 0) then toint(s) else 0
@@ -361,10 +452,9 @@ fn ac_go(x) =
 ## one look: {err, made, next: when to look again}
 fn ac_look(x) =
     let now = os_unix_time() in
-    let due = ac_due(x.o, x.file, now) in
     let w = ac_fails(x.o, x.file) in
-    let next = (if due > w.at then due else w.at) in
-    if next > now then {err: "", made: 0, next: next} else ac_ask(x, w.n + 1)
+    let d = (if w.at > now then {due: w.at, look: w.at} else ac_when(x, now)) in
+    if d.due > now then {err: "", made: 0, next: d.look} else ac_ask(x, w.n + 1)
 fn ac_ask(x, n) =
     let say = x.say in
     let a = say("acme: asking " + x.o.url + " for the certificate of " + str_join(x.o.names, ", ")) in
@@ -373,7 +463,7 @@ fn ac_ask(x, n) =
     if r.ok then
         let z = fs_remove(x.file + ".wait") in
         let y = say("acme: there is a new certificate in " + x.file) in
-        {err: "", made: 1, next: ac_due(x.o, x.file, end)}
+        {err: "", made: 1, next: (ac_when(x, end)).look}
     else if r.err == "stopped" then
         {err: "stopped", made: 0, next: end}
     else
@@ -396,3 +486,9 @@ fn test_acme_proof_is_a_certificate_of_its_name() =
 fn test_acme_key_comes_back() = let k = pki_private_key(ac_keypem(ac_tkey())) in k.kind == "ec" and k.d == ac_tkey()
 fn test_acme_tokens() = ac_token("aZ09-_", 0) and not ac_token("", 0) and not ac_token("../x", 0) and not ac_token("a.b", 0) and acme_http(acme(["a.example"], "", "."), "../x") == ""
 fn test_acme_covers() = ac_covers(["a.x.example"], ["*.x.example"]) and not ac_covers(["*.x.example"], ["a.x.example"]) and ac_covers(["*.x.example", "x.example"], ["x.example", "*.x.example"]) and not ac_covers(["x.example"], ["*.x.example"])
+## the example of RFC 9773, section 4.1, and a certificate with both parts
+fn test_acme_name_of_a_certificate() =
+    ac_idof(lcs_unhex("69885b6b87464041e1b37b847ba0ae2cde01c8d4"), lcs_unhex("0087654321")) == "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE" and
+    ac_certid(ac_alpncert("shop.example", "t.k", ac_tkey(), 1797580000)) == "" and ac_certid("") == "" and ac_certid("no certificate") == ""
+fn ac_tin(n) = n == 0 or (let x = ac_inwin(1000, 1003) in x >= 1000 and x < 1003 and ac_tin(n - 1))
+fn test_acme_time_in_the_window() = ac_tin(50) and ac_inwin(7, 8) == 7 and ac_between(5, 60, 100) == 60 and ac_between(500, 60, 100) == 100

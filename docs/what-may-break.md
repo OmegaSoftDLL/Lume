@@ -2,6 +2,13 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.4
+
+Since 2026.51.3.
+
+- `acme`: a certificate may be renewed earlier or later than at a third of its life, when the authority says so; there is one more file beside it
+  (`NAME.pem.renew`).
+
 ## 2026.51.3
 
 Since 2026.51.2.

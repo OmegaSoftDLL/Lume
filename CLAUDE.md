@@ -35,12 +35,12 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   now 1.4; `large_place_ok.src`); `net_tcp_abort(fd)`; the network tests take ports the system gives or ports under 32768 and leave none in use.
 - FIXED: [C0012] refused a correct program when inlining made a shift count a literal in a branch that never runs (`kafka_ok` did not compile in 2026.51 and
   2026.51.1; `lsh_chk` in 05_codegen looks at the text of the program, `shift_dead_ok.src`). The Mac round at 02a00aa0 has that failure: run kafka_ok there again.
-- 157: `scripts/bench_http.src` (LUME_BENCH_GO=/path/go under contract, `none`: only Lume). Mac, quiet: 1.10 / 1.06 / 1.00 times Go 1.27.5, but the 99th percentile
-  is longer (2.8 / 5.2 / 5.2 ms against 2.5 / 3.2 / 3.3). Cause found and fixed after that
-  measure: connections stay in the process that took them and fell 1 to 20 on 14 processes; `hd_take` shares them out (2 to 6). To measure again on a quiet Mac
-  (`~/w3m`, `%TEMP%\e2\bh4.sh`), and on Linux and Windows.
-- MAC: the round at 02a00aa0: programs 201 of 205 same natively and as modules, 3 refused, 1 explained (I0004); the 463 test files were running. No timing there before
-  it ends. `kill` does not end its scripts (bash waits for its child): `kill -9` on the pids of mac_prog.sh, tall.sh and the test.
+- 157: `scripts/bench_http.src` (LUME_BENCH_GO=/path/go under contract, `none`: only Lume). Mac, quiet: 1.10 / 1.06 / 1.00 times Go 1.27.5, and the 99th percentile is
+  longer. CAUSE, measured 2026-12-19: more processes than free processors (the clients take some): with `LUME_BENCH_WORKERS=6` 1.16 / 1.08 / 1.05 times Go,
+  p99 2.5 / 3.8 / 4.2 ms against 2.4 / 3.0 / 3.2; with 8 it is 6 to 7. Not the collector, and not how the connections fall (`hd_take` shares them out, which did
+  not shorten it). Left: Linux and Windows.
+- MAC: the round at 02a00aa0 ended: 458 of 463 files, and the 5 are explained and fixed (two [C0012], two tests, pkgver/app needs its packages). Programs 201 of 205.
+  `kill` does not end its scripts (bash waits for its child): `kill -9` on the pids of mac_prog.sh, tall.sh and the test.
 - THE ACER IS OFFLINE since 19:07: battery, times of the small records, `t6.sh`, Kafka of several servers, `channel set stable` wait for it.
 
 ## State on 2026-12-18, night

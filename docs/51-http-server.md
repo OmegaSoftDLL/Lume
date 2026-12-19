@@ -102,7 +102,7 @@ print httpd_run({httpd_options("0.0.0.0", 443) with acme: [a]}, shop())
 ```
 
 The server asks Let's Encrypt for the certificate when it starts, proves the names on its own port 443 (`tls-alpn-01`: port 80 may stay
-closed), and asks for another when a third of its life is left. No restart, no second program, no task of the system. Until the first one
+closed), and asks for another when the authority says, or when a third of its life is left. No restart, no second program, no task of the system. Until the first one
 arrives, in seconds, a browser is told that there is none yet. To use an authority is to agree to its terms.
 
 - Everything is in the directory (made for the user of the server only): the key of the account, and one file with the certificate and its key,
@@ -115,7 +115,9 @@ arrives, in seconds, a browser is told that there is none yet. To use an authori
   made before; `kind: "http-01"` with a route that answers `acme_http`, or `kind: "dns-01"` with `dns: [fn(name, value, add) => err]`,
   which writes the record: the only one for `*.shop.example`.
 - `acme_renew(a)` is one look without `httpd`, for a program that has its own hours.
-- The time of the renewal is counted from the certificate; the authority is not asked for it (RFC 9773 is not there).
+- The authority is asked when to renew (RFC 9773), at least once a day: a certificate it must take back is replaced before that. The order says which
+  certificate it replaces. One that does not say, or does not answer, changes nothing: then a third of the life left is the time, as it is when the
+  answer makes no sense. Whatever it says, the last tenth of the life is never waited for.
 
 Certificates of clients (TLS with a certificate on both sides): the option `clients` names the PEM file of the authorities whose
 certificates are taken (read once, at the start; a file that holds none, or `clients` without `tls`, keeps the server from starting). A client must give one that leads to one of them, is in its time and, when it names its uses, names the use
@@ -248,13 +250,18 @@ Keys and passwords do not belong in `--env`: whoever has the image reads them. G
 - A handler that waits (a slow query, a call to another service) holds the other requests of its own process. Use more `workers`.
 - WebSocket and answers sent in pieces are not there.
 - Against Go 1.27.5 `net/http`, the same clients for both (`lume run scripts/bench_http.src`), 64 connections, a Mac with 8 logical processors,
-  2026-12-18, requests a second and the 99th percentile of the time of an answer:
+  2026-12-19, requests a second and the 99th percentile of the time of an answer:
 
   | route | Lume | Go | Lume / Go | p99 Lume | p99 Go |
   |---|---|---|---|---|---|
-  | a text of 13 bytes | 119819 | 108183 | 1.10 | 2.8 ms | 2.5 ms |
-  | an object in JSON | 102350 | 96002 | 1.06 | 5.2 ms | 3.2 ms |
-  | 1 KB in and out | 85582 | 84961 | 1.00 | 5.2 ms | 3.3 ms |
+  | a text of 13 bytes | 127107 | 109269 | 1.16 | 2.5 ms | 2.4 ms |
+  | JSON | 108903 | 100125 | 1.08 | 3.8 ms | 3.0 ms |
+  | 1 KB in, 1 KB out | 94219 | 89044 | 1.05 | 4.2 ms | 3.2 ms |
+
+  With `workers: 6`, because the clients run on the same 8 processors. With the 8 processes the server chooses by itself the requests are about the
+  same (1.11, 1.07, 1.05) and the 99th percentile is 2.9, 6.4 and 7.3 ms: more processes than free processors, and the connections of a process
+  that waits for its turn wait with it, while Go moves them to another thread. On a machine that does other work too, give `workers` the
+  processors that are free. Not measured yet on Linux and Windows.
 
   Those numbers are from before the connections were shared out among the processes (2026-12-18, late): a connection stays in the process that took
   it, and one process of 14 had 20 of the 64, which made the slowest answers slower than in Go. Now each has between 2 and 6. To be measured again
