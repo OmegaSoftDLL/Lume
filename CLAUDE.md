@@ -27,6 +27,18 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-19, noon (read this first)
+
+- INSTALLED: C:\Lume at the version 2026.51.17 = 21c8f4c2 (50 tools, 0 differ), channel `daily` on it; the Mac has it and its round passed. The two homes wait for the
+  owner's `!` run of `_reinstall_homes2.sh`. THE ACER IS BACK since 11:43: the whole battery of 21c8f4c2 runs there (`/root/acer_summary.log`).
+- IN 2026.51.16: lasm in blocks (a quarter of the memory, 38), word loops, and `os_kill_tree` ends only a child of this process (179; security: on Windows it reached any process).
+- IN 2026.51.17: `os_child_exited` (180; WNOWAIT in the Windows layer's wait4), `os_kill` of a child that ended by itself keeps its status on Windows.
+- COMMITTED, NOT INSTALLED (2026.51.18): UDP multicast in netctl (49).
+- `_acer_pack.sh` takes the files from the disk: the worktree must have no uncommitted change when the battery is sent.
+- The defect of loops that lose an error is in 2026.51 to 2026.51.15 only (9e023d32, fdf267af, 53b1052d and fb8407d4 do not have it). 9e023d32, fdf267af and 53b1052d have the
+  older one of self tail calls with more than 6 parameters (149841fb fixed it).
+- HOW A VERSION IS MADE NOW: `%TEMP%\e2\chain529.sh` installs first and tests after (the owner's order).
+
 ## State on 2026-12-19, morning (read this first; what is below is older)
 
 - FOR 2026.51.16: 87 (AES-NI, PCLMUL, SHA-NI and vectors for the crypto_ and colour builtins: rt_xcrypto.src, rt_xvideo.src, `__rt_xcpu`, `LUME_CPU=plain`; the words `x_*` of --raw in
