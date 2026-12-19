@@ -534,6 +534,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `win_send_mouse_button(botao, desce)`, `win_send_mouse_wheel(delta, horizontal)` (1/120),
                   `win_key_state(vk)`, `win_async_key_down(vk)`, `win_send_sas(como_usuario)` (Ctrl+Alt+Del)
                   janela do visualizador (sem callback: o programa bombeia): `win_window_open(titulo, w, h)`,
+                  `win_window_live_move(hwnd, 1)` (a janela e movida e dimensionada por `win_window_events`, um
+                  passo por chamada: o programa segue desenhando durante o arraste; o Windows o pararia),
                   `win_window_events(hwnd)`, `win_window_alive`, `win_window_client_size`, `win_window_set_title`,
                   `win_window_draw(hwnd, dados, w, h, stride)`, `win_window_draw_rect`; gancho WH_KEYBOARD_LL:
                   `win_kbhook_install()`, `win_kbhook_swallow(hwnd, liga)`, `win_kbhook_events()`, `win_kbhook_remove`
@@ -1385,6 +1387,10 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   [W0006] (aviso, no check e no build)   `}}` num texto sem `{` aberto antes escreve UMA `}`: escreva `}` para
                                          uma chave e `}}}}` para duas (`"]}}"` fecha UM objeto JSON). Os arquivos
                                          da biblioteca padrao nao sao varridos; LUME_W0006=off silencia.
+  lume check --undecided <src.src>       [W0007], so aqui: cada lugar onde um valor vai para um tipo declarado
+                                         (um parametro, um resultado) e o check nao soube o tipo do valor (um
+                                         item de lista, um parametro sem tipo). Um valor errado ali so aparece
+                                         quando o programa roda. Escrever o tipo decide.
   lume check <src.src> --watch           Roda o comando e de novo sempre que o arquivo ou um modulo que ele
                                          importa e gravado (tambem: test, build, prove, certify, verify). A
                                          lista de arquivos e refeita antes de cada rodada; Ctrl+C encerra. No
@@ -1826,7 +1832,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
-  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
+  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]
   lume doc [--json] <source.src>    [experimental]

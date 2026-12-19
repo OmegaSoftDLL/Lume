@@ -554,6 +554,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `win_send_text(s)` (Unicode), `win_send_mouse_move(x, y)` (absolute, virtual desktop),
             `win_send_mouse_button(button, down)` (1 left .. 5 X2), `win_send_mouse_wheel(delta, horizontal)` (1/120),
             `win_key_state(vk)` (down, toggled), `win_async_key_down(vk)`, `win_send_sas(as_user)` (Ctrl+Alt+Del)
+            `win_window_live_move(hwnd, 1)`: the window is moved and sized by `win_window_events`, a step at each
+            call, so the program goes on drawing while the title or a border is dragged (Windows stops it);
             viewer window (no callback: the program pumps): `win_window_open(title, w, h)`, `win_window_events(hwnd)`
             (key_down, key_up, char, mouse_move, button_down / up, wheel, hwheel, quit), `win_window_alive`,
             `win_window_client_size`, `win_window_set_title`, `win_window_draw(hwnd, data, w, h, stride)`,
@@ -1408,6 +1410,10 @@ named by LUME_TEST_BROWSERS.
   [W0006] (warning, check and build)     `}}` in a text with no open `{` before it writes ONE `}`: write `}` for
                                          one brace and `}}}}` for two (`"]}}"` ends ONE JSON object). The files of
                                          the standard library are not scanned; LUME_W0006=off silences it.
+  lume check --undecided <src.src>       [W0007], only here: each place where a value goes to a declared type
+                                         (a parameter, a result) and the check could not tell the type of the
+                                         value (an item of a list, a parameter without a type). A wrong value
+                                         there is found when the program runs. Writing the type decides it.
   lume check <src.src> --watch           Run the command, then again whenever the file or a module it imports is
                                          written (also: test, build, prove, certify, verify). The list of
                                          files is made again before every run; Ctrl+C ends it. With check, a
@@ -1861,7 +1867,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
-  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
+  lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]
   lume doc [--json] <source.src>    [experimental]
