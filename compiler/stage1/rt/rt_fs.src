@@ -391,8 +391,8 @@ fn rt_hexdec(b, h, i, n) =
             let w = store8(b + i / 2, hi * 16 + lo) in
             rt_hexdec(b, h, i + 2, n)
 
-## the names in a directory, one per line ("\n" after each), without "." and ".."; "" when it cannot be read. Two
-## passes over getdents64: the total size, then the copy into one buffer (a name that no longer fits ends the copy)
+## the names in a directory, one per line ("\n" after each), without "." and ".."; "" when it cannot be read.
+## Single pass over getdents64 on one fd with a growing buffer, guarding against malformed reclen < 20.
 ## O_DIRECTORY only (no O_NOFOLLOW): a folder reached through a symbolic link is listed, as opendir does
 fn fs_read_dir(path) =
     let p = __rt_cstr(path) in
@@ -401,23 +401,8 @@ fn fs_read_dir(path) =
         2
     else
         let b = __lume_alloc_a(4096) in
-        let total = rt_rd_count(fd, b, 0) in
-        if total < 0 then
-            rt_fsr_err(fd)
-        else
-            let c = sys_call(3, fd, 0, 0, 0, 0) in
-            let out = __lume_alloc_a(total + 1) in
-            let fd2 = sys_call(2, p, 65536, 0, 0, 0) in
-            if fd2 < 0 then
-                2
-            else
-                let e = rt_rd_copy(fd2, b, out, out + total) in
-                if e == 0 then
-                    rt_fsr_err(fd2)
-                else
-                    let z = store8(e, 0) in
-                    let c2 = sys_call(3, fd2, 0, 0, 0, 0) in
-                    mkstr(out)
+        let out = __lume_alloc_a(4096) in
+        rt_rd_grow(fd, b, out, 0, 4096)
 fn rt_dotname(nm) =
     if load8(nm) != 46 then
         0
@@ -428,48 +413,50 @@ fn rt_dotname(nm) =
     else
         0
 fn rt_reclen(b, i) = load8(b + i + 16) + 256 * load8(b + i + 17)
-fn rt_rd_count(fd, b, acc) =
+fn rt_rd_cap(out, used, need, cap) =
+    if used + need <= cap then
+        cap
+    else
+        rt_rd_cap(out, used, need, cap * 2)
+fn rt_rd_ensure(out, used, need, cap) =
+    if used + need <= cap then
+        out
+    else
+        let ncap = rt_rd_cap(out, used, need, cap * 2) in
+        let nb = __lume_alloc_a(ncap) in
+        let cp = rt_copyn(nb, out, 0, used) in
+        nb
+fn rt_rd_grow(fd, b, out, used, cap) =
     let r = sys_call(217, fd, b, 4096, 0, 0) in
     if r < 0 then
-        0 - 1
+        rt_fsr_err(fd)
     else if r == 0 then
-        acc
+        let z = store8(out + used, 0) in
+        let c = sys_call(3, fd, 0, 0, 0, 0) in
+        mkstr(out)
     else
-        rt_rd_count(fd, b, rt_rd_cnt(b, 0, r, acc))
-fn rt_rd_cnt(b, i, r, acc) =
+        rt_rd_blk(fd, b, 0, r, out, used, cap)
+fn rt_rd_blk(fd, b, i, r, out, used, cap) =
     if i >= r then
-        acc
+        rt_rd_grow(fd, b, out, used, cap)
+    else if i + 20 > r then
+        rt_rd_grow(fd, b, out, used, cap)
     else
-        rt_rd_cnt(b, i + rt_reclen(b, i), r, if rt_dotname(b + i + 19) == 1 then acc else acc + strlen(b + i + 19) + 1)
-## the copy pass: the end of what was written, or 0 when getdents64 fails
-fn rt_rd_copy(fd, b, cur, end) =
-    let r = sys_call(217, fd, b, 4096, 0, 0) in
-    if r < 0 then
-        0
-    else if r == 0 then
-        cur
-    else
-        let c = rt_rd_cp(b, 0, r, cur, end) in
-        if c < 0 then
-            0 - c
+        let rl = rt_reclen(b, i) in
+        if rl < 20 or i + rl > r then
+            rt_rd_grow(fd, b, out, used, cap)
         else
-            rt_rd_copy(fd, b, c, end)
-## copies the names of one getdents64 block; a negative result (-cur) means a name did not fit: stop there
-fn rt_rd_cp(b, i, r, cur, end) =
-    if i >= r then
-        cur
-    else
-        let nm = b + i + 19 in
-        if rt_dotname(nm) == 1 then
-            rt_rd_cp(b, i + rt_reclen(b, i), r, cur, end)
-        else
-            let l = strlen(nm) in
-            if cur + l + 1 > end then
-                0 - cur
+            let nm = b + i + 19 in
+            if rt_dotname(nm) == 1 then
+                rt_rd_blk(fd, b, i + rl, r, out, used, cap)
             else
-                let c = rt_copyn(cur, nm, 0, l) in
-                let w = store8(cur + l, 10) in
-                rt_rd_cp(b, i + rt_reclen(b, i), r, cur + l + 1, end)
+                let l = strlen(nm) in
+                let need = l + 2 in
+                let ncap = rt_rd_cap(out, used, need, cap) in
+                let nout = (if ncap > cap then (let nb = __lume_alloc_a(ncap) in let cp = rt_copyn(nb, out, 0, used) in nb) else out) in
+                let c = rt_copyn(nout + used, nm, 0, l) in
+                let w = store8(nout + used + l, 10) in
+                rt_rd_blk(fd, b, i + rl, r, nout, used + l + 1, ncap)
 
 ## one byte of standard input, or -1 at the end (the runtime's one-byte buffer .Lrt_pbuf)
 fn io_read_byte() =
@@ -782,19 +769,46 @@ fn rt_hex16(b, v, i) =
         let dg = bit_and(v, 15) in
         let w = store8(b + i, if dg < 10 then 48 + dg else 87 + dg) in
         rt_hex16(b, bit_shr(v, 4), i - 1)
-## a directory 0700; one that already exists must be a directory and is set to 0700 (also one its owner can no longer
-## open): 1, else 0
+## a directory 0700; one that already exists must be a real directory owned by this user and is set to 0700
+## via fchmod on an O_NOFOLLOW fd (preserving EACCES mode-0000 owner recovery). On Windows, syscall 1005 must confirm 1.
+fn rt_mkdir_priv_posix(p) =
+    let lst = __lume_alloc_a(160) in
+    if sys_call(6, p, lst, 0, 0, 0) < 0 then
+        mkint(0)
+    else
+        let w = load64(lst + 24) in
+        let uid = bit_and(bit_shr(w, 32), 4294967295) in
+        if bit_and(w, 61440) != 16384 or uid != sys_call(107, 0, 0, 0, 0, 0) then
+            mkint(0)
+        else
+            let fd0 = sys_call(2, p, 720896, 0, 0, 0) in
+            let fd = (if fd0 == 0 - 13 and sys_call(90, p, 448, 0, 0, 0) == 0 then sys_call(2, p, 720896, 0, 0, 0) else fd0) in
+            if fd < 0 then
+                mkint(0)
+            else
+                let fst = __lume_alloc_a(160) in
+                let ok_st = (sys_call(5, fd, fst, 0, 0, 0) == 0 and load64(fst) == load64(lst) and load64(fst + 8) == load64(lst + 8)) in
+                let ch = (if ok_st then sys_call(91, fd, 448, 0, 0, 0) else 0 - 1) in
+                let cl = sys_call(3, fd, 0, 0, 0, 0) in
+                mkint(if ch == 0 then 1 else 0)
 fn fs_mkdir_private(path) =
     let p = __rt_cstr(path) in
     let r = sys_call(83, p, 448, 0, 0, 0) in
     if r >= 0 then
-        mkint(1)
+        let pr = sys_call(1005, p, 0, 0, 0, 0) in
+        mkint(if pr == 0 - 38 or pr == 1 then 1 else 0)
     else if r != 0 - 17 then
         mkint(0)
-    else if __rt_fs_kind(p) != 2 then
-        mkint(0)
     else
-        rt_fs_ok(sys_call(90, p, 448, 0, 0, 0))
+        let pr = sys_call(1005, p, 0, 0, 0, 0) in
+        if pr == 0 - 38 then
+            rt_mkdir_priv_posix(p)
+        else if __rt_fs_kind(p) != 2 then
+            mkint(0)
+        else if sys_call(90, p, 448, 0, 0, 0) != 0 then
+            mkint(0)
+        else
+            mkint(if sys_call(1005, p, 0, 0, 0, 0) == 1 then 1 else 0)
 fn os_keychain_available() = mkint(if sys_call(1004, 0, 0, 0, 0, 0) == 0 then 1 else 0)
 ## 1 when stored, else the negative error of the store (-38: no OS keychain here; Windows: -(100000 + Win32 error))
 fn os_keychain_put(name, secret) =
