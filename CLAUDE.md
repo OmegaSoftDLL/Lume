@@ -29,13 +29,14 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-19, morning (read this first; what is below is older)
 
-- INSTALLED: C:\Lume at d7598316 (50 tools, 0 differ), version 2026.51.9, channel `daily` on it. The Mac is at 47977347 (the same code). The two homes are at
+- INSTALLED: C:\Lume at the version 2026.51.10 (c40fbd01 and its documents; 50 tools, 0 differ), channel `daily` on it. The Mac is at afbc3032 (the same code). The two homes are at
   fdf267af until the owner runs `_reinstall_homes2.sh`. NO whole battery since 9e023d32; the Acer is offline since 19:07 of 2026-12-18.
 - DONE ON 2026-12-19 (docs/47 has each): 119 coverage, 118 `lume fuzz`, 176, 20, 26, 72, 122 (`channel add` refuses a version with something gone), 101 (calls after a
   stack overflow, `LUME_CRASH_FILE`), 40, 41, 67 (`inuse.src`: an installation is not changed under a command that uses it), 63 (`check --undecided`, [W0007]), 45
   (`win_window_live_move`: a real mouse was NOT tried), 120 (docs/60, how the compiler is built).
-- IN L:\lume-w3 (branch `wip-tight-loops`), NOT merged and NOT installed, for the next version: 109 (maturity of each module in `manual ai` and `explain`), four
-  examples (117, part) and the copy of a scalar field of a resource (`oa_sc_*` in own_flow.src). Linux fixpoint, seed gate and the ownership fixtures pass; not on the Mac.
+- In 2026.51.10: 109 (maturity of each module in `manual ai` and `explain`), four
+  examples (117, part) and the copy of a scalar field of a resource (`oa_sc_*` in own_flow.src). `tests/docs/claims_gate.src` (55, part): the documents name only what is there.
+- IN L:\lume-w3, not merged: 98, `lume run --profile --flame=f.svg --flame-memory=m.svg` (rt_prof.src, flame.src, scripts/flame_selftest.src).
 - FIXED: `fs_rename_noreplace` of a directory on a disk of Windows under WSL (EINVAL from renameat2): `lume channel add` failed in a home there.
 - HOW A VERSION IS MADE: `%TEMP%\e2\chain519.sh` (merge of a fixed hash, Mac beside, `_w82` `_w81` `_w83`, Linux tests `_w519.sh` which stop the install when one
   fails, `update_install.ps1`, `channel add / set daily / check`, `_parity_check.sh`, tests of the installed version). Change the hash and the version in it.

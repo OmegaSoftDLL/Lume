@@ -2,6 +2,15 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.10
+
+Since 2026.51.9.
+
+- A program that was refused with [O0001] for using a record or a list which holds a number, a text or a truth value read from a resource consumed since is
+  accepted now. No program that was accepted is refused.
+- `lume manual ai` and `lume explain` say how far each module can be trusted: each line of a module has one more word, between brackets. The modules of the
+  toolchain itself are no longer in that sheet.
+
 ## 2026.51.9
 
 Since 2026.51.8.
