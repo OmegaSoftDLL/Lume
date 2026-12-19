@@ -71,6 +71,7 @@ use quicwire
 use h3wire
 use tlsrec
 use h2wire
+use fs_sha256_file
 
 ## --- small things -----------------------------------------------------------------------------------------------------------
 fn hd_rev(xs, acc) = match xs
@@ -299,13 +300,14 @@ fn httpd_cert(cert, key) = {cert: cert, key: key}
 fn httpd_secure(q) = q.secure
 ## the certificate the client gave (DER: x509_parse reads it), "" when it gave none
 fn httpd_client_cert(q) = q.cert
-fn httpd_answer(status, type, body) = {status: status, type: type, heads: "", body: body}
+fn hd_framing_head(name) = let l = hd_lows(name, 0, "") in l == "content-length" or l == "transfer-encoding"
+fn httpd_answer(status, type, body) = if status < 100 or status > 999 then ctfail("httpd: invalid HTTP status: " + str(status) + "\n") else if not hd_clean(type, 0) then ctfail("httpd: Content-Type with a control character or line end\n") else {status: status, type: type, heads: "", body: body}
 fn httpd_text(status, s) = httpd_answer(status, "text/plain; charset=utf-8", s)
 fn httpd_html(status, s) = httpd_answer(status, "text/html; charset=utf-8", s)
 fn httpd_json(status, s) = httpd_answer(status, "application/json", s)
 fn hd_error(status, what) = httpd_json(status, "\{\"error\": " + json_quote(what) + "}\n")
 fn hd_clean(s, i) = if i >= count(s) then true else let c = ord_at(s, i) in (c >= 32 or c == 9) and c != 127 and hd_clean(s, i + 1)
-fn httpd_with(a, name, value) = if name == "" or hd_tokend(name, 0) != count(name) or not hd_clean(value, 0) then ctfail("httpd: a header with a line end, or a name that is not one: " + json_quote(name) + "\n") else {a with heads: a.heads + name + ": " + value + "\r\n"}
+fn httpd_with(a, name, value) = if name == "" or hd_tokend(name, 0) != count(name) or not hd_clean(value, 0) then ctfail("httpd: a header with a line end, or a name that is not one: " + json_quote(name) + "\n") else if hd_framing_head(name) then ctfail("httpd: header " + json_quote(name) + " is managed by the server\n") else {a with heads: a.heads + name + ": " + value + "\r\n"}
 fn httpd_redirect(status, to) = httpd_with(httpd_text(status, ""), "Location", to)
 fn hd_pget(ps, name) = match ps
     Nil        => ""
@@ -491,13 +493,20 @@ fn hd_hashead(heads, w, i) =
         hd_is(heads, i, c, w) or e > 0 and hd_hashead(heads, w, e + 1)
 ## {bare (no bytes follow), body, heads}
 fn hd_pack(a, h, gzip, date) =
-    let bare = a.status == 204 or a.status == 304 in
-    let may = gzip == 1 and not bare and count(a.body) >= 1024 and hd_packs(a.type) and not hd_hashead(a.heads, "content-encoding", 0) in
-    let body = (if may and h.gz then gzip_str(a.body) else a.body) in
-    let kind = (if bare or a.type == "" then "" else "Content-Type: " + a.type + "\r\n") in
-    let size = (if bare then "" else "Content-Length: " + str(count(body)) + "\r\n") in
-    let pack = (if may then "Vary: Accept-Encoding\r\n" + (if h.gz then "Content-Encoding: gzip\r\n" else "") else "") in
-    {bare: bare or h.method == "HEAD", body: body, heads: date + kind + size + pack + a.heads}
+    if a.status < 100 or a.status > 999 then
+        ctfail("httpd: invalid HTTP status: " + str(a.status) + "\n")
+    else if not hd_clean(a.type, 0) then
+        ctfail("httpd: Content-Type with a control character or line end\n")
+    else if hd_hashead(a.heads, "content-length", 0) or hd_hashead(a.heads, "transfer-encoding", 0) then
+        ctfail("httpd: framing header set by handler\n")
+    else
+        let bare = a.status == 204 or a.status == 304 in
+        let may = gzip == 1 and not bare and count(a.body) >= 1024 and hd_packs(a.type) and not hd_hashead(a.heads, "content-encoding", 0) in
+        let body = (if may and h.gz then gzip_str(a.body) else a.body) in
+        let kind = (if bare or a.type == "" then "" else "Content-Type: " + a.type + "\r\n") in
+        let size = (if bare then "" else "Content-Length: " + str(count(body)) + "\r\n") in
+        let pack = (if may then "Vary: Accept-Encoding\r\n" + (if h.gz then "Content-Encoding: gzip\r\n" else "") else "") in
+        {bare: bare or h.method == "HEAD", body: body, heads: date + kind + size + pack + a.heads}
 fn hd_bytes(a, h, keep, gzip, date) =
     let p = hd_pack(a, h, gzip, date) in
     let go = (if not keep then "Connection: close\r\n" else if h.ver == 0 then "Connection: keep-alive\r\n" else "") in
@@ -1113,8 +1122,11 @@ fn hq_froms(ws) = match ws
 fn hq_taken(o, port) =
     let f = o.from[0] in
     let w = hn_words(f.h3, 0, 0, Nil) in
-    let ins = hq_inner(hq_procs(o), Nil) in
-    {err: "", q: [{u: f.u, port: port, n: hq_procs(o), ins: ins, tag: lcs_unhex(w[1]), key: lcs_unhex(w[2]), gen: toint(w[0]), from: hq_froms(hq_tail(hq_tail(hq_tail(w)))), until: hd_ms() + o.drain + 3000}]}
+    if count(w) < 3 then
+        {err: "http3: malformed handoff state", q: Nil}
+    else
+        let ins = hq_inner(hq_procs(o), Nil) in
+        {err: "", q: [{u: f.u, port: port, n: hq_procs(o), ins: ins, tag: lcs_unhex(w[1]), key: lcs_unhex(w[2]), gen: toint(w[0]), from: hq_froms(hq_tail(hq_tail(hq_tail(w)))), until: hd_ms() + o.drain + 3000}]}
 fn hq_proof(qs, cid) = slice(lcs_hmac_sha256(qs.key, "cid " + slice(cid, 0, 6)), 0, 2)
 ## 0: nothing to send on; 1: sent to the program before, or of a program after this one, that this one knows nothing about
 fn hq_elsewhere(s, qs, cid, d, ip, port) =
@@ -1288,7 +1300,9 @@ fn hq_uni(s, c, z, e) =
     let b = r.b + e.t in
     let k = (if r.kind < 0 then qw_int(b, 0, count(b)) else {v: r.kind, i: 0}) in
     let end = e.k != 0 or e.fin in
-    if k.v < 0 then
+    if count(b) >= 8 and k.v < 0 then
+        hq_fail(s, c, 260, "stream type varint too long")
+    else if k.v < 0 then
         hd_keepc(s, {c with z: [{z with un: if end then hq_less(z.un, e.id) else Cons({r with b: b}, hq_less(z.un, e.id))}]})
     else if r.kind < 0 and (k.v == 1 or (k.v == 0 or k.v == 2 or k.v == 3) and hq_kind(z.un, k.v)) then
         hq_fail(s, c, 259, "a stream that may not be")
@@ -1959,7 +1973,47 @@ fn hn_lines(gs) = match gs
 fn hn_h3(o, sw) = match o.q
     Nil        => "\n"
     Cons(q, t) => str((sw.gen + 1) % 256) + " " + lcs_hex(q.tag) + " " + lcs_hex(q.key) + (if hd_ms() < sw.until then " " + hq_inns(o.q) else "") + hn_lines(hd_app(sw.cur, sw.old)) + "\n"
+fn hn_has_ctrl(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in if c < 32 or c == 127 then true else hn_has_ctrl(s, i + 1)
+fn hn_has_dotdot(s, i) = if i + 2 > count(s) then false else if slice(s, i, i + 2) == ".." then true else hn_has_dotdot(s, i + 1)
+fn hn_is_hex(c) = (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
+fn hn_hex64(s, i) = if i >= count(s) then count(s) == 64 else hn_is_hex(ord_at(s, i)) and hn_hex64(s, i + 1)
+fn hn_parse_target(line) =
+    let sp = hd_chr(line, 32, 0) in
+    if sp < 0 then
+        {path: line, sha: ""}
+    else
+        let p = slice(line, 0, sp) in
+        let s = slice(line, sp + 1, count(line)) in
+        if count(s) == 64 and hn_hex64(s, 0) then {path: p, sha: hd_lows(s, 0, "")} else {path: line, sha: ""}
+fn hn_posix_file_ok(path) =
+    let st = buf_new(160) in
+    let cz = buf_from_str(path + chr(0)) in
+    let rc = sys_call(6, buf_addr(cz), buf_addr(st), 0, 0, 0) in
+    if rc != 0 or buf_len(cz) == 0 then
+        false
+    else
+        let mode = bit_and(buf_get_u64le(st, 24), 4294967295) in
+        let uid = bit_and(buf_get_u64le(st, 28), 4294967295) in
+        let me = sys_call(107, 0, 0, 0, 0, 0) in
+        bit_and(mode, 61440) == 32768 and (uid == 0 or uid == me) and bit_and(mode, 18) == 0
+fn hn_path_ok(path, sha) =
+    if path == "" or hn_has_ctrl(path, 0) or hn_has_dotdot(path, 0) then
+        false
+    else if sha != "" and not hn_hex64(sha, 0) then
+        false
+    else if fs_path_exists(path) == 0 then
+        false
+    else if os_platform() != "windows" and not hn_posix_file_ok(path) then
+        false
+    else if sha != "" and fs_sha256_file(path) != hd_lows(sha, 0, "") then
+        false
+    else
+        true
 fn hn_start(o, l, p, path, h3) =
+    if not hn_path_ok(path, "") then
+        let z = hn_say("refused untrusted next program " + path) in
+        Nil
+    else
     let r = os_pipe_new() in
     let s = os_pipe_new() in
     let keep = hn_lend(r / 10000, 0) + hn_lend(s % 10000, 0) + hn_lend(p % 10000, 0) + hn_lend(p / 10000, 0) in
@@ -1997,15 +2051,16 @@ fn hn_turn(o, l, p, sw) = match sw.new
             sw
 fn hn_look(o, l, p, sw, at0) =
     if at0 != sw.stamp then
-        let path = (if fs_path_exists(o.next) == 1 then hn_line(fs_read_file(o.next), 0) else "") in
+        let line = (if fs_path_exists(o.next) == 1 then hn_line(fs_read_file(o.next), 0) else "") in
+        let tg = hn_parse_target(line) in
         let s2 = {sw with stamp: at0} in
-        if path == "" or sw.stamp == 0 - 2 and path == sw.path then
+        if tg.path == "" or sw.stamp == 0 - 2 and tg.path == sw.path then
             s2
-        else if fs_path_exists(path) == 0 then
-            let z = hn_say("no program " + path + " (" + o.next + " names it); " + sw.path + " goes on") in
+        else if not hn_path_ok(tg.path, tg.sha) then
+            let z = hn_say("refused program " + tg.path + " (" + o.next + " names it); " + sw.path + " goes on") in
             s2
         else
-            hn_begin(o, l, p, s2, path)
+            hn_begin(o, l, p, s2, tg.path)
     else if not sw.mine and sw.cur == Nil then
         hn_begin(o, l, p, sw, sw.path)
     else
@@ -2145,3 +2200,14 @@ fn hd_tforms(k) =
 fn test_httpd_forms_cut_anywhere() = hd_tforms(1)
 fn hd_tbad(ct, s) = let m = hd_tfeed(hd_mstart(ct), s, 0, 7) in m.err != "" or m.st != 3
 fn test_httpd_forms_refused() = hd_tbad("text/plain", "") and hd_tbad("multipart/form-data", "--\r\n") and hd_tbad("multipart/form-data; boundary=b", "--b\r\n\r\n\r\nx\r\n--b--") and hd_tbad("multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=a\r\n\r\nx") and hd_tbad("multipart/form-data; boundary=b", "--bx\r\n")
+fn test_httpd_sec_h5_guards() =
+    let r_ct = hd_try(fn(u) => httpd_answer(200, "text/plain\r\nX-Inject: 1", "hi")) in
+    let r_st = hd_try(fn(u) => httpd_answer(99, "text/plain", "hi")) in
+    let r_cl = hd_try(fn(u) => httpd_with(httpd_text(200, "hi"), "Content-Length", "999")) in
+    let r_te = hd_try(fn(u) => httpd_with(httpd_text(200, "hi"), "Transfer-Encoding", "chunked")) in
+    let r_pk = hd_try(fn(u) => hd_pack({status: 200, type: "text/plain\r\nX: 1", heads: "", body: "hi"}, {gz: false, method: "GET"}, 0, "")) in
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" in
+    let tg = hn_parse_target("./srv " + sha) in
+    r_ct.v == Nil and r_st.v == Nil and r_cl.v == Nil and r_te.v == Nil and r_pk.v == Nil and
+    tg.path == "./srv" and tg.sha == sha and
+    not hn_path_ok("", "") and not hn_path_ok("../evil", "") and not hn_path_ok("a\rb", "")
