@@ -1271,19 +1271,22 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                     exata, nao amostrada; o tempo da propria medicao fica fora dela. Uma
                                     funcao chamada de novo abaixo de si mesma conta no lugar que ja tem ali.
   lume debug [--commands <arquivo>] [-x <cmd>]... <src> [args]
-                                    Executa no depurador. Ele para no inicio e no retorno das funcoes, e num
-                                    erro em tempo de execucao, e le comandos de texto do arquivo, de cada -x
-                                    (em ordem) ou da entrada padrao: break NOME | break ARQUIVO:LINHA,
-                                    delete [NOME], continue, step, next, finish, bt (argumentos de cada
-                                    quadro), args, locals, print NOME, frame N, up, down, mark, output ARQ, quit, help. Escreve
-                                    no stderr; a saida do programa nao muda. Quando os comandos acabam, o
-                                    programa roda ate o fim. Os passos vao de chamada em chamada (inicio ou
-                                    retorno de funcao), nao de expressao em expressao; nada e expandido inline.
+                                    Executa no depurador. Ele para nas linhas e funcoes pedidas e num erro em tempo de
+                                    execucao, e le comandos de texto do arquivo, de cada -x (em ordem) ou da entrada
+                                    padrao: break NOME | break ARQUIVO:LINHA, delete [NOME | ARQUIVO:LINHA], continue,
+                                    step (a proxima linha, ou o inicio ou retorno de uma funcao), next (sem entrar no que
+                                    e chamado), finish, bt (linha e argumentos de cada quadro), args, locals, print NOME,
+                                    print NOME.campo, print NOME[0], inside NOME (uma linha para cada coisa dentro dele),
+                                    list (o fonte em volta), frame N, up, down, mark, output ARQ, quit, help. Listas,
+                                    registros, construtores, textos e buffers saem como no fonte, os longos cortados.
+                                    Escreve no stderr; a saida do programa nao muda. Quando os comandos acabam, o
+                                    programa roda ate o fim. O corpo de uma funcao anonima roda sem parar nele; nada e
+                                    expandido inline.
   lume debug --dap                  O mesmo depurador como servidor Debug Adapter Protocol no stdin / stdout
                                     (Content-Length ou um JSON por linha) para editores e agentes de IA:
                                     launch (program, args, stopOnEntry), setBreakpoints, setFunctionBreakpoints,
                                     configurationDone, stackTrace, scopes, variables, evaluate, continue, next,
-                                    stepIn, stepOut, disconnect; eventos stopped, output, exited, terminated.
+                                    stepIn, stepOut, pause, disconnect; eventos stopped, output, exited, terminated.
   lume test <src.src>...                 Executa todos os testes `fn test_*()`
   lume test --own <src.src>...           So os testes dos arquivos citados, sem os dos modulos que eles importam
   lume test --filter <texto> <src.src>.. So os testes cujo nome contem <texto> (tambem `--filter=<texto>`);
@@ -1530,8 +1533,8 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   `lume soak`; cada entrada carrega o hash da anterior e o gate reverifica a cadeia antes de anexar.
 
 ### Comandos Industriais da Onda 12 (Dominios `#116..#121`) e Fechamento da Onda 13
-  lume build --dwarf|-g <src.src> [-o <out>]             Tabela de linhas e simbolos DWARF v4 (`.debug_line`, `.debug_info`, `.debug_abbrev`, `.symtab`, `.strtab`)
-                                                         no macOS: o segmento `__DWARF` de um Mach-O estatico + LC_SYMTAB (lldb, atos, dwarfdump)
+  lume build --dwarf|-g <src.src> [-o <out>]             Nomes, arquivos e linhas para um depurador: DWARF v4 em programas, nos dinamicos e em bibliotecas
+                                                         (gdb, lldb, addr2line, atos); no Windows um `.pdb` ao lado do `.exe` ou `.dll` (WinDbg, Visual Studio)
   lume build --keep-proven-checks|--critical <src.src>   Mantem o cheque em runtime de todo `ensures` provado (defesa em profundidade)
   lume build --target aarch64-linux-gnu|aarch64-elf|riscv64-linux-gnu|riscv64-none-elf|riscv64-none-bin|riscv32-none-elf|riscv32-none-bin <kernel.src> -o <out>
                                                          Back ends certificados de kernel inteiro (`larm64`, `lriscv`), com o front-end do `lumec` antes

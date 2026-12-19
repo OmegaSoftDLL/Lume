@@ -1294,19 +1294,22 @@ named by LUME_TEST_BROWSERS.
                                     sampled; the time of the measuring itself is left out of it. A function
                                     called again under itself counts in the place it has there.
   lume debug [--commands <file>] [-x <cmd>]... <src> [args]
-                                    Run under the debugger. It stops at the start and at the return of
-                                    functions, and on a run-time error, and takes text commands from the file,
-                                    from each -x (in order) or from standard input: break NAME | break FILE:LINE,
-                                    delete [NAME], continue, step, next, finish, bt (each frame's arguments),
-                                    args, locals, print NAME, frame N, up, down, mark, output FILE, quit, help. It writes to stderr;
-                                    the program's output is unchanged. When the commands run out, the program
-                                    runs to its end. Steps go from call to call (a function's start or return),
-                                    not expression by expression; nothing is inlined in a debug build.
+                                    Run under the debugger. It stops at the lines and functions asked for and on a
+                                    run-time error, and takes text commands from the file, from each -x (in order) or
+                                    from standard input: break NAME | break FILE:LINE, delete [NAME | FILE:LINE],
+                                    continue, step (the next line, or the start or the return of a function), next (not
+                                    inside of what is called), finish, bt (each frame's line and arguments), args, locals,
+                                    print NAME, print NAME.field, print NAME[0], inside NAME (a line for each thing in it),
+                                    list (the source around), frame N, up, down, mark, output FILE, quit, help. Lists,
+                                    records, constructors, texts and buffers are written as in the source, long ones cut.
+                                    It writes to stderr; the program's output is unchanged. When the commands run out,
+                                    the program runs to its end. The body of an anonymous function is run without
+                                    stopping; nothing is inlined in a debug build.
   lume debug --dap                  The same debugger as a Debug Adapter Protocol server on stdin / stdout
                                     (Content-Length framing or one JSON per line) for editors and AI agents:
                                     launch (program, args, stopOnEntry), setBreakpoints, setFunctionBreakpoints,
                                     configurationDone, stackTrace, scopes, variables, evaluate, continue, next,
-                                    stepIn, stepOut, disconnect; events stopped, output, exited, terminated.
+                                    stepIn, stepOut, pause, disconnect; events stopped, output, exited, terminated.
   lume test <src.src>...                 Run all `fn test_*()` unit tests
   lume test --own <src.src>...           Only the tests of the files named, not those of the modules they import
   lume test --filter <text> <src.src>... Only the tests whose name contains <text> (`--filter=<text>` too);
@@ -1562,8 +1565,8 @@ named by LUME_TEST_BROWSERS.
 
 ### Wave 12 Industrial Commands (Domains `#116..#121`) and the Wave 13 Closure
   lume build [--subsystem windows] [--icon <f.ico>] [--manifest <f.xml>] [--version-info <k=v,...>] <src.src> [-o <out>]   Windows PE resources (GUI subsystem, icon, manifest, VERSIONINFO Details tab)
-  lume build --dwarf|-g <src.src> [-o <out>]             DWARF v4 line table and symbols (`.debug_line`, `.debug_info`, `.debug_abbrev`, `.symtab`, `.strtab`)
-                                                         on macOS: the `__DWARF` segment of a static Mach-O + LC_SYMTAB (lldb, atos, dwarfdump)
+  lume build --dwarf|-g <src.src> [-o <out>]             Names, files and lines for a debugger: DWARF v4 in programs, dynamic ones and libraries
+                                                         (gdb, lldb, addr2line, atos); on Windows a `.pdb` beside the `.exe` or `.dll` (WinDbg, Visual Studio)
   lume build --keep-proven-checks|--critical <src.src>   Keep the run-time check of every proven `ensures` (defence in depth)
   lume build --target aarch64-linux-gnu|aarch64-elf|riscv64-linux-gnu|riscv64-none-elf|riscv64-none-bin|riscv32-none-elf|riscv32-none-bin <kernel.src> -o <out>
                                                          Certified integer-kernel back ends (`larm64`, `lriscv`), `lumec` front end first

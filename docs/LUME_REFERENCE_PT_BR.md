@@ -21,8 +21,8 @@ Um programa e um arquivo `.src`. As linhas `print` de topo rodam em ordem. `lume
 no lugar (`--check`, `--stdout`), `lume manual [capitulo]` mostra o manual (`--pt` em portugues). `lume run --profile f.src` mostra por funcao o
 tempo proprio e total, chamadas e alocacoes, e o tempo do GC, no stderr ao terminar (funcoes expandidas no chamador
 contam nele; `LUME_FL=off` as mantem; um laco de cauda e uma chamada); com `--flame=f.svg` ou `--flame-memory=f.svg` antes do fonte, desenha onde foi o tempo ou a memoria. `lume debug [--commands ARQ] [-x CMD]... f.src`
-roda no depurador: pontos de parada numa funcao ou ARQUIVO:LINHA, `step` / `next` / `finish` / `continue` de chamada
-em chamada, `bt` com os argumentos de cada quadro, `args`, `locals`, `print NOME`, `frame N`, `up`, `down`, `mark`
+roda no depurador: pontos de parada numa funcao ou ARQUIVO:LINHA, `step` / `next` / `finish` / `continue` de linha
+em linha, `bt` com a linha e os argumentos de cada quadro, `args`, `locals`, `print NOME` (`NOME.campo`, `NOME[0]`), `inside NOME`, `list`, `frame N`, `up`, `down`, `mark`
 (fecha uma resposta), `output ARQ` (escreve em ARQ, anexando), e parada
 num erro em tempo de execucao; comandos de texto, saida no stderr (uma IA o conduz com `-x`). `lume debug --dap`
 serve o mesmo depurador pelo Debug Adapter Protocol no stdin / stdout (Content-Length ou um JSON por linha): launch,
