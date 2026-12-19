@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `scripts/bench_vs.src` has four loops of a video encoder: `sad`, `dct`, `quant`, `deblock`.
+- Loops over words of 64 bits (`buf_get_u64le`) that add or multiply them keep plain numbers in registers too, when the words fit 31 bits and a sign (a larger one
+  leaves that body, with the same answer); a small function that calls another small one is worked out inside such a loop. `lasm` knows `movslq`.
 - The crypto and colour builtins use the instructions of the processor: AES-NI for `crypto_aes_ctr`, the product without carries for `crypto_ghash`, SHA-NI for
   `crypto_sha256_blocks`, four blocks at a time for `crypto_chacha20_xor`, eight pixels at a time for `buf_bgra_to_i420`, `buf_bgra_to_i420_rows` and
   `buf_i420_to_bgra`; `buf_copy` and `buf_slice` take 32 bytes a turn. The processor is asked once; without the instructions the portable code runs, and `LUME_CPU=plain` chooses it. On an i7-6820HQ: AES-128-CTR
@@ -152,6 +154,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `priv fn` called in the hole of a text (`"{f(x)}"`) of a module was [R0200].
 - `lume build --target wasm32-web-dom` refused every program, `print 42` too, from 2026.51.9 to 2026.51.15 ([T0902] `frame_ptr`). On Windows `lume run` and `lume test` of
   that target gave Node a path it does not read. `scripts/wasm_selftest.src` compares such programs with the native ones.
+- A loop that keeps numbers in registers (from 2026.51 on) lost an error when the value that causes it is used on one path only and the loop took the other one:
+  a read outside a buffer or an overflow there stops the program again. Found by random programs; `tight_loops_ok.src`.
+- `lume debug --dap`: a read of the commands that the disk refused for a moment (a disk of Windows under WSL) let the program run to its end; it is tried again.
+  The folder of a session in `build/` is removed when it ends.
 - `lume --help` and the manuals name every command and option again (`lume cli-parity`: 51 differences, now 0).
 - `lume mcp`: after `lume_certify`, `lume_check_rot` and `lume_proof_diff` of the same session said that a contract that is the same had changed.
 - `lume test --together` ran the files apart when their path went through a link (`/tmp` on macOS).
