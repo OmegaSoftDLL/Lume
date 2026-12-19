@@ -432,6 +432,11 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `net_unix_connect_timeout(path, ms)` (the socket, or -1 when nothing listens). Accept with
             `net_tcp_accept`, talk with `net_send_str` / `net_recv_str`, end with `net_close`; the file stays:
             `fs_remove` it. Written in Lume; Linux, macOS and Windows (10 1803 and later).
+- UDP multicast: `use netctl` -> `net_udp_group(group, port, iface)` (a socket that shares the port and joined the
+            group, or -1), `net_udp_join(fd, group, iface)` / `net_udp_leave(fd, group, iface)` (1 when done),
+            `net_udp_group_out(fd, group, iface, hops, loop)` (by which interface what is sent leaves, how many routers
+            it may cross: 0 = not out of this machine; whether this machine gets it too). `iface` is the `index` of
+            `net_interfaces()`, 0 = the system chooses; IPv4 and IPv6. Send and receive as any UDP socket
 - Network control: `use netctl` -> `net_tcp_connect_addr_timeout(ip, port, ms)` (the socket, or -1 when refused,
             unreachable or silent past ms), `net_tcp_nodelay(fd, on)` (1 when set); `use dns` ->
             `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.

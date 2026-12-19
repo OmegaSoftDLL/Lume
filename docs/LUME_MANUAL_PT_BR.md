@@ -407,6 +407,12 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    Windows; gateway "0.0.0.0" e rota on-link, resolvida ao device pelo ifindex), e tambem
                    `route6_add(dest_cidr6, gateway6, ifindex)` / `route6_del(...)` -> 1/0 (IPv6 no Linux e Windows; gateway
                    "::" e on-link), `route_list()` -> `{dest, mask, prefix, gateway, ifindex, metric}`
+- UDP multicast: `use netctl` -> `net_udp_group(grupo, porta, iface)` (um socket que divide a porta e entrou no grupo,
+                   ou -1), `net_udp_join(fd, grupo, iface)` / `net_udp_leave(fd, grupo, iface)` (1 quando feito),
+                   `net_udp_group_out(fd, grupo, iface, saltos, volta)` (por qual interface o envio sai, quantos
+                   roteadores pode cruzar: 0 = nao sai desta maquina; se esta maquina tambem recebe). `iface` e o
+                   `index` de `net_interfaces()`, 0 = o sistema escolhe; IPv4 e IPv6. Envie e receba como em
+                   qualquer socket UDP
 - Sockets Unix: `use netctl` -> `net_unix_listen(caminho)` (um socket de escuta preso a um caminho do sistema de
                    arquivos, ou -1: vazio ou com mais de 103 bytes, ja existe, pasta ausente),
                    `net_unix_connect(caminho)`, `net_unix_connect_timeout(caminho, ms)` (o socket, ou -1 se ninguem

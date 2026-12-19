@@ -88,7 +88,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 46 | `lume` in Git Bash falls to Stage-0 | done: the script refuses; the developer's version is older |
 | 47 | Doc 42 section 9, items 4 and 8 to 12 | part |
 | 48 | Library output and io_uring with mapped rings | part |
-| 49 | Older LumeDesk items: UDP multicast, sysinfo, 14, 15, 23 | part |
+| 49 | Older LumeDesk items: UDP multicast, sysinfo, 14, 15, 23 | done, 2026-12-19: multicast (`net_udp_group`); the others were delivered in November (14: `win_notify`, 15: icon and manifest, 23: workers that end with their parent, `std/sysinfo`) |
 
 ## G. macOS and other targets
 

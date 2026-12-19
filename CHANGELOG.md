@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- UDP multicast on the three systems, IPv4 and IPv6 (`std/netctl`): `net_udp_group`, `net_udp_join`, `net_udp_leave`, `net_udp_group_out`.
 - `os_child_exited(pid)` (`std/process`): says that a child has ended without taking its status, so that `os_kill_tree` still reaches what it left running, on the three systems.
 - `lasm` reads the program in blocks of 2000 lines and keeps the encoded bytes seven to a word: assembling the compiler (18 MB of text) takes 394 MB where it took
   1612, and 3.4 s where it took 6.5; a server of 9 MB 123 MB where it took 630. The files are the same, and 0.4 MB of stack is enough (it took 267).

@@ -300,3 +300,84 @@ fn nc_un_sock() = if os_platform() == "windows" then nc_un_wsock() else sys_call
 fn net_unix_listen(path) = let sa = nc_un_addr(path) in if sa.ok == 0 then 0 - 1 else let fd = nc_un_sock() in if fd < 0 then 0 - 1 else if sys_call(49, fd, buf_addr(sa.buf), sa.len, 0, 0) != 0 then nc_fail_close(fd) else if sys_call(50, fd, 128, 0, 0, 0) != 0 then nc_fail_close(fd) else fd
 fn net_unix_connect_timeout(path, ms) = let sa = nc_un_addr(path) in if sa.ok == 0 or ms < 0 then 0 - 1 else let fd = nc_un_sock() in if fd < 0 then 0 - 1 else if nc_connect(fd, sa, ms) == 1 then fd else nc_fail_close(fd)
 fn net_unix_connect(path) = let sa = nc_un_addr(path) in if sa.ok == 0 then 0 - 1 else let fd = nc_un_sock() in if fd < 0 then 0 - 1 else if sys_call(42, fd, buf_addr(sa.buf), sa.len, 0, 0) == 0 then fd else nc_fail_close(fd)
+
+## --- UDP multicast: one datagram reaches every socket that joined the group (discovery of devices, mDNS, SSDP) ----------------
+## iface is the `index` of net_interfaces() (`use std/sysinfo`), 0 = the system chooses; the group is an IPv4 address from 224.0.0.0 to
+## 239.255.255.255 or an IPv6 one that starts with ff.
+## net_udp_group(group, port, iface) -> a socket that shares the port with others of the same group and has joined it, or -1
+## net_udp_join(fd, group, iface) / net_udp_leave(fd, group, iface) -> 1 when done, 0 when the system refused
+## net_udp_group_out(fd, group, iface, hops, loop) -> how the datagrams to groups of that family leave: by which interface, how many
+##     routers they may cross (0 = not out of this machine, 1 = the local network), and whether sockets of this machine get them too
+## They are sent and received as any other: net_udp_send_to(fd, group, port, data), net_udp_recv_from(fd, max).
+## The loopback interface (index 1) is for tests: Linux has no route to an IPv6 group by it, and macOS does not give back an IPv4 one.
+fn nc_opt(fd, level, linux, other, b) =
+    let p = buf_addr(b) in
+    let n = buf_len(b) in
+    let sys = os_platform() in
+    if sys == "windows" then
+        let h = sys_call(1013, fd, 0, 0, 0, 0) in
+        if h > 0 and nc_wcall("ws2_32.dll", "setsockopt", Cons(h, Cons(level, Cons(other, Cons(p, Cons(n, Nil)))))) == 0 then 1 else 0
+    else if sys == "macos" then
+        if sys_call(33554537, fd, level, other, p, n) == 0 then 1 else 0
+    else if sys_call(54, fd, level, linux, p, n) == 0 then
+        1
+    else
+        0
+fn nc_int4(v) = nc_put(buf_new(4), 0, nc_le32(v))
+fn nc_be32(v) = nc_rev(nc_le32(v), Nil)
+## the bytes of a group address, or Nil when it is not one
+fn nc_group_of(g) =
+    let b = (if nc_has(g, ":") then nc_v6(g) else nc_v4(g)) in
+    match b
+        Nil        => Nil
+        Cons(h, t) => if nc_has(g, ":") then (if h == 255 then b else Nil) else if h >= 224 and h <= 239 then b else Nil
+fn nc_member(fd, group, iface, v4l, v4o, v6l, v6o) =
+    let g = nc_group_of(group) in
+    if nc_isnil(g) == 1 or iface < 0 then
+        0
+    else if nc_has(group, ":") then
+        nc_opt(fd, 41, v6l, v6o, nc_put(buf_new(20), 0, nc_app(g, nc_le32(iface))))
+    else if os_platform() == "windows" then
+        nc_opt(fd, 0, v4l, v4o, nc_put(buf_new(8), 0, nc_app(g, nc_be32(iface))))
+    else
+        nc_opt(fd, 0, v4l, v4o, nc_put(buf_new(12), 0, nc_app(g, nc_app(nc_zeros(4), nc_le32(iface)))))
+fn net_udp_join(fd, group, iface) = nc_member(fd, group, iface, 35, 12, 20, 12)
+fn net_udp_leave(fd, group, iface) = nc_member(fd, group, iface, 36, 13, 21, 13)
+fn net_udp_group_out(fd, group, iface, hops, loop) =
+    if nc_isnil(nc_group_of(group)) == 1 or iface < 0 or hops < 0 or hops > 255 then
+        0
+    else if nc_has(group, ":") then
+        let a = nc_opt(fd, 41, 17, 9, nc_int4(iface)) in
+        let b = nc_opt(fd, 41, 18, 10, nc_int4(hops)) in
+        let c = nc_opt(fd, 41, 19, 11, nc_int4(if loop != 0 then 1 else 0)) in
+        a * b * c
+    else
+        let sys = os_platform() in
+        let a = (if sys == "windows" then nc_opt(fd, 0, 0, 9, nc_put(buf_new(4), 0, nc_be32(iface))) else if sys == "macos" then nc_opt(fd, 0, 0, 66, nc_int4(iface)) else nc_opt(fd, 0, 32, 0, nc_put(buf_new(12), 0, nc_app(nc_zeros(8), nc_le32(iface))))) in
+        let b = nc_opt(fd, 0, 33, 10, nc_int4(hops)) in
+        let c = nc_opt(fd, 0, 34, 11, nc_int4(if loop != 0 then 1 else 0)) in
+        a * b * c
+fn net_udp_group(group, port, iface) =
+    let v6 = nc_has(group, ":") in
+    let sa = nc_sockaddr(if v6 then "::" else "0.0.0.0", port) in
+    if nc_isnil(nc_group_of(group)) == 1 or sa.ok == 0 then
+        0 - 1
+    else
+        let fd = sys_call(41, sa.fam, 524290, 0, 0, 0) in
+        if fd < 0 then
+            0 - 1
+        else
+            let sys = os_platform() in
+            let one = nc_int4(1) in
+            let lv = (if sys == "linux" then 1 else 65535) in
+            let r = nc_opt(fd, lv, 2, 4, one) in
+            let q = (if sys == "macos" then nc_opt(fd, lv, 0, 512, one) else 1) in
+            let only = (if v6 then nc_opt(fd, 41, 26, 27, one) else 1) in
+            let mine = (if sys != "linux" then 1 else if v6 then nc_opt(fd, 41, 29, 0, nc_int4(0)) else nc_opt(fd, 0, 49, 0, nc_int4(0))) in
+            let z = buf_addr(sa.buf) in
+            if r * q * only != 1 or sys_call(49, fd, z, sa.len, 0, 0) != 0 then
+                nc_fail_close(fd)
+            else if net_udp_join(fd, group, iface) == 1 then
+                fd
+            else
+                nc_fail_close(fd)
