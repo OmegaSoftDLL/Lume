@@ -2,16 +2,12 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
-## 2026.51.10
-
-Since 2026.51.9.
-
-- `lume check --undecided` and its warning [W0007] are new. Nothing else says it, and no program is refused for it.
-
 ## 2026.51.9
 
 Since 2026.51.8.
 
+- `lume check --undecided` and its warning [W0007] are new. Nothing else says it, and no program is refused for it.
+- `win_window_live_move` is new and off until it is called.
 - `lume channel add` refuses a version that lost a function of the manual when this file does not name it.
 - The calls after an error: a line that would repeat the one above it is counted (`  (the line above, 261935 times more)`), and they are written also after a
   stack overflow, an invalid memory access and the heap cap. Who reads stderr of these three finds more lines than before. The exit status is the same.

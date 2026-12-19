@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `win_window_live_move(hwnd, on)`: a viewer window that goes on drawing while it is dragged or sized.
 - `lume check --undecided FILE`: the places where the check could not tell the type of a value that goes to a declared type ([W0007]).
 - An installation is never changed under a command that uses it (`inuse.src`): the installer says who does and waits, a command started meanwhile waits too.
   `process_info(pid)` and `fs_real_path(path)` in `sysinfo`.

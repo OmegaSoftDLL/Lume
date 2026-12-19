@@ -591,12 +591,105 @@ fn ws_wp_init() = sys_call(1017, 1, ws_fn("user32.dll", "DefWindowProcW"), 0, 0,
 fn ws_wp_event(msg, wp, lp) = if msg == 273 then {kind: "command", id: wp % 65536, code: (wp / 65536) % 65536, hwnd: lp, msg: msg, wparam: wp, lparam: lp} else if msg == 16 then {kind: "close_request", id: 0, code: 0, hwnd: 0, msg: msg, wparam: wp, lparam: lp} else if msg == 78 then {kind: "notify", id: 0, code: 0, hwnd: 0, msg: msg, wparam: wp, lparam: lp} else if msg >= 32768 and msg <= 65535 then {kind: "app", id: 0, code: 0, hwnd: 0, msg: msg, wparam: wp, lparam: lp} else {kind: "other", id: 0, code: 0, hwnd: 0, msg: msg, wparam: wp, lparam: lp}
 fn ws_wp_drain(b, acc) = if sys_call(1017, 2, buf_addr(b), 0, 0, 0) == 0 then acc else ws_wp_drain(b, Cons(ws_wp_event(ws_u64(b, 0), ws_u64(b, 8), ws_u64(b, 16)), acc))
 ## MSG (48 bytes): message 8, wParam 16, lParam 24
-fn win_window_events(hwnd) = if ws_win() == 0 then Nil else let q = ws_rev(ws_events(buf_new(48), 0, Nil), Nil) in ws_app(q, ws_rev(ws_wp_drain(buf_new(24), Nil), Nil))
+fn win_window_events(hwnd) = if ws_win() == 0 then Nil else let q = ws_rev(ws_events(buf_new(48), 0, Nil), Nil) in let g = ws_lm_tick(hwnd) in ws_app(q, ws_rev(ws_wp_drain(buf_new(24), Nil), Nil))
 fn win_control_events() = if ws_win() == 0 then Nil else ws_rev(ws_wp_drain(buf_new(24), Nil), Nil)
-fn ws_events(m, n, acc) = if n > 4096 or ws_call("user32.dll", "PeekMessageW", ws_l5(buf_addr(m), 0, 0, 0, 1)) == 0 then acc else let e = ws_event(ws_u32(m, 8), ws_u64(m, 16), ws_u64(m, 24)) in let t = ws_call("user32.dll", "TranslateMessage", ws_l1(buf_addr(m))) in let d = ws_callq("user32.dll", "DispatchMessageW", ws_l1(buf_addr(m))) in ws_events(m, n + 1, Cons(e, acc))
+fn ws_events(m, n, acc) = if n > 4096 or ws_call("user32.dll", "PeekMessageW", ws_l5(buf_addr(m), 0, 0, 0, 1)) == 0 then acc else if ws_lm_takes(ws_u64(m, 0), ws_u32(m, 8), ws_u64(m, 16), ws_u64(m, 24)) then ws_events(m, n + 1, acc) else let e = ws_event(ws_u32(m, 8), ws_u64(m, 16), ws_u64(m, 24)) in let t = ws_call("user32.dll", "TranslateMessage", ws_l1(buf_addr(m))) in let d = ws_callq("user32.dll", "DispatchMessageW", ws_l1(buf_addr(m))) in ws_events(m, n + 1, Cons(e, acc))
 fn ws_ev(kind, msg, wp, lp, x, y, key, scan, ext, delta, button) = {kind: kind, msg: msg, wparam: wp, lparam: lp, x: x, y: y, key: key, scan: scan, extended: ext, delta: delta, button: button}
 fn ws_event(msg, wp, lp) = let x = ws_s16(lp) in let y = ws_s16(bit_shr(lp, 16)) in let scan = bit_and(bit_shr(lp, 16), 255) in let ext = bit_and(bit_shr(lp, 24), 1) in if msg == 256 or msg == 260 then ws_ev("key_down", msg, wp, lp, 0, 0, wp, scan, ext, 0, 0) else if msg == 257 or msg == 261 then ws_ev("key_up", msg, wp, lp, 0, 0, wp, scan, ext, 0, 0) else if msg == 258 or msg == 262 then ws_ev("char", msg, wp, lp, 0, 0, wp, scan, ext, 0, 0) else if msg == 512 then ws_ev("mouse_move", msg, wp, lp, x, y, 0, 0, 0, 0, 0) else if msg == 513 or msg == 516 or msg == 519 or msg == 523 then ws_ev("button_down", msg, wp, lp, x, y, 0, 0, 0, 0, ws_btn_of(msg, wp)) else if msg == 514 or msg == 517 or msg == 520 or msg == 524 then ws_ev("button_up", msg, wp, lp, x, y, 0, 0, 0, 0, ws_btn_of(msg, wp)) else if msg == 515 or msg == 518 or msg == 521 or msg == 525 then ws_ev("button_down", msg, wp, lp, x, y, 0, 0, 0, 0, ws_btn_of(msg, wp)) else if msg == 522 then ws_ev("wheel", msg, wp, lp, x, y, 0, 0, 0, ws_s16(bit_shr(wp, 16)), 0) else if msg == 526 then ws_ev("hwheel", msg, wp, lp, x, y, 0, 0, 0, ws_s16(bit_shr(wp, 16)), 0) else if msg == 18 then ws_ev("quit", msg, wp, lp, 0, 0, 0, 0, 0, 0, 0) else ws_ev("other", msg, wp, lp, 0, 0, 0, 0, 0, 0, 0)
 fn ws_btn_of(msg, wp) = if msg >= 513 and msg <= 515 then 1 else if msg >= 516 and msg <= 518 then 2 else if msg >= 519 and msg <= 521 then 3 else if bit_and(bit_shr(wp, 16), 65535) == 2 then 5 else 4
+
+## --- a window that goes on while it is moved ----------------------------------------------------------------------------
+## win_window_live_move(hwnd, on) -> 1 / 0: the program moves and sizes the window itself, a step at each win_window_events, when the title bar or a
+##   border is dragged. Windows does it in a loop of its own inside DispatchMessageW, and the program stands still until the button is let go
+##   (no picture is drawn, no packet is read). As Windows does: a maximized window comes back when its title is dragged, Esc puts the window
+##   back, and at the top, left or right edge of the screen it is maximized or takes that half. The layouts of Windows 11 are not shown.
+## The press on the title or on a border (WM_NCLBUTTONDOWN) comes through the message queue, so it can be kept from DispatchMessageW. The state is
+## in properties of the window: Hit is the part held (0: none), X0 / Y0 the press, L T W H the window then, Moved 1 from the fourth pixel on.
+fn win_window_live_move(hwnd, on) = if ws_win() == 0 or hwnd == 0 then 0 else if on != 0 then (if ws_prop_set(hwnd, "LumeLM", 1) != 0 then 1 else 0) else let e = ws_lm_end(hwnd) in ws_prop_del(hwnd, "LumeLM")
+## HTCAPTION 2; HTLEFT 10, RIGHT 11, TOP 12, TOPLEFT 13, TOPRIGHT 14, BOTTOM 15, BOTTOMLEFT 16, BOTTOMRIGHT 17
+fn ws_lm_part(hit) = hit == 2 or (hit >= 10 and hit <= 17)
+## true: the message is not given to Windows. While the window is dragged the mouse is of the drag, and the program is not told of it
+fn ws_lm_takes(hwnd, msg, wp, lp) =
+    if msg == 161 and ws_lm_part(wp) and ws_prop(hwnd, "LumeLM") == 1 then ws_lm_begin(hwnd, wp, ws_s16(lp), ws_s16(bit_shr(lp, 16)))
+    else if msg == 160 or msg == 162 or (msg >= 512 and msg <= 526) then ws_prop(hwnd, "LumeLMHit") != 0
+    else false
+fn ws_lm_set(hwnd, name, v) = ws_prop_set(hwnd, "LumeLM" + name, v)
+fn ws_lm_get(hwnd, name) = ws_prop(hwnd, "LumeLM" + name)
+fn ws_lm_rect(hwnd) = let rc = buf_new(16) in let g = ws_call("user32.dll", "GetWindowRect", ws_l2(hwnd, buf_addr(rc))) in {x: ws_s32(rc, 0), y: ws_s32(rc, 4), w: ws_s32(rc, 8) - ws_s32(rc, 0), h: ws_s32(rc, 12) - ws_s32(rc, 4)}
+fn ws_lm_keep(hwnd, r) = let a = ws_lm_set(hwnd, "L", r.x) in let b = ws_lm_set(hwnd, "T", r.y) in let c = ws_lm_set(hwnd, "W", r.w) in ws_lm_set(hwnd, "H", r.h)
+fn ws_lm_kept(hwnd) = {x: ws_lm_get(hwnd, "L"), y: ws_lm_get(hwnd, "T"), w: ws_lm_get(hwnd, "W"), h: ws_lm_get(hwnd, "H")}
+fn ws_lm_begin(hwnd, hit, x, y) =
+    let k = ws_lm_keep(hwnd, ws_lm_rect(hwnd)) in
+    let a = ws_lm_set(hwnd, "X0", x) in
+    let b = ws_lm_set(hwnd, "Y0", y) in
+    let c = ws_prop_del(hwnd, "LumeLMMoved") in
+    let f = ws_call("user32.dll", "SetForegroundWindow", ws_l1(hwnd)) in
+    let s = ws_callq("user32.dll", "SetCapture", ws_l1(hwnd)) in
+    ws_lm_set(hwnd, "Hit", hit) != 0
+fn ws_lm_end(hwnd) =
+    if ws_lm_get(hwnd, "Hit") == 0 then 0
+    else let d = ws_prop_del(hwnd, "LumeLMHit") in let c = ws_call("user32.dll", "ReleaseCapture", Nil) in 1
+## the window for the pointer moved by (dx, dy): the part held follows it, the opposite side stays, never under the least size
+fn ws_lm_to(hit, r, dx, dy, lw, lh) =
+    if hit == 2 then {x: r.x + dx, y: r.y + dy, w: r.w, h: r.h}
+    else
+        let left = hit == 10 or hit == 13 or hit == 16 in
+        let right = hit == 11 or hit == 14 or hit == 17 in
+        let top = hit == 12 or hit == 13 or hit == 14 in
+        let low = hit == 15 or hit == 16 or hit == 17 in
+        let w1 = (if left then r.w - dx else if right then r.w + dx else r.w) in
+        let h1 = (if top then r.h - dy else if low then r.h + dy else r.h) in
+        let w2 = (if (left or right) and w1 < lw then lw else w1) in
+        let h2 = (if (top or low) and h1 < lh then lh else h1) in
+        {x: if left then r.x + r.w - w2 else r.x, y: if top then r.y + r.h - h2 else r.y, w: w2, h: h2}
+fn ws_lm_abs(a) = if a < 0 then 0 - a else a
+fn ws_lm_metric(i) = ws_call("user32.dll", "GetSystemMetrics", ws_l1(i))
+## SetWindowPos: NOZORDER 4, NOACTIVATE 16; a moved window keeps its size (NOSIZE 1), so a screen of another scale may change it
+fn ws_lm_place(hwnd, r, flags) = ws_call("user32.dll", "SetWindowPos", ws_l7(hwnd, 0, r.x, r.y, r.w, r.h, 20 + flags))
+fn ws_lm_tick(hwnd) =
+    if hwnd == 0 then 0 else if ws_lm_get(hwnd, "Hit") == 0 then 0
+    else
+        let c = win_cursor_pos() in
+        ## the left button of the hand: GetAsyncKeyState tells the buttons of the mouse, before the two are exchanged
+        let down = win_async_key_down(if ws_lm_metric(23) != 0 then 2 else 1) in
+        ws_lm_step(hwnd, c.x, c.y, down, win_async_key_down(27))
+## one step: where the pointer is, whether the button is down, whether Esc is
+fn ws_lm_step(hwnd, x, y, down, esc) =
+    let hit = ws_lm_get(hwnd, "Hit") in
+    let dx = x - ws_lm_get(hwnd, "X0") in
+    let dy = y - ws_lm_get(hwnd, "Y0") in
+    let moved = ws_lm_get(hwnd, "Moved") == 1 in
+    if hit == 0 then 0
+    else if esc != 0 then (let p = (if moved then ws_lm_place(hwnd, ws_lm_kept(hwnd), 0) else 0) in ws_lm_end(hwnd))
+    else if not moved and (down == 0 or ws_lm_abs(dx) + ws_lm_abs(dy) < 4) then (if down == 0 then ws_lm_end(hwnd) else 1)
+    else
+        let m = (if moved then 0 else let s = ws_lm_set(hwnd, "Moved", 1) in if ws_call("user32.dll", "IsZoomed", ws_l1(hwnd)) != 0 then ws_lm_restore(hwnd, hit) else 0) in
+        let p = ws_lm_place(hwnd, ws_lm_to(hit, ws_lm_kept(hwnd), dx, dy, ws_lm_metric(34), ws_lm_metric(35)), if hit == 2 then 1 else 0) in
+        if down != 0 then 1
+        else let e = ws_lm_end(hwnd) in if hit == 2 then ws_lm_snap(hwnd, x, y) else 1
+## a maximized window is restored under the pointer, at the same part of its title
+fn ws_lm_restore(hwnd, hit) =
+    let b = ws_lm_kept(hwnd) in
+    let s = ws_call("user32.dll", "ShowWindow", ws_l2(hwnd, 9)) in
+    let r = ws_lm_rect(hwnd) in
+    ws_lm_keep(hwnd, if hit != 2 or b.w <= 0 then r else {x: ws_lm_get(hwnd, "X0") - (ws_lm_get(hwnd, "X0") - b.x) * r.w / b.w, y: b.y, w: r.w, h: r.h})
+## what the edge of the screen does: "max", "left", "right" or ""; mon is the whole screen
+fn ws_lm_edge(mon, x, y) = if y <= mon.y then "max" else if x <= mon.x then "left" else if x >= mon.x + mon.w - 1 then "right" else ""
+fn ws_lm_snap(hwnd, x, y) =
+    ## SPI_GETWINARRANGING: the user may have turned it off
+    let on = buf_new(8) in
+    let g = ws_call("user32.dll", "SystemParametersInfoW", ws_l4(130, 0, buf_addr(on), 0)) in
+    ## MONITORINFO: cbSize 0, rcMonitor 4, rcWork 20; MONITOR_DEFAULTTONEAREST 2; a POINT goes in one word
+    let mon = ws_callq("user32.dll", "MonitorFromPoint", ws_l2(bit_or(bit_and(x, 4294967295), bit_shl(y, 32)), 2)) in
+    let mi = ws_put32(buf_new(40), 0, 40) in
+    let i = ws_call("user32.dll", "GetMonitorInfoW", ws_l2(mon, buf_addr(mi))) in
+    let e = (if ws_u32(on, 0) == 0 or i == 0 then "" else ws_lm_edge(ws_lm_rc(mi, 4), x, y)) in
+    let k = ws_lm_kept(hwnd) in
+    let wk = ws_lm_rc(mi, 20) in
+    if e == "" then 1
+    else if e == "max" then (let p = ws_lm_place(hwnd, k, 0) in let s = ws_call("user32.dll", "ShowWindow", ws_l2(hwnd, 3)) in 1)
+    else let p = ws_lm_place(hwnd, {x: if e == "left" then wk.x else wk.x + wk.w / 2, y: wk.y, w: wk.w / 2, h: wk.h}, 0) in 1
+fn ws_lm_rc(b, o) = {x: ws_s32(b, o), y: ws_s32(b, o + 4), w: ws_s32(b, o + 8) - ws_s32(b, o), h: ws_s32(b, o + 12) - ws_s32(b, o + 4)}
 
 ## WH_KEYBOARD_LL = 13; the hook procedure is the layer's (pseudo call 1016), the rest is here
 fn win_kbhook_install() = if ws_win() == 0 then 0 else let p = sys_call(1016, 0, 0, 0, 0, 0) in let s = sys_call(1016, 1, ws_fn("user32.dll", "CallNextHookEx"), ws_fn("user32.dll", "GetForegroundWindow"), 0, 0) in ws_callq("user32.dll", "SetWindowsHookExW", ws_l4(13, p, ws_callq("kernel32.dll", "GetModuleHandleW", ws_l1(0)), 0))
@@ -933,6 +1026,39 @@ fn ws_wl_sane(xs) = match xs
     Cons(w, t) => w.hwnd != 0 and (w.visible == 0 or w.visible == 1) and (w.minimized == 0 or w.minimized == 1) and w.pid >= 0 and ws_wl_sane(t)
 fn test_float_bit_conversions() = ws_f32_of(4607182418800017408) == 1065353216 and ws_f64_of(1065353216) == 4607182418800017408 and ws_f32_of(4609434218613702656) == 1069547520 and ws_f64_of(1069547520) == 4609434218613702656 and ws_f32_of(0) == 0 and ws_f64_of(0) == 0
 fn test_double_arguments_and_results() = if ws_win() == 0 then true else ws_callx("ucrtbase.dll", "pow", ws_l2(4611686018427387904, 4621819117588971520)) == 4652218415073722368 and ws_callx("ucrtbase.dll", "sqrt", ws_l1(4612248968380809216)) == 4609434218613702656 and ws_callx("ucrtbase.dll", "ldexp", ws_l2(4609434218613702656, 1)) == 4613937818241073152 and bit_and(ws_callx("ucrtbase.dll", "sqrtf", ws_l1(ws_f32_of(4612248968380809216))), 4294967295) == 1069547520
+fn ws_lm_is(r, x, y, w, h) = r.x == x and r.y == y and r.w == w and r.h == h
+fn test_live_move_rectangles() =
+    let r = {x: 100, y: 50, w: 400, h: 300} in
+    let m = {x: 0 - 1920, y: 0, w: 1920, h: 1080} in
+    ws_lm_is(ws_lm_to(2, r, 0 - 200, 7, 130, 40), 0 - 100, 57, 400, 300) and ws_lm_is(ws_lm_to(10, r, 20, 9, 130, 40), 120, 50, 380, 300) and ws_lm_is(ws_lm_to(10, r, 900, 9, 130, 40), 370, 50, 130, 300)
+        and ws_lm_is(ws_lm_to(17, r, 5, 6, 130, 40), 100, 50, 405, 306) and ws_lm_is(ws_lm_to(13, r, 0 - 5, 900, 130, 40), 95, 310, 405, 40) and ws_lm_is(ws_lm_to(15, r, 9, 0 - 900, 130, 40), 100, 50, 400, 40)
+        and ws_lm_edge(m, 0 - 900, 0) == "max" and ws_lm_edge(m, 0 - 1920, 500) == "left" and ws_lm_edge(m, 0 - 1, 500) == "right" and ws_lm_edge(m, 0 - 900, 500) == ""
+## a hidden window, the press posted to its queue, the steps given by the test: no mouse of the machine is moved
+fn test_live_move_steps() =
+    if ws_win() == 0 then win_window_live_move(1, 1) == 0
+    else
+        let cn = ws_wstr("STATIC") in
+        let w = ws_callq("user32.dll", "CreateWindowExW", ws_app(ws_l7(0, buf_addr(cn), 0, 13565952, 300, 200, 400), ws_l5(300, 0, 0, 0, 0))) in
+        let off = not ws_lm_takes(w, 161, 2, 310 + 65536 * 210) in
+        let on = win_window_live_move(w, 1) in
+        let p = ws_call("user32.dll", "PostMessageW", ws_l4(w, 161, 2, 310 + 65536 * 210)) in
+        let ev = ws_len(ws_events(buf_new(48), 0, Nil), 0) in
+        let held = ws_lm_get(w, "Hit") == 2 in
+        let near = ws_lm_step(w, 311, 211, 1, 0) in
+        let r0 = ws_lm_rect(w) in
+        let far = ws_lm_step(w, 350, 260, 1, 0) in
+        let r1 = ws_lm_rect(w) in
+        let mine = ws_lm_takes(w, 512, 0, 0) in
+        let x = ws_lm_step(w, 350, 260, 1, 1) in
+        let r2 = ws_lm_rect(w) in
+        let over = ws_lm_get(w, "Hit") == 0 and not ws_lm_takes(w, 512, 0, 0) in
+        let b = ws_lm_begin(w, 17, 700, 500) in
+        let s1 = ws_lm_step(w, 720, 530, 1, 0) in
+        let s2 = ws_lm_step(w, 720, 530, 0, 0) in
+        let r3 = ws_lm_rect(w) in
+        let gone = win_window_live_move(w, 0) == 1 and not ws_lm_takes(w, 161, 2, 0) in
+        let d = ws_call("user32.dll", "DestroyWindow", ws_l1(w)) in
+        off and on == 1 and held and ws_lm_is(r0, 300, 200, 400, 300) and ws_lm_is(r1, 340, 250, 400, 300) and mine and ws_lm_is(r2, 300, 200, 400, 300) and over and b and ws_lm_is(r3, 300, 200, 420, 330) and gone and ev >= 0 and buf_len(cn) > 0
 fn test_window_list_shape() = if ws_win() == 0 then ws_len(win_window_list(), 0) == 0 and (win_window_rect(1)).ok == 0 else let xs = win_window_list() in ws_len(xs, 0) > 0 and ws_wl_sane(xs) and (win_window_rect(0)).ok == 0 and (win_window_rect(12345678901)).ok == 0
 fn test_window_list_finds_own_window() = if ws_win() == 0 or os_getenv("LUME_TEST_GUI") != "1" then true else let w = win_window_open("Lume list test", 320, 200) in let p = win_pump_messages() in let xs = win_window_list() in let r = win_window_rect(w) in let s = win_window_client_size(w) in let d = win_window_destroy(w) in ws_wl_has(xs, w) and r.ok == 1 and r.w >= s.width and r.h >= s.height and (win_window_rect(w)).ok == 0
 fn test_xinput_shape() = let a = xinput_get_state(0) in let b = xinput_get_state(4) in let c = xinput_get_state(0 - 1) in b.ok == 0 and c.ok == 0 and (a.ok == 0 or a.ok == 1) and a.lt >= 0 and a.lt <= 255 and a.lx >= 0 - 32768 and a.lx <= 32767 and xinput_set_vibration(9, 0, 0) == 0

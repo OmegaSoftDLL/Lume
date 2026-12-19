@@ -84,7 +84,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 42 | `fs_is_private` on a service file | done |
 | 43 | `pty_spawn_as` on Windows | done: refuses instead of running as the caller |
 | 44 | UDP `::ffff` on Windows | done 2026-12-17: a `::` socket sends to an IPv4 address written either way (`netctl_ok.src`) |
-| 45 | Viewer window stops during a drag | open |
+| 45 | Viewer window stops during a drag | done (2026-12-19): `win_window_live_move(hwnd, 1)` in `winsys`; the steps are tested on a real window with given pointer positions, the hand on a real mouse was not tried |
 | 46 | `lume` in Git Bash falls to Stage-0 | done: the script refuses; the developer's version is older |
 | 47 | Doc 42 section 9, items 4 and 8 to 12 | part |
 | 48 | Library output and io_uring with mapped rings | part |
