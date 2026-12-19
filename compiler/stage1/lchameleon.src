@@ -83,11 +83,21 @@ fn cham_guid() = cham_bytes(buf_new(16), [107, 197, 170, 0, 68, 205, 208, 17, 14
 fn cham_bytes(b, xs, i) = match xs
     Nil        => b
     Cons(h, t) => cham_bytes(buf_set(b, i, h), t, i + 1)
-## WINTRUST_DATA (88 bytes, x64): UI none, revocation none, the choice (1 file, 2 catalog), verify (1) then close (2)
-fn cham_wd(choice, info) = cham_put32(ws_put64(cham_put32(cham_put32(cham_put32(cham_put32(cham_put32(buf_new(88), 0, 88), 24, 2), 28, 0), 32, choice), 48, 1), 40, buf_addr(info), 0), 72, 16)
+## WINTRUST_DATA (88 bytes, x64): UI none (2), whole-chain revocation (1), cache-only retrieval (4096 = 0x1000),
+## choice (1 file, 2 catalog), verify (1) then close (2)
+fn cham_wd(choice, info) = cham_put32(ws_put64(cham_put32(cham_put32(cham_put32(cham_put32(cham_put32(buf_new(88), 0, 88), 24, 2), 28, 1), 32, choice), 48, 1), 40, buf_addr(info), 0), 72, 4096)
 fn cham_wvt(wd) = let g = cham_guid() in let r = ws_call("wintrust.dll", "WinVerifyTrust", Cons(0 - 1, Cons(buf_addr(g), Cons(buf_addr(wd), Nil)))) in let c = ws_call("wintrust.dll", "WinVerifyTrust", Cons(0 - 1, Cons(buf_addr(g), Cons(buf_addr(cham_put32(wd, 48, 2)), Nil)))) in if buf_len(g) == 16 and buf_len(wd) == 88 then r else 1
-## the signature carried inside the file (WINTRUST_FILE_INFO, 32 bytes)
+## the signature carried inside the file (WINTRUST_FILE_INFO, 32 bytes; optional held handle at offset 16)
 fn cham_sig_file(path) = let w = ws_wstr(path) in let fi = ws_put64(cham_put32(buf_new(32), 0, 32), 8, buf_addr(w), 0) in let r = cham_wvt(cham_wd(1, fi)) in r == 0 and buf_len(w) > 0 and buf_len(fi) == 32
+fn cham_sig_file_held(hold, path) =
+    let sk = ws_call("kernel32.dll", "SetFilePointerEx", ws_l4(hold, 0, 0, 0)) in
+    if sk == 0 then
+        false
+    else
+        let w = ws_wstr(path) in
+        let fi = ws_put64(ws_put64(cham_put32(buf_new(32), 0, 32), 8, buf_addr(w), 0), 16, hold, 0) in
+        let r = cham_wvt(cham_wd(1, fi)) in
+        r == 0 and buf_len(w) > 0 and buf_len(fi) == 32
 ## the signature of a file Windows itself ships: its hash is a member of a signed security catalog. The hash is taken
 ## from an open handle, the catalog that lists it is found in the system catalog store, and WinVerifyTrust checks the
 ## catalog's own signature and the membership (WINTRUST_CATALOG_INFO, 72 bytes; CATALOG_INFO: size then the path).
@@ -98,7 +108,7 @@ fn cham_cat_verify(adm, fh, w) =
     let hb = buf_new(64) in
     let hk = ws_call("wintrust.dll", "CryptCATAdminCalcHashFromFileHandle2", ws_l5(adm, fh, buf_addr(pn), buf_addr(hb), 0)) in
     let n = buf_get(pn, 0) in
-    if hk == 0 or n < 20 or n > 64 then
+    if hk == 0 or n != 32 then
         false
     else
         let cat = ws_callq("wintrust.dll", "CryptCATAdminEnumCatalogFromHash", ws_l5(adm, buf_addr(hb), n, 0, 0)) in
@@ -127,12 +137,48 @@ fn cham_sig_cat_alg(path, alg) =
         let c = (if fh == 0 - 1 or fh == 0 then 0 else ws_call("kernel32.dll", "CloseHandle", ws_l1(fh))) in
         let z = ws_call("wintrust.dll", "CryptCATAdminReleaseContext", ws_l2(adm, 0)) in
         ok and buf_len(w) > 0
-fn cham_sig_cat(path) = cham_sig_cat_alg(path, "SHA256") or cham_sig_cat_alg(path, "")
+fn cham_sig_cat_held(hold, path) =
+    let sk = ws_call("kernel32.dll", "SetFilePointerEx", ws_l4(hold, 0, 0, 0)) in
+    if sk == 0 then
+        false
+    else
+        let w = ws_wstr(path) in
+        let pa = buf_new(8) in
+        let an = ws_wstr("SHA256") in
+        let got = ws_call("wintrust.dll", "CryptCATAdminAcquireContext2", ws_l5(buf_addr(pa), 0, buf_addr(an), 0, 0)) in
+        let adm = buf_get_u64le(pa, 0) in
+        if got == 0 or adm == 0 or buf_len(an) == 0 then
+            false
+        else
+            let ok = cham_cat_verify(adm, hold, w) in
+            let z = ws_call("wintrust.dll", "CryptCATAdminReleaseContext", ws_l2(adm, 0)) in
+            ok and buf_len(w) > 0
+fn cham_sig_cat(path) = cham_sig_cat_alg(path, "SHA256")
 fn cham_sig_ok(path) = cham_sig_file(path) or cham_sig_cat(path)
 fn cham_lib_fail(why) = {ok: 0, h: 0, err: why}
-fn chameleon_c_open(path) = if os_platform() != "windows" then cham_lib_fail("chameleon_c_open is the Windows C ABI door; on Linux use [ffi] libs in lume.toml with extern \"c\" fn") else if not cham_trusted_path(path) then cham_lib_fail("refused: " + path + " is not an absolute path inside System32 or Program Files (folders other users cannot write)") else if fs_path_exists(path) == 0 then cham_lib_fail("not found: " + path) else if not cham_sig_ok(path) then cham_lib_fail("refused: " + path + " has no valid Authenticode signature") else cham_load(path)
-## 2304: the library's own folder and System32 answer its dependencies; 2048: System32 alone
-fn cham_load(path) = let w = ws_wstr(path) in let h = ws_callq("kernel32.dll", "LoadLibraryExW", Cons(buf_addr(w), Cons(0, Cons(2304, Nil)))) in if h == 0 or buf_len(w) == 0 then cham_lib_fail("LoadLibraryExW failed for " + path + " (Win32 error " + str(ws_callq("kernel32.dll", "GetLastError", Nil)) + ")") else {ok: 1, h: h, err: ""}
+fn chameleon_c_open(path) =
+    if os_platform() != "windows" then
+        cham_lib_fail("chameleon_c_open is the Windows C ABI door; on Linux use [ffi] libs in lume.toml with extern \"c\" fn")
+    else if not cham_trusted_path(path) then
+        cham_lib_fail("refused: " + path + " is not an absolute path inside System32 or Program Files (folders other users cannot write)")
+    else if fs_path_exists(path) == 0 then
+        cham_lib_fail("not found: " + path)
+    else
+        let hold = cham_hold(path) in
+        if hold == 0 then
+            cham_lib_fail("refused: " + path + " cannot be opened for reading alone (another program is writing it)")
+        else
+            let final = cham_final_path(hold) in
+            let r = (if final == "" or not cham_trusted_path(final) then
+                cham_lib_fail("refused: " + path + " does not resolve inside System32 or Program Files")
+                else if not (cham_sig_file_held(hold, final) or cham_sig_cat_held(hold, final)) then
+                cham_lib_fail("refused: " + path + " has no valid Authenticode signature")
+                else
+                cham_load_held(hold, path)) in
+            let c = cham_unhold(hold) in
+            r
+## 2048: System32 alone (LOAD_LIBRARY_SEARCH_SYSTEM32)
+fn cham_load(path) = let w = ws_wstr(path) in let h = ws_callq("kernel32.dll", "LoadLibraryExW", Cons(buf_addr(w), Cons(0, Cons(2048, Nil)))) in if h == 0 or buf_len(w) == 0 then cham_lib_fail("LoadLibraryExW failed for " + path + " (Win32 error " + str(ws_callq("kernel32.dll", "GetLastError", Nil)) + ")") else {ok: 1, h: h, err: ""}
 ## chameleon_c_open_pinned(path, sha256_hex): the second way in, the contract -- for a library that carries no
 ## Authenticode signature or lives next to the program (an open-source codec shipped with the application). The file is
 ## loaded only when its SHA-256 is exactly the one written in the program. What is hashed is what is loaded: the file is
@@ -2315,6 +2361,21 @@ fn test_isolated_c_when_installed() = if chameleon_runtime("c") == "" then skip_
 fn test_isolated_cpp_when_installed() = if chameleon_runtime("cpp") == "" then skip_test("no cpp on this machine that may be run") else let r = chameleon_run("cpp", "#include <iostream>" + chr(10) + "#include <vector>" + chr(10) + "int main() {{ std::vector<int> v(7, 6); int s = 0; for (int x : v) s += x; std::cout << s; return 0; }}", "", 60000) in r.ok == 1 and r.out == "42"
 fn test_isolated_language_table() = (cham_spec("cobol")).kind == "compile" and (cham_spec("clipper")).ext == ".prg" and (cham_spec("klingon")).ok == 0 and (cham_spec("rust")).kind == "compile" and (cham_spec("c++")).ext == ".cpp" and (cham_spec("go")).ext == ".go" and (chameleon_call("ruby", "m", "f", "[]", 1000)).ok == 0 and count(chameleon_languages()) > 40
 fn test_pinned_door_refusals() = let a = chameleon_c_open_pinned("C:" + chr(92) + "x.dll", "abc") in let b = chameleon_c_open_pinned("x.dll", "0000000000000000000000000000000000000000000000000000000000000000") in let c = chameleon_c_open_pinned("C:" + chr(92) + "no" + chr(92) + "such-lume-probe.dll", "0000000000000000000000000000000000000000000000000000000000000000") in a.ok == 0 and b.ok == 0 and c.ok == 0 and a.h == 0
+fn test_sec_h2_revocation_and_held_verify() =
+    let fi = buf_new(32) in
+    let wd = cham_wd(1, fi) in
+    let rev = buf_get(wd, 28) in
+    let pf = buf_get(wd, 72) + 256 * buf_get(wd, 73) in
+    let flags_ok = rev == 1 and pf == 4096 and buf_len(fi) == 32 in
+    if os_platform() != "windows" then
+        flags_ok
+    else
+        let s32 = cham_root("SystemRoot") + "system32" + chr(92) in
+        let l1 = chameleon_c_open(s32 + "kernel32.dll") in
+        let l2 = chameleon_c_open(s32 + "ucrtbase.dll") in
+        let l3 = chameleon_c_open(s32 + "bcrypt.dll") in
+        let bad = chameleon_c_open(os_getenv("TEMP") + chr(92) + "nope.dll") in
+        flags_ok and l1.ok == 1 and l2.ok == 1 and l3.ok == 1 and bad.ok == 0
 fn test_sec_c4_handle_hash_and_final_path() =
     if os_platform() != "windows" then
         skip_test("only on Windows")
