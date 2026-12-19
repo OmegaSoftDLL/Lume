@@ -15,6 +15,7 @@ seguranca matematica e controle total da maquina.
   lume manual <chapter>           Ler o manual em Ingles (EN)
   lume manual --json [capitulo]   Emitir manual estruturado em JSON
   lume manual --pt --export <f>   Exportar o manual completo em Markdown (.md)
+  lume help                       Os comandos do dia a dia; `lume help --all` mostra todos
   lume help <capitulo>            Atalho direto para qualquer capitulo
 
 ## PARA QUEM PROGRAMA E PARA IAs
@@ -1346,10 +1347,10 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume test --json <src.src>...          Um objeto JSON: ok, diagnostics, tests (file, name, status ok|fail,
                                          ms, message, output), passed, failed, files, jobs, filter, ms
   lume check <src.src> [--json]          Verifica tipos, ownership e efeitos
-  lume check <src.src> --full            A checagem tambem roda o gerador de codigo. Sem ela (e sem --json)
+  lume check <src.src> --full            A checagem tambem procura o que o gerador de codigo recusa. Sem ela (sem --json)
                                          a checagem para depois das checagens do compilador: os mesmos
                                          diagnosticos, menos os poucos que so a geracao de codigo levanta (C0001,
-                                         C0012, I0004), que o `lume build` relata; programa grande checa bem mais rapido.
+                                         I0004, C0011), que o `lume build` relata; programa grande checa bem mais rapido.
                                          `--full` refaz tudo a cada vez, sem a resposta guardada, e um programa
                                          grande tambem e dividido em ate tres processos.
   --json em check, prove, build, run, test e verify: um formato so para todos os comandos, {"ok":bool,
@@ -1853,7 +1854,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
 `lume help --json` imprime a tabela completa em JSON.
 
   lume --version|version    [stable]
-  lume --help|-h|help [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
+  lume --help|-h|help [--json] [--all] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
   lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us|ai|for)    [stable]
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]

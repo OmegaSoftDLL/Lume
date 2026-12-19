@@ -286,10 +286,10 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 174 | Found here: macOS refused `net_udp_send_to` with an IPv4 address on a socket bound to `::` (item 162 on the Mac) | done 2026-12-18: `__rt_udp_to` in the runtime writes it as `::ffff:a.b.c.d` |
 | 175 | Found here, in the round on macOS: `kafka_ok` did not compile any more ([C0012], a shift count of -1) | done 2026-12-18: the count became a literal when a call was replaced by the body of the function, in a branch that never runs. The check looks at the text of the program now (`lsh_chk`); `shift_dead_ok.src` |
 | 176 | A test that could not run says so: today the tests of the databases and queues answer `ok` without a server, and nothing of the module ran (found with --coverage) | done, 2026-12-19: `std/testing`, `lume test --no-skip` |
-| 177 | LumeDesk: say when the whole battery has passed on Windows and Linux; their next version is made with that delivery | open, 2026-12-19: the last whole battery is of 9e023d32, and the machine that runs it has been off since 2026-12-18 |
+| 177 | LumeDesk: say when the whole battery has passed on Windows and Linux; their next version is made with that delivery | open, 2026-12-19: the last whole battery is of 9e023d32, and the machine that runs it has been off since 2026-12-18; 2026-12-19: LumeDesk passed 489 tests with 2026.51.17 and waits only for this |
 | 178 | LumeDesk: `check --full` of their program took 25.9 and 23.9 s with fb8407d4; with 53b1052d it was 20.8 and 16.9 s (not measured side by side) | done, 2026-12-19: no loss found. The three versions on one quiet machine (macOS, `check --full` of lume_driver.src, third round): 53b1052d 9.34 s, fb8407d4 9.12 s, 533fb0c4 9.42 s; httpd.src 2.35, 2.30, 2.44 s. The last is 1 to 4 % longer |
-| 179 | LumeDesk, security: `os_kill_tree` on Windows ended a process that is not a child (its last step was `os_kill`, which reaches any process since 2026.51.12) | done, 2026-12-19: only a child not waited for, or its Job Object; the same rule on Linux and macOS; two tests in process.src |
-| 180 | LumeDesk: know on Linux and macOS that a child has ended without taking its status (`os_child_exited`), so that `os_kill_tree` can come before the wait | done, 2026-12-19: on the three systems; tests in process.src |
+| 179 | LumeDesk, security: `os_kill_tree` on Windows ended a process that is not a child (its last step was `os_kill`, which reaches any process since 2026.51.12) | done, 2026-12-19: only a child not waited for, or its Job Object; the same rule on Linux and macOS; two tests in process.src; confirmed by LumeDesk with 2026.51.17 |
+| 180 | LumeDesk: know on Linux and macOS that a child has ended without taking its status (`os_child_exited`), so that `os_kill_tree` can come before the wait | done, 2026-12-19: on the three systems; tests in process.src; confirmed by LumeDesk on Windows and Linux, in its agent |
 
 ## U. LumeDesk's five points (2026-12-19)
 
@@ -310,7 +310,7 @@ checks a proof covers 85, inlining 86, vectors 37 and 87, collector pauses 88, b
 | 189 | A review of memory safety by somebody from outside | outside: the owner's decision |
 | 190 | `--incremental` on a program of the size of LumeDesk, also on Windows: what it reuses, measured. Goals: whole build under 20 s, 2 s after a change in one file | open |
 | 191 | Code generation in several processes, within a limit of memory | open |
-| 192 | `check --full` generates code only when something needs it (13.7 s of 20.8 s there) | open |
+| 192 | `check --full` generates code only when something needs it (13.7 s of 20.8 s there) | done, 2026-12-19: `cv_*` in lcaas; the phase 5.2 s to 0.35 s for 8401 functions; to be measured at LumeDesk |
 | 193 | `lume run FILE` starts at once (a small program under 0.3 s): only what is used is compiled, or interpreted | open |
 | 194 | `lume run --watch` changes only the function that changed, in the running program | open: the program starts again; `httpd` hands its socket to the next one (83) |
 | 195 | Plain numbers, fields and locals in registers in ordinary code, not only in loops that end by calling themselves. Goal: their H.264 decoder at 1080p under 16.7 ms a picture (24 to 35 now); 1.2 times Rust in the public benchmark | open |
@@ -320,4 +320,4 @@ checks a proof covers 85, inlining 86, vectors 37 and 87, collector pauses 88, b
 | 199 | A crash record opened with function, line and variables, from symbols kept apart from the program | part: the record has the calls with their lines (101), and `build -g` writes the symbols apart on Windows (95); variables open |
 | 200 | Editor answers under 200 ms in a project of 262 files; the VS Code extension as a package to install | open |
 | 201 | A profiler with little interference that can be turned on in a program in use | open: `--profile` is chosen at build time (98) |
-| 202 | `lume help` separates the commands of every day from the experimental ones | open |
+| 202 | `lume help` separates the commands of every day from the experimental ones | done, 2026-12-19: `ld_help_short`; `lume help --all` has every command |

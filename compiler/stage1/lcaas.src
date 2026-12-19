@@ -748,11 +748,62 @@ fn cs_pf_new(wc, kd, nm, r) = if cs_dl_path() == "" or cs_isnil(r.proofs) == 1 a
 ## the passes of lumec_expand + nf_late, one by one, so that `--timings` says which one costs (the compiler cannot
 ## read a clock itself: the frozen seed does not assemble that runtime group). p0 = the parsed program
 fn cs_front_steps(p0, dl) = let t1 = os_monotonic_ns() in let p1 = trf_gate_some(cs_dl_some(dl, p0), tpl_gate(tsx_gate(p0))) in let z1 = cs_tm("  compiler: syntax, text and record-field gates", t1) in let t2 = os_monotonic_ns() in let p2 = cs_ocheck(p1, dl) in let z2 = cs_tm("  compiler: ownership, effects, contracts (ocheck)", t2) in cs_front_rest(p2, dl)
-fn cs_front_rest(p2, dl) = let t3 = os_monotonic_ns() in let p3 = cs_tcheck(p2, dl) in let z3 = cs_tm("  compiler: types (tcheck)", t3) in let t4 = os_monotonic_ns() in let p4 = gerase(own p3) in let z4 = cs_tm("  compiler: generics erased", t4) in let t5 = os_monotonic_ns() in let p5 = cfold(own p4) in let z5 = cs_tm("  compiler: constants folded", t5) in let t6 = os_monotonic_ns() in let p6 = nf_late(p5) in let zk = (if lhas_free_osig(p6) == 1 or lfind_isr_fn(p6) != "" then 0 else lkonly_chk(p6)) in let z6 = cs_tm("  compiler: late name check, kernel-only builtins", t6) in if cs_code() then cs_front_code(p6) else p6
-## `lume check --full` (LUME_CHECK_CODE=1): code is generated for every function too, where the compiler raises the few
-## errors of its own ([C0001]); the text is dropped before the peephole pass and the runtime, which raise none
+fn cs_front_rest(p2, dl) = let t3 = os_monotonic_ns() in let p3 = cs_tcheck(p2, dl) in let z3 = cs_tm("  compiler: types (tcheck)", t3) in let t4 = os_monotonic_ns() in let p4 = gerase(own p3) in let z4 = cs_tm("  compiler: generics erased", t4) in let t5 = os_monotonic_ns() in let p5 = cfold(own p4) in let z5 = cs_tm("  compiler: constants folded", t5) in let t6 = os_monotonic_ns() in let p6 = nf_late(p5) in let zk = (if lhas_free_osig(p6) == 1 or lfind_isr_fn(p6) != "" then 0 else lkonly_chk(p6)) in let zsh = lsh_chk(p6) in let z6 = cs_tm("  compiler: late name check, kernel-only builtins", t6) in if cs_code() then cs_front_code(p6) else p6
+## `lume check --full` (LUME_CHECK_CODE=1): what the code generator refuses by itself. The walks that look for it take the whole program
+## (shift counts, the parameters of C functions); the rest ([C0001], [C0002], [C0011]) can only come from a form of expression the generator
+## does not know, a name without a place, or a function with an attribute. `cv_*` answers 1 for a function where none of these can be: its
+## body has the plain forms only and each name is a parameter or bound on the way. Every other function goes through the generator itself,
+## and so does all of a kernel. What is left out of it is text that nobody would read.
 fn cs_code() = os_getenv("LUME_CHECK_CODE") == "1"
-fn cs_front_code(p6) = let t1 = os_monotonic_ns() in let a = lgen_analysis(p6, "") in let z1 = cs_tm("  compiler: code generated", t1) in p6
+fn cv_in(env, x) = match env
+    Nil        => false
+    Cons(h, t) => if h == x then true else cv_in(t, x)
+fn cv_join(xs, env) = match xs
+    Nil        => env
+    Cons(h, t) => cv_join(t, Cons(h, env))
+fn cv_callee(nm) = if count(nm) < 2 then true else if at(nm, 0) != "_" then true else at(nm, 1) == "_"
+fn cv_es(xs, env) = match xs
+    Nil        => true
+    Cons(h, t) => if cv_e(h, env) then cv_es(t, env) else false
+fn cv_items(xs, env) = match xs
+    Nil        => true
+    Cons(h, t) => if cv_e(h.val, env) then cv_items(t, env) else false
+fn cv_arms(xs, env) = match xs
+    Nil        => true
+    Cons(h, t) => if cv_e(h.body, cv_join(lpatbinds(h.pat), env)) then cv_arms(t, env) else false
+fn cv_e(e, env) = match e
+    Num(n)          => true
+    Str(v)          => true
+    Var(x)          => if cv_in(env, x) then true else isctor(x) or x == "true" or x == "false"
+    Bin(op, l, r)   => if cv_e(l, env) then cv_e(r, env) else false
+    If(c, t, x)     => if cv_e(c, env) then (if cv_e(t, env) then cv_e(x, env) else false) else false
+    LetIn(nm, v, b) => if cv_e(v, env) then cv_e(b, Cons(nm, env)) else false
+    Call(nm, args)  => if cv_callee(nm) then cv_es(args, env) else if nm == "_constlist_" then lconst_elems(args) == 1 else false
+    Rec(items)      => cv_items(items, env)
+    RecT(tn, items) => cv_items(items, env)
+    Field(o, k)     => cv_e(o, env)
+    Match(sc, arms) => if cv_e(sc, env) then cv_arms(arms, env) else false
+    _               => false
+fn cv_fn(st, osm) = match st
+    Fn(nm, ps, body) => if sm_has(osm, nm) == 1 then false else cv_e(body, ps)
+    _                => false
+fn cv_plain_next(t, osm) = match t
+    Nil        => false
+    Cons(h, r) => cv_fn(h, osm)
+fn cv_sig(st) = match st
+    Sig(nm, ps, tys, rt) => true
+    _                    => false
+## the program without the functions that are surely accepted; the types of one (Sig) go with it, they belong to the next function
+fn cv_doubt(prog, osm, acc) = match prog
+    Nil        => cs_rev(acc)
+    Cons(h, t) => if (if cv_sig(h) then cv_plain_next(t, osm) else cv_fn(h, osm)) then cv_doubt(t, osm, acc) else cv_doubt(t, osm, Cons(h, acc))
+fn cs_front_code(p6) =
+    let t1 = os_monotonic_ns() in
+    let some = (if lhas_free_osig(p6) == 1 or lfind_isr_fn(p6) != "" then p6 else cv_doubt(p6, dfe_attr(p6, Nil), Nil)) in
+    let a = lgen_analysis(some, "") in
+    let zl = lffi_lim(a.ffi_osigs) in
+    let z1 = cs_tm("  compiler: code generated for " + str(dfe_nfn(some, 0)) + " of " + str(dfe_nfn(p6, 0)) + " functions (nothing to refuse in the others)", t1) in
+    p6
 ## the same steps cut in two halves that do not need each other (a second and a third process of one check): the
 ## checks of the program as it was written, and its lowered form with the types. The first half reports first, as in
 ## the one sequence; a failure of the shared tables shows in both.

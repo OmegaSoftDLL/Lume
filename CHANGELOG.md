@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume help` shows the commands of every day, with the maturity of those that are not stable; `lume help --all` shows every command, as before.
+- `lume check --full` generates code only for the functions where the generator could refuse something: that phase of a program of 8401 functions went from 5.2 s to 0.35 s, the whole command from 13.3 s to 7.5 s. [I0004] names the function, and `--full` tells it (it only showed in a build).
 - UDP multicast on the three systems, IPv4 and IPv6 (`std/netctl`): `net_udp_group`, `net_udp_join`, `net_udp_leave`, `net_udp_group_out`.
 - `os_child_exited(pid)` (`std/process`): says that a child has ended without taking its status, so that `os_kill_tree` still reaches what it left running, on the three systems.
 - `lasm` reads the program in blocks of 2000 lines and keeps the encoded bytes seven to a word: assembling the compiler (18 MB of text) takes 394 MB where it took

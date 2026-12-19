@@ -6,7 +6,8 @@ What a program that compiled and ran with the version before may have to change.
 
 Since 2026.51.17.
 
-- Nothing known.
+- `lume help` and `lume --help` show a short list; the whole text is `lume help --all` (and `lume help --json` is the same as before).
+- `lume check` refuses a shift by a literal outside of 0..63 ([C0012]); only `lume build` and `lume check --full` did.
 
 ## 2026.51.17
 

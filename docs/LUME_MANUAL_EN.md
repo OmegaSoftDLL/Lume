@@ -15,6 +15,7 @@ hardware/OS targets without a C toolchain, and inspected interactively.
   lume manual all                Read the entire 10-chapter manual
   lume manual --json [chapter]   Emit structured JSON manual for AI/IDE tools
   lume manual --export <file.md> Generate full Markdown manual file on disk
+  lume help                      The commands of every day; `lume help --all` has every command
   lume help <chapter>            Alias for lume manual <chapter>
 
 ## FOR PROGRAMMERS AND AIs
@@ -1366,10 +1367,10 @@ named by LUME_TEST_BROWSERS.
   lume test --json <src.src>...          One JSON object: ok, diagnostics, tests (file, name, status ok|fail,
                                          ms, message, output), passed, failed, files, jobs, filter, ms
   lume check <src.src> [--json]          Typecheck, borrow-check, and effect-check
-  lume check <src.src> --full            The check also runs the code generator. Without it (and without
+  lume check <src.src> --full            The check also looks for what the code generator refuses. Without it (and without
                                          --json) the check stops after the compiler's checks: the same
-                                         diagnostics except the few only code generation raises (C0001, C0012,
-                                         I0004), which `lume build` reports; a large program checks much faster.
+                                         diagnostics except the few only code generation raises (C0001, I0004,
+                                         C0011), which `lume build` reports; a large program checks much faster.
                                          `--full` does everything again each time, without the kept answer, and
                                          a large program is divided among up to three processes here too.
   --json on check, prove, build, run, test and verify: one shape for every command, {"ok":bool,
@@ -1885,7 +1886,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
 `lume help --json` prints the whole table as JSON.
 
   lume --version|version    [stable]
-  lume --help|-h|help [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
+  lume --help|-h|help [--json] [--all] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
   lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us|ai|for)    [stable]
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]
