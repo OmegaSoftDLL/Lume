@@ -2,6 +2,13 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.1
+
+Since 2026.51.
+
+- Nothing is known to break. A buffer of more than 32 KB begins at another place of its page than the one before it: its address was always 80 past a
+  4096 boundary, and no program may count on that. It is a multiple of 16, as before.
+
 ## 2026.51
 
 Since 1.2.0.
