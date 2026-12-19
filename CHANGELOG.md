@@ -142,6 +142,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lume fmt` changed texts of several lines: `a+b/c` in a certificate became `a + b / c`, spaces at the ends and blank lines went, `{{1}}` became `1`. Such a text
   and a comment `#[ .. ]#` stay byte for byte.
 - A `priv fn` called in the hole of a text (`"{f(x)}"`) of a module was [R0200].
+- `lume test --together` ran the files apart when their path went through a link (`/tmp` on macOS).
 - The lines that go on with a top-level `print` of an imported module are left out with it.
 - Windows: closing a descriptor after `dup2(fd, 1)` in a child of `fork` closed the standard output with it.
 - `lume lsp`, `lume debug --dap` and `lume repl` read letters outside of ASCII in a message as they are (each byte was taken for a letter of its own).
