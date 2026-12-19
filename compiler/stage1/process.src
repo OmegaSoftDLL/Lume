@@ -60,6 +60,9 @@ fn test_sprc_exit_code_decodes_wait_status() = sprc_exit_code(0) == 0 and sprc_e
 ## os_kill_tree(pid) kills a child of this process and everything it started in its group / job; 1 when there was one, 0
 ##     when the number is not of a child of this process (nothing is touched then: the system gives numbers again).
 ## os_fd_read_some(fd, max) -> {n, data}: n > 0 bytes, 0 at the end, -2 nothing now, -1 error; never blocks.
+## os_child_exited(pid) -> 1 when the child has ended, 0 while it runs, -1 when the number is not of a child of this process that was not
+##     waited for. It takes nothing: the status is still there for os_wait_child, and os_kill_tree still reaches what the child
+##     left running. To run a program without blocking: look with this, end the tree, then wait.
 ## os_wait_nohang(pid) -> {done, status}; os_wait_child(pid) -> raw wait status (blocks); os_fd_close(fd).
 ## os_run_capture_limit(prog, args, max_bytes, timeout_ms) -> {status, exit_code, out, err, out_truncated,
 ##     err_truncated, timed_out}: at most max_bytes kept per stream (the rest read and dropped, so the child never
@@ -80,17 +83,23 @@ fn prc_newgroup_self() = sys_call(109, 0, 0, 0, 0, 0)
 ## the child itself has ended.
 ## Windows: the layer knows the children not waited for, and holds the Job Object of each child of os_spawn_pipes(.., 1) also
 ## after the wait, so what the child left running can still be ended then. os_kill would not do: it reaches any process.
-fn prc_is_child(pid) =
-    let b = buf_new(128) in
-    let a = buf_addr(b) in
-    let r = (if os_platform() == "macos" then sys_call(33554605, 1, pid, a, 37, 0) else sys_call(247, 1, pid, a, 16777221, 0)) in
-    r == 0
+fn os_child_exited(pid) =
+    if pid <= 0 then
+        0 - 1
+    else if prc_win() then
+        let w = sys_call(61, pid, 0, 16777217, 0, 0) in
+        if w > 0 then 1 else if w == 0 then 0 else 0 - 1
+    else
+        let b = buf_new(128) in
+        let a = buf_addr(b) in
+        let r = (if os_platform() == "macos" then sys_call(33554605, 1, pid, a, 37, 0) else sys_call(247, 1, pid, a, 16777221, 0)) in
+        if r != 0 then 0 - 1 else if prc_u32(b, 0) == 0 then 0 else 1
 fn os_kill_tree(pid) =
     if pid <= 1 or pid == os_getpid() then
         0
     else if prc_win() then
         if sys_call(62, 0 - pid, 9, 0, 0, 0) == 0 then 1 else 0
-    else if prc_is_child(pid) then
+    else if os_child_exited(pid) >= 0 then
         let g = sys_call(62, 0 - pid, 9, 0, 0, 0) in
         let k = sys_call(62, pid, 9, 0, 0, 0) in
         1
@@ -166,22 +175,38 @@ fn prc_t_end(fd, until) =
         let z = (if r.n < 0 then os_sleep_ms(10) else 0) in
         prc_t_end(fd, until)
 fn prc_t_leaves() = if prc_win() then os_spawn_pipes(os_getenv("SystemRoot") + "\\System32\\cmd.exe", ["/c", "start", "/b", "ping", "-n", "60", "127.0.0.1"], 1) else os_spawn_pipes("/bin/sh", ["-c", "sleep 60 &"], 1)
-fn prc_t_ended(pid, until) = if prc_is_ended(pid) then 1 else if prc_now_ms() > until then 0 else let z = os_sleep_ms(10) in prc_t_ended(pid, until)
-## has the child ended (its status is not taken, except on Windows, where the tree is there after the wait too)
-fn prc_is_ended(pid) =
-    if prc_win() then
-        (os_wait_nohang(pid)).done == 1
-    else
-        let b = buf_new(128) in
-        let a = buf_addr(b) in
-        let r = (if os_platform() == "macos" then sys_call(33554605, 1, pid, a, 37, 0) else sys_call(247, 1, pid, a, 16777221, 0)) in
-        r == 0 and prc_u32(b, 0) != 0
+fn prc_t_ended(pid, until) = if os_child_exited(pid) == 1 then 1 else if prc_now_ms() > until then 0 else let z = os_sleep_ms(10) in prc_t_ended(pid, until)
+## os_child_exited takes nothing: the tree of an ended child can be ended, and the status is there after it. On Windows the tree is reached
+## after the wait too
 fn test_kill_tree_ends_what_an_ended_child_left() =
     let s = prc_t_leaves() in
     let e = prc_t_ended(s.pid, prc_now_ms() + 20000) in
+    let again = os_child_exited(s.pid) in
     let held = prc_t_end(s.out_fd, prc_now_ms() + 300) in
     let k = os_kill_tree(s.pid) in
     let n = prc_t_end(s.out_fd, prc_now_ms() + 10000) in
-    let w = (if prc_win() then 0 else os_wait_child(s.pid)) in
+    let w = prc_exit_code(os_wait_child(s.pid)) in
+    let gone = os_child_exited(s.pid) in
     let c = os_fd_close(s.out_fd) + os_fd_close(s.err_fd) in
-    s.ok == 1 and e == 1 and held == 0 and k == 1 and n == 1
+    s.ok == 1 and e == 1 and again == 1 and held == 0 and k == 1 and n == 1 and w == 0 and gone == 0 - 1
+fn test_kill_tree_after_the_wait() =
+    if not prc_win() then
+        true
+    else
+        let s = prc_t_leaves() in
+        let w = os_wait_child(s.pid) in
+        let k = os_kill_tree(s.pid) in
+        let n = prc_t_end(s.out_fd, prc_now_ms() + 10000) in
+        let c = os_fd_close(s.out_fd) + os_fd_close(s.err_fd) in
+        k == 1 and n == 1
+fn test_child_exited() =
+    let c = os_fork() in
+    if c == 0 then
+        let s = os_sleep_ms(60000) in
+        os_exit(0)
+    else
+        let a = os_child_exited(c) in
+        let k = os_kill(c, 9) in
+        let e = prc_t_ended(c, prc_now_ms() + 10000) in
+        let w = os_wait_child(c) in
+        a == 0 and e == 1 and w == 9 and os_child_exited(c) == 0 - 1 and os_child_exited(os_getpid()) == 0 - 1 and os_child_exited(0) == 0 - 1

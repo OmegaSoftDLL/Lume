@@ -457,7 +457,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `use process` -> `os_spawn_pipes(prog, args, new_group)` -> `{ok, pid, out_fd, err_fd}` (stdout and
             stderr as pipes; stdin /dev/null), `os_fd_read_some(fd, max)` -> `{n, data}` (n > 0, 0 end,
             -2 nothing now, -1 error; never blocks), `os_wait_nohang(pid)`, `os_wait_child(pid)`, `os_kill_tree(pid)`,
-            `os_fd_close(fd)`, `os_run_capture_limit(prog, args, max_bytes, timeout_ms)` -> `{status, exit_code, out,}
+            `os_child_exited(pid)` (1 ended, 0 running, -1 not a child to wait for; takes nothing), `os_fd_close(fd)`, `os_run_capture_limit(prog, args, max_bytes, timeout_ms)` -> `{status, exit_code, out,}
             `{err, out_truncated, err_truncated, timed_out}` (at most max_bytes kept per stream, the rest
             drained; the tree killed at the deadline). `os_kill_tree` ends a child of this process and what it started,
             and answers 0, touching nothing, for any other number. On Linux and macOS call it before the status of the

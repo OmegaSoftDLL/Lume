@@ -440,6 +440,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `use process` -> `os_spawn_pipes(prog, args, novo_grupo)` (stdout e stderr em pipes),
                   `os_fd_read_some(fd, max)` (n > 0, 0 fim, -2 nada agora, -1 erro; nunca bloqueia), `os_wait_nohang(pid)`,
                   `os_wait_child(pid)`, `os_kill_tree(pid)`, `os_fd_close(fd)`,
+                  `os_child_exited(pid)` (1 terminou, 0 em execucao, -1 nao e um filho a esperar; nao recolhe nada),
                   `os_run_capture_limit(prog, args, max_bytes, timeout_ms)` (no maximo max_bytes por stream, o resto
                   drenado; arvore morta no prazo; status, exit_code, out, err, out_truncated, err_truncated, timed_out).
                   `os_kill_tree` encerra um filho deste processo e o que ele iniciou; para qualquer outro numero responde 0 e

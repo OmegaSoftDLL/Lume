@@ -2,6 +2,12 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.17
+
+Since 2026.51.16.
+
+- Nothing known.
+
 ## 2026.51.16
 
 Since 2026.51.15.

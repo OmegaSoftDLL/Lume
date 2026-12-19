@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows: `os_kill` of a child that had already ended by itself and was not waited for yet changed its exit status to that of a signal.
+- `lume test --coverage` left an empty file in `build/` when there was nothing to measure.
+
 ### Security
 
 - `os_kill_tree(pid)` ends only a child of this process. On Windows it called `os_kill` at the end, which since 2026.51.12 reaches any process: a child already waited for,
@@ -16,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `os_child_exited(pid)` (`std/process`): says that a child has ended without taking its status, so that `os_kill_tree` still reaches what it left running, on the three systems.
 - `lasm` reads the program in blocks of 2000 lines and keeps the encoded bytes seven to a word: assembling the compiler (18 MB of text) takes 394 MB where it took
   1612, and 3.4 s where it took 6.5; a server of 9 MB 123 MB where it took 630. The files are the same, and 0.4 MB of stack is enough (it took 267).
 - `scripts/bench_vs.src` has four loops of a video encoder: `sad`, `dct`, `quant`, `deblock`.
