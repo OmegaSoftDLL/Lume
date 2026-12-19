@@ -6,6 +6,17 @@ What a program that compiled and ran with the version before may have to change.
 
 Since 2026.51.17.
 
+- `prove` and `certify` gave as proven some contracts and laws over texts, `f64` and values without a type (`a + b == b + a` for two texts). A certificate made by a version from 2026-12-14 on
+  (2026.51 to 2026.51.17) over such values must be made again; some of them are `runtime_checked` now. `lume agent check` gives [A0001] only for a hole without a contract.
+- `print` and a hole `{x}` write lists as `[1, 2]`, tuples as `(1, 2)`, maps as `{a: 1}`, and a value known to be a bool as `true` / `false`. They were `Cons(1, Cons(2, Nil))`, `{_0: 1, _1: 2}`
+  and `1` / `0`. A test that compares such a text changes. `str(b)` of a bool is `1` / `0`, as before. This is silent: to see where a program writes a bool into a
+  text, build it once with `LUME_TELL_BOOLS=on` in the environment: the compiler names every such function and stops. `str(b)` in the place of `b` gives the old text.
+- `{x:.2}` rounds a number to two decimals; it cut the text.
+- `0 < x < 10` means `0 < x and x < 10`; it was an error or a comparison with a bool.
+- A value outside a range type (`type Age = int in 0..=150`) is refused in a `let`, a field, an argument and a result ([T0608]); it was looked at in fewer places.
+- A program whose only top-level code is functions, one of them `main` without parameters, runs `main`.
+- `u8`, `u16`, `u32`, `i8`, `i16`, `i32`, `usize` and `f32` are types; a type of the program with such a name is not possible.
+- `confine` gives the box its own access to the window station on Windows; a Java older than 11 counts as not installed for the chameleon.
 - `lume help` and `lume --help` show a short list; the whole text is `lume help --all` (and `lume help --json` is the same as before).
 - `lume check` refuses a shift by a literal outside of 0..63 ([C0012]); only `lume build` and `lume check --full` did.
 

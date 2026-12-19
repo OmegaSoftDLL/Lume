@@ -95,7 +95,7 @@ print square(7)
   (a copy with a field changed), `[1, 2, 3]` (a list), `Cons(h, t)` / `Nil`.
 - Integers are 64-bit; an overflow stops the program (exit 3). `/` truncates toward zero, `%` has the sign of the
   left operand. `*` `/` `%` bind tighter than `+` `-`. Comparisons and `and` / `or` / `not` give booleans, printed
-  as `1` / `0`.
+  as `true` / `false`.
 - Strings are bytes (UTF-8): `count` counts bytes, `+` joins two strings and nothing converts implicitly
   (`str(x)` makes a string, `toint(s)` reads one).
 
@@ -122,6 +122,112 @@ print 7 % 3
 3
 -3
 1
+```
+
+## 2a. Statements, sequences, errors as values, declared sizes, traits
+
+Since 2026.51.18. These forms work on every system that the native compiler reaches.
+
+| Form | What it is |
+|---|---|
+| `var n = 0`, `n += 1`, `while c`, `loop`, `for x in xs`, `for i in 0..n step 2`, `break`, `continue`, `return` | statements in a block written by indentation; a `for` goes over a range, a list, a text, a map or a set |
+| `outer: for ..` with `break outer`, `break v`, `for .. else` | a loop with a name, a loop that gives a value, and what it gives when no `break` ran |
+| `[f(x) for x in xs if c]`, `{k: v for ..}` | a list or a map made from another |
+| `xs[a..b]`, `xs[a..=b]`, `xs[-1]` | a part of a list or a text; a negative index counts from the end |
+| `x in xs`, `a ** b`, `0 < x < 10` | membership, power, comparisons in a chain (each value is worked out once) |
+| `\|x\| x * 2`, `xs.each \|x\| ..`, a `fn` inside a `fn` | closures and inner functions |
+| `fn f(x, by = 2)`, `f(by: 5, x: 1)`, `fn g(xs: ...int)`, `g(...list)` | defaults, arguments by name, any number of arguments |
+| `Some(n) if n > 5`, `1 \| 2`, `[a, b, ..]`, `{x, y}`, `all @ [a, ..]`, `1..9` | patterns of `match` |
+| `T ! E`, `type E = error ..`, `fail E1`, `f()?`, `f() catch v` | errors as values: `Ok(v)` or `Err(e)` |
+| `T?`, `a?.b`, `a ?? b`, `guard let x = e else ..` | a value that may be missing: `Some(v)` or `None` |
+| `u8` `u16` `u32` `u64` `usize` `i8` `i16` `i32` `i64` `f32` | numbers of a declared size: an `int` (or an `f64` rounded to 32 bits) that is looked at where it arrives: `let`, fields, arguments, results. Any other value is [T0608]. Arithmetic between them is that of `int`; `u64` goes to 2^63 - 1. The elements of a list are looked at in a `let` |
+| `e as T`, `e as? T`, `e as! T` | to a number, `str`, `bool`, a range type or a `distinct` one: stops when it does not fit, gives an option, cuts the bits |
+| `type Age = int in 0..=150`, `x: int where x > 0` | range and condition types |
+| `type Uid = distinct int` | another type over the same word: `Uid(7)`, `u.raw()`; it does not mix with `int` ([T0604]) |
+| `type Hour = mod 24` | numbers that go round: `Hour(23) + Hour(5)` is `Hour(4)` |
+| `[T; n]`, `[v; n]`, `fn dot[n: int](a: [int; n], b: [int; n])` | a list of n elements, a list filled with v, a length with a name |
+| `prop name: T = e`, or `get = e` and `set(v) requires c = self.f = v` | a property of a record: read and written as a field |
+| `@derive(Show, Eq, Ord, Hash, Clone, Default)` | the usual functions, written by the compiler; `Serde` is not there yet |
+| `trait T`, `impl T for X`, `impl X`, `trait B: A`, `const N: T`, `type U`, `Self.U` | methods, with a body of their own when the `impl` gives none; constants and types of a trait; a trait that asks for another |
+| `impl Add for X` (`Sub` `Mul` `Div` `Rem` `Neg` `RAdd` `RSub` `RMul` `RDiv` `Eq` `Ord` `Index` `Show`) | the operators, `x[i]`, and how `print` and `str` write the value |
+| `fn f[T: Ord + Show](a: T)` | a generic function; the bounds are looked at where it is called |
+| `r"a\n"`, `'a'`, `{x:.2}` | raw text, the number of a character, a value written with two decimals |
+| `?` | a hole: the program does not compile, and the message tells the type that is wanted |
+
+`bool` values inside a list or a record are written `1` and `0`. `char` is a name for `int`.
+
+```lume
+type Age = int in 0..=150
+type Uid = distinct int
+type Trouble = error
+    Empty
+    TooBig(int)
+
+@derive(Show, Eq, Ord)
+type Point = {x: int, y: int = 3}
+
+impl Add for Point
+    fn add(self, o: Point) -> Point = Point(self.x + o.x, self.y + o.y)
+
+fn half(n: int) -> int ! Trouble =
+    if n == 0
+        fail Empty
+    if n > 100
+        fail TooBig(n)
+    n / 2
+
+fn quarter(n: int) -> int ! Trouble = half(half(n)?)
+
+fn total(xs: ...int) -> int =
+    var sum = 0
+    for x in xs
+        if x < 0
+            continue
+        sum += x
+    sum
+
+print [x * x for x in 1..=5 if x % 2 == 1]
+print "lume"[1..3]
+print [1, 2, 3][-1]
+print total(1, 2, -5, 3)
+print quarter(40)
+print quarter(500)
+print quarter(0) catch 0
+print Point(1) + Point(x: 2, y: 4)
+print Point(1) < Point(2)
+print Uid(7).raw() + 1
+print 300 as? u8
+print 300 as! u8
+print 3.9 as int
+print "{3.14159:.2}"
+let r = for x in [3, 8, 12]
+    if x > 5
+        break x
+else
+    0
+print r
+print match [1, 2, 3]
+    [] => "empty"
+    [a, ..] if a > 0 => "starts with {a}"
+    _ => "other"
+```
+```output
+[1, 9, 25]
+um
+3
+6
+Ok(10)
+Err(TooBig(500))
+0
+Point(x: 3, y: 7)
+true
+8
+None
+44
+3
+3.14
+8
+starts with 1
 ```
 
 ## 3. Errors at run time
@@ -220,6 +326,7 @@ both checked by the examples gate on every release.
 | `O0030` | heap allocation in `@freestanding` code without `with alloc` | compiler | - |
 | `P0001` | a delimiter still open at the end of the file | compiler | `P0001_unclosed_at_end` |
 | `P0002` | other parse error | compiler | `P0002_parse_error` |
+| `P0004` | `@derive` of a name that cannot be derived | compiler | - |
 | `P0003` | two statements or functions on one line | compiler | `P0003_two_functions` |
 | `P0004` | unknown attribute (a typo in `@no_alloc`, `@secret`...) | compiler | `P0004_unknown_attribute` |
 | `PC0002` | proof cache entry rejected (version, schema or digest) | lproof_cache | - |
@@ -254,6 +361,8 @@ both checked by the examples gate on every release.
 | `T0605` | a let annotated with one type given another | compiler | `T0605_let_annotation` |
 | `T0606` | branches of `if` / `match` of different types | compiler | `T0606_branch_types` |
 | `T0607` | a `requires` / `ensures` / law that is not a bool | compiler | `T0607_clause_not_bool` |
+| `T0608` | a value outside its declared type: `u8`, `i16`, a range type, `[T; n]` | compiler, or the program when it runs | - |
+| `T0609` | `as` to a type there is no conversion to | compiler | - |
 | `T0900` | construct outside the fragment of the chosen target | ltarget | - |
 | `T0901` | source outside the kernel fragment for a bare-metal target | ltarget | - |
 | `T0902` | the lumec front end rejected the source (its diagnostic follows); on `wasm32-web-dom`: the program needs what a page does not have (processes, sockets of the system, hardware) | ltarget, lwasm | - |

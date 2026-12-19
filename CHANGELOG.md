@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The language of docs/03 in the native compiler, with its table in `lume manual ref`, section 2a: blocks of statements (`var`, `while`, `loop`, `for`, labels, `break` with a value, `guard`),
+  comprehensions, slices, negative indexes, `in`, `**`, chained comparisons, `|x| ..`, inner functions, defaults, arguments by name and in any number, full patterns, errors as types (`T ! E`, `?`,
+  `fail`, `catch`), optionals (`T?`, `?.`, `??`), numbers of a declared size, `as`, `[T; n]`, `distinct`, `mod`, properties, `@derive`, traits with constants and types, operators by trait,
+  generic functions with bounds. `tests/language/language_ok.src`.
 - `lume help` shows the commands of every day, with the maturity of those that are not stable; `lume help --all` shows every command, as before.
 - `lume check --full` generates code only for the functions where the generator could refuse something: that phase of a program of 8401 functions went from 5.2 s to 0.35 s, the whole command from 13.3 s to 7.5 s. [I0004] names the function, and `--full` tells it (it only showed in a build).
 - UDP multicast on the three systems, IPv4 and IPv6 (`std/netctl`): `net_udp_group`, `net_udp_join`, `net_udp_leave`, `net_udp_group_out`.
