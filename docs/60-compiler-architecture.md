@@ -41,6 +41,7 @@ lgen_src(dfe_prog(nf_late(cfold(gerase(lumec_check(src))))), src)      lumec_com
 | `nf_late` | `name_flow.src` | a name nobody defines, a constructor taken for a variable |
 | `dfe_prog` | `07_driver` | functions nothing reaches are left out (`LUME_DCE=on`, which the driver sets) |
 | `lgen_src` | `05_codegen` | assembly: a fast body for small integers and a general one for each function that can have both, tight loops in registers, then a peephole pass |
+| `lln_apply` | `05_codegen` | the line of each statement for the stack trace (`LUME_LINES=on`, which the driver sets): marks in the text of a function become labels and rows after `__lume_fntab`; the instructions are the same with and without it |
 
 Each pass takes the program and answers the program, or stops with `ctfail`. A pass has no state outside its arguments.
 

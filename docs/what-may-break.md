@@ -2,6 +2,14 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.13
+
+Since 2026.51.12.
+
+- The line of a stack trace is the one where the statement begins, no longer that of the `fn`. A program that reads these lines by a machine sees other numbers.
+- A contract that does not hold writes the calls after its message, as the other stops do. The message and the exit status are the same.
+- `httpd` with `http3` and `next`: both programs must have `http3`, or neither.
+
 ## 2026.51.12
 
 Since 2026.51.11.

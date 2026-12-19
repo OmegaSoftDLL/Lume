@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A stack trace names the line of the statement that was running in each function, not the line of the function; a contract that does not hold tells the calls too.
 - `lume run --watch FILE [args]`: built again when a source is written and started again; a server of `std/httpd` changes to the new build without a pause.
 - A server of `std/httpd` changes its program while it serves (option `next`): the new program takes the socket (that of HTTP/3 too), the old one ends after its answers.
 - `lume fmt` no longer reads a piece of text twice with the compiler when the piece is already as it should be.

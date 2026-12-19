@@ -2,7 +2,8 @@
 ## and calls rt_trace(rbp, rsp) before exit 3. The code generator leaves in __rt_fntab the address of its table:
 ##   n, end of the user code, then n entries {start address, name, file (0 when unknown), line} in address order.
 ## Every frame is checked before it is read (8-byte aligned, above the previous one, below the stack top saved at
-## start), so a broken chain ends the listing instead of faulting. Inlined functions and tail calls leave no frame:
+## start), so a broken chain ends the listing instead of faulting. After the entries: m, then m {address, line} in address order: from
+## each address on the code is of the statement in that line (0: not known, then the line of the function). Inlined functions and tail calls leave no frame:
 ## right after each name the table holds the names of the functions inlined into that function ("" when none), and
 ## the line of the function that holds them says so, `  at NAME (FILE:LINE) [inlined here: A, B]`. A line that would repeat the one before is
 ## counted instead, and 64 lines is the most. What is written goes where __rt_cr_w (rt_fail.src) sends it.
@@ -30,53 +31,74 @@ fn rtt_lookup(tab, ra) =
         0
     else
         __rt_tr_hide(rtt_find(tab, ra, 0, n))
+## the line of the code before ra (a return address is already the next instruction) in the function of entry e
+fn rtt_lfind(t, a, lo, hi) =
+    if hi - lo <= 1 then
+        lo
+    else
+        let m = lo + (hi - lo) / 2 in
+        if load64(t + m * 16) <= a then
+            rtt_lfind(t, a, m, hi)
+        else
+            rtt_lfind(t, a, lo, m)
+fn rtt_linen(tab, e, ra) =
+    let q = tab + 16 + load64(tab) * 32 in
+    let m = load64(q) in
+    if m <= 0 or load64(q + 8) >= ra then
+        load64(e + 24)
+    else
+        let p = q + 8 + rtt_lfind(q + 8, ra - 1, 0, m) * 16 in
+        let l = load64(p + 8) in
+        if l <= 0 or load64(p) < load64(e) then load64(e + 24) else l
 ## a compiler helper (a name starting with __) is no function of the program
 fn __rt_tr_hide(e) = if load8(load64(e + 8)) == 95 and load8(load64(e + 8) + 1) == 95 then 0 else e
 ## "  at NAME (FILE:LINE)"
-fn rtt_entry(e, b) =
+fn rtt_entry(e, ln, b) =
     let nm = load64(e + 8) in
     let a = rtt_puts(sym_addr("__rtt_at")) in
     let w = rtt_puts(nm) in
     let f = load64(e + 16) in
-    let ln = load64(e + 24) in
     let x = if ln <= 0 then 0 else if f != 0 then let o = rtt_puts(sym_addr("__rtt_open")) in let p = rtt_puts(f) in let c = rtt_ch(58, b) in let d = rtt_num(ln, b) in rtt_ch(41, b) else let o = rtt_puts(sym_addr("__rtt_line")) in let d = rtt_num(ln, b) in rtt_ch(41, b) in
     let nt = nm + rtt_len(nm, 0) + 1 in
     let y = if load8(nt) == 0 then 0 else let o2 = rtt_puts(sym_addr("__rtt_inl")) in let p2 = rtt_puts(nt) in rtt_ch(93, b) in
     rtt_ch(10, b)
 fn rtt_ok(fp, prev, top) = if fp == 0 or bit_and(fp, 7) != 0 or fp <= prev or fp >= top then 0 else 1
 fn __rt_tr_rep(rep, b) = if rep <= 0 then 0 else let a = rtt_puts("  (the line above, ") in let n = rtt_num(rep, b) in rtt_puts(" times more)\n")
-## last: the entry of the line written last; rep: how often it came again since
-fn rtt_walk(fp, tab, shown, top, b, last, rep) =
+## last: the entry of the line written last, ll: its line; rep: how often it came again since
+fn rtt_walk(fp, tab, shown, top, b, last, rep, ll) =
     if rtt_ok(fp, 0, top) == 0 then
         __rt_tr_rep(rep, b)
     else if shown >= 64 then
         rtt_puts("  ..\n")
     else
         let e = rtt_lookup(tab, load64(fp + 8)) in
+        let ln = if e == 0 then 0 else rtt_linen(tab, e, load64(fp + 8)) in
         let nf = load64(fp) in
         let next = if rtt_ok(nf, fp, top) == 0 then 0 else nf in
         if e == 0 then
-            rtt_walk(next, tab, shown, top, b, last, rep)
-        else if e == last then
-            rtt_walk(next, tab, shown, top, b, last, rep + 1)
+            rtt_walk(next, tab, shown, top, b, last, rep, ll)
+        else if e == last and ln == ll then
+            rtt_walk(next, tab, shown, top, b, last, rep + 1, ll)
         else
             let r = __rt_tr_rep(rep, b) in
-            let w = rtt_entry(e, b) in
-            rtt_walk(next, tab, shown + 1, top, b, e, 0)
+            let w = rtt_entry(e, ln, b) in
+            rtt_walk(next, tab, shown + 1, top, b, e, 0, ln)
 ## the innermost function: a builtin that keeps no frame was called from it, so its return address lies between the
-## stack pointer and the first frame; the first word there that points into the program's own code names it
+## stack pointer and the first frame (answered, 0 when there is none); the first word there that points into the program's own code names it
 fn rtt_inner(sp, fp, tab, b, k) =
     if k >= 512 or sp + k * 8 >= fp then
         0
     else
         let e = rtt_lookup(tab, load64(sp + k * 8)) in
         if e != 0 then
-            let w = rtt_entry(e, b) in e
+            let w = rtt_entry(e, rtt_linen(tab, e, load64(sp + k * 8)), b) in load64(sp + k * 8)
         else
             rtt_inner(sp, fp, tab, b, k + 1)
+## the frames after the innermost function, whose return address is ra
+fn __rt_tr_go(fp, tab, top, b, ra) = let e = if ra == 0 then 0 else rtt_lookup(tab, ra) in rtt_walk(fp, tab, 1, top, b, e, 0, if e == 0 then 0 else rtt_linen(tab, e, ra))
 fn rt_trace2(fp, sp, tab, top, b) =
     let i = if sp > 0 and bit_and(sp, 7) == 0 and sp < fp then rtt_inner(sp, fp, tab, b, 0) else 0 in
-    rtt_walk(fp, tab, 1, top, b, i, 0)
+    __rt_tr_go(fp, tab, top, b, i)
 ## fp may be the stack top itself: an error met by the top level of the program (its frame pointer is the stack the
 ## program started with), where only the innermost search has something to find
 ## __rt_dbg_trap: under `lume debug` the debugger stops here first (rt_debug.src); elsewhere a stub answering 0
@@ -100,5 +122,5 @@ fn __rt_trace_uc(uc, so) =
     else
         let e = rtt_lookup(tab, load64(uc + 168)) in
         let b = sym_addr(".Lrt_pbuf") in
-        let i = if e != 0 then let w = rtt_entry(e, b) in e else if so == 1 or bit_and(sp, 7) != 0 or fp <= sp or fp > top then 0 else rtt_inner(sp, fp, tab, b, 0) in
-        if fp < sp then 0 else rtt_walk(fp, tab, 1, top, b, i, 0)
+        let i = if e != 0 then let w = rtt_entry(e, rtt_linen(tab, e, load64(uc + 168) + 1), b) in load64(uc + 168) + 1 else if so == 1 or bit_and(sp, 7) != 0 or fp <= sp or fp > top then 0 else rtt_inner(sp, fp, tab, b, 0) in
+        if fp < sp then 0 else __rt_tr_go(fp, tab, top, b, i)

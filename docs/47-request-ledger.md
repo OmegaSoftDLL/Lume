@@ -166,7 +166,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 |---|---|---|
 | 95 | Debug symbols: DWARF in ELF, CodeView / PDB in PE, with source lines | open |
 | 96 | `lume debug`: breakpoints, steps, readable lists and ADTs; VS Code | open |
-| 97 | Name and line in every runtime stop | part: function and its line; not the line of the operation |
+| 97 | Name and line in every runtime stop | done (2026-12-19): the line where the statement begins (`lln_*` in 05_codegen, `rtt_linen` in rt_trace.src), also for a contract that does not hold; the line of the function where the statement cannot be told for certain, in a tight loop and in an `--incremental` build. `LUME_LINES=off` leaves it out |
 | 98 | Sampling profiler, flame graph, memory profile | done 2026-12-19: `lume run --profile --flame=f.svg --flame-memory=m.svg` (`rt_prof.src`, `flame.src`): the tree of calls is kept exactly, not sampled, the same way on the three systems; SVG or folded stacks, KiB per function in the table. `scripts/flame_selftest.src` |
 | 99 | Race and deadlock detector for actors | open |
 | 100 | `--sanitize` | open |
