@@ -827,9 +827,13 @@ fn cf_win_box(box) =
         let f = ws_call("advapi32.dll", "FreeSid", [sid]) in
         if a == 1 and a2 == 1 and t == 4 then "" else "cannot give the folder to the application container"
 fn cf_win_unbox(box) =
+    let sid = cf_win_sid(box) in
+    let st = (if sid == 0 then "" else cf_sid_text(sid)) in
+    let r = (if st == "" then 0 else cf_wsta_unfor(st, box.io)) in
+    let f = (if sid == 0 then 0 else ws_call("advapi32.dll", "FreeSid", [sid])) in
     let wn = ws_wstr(box.name) in
     let d = ws_call("userenv.dll", "DeleteAppContainerProfile", [buf_addr(wn)]) in
-    buf_len(wn) + d
+    buf_len(wn) + d + r + f
 fn cf_win_sid(box) =
     let wn = ws_wstr(box.name) in
     let ps = buf_new(8) in
@@ -840,26 +844,79 @@ fn cf_win_sid(box) =
         buf_get_u64le(ps, 0)
 ## A program that loads user32.dll (node, java) ends before its first line (0xC0000142) when its container may not open the window station
 ## and the desktop it starts in. The desktop of who sits at the machine is open to every container; those of a service, a scheduled
-## task and a remote shell are not: the container gets there what it has on the other one, less the clipboard, the hooks and
-## the right to make desktops. Once for each process, because the entry is of every container (AC).
-fn cf_wsta_open(h, mask) =
+## task and a remote shell are not: grant access ONLY to this box's AppContainer SID (never wildcard AC), save any prior integrity
+## label before lowering it, and remove both when the box closes. Fail closed if opening the window station or desktop fails.
+fn cf_wsta_read_sddl(h, what) =
     let n = buf_new(8) in
-    let i = cf_put32(buf_new(8), 0, 4) in
+    let i = cf_put32(buf_new(8), 0, what) in
     let r0 = ws_call("user32.dll", "GetUserObjectSecurity", [h, buf_addr(i), 0, 0, buf_addr(n)]) in
     let need = cf_u32(n, 0) in
     if h == 0 or need <= 0 or need > 65536 then
-        0
+        ""
     else
         let sd = buf_new(need) in
         let p = buf_new(8) in
         let r1 = ws_call("user32.dll", "GetUserObjectSecurity", [h, buf_addr(i), buf_addr(sd), need, buf_addr(n)]) in
-        let r2 = (if r1 == 0 then 0 else ws_call("advapi32.dll", "ConvertSecurityDescriptorToStringSecurityDescriptorW", [buf_addr(sd), 1, 4, buf_addr(p), 0])) in
+        let r2 = (if r1 == 0 then 0 else ws_call("advapi32.dll", "ConvertSecurityDescriptorToStringSecurityDescriptorW", [buf_addr(sd), 1, what, buf_addr(p), 0])) in
         if r2 == 0 or buf_len(sd) == 0 then
-            0
+            ""
         else
             let t = ws_wtext_at(buf_get_u64le(p, 0)) in
             let z = cf_k32("LocalFree", [buf_get_u64le(p, 0)]) in
-            if cf_has_text(t, ";;;AC)", 0) then 1 else cf_wsta_set(h, 4, t + "(A;;" + mask + ";;;AC)") * cf_wsta_set(h, 16, "S:(ML;;NW;;;LW)")
+            t
+fn cf_wsta_dacl_for(t, mask, sid_txt) =
+    if t == "" or sid_txt == "" or sid_txt == "AC" then
+        ""
+    else if cf_has_text(t, ";;;AC)", 0) or cf_has_text(t, ";;;" + sid_txt + ")", 0) then
+        t
+    else
+        t + "(A;;" + mask + ";;;" + sid_txt + ")"
+fn cf_find_char(s, ch, i) = if i >= count(s) then 0 - 1 else if ord_at(s, i) == ch then i else cf_find_char(s, ch, i + 1)
+fn cf_sddl_drop_sid(s, sid_txt, i) =
+    if i >= count(s) then
+        ""
+    else if ord_at(s, i) == 40 then
+        let e = cf_find_char(s, 41, i + 1) in
+        if e < 0 then
+            slice(s, i, count(s))
+        else
+            let ace = slice(s, i, e + 1) in
+            let tail = cf_sddl_drop_sid(s, sid_txt, e + 1) in
+            if cf_has_text(ace, ";" + sid_txt + ")", 0) then tail else ace + tail
+    else
+        let next = cf_find_char(s, 40, i) in
+        if next < 0 then slice(s, i, count(s)) else slice(s, i, next) + cf_sddl_drop_sid(s, sid_txt, next)
+fn cf_wsta_open_sid(h, mask, sid_txt, ml_bak) =
+    if h == 0 or sid_txt == "" or sid_txt == "AC" then
+        0
+    else
+        let t = cf_wsta_read_sddl(h, 4) in
+        let nt = cf_wsta_dacl_for(t, mask, sid_txt) in
+        if nt == "" then
+            0
+        else if nt == t then
+            1
+        else
+            let ok_d = cf_wsta_set(h, 4, nt) in
+            if ok_d != 1 then
+                0
+            else
+                let ml = cf_wsta_read_sddl(h, 16) in
+                if cf_has_text(ml, ";;;LW)", 0) then
+                    1
+                else
+                    let saved = (if ml_bak != "" then fs_write_sync(ml_bak, if ml == "" then "__NONE__" else ml) else 0) in
+                    let ok_m = cf_wsta_set(h, 16, "S:(ML;;NW;;;LW)") in
+                    if ok_m == 1 then 1 else (let undo = cf_wsta_set(h, 4, cf_sddl_drop_sid(cf_wsta_read_sddl(h, 4), sid_txt, 0)) in 0)
+fn cf_wsta_close_sid(h, sid_txt, ml_bak) =
+    if h == 0 or sid_txt == "" then
+        0
+    else
+        let t = cf_wsta_read_sddl(h, 4) in
+        let nt = (if t == "" then "" else cf_sddl_drop_sid(t, sid_txt, 0)) in
+        let ok_d = (if nt == "" or nt == t then 1 else cf_wsta_set(h, 4, nt)) in
+        let ok_m = (if ml_bak != "" and fs_path_exists(ml_bak) == 1 then (let prev = fs_read_file(ml_bak) in let rm = fs_remove(ml_bak) in cf_wsta_set(h, 16, if prev == "__NONE__" or prev == "" then "S:" else prev)) else 1) in
+        ok_d * ok_m
 fn cf_has_text(s, w, i) = if i + count(w) > count(s) then false else if slice(s, i, i + count(w)) == w then true else cf_has_text(s, w, i + 1)
 fn cf_wsta_set(h, what, sddl) =
     let p = buf_new(8) in
@@ -872,18 +929,31 @@ fn cf_wsta_set(h, what, sddl) =
         let s = ws_call("user32.dll", "SetUserObjectSecurity", [h, buf_addr(i), buf_get_u64le(p, 0)]) in
         let z = cf_k32("LocalFree", [buf_get_u64le(p, 0)]) in
         if s != 0 and buf_len(i) == 8 then 1 else 0
-fn cf_wsta() =
-    let w = cf_wsta_open(ws_callq("user32.dll", "GetProcessWindowStation", Nil), "0x20127") in
-    w * cf_wsta_open(ws_callq("user32.dll", "GetThreadDesktop", [cf_k32("GetCurrentThreadId", Nil)]), "0x200c7")
+fn cf_wsta_for(sid_txt, io_dir) =
+    let ws = ws_callq("user32.dll", "GetProcessWindowStation", Nil) in
+    let dk = ws_callq("user32.dll", "GetThreadDesktop", [cf_k32("GetCurrentThreadId", Nil)]) in
+    let w = cf_wsta_open_sid(ws, "0x20127", sid_txt, if io_dir == "" then "" else io_dir + "wsta_ml.bak") in
+    if w != 1 then
+        0
+    else
+        let d = cf_wsta_open_sid(dk, "0x200c7", sid_txt, if io_dir == "" then "" else io_dir + "desk_ml.bak") in
+        if d == 1 then 1 else (let z = cf_wsta_close_sid(ws, sid_txt, if io_dir == "" then "" else io_dir + "wsta_ml.bak") in 0)
+fn cf_wsta_unfor(sid_txt, io_dir) =
+    let ws = ws_callq("user32.dll", "GetProcessWindowStation", Nil) in
+    let dk = ws_callq("user32.dll", "GetThreadDesktop", [cf_k32("GetCurrentThreadId", Nil)]) in
+    let d = cf_wsta_close_sid(dk, sid_txt, if io_dir == "" then "" else io_dir + "desk_ml.bak") in
+    let w = cf_wsta_close_sid(ws, sid_txt, if io_dir == "" then "" else io_dir + "wsta_ml.bak") in
+    d * w
 ## the program in its container and its job, running, with the three handles of hs: {ok, err, proc, job}
 fn cf_spawn_win(box, prog, args, lim, hs) =
     let sid = cf_win_sid(box) in
+    let sid_txt = (if sid == 0 then "" else cf_sid_text(sid)) in
     let c1 = cf_sid("S-1-15-3-1") in
     let c2 = cf_sid("S-1-15-3-3") in
     let caps = buf_set_u64le(buf_set_u64le(buf_set_u64le(buf_set_u64le(buf_new(32), 0, c1), 8, 4), 16, c2), 24, 4) in
     let job = cf_job(lim) in
-    let ws = cf_wsta() in
-    let ready = (if sid == 0 then "name the application container" else if c1 == 0 or c2 == 0 then "name the capabilities" else if job == 0 then "make the job" else "") in
+    let ws = (if sid_txt == "" then 0 else cf_wsta_for(sid_txt, box.io)) in
+    let ready = (if sid == 0 or sid_txt == "" then "name the application container" else if c1 == 0 or c2 == 0 then "name the capabilities" else if job == 0 then "make the job" else if ws != 1 then "open the window station" else "") in
     let p = (if ready == "" then cf_start(prog, args, cf_env(box.dir, lim), box.dir, sid, caps, (if lim.network == 1 then 2 else 0), hs) else {ok: 0, err: 0, proc: 0, thread: 0, keep: 0}) in
     let a = (if p.ok == 0 then 0 else cf_k32("AssignProcessToJobObject", [job, p.proc])) in
     let e = (if ready != "" then ready else if p.ok == 0 then "start " + prog + " in the container (error " + str(p.err) + ")" + (if p.err == 5 then "; " + cf_win_hint(prog) else "") else if a == 0 then "put the process in the job (" + str(ws_gle()) + ")" else "") in
@@ -1039,6 +1109,29 @@ fn test_confine_refusals() =
     (confine_run("sh", Nil, "", l)).ok == 0 and (confine_run(sh, Nil, "", confine_limits(0))).ok == 0 and (confine_run(sh, Nil, "", {l with env: ["A=B"]})).ok == 0 and (confine_run(sh, Nil, "", {l with read: ["relative"]})).ok == 0 and (confine_run(sh, Nil, "", {l with network: 2})).ok == 0 and (confine_run(sh + "/../x", Nil, "", l)).ok == 0
 fn test_confine_never_grants_a_home() = cf_win() or cf_prog_dir("/root/tool") == "/root/tool" and cf_prog_dir("/home/ana/tool") == "/home/ana/tool" and cf_prog_dir("/home/ana/bin/tool") == "/home/ana/bin" and cf_prog_dir("/opt/x/bin/tool") == "/opt/x" and cf_prog_dir("/Users/ana/rt/bin/tool") == "/Users/ana/rt"
 fn test_confine_quotes_a_command_line() = cf_quote("a b") == "\"a b\"" and cf_quote("plain") == "plain" and cf_quote("") == "\"\"" and cf_quote("a\"b") == "\"a\\\"b\"" and cf_quote("a b\\") == "\"a b\\\\\""
+fn test_confine_wsta_scopes_to_box_sid() =
+    let bad_ac = cf_wsta_dacl_for("D:(A;;0xf01ff;;;SY)", "0x200c7", "AC") == "" in
+    let bad_empty = cf_wsta_dacl_for("D:(A;;0xf01ff;;;SY)", "0x200c7", "") == "" in
+    let sid = "S-1-15-2-111-222-333-444-555-666-777" in
+    let scoped = cf_wsta_dacl_for("D:(A;;0xf01ff;;;SY)", "0x200c7", sid) in
+    let ok_pure = bad_ac and bad_empty and cf_has_text(scoped, ";;;" + sid + ")", 0) and not cf_has_text(scoped, ";;;AC)", 0) and cf_sddl_drop_sid(scoped, sid, 0) == "D:(A;;0xf01ff;;;SY)" in
+    if not cf_win() then
+        ok_pure
+    else
+        let nm = ws_wstr("lume_c5_test_" + str(os_getpid()) + "_" + str(os_monotonic_ns())) in
+        let h = ws_callq("user32.dll", "CreateDesktopW", [buf_addr(nm), 0, 0, 0, 983551, 0]) in
+        if h == 0 or buf_len(nm) == 0 then
+            false
+        else
+            let s0 = cf_wsta_set(h, 4, "D:(A;;0xf01ff;;;SY)(A;;0xf01ff;;;BA)") in
+            let bak = cf_tmp() + cf_sep() + "lume_c5_ml_" + str(os_getpid()) in
+            let r_bad = cf_wsta_open_sid(h, "0x200c7", "", bak) == 0 and cf_wsta_open_sid(h, "0x200c7", "AC", bak) == 0 and cf_wsta_open_sid(0, "0x200c7", sid, bak) == 0 in
+            let r_open = cf_wsta_open_sid(h, "0x200c7", sid, bak) in
+            let after = cf_wsta_read_sddl(h, 4) in
+            let r_close = cf_wsta_close_sid(h, sid, bak) in
+            let restored = cf_wsta_read_sddl(h, 4) in
+            let c = ws_call("user32.dll", "CloseDesktop", [h]) in
+            ok_pure and s0 == 1 and r_bad and r_open == 1 and cf_has_text(after, ";;;" + sid + ")", 0) and not cf_has_text(after, ";;;AC)", 0) and r_close == 1 and not cf_has_text(restored, ";;;" + sid + ")", 0)
 ## the network: refused, and open when it is granted (a listener of this machine is enough to tell them apart on Linux and macOS)
 fn cf_t_py() = if fs_path_exists("/usr/bin/python3") == 1 then "/usr/bin/python3" else ""
 fn cf_t_net(lim) = confine_run(cf_t_py(), ["-c", "import socket\nfor f in (socket.AF_INET, socket.AF_UNIX):\n  try:\n    s = socket.socket(f, socket.SOCK_STREAM)\n    s.bind(('127.0.0.1', 0) if f == socket.AF_INET else './s')\n    print('OPEN', int(f == socket.AF_INET))\n  except OSError as e: print('REFUSED', int(f == socket.AF_INET), e.errno)"], "", lim)
