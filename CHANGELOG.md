@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume test --together <file.src>...`: the tests of all the files in one program, so that a module they share is compiled once.
+- `for i in 0..n with acc = 0 do acc + i`, `for x in xs with ..`, `with (a, b) = (0, 1)`, and `for i in 0..n do ..` for what it does: a loop that becomes a
+  function calling itself at its end, with no list and no closure. `for` stays a legal name.
+- `@capability` of an imported module is the module's own: it may `comptime embed`, the program that imports it is not held to it any more, and
+  no other module may embed with it ([E0200] names the module). The line in the program itself counts for the whole program, as before.
 - `lume fuzz <file.src>`: calls each `fn fuzz_name(data)` with inputs it makes, led by the places of the program they reach; an input that fails
   is shortened, kept and run again with `--replay`. `tests/fuzz/readers_fuzz.src` does it to the readers of the library.
 - `std/testing`: `skip_test(why)`, `skip_without(variable)`: a test that cannot run here is told as `skip` with its reason and counted apart; `lume test

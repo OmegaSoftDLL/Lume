@@ -44,13 +44,13 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 17 | Capitalized local or parameter | done: P0002, R0206 |
 | 18 | Builtin names as function names | done |
 | 19 | Clash with a runtime routine | done: R0201 at build; `check` does not link and is silent |
-| 20 | `@capability` with comptime `embed` scoped by reach | open |
+| 20 | `@capability` with comptime `embed` scoped by reach | done (2026-12-19): the line of an imported module is its own (lmod `cap_*`); devloop_selftest `dv_caps` |
 | 21 | Line at column 0 inside a function accepted in silence | open: needs the exact repro |
 | 22 | `buf_addr(f(...))` in an argument list | done: R0207 |
 | 23 | `priv` renaming inside comments | done |
 | 24 | Column of an error after a qualified call | done |
 | 25 | `lume run --profile` | done |
-| 26 | `for i in 0..n` sugar | open |
+| 26 | `for i in 0..n` sugar | done (2026-12-19): parsefor, `frl_*` (04_parser_decls); tests/runtime/for_loop_ok.src |
 | 27 | Logical shift right | done: `std/bits` |
 | 28 | Named arguments, early return, errors that name the fix, every exit with its cause, `check --changed` | part: the last two done |
 
@@ -131,7 +131,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 |---|---|---|
 | 70 | `lume test --timings`: compiling apart from running | done: "tests run (the program itself)" |
 | 71 | Reuse of unchanged imported modules between the files of one run, in test and verify | done: 21 real modules on the Acer 408 s -> 141 s, 21 passed with both (`scripts/testonce_selftest.src`); each file still compiles its imports: 72 |
-| 72 | Tests of several files in one executable | open |
+| 72 | Tests of several files in one executable | done (2026-12-19): `lume test --together` (`ltg_*`); devloop_selftest `dv_together` |
 | 73 | Per-function cache in prove and certify | part: in verify, prove uses the answer of check; certify generates no code any more, but proves the whole program |
 | 74 | Memory per file in verify, so that `--jobs` helps; which phase uses most | open |
 | 75 | verify proportional to the change | open |

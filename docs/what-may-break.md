@@ -2,6 +2,16 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.8
+
+Since 2026.51.7.
+
+- `@capability` in an imported module no longer limits the program, and no longer lets another module `comptime embed`: the module that embeds (or the
+  program) has to have the line. A program that counted on the line of a module to limit itself has to write it in its own file.
+- `for NAME in ..` begins a loop. `for` is no reserved word: a variable or a function may still have that name.
+- `lume check` says the same message at the same place once.
+- `lume test --together` is new; without it nothing changes.
+
 ## 2026.51.7
 
 Since 2026.51.6.

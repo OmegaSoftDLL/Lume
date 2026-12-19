@@ -101,6 +101,39 @@ fn entrylines(lines) = match lines
     Nil        => Nil
     Cons(h, t) => let raw = rtrim(h) in let tr = ltrim(raw) in if startswith(tr, "use ") then Cons("", entrylines(t)) else Cons(raw, entrylines(t))
 
+## --- `@capability` of an imported module: it is the module's own, never a grant to the program. What is left of it is the right to embed files
+## while compiling, and that only in the module that asks (or in all of them when the program itself grants fs or io) ---
+fn cap_line(h) = count(h) > 11 and slice(h, 0, 11) == "@capability" and cap_shut(h, "{{", "}}") and cap_shut(h, "(", ")")
+fn cap_shut(h, a, b) = contains_sub(h, a, 0, count(h)) == contains_sub(h, b, 0, count(h))
+fn cap_word(h, w, i) = if i + count(w) > count(h) then false else if slice(h, i, i + count(w)) == w and prev_boundary(h, i) == 1 and id_end(h, i, count(h)) == i + count(w) then true else cap_word(h, w, i + 1)
+fn cap_embeds(h) = cap_word(h, "fs", 11) or cap_word(h, "io", 11) or cap_word(h, "embed", 11)
+fn cap_grants(lines) = match lines
+    Nil        => false
+    Cons(h, t) => if cap_line(h) and cap_embeds(h) then true else cap_grants(t)
+fn cap_own(lines) = if cap_any(lines) then cap_own1(lines) else lines
+fn cap_any(lines) = match lines
+    Nil        => false
+    Cons(h, t) => if cap_line(h) then true else cap_any(t)
+fn cap_own1(lines) = match lines
+    Nil        => Nil
+    Cons(h, t) => Cons(if not cap_line(h) then h else if cap_embeds(h) then "@capability embed" else "", cap_own1(t))
+## a `comptime embed(` in the code of a line
+fn cap_uses(s, n, i) = if i >= n then false else let c = at(s, i) in if c == "#" then false else if c == "\"" then cap_uses(s, n, strend(s, i + 1, n)) else if c == "e" and matchcallat(s, n, i, "embed") and cap_comptime(s, i - 1) then true else cap_uses(s, n, i + 1)
+fn cap_comptime(s, i) = if i < 7 then false else if at(s, i) == " " or at(s, i) == "(" then cap_comptime(s, i - 1) else slice(s, i - 7, i + 1) == "comptime"
+fn cap_needs(lines) = match lines
+    Nil        => false
+    Cons(h, t) => if cap_uses(h, count(h), 0) then true else cap_needs(t)
+fn cap_some(recs) = match recs
+    Nil        => false
+    Cons(r, t) => if cap_grants(r.lines) then true else cap_some(t)
+fn cap_entry(recs, entry) = match recs
+    Nil        => false
+    Cons(r, t) => if r.name == entry then cap_grants(r.lines) else cap_entry(t, entry)
+## one module may not embed with the grant of another; with no grant at all the compiler says it, with the place
+fn cap_check(recs, entry) = if not cap_some(recs) then 0 else if cap_entry(recs, entry) then 0 else cap_check1(recs)
+fn cap_check1(recs) = match recs
+    Nil        => 0
+    Cons(r, t) => if not cap_grants(r.lines) and cap_needs(r.lines) then ctfail("lume: capability error [E0200]: comptime embed requires '@capability fs' grant in module '" + r.name + "' itself (the grant of another module does not reach it)\n") else cap_check1(t)
 ## --- capability scanner: detect I/O calls (`read`, `readall`, `emit`, `flush`, `fs_*`, `os_*`, `net_*`) in module text ---
 fn isidch(c) = isalnum(c)
 fn prev_boundary(s, i) = if i <= 0 then 1 else idc_any(ord_at(s, i - 1)) == false
@@ -413,7 +446,7 @@ fn ns_shared(recs) = ns_groups(ns_sort(ns_keys(recs, Nil)), Nil)
 fn ns_apply(recs, entry) = ns_recs(recs, recs, ns_shared(recs), entry)
 fn ns_texts(recs, entry) = match recs
     Nil        => Nil
-    Cons(r, t) => Cons(if r.name == entry then "## --- entry " + r.name + " ---\n" + joinsep(entrylines(r.lines), "\n") else "## --- module " + r.name + " ---\n" + joinsep(liblines(r.lines), "\n"), ns_texts(t, entry))
+    Cons(r, t) => Cons(if r.name == entry then "## --- entry " + r.name + " ---\n" + joinsep(entrylines(r.lines), "\n") else "## --- module " + r.name + " ---\n" + joinsep(liblines(cap_own(r.lines)), "\n"), ns_texts(t, entry))
 ## "@namespaces" mode (the incremental build asks): "needed" when the namespace pass changes some module, else "none"
 fn ns_changed(a, b) = match a
     Nil        => 0
@@ -596,7 +629,7 @@ fn dp_warn(ds, ms) = match ms
     Nil        => 0
     Cons(m, t) => let w = dp_warn1(ds, m) in dp_warn(ds, t)
 
-fn bundle(lines) = let ta = os_monotonic_ns() in let st0 = parseblocks(lines, "io", Nil, {name: "main", uses: Nil, lines: Nil}) in let za = lm_ph("request read", ta) in let tb = os_monotonic_ns() in let st = {mods: pv_mods(st0.mods), entry: {name: st0.entry.name, uses: st0.entry.uses, lines: pv_drop(st0.entry.lines)}, grant: st0.grant} in let zb = lm_ph("private names renamed", tb) in let tc = os_monotonic_ns() in let r = resolve_list(st.entry.uses, st.mods, st.grant, Cons(st.entry.name, Nil), Nil, Nil) in let zc = lm_ph("imports resolved", tc) in let td = os_monotonic_ns() in let chk_e = checkcap(st.entry.name, st.entry.lines, st.grant) in let recs = app(r.chunks, Cons(nsrec(st.entry), Nil)) in let gs = ns_shared(recs) in let dw = dup_warn(dup_drop(gs, pv_names(st0.entry.lines)), recs) in let dpw = dp_warn(dp_all(Cons(st.entry, st0.mods), Nil), Cons(st.entry, st0.mods)) in let zs = sel_check(recs, recs) in let zd = lm_ph("repeated and deprecated names looked for", td) in let te = os_monotonic_ns() in let ap = ns_recs(recs, recs, gs, st.entry.name) in let ze = lm_ph("shared names and aliases rewritten", te) in let tf = os_monotonic_ns() in let out = ns_qdefs(joinsep(ns_texts(ap, st.entry.name), "\n\n")) in let zf = lm_ph("bundle written", tf) in out
+fn bundle(lines) = let ta = os_monotonic_ns() in let st0 = parseblocks(lines, "io", Nil, {name: "main", uses: Nil, lines: Nil}) in let za = lm_ph("request read", ta) in let tb = os_monotonic_ns() in let st = {mods: pv_mods(st0.mods), entry: {name: st0.entry.name, uses: st0.entry.uses, lines: pv_drop(st0.entry.lines)}, grant: st0.grant} in let zb = lm_ph("private names renamed", tb) in let tc = os_monotonic_ns() in let r = resolve_list(st.entry.uses, st.mods, st.grant, Cons(st.entry.name, Nil), Nil, Nil) in let zc = lm_ph("imports resolved", tc) in let td = os_monotonic_ns() in let chk_e = checkcap(st.entry.name, st.entry.lines, st.grant) in let recs = app(r.chunks, Cons(nsrec(st.entry), Nil)) in let zcap = cap_check(recs, st.entry.name) in let gs = ns_shared(recs) in let dw = dup_warn(dup_drop(gs, pv_names(st0.entry.lines)), recs) in let dpw = dp_warn(dp_all(Cons(st.entry, st0.mods), Nil), Cons(st.entry, st0.mods)) in let zs = sel_check(recs, recs) in let zd = lm_ph("repeated and deprecated names looked for", td) in let te = os_monotonic_ns() in let ap = ns_recs(recs, recs, gs, st.entry.name) in let ze = lm_ph("shared names and aliases rewritten", te) in let tf = os_monotonic_ns() in let out = ns_qdefs(joinsep(ns_texts(ap, st.entry.name), "\n\n")) in let zf = lm_ph("bundle written", tf) in out
 fn ns_needed(lines) = let st = parseblocks(lines, "io", Nil, {name: "main", uses: Nil, lines: Nil}) in let r = resolve_list(st.entry.uses, st.mods, "io", Cons(st.entry.name, Nil), Nil, Nil) in let recs = app(r.chunks, Cons(nsrec(st.entry), Nil)) in if ns_changed(recs, ns_apply(recs, st.entry.name)) == 1 then "needed" else "none"
 ## "@ns-rewrite" mode (incremental build): apply the namespace rewrite and EMIT each module's rewritten text, so the
 ## incremental path hashes/compiles the already-rewritten modules (duplicate priv names become distinct) instead of
