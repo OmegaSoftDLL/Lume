@@ -91,11 +91,17 @@ fn cf_tmp() =
         cf_long(cf_trim(if t != "" then t else os_getenv("TMP")))
     else
         let t = cf_trim(os_getenv("TMPDIR")) in
-        cf_real(if t != "" then t else "/tmp")
-## the macOS sandbox compares real paths: /var and /tmp are links into /private
-fn cf_real(p) =
-    if os_platform() == "macos" and (cf_starts(p, "/var/") or p == "/tmp" or cf_starts(p, "/tmp/")) then
+        let safe = (if t != "" and not cf_path_bad(t) then t else "/tmp") in
+        cf_real(safe)
+## the macOS sandbox compares real paths: /var, /tmp and /etc are links into /private
+fn cf_real_mac(p) =
+    if cf_starts(p, "/var/") or p == "/tmp" or cf_starts(p, "/tmp/") or p == "/etc" or cf_starts(p, "/etc/") then
         "/private" + p
+    else
+        p
+fn cf_real(p) =
+    if os_platform() == "macos" then
+        cf_real_mac(p)
     else
         p
 ## what a granted name really names, when it is a link (fcntl F_GETPATH = 50); Linux follows the link by itself. The
@@ -429,26 +435,42 @@ fn cf_child_linux(box0, prog, args, env, dirs, lim, wfd) =
     let x = cf_exec(prog, args, env) in
     cf_die("start " + prog, x)
 
-## macOS: the profile. The last rule that matches wins. Names may be looked at (a runtime resolves its own path),
-## contents may not: the homes, the temporary folders and the other disks are closed, then what is granted is opened.
-fn cf_sb(p) = "(subpath " + chr(34) + p + chr(34) + ")"
+## macOS: the profile. The last rule that matches wins. Read access is default-deny with an explicit allowlist
+## of system runtime directories and the box's granted paths; sensitive /private/etc entries stay denied.
+fn cf_mac_safe(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let c = ord_at(s, i) in
+        let ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 46 or c == 45 or c == 95 in
+        cf_mac_safe(s, i + 1, acc + (if ok then at(s, i) else "_"))
+fn cf_sb_esc(p) = if cf_has_ctrl(p, 0) or cf_has(p, 34, 0) or cf_has(p, 92, 0) then "" else p
+fn cf_sb(p) = let s = cf_sb_esc(p) in if s == "" then "" else "(subpath " + chr(34) + s + chr(34) + ")"
 fn cf_sb_all(ps) = match ps
     Nil        => ""
-    Cons(h, t) => " " + cf_sb(cf_real(h)) + cf_sb_all(t)
+    Cons(h, t) => let x = cf_sb(cf_real(h)) in (if x == "" then "" else " " + x) + cf_sb_all(t)
 fn cf_profile(box, dirs, lim) =
     "(version 1)(allow default)(deny mach-lookup)(allow mach-lookup (global-name " + chr(34) + "com.apple.system.opendirectoryd.libinfo" + chr(34) + ") (global-name " + chr(34) + "com.apple.system.notification_center" + chr(34) + ") (global-name " + chr(34) + "com.apple.system.logger" + chr(34) + ") (global-name " + chr(34) + "com.apple.logd" + chr(34) + ") (global-name " + chr(34) + cf_mac_name(box) + chr(34) + ")" + (if lim.network == 1 then " (global-name " + chr(34) + "com.apple.trustd.agent" + chr(34) + ") (global-name " + chr(34) + "com.apple.trustd" + chr(34) + ") (global-name " + chr(34) + "com.apple.dnssd.service" + chr(34) + ")" else "") + ")" +
+    "(deny ipc-posix-shm*)(deny ipc-sysv*)(deny system-fsctl)(deny system-kext*)" +
     "(deny process-info* (target others))(deny signal (target others))(allow signal (target same-sandbox))(allow process-info* (target same-sandbox))(deny appleevent-send)(deny job-creation)(deny syscall-unix (syscall-number SYS_setsid SYS_setpgid))" +
     (if lim.network == 1 then "(deny network* (local unix-socket) (remote unix-socket))(allow network-outbound (literal " + chr(34) + "/private/var/run/mDNSResponder" + chr(34) + "))" else "(deny network*)") +
     "(deny file-write*)(allow file-write* (literal " + chr(34) + "/dev/null" + chr(34) + ") (literal " + chr(34) + "/dev/zero" + chr(34) + ") (literal " + chr(34) + "/dev/dtracehelper" + chr(34) + ")" + cf_sb_all(Cons(box.dir, lim.write)) + ")" +
-    "(deny file-read-data file-read-xattr" + cf_sb_all(["/Users", "/Volumes", "/private/tmp", "/private/var/tmp", "/private/var/folders", "/private/var/root", "/private/var/db", "/private/etc/ssh", "/Library/Keychains", "/private/var/log"]) + ")" +
-    "(allow file-read-data file-read-xattr" + cf_sb_all(["/private/var/db/dyld", "/private/var/db/timezone", "/private/var/db/mds/system"]) + cf_sb_all(Cons(box.dir, Cons(box.give, cf_app(dirs, cf_app(lim.read, lim.write))))) + ")"
+    "(deny file-read-data file-read-xattr)" +
+    "(allow file-read-data file-read-xattr" + cf_sb_all(["/usr", "/bin", "/sbin", "/System", "/Library/Frameworks", "/Library/Developer", "/Library/Java", "/Library/Apple", "/opt/homebrew", "/usr/local", "/dev", "/private/etc", "/private/var/db/dyld", "/private/var/db/timezone", "/private/var/db/mds/system"]) + ")" +
+    "(deny file-read-data file-read-xattr" + cf_sb_all(["/private/etc/ssh", "/private/etc/sudoers", "/private/etc/sudoers.d", "/private/etc/krb5.keytab", "/private/etc/master.passwd", "/private/etc/ssl/private"]) + ")" +
+    "(allow file-read-data file-read-xattr" + cf_sb_all(Cons(box.dir, Cons(box.give, cf_app(dirs, cf_app(lim.read, lim.write))))) + ")"
+fn cf_nofile_max() =
+    let b = buf_new(16) in
+    let r = sys_call(97, 7, buf_addr(b), 0, 0, 0) in
+    let soft = if r == 0 then buf_get_u64le(b, 0) else 1024 in
+    if soft < 1024 then 1024 else if soft > 65536 then 65536 else soft
 fn cf_child_mac(box0, prog, args, env, dirs, lim, wfd) =
     let box = cf_box_high(box0) in
     let g = sys_call(109, 0, 0, 0, 0, 0) in
     let d1 = if wfd == 3 then 3 else cf_must("keep the report descriptor", sys_call(33, wfd, 3, 0, 0, 0)) in
     let d2 = sys_call(72, 3, 2, 1, 0, 0) in
     let s = cf_stdio(box) in
-    let c = cf_close_from(4, 1024) in
+    let c = cf_close_from(4, cf_nofile_max()) in
     let w = cf_must("enter the folder", if fs_chdir(box.dir) == 1 then 0 else 0 - 2) in
     let l1 = cf_must("forbid core dumps", cf_rlimit(4, 0, 0)) in
     let l4 = cf_must("limit the processor time", cf_rlimit(0, cf_cpu_s(lim), cf_cpu_s(lim) + 1)) in
@@ -486,7 +508,7 @@ fn cf_sb_ask(pid, name) =
         0 - 1
     else
         buf_get_u64le(res, 0)
-fn cf_mac_name(box) = "lume.confine" + slice(box.root, count(cf_parent(box.root)) + 1, count(box.root))
+fn cf_mac_name(box) = "lume.confine." + cf_mac_safe(slice(box.root, count(cf_parent(box.root)) + 1, count(box.root)), 0, "")
 fn cf_mac_marked(ps, name) = match ps
     Nil        => Nil
     Cons(h, t) => if h.pid > 1 and h.pid != os_getpid() and cf_sb_ask(h.pid, name) == 0 and cf_sb_ask(h.pid, "lume.confine.nobody") > 0 then
@@ -536,7 +558,7 @@ fn cf_prog_dir(prog) =
 fn cf_dirs(names) = match names
     Nil        => Nil
     Cons(h, t) => let v = cf_linked(cf_trim(os_getenv(h))) in
-        if not cf_home(v) and at(v, 0) == "/" and fs_path_exists(v) == 1 then
+        if not cf_home(v) and not cf_path_bad(v) and at(v, 0) == "/" and fs_path_exists(v) == 1 then
             Cons(v, cf_dirs(t))
         else
             cf_dirs(t)
@@ -612,8 +634,9 @@ fn confine_supported() =
         (if ws_fn("userenv.dll", "CreateAppContainerProfile") > 0 then "" else "this Windows has no application containers")
     else
         "no confinement on " + p
+fn cf_has_ctrl(s, i) = if i >= count(s) then false else let c = ord_at(s, i) in if c < 32 or c == 127 then true else cf_has_ctrl(s, i + 1)
 fn cf_abs(p) = if cf_win() then count(p) > 3 and slice(p, 1, 3) == ":" + chr(92) else count(p) > 1 and at(p, 0) == "/"
-fn cf_path_bad(p) = not cf_abs(p) or cf_has(p, 34, 0) or cf_has(p, 10, 0) or cf_has(p, 0, 0) or (not cf_win() and cf_has(p, 92, 0)) or cf_dotdot(p, 0)
+fn cf_path_bad(p) = not cf_abs(p) or cf_has(p, 34, 0) or cf_has_ctrl(p, 0) or (not cf_win() and cf_has(p, 92, 0)) or cf_dotdot(p, 0)
 fn cf_dotdot(p, i) =
     if i + 2 > count(p) then
         false
@@ -1109,6 +1132,23 @@ fn test_confine_refusals() =
     (confine_run("sh", Nil, "", l)).ok == 0 and (confine_run(sh, Nil, "", confine_limits(0))).ok == 0 and (confine_run(sh, Nil, "", {l with env: ["A=B"]})).ok == 0 and (confine_run(sh, Nil, "", {l with read: ["relative"]})).ok == 0 and (confine_run(sh, Nil, "", {l with network: 2})).ok == 0 and (confine_run(sh + "/../x", Nil, "", l)).ok == 0
 fn test_confine_never_grants_a_home() = cf_win() or cf_prog_dir("/root/tool") == "/root/tool" and cf_prog_dir("/home/ana/tool") == "/home/ana/tool" and cf_prog_dir("/home/ana/bin/tool") == "/home/ana/bin" and cf_prog_dir("/opt/x/bin/tool") == "/opt/x" and cf_prog_dir("/Users/ana/rt/bin/tool") == "/Users/ana/rt"
 fn test_confine_quotes_a_command_line() = cf_quote("a b") == "\"a b\"" and cf_quote("plain") == "plain" and cf_quote("") == "\"\"" and cf_quote("a\"b") == "\"a\\\"b\"" and cf_quote("a b\\") == "\"a b\\\\\""
+fn test_confine_mac_profile_and_path_guards() =
+    let p_cr = if cf_win() then "C:\\a" + chr(13) + "b" else "/a" + chr(13) + "b" in
+    let p_ctl = if cf_win() then "C:\\a" + chr(1) + "b" else "/a" + chr(1) + "b" in
+    let p_q = if cf_win() then "C:\\a\"b" else "/a\"b" in
+    let b = {ok: 1, dir: "/private/tmp/b/box", io: "/private/tmp/b/", root: "/private/tmp/b/lume\"box" + chr(13), give: "/private/tmp/b/give", fd: 0 - 1, name: "", err: ""} in
+    let prof = cf_profile(b, Nil, confine_limits(1000)) in
+    cf_path_bad(p_cr) and cf_path_bad(p_ctl) and cf_path_bad(p_q) and
+    cf_real_mac("/etc") == "/private/etc" and cf_real_mac("/etc/hosts") == "/private/etc/hosts" and cf_real_mac("/tmp/x") == "/private/tmp/x" and
+    cf_has_text(prof, "(deny file-read-data file-read-xattr)", 0) and
+    cf_has_text(prof, "(deny ipc-posix-shm*)", 0) and
+    cf_has_text(prof, "(deny ipc-sysv*)", 0) and
+    cf_has_text(prof, "(deny system-fsctl)", 0) and
+    cf_has_text(prof, "(deny system-kext*)", 0) and
+    cf_has_text(prof, "/private/etc/ssh", 0) and
+    cf_has_text(prof, "lume.confine.lume_box_", 0) and
+    not cf_has_text(cf_mac_name(b), "\"", 0) and
+    cf_sb("/a\"b") == "" and cf_sb("/a" + chr(13) + "b") == ""
 fn test_confine_wsta_scopes_to_box_sid() =
     let bad_ac = cf_wsta_dacl_for("D:(A;;0xf01ff;;;SY)", "0x200c7", "AC") == "" in
     let bad_empty = cf_wsta_dacl_for("D:(A;;0xf01ff;;;SY)", "0x200c7", "") == "" in
