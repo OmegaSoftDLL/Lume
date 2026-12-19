@@ -467,7 +467,9 @@ fn lbv1_op(nm) = if nm == "bv_u8" then "    andq $255, %rax\n" else "    notq %r
 ## SHIFTS (spec 19.8). `bit_shl(a, k)` / `bit_shr(a, k)` (and the `bv_` spellings) are defined for 0 <= k <= 63:
 ## `bit_shr` is arithmetic (the sign is propagated), `bit_shl` drops the bits that leave the 64-bit word. The CPU
 ## would take the count modulo 64 (`bit_shl(1, 64)` was 1), which no evaluator of the tool chain models, so a count
-## outside the range stops the program like a division by zero: a literal one here ([C0012]), a computed one in the
+## outside the range stops the program like a division by zero: a literal one in the text of the
+## program is refused ([C0012], lsh_chk, before any call is replaced by its body: after that a count may be a literal in a branch that never runs,
+## `if n > 63 then 0 else bit_shr(x, n)` with n = 64), any other one in the
 ## guard below (`__rt_shc` of runtime_core.lume, "lume: shift count outside 0..63", exit 3). A literal count inside the range keeps the
 ## unguarded sequence, byte for byte. The standalone routines `bit_shl:` / `bit_shr:` of runtime_sys_tail carry the
 ## same guard and the same arithmetic shift; generated code never calls them (a two-argument call is always lowered
@@ -475,8 +477,9 @@ fn lbv1_op(nm) = if nm == "bv_u8" then "    andq $255, %rax\n" else "    notq %r
 fn lbv2_isshift(nm) = nm == "bv_shl" or nm == "bit_shl" or nm == "bv_shr" or nm == "bit_shr"
 fn lbv2_guard(nm, args) = if lbv2_isshift(nm) then lbv2_guard2(nm, lqhead(lqrest(args))) else ""
 fn lbv2_guard2(nm, k) = match k
-    Num(n) => if n >= 0 and n <= 63 then "" else ctfail("lume: codegen error [C0012]: the shift count " + str(n) + " of '" + nm + "' is outside 0..63 (a 64-bit word has the bit positions 0..63; fix-it: use a count in that range)\n")
-    _      => "    cmpq $63, %rcx\n    jg __rt_shc\n    cmpq $0, %rcx\n    jl __rt_shc\n"
+    Num(n) => if n >= 0 and n <= 63 then "" else lbv2_guard3()
+    _      => lbv2_guard3()
+fn lbv2_guard3() = "    cmpq $63, %rcx\n    jg __rt_shc\n    cmpq $0, %rcx\n    jl __rt_shc\n"
 ## a `@secret` function (listed in cts as "secret:NAME") keeps the straight-line sequence: the tag test of the inline
 ## path is a branch on the value, which [C0010] forbids there
 fn lbv2(nm, args, ctx, s) = if lct_has(s.cts, "secret:" + ctx.fnm) == 1 then lbv2_plain(nm, args, ctx, s) else lbv2_fast(nm, args, ctx, s)
@@ -1869,6 +1872,38 @@ fn lkonly_stmt(s0) = match s0
     Print(v)         => {nm: lkonly_expr(v), fnm: "<main>"}
     ExprS(v)         => {nm: lkonly_expr(v), fnm: "<main>"}
     _                => {nm: "", fnm: ""}
+## [C0012] a shift by a literal outside 0..63, as the program wrote it
+fn lsh_bad(nm, args) = if lbv2_isshift(nm) then (match lqhead(lqrest(args))
+    Num(n) => if n >= 0 and n <= 63 then 0 else lsh_err(nm, n)
+    _      => 0) else 0
+fn lsh_err(nm, n) = ctfail("lume: codegen error [C0012]: the shift count " + str(n) + " of '" + nm + "' is outside 0..63 (a 64-bit word has the bit positions 0..63; fix-it: use a count in that range)\n")
+fn lsh_expr(e) = match e
+    Call(nm, args)  => let a = lsh_bad(nm, args) in lsh_args(args)
+    LetIn(nm, v, b) => let a = lsh_expr(v) in lsh_expr(b)
+    Bin(op, l, r)   => let a = lsh_expr(l) in lsh_expr(r)
+    If(c, t, e2)    => let a = lsh_expr(c) in let b = lsh_expr(t) in lsh_expr(e2)
+    Field(o, nm)    => lsh_expr(o)
+    Rec(items)      => lsh_rec(items)
+    RecT(tn, items) => lsh_rec(items)
+    Match(sc, arms) => let a = lsh_expr(sc) in lsh_arms(arms)
+    _               => 0
+fn lsh_args(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let a = lsh_expr(h) in lsh_args(t)
+fn lsh_rec(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let a = lsh_expr(h.val) in lsh_rec(t)
+fn lsh_arms(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let a = lsh_expr(h.body) in lsh_arms(t)
+fn lsh_chk(prog) = match prog
+    Nil        => 0
+    Cons(h, t) => let a = lsh_stmt(h) in lsh_chk(t)
+fn lsh_stmt(s0) = match s0
+    Fn(nm, ps, body) => lsh_expr(body)
+    Print(v)         => lsh_expr(v)
+    ExprS(v)         => lsh_expr(v)
+    _                => 0
 fn lkonly_chk(prog) = match prog
     Nil        => 0
     Cons(h, t) => let r = lkonly_stmt(h) in if r.nm != "" then ctfail("lume: kernel error [K0007]: '" + r.nm + "' in '" + r.fnm + "' is a kernel-only builtin (a privileged instruction or the VGA text buffer); a hosted process stops with SIGSEGV there (fix-it: mark the program's entry @freestanding and build it as a kernel, or use the hosted builtin for the job)\n") else lkonly_chk(t)
@@ -3208,7 +3243,7 @@ fn cdt_stmt(st) = match st
 fn cdt_prog(prog) = match prog
     Nil        => Nil
     Cons(h, t) => Cons(cdt_stmt(h), cdt_prog(t))
-fn lgen_analysis(progin, pfx) = let prog0 = cdt_prog(progin) in let ffi_osigs = lcollect_ffi_osigs(prog0, prog0) in let ffi_links = lcollect_ffi_links(prog0) in let is_krn = lhas_free_osig(prog0) in let isr_fn = lfind_isr_fn(prog0) in let prog = lgen_prog(prog0, ffi_osigs, is_krn, isr_fn) in let inl = (if is_krn == 1 or isr_fn != "" then Nil else rxq_notes((if isnil(ffi_osigs) == 1 then prog0 else lffi_rw_prog(prog0, ffi_osigs)), lct_names(prog0))) in let has_sys = if is_krn == 1 or isr_fn != "" or luses_sys_prog(prog) == 1 then 1 else 0 in let zk7 = if is_krn == 1 or isr_fn != "" then 0 else lkonly_chk(prog) in let has_tier = luses_tier_prog(prog) in let has_mem = if is_krn == 1 then 0 else luses_mem_prog(prog) in let uses_fs = luses_fs_prog(prog) in let has_f64 = if is_krn == 1 then 0 else if luses_f64_prog(prog) == 1 then 1 else lffi_fp_osigs(ffi_osigs) in let has_dec = if is_krn == 1 then 0 else lhas_fn(prog, "__lume_dyn_add") in let has_crypto = if is_krn == 1 then 0 else if ldbg_on() then 1 else luses_crypto_prog(prog) in let mlocals = app(lmlocals(prog), lsds(0, lmdprog(prog))) in let s0 = {nl: 0, ns: 0, dt: Nil, pfx: pfx, cts: lct_names(prog0)} in let gs = lstmts(prog, mlocals, if has_mem == 1 then lhs_seed(s0) else s0) in let funcs_l = gs.funcs in let mains_l = gs.mains in {prog: prog, ffi_osigs: ffi_osigs, ffi_links: ffi_links, is_krn: is_krn, isr_fn: isr_fn, has_sys: has_sys, has_tier: has_tier, has_mem: has_mem, uses_fs: uses_fs, has_f64: has_f64, has_dec: has_dec, has_crypto: has_crypto, mframe: lframe(len(mlocals)), dt_s: ldt_text(gs.dt), relink: 0, inl: inl, funcs_raw: joinall(own funcs_l), mains_s: (if is_krn == 0 and os_getenv("LUME_SRC_MAP") != "" then lst_mlab(mains_l, lst_tkinds(prog, Nil), {k: 0, pfx: pfx}, Nil) else joinall(own mains_l))}
+fn lgen_analysis(progin, pfx) = let prog0 = cdt_prog(progin) in let zsh = lsh_chk(prog0) in let ffi_osigs = lcollect_ffi_osigs(prog0, prog0) in let ffi_links = lcollect_ffi_links(prog0) in let is_krn = lhas_free_osig(prog0) in let isr_fn = lfind_isr_fn(prog0) in let prog = lgen_prog(prog0, ffi_osigs, is_krn, isr_fn) in let inl = (if is_krn == 1 or isr_fn != "" then Nil else rxq_notes((if isnil(ffi_osigs) == 1 then prog0 else lffi_rw_prog(prog0, ffi_osigs)), lct_names(prog0))) in let has_sys = if is_krn == 1 or isr_fn != "" or luses_sys_prog(prog) == 1 then 1 else 0 in let zk7 = if is_krn == 1 or isr_fn != "" then 0 else lkonly_chk(prog) in let has_tier = luses_tier_prog(prog) in let has_mem = if is_krn == 1 then 0 else luses_mem_prog(prog) in let uses_fs = luses_fs_prog(prog) in let has_f64 = if is_krn == 1 then 0 else if luses_f64_prog(prog) == 1 then 1 else lffi_fp_osigs(ffi_osigs) in let has_dec = if is_krn == 1 then 0 else lhas_fn(prog, "__lume_dyn_add") in let has_crypto = if is_krn == 1 then 0 else if ldbg_on() then 1 else luses_crypto_prog(prog) in let mlocals = app(lmlocals(prog), lsds(0, lmdprog(prog))) in let s0 = {nl: 0, ns: 0, dt: Nil, pfx: pfx, cts: lct_names(prog0)} in let gs = lstmts(prog, mlocals, if has_mem == 1 then lhs_seed(s0) else s0) in let funcs_l = gs.funcs in let mains_l = gs.mains in {prog: prog, ffi_osigs: ffi_osigs, ffi_links: ffi_links, is_krn: is_krn, isr_fn: isr_fn, has_sys: has_sys, has_tier: has_tier, has_mem: has_mem, uses_fs: uses_fs, has_f64: has_f64, has_dec: has_dec, has_crypto: has_crypto, mframe: lframe(len(mlocals)), dt_s: ldt_text(gs.dt), relink: 0, inl: inl, funcs_raw: joinall(own funcs_l), mains_s: (if is_krn == 0 and os_getenv("LUME_SRC_MAP") != "" then lst_mlab(mains_l, lst_tkinds(prog, Nil), {k: 0, pfx: pfx}, Nil) else joinall(own mains_l))}
 ## --- peephole: the stack shuffles of the expression code, rewritten into register moves --------------------------------
 ## The expression code keeps a left operand on the stack while it evaluates the right one. Where nothing between the push
 ## and the pop touches the stack (no call, no %rsp operand), the value can stay in a register instead:

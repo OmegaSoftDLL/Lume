@@ -2,6 +2,12 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.2
+
+Since 2026.51.1.
+
+- Nothing is known to break. Programs that were refused with [C0012] because of a shift in a branch that never runs compile now.
+
 ## 2026.51.1
 
 Since 2026.51.

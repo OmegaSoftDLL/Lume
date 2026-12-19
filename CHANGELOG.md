@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that reads one and writes another could be up to five times slower, by chance: on Windows a filter over 2 MB took 1.4 to 7.7 ms, now 1.4.
   `tests/runtime/large_place_ok.src`.
 - `net_tcp_abort(fd)` (`use std/netctl`): ends a connection at once with a reset, and leaves no port in use.
+- Fixed: a correct program was refused with [C0012] when a small function that guards its shift (`if n > 63 then 0 else bit_shr(x, n)`) was called
+  with a literal outside 0..63. The literal written in the shift itself is still refused; any other count is looked at when the program runs.
 - `lume channel` and `lume +NAME <command>` (docs/58): versions of Lume side by side that are never written to again, and channels that name one.
   `stable` moves at most once a week and only with the reports of two whole batteries of that version, Linux and Windows, without a failure,
   and with a text of what may break (docs/what-may-break.md).
