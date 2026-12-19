@@ -2,6 +2,13 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.16
+
+Since 2026.51.15.
+
+- Nothing known. The crypto and colour builtins use more of the processor; the results are the same.
+- `lume build --target wasm32-web-dom` works again: the versions from 2026.51.9 to 2026.51.15 refused every program for it.
+
 ## 2026.51.15
 
 Since 2026.51.14.

@@ -29,7 +29,13 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-19, morning (read this first; what is below is older)
 
-- FOR 2026.51.15: 116, `lume lsp --stdio` (`llsp.src`, `lls_*`; names from the text, errors from a `lume check --diagnostics` beside it, text not saved through LUME_OVERLAY,
+- FOR 2026.51.16: 87 (AES-NI, PCLMUL, SHA-NI and vectors for the crypto_ and colour builtins: rt_xcrypto.src, rt_xvideo.src, `__rt_xcpu`, `LUME_CPU=plain`; the words `x_*` of --raw in
+  05_codegen; `xcrypto_ok.src` compares with a child on the portable path; `mem/_l87.sh` is the Linux round) and cli-parity at 0 again: run `lume cli-parity` before each version, with
+  build/bin/native_driver_gate built from tests/cli/driver_gate.src.
+- DEFECT FIXED in 2026.51.16: wasm32-web-dom compiled nothing from 2026.51.9 on (rt_fail.src called `frame_ptr`; rt_wasm.src has the forms without a frame). A runtime routine
+  added to rt_*.src needs a form in rt_wasm.src when it uses frames, files or vectors: run `scripts/wasm_selftest.src` before each version.
+- IN 2026.51.15: `lcert_certify` left LUME_CHECK_LEAN on: in an MCP session lume_check_rot after lume_certify called equal contracts changed.
+- IN 2026.51.15: 116, `lume lsp --stdio` (`llsp.src`, `lls_*`; names from the text, errors from a `lume check --diagnostics` beside it, text not saved through LUME_OVERLAY,
   read by `ld_rs`); the client is editors/vscode-lume/extension.js. DEFECT FIXED: joining modules read texts of several lines as code (`multiline.src` `mq_mark` / `mq_unmark` in the
   driver, `lq_*` in lmod, which has no `use`: every reading of lines there goes through `lq_reads` / `lq_map`). `mem/_ls1.sh` compares the bundles of two versions over the repository.
 - IN 2026.51.14: 95 (`lume build -g` on the three systems, `pdb.src`), 96 (`lume debug` line by line: marks `#@b`, `#@a` and the table `__lume_dbgpl` from 05_codegen, the stops in
@@ -43,7 +49,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   the next program through LUME_HTTPD_TAKE), `lume run --watch` (`lwr_*` in the driver); `os_kill` is Lume source (rt_fs.src) and reaches any process of the user on Windows.
 - AFTER 2026.51.13 (goes in 2026.51.14): 95, `lume build -g` on the three systems (`pdb.src`: the .pdb and .pdata; `ldf_*` in 07_driver; `dw_*` / `mo_dbg` in lasm;
   `scripts/symbols_selftest.src`). `--critical` keeps every function. `tests/harness/synergy_gate.src` needs `build/bin/lsafety_envelope.bundled.src`. Requests 177 (say when the battery passed) and 178 (`check --full` slower?).
-- INSTALLED: C:\Lume at the version 2026.51.13 (50 tools, 0 differ), channel `daily` on it. The Mac has the same code. The two homes are at
+- INSTALLED: C:\Lume at the version 2026.51.15 (50 tools, 0 differ), channel `daily` on it. The Mac has the same code. The two homes are at
   fdf267af until the owner runs `_reinstall_homes2.sh`. NO whole battery since 9e023d32; the Acer is offline since 19:07 of 2026-12-18.
 - DONE ON 2026-12-19 (docs/47 has each): 119 coverage, 118 `lume fuzz`, 176, 20, 26, 72, 122 (`channel add` refuses a version with something gone), 101 (calls after a
   stack overflow, `LUME_CRASH_FILE`), 40, 41, 67 (`inuse.src`: an installation is not changed under a command that uses it), 63 (`check --undecided`, [W0007]), 45

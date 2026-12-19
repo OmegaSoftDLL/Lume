@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The crypto and colour builtins use the instructions of the processor: AES-NI for `crypto_aes_ctr`, the product without carries for `crypto_ghash`, SHA-NI for
+  `crypto_sha256_blocks`, four blocks at a time for `crypto_chacha20_xor`, eight pixels at a time for `buf_bgra_to_i420`, `buf_bgra_to_i420_rows` and
+  `buf_i420_to_bgra`; `buf_copy` and `buf_slice` take 32 bytes a turn. The processor is asked once; without the instructions the portable code runs, and `LUME_CPU=plain` chooses it. On an i7-6820HQ: AES-128-CTR
+  36 to 1200 MiB/s, GHASH 106 to 5300, ChaCha20 25 to 700, SHA-256 without SHA-NI 24 to 116, a 1080p picture to I420 13 to 2.8 ms and back 19 to 2.1 ms. On a Core Ultra 5 135U, which has SHA-NI: SHA-256 1777 MiB/s.
+  All of it is Lume source (`rt/rt_xcrypto.src`, `rt/rt_xvideo.src`).
+- `lumec --raw`: the words `x_load`, `x_store`, `x_op`, `x_imm`, `x_sh`, `x_set`, `x_get`, `x_cpu`, `rotr32`, `bswap32`, and patterns (`__rt_xm_*`), which are put in place
+  of their calls. Loads and stores at a register plus a number are one instruction.
 - `lume lsp --stdio` is a whole language server (`llsp.src`): errors and warnings while the text is written, also when it is not saved, hover with the
   signature, the comment and the state of each proof, definition, references and rename through every file of the folder, completion, the signature of a
   call, symbols, folding, formatting, the missing `use` as a quick fix. Before, hover and completion answered fixed texts. The VS Code extension uses it.
@@ -142,6 +149,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lume fmt` changed texts of several lines: `a+b/c` in a certificate became `a + b / c`, spaces at the ends and blank lines went, `{{1}}` became `1`. Such a text
   and a comment `#[ .. ]#` stay byte for byte.
 - A `priv fn` called in the hole of a text (`"{f(x)}"`) of a module was [R0200].
+- `lume build --target wasm32-web-dom` refused every program, `print 42` too, from 2026.51.9 to 2026.51.15 ([T0902] `frame_ptr`). On Windows `lume run` and `lume test` of
+  that target gave Node a path it does not read. `scripts/wasm_selftest.src` compares such programs with the native ones.
+- `lume --help` and the manuals name every command and option again (`lume cli-parity`: 51 differences, now 0).
 - `lume mcp`: after `lume_certify`, `lume_check_rot` and `lume_proof_diff` of the same session said that a contract that is the same had changed.
 - `lume test --together` ran the files apart when their path went through a link (`/tmp` on macOS).
 - The lines that go on with a top-level `print` of an imported module are left out with it.

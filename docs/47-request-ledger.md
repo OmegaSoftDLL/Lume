@@ -151,7 +151,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 84 | Registers in hot loops | part: first step done |
 | 85 | Bounds and overflow checks removed where a proof covers them | open |
 | 86 | Inlining and specialization of higher-order functions | part: small calls are inlined |
-| 87 | SIMD for copy, XOR, ChaCha20, SHA-256, colour, DCT; AES-NI and SHA-NI | open |
+| 87 | SIMD for copy, XOR, ChaCha20, SHA-256, colour, DCT; AES-NI and SHA-NI | part, 2026-12-19: AES-NI, PCLMUL, SHA-NI, ChaCha20 and colour in vectors, copies 32 bytes a turn, in Lume (`rt/rt_xcrypto.src`, `rt/rt_xvideo.src`), the same results as the portable code (`LUME_CPU=plain`, `xcrypto_ok.src`). This PC on Windows: AES-128-CTR 4266 MiB/s, GHASH 9142, SHA-256 1777, ChaCha20 1254, copy 8767, a 1080p picture to I420 1.7 ms and back 1.2 ms. The DCT was in SSE2 already. Left: Poly1305 (850 MiB/s, scalar) and AVX2 |
 | 88 | Collector with a known longest pause; arena per request or frame | open |
 | 89 | Public benchmark against C, Rust and Go, table per version | part: seven kernels; no table, no server, no crypto |
 | 90 | Buffer loops of the H.264 encoder in the benchmark (DCT, quantization, SAD, deblocking) | open |
