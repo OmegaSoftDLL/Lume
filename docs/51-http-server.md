@@ -247,4 +247,13 @@ Keys and passwords do not belong in `--env`: whoever has the image reads them. G
 - HTTP/3.
 - A handler that waits (a slow query, a call to another service) holds the other requests of its own process. Use more `workers`.
 - WebSocket and answers sent in pieces are not there.
-- Its speed against other servers was not measured yet.
+- Against Go 1.27.5 `net/http`, the same clients for both (`lume run scripts/bench_http.src`), 64 connections, a Mac with 8 logical processors,
+  2026-12-18, requests a second and the 99th percentile of the time of an answer:
+
+  | route | Lume | Go | Lume / Go | p99 Lume | p99 Go |
+  |---|---|---|---|---|---|
+  | a text of 13 bytes | 119819 | 108183 | 1.10 | 2.8 ms | 2.5 ms |
+  | an object in JSON | 102350 | 96002 | 1.06 | 5.2 ms | 3.2 ms |
+  | 1 KB in and out | 85582 | 84961 | 1.00 | 5.2 ms | 3.3 ms |
+
+  The slowest answers take longer than in Go: a connection stays in the process that took it. Not measured yet on Linux and Windows.
