@@ -5,14 +5,19 @@ const vscode = require("vscode");
 const cp = require("child_process");
 const path = require("path");
 const os = require("os");
+const fs = require("fs");
 
 let statusBarItem = null;
 let outputChannel = null;
 let lspProcess = null;
 
 function resolveLumeBinary() {
+  const chosen = vscode.workspace.getConfiguration("lume").get("path");
+  if (chosen) return chosen;
   const home = os.homedir();
   if (process.platform === "win32") {
+    const native = "C:\\Lume\\bin\\lume.exe";
+    if (fs.existsSync(native)) return native;
     return path.join(home, ".lume", "bin", "lume.cmd");
   }
   return path.join(home, ".lume", "bin", "lume");
@@ -132,7 +137,25 @@ function activate(context) {
     startStdioLsp();
   });
 
-  context.subscriptions.push(statusBarItem, outputChannel, proveCmd, certifyCmd, runCmd, lspCmd);
+  // F5: the debugger is `lume debug --dap`; a .src file open in the editor needs no launch.json
+  const debugAdapter = vscode.debug.registerDebugAdapterDescriptorFactory("lume", {
+    createDebugAdapterDescriptor() {
+      return new vscode.DebugAdapterExecutable(resolveLumeBinary(), ["debug", "--dap"]);
+    }
+  });
+  const debugConfig = vscode.debug.registerDebugConfigurationProvider("lume", {
+    resolveDebugConfiguration(_folder, config) {
+      if (!config.type && !config.request && !config.name) {
+        config.type = "lume";
+        config.request = "launch";
+        config.name = "Lume: debug this file";
+      }
+      if (!config.program) config.program = getActiveLumeFile();
+      return config.program ? config : undefined;
+    }
+  });
+
+  context.subscriptions.push(debugAdapter, debugConfig, statusBarItem, outputChannel, proveCmd, certifyCmd, runCmd, lspCmd);
 }
 
 function deactivate() {

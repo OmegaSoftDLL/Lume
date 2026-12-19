@@ -29,6 +29,9 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-19, morning (read this first; what is below is older)
 
+- IN 2026.51.14: 95 (`lume build -g` on the three systems, `pdb.src`), 96 (`lume debug` line by line: marks `#@b`, `#@a` and the table `__lume_dbgpl` from 05_codegen, the stops in
+  rt_debug.src `rtd_want` / `rtd_asked`; `lume debug --dap` in ldapdbg.src: `ldp_running` reads the editor while the program runs, only with Content-Length framing;
+  `scripts/debug_selftest.src`), 178 (no loss found). Windows layer: `dup2(fd, 0..2)` makes a handle of its own (`.Lws_stddup`). The VS Code window itself was not tried.
 - IN 2026.51.13: 83 whole (HTTP/3 too), 97 (a stack trace has the line of the STATEMENT: `lln_*` in 05_codegen puts marks `#@..` in the text of a function, only with
   `LUME_LINES=on`, which the driver sets, and takes them out again as labels + rows after `__lume_fntab`; the instructions are the same with and without, which is
   how it is checked: `mem/_w3lnv.pl on.s off.s bundle`), a contract that does not hold tells its calls, and Ctrl-C works in a terminal opened by a program that ignores

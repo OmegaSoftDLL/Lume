@@ -10,6 +10,11 @@ Since 2026.51.13.
 - `lume build --critical` keeps every function of the source, also those nothing calls, so that `lume tv` can look at each one: the program is larger.
 - `-g` together with `--protect`, `--incremental` or a wasm target is refused. Before it was refused with other words or not written.
 - Windows: `fs_real_path` of a relative path answers the whole path, as on the other systems.
+- `lume debug`: `step` and `next` stop at every line, not only where a function starts or returns, and `break FILE:LINE` stops at that line, not at the start of its
+  function. A list is written `[a, b]`, a text between quotes, and `locals` names the variables without a value in one last line. A script that reads the
+  answers of the debugger sees the new form.
+- `lume debug --dap`: the event `initialized` comes after the answer of `launch` (the program is built then and takes its breakpoints), no longer after `initialize`.
+- Windows: the descriptor `dup2(fd, 0..2)` makes stays open when `fd` is closed, as on the other systems. Before, the standard output was closed with it.
 
 ## 2026.51.13
 

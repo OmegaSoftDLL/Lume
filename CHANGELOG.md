@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume debug` goes from line to line: breakpoints on any line, `step` and `next` to the next statement or branch, the line of every frame, the source shown at
+  each stop (`list` for more), lists, records, constructors, texts and buffers written as in the source, what is inside of a value (`print p.tags[1]`,
+  `inside p`). `lume debug --dap` opens values like a tree; the VS Code extension runs it (F5), and it can
+  be paused, and takes breakpoints, while the program runs.
 - `lume build -g` for every native program and library: the file and the line of each statement, the path of each module. On Windows it writes a `.pdb`
   (WinDbg, Visual Studio) and the table the system walks the stack with; on Linux and macOS DWARF, now in programs with C libraries and in shared libraries too.
 - A stack trace names the line of the statement that was running in each function, not the line of the function; a contract that does not hold tells the calls too.
@@ -128,6 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Windows: closing a descriptor after `dup2(fd, 1)` in a child of `fork` closed the standard output with it.
+- `lume lsp`, `lume debug --dap` and `lume repl` read letters outside of ASCII in a message as they are (each byte was taken for a letter of its own).
 - A terminal opened by `pty_run` from a program that ignores Ctrl-C (started with `nohup`, by a service or in the background) has Ctrl-C again.
 - Windows: `os_kill` reaches any process of the same user, not only the children of the program, as on Linux and macOS.
 - A number, text or truth value read from a declared field of a `resource type` and stored in a record or a list is a copy: using it after the resource was
