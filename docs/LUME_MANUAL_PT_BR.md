@@ -441,7 +441,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `os_fd_read_some(fd, max)` (n > 0, 0 fim, -2 nada agora, -1 erro; nunca bloqueia), `os_wait_nohang(pid)`,
                   `os_wait_child(pid)`, `os_kill_tree(pid)`, `os_fd_close(fd)`,
                   `os_run_capture_limit(prog, args, max_bytes, timeout_ms)` (no maximo max_bytes por stream, o resto
-                  drenado; arvore morta no prazo; status, exit_code, out, err, out_truncated, err_truncated, timed_out)
+                  drenado; arvore morta no prazo; status, exit_code, out, err, out_truncated, err_truncated, timed_out).
+                  `os_kill_tree` encerra um filho deste processo e o que ele iniciou; para qualquer outro numero responde 0 e
+                  nao toca em nada. No Linux e no macOS, chame antes de ler o status do filho; no Windows, tambem
+                  depois. `os_kill(pid, sig)` alcanca qualquer processo que o usuario possa encerrar
 - Pseudo-terminal: `use pty` -> `pty_open(cols, rows)`, `pty_spawn(pty, cmdline)` / `pty_run(cmdline, cols, rows)`,
                   `pty_write(pty, s)`, `pty_read(pty)` (curto, nao bloqueia), `pty_read_wait(pty, timeout_ms)`,
                   `pty_resize(pty, cols, rows)`, `pty_close(pty)`, `pty_wait(pty)` -> `{done, code}`,

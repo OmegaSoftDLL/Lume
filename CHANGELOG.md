@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `os_kill_tree(pid)` ends only a child of this process. On Windows it called `os_kill` at the end, which since 2026.51.12 reaches any process: a child already waited for,
+  whose number the system had given again, meant the end of somebody else's process. On Linux and macOS a group leader with such a number was reached too.
+  It answers 0 and touches nothing then. What a child left running is still ended after the child itself ended, on Windows also after its status was taken.
+- Windows: the Job Object of an older child with the same number was found before the one of the new child, and a child of `fork` kept the numbers of the handles of its parent's jobs.
+
 ### Added
 
 - `lasm` reads the program in blocks of 2000 lines and keeps the encoded bytes seven to a word: assembling the compiler (18 MB of text) takes 394 MB where it took

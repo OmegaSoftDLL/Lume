@@ -459,7 +459,9 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             -2 nothing now, -1 error; never blocks), `os_wait_nohang(pid)`, `os_wait_child(pid)`, `os_kill_tree(pid)`,
             `os_fd_close(fd)`, `os_run_capture_limit(prog, args, max_bytes, timeout_ms)` -> `{status, exit_code, out,}
             `{err, out_truncated, err_truncated, timed_out}` (at most max_bytes kept per stream, the rest
-            drained; the tree killed at the deadline)
+            drained; the tree killed at the deadline). `os_kill_tree` ends a child of this process and what it started,
+            and answers 0, touching nothing, for any other number. On Linux and macOS call it before the status of the
+            child is taken; on Windows also after. `os_kill(pid, sig)` reaches any process the user may end
 - Pseudo-terminal: `use pty` -> `pty_open(cols, rows)`, `pty_spawn(pty, cmdline)` / `pty_run(cmdline, cols, rows)`,
             `pty_write(pty, s)`, `pty_read(pty)` (short, non-blocking), `pty_read_wait(pty, timeout_ms)`,
             `pty_resize(pty, cols, rows)`, `pty_close(pty)`, `pty_wait(pty)` -> `{done, code}`, `pty_alive(pty)`,
