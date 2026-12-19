@@ -1288,6 +1288,15 @@ named by LUME_TEST_BROWSERS.
                                          --slow go with it.
                                          A test that depends on a file, the network or the clock is not rerun.
   lume test --slow[=<n>] <src.src>...    After the results, the n slowest tests (10) with their times
+  lume test --no-skip <src.src>...       A test that says it cannot run here (`skip_test`, module testing) counts
+                                         as failed; without it, it is told apart: `P passed, F failed, S skipped`
+  lume test --coverage[=<mod>,..] <src.src>...  What the tests never run: per module the share that ran, and the
+                                         line of each function never called, branch of an `if` and arm of a
+                                         `match` never taken. Several files are added up; what a process made
+                                         by a test ran counts. Measured: the file and the modules of the
+                                         program; one of the library only when named. Tests run slower.
+                                         Not measured: `ct_` functions, those with an attribute, contracts,
+                                         laws, `if c { a } else { b }`.
   lume test --results=<list> <src.src>   Writes to <list> the path of each module whose tests all passed
   lume build <src> -o <out> --report     How many bytes of the built file each source file occupies (bytes,
                                          share, functions) and the 15 largest functions, on stderr. Read from
@@ -1819,7 +1828,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]
-  lume test [--json] [--timings] [--changed] [--watch] [--own] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
+  lume test [--json] [--timings] [--changed] [--watch] [--own] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]
