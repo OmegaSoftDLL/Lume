@@ -1344,6 +1344,18 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume db tenants [--column=tenant_id] [--shared=a,b]  Procura todo caminho pelo qual o papel de DATABASE_URL poderia
                                          chegar a linhas de outro inquilino (tabelas, politicas, visoes, funcoes,
                                          chaves, direitos): status 1 quando ha um.
+  lume fuzz <fonte.src> [--time=<s>]     Chama cada `fn fuzz_<nome>(data)` do arquivo com entradas que ele mesmo
+                                         faz: `data` e um texto de bytes quaisquer, e `true` quer dizer que esta
+                                         tudo bem. A entrada que chega a um lugar do programa aonde nenhuma tinha
+                                         chegado e guardada e mudada de novo; os textos escritos no programa
+                                         tambem sao tentados. `false`, uma parada, um processo que acaba ou nao
+                                         volta e falha: a entrada e encurtada ao maximo e guardada ao lado da
+                                         fonte. Sem nenhuma, o status e 0. `--time` segundos por funcao (10),
+                                         `--runs=<n>`, `--jobs=<n>` processos, `--seed=<n>`, `--filter=<texto>`
+                                         no nome, `--max=<bytes>` de uma entrada (4096), `--hang=<ms>` (5000),
+                                         `--corpus=<pasta>` entradas do comeco, onde as novas ficam,
+                                         `--replay=<arquivo>` roda uma entrada de novo, `--coverage=<mod>,..` os
+                                         modulos da biblioteca que tambem guiam
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
   lume manual ai for [<palavra>]          Para cada necessidade, o modulo a usar e o que vai junto na implantacao
@@ -1797,6 +1809,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
+  lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
   lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]

@@ -1364,6 +1364,18 @@ named by LUME_TEST_BROWSERS.
   lume db tenants [--column=tenant_id] [--shared=a,b]  Looks for every way the role of DATABASE_URL could reach rows
                                          of another tenant (tables, policies, views, functions, keys, rights):
                                          status 1 when there is one.
+  lume fuzz <src.src> [--time=<s>]       Calls each `fn fuzz_<name>(data)` of the file with inputs it makes itself:
+                                         `data` is a text of any bytes, and `true` means all is well. An input that
+                                         reaches a place of the program none had reached is kept and changed
+                                         further; the texts written in the program are tried too. `false`, a
+                                         stop, a process that ends or does not come back is a failure: the input
+                                         is made as short as it goes and kept beside the source. Without any the
+                                         status is 0. `--time` seconds for each function (10), `--runs=<n>`,
+                                         `--jobs=<n>` processes, `--seed=<n>`, `--filter=<text>` in the name,
+                                         `--max=<bytes>` of an input (4096), `--hang=<ms>` (5000),
+                                         `--corpus=<dir>` inputs to begin with, where the new ones are kept,
+                                         `--replay=<file>` runs one input again, `--coverage=<mod>,..` the
+                                         modules of the library that lead it too
   lume exports <source.src>              The functions another module can call in that file (not `priv`, not a
                                          test): the signature as written and the `##` comment above each one.
   lume manual ai for [<word>]             For each need, the module to use and what goes along in the deployment
@@ -1829,6 +1841,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
+  lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
   lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]
