@@ -442,7 +442,7 @@ Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 t
 | 289 | PRV-M13 | 2 | (`02_parser.src:827-887`; `04_parser_decls.src:1656-1665`; `own_flow.src:534, 538`): `nfn_go` lifts loop helpers with `TyAny` non-`own` params, causing false-positive `[O0004]` for any valid `resource type` threaded through `while`/`for`. | open |
 | 290 | PRV-M14 | 2 | (`ltv_rt.src:738`; `ltv.src:628`): `tvr_line` does not ignore indented `    #...` comments (only works by coincidence because `#p2align` follows `ret`); `tv_scan` stops at the first `    ret` line (fragile for multi-`ret` functions). | open |
 | 291 | PRV-L15 | 2 | (`04_parser_decls.src:1876-1970`; `02_parser.src:942`; `06b_phase3.src:2063, 2102`): `_vty_ok` checks integer tagness only (not `u8..u64` refinement range when called from untyped code); `T ! E` `ensures` wrappers remain opaque to `vlin_expr` (`runtime_checked`). | open |
-| 292 | LNG-C1 | 3 | `[LIVE-CONFIRMED]` `s_asgd` Skips `s_asg1` on `SLet`, Dropping `xs.pop()` and `mut`-Arg Mutations in Loops/Branches | open |
+| 292 | LNG-C1 | 3 | `[LIVE-CONFIRMED]` `s_asgd` Skips `s_asg1` on `SLet`, Dropping `xs.pop()` and `mut`-Arg Mutations in Loops/Branches | done: s_asgd takes what a `let` changes (tests/language/language_ok.src, test_a_let_that_changes_its_argument_in_a_loop, test_pop_where_it_is_written) |
 | 293 | LNG-C2 | 3 | `[LIVE-CONFIRMED]` `opx_bin` Turns Any `<literal> - x` Into `x.neg()`, Overriding `RSub` | open |
 | 294 | LNG-C3 | 3 | `[LIVE-CONFIRMED]` `dyn Trait` Erased to `TyAny`; Structural Field-Name Collision; `distinct`/`mod N` Never Match | open |
 | 295 | LNG-C4 | 3 | `[LIVE-CONFIRMED]` Generic Trait Bounds Bypassed When `oany(prog) == 0` and Rubber-Stamped `true` by `gn_has` | open |
@@ -488,3 +488,5 @@ Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 t
 | 335 | DOC-L3 | 4 | `lume:12-13` line-count comment drift (136 vs 240). | open |
 | 336 | DOC-L4 | 4 | Off-by-one default engine filenames in `compiler/stage1/lsentience.src:546-558` (fixed in `lume_driver.src:3013`, still shifted inside `lsentience.src`). | open |
 | 337 | gate | all | `tests/harness/audit_2026_12_19_gate.src`, part of the battery: the probes p1 to p13 and a test that must fail for each critical finding | open |
+| 338 | found while doing 235 | - | `xs[i]`, `xs[i] = v`, `xs.push(v)` and `xs.pop()` in a loop walked or copied the list at every turn (20000 changes took 6 to 14 s) | done for a variable: an array while the loop runs (`tu_*` in 02_parser.src, rt_cell.src). Left: a list that is a field of a record (`r.items.push(x)`), a top-level loop of a program with a `drop` |
+| 339 | found while doing 338 | - | generators, tasks and effects with a handler in a WebAssembly module: refused with [T0902], a module cannot set its stack aside | open |

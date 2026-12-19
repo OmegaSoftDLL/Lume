@@ -9,12 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Tasks in one process: `scope s`, `s.spawn ..`, `.await`, `chan[T]()`, `select`; `par for` over the processors, and `par_map`, `par_filter`, `par_reduce`.
 - Units of measure: `f64[m/s]`, `int[px]`, `unit px`, `unit knot = km/h`, `fn sq[u: unit](x: f64[u]) -> f64[u^2]`; two different units in a sum, a comparison or a call are [T0610].
 - `using h = e` and `using h = e with f` close h at the end of the block; `impl Drop for T` drops each value once where it ends. A `using` that nothing closes is [T0611].
 - `fail "text"` and the error types `str` and `int`.
 
 ### Fixed
 
+- `g[i].push(v)` and `g[i].append(v)` on a variable changed nothing; `pop()` in the subject of a `match`, in a condition or on the right of `x = ..` left the item in the list; a `let` in a loop that changed its argument (`let r = bump(x)`) lost the change after the loop.
+- `TAB[i]` with TAB a constant in capitals was [R0200].
+- A loop that reads or changes a list by place no longer walks or copies the list at every turn: a sieve of 200000 numbers takes 0.3 s.
+- A program that uses `push` on a list builds for WebAssembly again.
 - An `f64` and a decimal, or an `f64` and an int, of the same value were never equal: `f64("3.0") == 3.0` answered false, though `<` and `+` worked between them.
 - `count` of a map or a set answered 0.
 - Two types with the same fields were the same type for `match`, traits and printing: `G(n: 2)` could be shown as `F(n: 2)`.
