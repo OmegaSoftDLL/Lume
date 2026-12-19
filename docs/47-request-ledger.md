@@ -188,7 +188,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 
 | N | Item | Status |
 |---|---|---|
-| 109 | Maturity labels | part: commands done; modules, builtins and the skill open |
+| 109 | Maturity labels | done (2026-12-19): commands, builtins and modules (one place, the reference; shown by `manual ai`, `explain`, `--help`), the skill |
 | 110 | Production apart from research in the manual | part: labels only |
 | 111 | Every example of a stable feature runs in CI | part |
 | 112 | Standard library comments checked against behaviour | open |

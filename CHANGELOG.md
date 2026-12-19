@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume manual ai` and `lume explain` say how far each library module can be trusted (stable, experimental, research); the modules that are parts of the
+  toolchain itself are no longer in the list.
 - `win_window_live_move(hwnd, on)`: a viewer window that goes on drawing while it is dragged or sized.
 - `lume check --undecided FILE`: the places where the check could not tell the type of a value that goes to a declared type ([W0007]).
 - An installation is never changed under a command that uses it (`inuse.src`): the installer says who does and waits, a command started meanwhile waits too.

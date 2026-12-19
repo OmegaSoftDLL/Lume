@@ -195,6 +195,9 @@ print f"Verified fee: {clamp_fee(250, 10, 100)}"
 
 ## 4. Standard Workflow for AI Agents Writing Lume
 
+0. **Choose what can be trusted:** every command, builtin and library module has a maturity: `stable`, `experimental` or `research`.
+   `lume manual ai` lists the modules with it, `lume explain <name>` and `lume <command> --help` tell it for one. Use `stable` by default, say so when
+   you use `experimental`, and never put `research` (the `sentience` commands, the `lume_*` engines, `lconcurrency`, `ai_runtime`) in a product.
 1. **Consult Sovereign Memory First (Optional):**
    Run `lume consult "<intent>"` to retrieve proven `QF_LIA` laws and hyperdimensional context vectors.
 2. **Model Domain Types & Contracts Explicitly:**
