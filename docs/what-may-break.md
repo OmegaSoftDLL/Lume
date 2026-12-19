@@ -9,7 +9,7 @@ Since 2026.51.15.
 - `lasm.src` no longer has the function `layout`, an inner step of the assembler: the text is read in blocks now. The command and its options are the same.
 - `os_kill_tree(pid)` (`std/process`) answers 0 and does nothing for a process that is not a child of the caller, and for the caller itself. On Linux and macOS that is also so for a
   child whose status was already taken: end the tree before `os_wait_child`. A program that used it for any process of the user calls `os_kill`.
-- Nothing known. The crypto and colour builtins use more of the processor; the results are the same.
+- The crypto and colour builtins use more of the processor; the results are the same.
 - A loop over buffers that read outside of one, or overflowed, for a value it then did not use went on without a word; it stops with the error now.
 - `lume build --target wasm32-web-dom` works again: the versions from 2026.51.9 to 2026.51.15 refused every program for it.
 
