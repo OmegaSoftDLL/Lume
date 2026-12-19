@@ -2,6 +2,14 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.6
+
+Since 2026.51.5.
+
+- `lume test`: when a test is skipped (only with `skip_test` of `std/testing`) the last line has one more part: `5 passed, 0 failed, 2 skipped`, and
+  `--json` has `"skipped"` and the status `"skip"`. Without skipped tests the text is the same as before; `--json` always has `"skipped"`.
+- `skip_test`, `skip_without` are names of `std/testing`: only a program that imports it meets them.
+
 ## 2026.51.5
 
 Since 2026.51.4.

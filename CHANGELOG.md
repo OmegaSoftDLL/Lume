@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `std/testing`: `skip_test(why)`, `skip_without(variable)`: a test that cannot run here is told as `skip` with its reason and counted apart; `lume test
+  --no-skip` takes it for a failure. The tests of the library that need a server, a runtime or another system use it: they answered `ok` before.
 - `lume test --coverage[=<module>,..]`: the functions, branches and arms of `match` that no test runs, with their lines; several test files are added up,
   and what a process made by a test ran counts.
 - Loops over bytes keep plain numbers in processor registers, with one limit check for a group of reads (functions that end by calling
