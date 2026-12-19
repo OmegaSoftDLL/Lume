@@ -327,7 +327,7 @@ checks a proof covers 85, inlining 86, vectors 37 and 87, collector pauses 88, b
 ## V. What the other languages have and Lume said it would take
 
 Tried on 2026-12-19 with 163 small programs on the installed compiler (2026.51.17), each with the answer it had to give.
-The order inside is the order of work. A debt closes with a test that runs on the three systems, the manual in both
+PRIORITY ZERO by order of the owner (2026-12-19): all of it, nothing left out. The order inside is the order of work. A debt closes with a test that runs on the three systems, the manual in both
 languages and the line of docs/01 that promised it.
 
 | N | From | What is missing | Status |
