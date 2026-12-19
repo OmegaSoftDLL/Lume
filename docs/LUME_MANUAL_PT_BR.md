@@ -1401,6 +1401,10 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          (um parametro, um resultado) e o check nao soube o tipo do valor (um
                                          item de lista, um parametro sem tipo). Um valor errado ali so aparece
                                          quando o programa roda. Escrever o tipo decide.
+  lume run --watch <src.src> [args]      Roda o programa; quando o arquivo ou um modulo que ele importa e gravado,
+                                         compila ao lado e so uma compilacao que passa toma o lugar: um servidor
+                                         de `std/httpd` muda para ela sem recusar nenhum pedido; qualquer outro
+                                         programa e avisado para terminar e comeca de novo. Ctrl+C encerra os dois.
   lume check <src.src> --watch           Roda o comando e de novo sempre que o arquivo ou um modulo que ele
                                          importa e gravado (tambem: test, build, prove, certify, verify). A
                                          lista de arquivos e refeita antes de cada rodada; Ctrl+C encerra. No
@@ -1839,7 +1843,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
-  lume run [--json] [--timings] [--memory] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments]    [stable]
+  lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
   lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
