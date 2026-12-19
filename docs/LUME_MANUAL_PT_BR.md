@@ -844,7 +844,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      (`chameleon_call("julia", "Statistics", "mean", "[[1, 2, 3]]", 60000)`); matriz volta como linhas.
      `chameleon_run_flags(ling, flags, fonte, entrada, limite_ms)` e o chameleon_run com flags para o
      compilador ou runtime antes da fonte (`["-O2"]` para C, `["-C", "opt-level=3"]` para Rust);
-     `scripts/bench_vs.src` usa: os mesmos sete nucleos em Lume, C, Rust e Go, medidos na sua maquina.
+     `scripts/bench_vs.src` usa: os mesmos onze nucleos em Lume, C, Rust e Go, medidos na sua maquina.
      `chameleon_run(ling, fonte, entrada, limite_ms)` ->
      `ok, status, out, err, timed_out` roda um programa inteiro. Os 50 nomes de `chameleon_languages()` e o
      programa que cada um precisa no PATH: `python` (python3, python), `node` = `javascript`, `typescript` (node

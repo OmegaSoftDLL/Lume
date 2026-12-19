@@ -872,7 +872,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      compiles them into one program that stays alive; a wrong name is the Go compiler's message, at open.
      `chameleon_run_flags(lang, flags, source, stdin_text, timeout_ms)` is chameleon_run with flags for the
      compiler or runtime before the source (`["-O2"]` for C, `["-C", "opt-level=3"]` for Rust);
-     `scripts/bench_vs.src` uses it: the same seven kernels in Lume, C, Rust and Go, timed on your machine.
+     `scripts/bench_vs.src` uses it: the same eleven kernels in Lume, C, Rust and Go, timed on your machine.
      `chameleon_run(lang, source, stdin_text, timeout_ms)` -> `ok, status, out,
      err, timed_out` runs a whole program. The 50 names of `chameleon_languages()` and the program each needs
      on PATH: `python` (python3, python), `node` = `javascript`, `typescript` (node 22.6 or newer, else deno or

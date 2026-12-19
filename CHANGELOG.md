@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `scripts/bench_vs.src` has four loops of a video encoder: `sad`, `dct`, `quant`, `deblock`.
 - The crypto and colour builtins use the instructions of the processor: AES-NI for `crypto_aes_ctr`, the product without carries for `crypto_ghash`, SHA-NI for
   `crypto_sha256_blocks`, four blocks at a time for `crypto_chacha20_xor`, eight pixels at a time for `buf_bgra_to_i420`, `buf_bgra_to_i420_rows` and
   `buf_i420_to_bgra`; `buf_copy` and `buf_slice` take 32 bytes a turn. The processor is asked once; without the instructions the portable code runs, and `LUME_CPU=plain` chooses it. On an i7-6820HQ: AES-128-CTR
