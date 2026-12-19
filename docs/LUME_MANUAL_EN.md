@@ -1281,6 +1281,14 @@ named by LUME_TEST_BROWSERS.
                                     pause (sorted by self
                                     time; LUME_PROFILE_TOP=N rows). Functions the compiler inlined count in
                                     their caller (LUME_FL=off keeps them); a tail loop is one call.
+  lume run --profile --flame=<file> [--flame-memory=<file>] <src> [args]
+                                    Keep the tree of calls too and write it: a file named *.svg is a flame
+                                    graph (the width of a box is the time in the function and under it,
+                                    `--flame-memory`: the bytes allocated), any other name gets folded stacks,
+                                    `a;b;c N` per line (microseconds or bytes), the form other tools read.
+                                    The table has the KiB each function allocated. The tree is exact, not
+                                    sampled; the time of the measuring itself is left out of it. A function
+                                    called again under itself counts in the place it has there.
   lume debug [--commands <file>] [-x <cmd>]... <src> [args]
                                     Run under the debugger. It stops at the start and at the return of
                                     functions, and on a run-time error, and takes text commands from the file,
@@ -1866,7 +1874,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
   lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
-  lume run [--json] [--timings] [--memory] [--profile] [--target <value>] <source.src> [program-arguments]    [stable]
+  lume run [--json] [--timings] [--memory] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
   lume check [--json] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
