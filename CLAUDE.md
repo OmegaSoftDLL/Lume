@@ -29,10 +29,10 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-18, late night (read this first; what is below is older)
 
-- INSTALLED: C:\Lume at 901ee7f4 (50 tools, 0 differ), version 2026.51.4 made, channel `daily` on it. The two homes are at fdf267af: the owner must run
+- INSTALLED: C:\Lume at 8c7d8277 (50 tools, 0 differ), version 2026.51.5 made, channel `daily` on it. The two homes are at fdf267af: the owner must run
   `_reinstall_homes2.sh`. NO whole battery since 9e023d32.
 - 2026-12-19: acme asks when to renew (RFC 9773; on the Mac acme_ok says nothing, its OpenSSL is too old), docs/59 the catalogue of the chameleon.
-  NEXT: ledger item 16 (gRPC both ways at once, and a gRPC server).
+  Item 16 done: `grpc_stream_*`, `grpcd`, `httpd_talk` (Windows, Linux, macOS). NEXT: item 119, `lume test --coverage`.
 - NEW: large buffers begin at 32 places of a page (`__gc_color`, rt_gc.src; a filter on Windows was 2 to 5 times slower by chance, 1.4 to 7.7 ms,
   now 1.4; `large_place_ok.src`); `net_tcp_abort(fd)`; the network tests take ports the system gives or ports under 32768 and leave none in use.
 - FIXED: [C0012] refused a correct program when inlining made a shift count a literal in a branch that never runs (`kafka_ok` did not compile in 2026.51 and
