@@ -18,6 +18,7 @@ use pgschema
 use pgtenant
 use ocimage
 use channel
+use testcover
 
 fn ld_rfind_slash(path, i) = if i < 0 then 0 - 1 else if at(path, i) == "/" then i else ld_rfind_slash(path, i - 1)
 
@@ -106,7 +107,7 @@ fn ld_cache_dir(root) = let d = root + "/build/driver-cache" in let m = if fs_pa
 ## LUME_FL / LUME_FL_LIMIT change what the compiler emits (record flattening), so they are part of the cache key
 ## dead-function elimination is on for every program the driver builds; LUME_DCE=off keeps every function
 fn ld_dce() = if os_getenv("LUME_DCE") == "off" then "off" else "on"
-fn ld_cache_tag() = (if ld_dce() == "on" then "_dfe1" else "") + (if os_getenv("LUME_PROFILE") == "" then "" else "_prof") + (if os_getenv("LUME_FL") == "" then "" else "_fl" + os_getenv("LUME_FL")) + (if os_getenv("LUME_FL_LIMIT") == "" then "" else "_fll" + os_getenv("LUME_FL_LIMIT")) + (if os_getenv("LUME_RP") == "" then "" else "_rp" + os_getenv("LUME_RP")) + (if os_getenv("LUME_TL") == "" then "" else "_tl" + os_getenv("LUME_TL")) + (if os_getenv("LUME_BP") == "" then "" else "_bp" + os_getenv("LUME_BP"))
+fn ld_cache_tag() = (if ld_dce() == "on" then "_dfe1" else "") + (if os_getenv("LUME_PROFILE") == "" then "" else "_prof") + (if os_getenv("LUME_COVER") == "on" then "_cov" else "") + (if os_getenv("LUME_FL") == "" then "" else "_fl" + os_getenv("LUME_FL")) + (if os_getenv("LUME_FL_LIMIT") == "" then "" else "_fll" + os_getenv("LUME_FL_LIMIT")) + (if os_getenv("LUME_RP") == "" then "" else "_rp" + os_getenv("LUME_RP")) + (if os_getenv("LUME_TL") == "" then "" else "_tl" + os_getenv("LUME_TL")) + (if os_getenv("LUME_BP") == "" then "" else "_bp" + os_getenv("LUME_BP"))
 fn ld_cache_file(root, kind, cid) = ld_cache_dir(root) + "/" + kind + "_" + cid + ld_cache_tag()
 
 ## 1 when tmp became path: by rename when /bin/mv exists (atomic for a reader), else by rewriting path
@@ -911,7 +912,46 @@ fn ld_libs_clean(ls) = match ls
 fn ld_lib_name(nm) = if os_platform() == "windows" and ld_suffix(nm, ".so") then slice(nm, 0, count(nm) - 3) + ".dll" else nm
 fn ld_libs_env(ldir) = if os_platform() == "windows" then (let old = os_getenv("PATH") in os_setenv("PATH", if old == "" then ldir else ldir + ";" + old)) else (let v = if os_platform() == "macos" then "DYLD_LIBRARY_PATH" else "LD_LIBRARY_PATH" in let old = os_getenv(v) in os_setenv(v, if old == "" then ldir else ldir + ":" + old))
 
-fn ld_test(root, source) = if fs_path_exists(source) == 0 then ctfail("native test cannot read " + source + "\n") else let stem = ld_scratch(root, "test") in let g = ld_test_gen(root, source, stem) in if lts_none(g) == 1 then (let z = ld_remove_if_present(stem + "-harness.map") in let w = ld_out("0 passed, 0 failed (no test of its own; the modules it imports are tested with their own files)\n") in 0) else let zc = os_unsetenv("LUME_TEST_COVERED") in let harness = stem + "-harness.src" in let written = fs_write_sync(harness, g.generated + "\n") in if written != 1 then ctfail("native test cannot write generated harness\n") else let binary = ld_exe(stem + "-bin") in let lspecs = ld_lib_specs(ld_lines(fs_read_file(source), 0)) in let ldir = stem + "-libs" in let lmk = if ld_isnil_list(lspecs) == 1 then 1 else fs_mkdir(ldir) in let libs = ld_libs_build(root, ld_probe_dir(source), ldir, lspecs) in let lenv = if ld_isnil_list(libs) == 1 then 1 else ld_libs_env(ldir) in let built = if ld_isnil_list(libs) == 1 then ld_build(root, harness, binary) else ld_build_native_options(root, harness, binary, "", "", "", libs, "", 0) in let probes = if built != 0 then Nil else ld_probes_build(root, ld_probe_dir(source), stem, ld_probe_specs(ld_lines(fs_read_file(source), 0))) in let trun = os_monotonic_ns() in let rc = if built != 0 then built else ld_wait_exit(if ld_test_serial(g.btext, 0) == 1 then ld_osrun_locked(binary) else hio_osrun(binary, Nil)) in let zt = (if built != 0 then 0 else ld_tm("tests run (the program itself)", trun)) in let zp = ld_probes_clean(probes) in let z1 = ld_build_clean(binary) in let z2 = fs_remove(harness) in let z3 = ld_remove_if_present(stem + "-harness.map") in let zl = ld_libs_clean(libs) in let zd = if ld_isnil_list(lspecs) == 1 then 1 else fs_rmdir(ldir) in rc
+## `lume test --coverage`: which functions, branches and arms the tests never run (testcover). Measured: the file itself and the modules of the program;
+## a module of the library only when it is named: `--coverage=text,json`. Several test files are added up.
+fn ldc_has(s, w) = ld_contains_at("," + s + ",", "," + w + ",", 0) == 1
+fn ldc_mods(ls, lib, cov) = match ls
+    Nil        => " "
+    Cons(h, t) =>
+        let p = ld_tab_at(h, 0) in
+        let nm = slice(h, 0, p) in
+        let mine = p < count(h) and (if ld_starts(cov, "=") == 1 then ldc_has(slice(cov, 1, count(cov)), nm) else nm == "@entry" or ld_starts(lts_norm(ld_chomp_cr(slice(h, p + 1, count(h)))), lib) == 0) in
+        (if mine then " " + nm else "") + ldc_mods(t, lib, cov)
+fn ldc_make(root, source, text, stem, cov) = if cov == "" then {text: text, sites: Nil, n: 0} else tcv_make(text, (if ld_starts(cov, "=") == 1 and not ldc_has(slice(cov, 1, count(cov)), ld_stem(source)) then "" else " @entry") + ldc_mods(ld_lines(fs_read_file(stem + "-harness.map"), 0), lts_norm(root + "/compiler/stage1") + "/", cov))
+fn ldc_read(cv, source, stem) =
+    let f = stem + ".cover" in
+    if cv.n == 0 then
+        Nil
+    else if fs_path_exists(f) == 0 then
+        (let w = fs_append_sync("/dev/stderr", "lume test: " + source + " ended before its last test and left no coverage\n") in Nil)
+    else
+        let marks = fs_read_file(f) in
+        let z = fs_remove(f) in
+        let m = fs_read_file(stem + "-harness.map") in
+        tcv_split(cv.sites, marks, fn(nm) => if nm == "@entry" then source else ld_map_file(m, nm))
+## the name of a module from the path of its file
+fn ld_stem(p) = let b = ld_base(lts_slash(p)) in if ld_suffix(b, ".src") then slice(b, 0, count(b) - 4) else if ld_suffix(b, ".lume") then slice(b, 0, count(b) - 5) else b
+fn ldc_want(args) = match args
+    Nil        => ""
+    Cons(h, t) => if h == "--coverage" then "all" else if ld_starts(h, "--coverage=") == 1 then slice(h, 10, count(h)) else ldc_want(t)
+fn ldc_all(root, fs, cov, acc) = match fs
+    Nil        => acc
+    Cons(h, t) => let r = ld_test_x(root, h, cov) in ldc_all(root, t, cov, {rc: if r.rc == 0 then acc.rc else 1, cover: tcv_merge(acc.cover, r.cover)})
+fn ldc_run(root, o, args) =
+    if o.json == 1 or o.jobs > 1 or ld_cb_has(args, "--changed") == 1 or ltm_slow_n() > 0 or ld_isnil_list(o.files) == 1 then
+        ctfail("lume test: --coverage[=<module>,..] takes test files, --own and --filter; not --json, --jobs, --changed or --slow\n")
+    else
+        let a = ldc_all(root, o.files, ldc_want(args), {rc: 0, cover: Nil}) in
+        let r = tcv_report(a.cover) in
+        let w = ld_out("\ncoverage\n" + r.text + (if r.all == 0 then "nothing was measured: no test ran, or no module of these names takes part, or they have no function besides the tests\n" else "in all: " + tcv_pct(r.hit, r.all) + " %, " + str(r.hit) + " of " + str(r.all) + " places ran\n")) in
+        ld_exit(a.rc)
+fn ld_test_x(root, source, cov) = if fs_path_exists(source) == 0 then ctfail("native test cannot read " + source + "\n") else let stem = ld_scratch(root, "test") in let g = ld_test_gen(root, source, stem) in if lts_none(g) == 1 then (let z = ld_remove_if_present(stem + "-harness.map") in let w = ld_out("0 passed, 0 failed (no test of its own; the modules it imports are tested with their own files)\n") in {rc: 0, cover: Nil}) else let zc = os_unsetenv("LUME_TEST_COVERED") in let harness = stem + "-harness.src" in let cv = ldc_make(root, source, g.generated, stem, cov) in let written = fs_write_sync(harness, cv.text + "\n") in if written != 1 then ctfail("native test cannot write generated harness\n") else let binary = ld_exe(stem + "-bin") in let lspecs = ld_lib_specs(ld_lines(fs_read_file(source), 0)) in let ldir = stem + "-libs" in let lmk = if ld_isnil_list(lspecs) == 1 then 1 else fs_mkdir(ldir) in let libs = ld_libs_build(root, ld_probe_dir(source), ldir, lspecs) in let lenv = if ld_isnil_list(libs) == 1 then 1 else ld_libs_env(ldir) in let zc2 = (if cov == "" then 0 else os_setenv("LUME_COVER", "on")) in let built = if ld_isnil_list(libs) == 1 then ld_build(root, harness, binary) else ld_build_native_options(root, harness, binary, "", "", "", libs, "", 0) in let zc3 = os_unsetenv("LUME_COVER") in let probes = if built != 0 then Nil else ld_probes_build(root, ld_probe_dir(source), stem, ld_probe_specs(ld_lines(fs_read_file(source), 0))) in let ze = (if cov == "" then 0 else os_setenv("LUME_COVER_OUT", stem + ".cover")) in let trun = os_monotonic_ns() in let rc = if built != 0 then built else ld_wait_exit(if ld_test_serial(g.btext, 0) == 1 then ld_osrun_locked(binary) else hio_osrun(binary, Nil)) in let zt = (if built != 0 then 0 else ld_tm("tests run (the program itself)", trun)) in let zp = ld_probes_clean(probes) in let z1 = ld_build_clean(binary) in let z2 = fs_remove(harness) in let ze2 = os_unsetenv("LUME_COVER_OUT") in let cover = ldc_read(cv, source, stem) in let z3 = ld_remove_if_present(stem + "-harness.map") in let zl = ld_libs_clean(libs) in let zd = if ld_isnil_list(lspecs) == 1 then 1 else fs_rmdir(ldir) in {rc: rc, cover: cover}
+fn ld_test(root, source) = (ld_test_x(root, source, "")).rc
 
 ## the same for a self-prove battery, output captured: {t: the raw wait status (0 = every test passed), tests: the number of `fn test_*` of the bundle}
 ## Windows has no /bin/sh: run the binary with root as the current directory, then restore it
@@ -2291,7 +2331,7 @@ fn ldt_len(xs) = match xs
     Cons(h, t) => 1 + ldt_len(t)
 fn ldt_opts(args, o) = match args
     Nil        => {files: ldt_rev(o.files, Nil), json: o.json, filter: o.filter, jobs: o.jobs}
-    Cons(h, t) => if h == "--own" or h == "--slow" or ld_starts(h, "--slow=") == 1 or ld_starts(h, "--results=") == 1 then ldt_opts(t, o) else if h == "--json" then ldt_opts(t, {files: o.files, json: 1, filter: o.filter, jobs: o.jobs}) else if h == "--filter" then ldt_opts(ld_cb_tail(t), {files: o.files, json: o.json, filter: ld_cb_head(t), jobs: o.jobs}) else if ld_starts(h, "--filter=") == 1 then ldt_opts(t, {files: o.files, json: o.json, filter: slice(h, 9, count(h)), jobs: o.jobs}) else if h == "--jobs" then ldt_opts(ld_cb_tail(t), {files: o.files, json: o.json, filter: o.filter, jobs: lv_num(ld_cb_head(t))}) else if ld_starts(h, "--jobs=") == 1 then ldt_opts(t, {files: o.files, json: o.json, filter: o.filter, jobs: lv_num(slice(h, 7, count(h)))}) else ldt_opts(t, {files: Cons(h, o.files), json: o.json, filter: o.filter, jobs: o.jobs})
+    Cons(h, t) => if h == "--own" or h == "--slow" or h == "--coverage" or ld_starts(h, "--coverage=") == 1 or ld_starts(h, "--slow=") == 1 or ld_starts(h, "--results=") == 1 then ldt_opts(t, o) else if h == "--json" then ldt_opts(t, {files: o.files, json: 1, filter: o.filter, jobs: o.jobs}) else if h == "--filter" then ldt_opts(ld_cb_tail(t), {files: o.files, json: o.json, filter: ld_cb_head(t), jobs: o.jobs}) else if ld_starts(h, "--filter=") == 1 then ldt_opts(t, {files: o.files, json: o.json, filter: slice(h, 9, count(h)), jobs: o.jobs}) else if h == "--jobs" then ldt_opts(ld_cb_tail(t), {files: o.files, json: o.json, filter: o.filter, jobs: lv_num(ld_cb_head(t))}) else if ld_starts(h, "--jobs=") == 1 then ldt_opts(t, {files: o.files, json: o.json, filter: o.filter, jobs: lv_num(slice(h, 7, count(h)))}) else ldt_opts(t, {files: Cons(h, o.files), json: o.json, filter: o.filter, jobs: o.jobs})
 ## the selection a nested `lume test` must not inherit is reset; the filter is this run's
 fn ldt_env(filter) = let a = os_unsetenv("LUME_TEST_REPORT") in let b = os_unsetenv("LUME_TEST_SHARD") in let c = os_unsetenv("LUME_TEST_SHARDS") in if filter == "" then os_unsetenv("LUME_TEST_FILTER") else os_setenv("LUME_TEST_FILTER", filter)
 fn ldt_ms(ns) = let us = (if ns < 0 then 0 else ns) / 1000 in str(us / 1000) + "." + lv_pad3(us % 1000)
@@ -2415,7 +2455,7 @@ fn ld_web_rest(args) = match args
     Nil        => Nil
     Cons(h, t) => if h == "--target" then ld_cb_tail(t) else if ld_starts(h, "--target=") == 1 then t else Cons(h, ld_web_rest(t))
 fn ld_web_wants(args) = let t = ld_w14_opt(args, "--target") in if t == "" then false else if ld_web_target(t) then true else ctfail("lume: run and test take --target wasm32-web-dom only (it runs in Node); build the other targets and run them where they belong\n")
-fn ld_test_entry(root, args) = if ld_web_wants(args) then ld_exit(ld_web_tests(root, lv_files(ld_web_rest(args)), 0)) else if ld_cb_has(args, "--changed") == 1 then ld_test_changed(root, args) else let o = ldt_opts(args, {files: Nil, json: 0, filter: "", jobs: 1}) in let ze = ldt_env(o.filter) in ldt_entry(root, o, o.files)
+fn ld_test_entry(root, args) = if ld_web_wants(args) then ld_exit(ld_web_tests(root, lv_files(ld_web_rest(args)), 0)) else if ld_cb_has(args, "--changed") == 1 and ldc_want(args) == "" then ld_test_changed(root, args) else let o = ldt_opts(args, {files: Nil, json: 0, filter: "", jobs: 1}) in let ze = ldt_env(o.filter) in if ldc_want(args) != "" then ldc_run(root, o, args) else ldt_entry(root, o, o.files)
 fn ldt_entry(root, o, files) = match files
     Nil        => ctfail("usage: lume_driver test [--json] [--filter <substring>] [--jobs <n>] [--own] [--slow[=<n>]] <source.src>...\n       lume_driver test --changed [--jobs <n>] [--slow[=<n>]] [<file or directory>...]\n")
     Cons(h, t) => if o.json == 1 or o.jobs > 1 or ltm_slow_n() > 0 or ltm_opt(ld_args_raw(2), "--results") != "" or (o.filter != "" and ld_isnil_list(t) == 0) then ldt_rendered(root, o.files, o) else if ld_isnil_list(t) == 1 then ld_exit(ld_test(root, h)) else ld_exit(ld_test_many(root, o.files, 0))
@@ -2912,7 +2952,7 @@ fn ld_cmd_table_text() = "" +
 "build;build;--json --timings --report --watch -o= --target= --incremental --memory --protect --profile= --lsym= --link= -l= -l* --emit-c-header= --build-timeout-ms= --subsystem= --manifest= --icon= --version-info= --dwarf -g --keep-proven-checks --critical --entry= --cert --cert-thin;;none|standard|hardened|max|debug|release|ship;;;<source.src>\n" +
 "debug;debug;--commands= -x= --dap;;;;L;<source.src> [program-arguments]\n" +
 "run;run;--json --timings --memory --profile --target=;;;;L;<source.src> [program-arguments]\n" +
-"test;test;--json --timings --changed --watch --own --slow --results= --filter= --jobs= --target=;;;ltest;;<source.src>...\n" +
+"test;test;--json --timings --changed --watch --own --coverage --coverage= --slow --results= --filter= --jobs= --target=;;;ltest;;<source.src>...\n" +
 "check;check;--json --timings --lex --changed --if-changed --full --watch;;;lcaas;;<source.src>\n" +
 "compile;compile;--json --run;;;;;<source.src>\n" +
 "fmt;fmt;--check --stdout;;;lfmt;;<source.src>...\n" +

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume test --coverage[=<module>,..]`: the functions, branches and arms of `match` that no test runs, with their lines; several test files are added up,
+  and what a process made by a test ran counts.
 - Loops over bytes keep plain numbers in processor registers, with one limit check for a group of reads (functions that end by calling
   themselves, with buffers and whole numbers as parameters). At 1080p on an i7-7700HQ: a 3x3 filter 4.7 ms (it took 38.5; C with -O2 3.7), a
   gain 3.6 ms (12.5; C 1.95), a sum with a remainder 11.5 ms (13.1; C 7.3). `LUME_TL=off` at build time turns it off. lasm: `cmovCC`.

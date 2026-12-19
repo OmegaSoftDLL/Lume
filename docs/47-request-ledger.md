@@ -203,7 +203,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 116 | Complete LSP | open |
 | 117 | More idiomatic examples (TLS server, QUIC client, vault, backpressure, fuzzed parser) | open |
 | 118 | `lume fuzz`, coverage guided | open |
-| 119 | `lume test --coverage` | open |
+| 119 | `lume test --coverage` | done, 2026-12-19: functions, branches and arms with their lines (`testcover.src`); cases in `scripts/devloop_selftest.src` |
 | 120 | Compiler architecture and contributing guide; a second maintainer | open; the person is the owner's decision |
 | 121 | Reproducible build and documented bootstrap | done: doc 43, `trust_root_gate` in the 439 tests |
 | 122 | Compatibility and deprecation policy | open |
@@ -285,3 +285,4 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 173 | Found here: one request that calls itself without end could take 4 GiB in a process of `httpd` | done 2026-12-18: `stack_limit` (`std/sysinfo`), `os_stack_limit`, the option `stack` of `httpd` (256 MiB), on Linux, Windows and macOS |
 | 174 | Found here: macOS refused `net_udp_send_to` with an IPv4 address on a socket bound to `::` (item 162 on the Mac) | done 2026-12-18: `__rt_udp_to` in the runtime writes it as `::ffff:a.b.c.d` |
 | 175 | Found here, in the round on macOS: `kafka_ok` did not compile any more ([C0012], a shift count of -1) | done 2026-12-18: the count became a literal when a call was replaced by the body of the function, in a branch that never runs. The check looks at the text of the program now (`lsh_chk`); `shift_dead_ok.src` |
+| 176 | A test that could not run says so: today the tests of the databases and queues answer `ok` without a server, and nothing of the module ran (found with --coverage) | open |
