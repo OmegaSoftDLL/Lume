@@ -142,7 +142,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 80 | Incremental build under 15 s: object cache per module in lumec and lasm | open |
 | 81 | Resident checker (server mode) | open: `--watch` exists |
 | 82 | Compiler memory of 2 to 4 GB | open |
-| 83 | Hot reload of a server | part, 2026-12-19: `next` in `std/httpd` (docs/51), and `lume run --watch`, no request lost under load on Windows, Linux and macOS, `scripts/httpd_next_selftest.src`, `scripts/runwatch_selftest.src`; left: `http3` |
+| 83 | Hot reload of a server | done, 2026-12-19: `next` in `std/httpd` (docs/51), HTTP/3 too (`httpd3_road.src`, with OpenSSL on Windows and Linux), and `lume run --watch`, no request lost under load on Windows, Linux and macOS, `scripts/httpd_next_selftest.src`, `scripts/runwatch_selftest.src` |
 
 ## K. Generated code (requests 80, 82 section 2)
 

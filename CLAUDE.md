@@ -29,7 +29,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-19, morning (read this first; what is below is older)
 
-- IN 2026.51.12: 83 (part: not with http3), `httpd` changes its program while it serves (option `next`, `hn_*` in httpd.src: the first process keeps the socket and lends it to
+- IN 2026.51.12: 83 without http3 (with it in the version after: `hq_elsewhere`, gen and proof in the identifiers), `httpd` changes its program while it serves (option `next`, `hn_*` in httpd.src: the first process keeps the socket and lends it to
   the next program through LUME_HTTPD_TAKE), `lume run --watch` (`lwr_*` in the driver); `os_kill` is Lume source (rt_fs.src) and reaches any process of the user on Windows.
 - INSTALLED: C:\Lume at the version 2026.51.12 (50 tools, 0 differ), channel `daily` on it. The Mac has the same code. The two homes are at
   fdf267af until the owner runs `_reinstall_homes2.sh`. NO whole battery since 9e023d32; the Acer is offline since 19:07 of 2026-12-18.

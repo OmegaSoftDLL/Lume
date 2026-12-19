@@ -1018,7 +1018,7 @@ fn hh_pump(s, c) = if c.st == 6 then hq_pump(s, c) else hh_pump2(s, c)
 fn hh_pump2(s0, c0) =
     let z0 = c0.z[0] in
     let s = (if z0.talk and c0.wq == "" then hh_feed(s0, c0.fd, hh_ss(s0, c0.fd)) else s0) in
-    let c = (if s.stop and not z0.bye then {c0 with z: [{z0 with bye: true, o: z0.o + h2_frame_bytes(7, 0, 0, h2_u32(z0.last) + h2_u32(0))}]} else c0) in
+    let c = (if s.stop and s.grace == 0 and not z0.bye then {c0 with z: [{z0 with bye: true, o: z0.o + h2_frame_bytes(7, 0, 0, h2_u32(z0.last) + h2_u32(0))}]} else c0) in
     let z = c.z[0] in
     if c.wq != "" then
         let n = net_send_some(c.fd, c.wq) in
@@ -1070,6 +1070,9 @@ fn hh_late2(s, c, l) = match l
 ## All the processes read one UDP socket. The first byte of the identifier in a packet says whose connection it is (modulo the number of
 ## processes): what belongs to another goes to it through a socket of its own on 127.0.0.1, after a key only they know. A connection is a
 ## c with st 6 in s.cs, under a number made of its identifier; its requests are in s.ss as those of HTTP/2 are, with e.h3.
+## The identifiers this side makes: whose (modulo the processes), the program (gen, one more for each that takes the place of another), four
+## random bytes, and two that prove it is one of these: while a program takes the place of another (`next`) both have connections on the one
+## socket, and a packet goes to the program it belongs to the same way (from: {gen, n, ports} of those before, until a time)
 ## s.qi: the connections by the identifier the client began with; s.qh: when each wants to be looked at (a heap {t, k, l, r}); s.half: how
 ## many have not proven their address. z: {q: the connection of quic, ctl: the control stream of this side, un: the streams of the client
 ## that are not requests {id, kind, b}, rd: the requests as they come {id, b, left, skip, ph: 0 before the headers, 1 the data, 2 after},
@@ -1092,7 +1095,45 @@ fn hq_open(o, port) =
             {err: "no system randomness", q: Nil}
         else
             let key = lcs_l2s(k.bytes) in
-            {err: "", q: [{u: u, port: port, n: hq_procs(o), ins: hq_inner(hq_procs(o), Nil), tag: slice(key, 0, 32), key: slice(key, 32, 64)}]}
+            {err: "", q: [{u: u, port: port, n: hq_procs(o), ins: hq_inner(hq_procs(o), Nil), tag: slice(key, 0, 32), key: slice(key, 32, 64), gen: 0, from: Nil, until: 0}]}
+## what the next program needs to go on with the socket: "gen tag key gen:n:port,port..", in one line
+fn hq_ports(is) = match is
+    Nil        => ""
+    Cons(h, t) => str(h.port) + (if t == Nil then "" else ",") + hq_ports(t)
+fn hq_inns(q) = match q
+    Nil        => ""
+    Cons(h, t) => str(h.gen) + ":" + str(h.n) + ":" + hq_ports(h.ins)
+fn hq_cut_at(s, c, i, from, acc) = if i >= count(s) then hd_rev(Cons(slice(s, from, i), acc), Nil) else if ord_at(s, i) == c then hq_cut_at(s, c, i + 1, i + 1, Cons(slice(s, from, i), acc)) else hq_cut_at(s, c, i + 1, from, acc)
+fn hq_nums(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(toint(h), hq_nums(t))
+fn hq_froms(ws) = match ws
+    Nil        => Nil
+    Cons(h, t) => let p = hq_cut_at(h, 58, 0, 0, Nil) in if count(p) != 3 then hq_froms(t) else Cons({gen: toint(p[0]), n: toint(p[1]), ports: hq_nums(hq_cut_at(p[2], 44, 0, 0, Nil))}, hq_froms(t))
+fn hq_taken(o, port) =
+    let f = o.from[0] in
+    let w = hn_words(f.h3, 0, 0, Nil) in
+    let ins = hq_inner(hq_procs(o), Nil) in
+    {err: "", q: [{u: f.u, port: port, n: hq_procs(o), ins: ins, tag: lcs_unhex(w[1]), key: lcs_unhex(w[2]), gen: toint(w[0]), from: hq_froms(hq_tail(hq_tail(hq_tail(w)))), until: hd_ms() + o.drain + 3000}]}
+fn hq_proof(qs, cid) = slice(lcs_hmac_sha256(qs.key, "cid " + slice(cid, 0, 6)), 0, 2)
+## 0: nothing to send on; 1: sent to the program before, or of a program after this one, that this one knows nothing about
+fn hq_elsewhere(s, qs, cid, d, ip, port) =
+    let g = (if count(cid) == 8 then ord_at(cid, 1) else qs.gen) in
+    if g == qs.gen or (s.o.from == Nil and buf_get(s.o.down, 1) == 0 and s.o.next == "") or hq_proof(qs, cid) != slice(cid, 6, 8) then
+        0
+    else
+        let b = hq_before(qs.from, g) in
+        if b != Nil and hd_ms() < qs.until then
+            let x = b[0] in
+            hq_sendon(s, qs, x.ports[ord_at(cid, 0) % x.n], d, ip, port)
+        else if (g - qs.gen + 256) % 256 < 128 then
+            1
+        else
+            0
+fn hq_before(l, g) = match l
+    Nil        => Nil
+    Cons(h, t) => if h.gen == g then [h] else hq_before(t, g)
+fn hq_sendon(s, qs, to, d, ip, port) = let z = net_udp_send_to(qs.ins[if s.k < qs.n then s.k else 0].u, "127.0.0.1", to, qs.tag + chr(count(ip)) + ip + qw_u16(port) + d) in 1
 fn hq_us() = os_monotonic_ns() / 1000
 fn hq_num(cid) = 2199023255552 + hq_num2(cid, 1, 0)
 fn hq_num2(cid, i, v) = if i == 6 then v else hq_num2(cid, i + 1, v * 256 + ord_at(cid, i))
@@ -1141,8 +1182,12 @@ fn hq_tick(s, at, v) = match v
 
 ## --- datagrams ---
 fn hq_in(s, fd, n) =
-    let d = net_udp_recv_from(fd, 2200) in
-    if d == "" or n == 0 then
+    let left = fd == s.o.q[0].u and buf_get(s.o.down, 1) == 1 in
+    let d = (if left then "" else net_udp_recv_from(fd, 2200)) in
+    if left then
+        let z = epoll_del(s.ep, fd) in
+        s
+    else if d == "" or n == 0 then
         s
     else
         let qs = s.o.q[0] in
@@ -1160,7 +1205,7 @@ fn hq_mine(s, qs, d, ip, port) =
         hq_take(s, qs, d, ip, port)
     else
         let to = qs.ins[owner] in
-        let z = net_udp_send_to(s.o.q[0].ins[if s.k < qs.n then s.k else 0].u, "127.0.0.1", to.port, qs.tag + chr(count(ip)) + ip + qw_u16(port) + d) in
+        let z = hq_sendon(s, qs, to.port, d, ip, port) in
         s
 fn hq_take(s, qs, d, ip, port) =
     let h = qw_head(d, 0) in
@@ -1169,11 +1214,13 @@ fn hq_take(s, qs, d, ip, port) =
     let w = (if c != Nil or not h.ok or h.kind == 4 or h.kind == 5 or count(h.dcid) < 8 then c else hq_began(s, h.dcid, hd_mget(s.qi, hq_num(h.dcid)))) in
     if w != Nil then
         hq_heard(s, w[0], d, ip, port)
+    else if h.ok and hq_elsewhere(s, qs, h.dcid, d, ip, port) == 1 then
+        s
     else
         let l = qc_look(h, count(d), qs.key) in
         if l.what == "say" then
             (let z = net_udp_send_to(qs.u, ip, port, l.d) in s)
-        else if l.what != "new" or s.stop or s.n >= s.o.conns then
+        else if l.what != "new" or s.stop and s.grace == 0 or s.n >= s.o.conns then
             s
         else
             let od = (if h.token == "" then "" else qc_untoken(qs.key, ip, port, h.token, os_unix_time())) in
@@ -1181,7 +1228,7 @@ fn hq_take(s, qs, d, ip, port) =
 fn hq_began(s, cid, v) = match v
     Nil        => Nil
     Cons(b, t) => if b.cid == cid then hd_mget(s.cs, b.k) else Nil
-fn hq_cid(s, qs) = let r = tl_rand(8) in let b = ord_at(r, 0) in let c = b - b % qs.n + s.k in chr(if c > 255 then c - qs.n else c) + slice(r, 1, 8)
+fn hq_cid(s, qs) = let r = tl_rand(8) in let b = ord_at(r, 0) in let c = b - b % qs.n + s.k in let i = chr(if c > 255 then c - qs.n else c) + chr(qs.gen) + slice(r, 2, 6) in i + hq_proof(qs, i)
 ## many connections whose address is not known to be theirs: the next ones prove it before anything is kept of them
 fn hq_retry(s, qs, h, ip, port) =
     let z = net_udp_send_to(qs.u, ip, port, qw_retry(240, h.dcid, h.scid, hq_cid(s, qs), qc_token(qs.key, ip, port, h.dcid, os_unix_time()))) in
@@ -1326,7 +1373,7 @@ fn hq_read(s, c, r, b, i, fin) =
                 (if hh_pseudo(h.hs) then hh_reset(s, c, r.id, 1) else hq_read(s, c, u, b, e, fin))
             else
                 let z = c.z[0] in
-                if z.bye or s.stop then
+                if z.bye or s.stop and s.grace == 0 then
                     hh_reset(s, c, r.id, 7)
                 else
                     let d = {c with z: [{z with rd: if end then hq_less(z.rd, r.id) else Cons(u, hq_less(z.rd, r.id))}]} in
@@ -1386,9 +1433,9 @@ fn hq_send(u, ip, port, ds) = match ds
 fn hq_pump(s, c) =
     let z0 = c.z[0] in
     let z1 = (if z0.q.up and z0.ctl < 0 then hq_settings(s, z0) else z0) in
-    let z = (if s.stop and not z1.bye and z1.ctl >= 0 then {z1 with bye: true, q: qc_write(z1.q, z1.ctl, h3_frame(7, qw_v(z1.next)), false)} else z1) in
+    let z = (if s.stop and s.grace == 0 and not z1.bye and z1.ctl >= 0 then {z1 with bye: true, q: qc_write(z1.q, z1.ctl, h3_frame(7, qw_v(z1.next)), false)} else z1) in
     let g = hq_fill(hh_ss(s, c.fd), z.q, s.now + s.o.wait, Nil, z.rd) in
-    let q1 = (if s.stop and g.l == Nil and g.q.st == 0 and (g.q.infl == 0 or not g.q.up) then qc_close(g.q, 256, "") else g.q) in
+    let q1 = (if s.stop and s.grace == 0 and g.l == Nil and g.q.st == 0 and (if g.q.up then g.q.infl == 0 else buf_get(s.o.down, 1) == 0) then qc_close(g.q, 256, "") else g.q) in
     let o = qc_out(q1, hq_us()) in
     let n = hq_send(s.o.q[0].u, o.q.ip, o.q.port, o.ds) in
     let a = hh_setss(s, c.fd, g.l) in
@@ -1706,8 +1753,10 @@ fn hd_event(s, v) = match v
     Nil        => s
     Cons(c, t) => if c.st == 3 then hd_flush(s, c) else if c.st == 5 then hh_event(s, c) else if c.wq == "" then hd_read(s, c) else let d = hd_ctlgo(s, c) in hd_read(hd_keepc(s, d), d)
 ## no more connections; the silent ones end, the others have their answer first. When another program takes the place of this one, the silent ones
-## stay as well, for the next request on them may be under way: its answer says that the connection ends
-fn hd_stop(s) = let p = hd_pause(s) in hd_quiet({p with stop: true, end: s.now + s.o.drain}, hd_mlate(s.cs, 0 - 1, Nil))
+## stay as well, for the next request on them may be under way: its answer says that the connection ends. HTTP/2 and HTTP/3 have a word for it
+## (GOAWAY, with the last request that is taken): first with the largest number there is, and what was under way is still answered; after `grace`
+## with the real one
+fn hd_stop(s) = let p = hd_pause(s) in hd_quiet({p with stop: true, grace: if buf_get(s.o.down, 1) == 1 then s.now + hd_min(1500, s.o.drain / 2) else 0, end: s.now + s.o.drain}, hd_mlate(s.cs, 0 - 1, Nil))
 ## the first process is no more: its end of the pipe is closed (looked at by itself, so that the wait is for sockets only)
 fn hd_orphan(s) = not s.stop and (epoll_wait_ev(s.pep, 0)).tag >= 0
 fn hd_quiet(s, fds) = match fds
@@ -1715,7 +1764,17 @@ fn hd_quiet(s, fds) = match fds
     Cons(h, t) => hd_quiet(hd_quiet1(s, hd_mget(s.cs, h)), t)
 fn hd_quiet1(s, v) = match v
     Nil        => s
-    Cons(c, t) => if c.st == 0 and c.buf == "" then (if buf_get(s.o.down, 1) == 1 then s else hd_gone(s, c)) else if c.st == 5 or c.st == 6 then hh_pump(s, c) else s
+    Cons(c, t) => if c.st == 0 and c.buf == "" then (if buf_get(s.o.down, 1) == 1 then s else hd_gone(s, c)) else if c.st == 5 or c.st == 6 then hh_pump(s, if s.grace > 0 then hd_away(c) else c) else s
+fn hd_away(c) =
+    let z = c.z[0] in
+    if z.bye then
+        c
+    else if c.st == 5 then
+        {c with z: [{z with o: z.o + h2_frame_bytes(7, 0, 0, h2_u32(2147483647) + h2_u32(0))}]}
+    else if z.ctl < 0 then
+        c
+    else
+        {c with z: [{z with q: qc_write(z.q, z.ctl, h3_frame(7, qw_v(4611686018427387900)), false)}]}
 fn hd_late(s, fds) = match fds
     Nil        => s
     Cons(h, t) => hd_late(hd_late1(s, hd_mget(s.cs, h)), t)
@@ -1733,7 +1792,7 @@ fn hd_clock(s) =
         let g = hd_listen({s with now: now, sweep: now + 500, sec: sec, date: if sec == s.sec then s.date else hd_date(sec), top: if sec == s.sec then s.top else hd_top(s.o, hd_date(sec))}) in
         let l = hd_late(if hd_istls(g.o) and now >= g.klook then hd_rekeys(g) else g, hd_mlate(g.cs, now, Nil)) in
         let m = (if l.ticks then (let t = hd_msoon(l.cs, l.sweep) in {l with sweep: if t <= now then now + 1 else t}) else l) in
-        if hd_orphan(m) then hd_stop(m) else m
+        if hd_orphan(m) then hd_stop(m) else if m.grace > 0 and now >= m.grace then hd_quiet({m with grace: 0}, hd_mlate(m.cs, 0 - 1, Nil)) else m
 fn hd_wait(s) = let n = sys_call(232, s.ep, buf_addr(s.ev), 64, hd_waits(s), 0) in if n < 0 then 0 else n
 fn hd_loop(s) =
     let n = hd_wait(s) in
@@ -1753,7 +1812,7 @@ fn hd_serve(o, app, l, pipe, k) =
     let u = (if o.q == Nil then 0 - 1 else let x = epoll_add(ep, o.q[0].u, o.q[0].u, 1) in o.q[0].u) in
     let ui = (if o.q == Nil or k >= hq_procs(o) then 0 - 1 else let i = o.q[0].ins[k] in let x = epoll_add(ep, i.u, i.u, 1) in i.u) in
     let sec = os_unix_time() in
-    hd_loop({k: k, u: u, ui: ui, qi: Nil, qh: Nil, half: 0, o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, ticks: false, sec: sec, date: hd_date(sec), top: hd_top(o, hd_date(sec)), env: env, paused: false, way: 0, most: 1, stop: false, end: 0, again: 0 - 1, keys: (hd_allkeys(o)).ks, kat: hd_stamp(o), klook: 0, ca: if o.clients == "" then Nil else tlsd_roots(fs_read_file(o.clients))})
+    hd_loop({k: k, u: u, ui: ui, qi: Nil, qh: Nil, half: 0, o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, ticks: false, sec: sec, date: hd_date(sec), top: hd_top(o, hd_date(sec)), env: env, paused: false, way: 0, most: 1, stop: false, grace: 0, end: 0, again: 0 - 1, keys: (hd_allkeys(o)).ks, kat: hd_stamp(o), klook: 0, ca: if o.clients == "" then Nil else tlsd_roots(fs_read_file(o.clients))})
 
 ## --- the processes -----------------------------------------------------------------------------------------------------------------
 ## the first process listens, starts the others and starts again the ones that die; each of them ends when the first is no more. Asked to
@@ -1846,7 +1905,7 @@ fn hd_watch(o, app, l, p, sw, ws) =
 ## the pipe whose end asks to stop, and the address.
 ## sw: mine: the processes of this program serve; path: the program that serves now; stamp: of the file, as last looked at;
 ##     cur, new: Nil or [{pid, stop, ready, path, until}]; old: the ones that were asked to end; wait: no start before this time
-fn hn_sw0(o) = {mine: true, path: os_arg_at(0), stamp: 0 - 2, cur: Nil, new: Nil, old: Nil, wait: 0, told: o.from == Nil}
+fn hn_sw0(o) = {mine: true, path: os_arg_at(0), stamp: 0 - 2, cur: Nil, new: Nil, old: Nil, gen: 0, wait: 0, told: o.from == Nil, until: 4611686018427387903}
 fn hn_words(s, i, from, acc) = if i >= count(s) then hd_rev(Cons(slice(s, from, i), acc), Nil) else if ord_at(s, i) == 32 then hn_words(s, i + 1, i + 1, Cons(slice(s, from, i), acc)) else hn_words(s, i + 1, from, acc)
 ## Windows: what goes into another program is the handle behind the descriptor (1013), which is a descriptor there again (1012)
 fn hn_hand(fd) = if os_platform() == "windows" then sys_call(1013, fd, 0, 0, 0, 0) else fd
@@ -1859,17 +1918,19 @@ fn hn_lend(fd, on) =
         sys_call(72, fd, 2, 1 - on, 0, 0)
 fn hn_taken(o, app, ws) =
     let z = os_unsetenv("LUME_HTTPD_TAKE") + os_unsetenv("LUME_HTTPD_NEXT") in
-    if count(ws) != 5 then
+    if count(ws) != 6 then
         "LUME_HTTPD_TAKE is not what a server writes there"
     else if ws[3] != o.ip or toint(ws[4]) != o.port then
         "next: the server before this one listens on " + ws[3] + ":" + ws[4] + ", this one on " + o.ip + ":" + str(o.port) + ": start it again to change the address"
-    else if o.http3 == 1 then
-        "next: a server with http3 cannot take the place of another while it runs"
+    else if (ws[5] == "-") == (o.http3 == 1) then
+        "next: the server before this one " + (if o.http3 == 1 then "does not have" else "has") + " http3: start it again to change that"
     else
         let w = (if os_platform() == "windows" then net_close(sys_call(41, 2, 1, 0, 0, 0)) else 0) in
-        let f = {l: hn_grip(toint(ws[0]), 5), ready: hn_grip(toint(ws[1]), 1), stop: hn_grip(toint(ws[2]), 1)} in
-        let c = hn_lend(f.l, 0) + hn_lend(f.ready, 0) + hn_lend(f.stop, 0) in
-        hd_run({o with next: "", from: [f]}, app)
+        let f = {l: hn_grip(toint(ws[0]), 5), ready: hn_grip(toint(ws[1]), 1), stop: hn_grip(toint(ws[2]), 1), u: if ws[5] == "-" then 0 - 1 else hn_grip(toint(ws[5]), 5), h3: ""} in
+        let c = hn_lend(f.l, 0) + hn_lend(f.ready, 0) + hn_lend(f.stop, 0) + (if f.u < 0 then 0 else hn_lend(f.u, 0) + net_set_nonblocking(f.u, 1)) in
+        hd_run({o with next: "", from: [{f with h3: hn_gotline(f.stop, "")}]}, app)
+## a line the other side wrote, without its end; what there is when the other side is gone
+fn hn_gotline(fd, acc) = let c = hn_got1(fd) in if c < 0 or c == 10 or count(acc) > 60000 then acc else hn_gotline(fd, acc + chr(c))
 fn hn_ended_pipe(fd) =
     let ep = epoll_create_fd() in
     let a = epoll_add(ep, fd, 1, 1) in
@@ -1884,19 +1945,26 @@ fn hn_tell(o, sw) =
     if sw.told or buf_get(o.down, 2) == 0 then
         sw
     else
-        let a = os_fd_write((o.from[0]).ready, "1") in
+        let a = os_fd_write((o.from[0]).ready, "1" + hq_inns(o.q) + "\n") in
         let z = net_close((o.from[0]).ready) in
         {sw with told: true}
 fn hn_argv(i) = if i >= os_arg_count() then Nil else Cons(os_arg_at(i), hn_argv(i + 1))
 fn hn_line(s, i) = if i >= count(s) or ord_at(s, i) == 10 or ord_at(s, i) == 13 then slice(s, 0, i) else hn_line(s, i + 1)
 fn hn_say(s) = os_fd_write(2, "httpd: " + s + "\n")
 ## r: the new program writes there when it is ready; s: its end asks the new program to stop
-fn hn_start(o, l, p, path) =
+## what goes first through the pipe: for http3, what hq_taken reads
+fn hn_lines(gs) = match gs
+    Nil        => ""
+    Cons(h, t) => (if h.h3 == "" then "" else " " + h.h3) + hn_lines(t)
+fn hn_h3(o, sw) = match o.q
+    Nil        => "\n"
+    Cons(q, t) => str((sw.gen + 1) % 256) + " " + lcs_hex(q.tag) + " " + lcs_hex(q.key) + (if hd_ms() < sw.until then " " + hq_inns(o.q) else "") + hn_lines(hd_app(sw.cur, sw.old)) + "\n"
+fn hn_start(o, l, p, path, h3) =
     let r = os_pipe_new() in
     let s = os_pipe_new() in
     let keep = hn_lend(r / 10000, 0) + hn_lend(s % 10000, 0) + hn_lend(p % 10000, 0) + hn_lend(p / 10000, 0) in
-    let give = hn_lend(r % 10000, 1) + hn_lend(s / 10000, 1) + hn_lend(l, 1) in
-    let e = os_setenv("LUME_HTTPD_TAKE", str(hn_hand(l)) + " " + str(hn_hand(r % 10000)) + " " + str(hn_hand(s / 10000)) + " " + o.ip + " " + str(o.port)) in
+    let give = hn_lend(r % 10000, 1) + hn_lend(s / 10000, 1) + hn_lend(l, 1) + (if o.q == Nil then 0 else hn_lend(o.q[0].u, 1)) + os_fd_write(s % 10000, h3) in
+    let e = os_setenv("LUME_HTTPD_TAKE", str(hn_hand(l)) + " " + str(hn_hand(r % 10000)) + " " + str(hn_hand(s / 10000)) + " " + o.ip + " " + str(o.port) + " " + (if o.q == Nil then "-" else str(hn_hand(o.q[0].u)))) in
     let args = hn_argv(1) in
     let pid = sys_call(57, 0, 0, 0, 0, 0) in
     if pid == 0 then
@@ -1904,8 +1972,8 @@ fn hn_start(o, l, p, path) =
         let y = os_exit(127) in
         Nil
     else
-        let z = os_unsetenv("LUME_HTTPD_TAKE") + hn_lend(l, 0) + net_close(r % 10000) + net_close(s / 10000) in
-        if pid < 0 then (let y = net_close(r / 10000) + net_close(s % 10000) in Nil) else [{pid: pid, stop: s % 10000, ready: r / 10000, path: path, until: hd_ms() + 60000, k: 0, t: hd_ms()}]
+        let z = os_unsetenv("LUME_HTTPD_TAKE") + hn_lend(l, 0) + (if o.q == Nil then 0 else hn_lend(o.q[0].u, 0)) + net_close(r % 10000) + net_close(s / 10000) in
+        if pid < 0 then (let y = net_close(r / 10000) + net_close(s % 10000) in Nil) else [{pid: pid, stop: s % 10000, ready: r / 10000, path: path, until: hd_ms() + 60000, k: 0, t: hd_ms(), h3: ""}]
 fn hn_got1(fd) = let b = buf_new(8) in let n = sys_call(0, fd, buf_addr(b), 1, 0, 0) in if n == 1 then buf_get(b, 0) else 0 - 1
 ## replaced by a newer program, and not asked to stop with the whole server
 fn hn_soft(o) = os_stop_asked() == 0 and hn_replaced(o) and hn_got1((o.from[0]).stop) == 110
@@ -1919,8 +1987,9 @@ fn hn_turn(o, l, p, sw) = match sw.new
     Cons(n, t) =>
         if hn_ended_pipe(n.ready) then
             let up = hn_got1(n.ready) in
+            let h3 = (if up == 49 then hn_gotline(n.ready, "") else "") in
             let z = net_close(n.ready) in
-            if up == 49 then hn_up(o, p, sw, n) else hn_fails(sw, n, "ended before it was ready")
+            if up == 49 then hn_up(o, p, sw, {n with h3: h3}) else hn_fails(sw, n, "ended before it was ready")
         else if hd_ms() > n.until then
             let z = net_close(n.ready) in
             hn_fails(sw, n, "was not ready in 60 seconds")
@@ -1942,9 +2011,9 @@ fn hn_look(o, l, p, sw, at0) =
     else
         sw
 fn hn_begin(o, l, p, sw, path) =
-    let n = hn_start(o, l, p, path) in
+    let n = hn_start(o, l, p, path, hn_h3(o, sw)) in
     let z = (if n == Nil then hn_say("no process for " + path) else 0) in
-    {sw with new: n, wait: hd_ms() + 1000}
+    {sw with new: n, gen: sw.gen + 1, wait: hd_ms() + 1000}
 fn hn_fails(sw, n, why) =
     let k = os_kill(n.pid, 9) + net_close(n.stop) in
     let z = hn_say(n.path + " " + why + (if sw.mine or sw.cur != Nil then "; " + sw.path + " goes on" else "")) in
@@ -1955,7 +2024,7 @@ fn hn_up(o, p, sw, n) =
     let a = (if sw.mine then buf_set(o.down, 1, 1) else o.down) in
     let b = (if sw.mine then net_close(p % 10000) else 0) in
     let c = (if sw.cur == Nil then 0 else os_fd_write((sw.cur[0]).stop, "n") + net_close((sw.cur[0]).stop)) in
-    {sw with mine: false, path: n.path, cur: [n], new: Nil, old: hd_app(sw.cur, sw.old)}
+    {sw with mine: false, until: if sw.mine then hd_ms() + o.drain + 3000 else sw.until, path: n.path, cur: [n], new: Nil, old: hd_app(sw.cur, sw.old)}
 fn hn_gen_gone(o, sw, pid) =
     if sw.cur != Nil and (sw.cur[0]).pid == pid then
         let c = sw.cur[0] in
@@ -1998,7 +2067,7 @@ fn hd_clients_err(o) =
         ""
 fn httpd_run(opts, app) =
     let t = os_getenv("LUME_HTTPD_TAKE") in
-    let free = opts.http3 != 1 and su_mine(os_getenv("LUME_SUPERVISOR")) == "" in
+    let free = su_mine(os_getenv("LUME_SUPERVISOR")) == "" in
     let env = (if opts.next == "" and free then os_getenv("LUME_HTTPD_NEXT") else "") in
     let gone = os_unsetenv("LUME_HTTPD_NEXT") in
     let o0 = {opts with down: buf_shared(3), next: if opts.next == "" then env else opts.next} in
@@ -2007,8 +2076,6 @@ fn httpd_run(opts, app) =
     else if o0.next == "" or free then
         let on = (if env != "" then fs_write_sync(env + ".on", str(os_getpid())) else 0) in
         hd_run(o0, app)
-    else if o0.http3 == 1 then
-        "next: a server with http3 cannot change its program while it runs"
     else
         "next: not inside supervise_run, the new program would start all of its children again"
 fn hd_run(o, app) =
@@ -2025,7 +2092,7 @@ fn hd_run(o, app) =
     else if l < 0 then
         "cannot listen on " + o.ip + ":" + str(o.port)
     else
-        let h3 = hq_open(o, net_local_port(l)) in
+        let h3 = (if o.from != Nil and o.http3 == 1 then hq_taken(o, net_local_port(l)) else hq_open(o, net_local_port(l))) in
         if h3.err != "" then (let z = net_close(l) in h3.err) else hd_run2({o with q: h3.q}, app, l)
 fn hd_run2(o0, app, l) =
     let procs = (if o0.workers > 0 then o0.workers else cpu_limit()) in

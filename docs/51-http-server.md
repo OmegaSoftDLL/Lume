@@ -225,12 +225,14 @@ echo /srv/shop/shop-42 > /srv/shop/current.new && mv /srv/shop/current.new /srv/
 - When a process of the new program has done its `setup` (the database answers), the old processes take no more connections and finish the
   answers they began. A connection that is silent is not cut either: its next request has its answer, which says that the connection ends. They
   are gone after `drain` ms at most.
+- HTTP/2 and HTTP/3 clients are told (GOAWAY) and the requests that were under way for 1.5 s more are still answered. With HTTP/3 both programs have
+  connections on one UDP socket meanwhile: a packet finds the program of its connection by the identifier in it.
 - A program that is missing, that ends, or that is not ready in 60 seconds changes nothing: the one before goes on and the standard error says why.
   To go back, write the old path.
 - The first process stays for as long as the server lives: for systemd or a container it is one service, with one process number. It starts again a
   program that breaks, and asked to stop it stops whichever serves.
 - Started again later, the server looks at the file first: it is always the program named there that serves.
-- The new program must listen on the same address: another address is a stop and a start. It does not go with `http3: 1` or inside `supervise_run`.
+- The new program must listen on the same address: another address is a stop and a start. The same for `http3`: on in both or off in both. It does not go inside `supervise_run`.
   Whoever may write in that file chooses what runs: keep it, and its folder, for the account that deploys.
 
 While you write it, `lume run --watch server.src` does the same by itself: a source is written, the program is built beside, and the server changes
