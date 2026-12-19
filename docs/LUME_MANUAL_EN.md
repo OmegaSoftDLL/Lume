@@ -415,6 +415,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.
             `net_tcp_accept_now(l)` (a connection that waits on the listener, -11 when none does; it never waits, also when
             several processes share the listener, where `net_tcp_accept` may wait for ever on Windows).
+            `net_tcp_abort(fd)` (closes at once: the other side sees a reset, and no port stays in use for minutes).
             One loop serving many clients: `net_set_nonblocking(fd, on)`, `net_send_some(fd, data)` (bytes taken,
             0 when the buffer is full, -1 on error; no SIGPIPE), `net_recv_some(fd, max)` -> n > 0 / 0 closed /
             -2 nothing now / -1 error, `epoll_add(ep, fd, tag, events)`, `epoll_mod`, `epoll_del(ep, fd)`,

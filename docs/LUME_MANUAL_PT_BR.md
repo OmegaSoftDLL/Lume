@@ -399,6 +399,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    `net_tcp_accept_now(l)` (uma conexao que espera no socket de escuta, -11 se nao ha nenhuma; nunca
                    espera, mesmo com varios processos no mesmo socket, caso em que `net_tcp_accept` pode esperar
                    para sempre no Windows).
+                   `net_tcp_abort(fd)` (fecha na hora: o outro lado ve um reset, e nenhuma porta fica ocupada por minutos).
                    Um laco atendendo muitos clientes: `net_set_nonblocking(fd, ligado)`, `net_send_some(fd, dados)`
                    (bytes aceitos, 0 com o buffer cheio, -1 no erro; sem SIGPIPE), `net_recv_some(fd, max)` -> n > 0 /
                    0 fechado / -2 nada agora / -1 erro, `epoll_add(ep, fd, tag, eventos)`, `epoll_mod`,
