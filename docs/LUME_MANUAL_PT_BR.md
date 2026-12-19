@@ -340,7 +340,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   quando o heap passaria desse tamanho; `LUME_GC_HEADROOM=<bytes>` (mesmos sufixos) limita quanto o heap
   cresce alem dos bytes vivos antes da proxima coleta (por padrao ela vem em tres vezes os bytes vivos,
   nunca abaixo de 8 MiB: uma folga menor troca tempo por memoria; abaixo de 64 KiB conta como 64 KiB);
-  `LUME_GC=on|off`; `LUME_GC_STRESS=<n>` coleta a cada n alocacoes.
+  `LUME_GC=on|off`; `LUME_GC_STRESS=<n>` coleta a cada n alocacoes; `LUME_CRASH_FILE=<caminho>` guarda cada
+  parada por erro nesse arquivo (so o dono le): programa, processo, hora UTC, memoria, mensagem e a pilha de
+  chamadas, tambem para o texto de `ctfail`. Serve a um servico sem terminal. Estouro de recursao, acesso invalido a
+  memoria e limite de heap tambem mostram a pilha; a linha repetida e contada, e 64 linhas e o maximo.
 
 ## 5.3 E-Capsules Reprodutiveis (`std.capsule`)
 - `lume capsule seal <arq.src> -o <saida.lcaps>` Sela codigo, entradas, saidas e SHA-256.
@@ -447,6 +450,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (segundos desde o
                   boot), `cpu_times()` -> `{user, system, idle, total}` em ms desde o boot somando todas as CPUs
                   (amostre duas vezes para uma taxa), `process_names()` -> lista de `{pid, name}`;
+                  `process_info(pid)` -> `{path, parent}`; `fs_real_path(p)` -> o nome sem atalhos;
                   `stack_limit(bytes)` -> 1: as chamadas deste processo podem ocupar essa memoria (todo programa pode
                   ocupar 4 GiB; o `httpd` da 256 MiB a cada processo seu, opcao `stack`),
                   `fs_size(caminho)` -> bytes (0 se ausente),
@@ -1337,6 +1341,8 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume +stable <comando> ...             O comando pelas ferramentas da versao que `stable` nomeia (qualquer canal ou
                                          versao; LUME_CHANNEL=stable faz isso em todo comando). Uma versao nunca e
                                          regravada: uma nova nunca muda a que esta em uso.
+  Uma instalacao nunca muda debaixo de um comando que a usa: o instalador diz quem usa, espera ate 600 s
+                                         (LUME_INSTALL_WAIT=<s>, ou `no`), e um comando iniciado nesse tempo espera.
   lume channel add <versao> [--from=PASTA]  Copia uma instalacao (esta, se nada for dito) como versao, cada
                                          arquivo relido; docs/what-may-break.md precisa ter um texto para ela.
   lume channel set <canal> <versao>      Move um canal. `stable` pede os relatorios de duas baterias completas

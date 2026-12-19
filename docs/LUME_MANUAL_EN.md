@@ -306,6 +306,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   failing `.bad` program and the corrected `.fixed.src`).
 - A run-time error (exit 3) prints the call stack after its message: `  at NAME (file.src:LINE)`, innermost first. The
   last line is the program's top level, `  at <top level> (file.src:LINE)`, with the line of the `print` that was running.
+  A stack overflow, an invalid memory access and the heap cap print it too. A line that would repeat the one above it is counted,
+  `  (the line above, 261935 times more)`, and 64 lines is the most. `LUME_CRASH_FILE=<path>` in the environment of the program
+  appends every stop to that file as well (readable by its owner only): the program, the process, the time in UTC, the memory, the message
+  and the calls, also for the text of `ctfail`. It is for a service, which has no terminal to write to.
 - `lume certify <file.src> --json`     Emit standalone cryptographic proof certificate.
 - `lume verify-cert <file.src>`        Replay proof certificate in standalone `lcert` kernel.
 - `lume build --cert <file.src>`       Proof-carrying binary: write `<out>.lcert` beside the binary (binary sha256 + certificate + embedded self-contained source).
@@ -359,7 +363,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     once the heap would pass that size; `LUME_GC_HEADROOM=<bytes>` (same suffixes) bounds how far the
     heap grows past the live bytes before the next collection (by default the next one comes at three
     times the live bytes, never under 8 MiB: a smaller headroom trades time for memory; under 64 KiB
-    counts as 64 KiB); `LUME_GC=on|off`; `LUME_GC_STRESS=<n>` collects on every n-th allocation.
+    counts as 64 KiB); `LUME_GC=on|off`; `LUME_GC_STRESS=<n>` collects on every n-th allocation;
+    `LUME_CRASH_FILE=<path>` keeps each stop on an error, with its calls, in that file.
 
 ## 5.3 Tamper-Evident E-Capsules (`std.capsule` & `lume capsule`)
 - Seal execution traces, inputs, outputs, and SHA-256 digests into reproducible capsules:
@@ -462,7 +467,9 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `cpu_limit()` -> the processors this program may use (the limit of its container, pod or systemd unit)
             `mem_info()` -> `{total_bytes, available_bytes, free_bytes}`, `uptime_secs()` (seconds since boot),
             `cpu_times()` -> `{user, system, idle, total}` ms since boot over all CPUs (sample twice for a ratio),
-            `process_names()` -> a list of `{pid, name}`; `fs_size(path)` -> bytes (0 if missing),
+            `process_names()` -> a list of `{pid, name}`; `process_info(pid)` -> `{path, parent}`;
+            `fs_real_path(path)` -> the name with links followed and short names in full;
+            `fs_size(path)` -> bytes (0 if missing),
             `fs_is_dir(path)` -> 1 / 0 (a `/tmp` or `/c/...` path is accepted on Windows), `fs_mtime_ns(path)` ->
             when it was last written, in nanoseconds since 1970 UTC (0 if missing). All of it on Linux,
             Windows and macOS (there: sysctl, and a Mach message to the host port for the CPU counters).
@@ -1357,6 +1364,8 @@ named by LUME_TEST_BROWSERS.
   lume +stable <command> ...             The command by the tools of the version that `stable` names (any channel or
                                          version; LUME_CHANNEL=stable does it for every command). A version is never
                                          written again, so a new one never changes the one in use.
+  An installation never changes under a command that uses it: the installer says who does, waits up to 600 s
+                                         (LUME_INSTALL_WAIT=<s>, or `no`), and a command started meanwhile waits too.
   lume channel add <version> [--from=DIR]   Copies an installation (this one by default) as a version, each file
                                          read back; docs/what-may-break.md must have a text for it.
   lume channel set <channel> <version>   Moves a channel. `stable` asks for the reports of two whole batteries of
