@@ -297,6 +297,10 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   programa `.bad` que falha e o `.fixed.src` corrigido).
 - Um erro em tempo de execucao (exit 3) mostra a pilha depois da mensagem: `  at NOME (arquivo.src:LINHA)`, da mais interna para fora. A
   ultima linha e o nivel superior do programa, `  at <top level> (arquivo.src:LINHA)`, com a linha do `print` que estava rodando.
+  LINHA e a linha onde o comando comeca: o `let`, o braco de um `match`, ou o que vem depois do ultimo `let`. Onde isso
+  nao pode ser dito com certeza (dois lets de mesmo nome que foram unidos, um laco mantido em registradores, um modulo
+  de um build `--incremental`) e a linha do `fn`. Um contrato que nao vale tambem mostra as chamadas. `LUME_LINES=off
+  lume build ...` deixa os comandos de fora (arquivo um pouco menor).
 - `lume certify <arquivo.src> --json`  Gera certificado criptografico de prova.
 - `lume heal <arquivo.src>`            Repara automaticamente contratos violados!
 - `lume equiv <spec.src> <rapido.src>` Prova que duas funcoes fazem a mesma coisa.

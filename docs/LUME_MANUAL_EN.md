@@ -308,6 +308,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   failing `.bad` program and the corrected `.fixed.src`).
 - A run-time error (exit 3) prints the call stack after its message: `  at NAME (file.src:LINE)`, innermost first. The
   last line is the program's top level, `  at <top level> (file.src:LINE)`, with the line of the `print` that was running.
+  LINE is the line where the statement begins: the `let`, the arm of a `match`, or what comes after the last `let`. Where
+  that cannot be told for certain (two lets of one name that were merged, a tight loop kept in registers, a module of an
+  `--incremental` build) it is the line of the `fn`. A contract that does not hold tells the calls too. `LUME_LINES=off
+  lume build ...` leaves the statements out (a slightly smaller file).
   A stack overflow, an invalid memory access and the heap cap print it too. A line that would repeat the one above it is counted,
   `  (the line above, 261935 times more)`, and 64 lines is the most. `LUME_CRASH_FILE=<path>` in the environment of the program
   appends every stop to that file as well (readable by its owner only): the program, the process, the time in UTC, the memory, the message

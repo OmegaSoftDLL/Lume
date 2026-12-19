@@ -338,7 +338,7 @@ A shift count outside 0..63 stops the program (`lume: shift count outside 0..63`
 refused when compiling ([C0012]).
 
 Failing and catching (stable): `ctfail(s)` fails with the program's own message s. Outside a try, s is written to
-stderr as it is (no newline added, no call stack) and the program exits 3. `__lume_try_begin()` opens a try and
+stderr as it is (no newline added, no call stack: the text is the program's own) and the program exits 3. `__lume_try_begin()` opens a try and
 answers 0; when a run-time error or a `ctfail` happens before the matching `__lume_try_end()`, control comes back to
 that `__lume_try_begin()` call, which then answers 1, and `__lume_try_msg()` gives the message (`ctfail`'s s as it
 is, a runtime error's text with its newline, `""` when nothing failed yet; it is not cleared afterwards).
