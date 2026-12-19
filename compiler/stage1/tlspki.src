@@ -147,7 +147,7 @@ fn rk_sp1(k, m) =
     let ck = k.cp.k in
     let m1 = bn_fw(bn_from_bytes(crypto_modexp(m, k.dp, k.pb)), ck) in
     let m2 = bn_from_bytes(crypto_modexp(m, k.dq, k.qb)) in
-    let m2p = (if k.even then bn_ctsubm(bn_fw(m2, ck), k.cp.mb, k.cp) else bn_fw(bn_mod(m2, k.p), ck)) in
+    let m2p = (if k.even then bn_ctsubm(bn_fw(m2, ck), k.cp.mb, k.cp) else bn_fw(bn_from_bytes(crypto_modexp(bn_to_bytes(m2, count(k.qb)), pki_byte(1), k.pb)), ck)) in
     let h = bn_mmb(bn_mmb(bn_ctsubm(m1, m2p, k.cp), k.cp.r2b, k.cp), k.qi, k.cp) in
     bn_add(m2, bn_mul(bn_towlist(h, ck), k.q))
 ## EMSA-PSS-ENCODE (RFC 8017 9.1.1)
@@ -324,7 +324,7 @@ fn der_len_list(xs) = match xs
 
 ## --- X.509 ------------------------------------------------------------------------------------------------------------
 fn oid_hex(s, e) = lcs_hex(der_body(s, e))
-fn x509_bad(err) = {ok: 0, err: err, tbs: "", sigalg: "", sig: "", issuer: "", subject: "", nb: 0, na: 0, key: {kind: "", n: "", e: "", curve: "", pub: ""}, ca: false, dns: Nil, ips: Nil, eku: Nil}
+fn x509_bad(err) = {ok: 0, err: err, tbs: "", sigalg: "", sig: "", issuer: "", subject: "", nb: 0, na: 0, key: {kind: "", n: "", e: "", curve: "", pub: ""}, ca: false, pathlen: 0 - 1, has_ku: false, ku_certsign: false, dns: Nil, ips: Nil, eku: Nil}
 fn x509_sigalg(h) =
     if h == "2a864886f70d01010b" then
         "rsa-sha256"
@@ -355,35 +355,72 @@ fn x509_key(s, spki) =
     let ks = der_kids(s, spki.start, spki.end) in
     let alg = der_nth(ks, 0) in
     let bits = der_nth(ks, 1) in
-    let aks = der_kids(s, alg.start, alg.end) in
-    let oid = oid_hex(s, der_nth(aks, 0)) in
-    let kb = slice(s, bits.start + 1, bits.end) in
-    if oid == "2a864886f70d010101" then
-        x509_rsakey(kb)
-    else if oid == "2a8648ce3d0201" then
-        {kind: "ec", n: "", e: "", curve: if oid_hex(s, der_nth(aks, 1)) == "2a8648ce3d030107" then "p256" else if oid_hex(s, der_nth(aks, 1)) == "2b81040022" then "p384" else "unsupported", pub: kb}
-    else
+    if spki.tag != 48 or der_len_list(ks) < 2 or alg.tag != 48 or bits.tag != 3 or bits.end <= bits.start or ord_at(s, bits.start) != 0 then
         {kind: "unsupported", n: "", e: "", curve: "", pub: ""}
+    else
+        let aks = der_kids(s, alg.start, alg.end) in
+        let oid = oid_hex(s, der_nth(aks, 0)) in
+        let kb = slice(s, bits.start + 1, bits.end) in
+        if oid == "2a864886f70d010101" then
+            x509_rsakey(kb)
+        else if oid == "2a8648ce3d0201" then
+            {kind: "ec", n: "", e: "", curve: if oid_hex(s, der_nth(aks, 1)) == "2a8648ce3d030107" then "p256" else if oid_hex(s, der_nth(aks, 1)) == "2b81040022" then "p384" else "unsupported", pub: kb}
+        else
+            {kind: "unsupported", n: "", e: "", curve: "", pub: ""}
 fn x509_rsakey(kb) =
     let sq = der_at(kb, 0) in
     let n = der_at(kb, sq.start) in
     let e = der_at(kb, n.end) in
     {kind: "rsa", n: pki_strip0(der_body(kb, n)), e: der_body(kb, e), curve: "", pub: ""}
-## extensions: basicConstraints CA flag and the subjectAltName dNSName entries
+## extensions: basicConstraints (CA + pathLenConstraint), keyUsage (keyCertSign), SAN, EKU; reject duplicate OIDs and unknown critical extensions (RFC 5280 4.2)
+fn x509_seen(oid, xs) = match xs
+    Nil        => false
+    Cons(h, t) => h == oid or x509_seen(oid, t)
+fn x509_uint(s, e) = x509_uint_go(s, e.start, e.end, 0)
+fn x509_uint_go(s, i, end, acc) = if i >= end then acc else if acc > 1000000 then acc else x509_uint_go(s, i + 1, end, acc * 256 + ord_at(s, i))
+fn x509_bc(s, v) =
+    let sq = der_at(s, v.start) in
+    if sq.tag != 48 then
+        {ca: false, pathlen: 0 - 1}
+    else
+        let ks = der_kids(s, sq.start, sq.end) in
+        let k0 = der_nth(ks, 0) in
+        let ca = k0.tag == 1 and k0.end > k0.start and ord_at(s, k0.start) != 0 and k0.end <= sq.end in
+        let k1 = der_nth(ks, 1) in
+        let pl = (if ca and der_len_list(ks) >= 2 and k1.tag == 2 and k1.end > k1.start and ord_at(s, k1.start) < 128 then x509_uint(s, k1) else 0 - 1) in
+        {ca: ca, pathlen: pl}
+fn x509_ku_certsign(s, v) =
+    let bs = der_at(s, v.start) in
+    bs.tag == 3 and bs.end > bs.start + 1 and bit_and(ord_at(s, bs.start + 1), 4) != 0
 fn x509_exts(s, ext, acc) = match ext
     Nil        => acc
-    Cons(h, t) => x509_exts(s, t, x509_ext1(s, der_kids(s, h.start, h.end), acc))
+    Cons(h, t) => if acc.err != "" then acc else x509_exts(s, t, x509_ext1(s, der_kids(s, h.start, h.end), acc))
 fn x509_ext1(s, ks, acc) =
-    let oid = oid_hex(s, der_nth(ks, 0)) in
-    let v = der_nth(ks, der_len_list(ks) - 1) in
-    if oid == "551d13" then
-        {ca: x509_ca(s, v), dns: acc.dns, ips: acc.ips, eku: acc.eku}
-    else if oid == "551d11" then
-        {ca: acc.ca, dns: x509_san(s, v), ips: x509_san_ips(s, v), eku: acc.eku}
-    else if oid == "551d25" then
-        {ca: acc.ca, dns: acc.dns, ips: acc.ips, eku: x509_eku(s, v)}
+    let ln = der_len_list(ks) in
+    let oe = der_nth(ks, 0) in
+    let oid = oid_hex(s, oe) in
+    let ce = (if ln == 3 then der_nth(ks, 1) else {tag: 0 - 1, start: 0, end: 0, at: 0}) in
+    let crit = ln == 3 and ce.tag == 1 and ce.end > ce.start and ord_at(s, ce.start) != 0 in
+    let v = der_nth(ks, ln - 1) in
+    if (ln != 2 and ln != 3) or oe.tag != 6 or (ln == 3 and ce.tag != 1) or v.tag != 4 then
+        {acc with err: "malformed X.509 extension"}
+    else if x509_seen(oid, acc.seen) then
+        {acc with err: "duplicate X.509 extension"}
     else
-        acc
+        let s2 = Cons(oid, acc.seen) in
+        if oid == "551d13" then
+            let bc = x509_bc(s, v) in
+            {acc with ca: bc.ca, pathlen: bc.pathlen, seen: s2}
+        else if oid == "551d11" then
+            {acc with dns: x509_san(s, v), ips: x509_san_ips(s, v), seen: s2}
+        else if oid == "551d25" then
+            {acc with eku: x509_eku(s, v), seen: s2}
+        else if oid == "551d0f" then
+            {acc with has_ku: true, ku_certsign: x509_ku_certsign(s, v), seen: s2}
+        else if crit then
+            {acc with err: "unsupported critical extension " + oid}
+        else
+            {acc with seen: s2}
 ## the purposes of the key (extended key usage, RFC 5280 4.2.1.12): the OIDs in hexadecimal; Nil when the certificate names none
 fn x509_eku(s, v) = let sq = der_at(s, v.start) in let xs = x509_oids(s, der_kids(s, sq.start, sq.end)) in if xs == Nil then ["none"] else xs
 fn x509_oids(s, ks) = match ks
@@ -425,22 +462,34 @@ fn x509_parse(der) =
 fn x509_parse2(der, tbs, sa, sg) =
     let ks0 = der_kids(der, tbs.start, tbs.end) in
     let ks = if (der_nth(ks0, 0)).tag == 160 then x509_drop1(ks0) else ks0 in
+    let tbs_sa = der_nth(ks, 1) in
     let issuer = der_nth(ks, 2) in
     let val = der_nth(ks, 3) in
     let subj = der_nth(ks, 4) in
     let spki = der_nth(ks, 5) in
     let vk = der_kids(der, val.start, val.end) in
-    let ex = x509_extlist(der, ks) in
-    let sak = der_kids(der, sa.start, sa.end) in
-    {ok: 1, err: "", tbs: slice(der, tbs.at, tbs.end), sigalg: x509_sigalg(oid_hex(der, der_nth(sak, 0))), sig: slice(der, sg.start + 1, sg.end), issuer: slice(der, issuer.at, issuer.end), subject: slice(der, subj.at, subj.end), nb: x509_time(der, der_nth(vk, 0)), na: x509_time(der, der_nth(vk, 1)), key: x509_key(der, spki), ca: ex.ca, dns: ex.dns, ips: ex.ips, eku: ex.eku}
+    if der_len_list(ks) < 6 or der_len_list(vk) != 2 or sa.tag != 48 or tbs_sa.tag != 48 or val.tag != 48 or spki.tag != 48 or sg.end <= sg.start or ord_at(der, sg.start) != 0 then
+        x509_bad("malformed certificate")
+    else if slice(der, tbs_sa.at, tbs_sa.end) != slice(der, sa.at, sa.end) then
+        x509_bad("signature algorithm mismatch")
+    else
+        let ex = x509_extlist(der, ks) in
+        if ex.err != "" then
+            x509_bad(ex.err)
+        else
+            let sak = der_kids(der, sa.start, sa.end) in
+            {ok: 1, err: "", tbs: slice(der, tbs.at, tbs.end), sigalg: x509_sigalg(oid_hex(der, der_nth(sak, 0))), sig: slice(der, sg.start + 1, sg.end), issuer: slice(der, issuer.at, issuer.end), subject: slice(der, subj.at, subj.end), nb: x509_time(der, der_nth(vk, 0)), na: x509_time(der, der_nth(vk, 1)), key: x509_key(der, spki), ca: ex.ca, pathlen: ex.pathlen, has_ku: ex.has_ku, ku_certsign: ex.ku_certsign, dns: ex.dns, ips: ex.ips, eku: ex.eku}
 fn x509_drop1(xs) = match xs
     Nil        => Nil
     Cons(h, t) => t
 fn x509_extlist(der, ks) = match ks
-    Nil        => {ca: false, dns: Nil, ips: Nil, eku: Nil}
+    Nil        => {ca: false, pathlen: 0 - 1, has_ku: false, ku_certsign: false, dns: Nil, ips: Nil, eku: Nil, seen: Nil, err: ""}
     Cons(h, t) => if h.tag == 163 then
             let sq = der_at(der, h.start) in
-            x509_exts(der, der_kids(der, sq.start, sq.end), {ca: false, dns: Nil, ips: Nil, eku: Nil})
+            if sq.tag != 48 then
+                {ca: false, pathlen: 0 - 1, has_ku: false, ku_certsign: false, dns: Nil, ips: Nil, eku: Nil, seen: Nil, err: "malformed extensions"}
+            else
+                x509_exts(der, der_kids(der, sq.start, sq.end), {ca: false, pathlen: 0 - 1, has_ku: false, ku_certsign: false, dns: Nil, ips: Nil, eku: Nil, seen: Nil, err: ""})
         else
             x509_extlist(der, t)
 ## a signature made by key over data with the certificate's algorithm name
@@ -529,14 +578,19 @@ fn pkk_rsaid(cs, leaf, k) =
         {ok: 1, err: "", certs: cs, leaf: leaf, d: "", kind: "rsa", rsa: k.rsa}
 
 ## --- names and chains -------------------------------------------------------------------------------------------------
-## a host matches a dNSName exactly or through one leading wildcard label (*.example.org matches a.example.org only)
+## a host matches a dNSName exactly or through one leading wildcard label (*.example.org matches a.example.org only; no TLD wildcards)
 fn pki_dot(s, i) = if i >= count(s) then 0 - 1 else if at(s, i) == "." then i else pki_dot(s, i + 1)
+fn pki_has_star(s, i) = if i >= count(s) then false else at(s, i) == "*" or pki_has_star(s, i + 1)
 fn pki_hostmatch(host, name) =
-    if name == host then
+    if host == "" or pki_has_star(host, 0) then
+        false
+    else if name == host then
         true
     else if count(name) > 2 and slice(name, 0, 2) == "*." then
+        let suf = slice(name, 2, count(name)) in
+        let nd = pki_dot(suf, 0) in
         let d = pki_dot(host, 0) in
-        d > 0 and slice(host, d, count(host)) == slice(name, 1, count(name))
+        nd > 0 and nd < count(suf) - 1 and not pki_has_star(suf, 0) and d > 0 and slice(host, d, count(host)) == slice(name, 1, count(name))
     else
         false
 fn pki_anyhost(host, ns) = match ns
@@ -553,14 +607,15 @@ fn pki_anyip(ip, xs) = match xs
     Cons(h, t) => if h == ip then true else pki_anyip(ip, t)
 fn pki_names_host(leaf, host) = let ip = pki_host_ip(host) in if ip != "" then pki_anyip(ip, leaf.ips) else pki_anyhost(ht_lc(host), leaf.dns)
 fn pki_timeok(c, now) = c.nb >= 0 and c.na >= 0 and now >= c.nb and now <= c.na
-## the anchor (parsed) whose subject is the issuer and whose key checks the signature
-fn pki_anchor(c, anchors) = match anchors
+## the anchor (parsed) whose subject is the issuer, is a valid CA for this depth/purpose, and whose key checks the signature
+fn pki_ca_ok(pa, depth, purpose) = pa.ca and (pa.pathlen < 0 or depth <= pa.pathlen) and (not pa.has_ku or pa.ku_certsign) and (pa.eku == Nil or pki_for(pa.eku, purpose))
+fn pki_anchor(c, anchors, now, depth, purpose) = match anchors
     Nil        => false
     Cons(a, t) => let pa = x509_parse(a) in
-        if pa.ok == 1 and pa.subject == c.issuer and pki_sigcheck(pa.key, c.sigalg, c.tbs, c.sig) then
+        if pa.ok == 1 and pki_timeok(pa, now) and pki_ca_ok(pa, depth, purpose) and pa.subject == c.issuer and pki_sigcheck(pa.key, c.sigalg, c.tbs, c.sig) then
             true
         else
-            pki_anchor(c, t)
+            pki_anchor(c, t, now, depth, purpose)
 fn pki_isanchor(der, anchors) = match anchors
     Nil        => false
     Cons(a, t) => if a == der then true else pki_isanchor(der, t)
@@ -582,19 +637,19 @@ fn x509_verify_for(chain, anchors, host, now, purpose) = match chain
         else if leaf.eku != Nil and not pki_for(leaf.eku, purpose) then
             "the certificate is not for this use (its extended key usage)"
         else
-            pki_walk(leaf, leafd, rest, anchors, now, 0)
-fn pki_walk(c, der, rest, anchors, now, depth) =
+            pki_walk(leaf, leafd, rest, anchors, now, 0, purpose)
+fn pki_walk(c, der, rest, anchors, now, depth, purpose) =
     if depth > 6 then
         "chain too long"
     else if pki_timeok(c, now) == false then
         "certificate outside its validity period"
     else if pki_isanchor(der, anchors) then
         ""
-    else if pki_anchor(c, anchors) then
+    else if pki_anchor(c, anchors, now, depth, purpose) then
         ""
     else
-        pki_next(c, rest, anchors, now, depth)
-fn pki_next(c, rest, anchors, now, depth) = match rest
+        pki_next(c, rest, anchors, now, depth, purpose)
+fn pki_next(c, rest, anchors, now, depth, purpose) = match rest
     Nil         => "no trusted root for the chain"
     Cons(nd, t) => let n = x509_parse(nd) in
         if n.ok == 0 then
@@ -603,10 +658,16 @@ fn pki_next(c, rest, anchors, now, depth) = match rest
             "chain out of order"
         else if n.ca == false then
             "intermediate is not a CA"
+        else if n.pathlen >= 0 and depth > n.pathlen then
+            "intermediate path length constraint exceeded"
+        else if n.has_ku and not n.ku_certsign then
+            "intermediate key usage does not permit certificate signing"
+        else if n.eku != Nil and not pki_for(n.eku, purpose) then
+            "intermediate extended key usage does not permit this use"
         else if pki_sigcheck(n.key, c.sigalg, c.tbs, c.sig) == false then
             "bad certificate signature (" + c.sigalg + ")"
         else
-            pki_walk(n, nd, t, anchors, now, depth + 1)
+            pki_walk(n, nd, t, anchors, now, depth + 1, purpose)
 
 ## --- PEM ----------------------------------------------------------------------------------------------------------------
 fn pki_b64v(c) =

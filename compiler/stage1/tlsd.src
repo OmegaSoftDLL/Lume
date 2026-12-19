@@ -38,7 +38,7 @@ fn tlsd_key(cert, key) = pki_identity(cert, key)
 ## rk, wk: the keys of what is read and written; rs, ws: the secrets they come from; hs: bytes of messages that are not whole;
 ## tr: the messages so far; want: the Finished the client has to send; skip: how much early data may still be thrown away
 fn td_nok() = {key: "", iv: "", seq: 0}
-fn tlsd_new(keys, protocols) = {qp: "", qr: "", qo: "", hr: "", hw: "", alert: 0, prove: Nil, ask: false, ca: Nil, need: false, fk: "", peer: "", sg: 0, open: 0, closed: 0, err: "", alpn: "", sni: "", st: 0, keys: keys, protos: protocols, buf: "", hs: "", tr: "", suite: 0, g: 0, rnd: "", sid: "", rk: td_nok(), wk: td_nok(), rs: "", ws: "", next: "", want: "", skip: 65536, eof: 0, o: Nil, d: Nil}
+fn tlsd_new(keys, protocols) = {qp: "", qr: "", qo: "", hr: "", hw: "", alert: 0, prove: Nil, ask: false, ca: Nil, need: false, fk: "", peer: "", sg: 0, open: 0, closed: 0, err: "", alpn: "", sni: "", st: 0, keys: keys, protos: protocols, buf: "", hs: "", tr: "", suite: 0, g: 0, rnd: "", sid: "", rk: td_nok(), wk: td_nok(), rs: "", ws: "", next: "", want: "", skip: 65536, ccs: 0, empties: 0, kupd: 0, eof: 0, o: Nil, d: Nil}
 fn tlsd_clients(t, roots, required) = tlsd_ask(t, pki_pem_certs(roots), required)
 ## a name is being proven (ACME, RFC 8737): to a client that names only the protocol acme-tls/1, f(name) gives the certificate of the proof, [key] as
 ## tlsd_key makes it, or Nil. t.alpn is then "acme-tls/1": the connection is closed, nothing is said on it
@@ -96,33 +96,36 @@ fn td_go(t) =
 fn td_record(t, k, rec) =
     let m = count(rec) - 5 in
     if k == 20 and t.st != 3 and m == 1 and ord_at(rec, 5) == 1 and t.tr + t.hs != "" then
-        t
+        (if t.ccs >= 1 then td_stop(t, 10, "too many ChangeCipherSpec records") else {t with ccs: t.ccs + 1})
     else if k == 21 and t.st != 3 then
         td_over(t, if m == 2 then "the client refused the handshake (alert " + str(ord_at(rec, 6)) + ")" else "an alert that cannot be read")
     else if k == 22 and t.st < 2 and m > 0 then
         td_msgs({t with hs: t.hs + slice(rec, 5, 5 + m)})
-    else if k == 23 and t.st == 1 and t.hs == "" and t.skip >= m then
+    else if k == 23 and t.st == 1 and t.hs == "" and m > 0 and t.skip >= m then
         {t with skip: t.skip - m}
     else if k == 23 and t.st >= 2 then
         td_sealed(t, rec)
     else
         td_stop(t, 10, "a record that has no place here")
 fn td_sealed(t, rec) =
-    let r = (if count(rec) < 22 then {ok: 0, ctype: 0, data: "", k: t.rk} else tl_open(t.suite, t.rk, rec)) in
-    if r.ok == 0 then
-        (if (t.st == 2 or t.st == 5) and t.rk.seq == 0 and t.skip >= count(rec) then {t with skip: t.skip - count(rec)} else td_stop(t, 20, "a record that does not open"))
-    else if count(r.data) > 16384 then
-        td_stop(t, 22, "a record that is too long")
+    if t.rk.seq >= 16777216 then
+        td_stop(t, 10, "too many records under one key")
     else
-        let s = {t with rk: r.k} in
-        if r.ctype == 23 and t.st == 3 and t.hs == "" then
-            (if r.data == "" then s else {s with d: Cons(r.data, s.d)})
-        else if r.ctype == 22 and r.data != "" then
-            td_msgs({s with hs: s.hs + r.data})
-        else if r.ctype == 21 and count(r.data) == 2 then
-            if ord_at(r.data, 1) == 0 and t.st == 3 then {s with eof: 1, buf: ""} else td_over(s, if ord_at(r.data, 1) == 0 then "the client left" else "the client ended it (alert " + str(ord_at(r.data, 1)) + ")")
+        let r = (if count(rec) < 22 then {ok: 0, ctype: 0, data: "", k: t.rk} else tl_open(t.suite, t.rk, rec)) in
+        if r.ok == 0 then
+            (if (t.st == 2 or t.st == 5) and t.rk.seq == 0 and t.skip >= count(rec) then {t with skip: t.skip - count(rec)} else td_stop(t, 20, "a record that does not open"))
+        else if count(r.data) > 16384 then
+            td_stop(t, 22, "a record that is too long")
         else
-            td_stop(s, 10, "a record that has no place here")
+            let s = {t with rk: r.k} in
+            if r.ctype == 23 and t.st == 3 and t.hs == "" then
+                (if r.data == "" then (if s.empties >= 16 then td_stop(s, 10, "too many empty records") else {s with empties: s.empties + 1}) else {s with d: Cons(r.data, s.d), empties: 0})
+            else if r.ctype == 22 and r.data != "" then
+                td_msgs({s with hs: s.hs + r.data})
+            else if r.ctype == 21 and count(r.data) == 2 then
+                if ord_at(r.data, 1) == 0 and t.st == 3 then {s with eof: 1, buf: ""} else td_over(s, if ord_at(r.data, 1) == 0 then "the client left" else "the client ended it (alert " + str(ord_at(r.data, 1)) + ")")
+            else
+                td_stop(s, 10, "a record that has no place here")
 
 ## --- messages ------------------------------------------------------------------------------------------------------------------
 fn td_msgs(t) =
@@ -204,9 +207,11 @@ fn td_newer(s) = tl_label(s, "traffic upd", "", 32)
 fn td_update(t, m) =
     if count(m) != 5 or ord_at(m, 4) > 1 then
         td_stop(t, 50, "a KeyUpdate that cannot be read")
+    else if t.kupd >= 64 then
+        td_stop(t, 10, "too many KeyUpdate messages")
     else
         let s = td_newer(t.rs) in
-        let u = {t with rs: s, rk: tl_keys(s, td_klen(t.suite))} in
+        let u = {t with rs: s, rk: tl_keys(s, td_klen(t.suite)), kupd: t.kupd + 1} in
         if ord_at(m, 4) == 1 then td_rekey(u) else u
 fn td_rekey(t) =
     let x = tl_seal(t.suite, t.wk, 22, tl_byte(24) + tl_u24(1) + tl_byte(0)) in
@@ -396,4 +401,13 @@ fn td_write(t, ctype, data, i) =
         let x = tl_seal(t.suite, t.wk, ctype, if i == 0 and e == n then data else slice(data, i, e)) in
         td_write({td_say(t, x.rec) with wk: x.k}, ctype, data, e)
 fn tlsd_out(t, data) = if t.open != 1 then {t: t, out: ""} else let w = td_write(t, 23, data, 0) in {t: {w with o: Nil}, out: td_cat(w.o)}
-fn tlsd_end(t) = if t.open != 1 then {t: t, out: ""} else let x = tl_seal(t.suite, t.wk, 21, tl_byte(1) + tl_byte(0)) in {t: {t with wk: x.k, st: 4, open: 0, closed: 1}, out: x.rec}
+fn tlsd_end(t) =
+    if t.open != 1 then
+        {t: t, out: ""}
+    else
+        let t1 = (if t.wk.seq >= 4194304 and t.st == 3 then td_rekey(t) else t) in
+        if t1.wk.seq >= 16777216 then
+            {t: {t1 with st: 4, open: 0, closed: 1}, out: ""}
+        else
+            let x = tl_seal(t1.suite, t1.wk, 21, tl_byte(1) + tl_byte(0)) in
+            {t: {t1 with wk: x.k, st: 4, open: 0, closed: 1}, out: x.rec}

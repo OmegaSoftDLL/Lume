@@ -43,6 +43,7 @@
 ##                                              (`use std/sqlite`, ...): {ok, os, open, sym, call, cstr, str_at, bytes_at}
 ## @link libc.so.6
 ## @link libffi.so.8
+use cabi_elf
 use fs_sha256_file
 
 extern "c" fn dlopen(path: str, flags: int) -> int
@@ -113,16 +114,26 @@ fn cabi_sys_dirs() =
         ["/usr/lib", "/usr/lib/system"]
     else
         ["/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/lib64", "/lib64", "/usr/lib", "/lib", "/usr/local/lib"]
-## stat (system call 4): st_mode at 24, st_uid at 28 (x86-64)
-fn cabi_stat(path) =
+## stat (4) and lstat (6): st_mode at 24, st_uid at 28 (x86-64). Symlinks must be root-owned and their target
+## must be root-owned and not group/world-writable.
+fn cabi_stat_sc(nr, path) =
     let st = buf_new(160) in
     let p = cabi_cstr(path) in
-    let rc = sys_call(4, buf_addr(p), buf_addr(st), 0, 0, 0) in
+    let rc = sys_call(nr, buf_addr(p), buf_addr(st), 0, 0, 0) in
     if rc != 0 or buf_len(p) == 0 then
         {ok: 0, mode: 0, uid: 0 - 1}
     else
         {ok: 1, mode: bit_and(buf_get_u64le(st, 24), 4294967295), uid: bit_and(buf_get_u64le(st, 28), 4294967295)}
-fn cabi_root_only(path) = let s = cabi_stat(path) in s.ok == 1 and s.uid == 0 and bit_and(s.mode, 18) == 0
+fn cabi_stat(path) = cabi_stat_sc(4, path)
+fn cabi_root_only(path) =
+    let ls = cabi_stat_sc(6, path) in
+    if ls.ok != 1 or ls.uid != 0 then
+        false
+    else if bit_and(ls.mode, 61440) == 40960 then
+        let s = cabi_stat_sc(4, path) in
+        s.ok == 1 and s.uid == 0 and bit_and(s.mode, 18) == 0
+    else
+        bit_and(ls.mode, 18) == 0
 fn cabi_dir_of(p, i) = if i <= 0 then "/" else if at(p, i) == "/" then slice(p, 0, i) else cabi_dir_of(p, i - 1)
 fn cabi_has_dotdot(p, i) =
     if i + 2 > count(p) then
@@ -186,7 +197,29 @@ fn cabi_pump(m, fd, total) =
         total
     else
         0 - 1
-## The copy is named by its hash and closed in a program this one starts (MFD_CLOEXEC 1).
+## The copy is named by its hash, closed on exec, and sealed against writes/resizing (MFD_CLOEXEC | MFD_ALLOW_SEALING = 3,
+## F_ADD_SEALS = 1033, SEAL|SHRINK|GROW|WRITE = 15).
+fn cabi_read_fd_loop(fd, b, pos, n) =
+    if pos >= n then
+        pos
+    else
+        let r = sys_call(0, fd, buf_addr(b) + pos, n - pos, 0, 0) in
+        if r <= 0 then
+            (if r == 0 then pos else 0 - 1)
+        else
+            cabi_read_fd_loop(fd, b, pos + r, n)
+fn cabi_read_fd_buf(fd) =
+    let st = buf_new(160) in
+    let rc = sys_call(5, fd, buf_addr(st), 0, 0, 0) in
+    let sz = if rc == 0 then buf_get_u64le(st, 48) else 0 - 1 in
+    if sz <= 0 or sz > 268435456 then
+        buf_new(0)
+    else
+        let sk = sys_call(8, fd, 0, 0, 0, 0) in
+        let b = buf_new(sz) in
+        let got = cabi_read_fd_loop(fd, b, 0, sz) in
+        let sk2 = sys_call(8, fd, 0, 0, 0, 0) in
+        if got == sz then b else buf_new(0)
 fn cabi_private_copy(path, sha) =
     let p = cabi_cstr(path) in
     let fd = sys_call(2, buf_addr(p), 0, 0, 0, 0) in
@@ -194,14 +227,15 @@ fn cabi_private_copy(path, sha) =
         0 - 1
     else
         let nm = cabi_cstr("lume-chameleon-" + cabi_copy_name(sha)) in
-        let m = sys_call(319, buf_addr(nm), 1, 0, 0, 0) in
+        let m = sys_call(319, buf_addr(nm), 3, 0, 0, 0) in
         if m < 0 or buf_len(nm) == 0 then
             let c = sys_call(3, fd, 0, 0, 0, 0) in
             0 - 1
         else
             let n = cabi_pump(m, fd, 0) in
             let c = sys_call(3, fd, 0, 0, 0, 0) in
-            if n <= 0 then
+            let sealed = if n <= 0 then 0 - 1 else sys_call(72, m, 1033, 15, 0, 0) in
+            if n <= 0 or sealed < 0 then
                 let c2 = sys_call(3, m, 0, 0, 0, 0) in
                 0 - 1
             else
@@ -266,7 +300,8 @@ fn cabi_open_pinned_mac(path, sha256_hex) =
         cabi_fail("refused: " + path + " cannot be read")
     else
         let got = fs_sha256_file(cabi_fd_path(k.fd)) in
-        let lib = if got != want then cabi_fail("refused: " + path + " has SHA-256 " + got + ", not the pinned one") else cabi_mac_load(k, "/" + want, path) in
+        let chk = if got != want then {ok: 0, err: "refused: " + path + " has SHA-256 " + got + ", not the pinned one"} else cabi_macho_check(cabi_read_fd_buf(k.fd), Nil) in
+        let lib = if chk.ok != 1 then cabi_fail(chk.err) else cabi_mac_load(k, "/" + want, path) in
         let c = cabi_mac_copy_done(k) in
         lib
 ## the path of an open descriptor; on macOS /dev/fd/N shares the file position, so it is set back to the start
@@ -292,7 +327,8 @@ fn cabi_linux_fds(s, start, i, want, m) =
 fn cabi_linux_load(m, sha, path) =
     let h = cabi_linux_fds(fs_read_dir("/proc/self/fd"), 0, 0, "/memfd:lume-chameleon-" + cabi_copy_name(sha) + " (deleted)", m) in
     if h == 0 then
-        cabi_load(cabi_fd_path(m), 2, path)
+        let lib = cabi_load(cabi_fd_path(m), 2, path) in
+        if lib.ok == 1 then lib else (let c = sys_call(3, m, 0, 0, 0, 0) in lib)
     else
         let c = sys_call(3, m, 0, 0, 0, 0) in
         {ok: 1, h: h, err: ""}
@@ -315,7 +351,12 @@ fn cabi_open_pinned(path, sha256_hex) =
                 let c = sys_call(3, m, 0, 0, 0, 0) in
                 cabi_fail("refused: " + path + " has SHA-256 " + got + ", not the pinned one")
             else
-                cabi_linux_load(m, got, path)
+                let chk = cabi_elf_check(cabi_read_fd_buf(m), Nil) in
+                if chk.ok != 1 then
+                    let c = sys_call(3, m, 0, 0, 0, 0) in
+                    cabi_fail(chk.err)
+                else
+                    cabi_linux_load(m, got, path)
 ## --- a pinned library with dependencies of its own ----------------------------------------------------------------
 ## A library outside the system often needs its neighbours (libpq needs the libssl and libcrypto beside it). Each one
 ## enters under its own pin. Linux: they are loaded one by one, dependencies first; the loader satisfies a later
@@ -336,9 +377,53 @@ fn cabi_pins_err(pins) = match pins
     Nil        => ""
     Cons(p, t) => let e = cabi_pin_err(p) in if e != "" then e else cabi_pins_err(t)
 fn cabi_base(p, i) = if i < 0 then p else if at(p, i) == "/" then slice(p, i + 1, count(p)) else cabi_base(p, i - 1)
-fn cabi_set_linux(pins, last) = match pins
+fn cabi_pin_names(pins) = match pins
+    Nil        => Nil
+    Cons(p, t) => Cons(p.path, Cons(cabi_base(p.path, count(p.path) - 1), cabi_pin_names(t)))
+fn cabi_rev_items(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => cabi_rev_items(t, Cons(h, acc))
+fn cabi_close_fds(items) = match items
+    Nil        => 0
+    Cons(k, t) => let c = sys_call(3, k.m, 0, 0, 0, 0) in cabi_close_fds(t)
+fn cabi_linux_stage(pins, allowed, acc) = match pins
+    Nil        => {err: "", items: cabi_rev_items(acc, Nil)}
+    Cons(p, t) =>
+        let want = cabi_hex_low(p.sha, 0, "") in
+        let m = cabi_private_copy(p.path, want) in
+        if m < 0 then
+            {err: "refused: " + p.path + " cannot be read", items: acc}
+        else
+            let got = fs_sha256_file(cabi_fd_path(m)) in
+            if got != want then
+                {err: "refused: " + p.path + " has SHA-256 " + got + ", not the pinned one", items: Cons({m: m, sha: got, path: p.path}, acc)}
+            else
+                let chk = cabi_elf_check(cabi_read_fd_buf(m), allowed) in
+                if chk.ok != 1 then
+                    {err: chk.err, items: Cons({m: m, sha: got, path: p.path}, acc)}
+                else
+                    cabi_linux_stage(t, allowed, Cons({m: m, sha: got, path: p.path}, acc))
+fn cabi_linux_load_all(items, last) = match items
     Nil        => last
-    Cons(p, t) => let l = cabi_open_pinned(p.path, p.sha) in if l.ok != 1 then l else cabi_set_linux(t, l)
+    Cons(k, t) =>
+        let l = cabi_linux_load(k.m, k.sha, k.path) in
+        if l.ok != 1 then
+            let c = cabi_close_fds(t) in
+            l
+        else
+            cabi_linux_load_all(t, l)
+fn cabi_set_linux(pins, last) =
+    let st = cabi_linux_stage(pins, cabi_pin_names(pins), Nil) in
+    if st.err != "" then
+        let c = cabi_close_fds(st.items) in
+        cabi_fail(st.err)
+    else
+        cabi_linux_load_all(st.items, last)
+fn cabi_mac_check_all(items, allowed) = match items
+    Nil        => {ok: 1, err: ""}
+    Cons(k, t) =>
+        let chk = cabi_macho_check(cabi_read_fd_buf(k.fd), allowed) in
+        if chk.ok != 1 then chk else cabi_mac_check_all(t, allowed)
 fn cabi_set_item(fd, file, err) = {fd: fd, file: file, err: err}
 fn cabi_set_copy(p, fd, f) =
     let t = cabi_cstr(f) in
@@ -397,7 +482,8 @@ fn cabi_set_mac(pins) =
         cabi_fail("refused: no private folder for the pinned copies")
     else
         let s = cabi_set_put(dl, pins, Nil) in
-        let lib = if s.err != "" then cabi_fail(s.err) else cabi_set_load(s.items, key, cabi_set_last(pins, "")) in
+        let chk = if s.err != "" then {ok: 0, err: s.err} else cabi_mac_check_all(s.items, cabi_pin_names(pins)) in
+        let lib = if chk.ok != 1 then cabi_fail(chk.err) else cabi_set_load(s.items, key, cabi_set_last(pins, "")) in
         let c = cabi_set_clean(s.items) + fs_rmdir(dl) + fs_rmdir(d) in
         lib
 fn cabi_open_pinned_set(pins) =

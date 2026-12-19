@@ -57,7 +57,7 @@ fn tl_record(c) =
         {ok: 0, rec: "", c: a.c, over: a.over}
     else
         let n = tl_g16(a.c.buf, 3) in
-        if n > 18432 then
+        if n > 16640 then
             {ok: 0, rec: "", c: a.c, over: 2}
         else
             let b = tl_fill(a.c, 5 + n) in
@@ -92,8 +92,17 @@ fn tl_exts(s, i, end, f) =
     else
         let t = tl_g16(s, i) in
         let n = tl_g16(s, i + 2) in
-        tl_exts(s, i + 4 + n, end, if t == 43 then {f with ver: tl_g16(s, i + 4)} else if t == 51 then {f with g: tl_g16(s, i + 4), key: (if n > 4 then slice(s, i + 8, i + 8 + tl_g16(s, i + 6)) else "")} else if t == 44 then {f with cookie: slice(s, i + 4, i + 4 + n)} else f)
-fn tl_server_hello(m) =
+        if i + 4 + n > end then
+            {f with bad: 1}
+        else if t == 43 then
+            (if n < 2 then {f with bad: 1} else tl_exts(s, i + 4 + n, end, {f with ver: tl_g16(s, i + 4)}))
+        else if t == 51 then
+            (if n < 2 then {f with bad: 1} else if n > 4 and i + 8 + tl_g16(s, i + 6) > i + 4 + n then {f with bad: 1} else tl_exts(s, i + 4 + n, end, {f with g: tl_g16(s, i + 4), key: (if n > 4 then slice(s, i + 8, i + 8 + tl_g16(s, i + 6)) else "")}))
+        else if t == 44 then
+            tl_exts(s, i + 4 + n, end, {f with cookie: slice(s, i + 4, i + 4 + n)})
+        else
+            tl_exts(s, i + 4 + n, end, f)
+fn tl_server_hello_sid(m, expect_sid) =
     if count(m) < 44 or ord_at(m, 0) != 2 then
         tl_no_hello("expected ServerHello")
     else
@@ -101,26 +110,45 @@ fn tl_server_hello(m) =
         let rnd = slice(m, b + 2, b + 34) in
         let sl = ord_at(m, b + 34) in
         let i = b + 35 + sl in
-        let suite = tl_g16(m, i) in
-        let f = tl_exts(m, i + 5, count(m), {ver: 0, key: "", g: 0, cookie: ""}) in
-        if f.ver != 772 then
-            tl_no_hello("the server does not speak TLS 1.3")
-        else if suite != 4865 and suite != 4867 then
-            tl_no_hello("unexpected cipher suite")
-        else if rnd == tl_hrr() then
-            {ok: 2, err: "", suite: suite, g: f.g, peer: f.cookie}
-        else if f.g != 29 and f.g != 23 or count(f.key) != (if f.g == 29 then 32 else 65) then
-            tl_no_hello("no key share this client can use")
+        if sl > 32 or i + 5 > count(m) then
+            tl_no_hello("malformed ServerHello")
+        else if expect_sid != "" and slice(m, b + 35, b + 35 + sl) != expect_sid then
+            tl_no_hello("ServerHello session_id mismatch")
+        else if ord_at(m, i + 2) != 0 then
+            tl_no_hello("unexpected legacy compression method")
         else
-            {ok: 1, err: "", suite: suite, g: f.g, peer: f.key}
+            let elen = tl_g16(m, i + 3) in
+            if i + 5 + elen != count(m) then
+                tl_no_hello("malformed ServerHello extensions")
+            else
+                let suite = tl_g16(m, i) in
+                let f = tl_exts(m, i + 5, count(m), {ver: 0, key: "", g: 0, cookie: "", bad: 0}) in
+                if f.bad != 0 then
+                    tl_no_hello("malformed ServerHello extension")
+                else if f.ver != 772 then
+                    tl_no_hello("the server does not speak TLS 1.3")
+                else if suite != 4865 and suite != 4867 then
+                    tl_no_hello("unexpected cipher suite")
+                else if rnd == tl_hrr() then
+                    {ok: 2, err: "", suite: suite, g: f.g, peer: f.cookie}
+                else if f.g != 29 and f.g != 23 or count(f.key) != (if f.g == 29 then 32 else 65) then
+                    tl_no_hello("no key share this client can use")
+                else
+                    {ok: 1, err: "", suite: suite, g: f.g, peer: f.key}
+fn tl_server_hello(m) = tl_server_hello_sid(m, "")
 fn tl_no_hello(err) = {ok: 0, err: err, suite: 0, g: 0, peer: ""}
 
 ## --- the handshake messages after ServerHello: collect them from encrypted records ------------------------------------
 ## st: {c, k (server handshake keys), suite, msgs (raw bytes not yet split)}; next message -> {ok, m, st}
-fn tl_nextmsg(st) =
-    if count(st.msgs) >= 4 and count(st.msgs) >= 4 + tl_g24(st.msgs, 1) then
+fn tl_nextmsg(st) = tl_nextmsg_go(st, 0)
+fn tl_nextmsg_go(st, skips) =
+    if count(st.msgs) >= 4 and tl_g24(st.msgs, 1) > 65536 then
+        {ok: 0, m: "", st: st}
+    else if count(st.msgs) >= 4 and count(st.msgs) >= 4 + tl_g24(st.msgs, 1) then
         let n = 4 + tl_g24(st.msgs, 1) in
         {ok: 1, m: slice(st.msgs, 0, n), st: {c: st.c, k: st.k, suite: st.suite, msgs: slice(st.msgs, n, count(st.msgs))}}
+    else if count(st.msgs) > 131072 or skips > 16 then
+        {ok: 0, m: "", st: st}
     else
         let r = tl_record(st.c) in
         if r.ok == 0 then
@@ -128,7 +156,7 @@ fn tl_nextmsg(st) =
         else
             let t = ord_at(r.rec, 0) in
             if t == 20 then
-                tl_nextmsg({c: r.c, k: st.k, suite: st.suite, msgs: st.msgs})
+                (if skips >= 1 then {ok: 0, m: "", st: st} else tl_nextmsg_go({c: r.c, k: st.k, suite: st.suite, msgs: st.msgs}, skips + 1))
             else if t == 21 then
                 {ok: 0, m: "alert", st: st}
             else if t != 23 then
@@ -139,21 +167,40 @@ fn tl_nextmsg(st) =
                     {ok: 0, m: "decrypt", st: st}
                 else if o.ctype == 21 then
                     {ok: 0, m: "alert", st: st}
+                else if count(o.data) > 16384 then
+                    {ok: 0, m: "", st: st}
+                else if o.ctype == 22 then
+                    tl_nextmsg_go({c: r.c, k: o.k, suite: st.suite, msgs: st.msgs + o.data}, 0)
                 else
-                    tl_nextmsg({c: r.c, k: o.k, suite: st.suite, msgs: if o.ctype == 22 then st.msgs + o.data else st.msgs})
+                    tl_nextmsg_go({c: r.c, k: o.k, suite: st.suite, msgs: st.msgs}, skips + 1)
 ## the certificate list of a Certificate message: DER entries
 fn tl_certs(m) =
-    let ctx = ord_at(m, 4) in
-    let i = 5 + ctx in
-    let total = tl_g24(m, i) in
-    tl_certgo(m, i + 3, i + 3 + total)
+    if count(m) < 8 then
+        Nil
+    else
+        let ctx = ord_at(m, 4) in
+        let i = 5 + ctx in
+        if ctx != 0 or i + 3 > count(m) then
+            Nil
+        else
+            let total = tl_g24(m, i) in
+            if i + 3 + total > count(m) then
+                Nil
+            else
+                tl_certgo(m, i + 3, i + 3 + total)
 fn tl_certgo(m, i, end) =
     if i + 3 > end then
         Nil
     else
         let n = tl_g24(m, i) in
-        let ext = tl_g16(m, i + 3 + n) in
-        Cons(slice(m, i + 3, i + 3 + n), tl_certgo(m, i + 3 + n + 2 + ext, end))
+        if i + 3 + n + 2 > end then
+            Nil
+        else
+            let ext = tl_g16(m, i + 3 + n) in
+            if i + 3 + n + 2 + ext > end then
+                Nil
+            else
+                Cons(slice(m, i + 3, i + 3 + n), tl_certgo(m, i + 3 + n + 2 + ext, end))
 fn tl_cvok(key, alg, content, sig) =
     if alg == 1027 then
         key.kind == "ec" and key.curve == "p256" and ecdsa_verify("p256", key.pub, "sha256", content, sig)
@@ -250,7 +297,7 @@ fn tl_again(c, host, data, roots, hi, ch, shm, sh) =
         let tr = tl_byte(254) + tl_u24(32) + pki_sha256(ch) + shm in
         tl_greet(c, host, data, roots, {hi with priv: priv, g: 23, suite: sh.suite}, tr, tl_hello(host, hi.rnd, hi.sid, {g: 23, pub: pub}, tl_ch_alpn(ch), sh.peer))
 fn tl_run2(c, host, data, roots, hi, tr, ch, shm) =
-    let sh = tl_server_hello(shm) in
+    let sh = tl_server_hello_sid(shm, hi.sid) in
     if sh.ok == 0 then
         tl_fail(sh.err)
     else if sh.ok == 2 then
@@ -270,7 +317,7 @@ fn tl_run2(c, host, data, roots, hi, tr, ch, shm) =
             let shs = tl_derive(hs, "s hs traffic", t1) in
             tl_run3({c: c, k: tl_keys(shs, keylen), suite: sh.suite, msgs: ""}, host, data, roots, {hs: hs, chs: chs, shs: shs, keylen: keylen, asked: 0, ctx: "", alpn: tl_ch_alpn(ch)}, t1)
 ## the application protocol (ALPN, RFC 7301): the one this ClientHello offers and the one EncryptedExtensions names
-fn tl_ext_body(s, i, end, want) = if i + 4 > end then "" else let n = tl_g16(s, i + 2) in if tl_g16(s, i) == want then slice(s, i + 4, i + 4 + n) else tl_ext_body(s, i + 4 + n, end, want)
+fn tl_ext_body(s, i, end, want) = if i + 4 > end then "" else let n = tl_g16(s, i + 2) in if i + 4 + n > end then "" else if tl_g16(s, i) == want then slice(s, i + 4, i + 4 + n) else tl_ext_body(s, i + 4 + n, end, want)
 fn tl_alpn_first(b) = if count(b) < 3 or count(b) < 3 + ord_at(b, 2) then "" else slice(b, 3, 3 + ord_at(b, 2))
 fn tl_ch_alpn(ch) =
     let a = 38 in
@@ -307,7 +354,7 @@ fn tl_run3(st, host, data, roots, ks, tr) =
                     tl_fail("expected CertificateVerify" + tl_why(cv.m))
                 else
                     let leaf = x509_parse(tl_first(chain)) in
-                    if tl_cvok(leaf.key, tl_g16(cv.m, 4), tl_cvcontent(pki_sha256(tr2)), slice(cv.m, 8, 8 + tl_g16(cv.m, 6))) == false then
+                    if count(cv.m) < 8 or 8 + tl_g16(cv.m, 6) != count(cv.m) or tl_cvok(leaf.key, tl_g16(cv.m, 4), tl_cvcontent(pki_sha256(tr2)), slice(cv.m, 8, 8 + tl_g16(cv.m, 6))) == false then
                         tl_fail("the server's CertificateVerify does not check")
                     else
                         tl_run4(cv.st, host, data, ks2, tr2 + cv.m)
@@ -353,7 +400,7 @@ fn tl_run4(st, host, data, ks, tr) =
         tl_fail("expected Finished" + tl_why(fi.m))
     else
         let want = lcs_hmac_sha256(tl_label(ks.shs, "finished", "", 32), pki_sha256(tr)) in
-        if slice(fi.m, 4, count(fi.m)) != want then
+        if count(fi.m) != 36 or lcs_ct_diff(slice(fi.m, 4, 36), want, 0, 0) != 0 then
             tl_fail("the server's Finished does not check")
         else
             let tr3 = tr + fi.m in
@@ -374,26 +421,35 @@ fn tl_run4(st, host, data, ks, tr) =
                 else
                     tl_read(fi.st.c, st.suite, tl_keys(sap, ks.keylen), "")
 ## application data until close_notify or the end of the connection; post-handshake messages are skipped
-fn tl_read(c, suite, k, acc) =
+fn tl_read(c, suite, k, acc) = tl_read_go(c, suite, k, acc, 0)
+fn tl_read_go(c, suite, k, acc, skips) =
     let r = tl_record(c) in
     if c.max > 0 and count(acc) > c.max then
         tl_fail("the answer is larger than the limit")
+    else if skips > 16 then
+        tl_fail("too many non-data records")
     else if r.ok == 0 then
         {ok: 1, data: acc, err: ""}
     else
         let t = ord_at(r.rec, 0) in
         if t == 20 then
-            tl_read(r.c, suite, k, acc)
+            tl_fail("unexpected ChangeCipherSpec after handshake")
         else if t != 23 then
             {ok: 1, data: acc, err: ""}
+        else if k.seq >= 16777216 then
+            {ok: 0, data: acc, err: "too many records under one key"}
         else
             let o = tl_open(suite, k, r.rec) in
             if o.ok == 0 then
                 {ok: 0, data: acc, err: "a record did not decrypt"}
+            else if count(o.data) > 16384 then
+                {ok: 0, data: acc, err: "a record larger than TLS allows"}
             else if o.ctype == 21 then
-                {ok: 1, data: acc, err: ""}
+                (if count(o.data) >= 2 and ord_at(o.data, 1) == 0 then {ok: 1, data: acc, err: ""} else {ok: 0, data: acc, err: "the server sent an alert"})
+            else if o.ctype == 23 and count(o.data) > 0 then
+                tl_read_go(r.c, suite, o.k, acc + o.data, 0)
             else
-                tl_read(r.c, suite, o.k, if o.ctype == 23 then acc + o.data else acc)
+                tl_read_go(r.c, suite, o.k, acc, skips + 1)
 
 ## --- a conversation over TLS (SMTP, IMAP, any protocol where both sides speak in turns) --------------------------------
 ## conn is a buffer that holds the state of the connection, so the same value serves every call:
@@ -481,10 +537,19 @@ fn tls_open(host, port, ms) =
     let fd = dns_tcp_connect_timeout(host, port, ms) in
     if fd < 0 then tl_no_conn("cannot connect to " + host + ":" + str(port)) else tls_upgrade(fd, host, ms)
 ## one sealed record of the conversation (content type 23 data, 22 handshake, 21 alert)
+fn tl_h_seal_raw(h, ctype, data) =
+    if tl_h_get(h, 24) >= 16777216 then
+        0
+    else
+        let r = tl_seal(tl_h_get(h, 16), tl_h_keys(h, 72, tl_h_get(h, 24)), ctype, data) in
+        let a = tl_h_set(h, 24, tl_h_get(h, 24) + 1) in
+        tl_sendgo(tl_h_get(h, 0), r.rec, 0)
 fn tl_h_seal(h, ctype, data) =
-    let r = tl_seal(tl_h_get(h, 16), tl_h_keys(h, 72, tl_h_get(h, 24)), ctype, data) in
-    let a = tl_h_set(h, 24, tl_h_get(h, 24) + 1) in
-    tl_sendgo(tl_h_get(h, 0), r.rec, 0)
+    if ctype == 23 and tl_h_get(h, 24) >= 4194304 then
+        let s = tl_h_seal_raw(h, 22, tl_byte(24) + tl_u24(1) + tl_byte(0)) in
+        if s != 1 then 0 else let b = tl_h_next_secret(h, 72, 24) in tl_h_seal_raw(h, ctype, data)
+    else
+        tl_h_seal_raw(h, ctype, data)
 fn tl_h_send(h, data, i) =
     if i >= count(data) then
         {ok: 1, err: ""}
@@ -497,9 +562,11 @@ fn tl_none(err, closed, timed_out) = {ok: 0, err: err, data: "", closed: closed,
 ## KeyUpdate (RFC 8446 4.6.3): the sender's next records use the next secret; when it asks, this side answers the same
 fn tl_h_next_secret(h, o, seq_at) = let s = tl_label(buf_to_str(h, o, 32), "traffic upd", "", 32) in let a = buf_copy(h, o, s, 0, 32) in tl_h_set(h, seq_at, 0)
 fn tl_h_post(h, m) =
-    if count(m) >= 5 and ord_at(m, 0) == 24 then
+    if count(m) == 5 and ord_at(m, 0) == 24 and tl_g24(m, 1) == 1 and ord_at(m, 4) <= 1 then
         let a = tl_h_next_secret(h, 104, 32) in
-        if ord_at(m, 4) == 1 then (let s = tl_h_seal(h, 22, tl_byte(24) + tl_u24(1) + tl_byte(0)) in let b = tl_h_next_secret(h, 72, 24) in s) else 1
+        if ord_at(m, 4) == 1 then (let s = tl_h_seal_raw(h, 22, tl_byte(24) + tl_u24(1) + tl_byte(0)) in let b = tl_h_next_secret(h, 72, 24) in s) else 1
+    else if count(m) >= 4 and ord_at(m, 0) == 24 then
+        0
     else
         1
 fn tl_h_take(h, n) =
@@ -508,35 +575,41 @@ fn tl_h_take(h, n) =
     let out = buf_to_str(h, tl_h_plain(), k) in
     let z = tl_h_put_plain(h, buf_to_str(h, tl_h_plain() + k, have - k)) in
     tl_got(out)
-fn tl_h_recv(h, n, ms) =
-    let r = tl_record({fd: tl_h_get(h, 0), ep: tl_h_get(h, 8), ms: ms, max: 0 - 1, id: tl_noid(), buf: buf_to_str(h, tl_h_raw(), tl_h_get(h, 56))}) in
-    if count(r.c.buf) > 90000 then
-        (let z = tl_h_end(h) in tl_none("the server sent more than this connection holds", 1, 0))
+fn tl_h_recv(h, n, ms) = tl_h_recv_go(h, n, ms, 0)
+fn tl_h_recv_go(h, n, ms, skips) =
+    if skips > 16 then
+        (let z = tl_h_end(h) in tl_none("too many non-data records", 1, 0))
     else
-        let keep = tl_h_put_raw(h, r.c.buf) in
-        if r.ok == 0 then
-            (if r.over == 0 then tl_none("nothing came within " + str(ms) + " ms", 0, 1) else let z = tl_h_end(h) in tl_none((if r.over == 2 then "a record larger than TLS allows" else "the server ended the connection"), 1, 0))
+        let r = tl_record({fd: tl_h_get(h, 0), ep: tl_h_get(h, 8), ms: ms, max: 0 - 1, id: tl_noid(), buf: buf_to_str(h, tl_h_raw(), tl_h_get(h, 56))}) in
+        if count(r.c.buf) > 90000 then
+            (let z = tl_h_end(h) in tl_none("the server sent more than this connection holds", 1, 0))
         else
-            let t = ord_at(r.rec, 0) in
-            if t == 20 then
-                tl_h_recv(h, n, ms)
-            else if t != 23 then
-                (let z = tl_h_end(h) in tl_none("an unexpected record (type " + str(t) + ")", 1, 0))
+            let keep = tl_h_put_raw(h, r.c.buf) in
+            if r.ok == 0 then
+                (if r.over == 0 then tl_none("nothing came within " + str(ms) + " ms", 0, 1) else let z = tl_h_end(h) in tl_none((if r.over == 2 then "a record larger than TLS allows" else "the server ended the connection"), 1, 0))
             else
-                let o = tl_open(tl_h_get(h, 16), tl_h_keys(h, 104, tl_h_get(h, 32)), r.rec) in
-                if o.ok == 0 then
-                    (let z = tl_h_end(h) in tl_none("a record did not decrypt", 1, 0))
+                let t = ord_at(r.rec, 0) in
+                if t != 23 then
+                    (let z = tl_h_end(h) in tl_none("an unexpected record (type " + str(t) + ")", 1, 0))
+                else if tl_h_get(h, 32) >= 16777216 then
+                    (let z = tl_h_end(h) in tl_none("too many records under one key", 1, 0))
                 else
-                    let a = tl_h_set(h, 32, tl_h_get(h, 32) + 1) in
-                    if o.ctype == 21 then
-                        (let z = tl_h_end(h) in tl_none((if count(o.data) >= 2 and ord_at(o.data, 1) == 0 then "the server closed the connection" else "the server sent the alert " + str(if count(o.data) >= 2 then ord_at(o.data, 1) else 0) + tl_alert(if count(o.data) >= 2 then ord_at(o.data, 1) else 0)), 1, 0))
-                    else if o.ctype == 22 then
-                        (if tl_h_post(h, o.data) != 1 then (let z = tl_h_end(h) in tl_none("send failed", 1, 0)) else tl_h_recv(h, n, ms))
-                    else if o.ctype != 23 or count(o.data) == 0 then
-                        tl_h_recv(h, n, ms)
+                    let o = tl_open(tl_h_get(h, 16), tl_h_keys(h, 104, tl_h_get(h, 32)), r.rec) in
+                    if o.ok == 0 then
+                        (let z = tl_h_end(h) in tl_none("a record did not decrypt", 1, 0))
+                    else if count(o.data) > 16384 then
+                        (let z = tl_h_end(h) in tl_none("a record larger than TLS allows", 1, 0))
                     else
-                        let z = tl_h_put_plain(h, o.data) in
-                        tl_h_take(h, n)
+                        let a = tl_h_set(h, 32, tl_h_get(h, 32) + 1) in
+                        if o.ctype == 21 then
+                            (let z = tl_h_end(h) in tl_none((if count(o.data) >= 2 and ord_at(o.data, 1) == 0 then "the server closed the connection" else "the server sent the alert " + str(if count(o.data) >= 2 then ord_at(o.data, 1) else 0) + tl_alert(if count(o.data) >= 2 then ord_at(o.data, 1) else 0)), 1, 0))
+                        else if o.ctype == 22 then
+                            (if tl_h_post(h, o.data) != 1 then (let z = tl_h_end(h) in tl_none("post-handshake message rejected", 1, 0)) else tl_h_recv_go(h, n, ms, skips + 1))
+                        else if o.ctype != 23 or count(o.data) == 0 then
+                            tl_h_recv_go(h, n, ms, skips + 1)
+                        else
+                            let z = tl_h_put_plain(h, o.data) in
+                            tl_h_take(h, n)
 ## up to n bytes: what is already decrypted, else the next record that brings data (waiting at most ms for each read)
 fn tls_recv(conn, n, ms) =
     if buf_len(conn) != tl_h_size() then tl_none("not a connection", 1, 0)
@@ -558,6 +631,13 @@ fn test_key_update_moves_the_secret() = let h = buf_new(tl_h_size()) in let a = 
 fn test_smtp_conversation_over_tls() = if os_getenv("LUME_TEST_NET") != "1" then true else let c = tls_open("smtp.gmail.com", 465, 15000) in if c.ok != 1 then (let z = os_fd_write(2, "tls_open: " + c.err + chr(10)) in false) else let g = tl_t_lines(c.conn, "", 20) in let s = tls_send(c.conn, "EHLO lume.test" + chr(13) + chr(10)) in let r = tl_t_lines(c.conn, "", 40) in let q = tls_send(c.conn, "QUIT" + chr(13) + chr(10)) in let b = tl_t_lines(c.conn, "", 20) in let z = tls_close(c.conn) in slice(g, 0, 4) == "220 " and s.ok == 1 and slice(r, 0, 4) == "250-" and q.ok == 1 and slice(b, 0, 3) == "221" and (tls_send(c.conn, "x")).ok == 0
 fn test_smtp_starttls_upgrade() = if os_getenv("LUME_TEST_NET") != "1" then true else let fd = dns_tcp_connect_timeout("smtp.gmail.com", 587, 15000) in if fd < 0 then false else let g = tl_t_plain(fd, "", 500) in let s1 = tl_sendgo(fd, "EHLO lume.test" + chr(13) + chr(10), 0) in let e = tl_t_plain(fd, "", 500) in let s2 = tl_sendgo(fd, "STARTTLS" + chr(13) + chr(10), 0) in let st = tl_t_plain(fd, "", 500) in let c = tls_upgrade(fd, "smtp.gmail.com", 15000) in if c.ok != 1 then (let z = os_fd_write(2, "tls_upgrade: " + c.err + " [" + g + e + st + "]" + chr(10)) in false) else let s = tls_send(c.conn, "EHLO lume.test" + chr(13) + chr(10)) in let r = tl_t_lines(c.conn, "", 40) in let q = tls_send(c.conn, "QUIT" + chr(13) + chr(10)) in let z = tls_close(c.conn) in slice(g, 0, 4) == "220 " and slice(st, 0, 3) == "220" and s.ok == 1 and slice(r, 0, 4) == "250-"
 fn test_tls_open_refuses_a_wrong_name() = if os_getenv("LUME_TEST_NET") != "1" then true else let c = tls_open("wrong.host.badssl.com", 443, 15000) in let z = os_fd_write(2, "wrong.host.badssl.com: " + c.err + chr(10)) in c.ok == 0 and buf_len(c.conn) == 0
+fn test_sec_h4_bounds_and_caps() =
+    let f1 = tl_exts(tl_u16(43) + tl_u16(10) + tl_byte(3), 0, 5, {ver: 0, key: "", g: 0, cookie: "", bad: 0}) in
+    let sh_bad = tl_byte(2) + tl_u24(40) + tl_u16(771) + pki_zeros(32) + tl_byte(200) + pki_zeros(6) in
+    let h = buf_new(tl_h_size()) in
+    let z1 = tl_h_set(h, 40, 1) in
+    let z2 = tl_h_set(h, 24, 16777216) in
+    f1.bad == 1 and (tl_server_hello(sh_bad)).ok == 0 and (tl_certs(tl_byte(11) + tl_u24(2) + tl_byte(50) + tl_byte(0))) == Nil and tl_ext_body(tl_u16(16) + tl_u16(50) + "x", 0, 5, 16) == "" and tl_h_seal_raw(h, 23, "x") == 0 and tl_h_post(h, tl_byte(24) + tl_u24(1) + tl_byte(2)) == 0 and tl_h_post(h, tl_byte(24) + tl_u24(2) + tl_byte(0) + tl_byte(0)) == 0
 
 ## Windows keeps only the roots it has needed so far: when the chain ends at a root the stores do not hold yet, Windows
 ## is asked to build the chain (CertGetCertificateChain, which fetches a missing root through automatic root update)
@@ -619,16 +699,19 @@ fn tl_winroots() =
     else
         let op = chameleon_c_sym(c, "CertOpenSystemStoreW") in
         let en = chameleon_c_sym(c, "CertEnumCertificatesInStore") in
+        let cl = chameleon_c_sym(c, "CertCloseStore") in
         let mv = chameleon_c_sym(k, "RtlMoveMemory") in
-        tl_app(tl_store(op, en, mv, "ROOT"), tl_store(op, en, mv, "AuthRoot"))
+        tl_app(tl_store(op, en, cl, mv, "ROOT"), tl_store(op, en, cl, mv, "AuthRoot"))
 ## the certificates of one system store: ROOT (the roots in use) and AuthRoot (the third-party roots Windows has)
-fn tl_store(op, en, mv, nm) =
+fn tl_store(op, en, cl, mv, nm) =
     let name = tl_wstr(nm) in
     let store = chameleon_c_call(op, Cons(0, Cons(buf_addr(name), Nil))) in
     if store == 0 then
         Nil
     else
-        tl_wenum(en, mv, store, 0, 0)
+        let xs = tl_wenum(en, mv, store, 0, 0) in
+        let z = chameleon_c_call(cl, Cons(store, Cons(0, Nil))) in
+        xs
 fn tl_app(xs, ys) = match xs
     Nil        => ys
     Cons(h, t) => Cons(h, tl_app(t, ys))
@@ -636,7 +719,8 @@ fn tl_rd(mv, addr, n) =
     let b = buf_new(n) in
     let z = chameleon_c_call(mv, Cons(buf_addr(b), Cons(addr, Cons(n, Nil)))) in
     b
-fn tl_q(b, o) = buf_get(b, o) + buf_get(b, o + 1) * 256 + buf_get(b, o + 2) * 65536 + buf_get(b, o + 3) * 16777216 + buf_get(b, o + 4) * 4294967296 + buf_get(b, o + 5) * 1099511627776
+fn tl_q(b, o) = buf_get_u64le(b, o)
+fn tl_u32le(b, o) = buf_get(b, o) + buf_get(b, o + 1) * 256 + buf_get(b, o + 2) * 65536 + buf_get(b, o + 3) * 16777216
 fn tl_wenum(en, mv, store, prev, k) =
     if k > 2000 then
         Nil
@@ -647,7 +731,7 @@ fn tl_wenum(en, mv, store, prev, k) =
         else
             let hd = tl_rd(mv, ctx, 24) in
             let p = tl_q(hd, 8) in
-            let n = buf_get(hd, 16) + buf_get(hd, 17) * 256 + buf_get(hd, 18) * 65536 in
+            let n = tl_u32le(hd, 16) in
             if chameleon_verify_boundary(if p != 0 then 1 else 0, 1, 1, n, 65536) != 1 then
                 tl_wenum(en, mv, store, ctx, k + 1)
             else
