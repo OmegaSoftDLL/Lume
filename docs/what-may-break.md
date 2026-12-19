@@ -2,6 +2,15 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.15
+
+Since 2026.51.14.
+
+- A text of several lines (`"""`) keeps every line and every space at the end of a line in a program that uses modules. Before, lines that begin with `use ` became empty,
+  `priv ` was taken off, and spaces at the ends were cut. A test that compares such a text with what the old version gave has to change.
+- `lume fmt` leaves a declaration with a text of several lines as it is written. Look at files the old version formatted: a text in them (a certificate, for example) may have been changed.
+- `lume lsp --stdio`: the answer of `initialize` no longer has `protocol`, and `inlayHintProvider` is gone (it was announced and never answered).
+
 ## 2026.51.14
 
 Since 2026.51.13.

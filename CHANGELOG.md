@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume lsp --stdio` is a whole language server (`llsp.src`): errors and warnings while the text is written, also when it is not saved, hover with the
+  signature, the comment and the state of each proof, definition, references and rename through every file of the folder, completion, the signature of a
+  call, symbols, folding, formatting, the missing `use` as a quick fix. Before, hover and completion answered fixed texts. The VS Code extension uses it.
+- `lume check --diagnostics FILE`: errors, warnings and proofs as JSON, without code generation.
 - `lume debug` goes from line to line: breakpoints on any line, `step` and `next` to the next statement or branch, the line of every frame, the source shown at
   each stop (`list` for more), lists, records, constructors, texts and buffers written as in the source, what is inside of a value (`print p.tags[1]`,
   `inside p`). `lume debug --dap` opens values like a tree; the VS Code extension runs it (F5), and it can
@@ -132,6 +136,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A text of several lines (`"""`) in a program that uses modules lost its lines that begin with `use`, the word `priv`, and in a module the lines that begin
+  with `print`; a word in it equal to a private or shared name was renamed; a `use` line in it was looked for as a module. `lume test` and `--incremental` did the same. The text is
+  now as it was written (`multiline.src`), and so is a comment `#[ .. ]#`.
+- `lume fmt` changed texts of several lines: `a+b/c` in a certificate became `a + b / c`, spaces at the ends and blank lines went, `{{1}}` became `1`. Such a text
+  and a comment `#[ .. ]#` stay byte for byte.
+- A `priv fn` called in the hole of a text (`"{f(x)}"`) of a module was [R0200].
+- The lines that go on with a top-level `print` of an imported module are left out with it.
 - Windows: closing a descriptor after `dup2(fd, 1)` in a child of `fork` closed the standard output with it.
 - `lume lsp`, `lume debug --dap` and `lume repl` read letters outside of ASCII in a message as they are (each byte was taken for a letter of its own).
 - A terminal opened by `pty_run` from a program that ignores Ctrl-C (started with `nohup`, by a service or in the background) has Ctrl-C again.

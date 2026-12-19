@@ -464,7 +464,7 @@ lume manual all                    # Print full 10-chapter manual
 lume manual --export MANUAL.md     # Export Markdown manual to disk
 
 lume repl                          # Interactive REPL (:chameleon, :no-alloc, :dwarf, :lockstep, :qualify)
-lume lsp --stdio                   # Language Server Protocol over stdio
+lume lsp --stdio                   # language server for editors (errors, hover, rename, completion)
 lume dap --stdio                   # Debug Adapter Protocol over stdio
 lume mcp app.src                   # Model Context Protocol server for AI agents
 lume fmt --check app.src           # Canonical deterministic formatter

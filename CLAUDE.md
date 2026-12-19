@@ -29,6 +29,9 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-19, morning (read this first; what is below is older)
 
+- FOR 2026.51.15: 116, `lume lsp --stdio` (`llsp.src`, `lls_*`; names from the text, errors from a `lume check --diagnostics` beside it, text not saved through LUME_OVERLAY,
+  read by `ld_rs`); the client is editors/vscode-lume/extension.js. DEFECT FIXED: joining modules read texts of several lines as code (`multiline.src` `mq_mark` / `mq_unmark` in the
+  driver, `lq_*` in lmod, which has no `use`: every reading of lines there goes through `lq_reads` / `lq_map`). `mem/_ls1.sh` compares the bundles of two versions over the repository.
 - IN 2026.51.14: 95 (`lume build -g` on the three systems, `pdb.src`), 96 (`lume debug` line by line: marks `#@b`, `#@a` and the table `__lume_dbgpl` from 05_codegen, the stops in
   rt_debug.src `rtd_want` / `rtd_asked`; `lume debug --dap` in ldapdbg.src: `ldp_running` reads the editor while the program runs, only with Content-Length framing;
   `scripts/debug_selftest.src`), 178 (no loss found). Windows layer: `dup2(fd, 0..2)` makes a handle of its own (`.Lws_stddup`). The VS Code window itself was not tried.

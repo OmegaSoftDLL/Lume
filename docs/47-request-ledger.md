@@ -200,7 +200,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | N | Item | Status |
 |---|---|---|
 | 115 | Package registry: semver, lockfile with hash, signatures | done: signatures were missing; Ed25519, `[trust]`, the key in `lume.lock` |
-| 116 | Complete LSP | open |
+| 116 | Complete LSP | done, 2026-12-19: `llsp.src`, the client in the VS Code extension, `scripts/lsp_selftest.src`; on the way: texts of several lines lost lines when modules were joined, and `lume fmt` changed them (`multiline.src`) |
 | 117 | More idiomatic examples (TLS server, QUIC client, vault, backpressure, fuzzed parser) | part (2026-12-19): `https_server`, `settings_vault`, `backpressure`, `fuzzed_parser` in examples/idiomatic, held by the examples gate; a QUIC client waits for one in the library (it has the server side) |
 | 118 | `lume fuzz`, coverage guided | done, 2026-12-19: `fuzzrun.src`, the marks of `testcover`; `tests/fuzz/readers_fuzz.src` found seven defects in the library on its first day (http, yaml, redact) |
 | 119 | `lume test --coverage` | done, 2026-12-19: functions, branches and arms with their lines (`testcover.src`); cases in `scripts/devloop_selftest.src` |
