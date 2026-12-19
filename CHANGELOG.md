@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume run --profile --flame=FILE` and `--flame-memory=FILE`: the exact tree of calls as a flame graph (SVG) or folded stacks, by time or by bytes allocated.
 - The battery checks that the documents name only commands, functions, modules, variables, codes and files that exist (`tests/docs/claims_gate.src`).
 - Examples: an HTTPS server, settings with a vault, a source faster than the work, a fuzzed parser (`examples/idiomatic`).
 - `lume manual ai` and `lume explain` say how far each library module can be trusted (stable, experimental, research); the modules that are parts of the

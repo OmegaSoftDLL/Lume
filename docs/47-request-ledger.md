@@ -167,7 +167,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 95 | Debug symbols: DWARF in ELF, CodeView / PDB in PE, with source lines | open |
 | 96 | `lume debug`: breakpoints, steps, readable lists and ADTs; VS Code | open |
 | 97 | Name and line in every runtime stop | part: function and its line; not the line of the operation |
-| 98 | Sampling profiler, flame graph, memory profile | open |
+| 98 | Sampling profiler, flame graph, memory profile | done 2026-12-19: `lume run --profile --flame=f.svg --flame-memory=m.svg` (`rt_prof.src`, `flame.src`): the tree of calls is kept exactly, not sampled, the same way on the three systems; SVG or folded stacks, KiB per function in the table. `scripts/flame_selftest.src` |
 | 99 | Race and deadlock detector for actors | open |
 | 100 | `--sanitize` | open |
 | 101 | Readable crash dump | done (2026-12-19): the calls also after a stack overflow, an invalid access and the heap cap (`__rt_trace_uc`; `__rt_on_segv` is Lume now), a repeated line counted, and `LUME_CRASH_FILE` keeps every stop; `scripts/trace_selftest.src` 13 cases |
