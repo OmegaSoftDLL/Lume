@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Examples: an HTTPS server, settings with a vault, a source faster than the work, a fuzzed parser (`examples/idiomatic`).
 - `lume manual ai` and `lume explain` say how far each library module can be trusted (stable, experimental, research); the modules that are parts of the
   toolchain itself are no longer in the list.
 - `win_window_live_move(hwnd, on)`: a viewer window that goes on drawing while it is dragged or sized.
@@ -119,6 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A number, text or truth value read from a declared field of a `resource type` and stored in a record or a list is a copy: using it after the resource was
+  consumed is no longer refused ([O0001]).
 - `fs_rename_noreplace` of a directory answered 0 on file systems without the no-replace flag (a disk of Windows under WSL): `lume channel add` could not
   make a version in an installation there.
 - `http`: a port, a status, a `Content-Length` or the size of a piece with twenty digits, all written by the other side, stopped the program with an

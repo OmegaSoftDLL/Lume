@@ -1,0 +1,87 @@
+## settings_vault.src -- settings with types, whose secrets are in a vault (HashiCorp Vault or OpenBao).
+##   lume test examples/idiomatic/settings_vault.src    with a server in this file that answers as a vault does
+##   SHOP_PORT=9000 SHOP_VAULT=https://vault.example.com:8200 SHOP_ROLE=.. SHOP_ROLE_KEY=.. lume run examples/idiomatic/settings_vault.src
+## The shape to copy: one function says what the program needs and answers a record; where each value comes from is a list of sources; a
+## secret has a type of its own in the settings, and what is told at the start never shows one.
+use std/config
+use std/vault
+use std/json
+use std/httpd
+
+## what the program needs
+fn sv_settings(c) = {port: config_port(c, "port", [8080]), mode: config_one(c, "mode", ["test", "live"], ["test"]), db: config_secret(c, "db.url", Nil), slow: config_seconds(c, "db.slow", [5])}
+
+## how it gets to the vault: this much has to come from outside of it
+fn sv_access(c) = {address: config_url(c, "vault", ["https", "http"], Nil), role: config_text(c, "role", Nil), key: config_secret(c, "role.key", Nil)}
+
+## the settings, or why there are none. `door` says how to get to the vault; `near` are the sources at hand, first the one that counts most;
+## the vault comes after them.
+fn sv_load(door, near) =
+    let a = config_try(door, sv_access) in
+    if not a.ok then
+        {ok: false, err: a.err, told: "", v: Nil}
+    else
+        let login = vault_approle((a.v).address, (a.v).role, (a.v).key) in
+        if not login.ok then
+            {ok: false, err: "the vault did not let this program in: " + login.err, told: "", v: Nil}
+        else
+            let s = config_try(sv_join(near, vault_config(login.v, "secret", "shop/live")), sv_settings) in
+            {ok: s.ok, err: s.err, told: s.told, v: if s.ok then [s.v] else Nil}
+fn sv_join(near, last) = match near
+    Nil        => [last]
+    Cons(h, t) => Cons(h, sv_join(t, last))
+
+fn sv_main() =
+    let r = sv_load([config_env("SHOP_")], [config_env("SHOP_")]) in
+    if r.ok then
+        "ready:\n" + r.told
+    else
+        "cannot start: " + r.err
+
+## --- tests: a server that answers as a vault, for one role and one secret -------------------------------------------
+fn sv_obj(name, v) = jv_obj([jv_field(name, v)])
+fn sv_refuse(status, why) = httpd_json(status, json_write(sv_obj("errors", jv_arr([jv_str(why)]))))
+fn sv_login(v) =
+    if json_str(json_get(v, "role_id")) == "shop" and json_str(json_get(v, "secret_id")) == "k-1" then
+        httpd_json(200, json_write(sv_obj("auth", jv_obj([jv_field("client_token", jv_str("t-1")), jv_field("lease_duration", jv_int(3600))]))))
+    else
+        sv_refuse(400, "invalid role or secret ID")
+fn sv_kept() = jv_obj([jv_field("data", jv_obj([jv_field("db.url", jv_str("postgres://shop:hush@db/shop")), jv_field("mode", jv_str("live"))])), jv_field("metadata", sv_obj("version", jv_int(3)))])
+fn sv_secret(q) =
+    if httpd_header(q, "x-vault-token") == "t-1" then
+        httpd_json(200, json_write(sv_obj("data", sv_kept())))
+    else
+        sv_refuse(403, "permission denied")
+fn sv_vault() = httpd_app([httpd_route("POST", "/v1/auth/approle/login", httpd_json_in("role_id:str secret_id:str", fn(q, v) => sv_login(v))), httpd_route("GET", "/v1/secret/data/shop/live", fn(q) => sv_secret(q))], Nil)
+fn sv_wait(f, n) =
+    let p = toint(fs_read_file(f)) in
+    if p > 0 or n == 0 then
+        p
+    else
+        let z = os_sleep_ms(50) in
+        sv_wait(f, n - 1)
+fn sv_with(test) =
+    let f = "settings_vault_" + str(os_getpid()) + ".port" in
+    let w = fs_remove(f) in
+    let pid = os_fork() in
+    if pid == 0 then
+        (let r = httpd_run({httpd_options("127.0.0.1", 0) with workers: 1, log: 0, ready: fn(p) => fs_write_sync(f, str(p))}, sv_vault()) in let e = os_exit(0) in false)
+    else
+        let port = sv_wait(f, 200) in
+        let ok = port > 0 and test("http://127.0.0.1:" + str(port)) in
+        let z = os_kill(pid, 15) + os_waitpid(pid) + fs_remove(f) in
+        ok
+fn sv_door(address, key) = [config_of([{k: "vault", v: address}, {k: "role", v: "shop"}, {k: "role.key", v: key}])]
+fn sv_near() = [config_of([{k: "port", v: "9000"}])]
+fn sv_has(s, w, i) = i + count(w) <= count(s) and (slice(s, i, i + count(w)) == w or sv_has(s, w, i + 1))
+fn sv_right(r) = match r.v
+    Nil        => false
+    Cons(s, t) => s.port == 9000 and s.mode == "live" and s.slow == 5 and s.db == "postgres://shop:hush@db/shop"
+## the port is what was given at hand, the rest comes from the vault, and what is told has no secret in it
+fn test_settings_from_both() = sv_with(fn(a) => let r = sv_load(sv_door(a, "k-1"), sv_near()) in r.ok and sv_right(r) and not sv_has(r.told, "hush", 0))
+fn test_a_wrong_key_is_told() = sv_with(fn(a) => let r = sv_load(sv_door(a, "k-2"), sv_near()) in not r.ok and sv_has(r.err, "invalid role or secret ID", 0) and not sv_has(r.err, "k-2", 0))
+fn test_without_a_vault() =
+    let r = sv_load([config_of(Nil)], sv_near()) in
+    not r.ok and sv_has(r.err, "vault: not set", 0)
+
+print sv_main()
