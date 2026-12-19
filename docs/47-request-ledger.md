@@ -72,7 +72,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 35 | Hot builtins at 1.5x of the assembly | open |
 | 36 | Collection floor and its limit by the environment | done: `LUME_GC_HEADROOM` |
 | 37 | SIMD and unboxed loops | open |
-| 38 | lasm peak memory | open |
+| 38 | lasm peak memory | done 2026-12-19: a quarter of it (the compiler 1612 to 394 MB, a server 630 to 123 MB), twice as fast |
 | 39 | epoll on Windows polls | done for sockets 2026-12-17: one `WSAPoll` for all of them, which waits; a wait that has a pipe in it still looks every 0.2 ms |
 
 ## F. Runtime and Windows
@@ -141,7 +141,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 79 | A broken contract in one function should not redo everything | done: a body in the first column was taken for a declaration; `--timings` gives the reason when everything is checked |
 | 80 | Incremental build under 15 s: object cache per module in lumec and lasm | open |
 | 81 | Resident checker (server mode) | open: `--watch` exists |
-| 82 | Compiler memory of 2 to 4 GB | open |
+| 82 | Compiler memory of 2 to 4 GB | part: lasm done (38); lumec and lcaas open |
 | 83 | Hot reload of a server | done, 2026-12-19: `next` in `std/httpd` (docs/51), HTTP/3 too (`httpd3_road.src`, with OpenSSL on Windows and Linux), and `lume run --watch`, no request lost under load on Windows, Linux and macOS, `scripts/httpd_next_selftest.src`, `scripts/runwatch_selftest.src` |
 
 ## K. Generated code (requests 80, 82 section 2)

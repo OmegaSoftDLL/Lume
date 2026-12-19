@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lasm` reads the program in blocks of 2000 lines and keeps the encoded bytes seven to a word: assembling the compiler (18 MB of text) takes 394 MB where it took
+  1612, and 3.4 s where it took 6.5; a server of 9 MB 123 MB where it took 630. The files are the same, and 0.4 MB of stack is enough (it took 267).
 - `scripts/bench_vs.src` has four loops of a video encoder: `sad`, `dct`, `quant`, `deblock`.
 - Loops over words of 64 bits (`buf_get_u64le`) that add or multiply them keep plain numbers in registers too, when the words fit 31 bits and a sign (a larger one
   leaves that body, with the same answer); a small function that calls another small one is worked out inside such a loop. `lasm` knows `movslq`.
