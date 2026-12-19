@@ -29,9 +29,13 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 ## State on 2026-12-19, morning (read this first; what is below is older)
 
+- IN 2026.51.13: 83 whole (HTTP/3 too), 97 (a stack trace has the line of the STATEMENT: `lln_*` in 05_codegen puts marks `#@..` in the text of a function, only with
+  `LUME_LINES=on`, which the driver sets, and takes them out again as labels + rows after `__lume_fntab`; the instructions are the same with and without, which is
+  how it is checked: `mem/_w3lnv.pl on.s off.s bundle`), a contract that does not hold tells its calls, and Ctrl-C works in a terminal opened by a program that ignores
+  it (`pty_usual_signals`, `pty_heed`). A test run in the background of a shell has SIGINT ignored: that is how it was found.
 - IN 2026.51.12: 83 without http3 (with it in the version after: `hq_elsewhere`, gen and proof in the identifiers), `httpd` changes its program while it serves (option `next`, `hn_*` in httpd.src: the first process keeps the socket and lends it to
   the next program through LUME_HTTPD_TAKE), `lume run --watch` (`lwr_*` in the driver); `os_kill` is Lume source (rt_fs.src) and reaches any process of the user on Windows.
-- INSTALLED: C:\Lume at the version 2026.51.12 (50 tools, 0 differ), channel `daily` on it. The Mac has the same code. The two homes are at
+- INSTALLED: C:\Lume at the version 2026.51.13 (50 tools, 0 differ), channel `daily` on it. The Mac has the same code. The two homes are at
   fdf267af until the owner runs `_reinstall_homes2.sh`. NO whole battery since 9e023d32; the Acer is offline since 19:07 of 2026-12-18.
 - DONE ON 2026-12-19 (docs/47 has each): 119 coverage, 118 `lume fuzz`, 176, 20, 26, 72, 122 (`channel add` refuses a version with something gone), 101 (calls after a
   stack overflow, `LUME_CRASH_FILE`), 40, 41, 67 (`inuse.src`: an installation is not changed under a command that uses it), 63 (`check --undecided`, [W0007]), 45

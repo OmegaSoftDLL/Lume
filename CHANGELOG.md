@@ -126,6 +126,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A terminal opened by `pty_run` from a program that ignores Ctrl-C (started with `nohup`, by a service or in the background) has Ctrl-C again.
 - Windows: `os_kill` reaches any process of the same user, not only the children of the program, as on Linux and macOS.
 - A number, text or truth value read from a declared field of a `resource type` and stored in a record or a list is a copy: using it after the resource was
   consumed is no longer refused ([O0001]).

@@ -8,6 +8,7 @@ Since 2026.51.12.
 
 - The line of a stack trace is the one where the statement begins, no longer that of the `fn`. A program that reads these lines by a machine sees other numbers.
 - A contract that does not hold writes the calls after its message, as the other stops do. The message and the exit status are the same.
+- A command in a terminal opened by `pty_run` no longer ignores Ctrl-C when the program that opened it does.
 - `httpd` with `http3` and `next`: both programs must have `http3`, or neither.
 
 ## 2026.51.12
