@@ -304,7 +304,7 @@ checks a proof covers 85, inlining 86, vectors 37 and 87, collector pauses 88, b
 | 183 | What changes behaviour warns first, and changes only in a new edition | open: today `docs/what-may-break.md` tells it in the version that changes it |
 | 184 | Real projects are compiled and tested before each stable version; LumeDesk offers itself as one | open |
 | 185 | Goal: eight weeks without a serious defect in the stable channel | open: counts from the first stable version |
-| 186 | Every day, random programs give the same result with and without each optimization, also with places outside of a buffer and sums that overflow. Goal: 30 days without a difference | open: the programs exist as scripts outside of the repository (1000 of them, the loops only) |
+| 186 | Every day, random programs give the same result with and without each optimization, also with places outside of a buffer and sums that overflow. Goal: 30 days without a difference | part, 2026-12-19: `scripts/optfuzz.src` makes the programs (numbers, buffers, records, places outside, overflow) and compares five ways of building them; left: every day by itself, and the count of days |
 | 187 | The code that uses addresses (`sys_call`, `buf_addr`, native calls) is marked and listed | open |
 | 188 | Processes by a safe identifier (a handle on Windows, pidfd on Linux), not by number | open: `os_kill_tree` and `os_child_exited` look only at children not waited for (179, 180) |
 | 189 | A review of memory safety by somebody from outside | outside: the owner's decision |
@@ -321,3 +321,5 @@ checks a proof covers 85, inlining 86, vectors 37 and 87, collector pauses 88, b
 | 200 | Editor answers under 200 ms in a project of 262 files; the VS Code extension as a package to install | open |
 | 201 | A profiler with little interference that can be turned on in a program in use | open: `--profile` is chosen at build time (98) |
 | 202 | `lume help` separates the commands of every day from the experimental ones | done, 2026-12-19: `ld_help_short`; `lume help --all` has every command |
+| 203 | What docs/01 says Lume takes from Python and the compiler does not accept (tried 2026-12-19): comprehensions, slices `s[a:b]`, default and named arguments, `using`, `x in xs`, `**`, `print` of a list as it is written (`Cons(2, ..)`) | open |
+| 204 | `lume test` on Windows of a module that is for Linux and macOS (`cabi`, `clr_ok`, `cpython_ok`, `duckdb_ok`, `httpd3_ok`) ends with 127 and `undefined symbol: dlopen`; it should say that the module is not for this system | open |
