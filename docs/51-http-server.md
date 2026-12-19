@@ -206,6 +206,39 @@ before they kill: keep `drain` below that.
 
 Another program that stays running does it with `os_stop_catch()` once and `os_stop_asked()` in its loop (0, 2 or 15).
 
+## gRPC
+
+`use std/grpcd`: a gRPC server on this one, so that TLS, middlewares, processes, limits, log and metrics are the same, and other routes may be beside it.
+
+```
+let app = httpd_app(grpcd_routes([
+  grpcd_service("shop.Orders", [
+    grpcd_unary("Get", fn(q, m) => grpcd_ok(find(m))),
+    grpcd_server_stream("List", fn(q, m) => grpcd_go(first(m)), fn(st) => next(st)),
+    grpcd_stream("Chat", {grpcd_handler() with msg: fn(st, m) => grpcd_say(st, [answer(m)])})]),
+  grpcd_health(fn(name) => if db_is_up() then 1 else 0)]), [])
+print httpd_run(httpd_options("0.0.0.0", 50051), app)
+```
+
+| | |
+|---|---|
+| `grpcd_unary(name, f)` | one message, one answer: `grpcd_ok(bytes)` or `grpcd_fail(status, text)` |
+| `grpcd_server_stream(name, f, next)` | one message, many answers; `next(st)` is called when the client has taken what it was given, so an endless answer does not fill the memory |
+| `grpcd_stream(name, {grpcd_handler() with ..})` | many messages, many answers, in any order: `start`, `msg`, `done`, `tick`, `drop` |
+| `grpcd_say(st, messages)`, `grpcd_go(st)`, `grpcd_end(messages)` | answers now, nothing now, the end; `grpcd_in(reply, ms)`: `tick` is called then |
+| `grpcd_head`, `grpcd_trail` | metadata before and after the messages; what the client sent is `httpd_header(q, name)` |
+| `grpcd_health(f)` | `grpc.health.v1.Health`, which Kubernetes asks (`grpc:` in a probe) |
+
+- A message is bytes; the `pb_*` functions of `grpc` read and write Protocol Buffers. There is no generator from `.proto` files.
+- Without TLS the client must speak HTTP/2 from the first byte, as gRPC clients do ("plaintext", "insecure"). An address of gRPC asked with HTTP/1.1 is 505.
+- The time the client gives (`grpc-timeout`) is kept by the server too: status 4. A message over `max` (4 MiB) is 8, a method or a service that is not
+  there 12, a method that stops with an error 13, and only that call ends.
+- A quiet call has no time limit. A connection that is silent for `idle` ms with calls open gets a ping; without an answer in `wait` ms it ends.
+- What a client does not take stops what it may send: 1 MiB waits for it, not more than about 2.
+- Binary metadata (`name-bin`) comes and goes in base64, as it is on the wire.
+- The client is `grpc`: `grpc_stream`, `grpc_stream_send`, `grpc_stream_recv`, `grpc_stream_end` for calls where both sides speak.
+- Checked by `grpcd_ok.src` with the client of Lume and with one written for Node's `http2`, and the client against a public server (grpcb.in).
+
 ## In a container
 
 ```
@@ -246,9 +279,9 @@ Keys and passwords do not belong in `--env`: whoever has the image reads them. G
 
 ## What it does not do
 
-- HTTP/3.
+- Calls of gRPC over HTTP/3 (they are HTTP/2 everywhere else too), and the reflection service of gRPC.
 - A handler that waits (a slow query, a call to another service) holds the other requests of its own process. Use more `workers`.
-- WebSocket and answers sent in pieces are not there.
+- WebSocket is not there. An answer in pieces is there for HTTP/2 only (`httpd_talk`, on which `grpcd` is built).
 - Against Go 1.27.5 `net/http`, the same clients for both (`lume run scripts/bench_http.src`), 64 connections, a Mac with 8 logical processors,
   2026-12-19, requests a second and the 99th percentile of the time of an answer:
 
@@ -262,7 +295,3 @@ Keys and passwords do not belong in `--env`: whoever has the image reads them. G
   same (1.11, 1.07, 1.05) and the 99th percentile is 2.9, 6.4 and 7.3 ms: more processes than free processors, and the connections of a process
   that waits for its turn wait with it, while Go moves them to another thread. On a machine that does other work too, give `workers` the
   processors that are free. Not measured yet on Linux and Windows.
-
-  Those numbers are from before the connections were shared out among the processes (2026-12-18, late): a connection stays in the process that took
-  it, and one process of 14 had 20 of the 64, which made the slowest answers slower than in Go. Now each has between 2 and 6. To be measured again
-  with it, and on Linux and Windows.

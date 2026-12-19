@@ -2,6 +2,13 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.5
+
+Since 2026.51.4.
+
+- `grpc`: the texts of the errors about a message that does not open are shorter ("a compressed message does not open: .."); the status is the same.
+  A program that compares them has to change.
+
 ## 2026.51.4
 
 Since 2026.51.3.

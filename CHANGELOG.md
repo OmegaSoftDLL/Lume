@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a literal outside 0..63. The literal written in the shift itself is still refused; any other count is looked at when the program runs.
 - `acme`: asks the authority when to renew (RFC 9773), and the order says which certificate it replaces.
 - `scripts/bench_http.src`: `LUME_BENCH_WORKERS`, the processes of the Lume server.
+- `grpcd` (`use std/grpcd`): a gRPC server on `httpd`: the four kinds of calls, metadata, deadlines, compression, the health service; `httpd_talk`: an
+  answer over HTTP/2 that goes out while the request comes in.
+- `grpc`: calls where both sides speak when they want (`grpc_stream`, `grpc_stream_send`, `grpc_stream_recv`, `grpc_stream_end`).
 - `docs/59-chameleon-catalogue.md`: what the chameleon reaches, the program each entry needs and where it was run.
 - `httpd`: the connections are shared out among the processes. Who has one more than the mean leaves the next one to the others, for 2 ms at most. Before,
   one process of 14 could have 20 of 64 connections, which waited for each other, while another had one.

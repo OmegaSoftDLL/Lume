@@ -35,7 +35,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 13 | Virtual game pad (requests 68, 71) | outside: no pad to test; ViGEmBus is the owner's decision |
 | 14 | USB redirection | outside: third-party driver, the owner's decision |
 | 15 | A Lume library called by C never collects memory | done: `gc_library()`; `use std/napi` calls it |
-| 16 | gRPC compression, bidirectional streaming, server | part: compression done |
+| 16 | gRPC compression, bidirectional streaming, server | done: `grpc_stream_*` (both sides speak when they want) and the server `grpcd` (2026-12-19), compression before |
 
 ## C. Compiler and language
 

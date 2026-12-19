@@ -1,0 +1,235 @@
+## grpcd_ok.src -- `use std/grpcd` running on `httpd`: the four kinds of calls with the client of Lume and with one written for Node's `http2`, their
+## limits and their errors, compression, the time of a call, quiet calls, clients that go away and the health service. Over TLS: `grpc_ok`.
+use grpcd
+use httpd
+use grpc
+use h2wire
+use netctl
+use text
+use lchameleon
+
+fn gk_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + gk_rep(s, n - 1) else let h = gk_rep(s, n / 2) in h + h
+fn gk_name(x) = "grpcd_ok_" + str(os_getpid()) + x
+fn gk_is(what, got, want) = if got == want then true else let z = os_fd_write(2, what + "\n  got:  " + slice(got, 0, 500) + "\n  want: " + slice(want, 0, 500) + "\n") in false
+fn gk_len(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + gk_len(t)
+fn gk_row(n, k) = if n == k then Nil else Cons(str(n), gk_row(n + 1, k))
+
+## --- the server. Its log of who went away is the file f -------------------------------------------------------------------------------
+fn gk_trap(m) = if m == "boom" then grpcd_ok(str(([1, 2])[count(m)])) else grpcd_ok("fine")
+fn gk_count(st) = if st.n == st.to then grpcd_end(Nil) else grpcd_say({st with n: st.n + 1}, [str(st.n)])
+fn gk_big(n) = if n == 0 then grpcd_end(Nil) else grpcd_say(n - 1, [gk_rep("0123456789abcdef", 4096)])
+fn gk_clock(n) = if n == 0 then grpcd_end(["end"]) else grpcd_in(grpcd_say(n - 1, ["tick " + str(n)]), 100)
+fn gk_chat(st, m) =
+    if m == "bye" then
+        grpcd_trail(grpcd_end(["bye"]), "X-Count", str(st))
+    else if m == "fail" then
+        grpcd_fail(9, "not now: 100% caf" + chr(195) + chr(169))
+    else if m == "later" then
+        grpcd_in(grpcd_go(st + 1), 200)
+    else if m == "none" then
+        grpcd_go(st + 1)
+    else
+        grpcd_say(st + 1, ["you said " + m])
+fn gk_echo(f) = {grpcd_handler() with msg: fn(st, m) => grpcd_say(st, [m]), drop: fn(st) => fs_append_sync(f, "echo is gone\n")}
+fn gk_routes(f) = grpcd_routes([
+    grpcd_service("t.All", [
+        grpcd_unary("Say", fn(q, m) => grpcd_head(grpcd_ok("hi " + m + " " + httpd_header(q, "x-who")), "X-Seen", httpd_header(q, "te"))),
+        {grpcd_unary("Zip", fn(q, m) => grpcd_ok(m + m)) with gzip: 1, max: 5000000},
+        {grpcd_unary("Small", fn(q, m) => grpcd_ok(str(count(m)))) with max: 1000},
+        grpcd_unary("Trap", fn(q, m) => gk_trap(m)),
+        grpcd_unary("Missing", fn(q, m) => grpcd_fail(5, "no " + m)),
+        grpcd_server_stream("Count", fn(q, m) => gk_count({n: 0, to: toint(m)}), fn(st) => gk_count(st)),
+        grpcd_server_stream("Big", fn(q, m) => gk_big(toint(m)), fn(st) => gk_big(st)),
+        grpcd_server_stream("Clock", fn(q, m) => gk_clock(toint(m)), fn(st) => gk_clock(st)),
+        grpcd_stream("Sum", {grpcd_handler() with msg: fn(st, m) => grpcd_go(st + toint(m)), done: fn(st) => grpcd_ok(str(st))}),
+        grpcd_stream("Chat", {grpcd_handler() with msg: fn(st, m) => gk_chat(st, m), done: fn(st) => grpcd_end(["you are done after " + str(st)]), tick: fn(st) => grpcd_say(st, ["it is later"]), drop: fn(st) => fs_append_sync(f, "chat of " + str(st) + " is gone\n")}),
+        grpcd_stream("Echo", gk_echo(f))]),
+    grpcd_health(fn(name) => if name == "" or name == "t.All" then 1 else if name == "t.Down" then 0 else 0 - 1)])
+fn gk_app(f) = httpd_app(Cons(httpd_route("GET", "/plain", fn(q) => httpd_text(200, "plain\n")), gk_routes(f)), [fn(q, next) => if httpd_header(q, "authorization") == "no" then httpd_text(401, "who are you?\n") else next(q)])
+fn gk_port(f, n) = let p = toint(fs_read_file(f)) in if p > 0 or n == 0 then p else let z = os_sleep_ms(50) in gk_port(f, n - 1)
+## the port is told before the process that answers is there
+fn gk_up(p, n) =
+    let o = http2_open("http://127.0.0.1:" + str(p), 3000) in
+    let r = http2_request(o.conn, "GET", "/plain", Nil, "", 10000) in
+    let z = http2_close(r.conn) in
+    r.data == "plain\n" or n > 0 and (let w = os_sleep_ms(100) in gk_up(p, n - 1))
+fn gk_run(test) =
+    let f = gk_name(".port") in
+    let g = gk_name(".log") in
+    let a = fs_remove(f) + fs_write_sync(g, "") in
+    let o = {httpd_options("127.0.0.1", 0) with workers: 1, log: 0, wait: 1000, idle: 1200, drain: 3000, ready: fn(p) => fs_write_sync(f, str(p))} in
+    let pid = os_fork() in
+    if pid == 0 then
+        (let r = httpd_run(o, gk_app(g)) in let z = os_fd_write(2, r + "\n") in let e = os_exit(1) in false)
+    else
+        let p = gk_port(f, 200) in
+        let r = p > 0 and gk_up(p, 60) and test(p) in
+        let z = os_kill(pid, 9) + os_waitpid(pid) + fs_remove(f) + fs_remove(g) in
+        r
+fn gk_open(p) = let o = grpc_open("http://127.0.0.1:" + str(p), 10000) in o.conn
+fn gk_told(r) = str(r.status) + "|" + r.message + "|" + str_join(r.messages, ",")
+
+## --- one message, and one or many answers ---
+fn gk_call(c, name, m) = grpc_call(c, "/t.All/" + name, m, Nil, 20000)
+fn gk_single(p) =
+    let a = grpc_call(gk_open(p), "/t.All/Say", "Ana", [{k: "x-who", v: "me"}], 20000) in
+    let b = gk_call(a.conn, "Missing", "such") in
+    let c = gk_call(b.conn, "Trap", "boom") in
+    let d = gk_call(c.conn, "Trap", "x") in
+    let e = gk_call(d.conn, "Nope", "x") in
+    let f = grpc_call(e.conn, "/t.Other/Say", "x", Nil, 20000) in
+    let g = gk_call(f.conn, "Small", gk_rep("x", 1001)) in
+    let h = gk_call(g.conn, "Small", gk_rep("x", 1000)) in
+    let i = grpc_call_many(h.conn, "/t.All/Say", ["a", "b"], Nil, 20000) in
+    let j = grpc_call_many(i.conn, "/t.All/Say", Nil, Nil, 20000) in
+    let k = grpc_call(j.conn, "/t.All/Say", "x", [{k: "authorization", v: "no"}], 20000) in
+    let z = grpc_close(k.conn) in
+    let told = gk_told(a) + h2_header(a.headers, "x-seen") + "\n" + gk_told(b) + "\n" + gk_told(c) + "\n" + gk_told(d) + "\n" + gk_told(e) + "\n" + gk_told(f) + "\n" + gk_told(g) + "\n" + gk_told(h) + "\n" + gk_told(i) + "\n" + gk_told(j) + "\n" + k.err in
+    gk_is("one message", told, "0||hi Ana metrailers\n5|no such|\n13|the method stopped with an error|\n0||fine\n12|no such method of t.All|\n12|no such service|\n8|a message of 1001 bytes (the limit is 1000)|\n0||1000\n13|more than one message|\n13|no message|\nthe server answered HTTP 401")
+fn test_one_message() = gk_run(fn(p) => gk_single(p))
+fn gk_many(p) =
+    let a = gk_call(gk_open(p), "Count", "5") in
+    let b = gk_call(a.conn, "Count", "3000") in
+    let c = gk_call(b.conn, "Big", "80") in
+    let t0 = os_monotonic_ns() in
+    let d = gk_call(c.conn, "Clock", "4") in
+    let ms = (os_monotonic_ns() - t0) / 1000000 in
+    let z = grpc_close(d.conn) in
+    let ok = gk_is("many answers", gk_told(a) + " " + gk_told(d), "0||0,1,2,3,4 0||tick 4,tick 3,tick 2,tick 1,end") in
+    let ok2 = gk_is("3000 answers", str(b.messages == gk_row(0, 3000)) + " " + str(gk_len(c.messages)) + " " + str(count(str_join(c.messages, ""))), "1 80 5242880") in
+    ok and ok2 and gk_is("ticks of 100 ms", str(if ms >= 390 and ms < 1500 then 1 else ms), "1")
+fn test_many_answers() = gk_run(fn(p) => gk_many(p))
+fn gk_zips(p) =
+    let m = gk_rep("the same line; ", 100000) in
+    let a = grpc_call_gzip(gk_open(p), "/t.All/Zip", m, Nil, 20000) in
+    let b = grpc_call_gzip(a.conn, "/t.All/Small", m, Nil, 20000) in
+    let c = http2_request(b.conn, "POST", "/t.All/Zip", [{k: "content-type", v: "application/grpc+proto"}, {k: "grpc-accept-encoding", v: "identity"}], grpc_frames(["ab"], ""), 20000) in
+    let d = http2_request(c.conn, "POST", "/t.All/Zip", [{k: "content-type", v: "application/grpc"}, {k: "grpc-encoding", v: "br"}], "", 20000) in
+    let e = http2_request(d.conn, "POST", "/t.All/Zip", [{k: "content-type", v: "application/json"}], "{{}}", 20000) in
+    let f = http2_request(e.conn, "POST", "/t.All/Say", [{k: "content-type", v: "application/grpc"}], "\0\0\0\0", 20000) in
+    let g = http2_request(f.conn, "POST", "/t.All/Say", [{k: "content-type", v: "application/grpc"}, {k: "grpc-timeout", v: "soon"}], "", 20000) in
+    let z = http2_close(g.conn) in
+    gk_is("compression", str(a.data == m + m) + h2_header(a.headers, "grpc-encoding") + " " + str(b.status) + " " + h2_header(c.headers, "grpc-encoding") + slice(c.data, 5, 9) + " " + http2_header(d, "grpc-status") + h2_header(d.trailers, "grpc-status") + " " + str(e.status) + " " + h2_header(f.trailers, "grpc-message") + http2_header(f, "grpc-message") + " " + http2_header(g, "grpc-status"), "1gzip 8 abab 12 415 the last message is cut short 13")
+fn test_compression_and_what_may_not_be() = gk_run(fn(p) => gk_zips(p))
+
+## --- both sides speak when they want ---
+fn gk_ask(st, m) = let s = grpc_stream_send(st, m) in let r = grpc_stream_recv(s.st, 10000) in {t: if r.got == 1 then r.data else "<" + str(s.ok) + str(r.got) + ">", st: r.st}
+fn gk_both(p) =
+    let a = grpc_stream(gk_open(p), "/t.All/Chat", Nil, 0) in
+    let b = gk_ask(a, "one") in
+    let c = gk_ask(b.st, "two") in
+    let n = grpc_stream_recv(c.st, 50) in
+    let d = gk_ask(n.st, "later") in
+    let e = gk_ask(d.st, "bye") in
+    let f = grpc_stream_end(e.st) in
+    let g = gk_ask(grpc_stream_gzip(f.conn, "/t.All/Chat", Nil, 20000), gk_rep("z", 3000)) in
+    let h = gk_ask(g.st, "fail") in
+    let i = grpc_stream_end(h.st) in
+    let j = grpc_stream(i.conn, "/t.All/Sum", Nil, 20000) in
+    let k = gk_numbers(j, 1, 2000) in
+    let l = grpc_stream_end(k) in
+    let m = gk_ask(grpc_stream(l.conn, "/t.All/Chat", Nil, 20000), "x") in
+    let o = grpc_stream_end(m.st) in
+    let z = grpc_close(o.conn) in
+    gk_is("both sides", b.t + "," + c.t + "," + str(n.got) + "," + d.t + "," + e.t + " " + gk_told(f) + h2_header(f.trailers, "x-count") + " " + str(count(g.t)) + h.t + gk_told(i) + " " + gk_told(l) + " " + m.t + " " + gk_told(o), "you said one,you said two,0,it is later,bye 0||3 3009<1-1>9|not now: 100% caf" + chr(195) + chr(169) + "| 0||2001000 you said x 0||you are done after 1")
+fn gk_numbers(st, i, n) = if i > n then st else let s = grpc_stream_send(st, str(i)) in gk_numbers(s.st, i + 1, n)
+fn test_both_sides_speak() = gk_run(fn(p) => gk_both(p))
+## 12 MB each way, sent before anything is received: the windows of both sides close and open, and nothing is lost
+fn gk_pour(st, i, n) = if i == n then st else let s = grpc_stream_send(st, str(i % 10) + gk_rep("x", 99999)) in gk_pour(s.st, i + 1, n)
+fn gk_drink(st, i) = let r = grpc_stream_recv(st, 20000) in if r.got == 1 and count(r.data) == 100000 and slice(r.data, 0, 1) == str(i % 10) then gk_drink(r.st, i + 1) else {n: i, got: r.got, st: r.st}
+fn gk_large(p) =
+    let a = gk_pour(grpc_stream(gk_open(p), "/t.All/Echo", Nil, 60000), 0, 60) in
+    let b = gk_pour(a, 60, 80) in
+    let c = gk_drink(grpc_stream_shut(b), 0) in
+    let r = grpc_stream_end(c.st) in
+    let one = gk_rep("y", 3000000) in
+    let d = gk_ask(grpc_stream(r.conn, "/t.All/Echo", Nil, 60000), one) in
+    let e = grpc_stream_cancel(d.st) in
+    let f = gk_call(e.conn, "Say", "still here") in
+    let z = grpc_close(f.conn) in
+    gk_is("much both ways", str(c.n) + " " + str(c.got) + " " + gk_told(r) + " " + str(d.t == one) + " " + str(e.status) + " " + f.data, "80 -1 0|| 1 1 hi still here ")
+fn test_much_both_ways() = gk_run(fn(p) => gk_large(p))
+
+## --- time, silence, and clients that go away ---
+fn gk_log(want, n) = let s = fs_read_file(gk_name(".log")) in if s == want or n == 0 then s else let z = os_sleep_ms(50) in gk_log(want, n - 1)
+fn gk_times(p) =
+    let a = gk_ask(grpc_stream(gk_open(p), "/t.All/Chat", Nil, 700), "a") in
+    let t0 = os_monotonic_ns() in
+    let b = grpc_stream_end({(grpc_stream_recv(a.st, 5000)).st with shut: 1}) in
+    let ms = (os_monotonic_ns() - t0) / 1000000 in
+    let h = [{k: "content-type", v: "application/grpc"}, {k: "grpc-timeout", v: "300m"}] in
+    ## the server keeps the time too: a client that only waits gets the status
+    let c = http2_request(b.conn, "POST", "/t.All/Clock", h, grpc_frames(["100"], ""), 10000) in
+    ## a quiet call is longer than the wait (1 s) and the idle time (1.2 s) of the server; pings are answered while the client waits
+    let d = gk_ask(grpc_stream(c.conn, "/t.All/Chat", Nil, 0), "q") in
+    let e = grpc_stream_recv(d.st, 4000) in
+    let f = gk_ask(e.st, "still") in
+    let g = grpc_stream_cancel(f.st) in
+    let w = gk_log("chat of 1 is gone\nchat of 2 is gone\n", 60) in
+    ## a client that answers nothing is let go: the call is told
+    let i = gk_ask(grpc_stream(g.conn, "/t.All/Echo", Nil, 0), "q") in
+    let w2 = gk_log("chat of 1 is gone\nchat of 2 is gone\necho is gone\n", 160) in
+    let z = grpc_close(i.st.c) in
+    gk_is("time", str(b.status) + " " + str(ms < 1500) + " " + h2_header(c.trailers, "grpc-status") + " " + str(e.got) + f.t + " " + str(g.status) + "\n" + w2, "4 1 4 0you said still 1\nchat of 1 is gone\nchat of 2 is gone\necho is gone\n")
+fn test_time_silence_and_clients_that_go_away() = gk_run(fn(p) => gk_times(p))
+
+fn gk_healths(p) =
+    let a = grpc_call(gk_open(p), "/grpc.health.v1.Health/Check", "", Nil, 20000) in
+    let b = grpc_call(a.conn, "/grpc.health.v1.Health/Check", pb_str(1, "t.Down"), Nil, 20000) in
+    let c = grpc_call(b.conn, "/grpc.health.v1.Health/Check", pb_str(1, "t.What"), Nil, 20000) in
+    let d = grpc_stream_send(grpc_stream(c.conn, "/grpc.health.v1.Health/Watch", Nil, 0), pb_str(1, "t.What")) in
+    let e = grpc_stream_recv(grpc_stream_shut(d.st), 5000) in
+    let f = grpc_stream_recv(e.st, 1500) in
+    let z = grpc_close((grpc_stream_cancel(f.st)).conn) in
+    gk_is("health", lcs_hex(a.data) + " " + lcs_hex(b.data) + " " + str(c.status) + " " + lcs_hex(e.data) + " " + str(f.got), "0801 0802 5 0803 0")
+fn test_health() = gk_run(fn(p) => gk_healths(p))
+
+## --- a client that is not of Lume ---
+fn gk_node() = """const h2 = require('http2'), zlib = require('zlib'), out = [];
+const c = h2.connect('http://127.0.0.1:' + process.argv[1]);
+c.on('error', e => {{ console.log('error ' + e.message); process.exit(1); });
+const fr = (s, z) => {{ let b = Buffer.from(s); if (z) b = zlib.gzipSync(b); const h = Buffer.alloc(5); h[0] = z ? 1 : 0; h.writeUInt32BE(b.length, 1); return Buffer.concat([h, b]); };
+function call(name, extra, talk) {{
+  return new Promise(done => {{
+    const s = c.request(Object.assign({{ ':method': 'POST', ':path': '/t.All/' + name, 'content-type': 'application/grpc', te: 'trailers' }, extra));
+    let buf = Buffer.alloc(0), got = [], st = '?', on = () => {{};
+    s.on('response', h => {{ if (h['grpc-status'] !== undefined) st = h['grpc-status'] + ' ' + (h['grpc-message'] || ''); });
+    s.on('trailers', t => {{ st = t['grpc-status'] + ' ' + (t['grpc-message'] || ''); });
+    s.on('data', d => {{
+      buf = Buffer.concat([buf, d]);
+      while (buf.length >= 5 && buf.length >= 5 + buf.readUInt32BE(1)) {{
+        const n = buf.readUInt32BE(1), m = buf.subarray(5, 5 + n);
+        got.push((buf[0] ? zlib.gunzipSync(m) : m).toString()); buf = buf.subarray(5 + n); on(got.length, s);
+      }
+    });
+    s.on('error', e => {{ st += ' ' + e.code; });
+    s.on('close', () => done(name + ': ' + (got.length > 9 ? got.length + ' ' + got.join('').length : got.join(',')) + ' [' + decodeURIComponent(st.trim()) + '] ' + s.rstCode));
+    talk(s, f => {{ on = f; });
+  });
+}
+(async () => {{
+  out.push(await call('Say', {{ 'x-who': 'node' }, s => s.end(fr('Bo'))));
+  out.push(await call('Zip', {{ 'grpc-encoding': 'gzip', 'grpc-accept-encoding': 'deflate, gzip' }, s => s.end(fr('ab', true))));
+  out.push(await call('Nope', {{}, s => s.end(fr('x'))));
+  out.push(await call('Trap', {{}, s => s.end(fr('boom'))));
+  out.push(await call('Big', {{}, s => s.end(fr('40'))));
+  out.push(await call('Chat', {{}, (s, on) => {{ on((n, t) => {{ if (n < 4) t.write(fr('m' + n)); else t.write(fr('bye')); }); s.write(fr('m0')); }));
+  out.push(await call('Chat', {{}, s => {{ s.write(fr('none')); s.write(fr('none')); s.end(); }));
+  const many = []; for (let i = 0; i < 30; i++) many.push(call('Echo', {{}, s => {{ for (let k = 0; k < 20; k++) s.write(fr('x'.repeat(5000 + i))); s.end(); }));
+  out.push((await Promise.all(many)).every((r, i) => r === 'Echo: 20 ' + 20 * (5000 + i) + ' [0] 0') ? 'thirty at once' : 'thirty at once failed');
+  console.log(out.join('\\n')); c.close(); process.exit(0);
+})();
+"""
+fn gk_nodes(p) =
+    let node = chameleon_runtime("node") in
+    if node == "" then
+        true
+    else
+        let f = gk_name(".out") in
+        let r = os_run_capture_timeout(node, ["-e", gk_node(), str(p)], f, f, 60000) in
+        let o = fs_read_file(f) in
+        let z = fs_remove(f) in
+        gk_is("Node", o, "Say: hi Bo node [0] 0\nZip: abab [0] 0\nNope:  [12 no such method of t.All] 0\nTrap:  [13 the method stopped with an error] 0\nBig: 40 2621440 [0] 0\nChat: you said m0,you said m1,you said m2,you said m3,bye [0] 0\nChat: you are done after 2 [0] 0\nthirty at once\n")
+fn test_with_node() = gk_run(fn(p) => gk_nodes(p))
