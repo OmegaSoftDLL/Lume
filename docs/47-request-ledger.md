@@ -346,20 +346,20 @@ languages and the line of docs/01 that promised it.
 | 214 | Python, Haskell | `print` and holes write a value as it is written: `[1, 2]` (now `Cons(1, Cons(2, Nil))`), `(1, 2)` (now `{_0: 1, _1: 2}`) | part: lists, tuples, maps and sets are written as in the source (2026-12-19); left: a bool inside a structure, tests, manual |
 | 215 | Python, FORTRAN | `x in xs`, the power `**`, chained comparisons `0 < x < 10` | part: in the compiler since 2026-12-19; left: its test on the three systems and the manual |
 | 216 | Python, C, Rust | Raw texts `r".."`, characters `'a'` and the type `char` | part: `r".."` and `'a'` (2026-12-19); left: `char` as a type of its own, tests, manual |
-| 217 | C, Rust, Go, Swift | Numbers of a declared size that can be MADE and computed with: `u8` .. `i32`, `f32`; the names are accepted as types and nothing has them. With them Ada's modular types | open |
+| 217 | C, Rust, Go, Swift | Numbers of a declared size that can be MADE and computed with: `u8` .. `i32`, `f32`; the names are accepted as types and nothing has them. With them Ada's modular types | part: `u8` to `i64`, `usize`, `f32`, `as`, `as?`, `as!`, `[T; n]`, `[v; n]` (2026-12-19); left: tests on the three systems, manual |
 | 218 | Clojure, Rust, C | `var n = 0`, `n += 1`, `while`, `break` / `continue`, `step` in a range, in the native compiler | part: blocks, `var`, `while`, `loop`, `for`, `break`, `continue`, `step`, labels, `break value`, `for .. else` (2026-12-19); left: tests, manual |
 | 219 | Rust, Ruby, Smalltalk, dBase | The short closure `\|x\| x * 2` and the trailing closure `xs.each \|x\| ..` | part: in the compiler since 2026-12-19; left: its test on the three systems and the manual |
 | 220 | Pascal, Python, JavaScript | A function inside a function; `let {a, b} = f()` at the top level | part: in the compiler since 2026-12-19; left: its test on the three systems and the manual |
 | | | **Types and patterns** | |
 | 221 | ML, Rust, Prolog | `match`: guards (`Some(n) if n > 5`), alternatives (`1 \| 2`), lists (`[a, b]`), records (`{x, y}`), `name @ pattern`, ranges | part: in the compiler since 2026-12-19; left: its test on the three systems and the manual |
-| 222 | ML, Rust, C++ | Generic functions with declared types and bounds, `fn max[T: Ord](a: T, b: T)`, and numbers in types, `[T; n]` | part: `fn f[T, U: Ord](..)` with the bounds checked (2026-12-19); left: `[T; n]`, tests, manual |
-| 223 | Smalltalk, Rust, Haskell, Swift | Traits: default methods, associated types and constants, `dyn Trait` (a list of different types with one trait), operators by trait (`impl Add for V`) | part: default methods, `dyn T`, `impl T` without a trait (2026-12-19); left: associated types and constants, a trait on top of another, operators by trait, tests, manual |
+| 222 | ML, Rust, C++ | Generic functions with declared types and bounds, `fn max[T: Ord](a: T, b: T)`, and numbers in types, `[T; n]` | part: `fn f[T, U: Ord](..)` with the bounds checked, `[T; n]` with the length as a name (2026-12-19); left: tests on the three systems, manual |
+| 223 | Smalltalk, Rust, Haskell, Swift | Traits: default methods, associated types and constants, `dyn Trait` (a list of different types with one trait), operators by trait (`impl Add for V`) | part: default methods, `dyn T`, `impl T` without a trait, constants and types of a trait, a trait on top of another, operators by trait (2026-12-19); left: tests on the three systems, manual |
 | 224 | Zig, Rust, Swift | Errors as types: `fn f() -> T ! E`, `type E = error ..`, the operator `?`, `fail`, `catch` | part: in the compiler since 2026-12-19; left: its test on the three systems and the manual |
 | 225 | Kotlin, Swift, SQL | Optionals: `T?`, `?.`, `??`, `guard`, the type that is known after a check | part: in the compiler since 2026-12-19; left: its test on the three systems and the manual |
 | 226 | Pascal, Ada | `type Age = int in 0..150` and `set[Color]` | part: `type Age = int in 0..=150` and `set[Color]` (2026-12-19); left: tests, manual |
-| 227 | Nim, Haskell | `type UserId = distinct int`: the same machine word, another type | open |
-| 228 | Delphi, Kotlin, Swift | Properties of a record (`prop balance`: `get`, `set`) | open |
-| 229 | Rust, Haskell, Kotlin | `@derive(Show, Eq, Hash, Ord)`: accepted, and no `show` exists | open |
+| 227 | Nim, Haskell | `type UserId = distinct int`: the same machine word, another type | part: `distinct` with `.raw()` and `as`, `type Hour = mod 24` (2026-12-19); left: tests on the three systems, manual |
+| 228 | Delphi, Kotlin, Swift | Properties of a record (`prop balance`: `get`, `set`) | part: `prop` with `get`, `set` and `requires` (2026-12-19); left: tests on the three systems, manual |
+| 229 | Rust, Haskell, Kotlin | `@derive(Show, Eq, Hash, Ord)`: accepted, and no `show` exists | part: `@derive(Show, Eq, Ord, Hash, Clone, Default)`; `Serde` goes with 231 (2026-12-19); left: tests on the three systems, manual |
 | 230 | F# | Units of measure: a mixture is refused already (`f64[m] + f64[s]`), but `f64[m/s]` cannot be written and no unit comes out of a division | open |
 | 231 | F#, Zig | Types from a schema (`type Row = schema "orders.sql"`: SQL, JSON, Protobuf, CSV) | open |
 | | | **Resources, memory and concurrency** | |
