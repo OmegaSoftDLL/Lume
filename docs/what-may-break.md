@@ -2,6 +2,12 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.11
+
+Since 2026.51.10.
+
+- `lume run --profile` takes `--flame=<file>` and `--flame-memory=<file>` before the source. Without them the profile is what it was.
+
 ## 2026.51.10
 
 Since 2026.51.9.
