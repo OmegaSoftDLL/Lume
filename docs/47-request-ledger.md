@@ -68,12 +68,12 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | N | Item | Status |
 |---|---|---|
 | 33 | `bn_modexp` over buffers | done 2026-12-17: the product of Montgomery is a runtime routine (`crypto_mont_mul`, constant time), `bn_mod` and P-384 work on buffers, P-256 of certificates goes to `crypto_p256_verify`. On the Acer: an RSA-2048 signature checked in 160 ms, now under 10; P-384 112 ms, now 16; a TLS connection to a P-256 certificate 709 ms, now 26 (with the profiler on) |
-| 34 | P-256 field multiplication allocates per limb | open |
+| 34 | P-256 field multiplication allocates per limb | done 2026-12-17: the curve is a runtime routine (`rt/rt_p256.src`) on ten limbs in memory, nothing allocated per limb, constant time; a signature 31 ms -> 1.5 ms |
 | 35 | Hot builtins at 1.5x of the assembly | open |
 | 36 | Collection floor and its limit by the environment | done: `LUME_GC_HEADROOM` |
 | 37 | SIMD and unboxed loops | open |
 | 38 | lasm peak memory | open |
-| 39 | epoll on Windows polls | open |
+| 39 | epoll on Windows polls | done for sockets 2026-12-17: one `WSAPoll` for all of them, which waits; a wait that has a pipe in it still looks every 0.2 ms |
 
 ## F. Runtime and Windows
 
@@ -83,7 +83,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 41 | Value-model builtins and `printval` / `showval` in Lume | open |
 | 42 | `fs_is_private` on a service file | done |
 | 43 | `pty_spawn_as` on Windows | done: refuses instead of running as the caller |
-| 44 | UDP `::ffff` on Windows | open |
+| 44 | UDP `::ffff` on Windows | done 2026-12-17: a `::` socket sends to an IPv4 address written either way (`netctl_ok.src`) |
 | 45 | Viewer window stops during a drag | open |
 | 46 | `lume` in Git Bash falls to Stage-0 | done: the script refuses; the developer's version is older |
 | 47 | Doc 42 section 9, items 4 and 8 to 12 | part |
@@ -193,7 +193,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 111 | Every example of a stable feature runs in CI | part |
 | 112 | Standard library comments checked against behaviour | open |
 | 113 | Written language specification | open |
-| 114 | Catalogue of what the chameleon already offers | open |
+| 114 | Catalogue of what the chameleon already offers | done 2026-12-19: [docs/59](59-chameleon-catalogue.md); `tests/chameleon/catalogue_ok.src` fails when a language is in the code and not there, or the other way |
 
 ## O. Ecosystem and project (requests 79, 82 sections 6 and 7)
 

@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `net_tcp_abort(fd)` (`use std/netctl`): ends a connection at once with a reset, and leaves no port in use.
 - Fixed: a correct program was refused with [C0012] when a small function that guards its shift (`if n > 63 then 0 else bit_shr(x, n)`) was called
   with a literal outside 0..63. The literal written in the shift itself is still refused; any other count is looked at when the program runs.
+- `docs/59-chameleon-catalogue.md`: what the chameleon reaches, the program each entry needs and where it was run.
 - `httpd`: the connections are shared out among the processes. Who has one more than the mean leaves the next one to the others, for 2 ms at most. Before,
   one process of 14 could have 20 of 64 connections, which waited for each other, while another had one.
 - `lume channel` and `lume +NAME <command>` (docs/58): versions of Lume side by side that are never written to again, and channels that name one.
