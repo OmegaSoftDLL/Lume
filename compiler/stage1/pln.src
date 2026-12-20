@@ -1,0 +1,451 @@
+## pln.src -- Live multi-stage OS-pipe process pipelines (no temp files, no shell).
+##
+## Import with `use pln`. All public symbols use the `pln_` prefix.
+## Reuses `use process` for `os_kill_tree`, `os_child_exited`, `os_wait_child`,
+## `os_fd_read_some`, `os_fd_close` and POSIX/Win64 pipe/fd helpers.
+use arena
+use process
+
+## --- Small list helpers ------------------------------------------------------
+
+fn pln_len(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + pln_len(t)
+
+fn pln_rev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pln_rev_go(t, Cons(h, acc))
+
+fn pln_rev(xs) = pln_rev_go(xs, Nil)
+
+fn pln_nth(xs, i, dflt) = match xs
+    Nil        => dflt
+    Cons(h, t) => if i <= 0 then h else pln_nth(t, i - 1, dflt)
+
+fn pln_o_wtrunc() = if os_platform() == "macos" then 1537 else 577
+fn pln_o_wappend() = if os_platform() == "macos" then 521 else 1089
+
+fn pln_cstr(s) =
+    let n = count(s) in
+    let b = buf_new(n + 1) in
+    let _c = buf_copy(b, 0, buf_from_str(s), 0, n) in
+    b
+
+fn pln_open_fd(path, flags, mode) =
+    let p = pln_cstr(path) in
+    sys_call(2, buf_addr(p), flags, mode, 0, 0)
+
+fn pln_close_fd(fd) = if fd >= 0 then prc_close(fd) else 0
+
+fn pln_close_fds(fds) = match fds
+    Nil        => 0
+    Cons(f, t) => let _c = pln_close_fd(f) in pln_close_fds(t)
+
+## --- Stage & option constructors ---------------------------------------------
+
+## Build a pipeline stage (`args` is a Cons-list of exact strings; never shell-parsed).
+fn pln_stage(prog, args) = {prog: prog, args: args}
+
+## Default pipeline options (null stdin, captured text stdout, separate stderr, no timeout).
+fn pln_opts_default() =
+    {stdin_mode: "null", stdin_text: "", stdin_file: "", stdout_mode: "text", stdout_file: "", stderr_mode: "separate", timeout_ms: 0}
+
+fn pln_with_stdin_text(opts, txt) = {opts with stdin_mode: "text", stdin_text: txt, stdin_file: ""}
+fn pln_with_stdin_file(opts, path) = {opts with stdin_mode: "file", stdin_text: "", stdin_file: path}
+fn pln_with_stdout_file(opts, path) = {opts with stdout_mode: "file", stdout_file: path}
+fn pln_with_stdout_append(opts, path) = {opts with stdout_mode: "append", stdout_file: path}
+fn pln_with_stdout_stream(opts) = {opts with stdout_mode: "stream", stdout_file: ""}
+fn pln_with_stderr_merged(opts) = {opts with stderr_mode: "merge"}
+fn pln_with_timeout(opts, ms) = {opts with timeout_ms: ms}
+
+## --- Validation & pipe allocation --------------------------------------------
+
+fn pln_check_stages(stages) = match stages
+    Nil        => ""
+    Cons(s, r) =>
+        if s.prog == "" or fs_path_exists(s.prog) == 0 then
+            "missing executable: " + s.prog
+        else pln_check_stages(r)
+
+fn pln_make_pipes(k, acc) =
+    if k <= 0 then {ok: true, pipes: pln_rev(acc)}
+    else
+        let p = prc_pipe() in
+        if p.ok == 0 then
+            let _c = pln_close_pipe_list(acc) in
+            {ok: false, pipes: Nil}
+        else pln_make_pipes(k - 1, Cons(p, acc))
+
+fn pln_close_pipe_list(ps) = match ps
+    Nil        => 0
+    Cons(p, r) =>
+        let _c1 = pln_close_fd(p.r) in
+        let _c2 = pln_close_fd(p.w) in
+        pln_close_pipe_list(r)
+
+fn pln_dup_safe(src_fd, dst_fd) =
+    if src_fd < 0 then 0
+    else if src_fd == dst_fd then 0
+    else
+        let hi = if src_fd < 3 then prc_dup_high(src_fd) else src_fd in
+        sys_call(33, hi, dst_fd, 0, 0, 0)
+
+## Spawn one pipeline stage child without invoking any shell.
+fn pln_spawn_stage(stage, in_fd, out_fd, err_fd, merge_err) =
+    let pid = sys_call(57, 0, 0, 0, 0, 0) in
+    if pid == 0 then
+        let _g = prc_newgroup_self() in
+        let _d0 = pln_dup_safe(in_fd, 0) in
+        let _d1 = pln_dup_safe(out_fd, 1) in
+        let _d2 = pln_dup_safe(if merge_err then out_fd else err_fd, 2) in
+        let _cl = prc_close_inherited() in
+        let _ex = os_exec(stage.prog, stage.args) in
+        os_exit(127)
+    else pid
+
+fn pln_spawn_all(stages, i, n, pipes, io, acc) = match stages
+    Nil        => {ok: true, pids: pln_rev(acc)}
+    Cons(st, r) =>
+        let in_fd = if i == 0 then io.child_in else (pln_nth(pipes, i - 1, {r: 0 - 1, w: 0 - 1})).r in
+        let out_fd = if i == n - 1 then io.child_out else (pln_nth(pipes, i, {r: 0 - 1, w: 0 - 1})).w in
+        let pid = pln_spawn_stage(st, in_fd, out_fd, io.child_err, io.merge_err) in
+        if pid < 0 then
+            let _k = pln_kill_all(acc) in
+            let _w = pln_wait_all(pln_rev(acc), Nil) in
+            {ok: false, pids: Nil}
+        else pln_spawn_all(r, i + 1, n, pipes, io, Cons(pid, acc))
+
+fn pln_kill_all(pids) = match pids
+    Nil        => 0
+    Cons(p, r) => let _k = os_kill_tree(p) in pln_kill_all(r)
+
+fn pln_wait_all(pids, acc) = match pids
+    Nil        => pln_rev(acc)
+    Cons(p, r) =>
+        let st = os_wait_child(p) in
+        pln_wait_all(r, Cons(st, acc))
+
+fn pln_decode_codes(statuses) = match statuses
+    Nil        => Nil
+    Cons(s, r) => Cons(prc_exit_code(s), pln_decode_codes(r))
+
+fn pln_open_stdin(opts) =
+    if opts.stdin_mode == "text" then
+        let p = prc_pipe() in
+        if p.ok == 0 then {ok: false, child_fd: 0 - 1, parent_fd: 0 - 1, err: "failed creating stdin pipe"}
+        else {ok: true, child_fd: p.r, parent_fd: p.w, err: ""}
+    else if opts.stdin_mode == "file" then
+        let fd = pln_open_fd(opts.stdin_file, 0, 0) in
+        if fd < 0 then {ok: false, child_fd: 0 - 1, parent_fd: 0 - 1, err: "cannot open stdin file: " + opts.stdin_file}
+        else {ok: true, child_fd: fd, parent_fd: 0 - 1, err: ""}
+    else
+        let fd = pln_open_fd("/dev/null", 0, 0) in
+        {ok: true, child_fd: fd, parent_fd: 0 - 1, err: ""}
+
+fn pln_open_stdout(opts) =
+    if opts.stdout_mode == "text" or opts.stdout_mode == "stream" then
+        let p = prc_pipe() in
+        if p.ok == 0 then {ok: false, child_fd: 0 - 1, parent_fd: 0 - 1, err: "failed creating stdout pipe"}
+        else {ok: true, child_fd: p.w, parent_fd: p.r, err: ""}
+    else if opts.stdout_mode == "file" then
+        let fd = pln_open_fd(opts.stdout_file, pln_o_wtrunc(), 420) in
+        if fd < 0 then {ok: false, child_fd: 0 - 1, parent_fd: 0 - 1, err: "cannot open stdout file: " + opts.stdout_file}
+        else {ok: true, child_fd: fd, parent_fd: 0 - 1, err: ""}
+    else
+        let fd = pln_open_fd(opts.stdout_file, pln_o_wappend(), 420) in
+        if fd < 0 then {ok: false, child_fd: 0 - 1, parent_fd: 0 - 1, err: "cannot open stdout file for append: " + opts.stdout_file}
+        else {ok: true, child_fd: fd, parent_fd: 0 - 1, err: ""}
+
+fn pln_open_stderr(opts) =
+    if opts.stderr_mode == "merge" then
+        {ok: true, child_fd: 0 - 1, parent_fd: 0 - 1, merge: true, err: ""}
+    else
+        let p = prc_pipe() in
+        if p.ok == 0 then {ok: false, child_fd: 0 - 1, parent_fd: 0 - 1, merge: false, err: "failed creating stderr pipe"}
+        else {ok: true, child_fd: p.w, parent_fd: p.r, merge: false, err: ""}
+
+fn pln_fail_handle(err) =
+    {ok: false, error: err, pids: Nil, in_fd: 0 - 1, out_fd: 0 - 1, err_fd: 0 - 1, buf: "", err_acc: "", in_text: "", in_off: 0, deadline: 0}
+
+## Start all stages of a live OS-pipe pipeline simultaneously (no temp files, no shell).
+fn pln_start(stages, opts) =
+    let n = pln_len(stages) in
+    if n <= 0 then pln_fail_handle("pipeline has no stages")
+    else
+        let chk = pln_check_stages(stages) in
+        if chk != "" then pln_fail_handle(chk)
+        else
+            let si = pln_open_stdin(opts) in
+            if not si.ok then pln_fail_handle(si.err)
+            else
+                let so = pln_open_stdout(opts) in
+                if not so.ok then
+                    let _c = pln_close_fds([si.child_fd, si.parent_fd]) in
+                    pln_fail_handle(so.err)
+                else
+                    let se = pln_open_stderr(opts) in
+                    if not se.ok then
+                        let _c = pln_close_fds([si.child_fd, si.parent_fd, so.child_fd, so.parent_fd]) in
+                        pln_fail_handle(se.err)
+                    else
+                        let mid = pln_make_pipes(n - 1, Nil) in
+                        if not mid.ok then
+                            let _c = pln_close_fds([si.child_fd, si.parent_fd, so.child_fd, so.parent_fd, se.child_fd, se.parent_fd]) in
+                            pln_fail_handle("failed allocating inter-stage pipes")
+                        else
+                            let io = {child_in: si.child_fd, child_out: so.child_fd, child_err: se.child_fd, merge_err: se.merge} in
+                            let sp = pln_spawn_all(stages, 0, n, mid.pipes, io, Nil) in
+                            let _cm = pln_close_pipe_list(mid.pipes) in
+                            let _cc = pln_close_fds([si.child_fd, so.child_fd, se.child_fd]) in
+                            if not sp.ok then
+                                let _cp = pln_close_fds([si.parent_fd, so.parent_fd, se.parent_fd]) in
+                                pln_fail_handle("failed spawning pipeline stage")
+                            else
+                                let _nb1 = if si.parent_fd >= 0 then prc_nonblock(si.parent_fd) else 0 in
+                                let _nb2 = if so.parent_fd >= 0 then prc_nonblock(so.parent_fd) else 0 in
+                                let _nb3 = if se.parent_fd >= 0 then prc_nonblock(se.parent_fd) else 0 in
+                                let dl = if opts.timeout_ms > 0 then prc_now_ms() + opts.timeout_ms else 0 in
+                                {ok: true, error: "", pids: sp.pids, in_fd: si.parent_fd, out_fd: so.parent_fd, err_fd: se.parent_fd, buf: "", err_acc: "", in_text: opts.stdin_text, in_off: 0, deadline: dl}
+
+## --- Streaming line reader & early-stop termination --------------------------
+
+fn pln_find_nl(s, i, n) =
+    if i >= n then n else if ord_at(s, i) == 10 then i else pln_find_nl(s, i + 1, n)
+
+fn pln_drain_err_nb(h) =
+    if h.err_fd < 0 then h
+    else
+        let r = os_fd_read_some(h.err_fd, 65536) in
+        if r.n > 0 then pln_drain_err_nb({h with err_acc: h.err_acc + r.data})
+        else if r.n == 0 or r.n == (0 - 1) then
+            let _c = pln_close_fd(h.err_fd) in
+            {h with err_fd: 0 - 1}
+        else h
+
+fn pln_read_line_lp(h) =
+    let h1 = pln_drain_err_nb(h) in
+    let n = count(h1.buf) in
+    let nl = pln_find_nl(h1.buf, 0, n) in
+    if nl < n then
+        let ln = slice(h1.buf, 0, nl) in
+        let ln2 = if count(ln) > 0 and ord_at(ln, count(ln) - 1) == 13 then slice(ln, 0, count(ln) - 1) else ln in
+        let rest = slice(h1.buf, nl + 1, n) in
+        {handle: {h1 with buf: rest}, ok: true, line: ln2, eof: false}
+    else if h1.out_fd < 0 then
+        if n > 0 then {handle: {h1 with buf: ""}, ok: true, line: h1.buf, eof: false}
+        else {handle: h1, ok: false, line: "", eof: true}
+    else
+        let r = os_fd_read_some(h1.out_fd, 4096) in
+        if r.n > 0 then pln_read_line_lp({h1 with buf: h1.buf + r.data})
+        else if r.n == (0 - 2) then
+            let _sl = os_sleep_ms(2) in
+            pln_read_line_lp(h1)
+        else
+            let _c = pln_close_fd(h1.out_fd) in
+            pln_read_line_lp({h1 with out_fd: 0 - 1})
+
+## Read one line from a live streaming pipeline (draining stderr so it cannot block).
+fn pln_read_line(h) = pln_read_line_lp(h)
+
+## Close a streaming pipeline handle, terminating all still-running upstream stages
+## (like `| head`), waiting for every stage, and returning per-stage exit statuses.
+fn pln_close(h) =
+    let _c1 = pln_close_fds([h.in_fd, h.out_fd, h.err_fd]) in
+    let _k = pln_kill_all(h.pids) in
+    let sts = pln_wait_all(h.pids, Nil) in
+    {ok: h.ok, error: h.error, stderr: h.err_acc, statuses: sts, exit_codes: pln_decode_codes(sts)}
+
+## --- Full run loop with interleaved stdin/stdout/stderr & deadline -----------
+
+fn pln_all_exited(pids) = match pids
+    Nil        => true
+    Cons(p, r) => os_child_exited(p) != 0 and pln_all_exited(r)
+
+fn pln_pump_stdin(h) =
+    if h.in_fd < 0 then h
+    else
+        let n = count(h.in_text) in
+        if h.in_off >= n then
+            let _c = pln_close_fd(h.in_fd) in
+            {h with in_fd: 0 - 1}
+        else
+            let rem = n - h.in_off in
+            let chunk = if rem > 8192 then 8192 else rem in
+            let b = buf_from_str(slice(h.in_text, h.in_off, h.in_off + chunk)) in
+            let w = sys_call(1, h.in_fd, buf_addr(b), buf_len(b), 0, 0) in
+            if w > 0 then
+                let noff = h.in_off + w in
+                if noff >= n then
+                    let _c = pln_close_fd(h.in_fd) in
+                    {h with in_fd: 0 - 1, in_off: noff}
+                else {h with in_off: noff}
+            else if w == (0 - 11) or w == (0 - 4) then h
+            else
+                let _c = pln_close_fd(h.in_fd) in
+                {h with in_fd: 0 - 1}
+
+fn pln_drain_out(h) =
+    if h.out_fd < 0 then {h: h, moved: false}
+    else
+        let r = os_fd_read_some(h.out_fd, 65536) in
+        if r.n > 0 then {h: {h with buf: h.buf + r.data}, moved: true}
+        else if r.n == 0 or r.n == (0 - 1) then
+            let _c = pln_close_fd(h.out_fd) in
+            {h: {h with out_fd: 0 - 1}, moved: true}
+        else {h: h, moved: false}
+
+fn pln_drain_err(h) =
+    if h.err_fd < 0 then {h: h, moved: false}
+    else
+        let r = os_fd_read_some(h.err_fd, 65536) in
+        if r.n > 0 then {h: {h with err_acc: h.err_acc + r.data}, moved: true}
+        else if r.n == 0 or r.n == (0 - 1) then
+            let _c = pln_close_fd(h.err_fd) in
+            {h: {h with err_fd: 0 - 1}, moved: true}
+        else {h: h, moved: false}
+
+fn pln_run_lp(h) =
+    let h1 = pln_pump_stdin(h) in
+    let ro = pln_drain_out(h1) in
+    let re = pln_drain_err(ro.h) in
+    let h2 = re.h in
+    let moved = ro.moved or re.moved or h1.in_off != h.in_off or h1.in_fd != h.in_fd in
+    let done_io = h2.in_fd < 0 and h2.out_fd < 0 and h2.err_fd < 0 in
+    let exited = pln_all_exited(h2.pids) in
+    if done_io and exited then
+        let sts = pln_wait_all(h2.pids, Nil) in
+        {ok: true, error: "", stdout: h2.buf, stderr: h2.err_acc, statuses: sts, exit_codes: pln_decode_codes(sts), timed_out: 0}
+    else if h2.deadline > 0 and prc_now_ms() >= h2.deadline then
+        let _c = pln_close_fds([h2.in_fd, h2.out_fd, h2.err_fd]) in
+        let _k = pln_kill_all(h2.pids) in
+        let sts = pln_wait_all(h2.pids, Nil) in
+        {ok: true, error: "timeout", stdout: h2.buf, stderr: h2.err_acc, statuses: sts, exit_codes: pln_decode_codes(sts), timed_out: 1}
+    else
+        let _sl = if moved then 0 else os_sleep_ms(2) in
+        pln_run_lp(h2)
+
+## Run a complete live OS-pipe pipeline to completion (or deadline).
+## Returns `{ok, error, stdout, stderr, statuses, exit_codes, timed_out}`.
+fn pln_run(stages, opts) =
+    let h = pln_start(stages, opts) in
+    if not h.ok then
+        {ok: false, error: h.error, stdout: "", stderr: "", statuses: Nil, exit_codes: Nil, timed_out: 0}
+    else pln_run_lp(h)
+
+## --- Unit tests (`lume test --own compiler/stage1/pln.src`) -----------------
+
+fn pln_worker_src() =
+    "fn cat_lp(b) = let r = sys_call(0, 0, buf_addr(b), 65536, 0, 0) in if r <= 0 then 0 else let _w = sys_call(1, 1, buf_addr(b), r, 0, 0) in cat_lp(b)\n" +
+    "fn up_bytes(b, i, n) = if i >= n then 0 else let c = buf_get(b, i) in let _s = if c >= 97 and c <= 122 then buf_set(b, i, c - 32) else 0 in up_bytes(b, i + 1, n)\n" +
+    "fn upper_lp(b) = let r = sys_call(0, 0, buf_addr(b), 65536, 0, 0) in if r <= 0 then 0 else let _u = up_bytes(b, 0, r) in let _w = sys_call(1, 1, buf_addr(b), r, 0, 0) in upper_lp(b)\n" +
+    "fn fill_pat(b, i, n) = if i >= n then 0 else let _s = buf_set(b, i, 97 + (i % 26)) in fill_pat(b, i + 1, n)\n" +
+    "fn wr_all(b, off, n) = if off >= n then 0 else let r = sys_call(1, 1, buf_addr(b) + off, n - off, 0, 0) in if r <= 0 then 0 else wr_all(b, off + r, n)\n" +
+    "fn gen_lp(b, left) = if left <= 0 then 0 else let _w = wr_all(b, 0, 65536) in gen_lp(b, left - 1)\n" +
+    "fn csum_lp(b, i, n, acc) = if i >= n then acc else csum_lp(b, i + 1, n, acc + buf_get(b, i))\n" +
+    "fn cnt_lp(b, total, sum) = let r = sys_call(0, 0, buf_addr(b), 65536, 0, 0) in if r <= 0 then let _o = fs_append_sync(\"/dev/stdout\", str(total) + \":\" + str(sum) + \"\\n\") in 0 else cnt_lp(b, total + r, csum_lp(b, 0, r, sum))\n" +
+    "fn lines_lp(i, lim) = if lim > 0 and i >= lim then 0 else let _w = fs_append_sync(\"/dev/stdout\", \"line\" + str(i) + \"\\n\") in if _w <= 0 then 0 else let _s = os_sleep_ms(10) in lines_lp(i + 1, lim)\n" +
+    "fn args_lp(i, n, acc) = if i >= n then acc else args_lp(i + 1, n, acc + (if acc == \"\" then \"\" else \"|\") + os_arg_at(i))\n" +
+    "fn main() =\n" +
+    "    let mode = if os_arg_count() >= 2 then os_arg_at(1) else \"cat\" in\n" +
+    "    let b = buf_new(65536) in\n" +
+    "    if mode == \"cat\" then cat_lp(b)\n" +
+    "    else if mode == \"upper\" then upper_lp(b)\n" +
+    "    else if mode == \"gen\" then let mb = toint(os_arg_at(2)) in let _f = fill_pat(b, 0, 65536) in gen_lp(b, mb * 16)\n" +
+    "    else if mode == \"count\" then cnt_lp(b, 0, 0)\n" +
+    "    else if mode == \"lines\" then lines_lp(0, toint(os_arg_at(2)))\n" +
+    "    else if mode == \"stderr\" then let _e = fs_append_sync(\"/dev/stderr\", \"ERR_MSG\\n\") in let _o = fs_append_sync(\"/dev/stdout\", \"OUT_MSG\\n\") in 0\n" +
+    "    else if mode == \"exit\" then let _c = cat_lp(b) in os_exit(toint(os_arg_at(2)))\n" +
+    "    else if mode == \"sleep\" then let _s = os_sleep_ms(toint(os_arg_at(2))) in 0\n" +
+    "    else if mode == \"argv\" then fs_append_sync(\"/dev/stdout\", args_lp(2, os_arg_count(), \"\"))\n" +
+    "    else 1\n" +
+    "let _ = main() in 0\n"
+
+fn pln_build_worker(tag) =
+    let ext = if os_platform() == "windows" then ".exe" else "" in
+    let src = "build/pln_wrk_" + tag + "_" + str(os_getpid()) + ".src" in
+    let bin = "build/pln_wrk_" + tag + "_" + str(os_getpid()) + ext in
+    let drv = "build/bin/lume_driver" + ext in
+    let _w = fs_write_sync(src, pln_worker_src()) in
+    let out = "build/pln_b_" + tag + ".out" in
+    let err = "build/pln_b_" + tag + ".err" in
+    let rc = os_run_capture_timeout(drv, ["build", src, "-o", bin], out, err, 60000) in
+    let _rm = fs_remove(src) + fs_remove(out) + fs_remove(err) in
+    {ok: rc == 0, bin: bin}
+
+fn pln_expected_upper_sum(mb) =
+    let full = 65536 / 26 in
+    let rem = 65536 % 26 in
+    let sum26 = (65 + 90) * 26 / 2 in
+    let sumrem = rem * (65 + 65 + rem - 1) / 2 in
+    (full * sum26 + sumrem) * mb * 16
+
+fn test_pln_three_stage_io_stderr_codes_and_noshell() =
+    let wk = pln_build_worker("t1") in
+    let w = wk.bin in
+    let inf = "build/pln_in_" + str(os_getpid()) + ".txt" in
+    let outf = "build/pln_out_" + str(os_getpid()) + ".txt" in
+    let _wi = fs_write_sync(inf, "hello world\n") in
+    let r1 = pln_run([pln_stage(w, ["cat"]), pln_stage(w, ["upper"]), pln_stage(w, ["cat"])], pln_with_stdin_text(pln_opts_default(), "abc xyz\n")) in
+    let r2 = pln_run([pln_stage(w, ["cat"]), pln_stage(w, ["upper"])], pln_with_stdout_file(pln_with_stdin_file(pln_opts_default(), inf), outf)) in
+    let r3 = pln_run([pln_stage(w, ["cat"]), pln_stage(w, ["upper"])], pln_with_stdout_append(pln_with_stdin_text(pln_opts_default(), "again\n"), outf)) in
+    let r_sep = pln_run([pln_stage(w, ["stderr"])], pln_opts_default()) in
+    let r_mrg = pln_run([pln_stage(w, ["stderr"])], pln_with_stderr_merged(pln_opts_default())) in
+    let r_cd = pln_run([pln_stage(w, ["cat"]), pln_stage(w, ["exit", "7"]), pln_stage(w, ["cat"])], pln_with_stdin_text(pln_opts_default(), "x\n")) in
+    let r_sh = pln_run([pln_stage(w, ["argv", "; echo pwned", "$(id)", "|&><"])], pln_opts_default()) in
+    let ftxt = fs_read_file(outf) in
+    let _rm = fs_remove(wk.bin) + fs_remove(inf) + fs_remove(outf) in
+    wk.ok and r1.ok and r1.stdout == "ABC XYZ\n" and
+    r2.ok and r3.ok and ftxt == "HELLO WORLD\nAGAIN\n" and
+    r_sep.stdout == "OUT_MSG\n" and r_sep.stderr == "ERR_MSG\n" and
+    r_mrg.stderr == "" and count(r_mrg.stdout) == 16 and
+    pln_nth(r_cd.exit_codes, 0, 0 - 1) == 0 and
+    pln_nth(r_cd.exit_codes, 1, 0 - 1) == 7 and
+    pln_nth(r_cd.exit_codes, 2, 0 - 1) == 0 and
+    r_sh.stdout == "; echo pwned|$(id)||&><"
+
+fn pln_read_n(h, n, acc) =
+    if n <= 0 then {handle: h, lines: pln_rev(acc)}
+    else
+        let r = pln_read_line(h) in
+        if not r.ok then {handle: r.handle, lines: pln_rev(acc)}
+        else pln_read_n(r.handle, n - 1, Cons(r.line, acc))
+
+fn test_pln_streaming_early_stop_kills_upstream() =
+    let wk = pln_build_worker("t2") in
+    let w = wk.bin in
+    let h = pln_start([pln_stage(w, ["lines", "0"]), pln_stage(w, ["upper"]), pln_stage(w, ["cat"])], pln_with_stdout_stream(pln_opts_default())) in
+    let rd = pln_read_n(h, 5, Nil) in
+    let t0 = prc_now_ms() in
+    let cl = pln_close(rd.handle) in
+    let stop_ms = prc_now_ms() - t0 in
+    let _rm = fs_remove(wk.bin) in
+    wk.ok and h.ok and pln_len(rd.lines) == 5 and
+    pln_nth(rd.lines, 0, "") == "LINE0" and pln_nth(rd.lines, 4, "") == "LINE4" and
+    stop_ms < 3000 and pln_len(cl.exit_codes) == 3
+
+fn test_pln_timeout_kills_tree() =
+    let wk = pln_build_worker("t3") in
+    let w = wk.bin in
+    let t0 = prc_now_ms() in
+    let r = pln_run([pln_stage(w, ["sleep", "20000"]), pln_stage(w, ["cat"]), pln_stage(w, ["cat"])], pln_with_timeout(pln_opts_default(), 300)) in
+    let dt = prc_now_ms() - t0 in
+    let _rm = fs_remove(wk.bin) in
+    wk.ok and r.ok and r.timed_out == 1 and dt < 5000
+
+fn test_pln_100mb_three_stages_bounded_memory() =
+    let wk = pln_build_worker("t4") in
+    let w = wk.bin in
+    let h0 = heap_stats() in
+    let t0 = prc_now_ms() in
+    let r = pln_run([pln_stage(w, ["gen", "100"]), pln_stage(w, ["upper"]), pln_stage(w, ["count"])], pln_opts_default()) in
+    let dt = prc_now_ms() - t0 in
+    let h1 = heap_stats() in
+    let _rm = fs_remove(wk.bin) in
+    let want = "104857600:" + str(pln_expected_upper_sum(100)) + "\n" in
+    let delta_mb = (h1.used - h0.used) / 1048576 in
+    let _l = fs_append_sync("/dev/stdout", "pln 100MB: out=[" + slice(r.stdout, 0, if count(r.stdout) > 0 then count(r.stdout) - 1 else 0) + "] ms=" + str(dt) + " heap_delta_mb=" + str(delta_mb) + "\n") in
+    wk.ok and r.ok and r.timed_out == 0 and r.stdout == want and
+    delta_mb < 16 and
+    pln_nth(r.exit_codes, 0, 0 - 1) == 0 and
+    pln_nth(r.exit_codes, 1, 0 - 1) == 0 and
+    pln_nth(r.exit_codes, 2, 0 - 1) == 0
