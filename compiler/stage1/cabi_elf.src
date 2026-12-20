@@ -266,17 +266,36 @@ fn ce_macho_scan(b, cur, ncmds, end, pinned) =
         else
             ce_macho_scan(b, cur + sz, ncmds - 1, end, pinned)
 
+## a library of one machine, or a universal one (0xCAFEBABE, big-endian): there the part for x86-64 is what the loader takes, so each such part is looked at
 fn cabi_macho_check(b, pinned) =
-    let n = buf_len(b) in
-    if n < 32 or ce_u32(b, 0) != 4277009103 then
+    if buf_len(b) >= 8 and ce_u32be(b, 0) == 3405691582 then
+        ce_macho_fat(b, 0, ce_u32be(b, 4), 0, pinned)
+    else
+        ce_macho_part(b, 0, buf_len(b), pinned)
+fn ce_u32be(b, o) = buf_get(b, o) * 16777216 + buf_get(b, o + 1) * 65536 + buf_get(b, o + 2) * 256 + buf_get(b, o + 3)
+fn ce_macho_fat(b, i, n, seen, pinned) =
+    if n > 64 or 8 + 20 * n > buf_len(b) then
+        {ok: 0, err: "refused: malformed universal Mach-O header"}
+    else if i >= n then
+        (if seen > 0 then {ok: 1, err: ""} else {ok: 0, err: "refused: a universal Mach-O binary without a part for x86-64"})
+    else if ce_u32be(b, 8 + 20 * i) != 16777223 then
+        ce_macho_fat(b, i + 1, n, seen, pinned)
+    else
+        let off = ce_u32be(b, 8 + 20 * i + 8) in
+        let end = off + ce_u32be(b, 8 + 20 * i + 12) in
+        let r = if end > buf_len(b) then {ok: 0, err: "refused: malformed universal Mach-O header"} else ce_macho_part(b, off, end, pinned) in
+        if r.ok != 1 then r else ce_macho_fat(b, i + 1, n, seen + 1, pinned)
+## the part of the file from o to n
+fn ce_macho_part(b, o, n, pinned) =
+    if n - o < 32 or ce_u32(b, o) != 4277009103 then
         {ok: 0, err: "refused: not a Mach-O64 little-endian binary"}
     else
-        let ncmds = ce_u32(b, 16) in
-        let szcmds = ce_u32(b, 20) in
-        if 32 + szcmds > n then
+        let ncmds = ce_u32(b, o + 16) in
+        let szcmds = ce_u32(b, o + 20) in
+        if o + 32 + szcmds > n then
             {ok: 0, err: "refused: Mach-O64 load commands exceed file size"}
         else
-            ce_macho_scan(b, 32, ncmds, 32 + szcmds, pinned)
+            ce_macho_scan(b, o + 32, ncmds, o + 32 + szcmds, pinned)
 
 ## --- unit tests ------------------------------------------------------------------------------------------------------
 fn ce_put_str(b, o, s, i) =
@@ -331,3 +350,17 @@ fn test_cabi_macho_validates_rpath_and_loader_path() =
     (cabi_macho_check(bad_lp, Nil)).ok == 0 and
     (cabi_macho_check(ok_lp, ["dep.dylib"])).ok == 1 and
     (cabi_macho_check(bad_ex, ["dep.dylib"])).ok == 0
+
+fn ce_mk_be(b, o, v) = buf_set(buf_set(buf_set(buf_set(b, o, v / 16777216), o + 1, v / 65536 % 256), o + 2, v / 256 % 256), o + 3, v % 256)
+fn ce_mk_fat(cpu, part) =
+    let h = ce_mk_be(ce_mk_be(buf_new(64 + buf_len(part)), 0, 3405691582), 4, 2) in
+    let a = ce_mk_be(ce_mk_be(ce_mk_be(h, 8, 16777228), 16, 64), 20, 0) in
+    let c = ce_mk_be(ce_mk_be(ce_mk_be(a, 28, cpu), 36, 64), 40, buf_len(part)) in
+    buf_copy(c, 64, part, 0, buf_len(part))
+fn test_cabi_macho_universal() =
+    let good = ce_mk_macho(12, "/usr/lib/libSystem.B.dylib") in
+    let bad = ce_mk_macho(12, "/tmp/evil.dylib") in
+    (cabi_macho_check(ce_mk_fat(16777223, good), Nil)).ok == 1 and
+    (cabi_macho_check(ce_mk_fat(16777223, bad), Nil)).ok == 0 and
+    (cabi_macho_check(ce_mk_fat(16777228, good), Nil)).ok == 0 and
+    (cabi_macho_check(buf_slice(ce_mk_fat(16777223, good), 0, 80), Nil)).ok == 0
