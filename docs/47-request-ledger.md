@@ -359,9 +359,9 @@ languages and the line of docs/01 that promised it.
 | 226 | Pascal, Ada | `type Age = int in 0..150` and `set[Color]` | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 227 | Nim, Haskell | `type UserId = distinct int`: the same machine word, another type | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 228 | Delphi, Kotlin, Swift | Properties of a record (`prop balance`: `get`, `set`) | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
-| 229 | Rust, Haskell, Kotlin | `@derive(Show, Eq, Hash, Ord)`: accepted, and no `show` exists | part: `@derive(Show, Eq, Ord, Hash, Clone, Default)`; left: `Serde`, with 231 |
+| 229 | Rust, Haskell, Kotlin | `@derive(Show, Eq, Hash, Ord)`: accepted, and no `show` exists | done 2026-12-19: `Serde` too (`serde.src`); tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 230 | F# | Units of measure: a mixture is refused already (`f64[m] + f64[s]`), but `f64[m/s]` cannot be written and no unit comes out of a division | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
-| 231 | F#, Zig | Types from a schema (`type Row = schema "orders.sql"`: SQL, JSON, Protobuf, CSV) | open |
+| 231 | F#, Zig | Types from a schema (`type Row = schema "orders.sql"`: SQL, JSON, Protobuf, CSV) | done 2026-12-19: `schema.src`, the driver; tests (`schema.src`, `scripts/schema_selftest.src`), manual; the three systems run it in the final test |
 | | | **Resources, memory and concurrency** | |
 | 232 | Python, C++, Rust | `using h = open(..)` and `Drop`: what is closed at the end of the block by itself | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 233 | Python, Icon, CLU, Lua | Generators (`yield`), coroutines and lazy values (`lazy`) | open |

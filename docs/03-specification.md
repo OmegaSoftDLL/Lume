@@ -167,6 +167,8 @@ type Pair[T] = record                               # generic
 - **`error`** — an enum used as an error set; error sets compose: `type AppError = IoError | ParseError`.
 - `@derive(Eq, Ord, Hash, Show, Clone, Default, Serde)` on any type generates trait impls.
   Records and enums derive `Eq, Show, Clone` automatically unless `@derive(none)`.
+  `Serde` gives `to_json`, `from_json`, `to_value`, `from_value` and, for a type of plain fields, `from_row`; reading
+  answers `T ! str` with the place of the first value that does not fit. `impl Serde for T` replaces the derived form.
 
 ### 3.4 Generics
 `fn max[T: Ord](a: T, b: T) -> T`. Type parameters in square brackets; bounds with `:`; multiple
@@ -580,6 +582,9 @@ type Row = schema "orders.sql"                       # type provider: types from
   result. Macros cannot perform effects other than `comptime` (reading schema files is allowed
   through the `schema`/`embed` builtins, which are tracked as build inputs).
 - `when` compile-time branching: `when target.os == "linux" …`.
+- `type T = schema "file"` (or `"file#name"`) takes the fields from a table of SQL, a message of Protocol Buffers, a JSON
+  Schema, an example in JSON or a CSV with a header. What may be missing is `T?`; a type inside another is `T_field`;
+  an attribute before the declaration holds for both. A file that does not fit is `R0211`.
 - `embed "file"` includes bytes at compile time.
 
 ---

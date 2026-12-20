@@ -15,6 +15,9 @@ Since 2026.51.18.
 - `count(m)` of a map or a set is how many it holds; it was 0.
 - `using` and `unit` at the start of a statement are words of the language when a name follows; a variable may still have these names.
 - A type with a trait `Drop` of the program's own is dropped by the compiler now.
+- A value of type T where a `T?` is asked becomes `Some(value)`; before it went in as it was, and a `match` on it stopped the program.
+- A record written without its type, `{a: 1}`, where a declared type is asked, is looked at field by field: a missing field, one too many or a value of another type is refused.
+- `decimal` is a type: an `f64` or a text is not accepted where one is asked.
 
 ## 2026.51.18
 

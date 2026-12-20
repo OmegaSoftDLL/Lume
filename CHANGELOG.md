@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Units of measure: `f64[m/s]`, `int[px]`, `unit px`, `unit knot = km/h`, `fn sq[u: unit](x: f64[u]) -> f64[u^2]`; two different units in a sum, a comparison or a call are [T0610].
 - `using h = e` and `using h = e with f` close h at the end of the block; `impl Drop for T` drops each value once where it ends. A `using` that nothing closes is [T0611].
 - `fail "text"` and the error types `str` and `int`.
+- `@derive(Serde)`: a type goes to JSON and back, and comes from a row of texts; what does not fit is an error that names its place (`std/serde`).
+- `type Order = schema "shop.sql"`: a type from a table of SQL, a message of Protocol Buffers, a JSON Schema, an example in JSON or a CSV ([R0211] when the file does not fit).
+- `decimal` and `decimal(p, s)` are types of fields, parameters and results; `T ! E` is a type wherever a type goes.
+- `text.find(part)` gives the place of a text in a text, `Some(i)` or `None`.
 
 ### Fixed
 
