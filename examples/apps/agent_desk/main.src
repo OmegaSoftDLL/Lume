@@ -1,0 +1,244 @@
+## agent_desk/main.src -- Four-actor support desk pipeline (item 248 / K4).
+## Exercises: file-backed queue, `actor`, `supervisor(restart: .one_for_one)`,
+## `chan`, `table[T]` + `unique index` + `index` + `query`, and `extern llm fn`
+## with `use std/llm` recorded offline answers (`examples/apps/agent_desk/answers.json`).
+
+use std.task (scope, chan, select)
+use std.actor (actor, supervisor, restart)
+use std.data (table, query, index, persist)
+use std/llm
+use std/fs
+
+type Ticket = record
+    id:       int
+    customer: str
+    body:     str
+
+type Triage = record
+    category: str
+    urgency:  int
+
+type TriagedTicket = record
+    ticket: Ticket
+    triage: Triage
+
+type Resolution = record
+    ticket_id: int
+    customer:  str
+    category:  str
+    urgency:   int
+    reply:     str
+
+type DeskOutcome = record
+    saved:   int
+    urgent:  [str]
+    reports: [str]
+    triage_restarts: int
+
+extern llm fn triage_ticket(customer: str, body: str) -> Triage ! llm.Error / {llm}
+    """Classify the support ticket into category (billing, technical, account) and urgency 1..5."""
+    ensures result.urgency >= 1 and result.urgency <= 5
+
+extern llm fn compose_reply(customer: str, category: str, body: str) -> str ! llm.Error / {llm}
+    """Write a short, polite support reply acknowledging the customer's issue."""
+
+const ANSWERS_PATH = "examples/apps/agent_desk/answers.json"
+
+fn split_ch(s: str, ch: int, i: int, start: int, acc: [str]) -> [str] =
+    if i >= count(s) then
+        (if start <= i then acc.push(slice(s, start, i)) else acc)
+    else if ord_at(s, i) == ch then
+        split_ch(s, ch, i + 1, i + 1, acc.push(slice(s, start, i)))
+    else
+        split_ch(s, ch, i + 1, start, acc)
+
+fn write_queue_file(path: str, tickets: [Ticket]) -> int
+    let lines = [str(t.id) + "|" + t.customer + "|" + t.body for t in tickets]
+    let content = lines.join("\n") + "\n"
+    fs_write_sync(path, content)
+
+fn read_queue_file(path: str) -> [Ticket]
+    let raw = fs_read_file(path)
+    let lines = split_ch(raw, 10, 0, 0, [])
+    var out: [Ticket] = []
+    for ln in lines
+        let trimmed = ln.trim()
+        if trimmed != ""
+            let parts = split_ch(trimmed, 124, 0, 0, [])
+            if parts.len() == 3
+                out = out.push(Ticket(id: toint(parts[0]), customer: parts[1], body: parts[2]))
+    out
+
+actor QueueReaderAgent
+    path: str
+    out:  chan[Ticket]
+    runs: any
+
+    fn run(self)
+        self.runs.set(self.runs.get() + 1)
+        let tickets = read_queue_file(self.path)
+        for t in tickets
+            self.out.send(t)
+        self.out.send(Ticket(id: 0, customer: "", body: ""))
+
+actor TriageAgent
+    inbox:    chan[Ticket]
+    out:      chan[TriagedTicket]
+    fail_id:  int
+    handler:  any
+    runs:     any
+
+    fn run(self)
+        self.runs.set(self.runs.get() + 1)
+        with llm.handler = self.handler
+            for t in self.inbox
+                if t.id == 0
+                    self.out.send(TriagedTicket(ticket: t, triage: Triage(category: "", urgency: 1)))
+                    break
+                if self.fail_id > 0 and t.id == self.fail_id
+                    panic("simulated triage crash on ticket {t.id}")
+                match triage_ticket(t.customer, t.body)
+                    Ok(tr)  => self.out.send(TriagedTicket(ticket: t, triage: tr))
+                    Err(e)  => panic("triage failed: {e}")
+
+actor ResponderAgent
+    inbox:   chan[TriagedTicket]
+    out:     chan[Resolution]
+    handler: any
+    runs:    any
+
+    fn run(self)
+        self.runs.set(self.runs.get() + 1)
+        with llm.handler = self.handler
+            for item in self.inbox
+                if item.ticket.id == 0
+                    self.out.send(Resolution(ticket_id: 0, customer: "", category: "", urgency: 0, reply: ""))
+                    break
+                match compose_reply(item.ticket.customer, item.triage.category, item.ticket.body)
+                    Ok(msg) => self.out.send(Resolution(
+                        ticket_id: item.ticket.id,
+                        customer: item.ticket.customer,
+                        category: item.triage.category,
+                        urgency: item.triage.urgency,
+                        reply: msg
+                    ))
+                    Err(e) => panic("compose_reply failed: {e}")
+
+actor LedgerAgent
+    inbox: chan[Resolution]
+    done:  chan[DeskOutcome]
+    runs:  any
+    triage_runs: any
+
+    fn run(self)
+        self.runs.set(self.runs.get() + 1)
+        let db = table[Resolution]()
+        unique index db by ticket_id
+        index db by category
+        for res in self.inbox
+            if res.ticket_id == 0
+                break
+            db.insert(res) catch |e| panic(e)
+        let urgent = query db where urgency >= 4 order by urgency desc, ticket_id select customer
+        let reports = query db order by ticket_id select (str(ticket_id) + ":" + category + ":" + reply)
+        let total = (query db select count())[0]
+        self.done.send(DeskOutcome(
+            saved: total,
+            urgent: urgent,
+            reports: reports,
+            triage_restarts: self.triage_runs.get() - 1
+        ))
+
+fn run_desk(queue_path: str, handler: any, fail_id: int) -> DeskOutcome
+    let triage_ch = chan[Ticket](capacity: 16)
+    let reply_ch  = chan[TriagedTicket](capacity: 16)
+    let ledger_ch = chan[Resolution](capacity: 16)
+    let done_ch   = chan[DeskOutcome](capacity: 2)
+    let q_runs = cell(0)
+    let t_runs = cell(0)
+    let r_runs = cell(0)
+    let l_runs = cell(0)
+    let seen_restarts = cell(0)
+    scope s
+        supervisor(restart: .one_for_one, tries: 3, seconds: 10, tell: |_m| seen_restarts.set(seen_restarts.get() + 1))
+            let a1 = QueueReaderAgent(path: queue_path, out: triage_ch, runs: q_runs)
+            let a2 = TriageAgent(inbox: triage_ch, out: reply_ch, fail_id: fail_id, handler: handler, runs: t_runs)
+            let a3 = ResponderAgent(inbox: reply_ch, out: ledger_ch, handler: handler, runs: r_runs)
+            let a4 = LedgerAgent(inbox: ledger_ch, done: done_ch, runs: l_runs, triage_runs: t_runs)
+            s.spawn a1.run()
+            s.spawn a2.run()
+            s.spawn a3.run()
+            s.spawn a4.run()
+    done_ch.close()
+    match done_ch.recv()
+        Some(o) => o
+        None    => DeskOutcome(saved: 0, urgent: [], reports: [], triage_restarts: -1)
+
+fn sample_tickets() -> [Ticket]
+    [
+        Ticket(id: 1, customer: "Ana", body: "Double charge on invoice 42"),
+        Ticket(id: 2, customer: "Bruno", body: "Login button freezes on startup"),
+        Ticket(id: 3, customer: "Clara", body: "Need password reset link")
+    ]
+
+fn seed_answer_for(req: any) -> str ! str
+    let msg = req.messages[req.messages.len() - 1].text
+    if req.system.contains("Classify the support ticket")
+        if msg.contains("Ana") then Ok("\{\"category\":\"billing\",\"urgency\":5}")
+        else if msg.contains("Bruno") then Ok("\{\"category\":\"technical\",\"urgency\":4}")
+        else Ok("\{\"category\":\"account\",\"urgency\":2}")
+    else
+        if msg.contains("Ana") then Ok("We refunded the duplicate charge on invoice 42.")
+        else if msg.contains("Bruno") then Ok("Please update to the latest build; we are investigating the freeze.")
+        else Ok("A password reset link has been sent to your email.")
+
+fn seed_recorded_answers(path: str) -> int
+    let qpath = "agent_desk_seed_{os_getpid()}.queue"
+    let _w = write_queue_file(qpath, sample_tickets())
+    let h = llm.recorded(path, ask: llm.custom(seed_answer_for), fresh: true)
+    let _o = run_desk(qpath, h, 0)
+    let _rm = fs_remove(qpath)
+    1
+
+fn test_agent_desk_four_actors_recorded_offline() -> bool
+    let qpath = "agent_desk_t1_{os_getpid()}.queue"
+    let _w = write_queue_file(qpath, sample_tickets())
+    let h = llm.recorded(ANSWERS_PATH)
+    let out = run_desk(qpath, h, 0)
+    let _rm = fs_remove(qpath)
+    out.saved == 3 and out.triage_restarts == 0 and
+    out.urgent == ["Ana", "Bruno"] and
+    out.reports.len() == 3
+
+fn test_agent_desk_one_for_one_restart() -> bool
+    let qpath = "agent_desk_t2_{os_getpid()}.queue"
+    let _w = write_queue_file(qpath, sample_tickets())
+    let h = llm.recorded(ANSWERS_PATH)
+    let out = run_desk(qpath, h, 2)
+    let _rm = fs_remove(qpath)
+    out.saved == 2 and out.triage_restarts == 1 and
+    out.urgent == ["Ana"]
+
+fn test_agent_desk_contract_retry_and_unrecorded_refusal() -> bool
+    let bad_then_good = llm.replay([
+        "\{\"category\":\"billing\",\"urgency\":9}",
+        "\{\"category\":\"billing\",\"urgency\":4}"
+    ], retries: 1)
+    var retry_ok = false
+    with llm.handler = bad_then_good
+        match triage_ticket("Ana", "Urgent billing issue")
+            Ok(tr) => retry_ok = tr.urgency == 4 and llm.usage(bad_then_good).calls == 2
+            Err(_) => retry_ok = false
+    var refused_ok = false
+    with llm.handler = llm.recorded(ANSWERS_PATH)
+        match triage_ticket("Nobody", "Completely unrecorded question")
+            Ok(_)  => refused_ok = false
+            Err(e) => refused_ok = "{e}".contains("no answer to this question is kept")
+    retry_ok and refused_ok
+
+fn main() / {io, fs, env, llm}
+    let qpath = "agent_desk_main_{os_getpid()}.queue"
+    let _w = write_queue_file(qpath, sample_tickets())
+    let out = run_desk(qpath, llm.recorded(ANSWERS_PATH), 0)
+    let _rm = fs_remove(qpath)
+    println("agent_desk saved={out.saved} urgent={out.urgent} restarts={out.triage_restarts}")
