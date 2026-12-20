@@ -64,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A library for C ran none of its top level: a constant worked out was not there. `pub extern "c" fn` with its body on lines of its own, without `=`, was refused.
+- macOS: `-o x.dylib` made a file with no function in it; a library may be named `.dylib` as well as `.so`.
+- `lume debug --replay` and `rpl_back_to_change` told the line of a step inside the statement that gave the value, not of the statement.
 - Windows: a library written in Lume left its handlers behind when it was unloaded, and the next error of the program ended it. A process that ended with an open socket cut the connection.
 - On macOS, making private a folder that exists (`fs_mkdir_private`) always failed, and the C door refused libraries for two processors.
 - A function named `loop` called at the start of a line was read as the statement `loop` (2026.51.18 and 2026.51.19).
