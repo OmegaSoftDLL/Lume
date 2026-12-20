@@ -1,0 +1,1580 @@
+## hdl.src -- Synthesizable Verilog backend & built-in simulator over lumec AST (item 248).
+## Prefix: hl_. Validates source via lumec_check(src) and extracts pre-erasure
+## integer/bool types (u8..u64, i8..i64, int, bool) from parseprog(lex(src, 0)).
+##
+## Public API:
+##   hl_to_verilog(src, fn_name) -> {ok, mode, verilog, width, signed, error}
+##   hl_sim_verilog(verilog_text, inputs, max_cycles) -> {ok, value, trap, cycles, error}
+##
+## Modes:
+##   "comb" -- combinational `always @(*)` (no recursion; non-rec helpers inlined)
+##   "seq"  -- sequential FSM with clk, rst, start, done, trap (tail-recursive)
+
+use lumec
+
+## --- Small helpers ----------------------------------------------------------
+
+fn hl_rev_go(xs, acc) = match xs
+    Nil => acc
+    Cons(h, t) => hl_rev_go(t, Cons(h, acc))
+
+fn hl_rev(xs) = hl_rev_go(xs, Nil)
+
+fn hl_len(xs) = match xs
+    Nil => 0
+    Cons(h, t) => 1 + hl_len(t)
+
+fn hl_app(a, b) = hl_rev_go(hl_rev(a), b)
+
+fn hl_nth(xs, i) = match xs
+    Nil => None
+    Cons(h, t) => if i == 0 then Some(h) else hl_nth(t, i - 1)
+
+fn hl_kv_find(xs, k) = match xs
+    Nil => None
+    Cons(p, t) => if p.k == k then Some(p.v) else hl_kv_find(t, k)
+
+fn hl_kv_has(xs, k) = match hl_kv_find(xs, k)
+    Some(_) => true
+    None => false
+
+fn hl_kv_set(xs, k, v) = Cons({k: k, v: v}, hl_kv_del(xs, k, Nil))
+
+fn hl_kv_del(xs, k, acc) = match xs
+    Nil => hl_rev(acc)
+    Cons(p, t) => if p.k == k then hl_kv_del(t, k, acc) else hl_kv_del(t, k, Cons(p, acc))
+
+fn hl_has_sub_go(s, sub, ns, np, i) =
+    if i + np > ns then false
+    else if slice(s, i, i + np) == sub then true
+    else hl_has_sub_go(s, sub, ns, np, i + 1)
+
+fn hl_has_sub(s, sub) =
+    let ns = count(s) in
+    let np = count(sub) in
+    if np == 0 then true else hl_has_sub_go(s, sub, ns, np, 0)
+
+fn hl_replace_all_go(s, old_s, new_s, ns, no, i, acc) =
+    if i + no > ns then acc + (if i < ns then slice(s, i, ns) else "")
+    else if slice(s, i, i + no) == old_s then
+        hl_replace_all_go(s, old_s, new_s, ns, no, i + no, acc + new_s)
+    else
+        hl_replace_all_go(s, old_s, new_s, ns, no, i + 1, acc + slice(s, i, i + 1))
+
+fn hl_replace_all(s, old_s, new_s) =
+    if count(old_s) == 0 then s
+    else hl_replace_all_go(s, old_s, new_s, count(s), count(old_s), 0, "")
+
+fn hl_join(xs, sep) = match xs
+    Nil => ""
+    Cons(h, Nil) => h
+    Cons(h, t) => h + sep + hl_join(t, sep)
+
+fn hl_mask(w) =
+    if w >= 64 then 0 - 1
+    else if w <= 0 then 0
+    else bit_shl(1, w) -% 1
+
+fn hl_trunc(v, w, is_signed) =
+    if w >= 64 then v
+    else
+        let m = hl_mask(w) in
+        let u = bit_and(v, m) in
+        if is_signed then
+            let sbit = bit_shl(1, w - 1) in
+            if bit_and(u, sbit) != 0 then u -% bit_shl(1, w) else u
+        else u
+
+fn hl_u_bits(v, w) =
+    if w >= 64 then v else bit_and(v, hl_mask(w))
+
+fn hl_min_signed(w) =
+    if w >= 64 then 0 - 9223372036854775807 - 1
+    else 0 - bit_shl(1, w - 1)
+
+fn hl_max_signed(w) =
+    if w >= 64 then 9223372036854775807
+    else bit_shl(1, w - 1) - 1
+
+fn hl_u_lit_str(v, w) =
+    let bits = hl_u_bits(v, w) in
+    str(w) + "'h" + hl_hex64(bits, w)
+
+fn hl_hex_digit(n) =
+    let d = bit_and(n, 15) in
+    if d < 10 then chr(48 + d) else chr(87 + d)
+
+fn hl_hex_go(bits, nibbles, i, acc) =
+    if i >= nibbles then acc
+    else
+        let sh = (nibbles - 1 - i) * 4 in
+        hl_hex_go(bits, nibbles, i + 1, acc + hl_hex_digit(bit_shr(bits, sh)))
+
+fn hl_hex64(bits, w) =
+    let nibs = (w + 3) / 4 in
+    hl_hex_go(bits, nibs, 0, "")
+
+fn hl_rng_decl(w) = if w <= 1 then "" else "[" + str(w - 1) + ":0] "
+
+## --- Type resolution (pre-erasure from parseprog(lex(src, 0))) --------------
+
+fn hl_ty_info(ty) = match ty
+    TyName(nm) =>
+        if nm == "bool" then {ok: true, width: 1, signed: false, name: nm, err: ""}
+        else if nm == "u8" then {ok: true, width: 8, signed: false, name: nm, err: ""}
+        else if nm == "i8" then {ok: true, width: 8, signed: true, name: nm, err: ""}
+        else if nm == "u16" then {ok: true, width: 16, signed: false, name: nm, err: ""}
+        else if nm == "i16" then {ok: true, width: 16, signed: true, name: nm, err: ""}
+        else if nm == "u32" then {ok: true, width: 32, signed: false, name: nm, err: ""}
+        else if nm == "i32" then {ok: true, width: 32, signed: true, name: nm, err: ""}
+        else if nm == "u64" then {ok: true, width: 64, signed: false, name: nm, err: ""}
+        else if nm == "i64" or nm == "int" then {ok: true, width: 64, signed: true, name: nm, err: ""}
+        else {ok: false, width: 0, signed: false, name: nm, err: "unsupported type '" + nm + "' for HDL synthesis (only bool, u8..u64, i8..i64, int allowed)"}
+    _ => {ok: false, width: 0, signed: false, name: "?", err: "unsupported compound type for HDL synthesis"}
+
+fn hl_collect_decls(prog, sigs, fns) = match prog
+    Nil => {sigs: sigs, fns: fns}
+    Cons(st, rest) => match st
+        Sig(nm, ps, tys, rt) =>
+            hl_collect_decls(rest, hl_kv_set(sigs, nm, {params: ps, tys: tys, rt: rt}), fns)
+        Fn(nm, ps, body) =>
+            hl_collect_decls(rest, sigs, hl_kv_set(fns, nm, {params: ps, body: body}))
+        _ => hl_collect_decls(rest, sigs, fns)
+
+## --- Recursion classification (tail-rec vs non-tail-rec) --------------------
+
+fn hl_is_tyann(e) = match e
+    Call(nm, _) => nm == "_tyann_"
+    _ => false
+
+fn hl_calls_name_args(es, target) = match es
+    Nil => false
+    Cons(e, r) => hl_calls_name(e, target) or hl_calls_name_args(r, target)
+
+fn hl_calls_name_arms(arms, target) = match arms
+    Nil => false
+    Cons(a, r) => hl_calls_name(a.body, target) or hl_calls_name_arms(r, target)
+
+fn hl_calls_name(e, target) = match e
+    Num(_) => false
+    Str(_) => false
+    Var(_) => false
+    Bin(_, l, r) => hl_calls_name(l, target) or hl_calls_name(r, target)
+    If(c, th, el) =>
+        if hl_is_tyann(el) then hl_calls_name(th, target)
+        else hl_calls_name(c, target) or hl_calls_name(th, target) or hl_calls_name(el, target)
+    LetIn(_, v, b) => hl_calls_name(v, target) or hl_calls_name(b, target)
+    Call(nm, args) => nm == target or hl_calls_name_args(args, target)
+    Match(sc, arms) => hl_calls_name(sc, target) or hl_calls_name_arms(arms, target)
+    _ => false
+
+## Returns {has_rec, all_tail, bad_reason}
+fn hl_check_tail_arms(arms, target) = match arms
+    Nil => {has_rec: false, all_tail: true, err: ""}
+    Cons(a, r) =>
+        let r1 = hl_check_tail(a.body, target, true) in
+        let r2 = hl_check_tail_arms(r, target) in
+        {has_rec: r1.has_rec or r2.has_rec, all_tail: r1.all_tail and r2.all_tail, err: if r1.err != "" then r1.err else r2.err}
+
+fn hl_check_tail(e, target, in_tail) = match e
+    Num(_) => {has_rec: false, all_tail: true, err: ""}
+    Var(_) => {has_rec: false, all_tail: true, err: ""}
+    Bin(_, l, r) =>
+        let r1 = hl_check_tail(l, target, false) in
+        let r2 = hl_check_tail(r, target, false) in
+        {has_rec: r1.has_rec or r2.has_rec, all_tail: r1.all_tail and r2.all_tail, err: if r1.err != "" then r1.err else r2.err}
+    If(c, th, el) =>
+        if hl_is_tyann(el) then hl_check_tail(th, target, in_tail)
+        else
+            let rc = hl_check_tail(c, target, false) in
+            let rt = hl_check_tail(th, target, in_tail) in
+            let re = hl_check_tail(el, target, in_tail) in
+            {has_rec: rc.has_rec or rt.has_rec or re.has_rec, all_tail: rc.all_tail and rt.all_tail and re.all_tail,
+             err: if rc.err != "" then rc.err else if rt.err != "" then rt.err else re.err}
+    LetIn(_, v, b) =>
+        let rv = hl_check_tail(v, target, false) in
+        let rb = hl_check_tail(b, target, in_tail) in
+        {has_rec: rv.has_rec or rb.has_rec, all_tail: rv.all_tail and rb.all_tail, err: if rv.err != "" then rv.err else rb.err}
+    Call(nm, args) =>
+        let ra = hl_check_tail_args(args, target) in
+        if nm == target then
+            if not in_tail then {has_rec: true, all_tail: false, err: "non-tail recursion on '" + target + "' is not supported for HDL synthesis"}
+            else if ra.has_rec then {has_rec: true, all_tail: false, err: "nested recursive call to '" + target + "' is not supported for HDL synthesis"}
+            else {has_rec: true, all_tail: true, err: ""}
+        else ra
+    Match(sc, arms) =>
+        let rs = hl_check_tail(sc, target, false) in
+        let ra = hl_check_tail_arms(arms, target) in
+        {has_rec: rs.has_rec or ra.has_rec, all_tail: rs.all_tail and ra.all_tail, err: if rs.err != "" then rs.err else ra.err}
+    Str(_) => {has_rec: false, all_tail: true, err: "string literals are not supported for HDL synthesis"}
+    _ => {has_rec: false, all_tail: true, err: "unsupported expression for HDL synthesis"}
+
+fn hl_check_tail_args(args, target) = match args
+    Nil => {has_rec: false, all_tail: true, err: ""}
+    Cons(a, r) =>
+        let r1 = hl_check_tail(a, target, false) in
+        let r2 = hl_check_tail_args(r, target) in
+        {has_rec: r1.has_rec or r2.has_rec, all_tail: r1.all_tail and r2.all_tail, err: if r1.err != "" then r1.err else r2.err}
+
+## --- Verilog emitter state --------------------------------------------------
+
+fn hl_st_new(fn_name, fns, sigs, width, signed, params, is_seq) = {
+    fn_name: fn_name,
+    fns: fns,
+    sigs: sigs,
+    width: width,
+    signed: signed,
+    params: params,
+    is_seq: is_seq,
+    next_id: 0,
+    decls: Nil,
+    inline_depth: 0
+}
+
+fn hl_fresh(st, w) =
+    let nm = "_t" + str(st.next_id) in
+    let d = "  reg " + hl_rng_decl(w) + nm + ";" in
+    {name: nm, st: {st with next_id: st.next_id + 1, decls: Cons(d, st.decls)}}
+
+fn hl_wrap_s(expr, is_signed) =
+    if is_signed then "$signed(" + expr + ")" else expr
+
+fn hl_indent(d) = if d <= 0 then "" else "  " + hl_indent(d - 1)
+
+## Emit expression storing result into `dst` (reg of width `st.width`),
+## appending Verilog statements to `stmts` (reversed list).
+fn hl_emit_args(args, env, st, ind, stmts, acc_regs) = match args
+    Nil => {ok: true, regs: hl_rev(acc_regs), st: st, stmts: stmts, err: ""}
+    Cons(a, rest) =>
+        let tmp = hl_fresh(st, st.width) in
+        let er = hl_emit_expr(a, env, tmp.name, tmp.st, ind, stmts, false) in
+        if not er.ok then {ok: false, regs: Nil, st: er.st, stmts: er.stmts, err: er.err}
+        else hl_emit_args(rest, env, er.st, ind, er.stmts, Cons(tmp.name, acc_regs))
+
+fn hl_emit_assign_params(pnames, pregs, ind, stmts) = match pnames
+    Nil => stmts
+    Cons(p, pr) => match pregs
+        Cons(r, rr) =>
+            let s = hl_indent(ind) + "_n_" + p + " = " + r + ";" in
+            hl_emit_assign_params(pr, rr, ind, Cons(s, stmts))
+        Nil => stmts
+
+fn hl_emit_bin_arith(op, lr, rr, dst, w, is_signed, ind, stmts, st) =
+    let pfx = hl_indent(ind) in
+    if op == "+%" then
+        {ok: true, st: st, stmts: Cons(pfx + dst + " = (" + lr + " + " + rr + ");", stmts), err: ""}
+    else if op == "-%" then
+        {ok: true, st: st, stmts: Cons(pfx + dst + " = (" + lr + " - " + rr + ");", stmts), err: ""}
+    else if op == "*%" then
+        {ok: true, st: st, stmts: Cons(pfx + dst + " = (" + lr + " * " + rr + ");", stmts), err: ""}
+    else if op == "+" then
+        if is_signed then
+            let sb = str(w - 1) in
+            let s1 = pfx + dst + " = " + lr + " + " + rr + ";" in
+            let s2 = pfx + "if ((" + lr + "[" + sb + "] == " + rr + "[" + sb + "]) && (" + dst + "[" + sb + "] != " + lr + "[" + sb + "])) _tr = 1'b1;" in
+            {ok: true, st: st, stmts: Cons(s2, Cons(s1, stmts)), err: ""}
+        else
+            let ext = hl_fresh(st, w + 1) in
+            let s1 = pfx + ext.name + " = {1'b0, " + lr + "} + {1'b0, " + rr + "};" in
+            let s2 = pfx + "if (" + ext.name + "[" + str(w) + "]) _tr = 1'b1;" in
+            let s3 = pfx + dst + " = " + ext.name + "[" + str(w - 1) + ":0];" in
+            {ok: true, st: ext.st, stmts: Cons(s3, Cons(s2, Cons(s1, stmts))), err: ""}
+    else if op == "-" then
+        if is_signed then
+            let sb = str(w - 1) in
+            let s1 = pfx + dst + " = " + lr + " - " + rr + ";" in
+            let s2 = pfx + "if ((" + lr + "[" + sb + "] != " + rr + "[" + sb + "]) && (" + dst + "[" + sb + "] != " + lr + "[" + sb + "])) _tr = 1'b1;" in
+            {ok: true, st: st, stmts: Cons(s2, Cons(s1, stmts)), err: ""}
+        else
+            let s1 = pfx + "if (" + lr + " < " + rr + ") _tr = 1'b1;" in
+            let s2 = pfx + dst + " = " + lr + " - " + rr + ";" in
+            {ok: true, st: st, stmts: Cons(s2, Cons(s1, stmts)), err: ""}
+    else if op == "*" then
+        let dw = w * 2 in
+        let prod = hl_fresh(st, dw) in
+        if is_signed then
+            let s1 = pfx + prod.name + " = " + hl_wrap_s(lr, true) + " * " + hl_wrap_s(rr, true) + ";" in
+            let s2 = pfx + dst + " = " + prod.name + "[" + str(w - 1) + ":0];" in
+            let s3 = pfx + "if (" + hl_wrap_s(prod.name, true) + " != " + hl_wrap_s(dst, true) + ") _tr = 1'b1;" in
+            {ok: true, st: prod.st, stmts: Cons(s3, Cons(s2, Cons(s1, stmts))), err: ""}
+        else
+            let s1 = pfx + prod.name + " = " + lr + " * " + rr + ";" in
+            let s2 = pfx + "if (" + prod.name + "[" + str(dw - 1) + ":" + str(w) + "] != 0) _tr = 1'b1;" in
+            let s3 = pfx + dst + " = " + prod.name + "[" + str(w - 1) + ":0];" in
+            {ok: true, st: prod.st, stmts: Cons(s3, Cons(s2, Cons(s1, stmts))), err: ""}
+    else if op == "/" or op == "%" then
+        let zero_lit = hl_u_lit_str(0, w) in
+        let min_lit = hl_u_lit_str(hl_min_signed(w), w) in
+        let neg1_lit = hl_u_lit_str(0 - 1, w) in
+        let cond = if is_signed then
+            "(" + rr + " == " + zero_lit + ") || ((" + lr + " == " + min_lit + ") && (" + rr + " == " + neg1_lit + "))"
+        else
+            "(" + rr + " == " + zero_lit + ")" in
+        let rhs = hl_wrap_s(lr, is_signed) + " " + op + " " + hl_wrap_s(rr, is_signed) in
+        let s1 = pfx + "if (" + cond + ") begin" in
+        let s2 = pfx + "  _tr = 1'b1;" in
+        let s3 = pfx + "  " + dst + " = " + zero_lit + ";" in
+        let s4 = pfx + "end else begin" in
+        let s5 = pfx + "  " + dst + " = " + rhs + ";" in
+        let s6 = pfx + "end" in
+        {ok: true, st: st, stmts: Cons(s6, Cons(s5, Cons(s4, Cons(s3, Cons(s2, Cons(s1, stmts)))))), err: ""}
+    else if op == "==" or op == "!=" or op == "<" or op == ">" or op == "<=" or op == ">=" then
+        let rhs = if op == "==" or op == "!=" then
+            "(" + lr + " " + op + " " + rr + ")"
+        else
+            "(" + hl_wrap_s(lr, is_signed) + " " + op + " " + hl_wrap_s(rr, is_signed) + ")" in
+        {ok: true, st: st, stmts: Cons(pfx + dst + " = " + rhs + ";", stmts), err: ""}
+    else
+        {ok: false, st: st, stmts: stmts, err: "unsupported binary operator '" + op + "' for HDL synthesis"}
+
+fn hl_emit_match_arms(arms, sc_reg, env, dst, st, ind, stmts, is_tail, first) = match arms
+    Nil =>
+        let pfx = hl_indent(ind) in
+        {ok: true, st: st, stmts: Cons(pfx + "else begin\n" + pfx + "  " + dst + " = " + hl_u_lit_str(0, st.width) + ";\n" + pfx + "end", stmts), err: ""}
+    Cons(arm, rest) =>
+        let pfx = hl_indent(ind) in
+        let kw = if first then "if" else "else if" in
+        match arm.pat
+            PWild =>
+                let hdr = if first then pfx + "begin" else pfx + "else begin" in
+                let br = hl_emit_expr(arm.body, env, dst, st, ind + 1, Cons(hdr, stmts), is_tail) in
+                if not br.ok then br
+                else {ok: true, st: br.st, stmts: Cons(pfx + "end", br.stmts), err: ""}
+            PBind(nm) =>
+                let hdr = if first then pfx + "begin" else pfx + "else begin" in
+                let env2 = hl_kv_set(env, nm, sc_reg) in
+                let br = hl_emit_expr(arm.body, env2, dst, st, ind + 1, Cons(hdr, stmts), is_tail) in
+                if not br.ok then br
+                else {ok: true, st: br.st, stmts: Cons(pfx + "end", br.stmts), err: ""}
+            PInt(n) =>
+                let hdr = pfx + kw + " (" + sc_reg + " == " + hl_u_lit_str(n, st.width) + ") begin" in
+                let br = hl_emit_expr(arm.body, env, dst, st, ind + 1, Cons(hdr, stmts), is_tail) in
+                if not br.ok then br
+                else hl_emit_match_arms(rest, sc_reg, env, dst, br.st, ind, Cons(pfx + "end", br.stmts), is_tail, false)
+            PCons(tag, subs) =>
+                if tag == "__pint" then
+                    match subs
+                        Cons(PInt(n), Nil) =>
+                            let hdr = pfx + kw + " (" + sc_reg + " == " + hl_u_lit_str(n, st.width) + ") begin" in
+                            let br = hl_emit_expr(arm.body, env, dst, st, ind + 1, Cons(hdr, stmts), is_tail) in
+                            if not br.ok then br
+                            else hl_emit_match_arms(rest, sc_reg, env, dst, br.st, ind, Cons(pfx + "end", br.stmts), is_tail, false)
+                        _ => {ok: false, st: st, stmts: stmts, err: "unsupported pattern in HDL match"}
+                else {ok: false, st: st, stmts: stmts, err: "constructor pattern '" + tag + "' is not supported in HDL synthesis"}
+            _ => {ok: false, st: st, stmts: stmts, err: "unsupported pattern in HDL match"}
+
+fn hl_emit_expr(e, env, dst, st, ind, stmts, is_tail) =
+    let pfx = hl_indent(ind) in
+    match e
+        Num(n) =>
+            {ok: true, st: st, stmts: Cons(pfx + dst + " = " + hl_u_lit_str(n, st.width) + ";", stmts), err: ""}
+        Var(nm) =>
+            if nm == "true" then
+                {ok: true, st: st, stmts: Cons(pfx + dst + " = " + hl_u_lit_str(1, st.width) + ";", stmts), err: ""}
+            else if nm == "false" then
+                {ok: true, st: st, stmts: Cons(pfx + dst + " = " + hl_u_lit_str(0, st.width) + ";", stmts), err: ""}
+            else
+                match hl_kv_find(env, nm)
+                    Some(reg_nm) =>
+                        {ok: true, st: st, stmts: Cons(pfx + dst + " = " + reg_nm + ";", stmts), err: ""}
+                    None =>
+                        {ok: false, st: st, stmts: stmts, err: "unknown variable '" + nm + "' in HDL synthesis"}
+        LetIn(nm, v, b) =>
+            let vt = hl_fresh(st, st.width) in
+            let vr = hl_emit_expr(v, env, vt.name, vt.st, ind, stmts, false) in
+            if not vr.ok then vr
+            else hl_emit_expr(b, hl_kv_set(env, nm, vt.name), dst, vr.st, ind, vr.stmts, is_tail)
+        If(c, th, el) =>
+            if hl_is_tyann(el) then
+                hl_emit_expr(th, env, dst, st, ind, stmts, is_tail)
+            else
+                let ct = hl_fresh(st, st.width) in
+                let cr = hl_emit_expr(c, env, ct.name, ct.st, ind, stmts, false) in
+                if not cr.ok then cr
+                else
+                    let s_if = pfx + "if (" + ct.name + " != 0) begin" in
+                    let tr = hl_emit_expr(th, env, dst, cr.st, ind + 1, Cons(s_if, cr.stmts), is_tail) in
+                    if not tr.ok then tr
+                    else
+                        let s_el = pfx + "end else begin" in
+                        let er = hl_emit_expr(el, env, dst, tr.st, ind + 1, Cons(s_el, tr.stmts), is_tail) in
+                        if not er.ok then er
+                        else {ok: true, st: er.st, stmts: Cons(pfx + "end", er.stmts), err: ""}
+        Match(sc, arms) =>
+            let sct = hl_fresh(st, st.width) in
+            let sr = hl_emit_expr(sc, env, sct.name, sct.st, ind, stmts, false) in
+            if not sr.ok then sr
+            else hl_emit_match_arms(arms, sct.name, env, dst, sr.st, ind, sr.stmts, is_tail, true)
+        Bin(op, l, r) =>
+            if op == "and" then
+                let lt = hl_fresh(st, st.width) in
+                let lr = hl_emit_expr(l, env, lt.name, lt.st, ind, stmts, false) in
+                if not lr.ok then lr
+                else
+                    let s_if = pfx + "if (" + lt.name + " != 0) begin" in
+                    let rt = hl_fresh(lr.st, st.width) in
+                    let rr = hl_emit_expr(r, env, rt.name, rt.st, ind + 1, Cons(s_if, lr.stmts), false) in
+                    if not rr.ok then rr
+                    else
+                        let s1 = hl_indent(ind + 1) + dst + " = (" + rt.name + " != 0);" in
+                        let s2 = pfx + "end else begin" in
+                        let s3 = hl_indent(ind + 1) + dst + " = " + hl_u_lit_str(0, st.width) + ";" in
+                        let s4 = pfx + "end" in
+                        {ok: true, st: rr.st, stmts: Cons(s4, Cons(s3, Cons(s2, Cons(s1, rr.stmts)))), err: ""}
+            else if op == "or" then
+                let lt = hl_fresh(st, st.width) in
+                let lr = hl_emit_expr(l, env, lt.name, lt.st, ind, stmts, false) in
+                if not lr.ok then lr
+                else
+                    let s_if = pfx + "if (" + lt.name + " != 0) begin" in
+                    let s1 = hl_indent(ind + 1) + dst + " = " + hl_u_lit_str(1, st.width) + ";" in
+                    let s2 = pfx + "end else begin" in
+                    let rt = hl_fresh(lr.st, st.width) in
+                    let rr = hl_emit_expr(r, env, rt.name, rt.st, ind + 1, Cons(s2, Cons(s1, Cons(s_if, lr.stmts))), false) in
+                    if not rr.ok then rr
+                    else
+                        let s3 = hl_indent(ind + 1) + dst + " = (" + rt.name + " != 0);" in
+                        let s4 = pfx + "end" in
+                        {ok: true, st: rr.st, stmts: Cons(s4, Cons(s3, rr.stmts)), err: ""}
+            else
+                let lt = hl_fresh(st, st.width) in
+                let lr = hl_emit_expr(l, env, lt.name, lt.st, ind, stmts, false) in
+                if not lr.ok then lr
+                else
+                    let rt = hl_fresh(lr.st, st.width) in
+                    let rr = hl_emit_expr(r, env, rt.name, rt.st, ind, lr.stmts, false) in
+                    if not rr.ok then rr
+                    else hl_emit_bin_arith(op, lt.name, rt.name, dst, st.width, st.signed, ind, rr.stmts, rr.st)
+        Call(nm, args) =>
+            if nm == st.fn_name and st.is_seq and is_tail then
+                let ar = hl_emit_args(args, env, st, ind, stmts, Nil) in
+                if not ar.ok then {ok: false, st: ar.st, stmts: ar.stmts, err: ar.err}
+                else
+                    let s_as = hl_emit_assign_params(st.params, ar.regs, ind, ar.stmts) in
+                    let s_go = pfx + "_go_rec = 1'b1;" in
+                    let s_d = pfx + dst + " = " + hl_u_lit_str(0, st.width) + ";" in
+                    {ok: true, st: ar.st, stmts: Cons(s_d, Cons(s_go, s_as)), err: ""}
+            else if (nm == "bit_and" or nm == "bv_and") and hl_len(args) == 2 then
+                let ar = hl_emit_args(args, env, st, ind, stmts, Nil) in
+                if not ar.ok then {ok: false, st: ar.st, stmts: ar.stmts, err: ar.err}
+                else match ar.regs
+                    Cons(a0, Cons(a1, Nil)) =>
+                        {ok: true, st: ar.st, stmts: Cons(pfx + dst + " = (" + a0 + " & " + a1 + ");", ar.stmts), err: ""}
+                    _ => {ok: false, st: ar.st, stmts: ar.stmts, err: "bad bit_and arity"}
+            else if (nm == "bit_or" or nm == "bv_or") and hl_len(args) == 2 then
+                let ar = hl_emit_args(args, env, st, ind, stmts, Nil) in
+                if not ar.ok then {ok: false, st: ar.st, stmts: ar.stmts, err: ar.err}
+                else match ar.regs
+                    Cons(a0, Cons(a1, Nil)) =>
+                        {ok: true, st: ar.st, stmts: Cons(pfx + dst + " = (" + a0 + " | " + a1 + ");", ar.stmts), err: ""}
+                    _ => {ok: false, st: ar.st, stmts: ar.stmts, err: "bad bit_or arity"}
+            else if (nm == "bit_xor" or nm == "bv_xor") and hl_len(args) == 2 then
+                let ar = hl_emit_args(args, env, st, ind, stmts, Nil) in
+                if not ar.ok then {ok: false, st: ar.st, stmts: ar.stmts, err: ar.err}
+                else match ar.regs
+                    Cons(a0, Cons(a1, Nil)) =>
+                        {ok: true, st: ar.st, stmts: Cons(pfx + dst + " = (" + a0 + " ^ " + a1 + ");", ar.stmts), err: ""}
+                    _ => {ok: false, st: ar.st, stmts: ar.stmts, err: "bad bit_xor arity"}
+            else if nm == "bit_not" and hl_len(args) == 1 then
+                let ar = hl_emit_args(args, env, st, ind, stmts, Nil) in
+                if not ar.ok then {ok: false, st: ar.st, stmts: ar.stmts, err: ar.err}
+                else match ar.regs
+                    Cons(a0, Nil) =>
+                        {ok: true, st: ar.st, stmts: Cons(pfx + dst + " = (~" + a0 + ");", ar.stmts), err: ""}
+                    _ => {ok: false, st: ar.st, stmts: ar.stmts, err: "bad bit_not arity"}
+            else if (nm == "bit_shl" or nm == "bv_shl") and hl_len(args) == 2 then
+                let ar = hl_emit_args(args, env, st, ind, stmts, Nil) in
+                if not ar.ok then {ok: false, st: ar.st, stmts: ar.stmts, err: ar.err}
+                else match ar.regs
+                    Cons(a0, Cons(a1, Nil)) =>
+                        let s1 = pfx + "if (" + a1 + " >= " + hl_u_lit_str(st.width, st.width) + ") begin" in
+                        let s2 = pfx + "  _tr = 1'b1;" in
+                        let s3 = pfx + "  " + dst + " = " + hl_u_lit_str(0, st.width) + ";" in
+                        let s4 = pfx + "end else begin" in
+                        let s5 = pfx + "  " + dst + " = (" + a0 + " << " + a1 + ");" in
+                        let s6 = pfx + "end" in
+                        {ok: true, st: ar.st, stmts: Cons(s6, Cons(s5, Cons(s4, Cons(s3, Cons(s2, Cons(s1, ar.stmts)))))), err: ""}
+                    _ => {ok: false, st: ar.st, stmts: ar.stmts, err: "bad bit_shl arity"}
+            else if (nm == "bit_shr" or nm == "bv_shr") and hl_len(args) == 2 then
+                let ar = hl_emit_args(args, env, st, ind, stmts, Nil) in
+                if not ar.ok then {ok: false, st: ar.st, stmts: ar.stmts, err: ar.err}
+                else match ar.regs
+                    Cons(a0, Cons(a1, Nil)) =>
+                        let sh_op = if st.signed then " >>> " else " >> " in
+                        let s1 = pfx + "if (" + a1 + " >= " + hl_u_lit_str(st.width, st.width) + ") begin" in
+                        let s2 = pfx + "  _tr = 1'b1;" in
+                        let s3 = pfx + "  " + dst + " = " + hl_u_lit_str(0, st.width) + ";" in
+                        let s4 = pfx + "end else begin" in
+                        let s5 = pfx + "  " + dst + " = (" + hl_wrap_s(a0, st.signed) + sh_op + a1 + ");" in
+                        let s6 = pfx + "end" in
+                        {ok: true, st: ar.st, stmts: Cons(s6, Cons(s5, Cons(s4, Cons(s3, Cons(s2, Cons(s1, ar.stmts)))))), err: ""}
+                    _ => {ok: false, st: ar.st, stmts: ar.stmts, err: "bad bit_shr arity"}
+            else
+                match hl_kv_find(st.fns, nm)
+                    Some(hfn) =>
+                        if st.inline_depth >= 8 then
+                            {ok: false, st: st, stmts: stmts, err: "helper inline depth exceeded calling '" + nm + "'"}
+                        else if hl_calls_name(hfn.body, nm) then
+                            {ok: false, st: st, stmts: stmts, err: "calling recursive helper '" + nm + "' is not supported in HDL synthesis"}
+                        else if hl_len(hfn.params) != hl_len(args) then
+                            {ok: false, st: st, stmts: stmts, err: "wrong argument count calling helper '" + nm + "'"}
+                        else
+                            let ar = hl_emit_args(args, env, st, ind, stmts, Nil) in
+                            if not ar.ok then {ok: false, st: ar.st, stmts: ar.stmts, err: ar.err}
+                            else
+                                let env_h = hl_bind_env(hfn.params, ar.regs, Nil) in
+                                let st_h = {ar.st with inline_depth: ar.st.inline_depth + 1} in
+                                let br = hl_emit_expr(hfn.body, env_h, dst, st_h, ind, ar.stmts, false) in
+                                {ok: br.ok, st: {br.st with inline_depth: st.inline_depth}, stmts: br.stmts, err: br.err}
+                    None =>
+                        {ok: false, st: st, stmts: stmts, err: "unsupported call '" + nm + "' for HDL synthesis"}
+        _ => {ok: false, st: st, stmts: stmts, err: "unsupported expression for HDL synthesis"}
+
+fn hl_bind_env(ps, regs, acc) = match ps
+    Nil => acc
+    Cons(p, pr) => match regs
+        Cons(r, rr) => hl_bind_env(pr, rr, hl_kv_set(acc, p, r))
+        Nil => acc
+
+fn hl_check_param_tys(tys, width, signed) = match tys
+    Nil => {ok: true, width: width, signed: signed, err: ""}
+    Cons(t, rest) =>
+        let ti = hl_ty_info(t) in
+        if not ti.ok then {ok: false, width: 0, signed: false, err: ti.err}
+        else if ti.width != width or ti.signed != signed then
+            {ok: false, width: 0, signed: false, err: "all parameters and return type must share the same integer width/signedness for HDL synthesis (found " + ti.name + ")"}
+        else hl_check_param_tys(rest, width, signed)
+
+fn hl_port_inputs(ps, w) = match ps
+    Nil => Nil
+    Cons(p, r) => Cons("  input wire " + hl_rng_decl(w) + p + ",", hl_port_inputs(r, w))
+
+fn hl_comb_env(ps) = match ps
+    Nil => Nil
+    Cons(p, r) => hl_kv_set(hl_comb_env(r), p, p)
+
+fn hl_seq_env(ps) = match ps
+    Nil => Nil
+    Cons(p, r) => hl_kv_set(hl_seq_env(r), p, "_r_" + p)
+
+fn hl_seq_regs(ps, w) = match ps
+    Nil => Nil
+    Cons(p, r) => Cons("  reg " + hl_rng_decl(w) + "_r_" + p + ";", Cons("  reg " + hl_rng_decl(w) + "_n_" + p + ";", hl_seq_regs(r, w)))
+
+fn hl_seq_init_n(ps) = match ps
+    Nil => Nil
+    Cons(p, r) => Cons("    _n_" + p + " = _r_" + p + ";", hl_seq_init_n(r))
+
+fn hl_seq_rst_r(ps, w) = match ps
+    Nil => Nil
+    Cons(p, r) => Cons("      _r_" + p + " <= " + hl_u_lit_str(0, w) + ";", hl_seq_rst_r(r, w))
+
+fn hl_seq_load_r(ps) = match ps
+    Nil => Nil
+    Cons(p, r) => Cons("            _r_" + p + " <= " + p + ";", hl_seq_load_r(r))
+
+fn hl_seq_step_r(ps) = match ps
+    Nil => Nil
+    Cons(p, r) => Cons("            _r_" + p + " <= _n_" + p + ";", hl_seq_step_r(r))
+
+fn hl_to_verilog(src, fn_name) =
+    let chk = if __lume_try_begin() == 0 then
+        let _c = lumec_check(src) in
+        let _e = __lume_try_end() in
+        {ok: true, err: ""}
+    else
+        {ok: false, err: __lume_try_msg()} in
+    if not chk.ok then
+        {ok: false, mode: "", verilog: "", width: 0, signed: false, error: "source check failed: " + chk.err}
+    else
+        let raw_prog = parseprog(lex(src, 0)) in
+        let dec = hl_collect_decls(raw_prog, Nil, Nil) in
+        match hl_kv_find(dec.fns, fn_name)
+            None =>
+                {ok: false, mode: "", verilog: "", width: 0, signed: false, error: "function '" + fn_name + "' not found"}
+            Some(fdef) =>
+                let sig_opt = hl_kv_find(dec.sigs, fn_name) in
+                let ty_res = match sig_opt
+                    Some(sg) =>
+                        let rti = hl_ty_info(sg.rt) in
+                        if not rti.ok then rti
+                        else hl_check_param_tys(sg.tys, rti.width, rti.signed)
+                    None => {ok: true, width: 64, signed: true, err: ""} in
+                if not ty_res.ok then
+                    {ok: false, mode: "", verilog: "", width: 0, signed: false, error: ty_res.err}
+                else
+                    let w = ty_res.width in
+                    let sgnd = ty_res.signed in
+                    let tail_chk = hl_check_tail(fdef.body, fn_name, true) in
+                    if tail_chk.err != "" then
+                        {ok: false, mode: "", verilog: "", width: w, signed: sgnd, error: tail_chk.err}
+                    else
+                        let is_seq = tail_chk.has_rec in
+                        let st0 = hl_st_new(fn_name, dec.fns, dec.sigs, w, sgnd, fdef.params, is_seq) in
+                        let env0 = if is_seq then hl_seq_env(fdef.params) else hl_comb_env(fdef.params) in
+                        let em = hl_emit_expr(fdef.body, env0, "_res", st0, 2, Nil, true) in
+                        if not em.ok then
+                            {ok: false, mode: "", verilog: "", width: w, signed: sgnd, error: em.err}
+                        else
+                            let body_lines = hl_rev(em.stmts) in
+                            let tmp_decls = hl_rev(em.st.decls) in
+                            let mod_name = "hl_" + fn_name in
+                            let sgn_tag = if sgnd then "signed" else "unsigned" in
+                            let v = if not is_seq then
+                                hl_build_comb_verilog(mod_name, w, sgn_tag, fdef.params, tmp_decls, body_lines)
+                            else
+                                hl_build_seq_verilog(mod_name, w, sgn_tag, fdef.params, tmp_decls, body_lines) in
+                            {ok: true, mode: if is_seq then "seq" else "comb", verilog: v, width: w, signed: sgnd, error: ""}
+
+fn hl_build_comb_verilog(mod_name, w, sgn_tag, params, tmp_decls, body_lines) =
+    let l1 = Cons("// lume-hdl mode=comb width=" + str(w) + " sign=" + sgn_tag,
+             Cons("module " + mod_name + " (",
+             hl_app(hl_port_inputs(params, w), [
+                 "  output reg " + hl_rng_decl(w) + "result,",
+                 "  output reg trap",
+                 ");",
+                 "  reg " + hl_rng_decl(w) + "_res;",
+                 "  reg _tr;"
+             ]))) in
+    let l2 = hl_app(l1, tmp_decls) in
+    let l3 = hl_app(l2, [
+        "  always @(*) begin",
+        "    _res = " + hl_u_lit_str(0, w) + ";",
+        "    _tr = 1'b0;"
+    ]) in
+    let l4 = hl_app(l3, body_lines) in
+    let l5 = hl_app(l4, [
+        "    result = _res;",
+        "    trap = _tr;",
+        "  end",
+        "endmodule"
+    ]) in
+    hl_join(l5, "\n") + "\n"
+
+fn hl_build_seq_verilog(mod_name, w, sgn_tag, params, tmp_decls, body_lines) =
+    let zlit = hl_u_lit_str(0, w) in
+    let l1 = Cons("// lume-hdl mode=seq width=" + str(w) + " sign=" + sgn_tag,
+             Cons("module " + mod_name + " (",
+             Cons("  input wire clk,",
+             Cons("  input wire rst,",
+             Cons("  input wire start,",
+             hl_app(hl_port_inputs(params, w), [
+                 "  output reg " + hl_rng_decl(w) + "result,",
+                 "  output reg done,",
+                 "  output reg trap",
+                 ");",
+                 "  localparam S_IDLE = 2'd0;",
+                 "  localparam S_RUN = 2'd1;",
+                 "  localparam S_DONE = 2'd2;",
+                 "  reg [1:0] state;",
+                 "  reg _go_rec;",
+                 "  reg " + hl_rng_decl(w) + "_res;",
+                 "  reg _tr;"
+             ])))))) in
+    let l2 = hl_app(l1, hl_seq_regs(params, w)) in
+    let l3 = hl_app(l2, tmp_decls) in
+    let l4 = hl_app(l3, ["  always @(*) begin"]) in
+    let l5 = hl_app(l4, hl_seq_init_n(params)) in
+    let l6 = hl_app(l5, ["    _go_rec = 1'b0;", "    _res = " + zlit + ";", "    _tr = 1'b0;"]) in
+    let l7 = hl_app(l6, body_lines) in
+    let l8 = hl_app(l7, [
+        "  end",
+        "  always @(posedge clk) begin",
+        "    if (rst) begin",
+        "      state <= S_IDLE;",
+        "      done <= 1'b0;",
+        "      trap <= 1'b0;",
+        "      result <= " + zlit + ";"
+    ]) in
+    let l9 = hl_app(l8, hl_seq_rst_r(params, w)) in
+    let l10 = hl_app(l9, [
+        "    end else begin",
+        "      case (state)",
+        "        S_IDLE: begin",
+        "          if (start) begin"
+    ]) in
+    let l11 = hl_app(l10, hl_seq_load_r(params)) in
+    let l12 = hl_app(l11, [
+        "            done <= 1'b0;",
+        "            trap <= 1'b0;",
+        "            state <= S_RUN;",
+        "          end",
+        "        end",
+        "        S_RUN: begin",
+        "          if (_tr) begin",
+        "            trap <= 1'b1;",
+        "            done <= 1'b1;",
+        "            result <= " + zlit + ";",
+        "            state <= S_DONE;",
+        "          end else if (_go_rec) begin"
+    ]) in
+    let l13 = hl_app(l12, hl_seq_step_r(params)) in
+    let l14 = hl_app(l13, [
+        "          end else begin",
+        "            result <= _res;",
+        "            done <= 1'b1;",
+        "            trap <= 1'b0;",
+        "            state <= S_DONE;",
+        "          end",
+        "        end",
+        "        S_DONE: begin",
+        "          if (start) begin"
+    ]) in
+    let l15 = hl_app(l14, hl_seq_load_r(params)) in
+    let l16 = hl_app(l15, [
+        "            done <= 1'b0;",
+        "            trap <= 1'b0;",
+        "            state <= S_RUN;",
+        "          end",
+        "        end",
+        "      endcase",
+        "    end",
+        "  end",
+        "endmodule"
+    ]) in
+    hl_join(l16, "\n") + "\n"
+
+## --- Built-in pure-Lume Verilog lexer, parser & simulator -------------------
+
+fn hl_is_ws(c) = c == 32 or c == 9 or c == 13 or c == 10
+fn hl_is_dig(c) = c >= 48 and c <= 57
+fn hl_is_alpha(c) = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95 or c == 36
+fn hl_is_alnum(c) = hl_is_alpha(c) or hl_is_dig(c)
+
+fn hl_vlex_skip_line(s, i, n) =
+    if i >= n or ord_at(s, i) == 10 then i else hl_vlex_skip_line(s, i + 1, n)
+
+fn hl_vlex_id_end(s, i, n) =
+    if i < n and hl_is_alnum(ord_at(s, i)) then hl_vlex_id_end(s, i + 1, n) else i
+
+fn hl_vlex_num_end(s, i, n) =
+    if i < n and (hl_is_alnum(ord_at(s, i)) or ord_at(s, i) == 39) then hl_vlex_num_end(s, i + 1, n) else i
+
+fn hl_vlex_lp(s, i, n, acc) =
+    if i >= n then hl_rev(acc)
+    else
+        let c = ord_at(s, i) in
+        if hl_is_ws(c) then hl_vlex_lp(s, i + 1, n, acc)
+        else if c == 47 and i + 1 < n and ord_at(s, i + 1) == 47 then
+            hl_vlex_lp(s, hl_vlex_skip_line(s, i + 2, n), n, acc)
+        else if hl_is_alpha(c) then
+            let e = hl_vlex_id_end(s, i + 1, n) in
+            hl_vlex_lp(s, e, n, Cons({k: "id", t: slice(s, i, e)}, acc))
+        else if hl_is_dig(c) then
+            let e = hl_vlex_num_end(s, i + 1, n) in
+            hl_vlex_lp(s, e, n, Cons({k: "num", t: slice(s, i, e)}, acc))
+        else if i + 2 < n and (slice(s, i, i + 3) == ">>>" or slice(s, i, i + 3) == "<<<") then
+            hl_vlex_lp(s, i + 3, n, Cons({k: "op", t: slice(s, i, i + 3)}, acc))
+        else if i + 1 < n and (
+            slice(s, i, i + 2) == "<=" or slice(s, i, i + 2) == ">=" or
+            slice(s, i, i + 2) == "==" or slice(s, i, i + 2) == "!=" or
+            slice(s, i, i + 2) == "&&" or slice(s, i, i + 2) == "||" or
+            slice(s, i, i + 2) == "<<" or slice(s, i, i + 2) == ">>"
+        ) then
+            hl_vlex_lp(s, i + 2, n, Cons({k: "op", t: slice(s, i, i + 2)}, acc))
+        else
+            hl_vlex_lp(s, i + 1, n, Cons({k: "p", t: slice(s, i, i + 1)}, acc))
+
+fn hl_vlex(s) = hl_vlex_lp(s, 0, count(s), Nil)
+
+fn hl_vtok_parse_base(s, i, n, base, acc) =
+    if i >= n then acc
+    else
+        let c = ord_at(s, i) in
+        if c == 95 then hl_vtok_parse_base(s, i + 1, n, base, acc)
+        else
+            let d = if c >= 48 and c <= 57 then c - 48
+                    else if c >= 97 and c <= 102 then c - 87
+                    else if c >= 65 and c <= 70 then c - 55
+                    else 0 in
+            hl_vtok_parse_base(s, i + 1, n, base, (acc *% base) +% d)
+
+fn hl_find_ch(s, ch, i, n) =
+    if i >= n then 0 - 1
+    else if ord_at(s, i) == ch then i
+    else hl_find_ch(s, ch, i + 1, n)
+
+fn hl_vparse_lit(raw) =
+    let n = count(raw) in
+    let q = hl_find_ch(raw, 39, 0, n) in
+    if q < 0 then
+        {w: 64, signed: false, v: hl_vtok_parse_base(raw, 0, n, 10, 0)}
+    else
+        let w = if q > 0 then hl_vtok_parse_base(raw, 0, q, 10, 0) else 64 in
+        let pos0 = q + 1 in
+        let is_s = pos0 < n and (ord_at(raw, pos0) == 115 or ord_at(raw, pos0) == 83) in
+        let bp = if is_s then pos0 + 1 else pos0 in
+        let bc = if bp < n then ord_at(raw, bp) else 100 in
+        let base = if bc == 104 or bc == 72 then 16
+                   else if bc == 98 or bc == 66 then 2
+                   else if bc == 111 or bc == 79 then 8
+                   else 10 in
+        let v = hl_vtok_parse_base(raw, bp + 1, n, base, 0) in
+        {w: w, signed: is_s, v: hl_u_bits(v, w)}
+
+## --- Verilog parser (module, declarations, always blocks, statements) -------
+
+fn hl_vp_expect(ts, want) = match ts
+    Cons(t, r) => if t.t == want then {ok: true, rest: r, err: ""} else {ok: false, rest: ts, err: "expected '" + want + "', got '" + t.t + "'"}
+    Nil => {ok: false, rest: Nil, err: "expected '" + want + "', got EOF"}
+
+fn hl_vp_range(ts) = match ts
+    Cons(t, r) =>
+        if t.t == "[" then
+            match r
+                Cons(hi_t, Cons(col_t, Cons(lo_t, Cons(cl_t, rr)))) =>
+                    if col_t.t == ":" and cl_t.t == "]" then
+                        let hi = hl_vtok_parse_base(hi_t.t, 0, count(hi_t.t), 10, 0) in
+                        let lo = hl_vtok_parse_base(lo_t.t, 0, count(lo_t.t), 10, 0) in
+                        {w: hi - lo + 1, rest: rr}
+                    else {w: 1, rest: ts}
+                _ => {w: 1, rest: ts}
+        else {w: 1, rest: ts}
+    Nil => {w: 1, rest: Nil}
+
+fn hl_vp_ports(ts, inputs, outputs) = match ts
+    Cons(t, r) =>
+        if t.t == ")" then {ok: true, inputs: hl_rev(inputs), outputs: hl_rev(outputs), rest: r, err: ""}
+        else if t.t == "," then hl_vp_ports(r, inputs, outputs)
+        else if t.t == "input" or t.t == "output" then
+            let dir = t.t in
+            let r1 = match r
+                Cons(kw, rr) => if kw.t == "wire" or kw.t == "reg" then rr else r
+                Nil => Nil in
+            let rg = hl_vp_range(r1) in
+            match rg.rest
+                Cons(nm, r2) =>
+                    let p = {name: nm.t, w: rg.w} in
+                    if dir == "input" then hl_vp_ports(r2, Cons(p, inputs), outputs)
+                    else hl_vp_ports(r2, inputs, Cons(p, outputs))
+                Nil => {ok: false, inputs: Nil, outputs: Nil, rest: Nil, err: "expected port name"}
+        else {ok: false, inputs: Nil, outputs: Nil, rest: ts, err: "unexpected token '" + t.t + "' in port list"}
+    Nil => {ok: false, inputs: Nil, outputs: Nil, rest: Nil, err: "unterminated port list"}
+
+## Verilog expressions: VNum(w, s, v), VVar(nm), VUn(op, a), VBin(op, a, b),
+## VSigned(e), VSlice(e, hi, lo), VCat(list), VCond(c, t, f)
+
+fn hl_vp_expr(ts) = hl_vp_cond(ts)
+
+fn hl_vp_cond(ts) =
+    let l = hl_vp_lor(ts) in
+    if not l.ok then l
+    else match l.rest
+        Cons(q, r) =>
+            if q.t == "?" then
+                let t = hl_vp_expr(r) in
+                if not t.ok then t
+                else
+                    let cl = hl_vp_expect(t.rest, ":") in
+                    if not cl.ok then {ok: false, e: VNum(1, false, 0), rest: cl.rest, err: cl.err}
+                    else
+                        let f = hl_vp_expr(cl.rest) in
+                        if not f.ok then f
+                        else {ok: true, e: VCond(l.e, t.e, f.e), rest: f.rest, err: ""}
+            else l
+        Nil => l
+
+fn hl_vp_lor(ts) = hl_vp_lor_t(hl_vp_land(ts))
+fn hl_vp_lor_t(l) =
+    if not l.ok then l
+    else match l.rest
+        Cons(op, r) => if op.t == "||" then
+            let rh = hl_vp_land(r) in
+            if not rh.ok then rh else hl_vp_lor_t({ok: true, e: VBin("||", l.e, rh.e), rest: rh.rest, err: ""})
+        else l
+        Nil => l
+
+fn hl_vp_land(ts) = hl_vp_land_t(hl_vp_bor(ts))
+fn hl_vp_land_t(l) =
+    if not l.ok then l
+    else match l.rest
+        Cons(op, r) => if op.t == "&&" then
+            let rh = hl_vp_bor(r) in
+            if not rh.ok then rh else hl_vp_land_t({ok: true, e: VBin("&&", l.e, rh.e), rest: rh.rest, err: ""})
+        else l
+        Nil => l
+
+fn hl_vp_bor(ts) = hl_vp_bor_t(hl_vp_bxor(ts))
+fn hl_vp_bor_t(l) =
+    if not l.ok then l
+    else match l.rest
+        Cons(op, r) => if op.t == "|" then
+            let rh = hl_vp_bxor(r) in
+            if not rh.ok then rh else hl_vp_bor_t({ok: true, e: VBin("|", l.e, rh.e), rest: rh.rest, err: ""})
+        else l
+        Nil => l
+
+fn hl_vp_bxor(ts) = hl_vp_bxor_t(hl_vp_band(ts))
+fn hl_vp_bxor_t(l) =
+    if not l.ok then l
+    else match l.rest
+        Cons(op, r) => if op.t == "^" then
+            let rh = hl_vp_band(r) in
+            if not rh.ok then rh else hl_vp_bxor_t({ok: true, e: VBin("^", l.e, rh.e), rest: rh.rest, err: ""})
+        else l
+        Nil => l
+
+fn hl_vp_band(ts) = hl_vp_band_t(hl_vp_eq(ts))
+fn hl_vp_band_t(l) =
+    if not l.ok then l
+    else match l.rest
+        Cons(op, r) => if op.t == "&" then
+            let rh = hl_vp_eq(r) in
+            if not rh.ok then rh else hl_vp_band_t({ok: true, e: VBin("&", l.e, rh.e), rest: rh.rest, err: ""})
+        else l
+        Nil => l
+
+fn hl_vp_eq(ts) = hl_vp_eq_t(hl_vp_rel(ts))
+fn hl_vp_eq_t(l) =
+    if not l.ok then l
+    else match l.rest
+        Cons(op, r) => if op.t == "==" or op.t == "!=" then
+            let rh = hl_vp_rel(r) in
+            if not rh.ok then rh else hl_vp_eq_t({ok: true, e: VBin(op.t, l.e, rh.e), rest: rh.rest, err: ""})
+        else l
+        Nil => l
+
+fn hl_vp_rel(ts) = hl_vp_rel_t(hl_vp_sh(ts))
+fn hl_vp_rel_t(l) =
+    if not l.ok then l
+    else match l.rest
+        Cons(op, r) => if op.t == "<" or op.t == ">" or op.t == "<=" or op.t == ">=" then
+            let rh = hl_vp_sh(r) in
+            if not rh.ok then rh else hl_vp_rel_t({ok: true, e: VBin(op.t, l.e, rh.e), rest: rh.rest, err: ""})
+        else l
+        Nil => l
+
+fn hl_vp_sh(ts) = hl_vp_sh_t(hl_vp_add(ts))
+fn hl_vp_sh_t(l) =
+    if not l.ok then l
+    else match l.rest
+        Cons(op, r) => if op.t == "<<" or op.t == ">>" or op.t == ">>>" or op.t == "<<<" then
+            let rh = hl_vp_add(r) in
+            if not rh.ok then rh else hl_vp_sh_t({ok: true, e: VBin(op.t, l.e, rh.e), rest: rh.rest, err: ""})
+        else l
+        Nil => l
+
+fn hl_vp_add(ts) = hl_vp_add_t(hl_vp_mul(ts))
+fn hl_vp_add_t(l) =
+    if not l.ok then l
+    else match l.rest
+        Cons(op, r) => if op.t == "+" or op.t == "-" then
+            let rh = hl_vp_mul(r) in
+            if not rh.ok then rh else hl_vp_add_t({ok: true, e: VBin(op.t, l.e, rh.e), rest: rh.rest, err: ""})
+        else l
+        Nil => l
+
+fn hl_vp_mul(ts) = hl_vp_mul_t(hl_vp_un(ts))
+fn hl_vp_mul_t(l) =
+    if not l.ok then l
+    else match l.rest
+        Cons(op, r) => if op.t == "*" or op.t == "/" or op.t == "%" then
+            let rh = hl_vp_un(r) in
+            if not rh.ok then rh else hl_vp_mul_t({ok: true, e: VBin(op.t, l.e, rh.e), rest: rh.rest, err: ""})
+        else l
+        Nil => l
+
+fn hl_vp_cat(ts, acc) =
+    let e = hl_vp_expr(ts) in
+    if not e.ok then {ok: false, e: VNum(1, false, 0), rest: e.rest, err: e.err}
+    else match e.rest
+        Cons(t, r) =>
+            if t.t == "," then hl_vp_cat(r, Cons(e.e, acc))
+            else if t.t == "}" then {ok: true, e: VCat(hl_rev(Cons(e.e, acc))), rest: r, err: ""}
+            else {ok: false, e: VNum(1, false, 0), rest: e.rest, err: "expected ',' or '}' in concatenation"}
+        Nil => {ok: false, e: VNum(1, false, 0), rest: Nil, err: "unterminated concatenation"}
+
+fn hl_vp_un(ts) = match ts
+    Nil => {ok: false, e: VNum(1, false, 0), rest: Nil, err: "unexpected EOF in Verilog expr"}
+    Cons(t, r) =>
+        if t.t == "~" or t.t == "!" or t.t == "-" or t.t == "+" then
+            let a = hl_vp_un(r) in
+            if not a.ok then a else {ok: true, e: VUn(t.t, a.e), rest: a.rest, err: ""}
+        else if t.t == "$signed" then
+            let op = hl_vp_expect(r, "(") in
+            if not op.ok then {ok: false, e: VNum(1, false, 0), rest: op.rest, err: op.err}
+            else
+                let inner = hl_vp_expr(op.rest) in
+                if not inner.ok then inner
+                else
+                    let cl = hl_vp_expect(inner.rest, ")") in
+                    if not cl.ok then {ok: false, e: VNum(1, false, 0), rest: cl.rest, err: cl.err}
+                    else {ok: true, e: VSigned(inner.e), rest: cl.rest, err: ""}
+        else if t.t == "(" then
+            let inner = hl_vp_expr(r) in
+            if not inner.ok then inner
+            else
+                let cl = hl_vp_expect(inner.rest, ")") in
+                if not cl.ok then {ok: false, e: VNum(1, false, 0), rest: cl.rest, err: cl.err}
+                else {ok: true, e: inner.e, rest: cl.rest, err: ""}
+        else if t.t == "{" then
+            hl_vp_cat(r, Nil)
+        else if t.k == "num" then
+            let lit = hl_vparse_lit(t.t) in
+            {ok: true, e: VNum(lit.w, lit.signed, lit.v), rest: r, err: ""}
+        else if t.k == "id" then
+            hl_vp_postfix(VVar(t.t), r)
+        else {ok: false, e: VNum(1, false, 0), rest: ts, err: "unexpected token '" + t.t + "' in Verilog expr"}
+
+fn hl_vp_postfix(base, ts) = match ts
+    Cons(t, r) =>
+        if t.t == "[" then
+            let hi = hl_vp_expr(r) in
+            if not hi.ok then hi
+            else match hi.rest
+                Cons(s, r2) =>
+                    if s.t == ":" then
+                        let lo = hl_vp_expr(r2) in
+                        if not lo.ok then lo
+                        else
+                            let cl = hl_vp_expect(lo.rest, "]") in
+                            if not cl.ok then {ok: false, e: VNum(1, false, 0), rest: cl.rest, err: cl.err}
+                            else {ok: true, e: VSlice(base, hi.e, lo.e), rest: cl.rest, err: ""}
+                    else if s.t == "]" then
+                        {ok: true, e: VSlice(base, hi.e, hi.e), rest: r2, err: ""}
+                    else {ok: false, e: VNum(1, false, 0), rest: hi.rest, err: "expected ':' or ']' in slice"}
+                Nil => {ok: false, e: VNum(1, false, 0), rest: Nil, err: "unterminated slice"}
+        else {ok: true, e: base, rest: ts, err: ""}
+    Nil => {ok: true, e: base, rest: Nil, err: ""}
+
+## Statements: SSeq(list), SAssign(nm, is_nb, e), SIf(c, th, el), SCase(sc, items)
+
+fn hl_vp_stmt_list(ts, acc) = match ts
+    Cons(t, r) =>
+        if t.t == "end" then {ok: true, s: SSeq(hl_rev(acc)), rest: r, err: ""}
+        else
+            let st = hl_vp_stmt(ts) in
+            if not st.ok then st
+            else hl_vp_stmt_list(st.rest, Cons(st.s, acc))
+    Nil => {ok: false, s: SSeq(Nil), rest: Nil, err: "unterminated begin..end"}
+
+fn hl_vp_case_items(ts, acc) = match ts
+    Cons(t, r) =>
+        if t.t == "endcase" then {ok: true, items: hl_rev(acc), rest: r, err: ""}
+        else
+            let lbl = hl_vp_expr(ts) in
+            if not lbl.ok then {ok: false, items: Nil, rest: lbl.rest, err: lbl.err}
+            else
+                let cl = hl_vp_expect(lbl.rest, ":") in
+                if not cl.ok then {ok: false, items: Nil, rest: cl.rest, err: cl.err}
+                else
+                    let st = hl_vp_stmt(cl.rest) in
+                    if not st.ok then {ok: false, items: Nil, rest: st.rest, err: st.err}
+                    else hl_vp_case_items(st.rest, Cons({lbl: lbl.e, body: st.s}, acc))
+    Nil => {ok: false, items: Nil, rest: Nil, err: "unterminated case..endcase"}
+
+fn hl_vp_stmt(ts) = match ts
+    Nil => {ok: false, s: SSeq(Nil), rest: Nil, err: "unexpected EOF in Verilog stmt"}
+    Cons(t, r) =>
+        if t.t == "begin" then hl_vp_stmt_list(r, Nil)
+        else if t.t == "if" then
+            let op = hl_vp_expect(r, "(") in
+            if not op.ok then {ok: false, s: SSeq(Nil), rest: op.rest, err: op.err}
+            else
+                let c = hl_vp_expr(op.rest) in
+                if not c.ok then {ok: false, s: SSeq(Nil), rest: c.rest, err: c.err}
+                else
+                    let cl = hl_vp_expect(c.rest, ")") in
+                    if not cl.ok then {ok: false, s: SSeq(Nil), rest: cl.rest, err: cl.err}
+                    else
+                        let th = hl_vp_stmt(cl.rest) in
+                        if not th.ok then th
+                        else match th.rest
+                            Cons(et, er) =>
+                                if et.t == "else" then
+                                    let el = hl_vp_stmt(er) in
+                                    if not el.ok then el
+                                    else {ok: true, s: SIf(c.e, th.s, el.s), rest: el.rest, err: ""}
+                                else {ok: true, s: SIf(c.e, th.s, SSeq(Nil)), rest: th.rest, err: ""}
+                            Nil => {ok: true, s: SIf(c.e, th.s, SSeq(Nil)), rest: Nil, err: ""}
+        else if t.t == "case" then
+            let op = hl_vp_expect(r, "(") in
+            if not op.ok then {ok: false, s: SSeq(Nil), rest: op.rest, err: op.err}
+            else
+                let sc = hl_vp_expr(op.rest) in
+                if not sc.ok then {ok: false, s: SSeq(Nil), rest: sc.rest, err: sc.err}
+                else
+                    let cl = hl_vp_expect(sc.rest, ")") in
+                    if not cl.ok then {ok: false, s: SSeq(Nil), rest: cl.rest, err: cl.err}
+                    else
+                        let items = hl_vp_case_items(cl.rest, Nil) in
+                        if not items.ok then {ok: false, s: SSeq(Nil), rest: items.rest, err: items.err}
+                        else {ok: true, s: SCase(sc.e, items.items), rest: items.rest, err: ""}
+        else if t.k == "id" then
+            match r
+                Cons(op, r2) =>
+                    if op.t == "=" or op.t == "<=" then
+                        let rhs = hl_vp_expr(r2) in
+                        if not rhs.ok then {ok: false, s: SSeq(Nil), rest: rhs.rest, err: rhs.err}
+                        else
+                            let sc = hl_vp_expect(rhs.rest, ";") in
+                            if not sc.ok then {ok: false, s: SSeq(Nil), rest: sc.rest, err: sc.err}
+                            else {ok: true, s: SAssign(t.t, op.t == "<=", rhs.e), rest: sc.rest, err: ""}
+                    else {ok: false, s: SSeq(Nil), rest: ts, err: "expected '=' or '<=' after '" + t.t + "'"}
+                Nil => {ok: false, s: SSeq(Nil), rest: Nil, err: "unexpected EOF after '" + t.t + "'"}
+        else {ok: false, s: SSeq(Nil), rest: ts, err: "unexpected token '" + t.t + "' in Verilog stmt"}
+
+fn hl_vp_items(ts, regs, params, comb_s, seq_s) = match ts
+    Cons(t, r) =>
+        if t.t == "endmodule" then
+            {ok: true, regs: regs, params: params, comb_s: hl_rev(comb_s), seq_s: hl_rev(seq_s), err: ""}
+        else if t.t == "localparam" then
+            match r
+                Cons(nm, Cons(eq, r2)) =>
+                    if eq.t == "=" then
+                        let ev = hl_vp_expr(r2) in
+                        if not ev.ok then {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: ev.err}
+                        else
+                            let sc = hl_vp_expect(ev.rest, ";") in
+                            if not sc.ok then {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: sc.err}
+                            else hl_vp_items(sc.rest, regs, hl_kv_set(params, nm.t, ev.e), comb_s, seq_s)
+                    else {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: "expected '=' in localparam"}
+                _ => {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: "bad localparam"}
+        else if t.t == "reg" or t.t == "wire" then
+            let rg = hl_vp_range(r) in
+            match rg.rest
+                Cons(nm, r2) =>
+                    let sc = hl_vp_expect(r2, ";") in
+                    if not sc.ok then {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: sc.err}
+                    else hl_vp_items(sc.rest, hl_kv_set(regs, nm.t, rg.w), params, comb_s, seq_s)
+                Nil => {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: "expected reg name"}
+        else if t.t == "always" then
+            match r
+                Cons(at, Cons(lp, r2)) =>
+                    if at.t == "@" and lp.t == "(" then
+                        match r2
+                            Cons(k, r3) =>
+                                if k.t == "*" then
+                                    let cl = hl_vp_expect(r3, ")") in
+                                    if not cl.ok then {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: cl.err}
+                                    else
+                                        let st = hl_vp_stmt(cl.rest) in
+                                        if not st.ok then {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: st.err}
+                                        else hl_vp_items(st.rest, regs, params, Cons(st.s, comb_s), seq_s)
+                                else if k.t == "posedge" then
+                                    match r3
+                                        Cons(clk_nm, r4) =>
+                                            let cl = hl_vp_expect(r4, ")") in
+                                            if not cl.ok then {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: cl.err}
+                                            else
+                                                let st = hl_vp_stmt(cl.rest) in
+                                                if not st.ok then {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: st.err}
+                                                else hl_vp_items(st.rest, regs, params, comb_s, Cons(st.s, seq_s))
+                                        Nil => {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: "expected clock name"}
+                                else {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: "unsupported always sensitivity"}
+                            Nil => {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: "unterminated always @(...)"}
+                    else {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: "expected '@(' after always"}
+                _ => {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: "expected '@(' after always"}
+        else {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: "unexpected token '" + t.t + "' in module"}
+    Nil => {ok: false, regs: Nil, params: Nil, comb_s: Nil, seq_s: Nil, err: "missing endmodule"}
+
+fn hl_vparse_module(text) =
+    let ts = hl_vlex(text) in
+    let r0 = hl_vp_expect(ts, "module") in
+    if not r0.ok then {ok: false, err: r0.err, name: "", inputs: Nil, outputs: Nil, widths: Nil, comb_s: Nil, seq_s: Nil, params: Nil}
+    else match r0.rest
+        Cons(mn, r1) =>
+            let r2 = hl_vp_expect(r1, "(") in
+            if not r2.ok then {ok: false, err: r2.err, name: "", inputs: Nil, outputs: Nil, widths: Nil, comb_s: Nil, seq_s: Nil, params: Nil}
+            else
+                let pr = hl_vp_ports(r2.rest, Nil, Nil) in
+                if not pr.ok then {ok: false, err: pr.err, name: "", inputs: Nil, outputs: Nil, widths: Nil, comb_s: Nil, seq_s: Nil, params: Nil}
+                else
+                    let sc = hl_vp_expect(pr.rest, ";") in
+                    if not sc.ok then {ok: false, err: sc.err, name: "", inputs: Nil, outputs: Nil, widths: Nil, comb_s: Nil, seq_s: Nil, params: Nil}
+                    else
+                        let w0 = hl_ports_widths(pr.inputs, hl_ports_widths(pr.outputs, Nil)) in
+                        let it = hl_vp_items(sc.rest, w0, Nil, Nil, Nil) in
+                        if not it.ok then {ok: false, err: it.err, name: "", inputs: Nil, outputs: Nil, widths: Nil, comb_s: Nil, seq_s: Nil, params: Nil}
+                        else {ok: true, err: "", name: mn.t, inputs: pr.inputs, outputs: pr.outputs, widths: it.regs, comb_s: it.comb_s, seq_s: it.seq_s, params: it.params}
+        Nil => {ok: false, err: "expected module name", name: "", inputs: Nil, outputs: Nil, widths: Nil, comb_s: Nil, seq_s: Nil, params: Nil}
+
+fn hl_ports_widths(ps, acc) = match ps
+    Nil => acc
+    Cons(p, r) => hl_ports_widths(r, hl_kv_set(acc, p.name, p.w))
+
+## --- Verilog evaluator (sized bit-vectors + signedness) ---------------------
+
+fn hl_veval_cat(es, env, widths, acc_w, acc_v) = match es
+    Nil => {w: acc_w, s: false, v: hl_u_bits(acc_v, acc_w)}
+    Cons(e, r) =>
+        let ev = hl_veval(e, env, widths) in
+        let uv = hl_u_bits(ev.v, ev.w) in
+        let shifted = if ev.w >= 64 then 0 else bit_shl(acc_v, ev.w) in
+        hl_veval_cat(r, env, widths, acc_w + ev.w, bit_or(shifted, uv))
+
+fn hl_veval(e, env, widths) = match e
+    VNum(w, s, v) => {w: w, s: s, v: hl_u_bits(v, w)}
+    VVar(nm) =>
+        let w = match hl_kv_find(widths, nm)
+            Some(x) => x
+            None => 64 in
+        let v = match hl_kv_find(env, nm)
+            Some(x) => x
+            None => 0 in
+        {w: w, s: false, v: hl_u_bits(v, w)}
+    VSigned(inner) =>
+        let iv = hl_veval(inner, env, widths) in
+        {w: iv.w, s: true, v: hl_u_bits(iv.v, iv.w)}
+    VUn(op, a) =>
+        let av = hl_veval(a, env, widths) in
+        if op == "~" then {w: av.w, s: av.s, v: hl_u_bits(0 - 1 - av.v, av.w)}
+        else if op == "!" then {w: 1, s: false, v: if hl_u_bits(av.v, av.w) == 0 then 1 else 0}
+        else if op == "-" then {w: av.w, s: av.s, v: hl_u_bits(0 -% av.v, av.w)}
+        else av
+    VSlice(base, hi_e, lo_e) =>
+        let bv = hl_veval(base, env, widths) in
+        let hi = hl_veval(hi_e, env, widths).v in
+        let lo = hl_veval(lo_e, env, widths).v in
+        let nw = hi - lo + 1 in
+        let sh = if lo > 0 then bit_shr(hl_u_bits(bv.v, bv.w), lo) else hl_u_bits(bv.v, bv.w) in
+        {w: nw, s: false, v: hl_u_bits(sh, nw)}
+    VCat(es) => hl_veval_cat(es, env, widths, 0, 0)
+    VCond(c, t, f) =>
+        let cv = hl_veval(c, env, widths) in
+        if hl_u_bits(cv.v, cv.w) != 0 then hl_veval(t, env, widths)
+        else hl_veval(f, env, widths)
+    VBin(op, l, r) =>
+        let lv = hl_veval(l, env, widths) in
+        let rv = hl_veval(r, env, widths) in
+        let mw = if lv.w > rv.w then lv.w else rv.w in
+        let both_s = lv.s and rv.s in
+        let lu = hl_u_bits(lv.v, lv.w) in
+        let ru = hl_u_bits(rv.v, rv.w) in
+        let ls = hl_trunc(lv.v, lv.w, true) in
+        let rs = hl_trunc(rv.v, rv.w, true) in
+        if op == "+" then {w: mw, s: both_s, v: hl_u_bits(lu +% ru, mw)}
+        else if op == "-" then {w: mw, s: both_s, v: hl_u_bits(lu -% ru, mw)}
+        else if op == "*" then
+            let p = if both_s then ls *% rs else lu *% ru in
+            {w: mw, s: both_s, v: hl_u_bits(p, mw)}
+        else if op == "/" then
+            let q = if both_s then
+                (if rs == 0 then 0 else if ls == hl_min_signed(mw) and rs == 0 - 1 then ls else ls / rs)
+            else (if ru == 0 then 0 else hl_udiv64(lu, ru)) in
+            {w: mw, s: both_s, v: hl_u_bits(q, mw)}
+        else if op == "%" then
+            let rem = if both_s then
+                (if rs == 0 then 0 else if ls == hl_min_signed(mw) and rs == 0 - 1 then 0 else ls % rs)
+            else (if ru == 0 then 0 else hl_umod64(lu, ru)) in
+            {w: mw, s: both_s, v: hl_u_bits(rem, mw)}
+        else if op == "&" then {w: mw, s: false, v: hl_u_bits(bit_and(lu, ru), mw)}
+        else if op == "|" then {w: mw, s: false, v: hl_u_bits(bit_or(lu, ru), mw)}
+        else if op == "^" then {w: mw, s: false, v: hl_u_bits(bit_xor(lu, ru), mw)}
+        else if op == "<<" or op == "<<<" then
+            {w: lv.w, s: false, v: if ru < 0 or ru >= lv.w then 0 else hl_u_bits(bit_shl(lu, ru), lv.w)}
+        else if op == ">>" then
+            {w: lv.w, s: false, v: if ru < 0 or ru >= lv.w then 0 else hl_u_bits(hl_lshr(lu, ru, lv.w), lv.w)}
+        else if op == ">>>" then
+            let sv = if lv.s then ls else lu in
+            {w: lv.w, s: lv.s, v: if ru < 0 or ru >= lv.w then 0 else hl_u_bits(bit_shr(sv, ru), lv.w)}
+        else if op == "==" then {w: 1, s: false, v: if (if both_s then ls == rs else lu == ru) then 1 else 0}
+        else if op == "!=" then {w: 1, s: false, v: if (if both_s then ls != rs else lu != ru) then 1 else 0}
+        else if op == "<" then {w: 1, s: false, v: if (if both_s then ls < rs else hl_ult(lu, ru)) then 1 else 0}
+        else if op == ">" then {w: 1, s: false, v: if (if both_s then ls > rs else hl_ult(ru, lu)) then 1 else 0}
+        else if op == "<=" then {w: 1, s: false, v: if (if both_s then ls <= rs else not hl_ult(ru, lu)) then 1 else 0}
+        else if op == ">=" then {w: 1, s: false, v: if (if both_s then ls >= rs else not hl_ult(lu, ru)) then 1 else 0}
+        else if op == "&&" then {w: 1, s: false, v: if lu != 0 and ru != 0 then 1 else 0}
+        else if op == "||" then {w: 1, s: false, v: if lu != 0 or ru != 0 then 1 else 0}
+        else {w: 1, s: false, v: 0}
+
+## Unsigned 64-bit helpers (for u64 semantics without signed overflow)
+fn hl_ult(a, b) =
+    if (a < 0) == (b < 0) then a < b
+    else a >= 0
+
+fn hl_lshr(v, sh, w) =
+    if sh == 0 then hl_u_bits(v, w)
+    else
+        let r = bit_shr(hl_u_bits(v, w), 1) in
+        let clr = bit_and(r, 9223372036854775807) in
+        if sh == 1 then hl_u_bits(clr, w)
+        else hl_u_bits(bit_shr(clr, sh - 1), w)
+
+fn hl_udiv64(a, b) =
+    if b == 0 then 0
+    else if a >= 0 and b >= 0 then a / b
+    else hl_udiv64_lp(a, b, 63, 0, 0)
+
+fn hl_udiv64_lp(a, b, bit, rem, quot) =
+    if bit < 0 then quot
+    else
+        let ab = bit_and(hl_lshr(a, bit, 64), 1) in
+        let rem1 = bit_or(bit_shl(rem, 1), ab) in
+        if not hl_ult(rem1, b) then
+            hl_udiv64_lp(a, b, bit - 1, rem1 -% b, bit_or(quot, bit_shl(1, bit)))
+        else
+            hl_udiv64_lp(a, b, bit - 1, rem1, quot)
+
+fn hl_umod64(a, b) =
+    if b == 0 then 0
+    else if a >= 0 and b >= 0 then a % b
+    else a -% (hl_udiv64(a, b) *% b)
+
+fn hl_vexec(stmt, env, nb, widths) = match stmt
+    SSeq(xs) => hl_vexec_seq(xs, env, nb, widths)
+    SAssign(nm, is_nb, rhs) =>
+        let tw = match hl_kv_find(widths, nm)
+            Some(x) => x
+            None => 64 in
+        let ev = match rhs
+            VBin(op, l, r) =>
+                if op == "*" then
+                    let lv = hl_veval(l, env, widths) in
+                    let rv = hl_veval(r, env, widths) in
+                    let both_s = lv.s and rv.s in
+                    let p = if both_s then
+                        hl_trunc(lv.v, lv.w, true) *% hl_trunc(rv.v, rv.w, true)
+                    else
+                        hl_u_bits(lv.v, lv.w) *% hl_u_bits(rv.v, rv.w) in
+                    {w: tw, s: both_s, v: hl_u_bits(p, tw)}
+                else hl_veval(rhs, env, widths)
+            _ => hl_veval(rhs, env, widths) in
+        let val = hl_u_bits(ev.v, tw) in
+        if is_nb then {env: env, nb: hl_kv_set(nb, nm, val)}
+        else {env: hl_kv_set(env, nm, val), nb: nb}
+    SIf(c, th, el) =>
+        let cv = hl_veval(c, env, widths) in
+        if hl_u_bits(cv.v, cv.w) != 0 then hl_vexec(th, env, nb, widths)
+        else hl_vexec(el, env, nb, widths)
+    SCase(sc, items) =>
+        let sv = hl_veval(sc, env, widths) in
+        hl_vexec_case(hl_u_bits(sv.v, sv.w), items, env, nb, widths)
+
+fn hl_vexec_seq(xs, env, nb, widths) = match xs
+    Nil => {env: env, nb: nb}
+    Cons(s, r) =>
+        let st = hl_vexec(s, env, nb, widths) in
+        hl_vexec_seq(r, st.env, st.nb, widths)
+
+fn hl_vexec_case(sv, items, env, nb, widths) = match items
+    Nil => {env: env, nb: nb}
+    Cons(it, r) =>
+        let lv = hl_veval(it.lbl, env, widths) in
+        if hl_u_bits(lv.v, lv.w) == sv then hl_vexec(it.body, env, nb, widths)
+        else hl_vexec_case(sv, r, env, nb, widths)
+
+fn hl_apply_nb(nb, env) = match nb
+    Nil => env
+    Cons(p, r) => hl_apply_nb(r, hl_kv_set(env, p.k, p.v))
+
+fn hl_init_params(ps, env, widths) = match ps
+    Nil => env
+    Cons(p, r) =>
+        let ev = hl_veval(p.v, env, widths) in
+        hl_init_params(r, hl_kv_set(env, p.k, hl_u_bits(ev.v, ev.w)), widths)
+
+fn hl_apply_inputs(inputs, env, widths) = match inputs
+    Nil => env
+    Cons(p, r) =>
+        let w = match hl_kv_find(widths, p.k)
+            Some(x) => x
+            None => 64 in
+        hl_apply_inputs(r, hl_kv_set(env, p.k, hl_u_bits(p.v, w)), widths)
+
+fn hl_exec_list(xs, env, nb, widths) = match xs
+    Nil => {env: env, nb: nb}
+    Cons(s, r) =>
+        let st = hl_vexec(s, env, nb, widths) in
+        hl_exec_list(r, st.env, st.nb, widths)
+
+fn hl_sim_seq_loop(mod, env, cyc, max_cyc) =
+    if cyc >= max_cyc then {ok: false, value: 0, trap: 0, cycles: cyc, error: "simulation exceeded max_cycles (" + str(max_cyc) + ")"}
+    else
+        let c1 = hl_exec_list(mod.comb_s, env, Nil, mod.widths) in
+        let s1 = hl_exec_list(mod.seq_s, c1.env, Nil, mod.widths) in
+        let e2 = hl_apply_nb(s1.nb, c1.env) in
+        let e3 = hl_kv_set(e2, "start", 0) in
+        let done_v = match hl_kv_find(e3, "done")
+            Some(x) => x
+            None => 0 in
+        if done_v != 0 then
+            let trap_v = match hl_kv_find(e3, "trap")
+                Some(x) => x
+                None => 0 in
+            let res_v = match hl_kv_find(e3, "result")
+                Some(x) => x
+                None => 0 in
+            {ok: true, value: res_v, trap: trap_v, cycles: cyc + 1, error: ""}
+        else
+            hl_sim_seq_loop(mod, e3, cyc + 1, max_cyc)
+
+fn hl_sim_verilog(verilog_text, inputs, max_cycles) =
+    let m = hl_vparse_module(verilog_text) in
+    if not m.ok then {ok: false, value: 0, trap: 0, cycles: 0, error: "verilog parse error: " + m.err}
+    else
+        let is_signed = hl_has_sub(verilog_text, "sign=signed") in
+        let res_w = match hl_kv_find(m.widths, "result")
+            Some(x) => x
+            None => 64 in
+        let env0 = hl_init_params(m.params, Nil, m.widths) in
+        let env1 = hl_apply_inputs(inputs, env0, m.widths) in
+        if hl_len(m.seq_s) == 0 then
+            let c1 = hl_exec_list(m.comb_s, env1, Nil, m.widths) in
+            let trap_v = match hl_kv_find(c1.env, "trap")
+                Some(x) => x
+                None => 0 in
+            let res_v = match hl_kv_find(c1.env, "result")
+                Some(x) => x
+                None => 0 in
+            let out_v = if trap_v != 0 then 0 else hl_trunc(res_v, res_w, is_signed) in
+            {ok: true, value: out_v, trap: trap_v, cycles: 0, error: ""}
+        else
+            let r_env = hl_kv_set(hl_kv_set(env1, "rst", 1), "start", 0) in
+            let rs = hl_exec_list(m.seq_s, r_env, Nil, m.widths) in
+            let e_after_rst = hl_apply_nb(rs.nb, r_env) in
+            let e_start = hl_kv_set(hl_kv_set(e_after_rst, "rst", 0), "start", 1) in
+            let res = hl_sim_seq_loop(m, e_start, 0, max_cycles) in
+            if not res.ok then res
+            else
+                let out_v = if res.trap != 0 then 0 else hl_trunc(res.value, res_w, is_signed) in
+                {res with value: out_v}
+
+## --- Self-tests (1,000 inputs per case vs native Lume + negatives) ----------
+
+fn hl_lcg(seed) = bit_and((seed *% 6364136223846793005) +% 1442695040888963407, 9223372036854775807)
+
+fn hl_native_u8_add(a, b) =
+    if a + b > 255 then {v: 0, trap: 1} else {v: a + b, trap: 0}
+
+fn hl_native_i16_expr(a, b) =
+    let p = a * b in
+    if p < 0 - 32768 or p > 32767 then {v: 0, trap: 1}
+    else
+        let c = p - a in
+        if c < 0 - 32768 or c > 32767 then {v: 0, trap: 1}
+        else {v: c, trap: 0}
+
+fn hl_native_i32_divmod(a, b) =
+    if b == 0 or (a == 0 - 2147483648 and b == 0 - 1) then {v: 0, trap: 1}
+    else
+        let q = a / b in
+        let r = a % b in
+        {v: q + r, trap: 0}
+
+fn hl_native_i64_checked(a, b) =
+    if __lume_try_begin() == 0 then
+        let v = (a + b) * (if b < 0 then 0 - 1 else 1) in
+        let _e = __lume_try_end() in
+        {v: v, trap: 0}
+    else {v: 0, trap: 1}
+
+fn hl_native_gcd(a, b) =
+    if b == 0 then a else hl_native_gcd(b, a % b)
+
+fn hl_native_sum_acc(n, acc) =
+    if n <= 0 then {v: acc, trap: 0}
+    else if __lume_try_begin() == 0 then
+        let a2 = acc + n in
+        let _e = __lume_try_end() in
+        hl_native_sum_acc(n - 1, a2)
+    else {v: 0, trap: 1}
+
+fn hl_diff_comb_u8(vlog, i, seed) =
+    if i >= 1000 then true
+    else
+        let s1 = hl_lcg(seed) in
+        let s2 = hl_lcg(s1) in
+        let a = if i == 0 then 200 else if i == 1 then 0 else s1 % 256 in
+        let b = if i == 0 then 100 else if i == 1 then 255 else s2 % 256 in
+        let nat = hl_native_u8_add(a, b) in
+        let sim = hl_sim_verilog(vlog, [{k: "a", v: a}, {k: "b", v: b}], 10) in
+        sim.ok and sim.trap == nat.trap and (nat.trap == 1 or sim.value == nat.v) and hl_diff_comb_u8(vlog, i + 1, s2)
+
+fn hl_diff_comb_i16(vlog, i, seed) =
+    if i >= 1000 then true
+    else
+        let s1 = hl_lcg(seed) in
+        let s2 = hl_lcg(s1) in
+        let a = if i == 0 then 300 else if i == 1 then 0 - 200 else (s1 % 600) - 300 in
+        let b = if i == 0 then 200 else if i == 1 then 300 else (s2 % 400) - 200 in
+        let nat = hl_native_i16_expr(a, b) in
+        let sim = hl_sim_verilog(vlog, [{k: "a", v: a}, {k: "b", v: b}], 10) in
+        sim.ok and sim.trap == nat.trap and (nat.trap == 1 or sim.value == nat.v) and hl_diff_comb_i16(vlog, i + 1, s2)
+
+fn hl_diff_comb_i32(vlog, i, seed) =
+    if i >= 1000 then true
+    else
+        let s1 = hl_lcg(seed) in
+        let s2 = hl_lcg(s1) in
+        let a = if i == 0 then 0 - 2147483648 else (s1 % 200001) - 100000 in
+        let b = if i == 0 then 0 - 1 else if i == 1 then 0 else (s2 % 201) - 100 in
+        let nat = hl_native_i32_divmod(a, b) in
+        let sim = hl_sim_verilog(vlog, [{k: "a", v: a}, {k: "b", v: b}], 10) in
+        sim.ok and sim.trap == nat.trap and (nat.trap == 1 or sim.value == nat.v) and hl_diff_comb_i32(vlog, i + 1, s2)
+
+fn hl_diff_comb_i64(vlog, i, seed) =
+    if i >= 1000 then true
+    else
+        let s1 = hl_lcg(seed) in
+        let s2 = hl_lcg(s1) in
+        let a = if i == 0 then 9223372036854775807 else if i == 1 then 0 - 9223372036854775807 - 1 else (s1 % 2000001) - 1000000 in
+        let b = if i == 0 then 1 else if i == 1 then 0 - 1 else (s2 % 2000001) - 1000000 in
+        let nat = hl_native_i64_checked(a, b) in
+        let sim = hl_sim_verilog(vlog, [{k: "a", v: a}, {k: "b", v: b}], 10) in
+        sim.ok and sim.trap == nat.trap and (nat.trap == 1 or sim.value == nat.v) and hl_diff_comb_i64(vlog, i + 1, s2)
+
+fn hl_diff_seq_gcd(vlog, i, seed) =
+    if i >= 1000 then true
+    else
+        let s1 = hl_lcg(seed) in
+        let s2 = hl_lcg(s1) in
+        let a = (s1 % 50000) + 1 in
+        let b = if i == 0 then 0 else (s2 % 50000) in
+        let nat = hl_native_gcd(a, b) in
+        let sim = hl_sim_verilog(vlog, [{k: "a", v: a}, {k: "b", v: b}], 200) in
+        sim.ok and sim.trap == 0 and sim.value == nat and hl_diff_seq_gcd(vlog, i + 1, s2)
+
+fn hl_diff_seq_sum_acc(vlog, i, seed) =
+    if i >= 1000 then true
+    else
+        let s1 = hl_lcg(seed) in
+        let s2 = hl_lcg(s1) in
+        let n = if i == 0 then 5 else (s1 % 40) in
+        let acc = if i == 0 then 9223372036854775800 else (s2 % 1000) in
+        let nat = hl_native_sum_acc(n, acc) in
+        let sim = hl_sim_verilog(vlog, [{k: "n", v: n}, {k: "acc", v: acc}], 100) in
+        sim.ok and sim.trap == nat.trap and (nat.trap == 1 or sim.value == nat.v) and hl_diff_seq_sum_acc(vlog, i + 1, s2)
+
+fn test_hl_comb_u8_i16_i32_i64_1000() =
+    let r8 = hl_to_verilog("fn add_u8(a: u8, b: u8) -> u8 = a + b\n", "add_u8") in
+    let r16 = hl_to_verilog("fn expr_i16(a: i16, b: i16) -> i16 = (a * b) - a\n", "expr_i16") in
+    let r32 = hl_to_verilog("fn dm_i32(a: i32, b: i32) -> i32 = (a / b) + (a % b)\n", "dm_i32") in
+    let r64 = hl_to_verilog("fn chk_i64(a: i64, b: i64) -> i64 = (a + b) * (if b < 0 then 0 - 1 else 1)\n", "chk_i64") in
+    r8.ok and r8.mode == "comb" and r8.width == 8 and not r8.signed and
+    r16.ok and r16.mode == "comb" and r16.width == 16 and r16.signed and
+    r32.ok and r32.mode == "comb" and r32.width == 32 and r32.signed and
+    r64.ok and r64.mode == "comb" and r64.width == 64 and r64.signed and
+    hl_diff_comb_u8(r8.verilog, 0, 11) and
+    hl_diff_comb_i16(r16.verilog, 0, 23) and
+    hl_diff_comb_i32(r32.verilog, 0, 37) and
+    hl_diff_comb_i64(r64.verilog, 0, 53)
+
+fn test_hl_seq_gcd_and_sum_acc_1000() =
+    let rg = hl_to_verilog("fn gcd(a: i64, b: i64) -> i64 = if b == 0 then a else gcd(b, a % b)\n", "gcd") in
+    let rs = hl_to_verilog("fn sum_acc(n: i64, acc: i64) -> i64 = if n <= 0 then acc else sum_acc(n - 1, acc + n)\n", "sum_acc") in
+    rg.ok and rg.mode == "seq" and hl_has_sub(rg.verilog, "always @(posedge clk)") and
+    rs.ok and rs.mode == "seq" and
+    hl_diff_seq_gcd(rg.verilog, 0, 101) and
+    hl_diff_seq_sum_acc(rs.verilog, 0, 211)
+
+fn test_hl_bitwise_match_helper_and_anti_theater() =
+    let src = "fn helper(x: i32) -> i32 = bit_xor(x, 15)\nfn dispatch(op: i32, a: i32) -> i32 = match op\n    0 => helper(a)\n    1 => bit_and(a, 255)\n    _ => bit_or(a, 16)\n" in
+    let r = hl_to_verilog(src, "dispatch") in
+    let s0 = if r.ok then hl_sim_verilog(r.verilog, [{k: "op", v: 0}, {k: "a", v: 10}], 10) else {ok: false, value: 0, trap: 1, cycles: 0, error: ""} in
+    let s1 = if r.ok then hl_sim_verilog(r.verilog, [{k: "op", v: 1}, {k: "a", v: 260}], 10) else {ok: false, value: 0, trap: 1, cycles: 0, error: ""} in
+    let s2 = if r.ok then hl_sim_verilog(r.verilog, [{k: "op", v: 2}, {k: "a", v: 3}], 10) else {ok: false, value: 0, trap: 1, cycles: 0, error: ""} in
+    let mut_v = hl_replace_all(r.verilog, "^", "|") in
+    let sm = if r.ok then hl_sim_verilog(mut_v, [{k: "op", v: 0}, {k: "a", v: 10}], 10) else {ok: false, value: 0, trap: 1, cycles: 0, error: ""} in
+    r.ok and s0.ok and s0.value == 5 and s1.ok and s1.value == 4 and s2.ok and s2.value == 19 and
+    sm.ok and sm.value == 15 and sm.value != s0.value
+
+fn test_hl_rejects_unsupported_forms() =
+    let nontail = hl_to_verilog("fn fact(n: i64) -> i64 = if n <= 1 then 1 else n * fact(n - 1)\n", "fact") in
+    let bad_str = hl_to_verilog("fn greet(s: str) -> str = s\n", "greet") in
+    let bad_f64 = hl_to_verilog("fn half(x: f64) -> f64 = x / 2.0\n", "half") in
+    let missing = hl_to_verilog("fn ok_fn(x: i32) -> i32 = x\n", "nope") in
+    not nontail.ok and hl_has_sub(nontail.error, "non-tail") and
+    not bad_str.ok and hl_has_sub(bad_str.error, "unsupported type") and
+    not bad_f64.ok and hl_has_sub(bad_f64.error, "unsupported type") and
+    not missing.ok and hl_has_sub(missing.error, "not found")
