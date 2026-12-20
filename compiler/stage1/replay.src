@@ -1,0 +1,610 @@
+## replay.src -- Time-travel reverse debugger over embed.src (item H2).
+## Prefix: rpl_. Implements a deterministic small-step CEK interpreter over
+## `nf_late(lumec_expand(src))`, reusing `embed.src`'s `LsiVal`, binary ops,
+## pattern matcher, and sandboxed builtins.
+##
+## Features:
+##   - Full state checkpoints every `ckpt_every` steps (default 16) + step 0.
+##   - Nondeterminism recording & deterministic replay for clock/rand/input.
+##   - Breakpoints (`rpl_break`), forward/backward stepping (`rpl_step`, `rpl_back`),
+##     random-access seek (`rpl_goto`), run-until-stop (`rpl_run`),
+##     variable watch rewind (`rpl_back_to_change`), stack/location (`rpl_where`),
+##     and live variable inspection (`rpl_vars`).
+
+use lumec
+use std/embed
+
+## --- Source line map (extracted from `lumec_lex(src)`) -----------------------
+
+fn rpl_tok_line(t) =
+    t.line
+
+fn rpl_scan_linemap_go(ts, fn_l, let_l, pr_l, asg_l, prev_txt) = match ts
+    Nil => {fn_lines: fn_l, let_lines: let_l, print_lines: lsi_rev(pr_l), assign_lines: asg_l}
+    Cons(t, r) =>
+        let ln = t.line in
+        if t.text == "fn" then
+            match r
+                Cons(nm, r2) =>
+                    if nm.kind == "id" then
+                        rpl_scan_linemap_go(r2, lsi_kv_set(fn_l, nm.text, ln), let_l, pr_l, asg_l, nm.text)
+                    else rpl_scan_linemap_go(r, fn_l, let_l, pr_l, asg_l, t.text)
+                Nil => {fn_lines: fn_l, let_lines: let_l, print_lines: lsi_rev(pr_l), assign_lines: asg_l}
+        else if t.text == "let" then
+            match r
+                Cons(m, r2) =>
+                    if m.text == "mut" then
+                        match r2
+                            Cons(nm, r3) =>
+                                if nm.kind == "id" then
+                                    rpl_scan_linemap_go(r3, fn_l, lsi_kv_set(let_l, nm.text, ln), pr_l, asg_l, nm.text)
+                                else rpl_scan_linemap_go(r2, fn_l, let_l, pr_l, asg_l, m.text)
+                            Nil => {fn_lines: fn_l, let_lines: let_l, print_lines: lsi_rev(pr_l), assign_lines: asg_l}
+                    else if m.kind == "id" then
+                        rpl_scan_linemap_go(r2, fn_l, lsi_kv_set(let_l, m.text, ln), pr_l, asg_l, m.text)
+                    else rpl_scan_linemap_go(r, fn_l, let_l, pr_l, asg_l, t.text)
+                Nil => {fn_lines: fn_l, let_lines: let_l, print_lines: lsi_rev(pr_l), assign_lines: asg_l}
+        else if t.text == "print" then
+            rpl_scan_linemap_go(r, fn_l, let_l, Cons(ln, pr_l), asg_l, t.text)
+        else if t.text == "=" and prev_txt != "" then
+            rpl_scan_linemap_go(r, fn_l, let_l, pr_l, lsi_kv_set(asg_l, prev_txt, ln), t.text)
+        else
+            rpl_scan_linemap_go(r, fn_l, let_l, pr_l, asg_l, if t.kind == "id" then t.text else "")
+
+fn rpl_build_linemap(src) =
+    let tr = if __lume_try_begin() == 0 then
+        let ts = lumec_lex(src) in
+        let _e = __lume_try_end() in
+        {ok: true, ts: ts}
+    else
+        let _m = __lume_try_msg() in
+        {ok: false, ts: Nil} in
+    if not tr.ok then {fn_lines: Nil, let_lines: Nil, print_lines: Nil, assign_lines: Nil}
+    else rpl_scan_linemap_go(tr.ts, Nil, Nil, Nil, Nil, "")
+
+fn rpl_line_of(m, name, dflt) =
+    match lsi_kv_find(m, name)
+        Some(ln) => ln
+        None => dflt
+
+## --- Session construction ---------------------------------------------------
+
+fn rpl_default_clock(_xs) = os_monotonic_ns()
+fn rpl_default_rand(_xs) = 42
+fn rpl_default_input(_xs) = ""
+
+fn rpl_init_host_fns() =
+    let st0 = lsi_new() in
+    let st1 = lsi_fn(st0, "rpl_clock", rpl_default_clock) in
+    let st2 = lsi_fn(st1, "rpl_rand", rpl_default_rand) in
+    lsi_fn(st2, "rpl_input", rpl_default_input)
+
+fn rpl_is_ext_call(nm) =
+    nm == "rpl_clock" or nm == "rpl_rand" or nm == "rpl_input" or
+    nm == "os_monotonic_ns" or nm == "clock_now" or nm == "rand_int"
+
+fn rpl_load(file, text) =
+    let st0 = rpl_init_host_fns() in
+    let lmap = rpl_build_linemap(text) in
+    let prep = lsi_prep_source(st0, text) in
+    let tr = if __lume_try_begin() == 0 then
+        let p = nf_late(lumec_expand(prep.src)) in
+        let _e = __lume_try_end() in
+        {ok: true, prog: p, msg: ""}
+    else
+        {ok: false, prog: Nil, msg: __lume_try_msg()} in
+    if not tr.ok then
+        let em = lsi_adjust_err(file, tr.msg, prep.offset) in
+        let bad_ms = {
+            ctrl: RDone, stmts: Nil, env: Nil, kont: Nil, stack: Nil,
+            rt: {st0 with source_name: file, ok: false, error: em},
+            line: 1, step: 0, status: "failed", error: em, last_val: LsiUnit,
+            print_idx: 0, cell_names: Nil
+        } in
+        {
+            file: file, src: text, fns: Nil, init_ms: bad_ms, ms: bad_ms,
+            ckpts: Cons(bad_ms, Nil), ckpt_every: 16, breakpoints: Nil,
+            event_log: Nil, high_water: 0,
+            ext_clock: rpl_default_clock, ext_rand: rpl_default_rand, ext_input: rpl_default_input,
+            linemap: lmap, found_change: false, ok: false, error: em
+        }
+    else
+        let fns0 = lsi_collect_fns(tr.prog, Nil) in
+        let fns1 = lsi_sync_host_globals(st0, st0.globals, fns0) in
+        let rt0 = {st0 with fns: fns1, prints: Nil, steps: 0, bytes: 0, source_name: file, source_text: text, line_offset: prep.offset, ok: true, error: ""} in
+        let ms0 = {
+            ctrl: RIdle, stmts: tr.prog, env: Nil, kont: Nil, stack: Nil,
+            rt: rt0, line: 1, step: 0, status: "ready", error: "", last_val: LsiUnit,
+            print_idx: 0, cell_names: Nil
+        } in
+        {
+            file: file, src: text, fns: fns1, init_ms: ms0, ms: ms0,
+            ckpts: Cons(ms0, Nil), ckpt_every: 16, breakpoints: Nil,
+            event_log: Nil, high_water: 0,
+            ext_clock: rpl_default_clock, ext_rand: rpl_default_rand, ext_input: rpl_default_input,
+            linemap: lmap, found_change: false, ok: true, error: ""
+        }
+
+fn rpl_set_clock(s, f) = {s with ext_clock: f}
+fn rpl_set_rand(s, f) = {s with ext_rand: f}
+fn rpl_set_input(s, f) = {s with ext_input: f}
+
+fn rpl_has_int(xs, v) = match xs
+    Nil => false
+    Cons(h, t) => if h == v then true else rpl_has_int(t, v)
+
+fn rpl_break(s, line) =
+    if rpl_has_int(s.breakpoints, line) then s
+    else {s with breakpoints: Cons(line, s.breakpoints)}
+
+## --- Deterministic external event recording & replay ------------------------
+
+fn rpl_invoke_ext(s, nm, args, step_no) =
+    let key = str(step_no) in
+    match lsi_kv_find(s.event_log, key)
+        Some(v) => {val: v, event_log: s.event_log}
+        None =>
+            let raw =
+                if nm == "rpl_clock" or nm == "os_monotonic_ns" or nm == "clock_now" then
+                    (s.ext_clock)(lsi_unbox_list(args))
+                else if nm == "rpl_rand" or nm == "rand_int" then
+                    (s.ext_rand)(lsi_unbox_list(args))
+                else
+                    (s.ext_input)(lsi_unbox_list(args)) in
+            let bv = lsi_box(raw) in
+            {val: bv, event_log: lsi_kv_set(s.event_log, key, bv)}
+
+## --- Small-step CEK transition ----------------------------------------------
+
+fn rpl_bind_params(ps, args, env) = match ps
+    Nil => env
+    Cons(p, pr) => match args
+        Cons(a, ar) => rpl_bind_params(pr, ar, lsi_kv_set(env, p, a))
+        Nil => env
+
+fn rpl_fail_ms(ms, msg) =
+    let m = lsi_strip_limit(msg) in
+    {ms with ctrl: RErr(m), error: m}
+
+fn rpl_step_one(s, ms) =
+    if ms.status == "done" or ms.status == "failed" then
+        {s: s, ms: ms}
+    else
+        let step_no = ms.step in
+        let next_step = step_no + 1 in
+        let res = match ms.ctrl
+            RDone =>
+                {s: s, ms: {ms with status: "done"}}
+            RErr(msg) =>
+                match ms.kont
+                    Nil =>
+                        {s: s, ms: {ms with status: "failed", error: msg, step: next_step}}
+                    Cons(k, krest) => match k
+                        KTry(el, saved_env, saved_line) =>
+                            if lsi_is_limit_err(msg) then
+                                {s: s, ms: {ms with kont: krest, step: next_step}}
+                            else
+                                let rt2 = {ms.rt with last_try_msg: msg} in
+                                {s: s, ms: {ms with ctrl: REval(el), env: saved_env, line: saved_line, kont: krest, rt: rt2, step: next_step}}
+                        KRetFrame(saved_env, saved_line) =>
+                            let st2 = match ms.stack
+                                Cons(_, sr) => sr
+                                Nil => Nil in
+                            {s: s, ms: {ms with env: saved_env, line: saved_line, kont: krest, stack: st2, step: next_step}}
+                        _ =>
+                            {s: s, ms: {ms with kont: krest, step: next_step}}
+            RIdle =>
+                match ms.stmts
+                    Nil =>
+                        {s: s, ms: {ms with ctrl: RDone, status: "done", step: next_step}}
+                    Cons(st, srest) => match st
+                        Print(e) =>
+                            let pln = match lsi_nth(s.linemap.print_lines, ms.print_idx)
+                                Some(x) => x
+                                None => ms.line in
+                            {s: s, ms: {ms with ctrl: REval(e), stmts: srest, kont: Cons(KPrint(pln), ms.kont), line: pln, print_idx: ms.print_idx + 1, status: "paused", step: next_step}}
+                        ExprS(e) =>
+                            {s: s, ms: {ms with ctrl: REval(e), stmts: srest, kont: Cons(KExprS(ms.line), ms.kont), status: "paused", step: next_step}}
+                        _ =>
+                            {s: s, ms: {ms with stmts: srest, status: "paused", step: next_step}}
+            REval(e) =>
+                rpl_step_eval(s, ms, e, next_step)
+            RVal(v) =>
+                rpl_step_kont(s, ms, v, next_step) in
+        let ms_f = res.ms in
+        let s1 = res.s in
+        let hw = if ms_f.step > s1.high_water then ms_f.step else s1.high_water in
+        let ck2 =
+            if ms_f.step > 0 and ms_f.step % s1.ckpt_every == 0 and not rpl_has_ckpt(s1.ckpts, ms_f.step) then
+                Cons(ms_f, s1.ckpts)
+            else s1.ckpts in
+        {s: {s1 with ms: ms_f, ckpts: ck2, high_water: hw}, ms: ms_f}
+
+fn rpl_has_ckpt(ckpts, step_no) = match ckpts
+    Nil => false
+    Cons(c, r) => if c.step == step_no then true else rpl_has_ckpt(r, step_no)
+
+fn rpl_step_eval(s, ms, e, next_step) = match e
+    Num(n) => {s: s, ms: {ms with ctrl: RVal(LsiInt(n)), step: next_step}}
+    Str(x) => {s: s, ms: {ms with ctrl: RVal(LsiStr(x)), step: next_step}}
+    Var(nm) =>
+        if nm == "true" then {s: s, ms: {ms with ctrl: RVal(LsiBool(1)), step: next_step}}
+        else if nm == "false" then {s: s, ms: {ms with ctrl: RVal(LsiBool(0)), step: next_step}}
+        else match lsi_kv_find(ms.env, nm)
+            Some(v) => {s: s, ms: {ms with ctrl: RVal(v), step: next_step}}
+            None => match lsi_kv_find(ms.rt.globals, nm)
+                Some(v) => {s: s, ms: {ms with ctrl: RVal(v), step: next_step}}
+                None =>
+                    if lsi_is_ctor(nm) then {s: s, ms: {ms with ctrl: RVal(LsiCtor(nm, Nil)), step: next_step}}
+                    else match lsi_kv_find(ms.rt.fns, nm)
+                        Some(fdef) =>
+                            if lsi_len(fdef.params) == 0 then
+                                let fln = rpl_line_of(s.linemap.fn_lines, nm, ms.line) in
+                                let k2 = Cons(KRetFrame(ms.env, ms.line), ms.kont) in
+                                let st2 = Cons({fn_name: nm, line: ms.line}, ms.stack) in
+                                {s: s, ms: {ms with ctrl: REval(fdef.body), env: Nil, kont: k2, stack: st2, line: fln, step: next_step}}
+                            else {s: s, ms: rpl_fail_ms({ms with step: next_step}, "function '" + nm + "' requires arguments")}
+                        None => {s: s, ms: rpl_fail_ms({ms with step: next_step}, "undefined variable '" + nm + "'")}
+    LetIn(nm, v, b) =>
+        let ln = rpl_line_of(s.linemap.let_lines, nm, ms.line) in
+        {s: s, ms: {ms with ctrl: REval(v), kont: Cons(KLet(nm, b, ms.env, ln), ms.kont), line: ln, step: next_step}}
+    If(c, th, el) =>
+        if lsi_is_tyann_marker(el) then
+            {s: s, ms: {ms with ctrl: REval(th), step: next_step}}
+        else if lsi_is_try_begin_cond(c) then
+            {s: s, ms: {ms with ctrl: REval(th), kont: Cons(KTry(el, ms.env, ms.line), ms.kont), step: next_step}}
+        else
+            {s: s, ms: {ms with ctrl: REval(c), kont: Cons(KIf(th, el, ms.env, ms.line), ms.kont), step: next_step}}
+    Bin(op, l, r) =>
+        if op == "and" then
+            {s: s, ms: {ms with ctrl: REval(l), kont: Cons(KAndR(r, ms.env, ms.line), ms.kont), step: next_step}}
+        else if op == "or" then
+            {s: s, ms: {ms with ctrl: REval(l), kont: Cons(KOrR(r, ms.env, ms.line), ms.kont), step: next_step}}
+        else
+            {s: s, ms: {ms with ctrl: REval(l), kont: Cons(KBinL(op, r, ms.env, ms.line), ms.kont), step: next_step}}
+    Call(nm, args) =>
+        match args
+            Nil => rpl_do_call(s, ms, nm, Nil, next_step)
+            Cons(a0, arest) =>
+                {s: s, ms: {ms with ctrl: REval(a0), kont: Cons(KCallArgs(nm, Nil, arest, ms.env, ms.line), ms.kont), step: next_step}}
+    Rec(items) =>
+        match items
+            Nil => {s: s, ms: {ms with ctrl: RVal(LsiRec("", Nil)), step: next_step}}
+            Cons(it0, irest) =>
+                {s: s, ms: {ms with ctrl: REval(it0.val), kont: Cons(KRecItems("", Nil, items, ms.env, ms.line), ms.kont), step: next_step}}
+    RecT(tn, items) =>
+        match items
+            Nil => {s: s, ms: {ms with ctrl: RVal(LsiRec(tn, Nil)), step: next_step}}
+            Cons(it0, irest) =>
+                {s: s, ms: {ms with ctrl: REval(it0.val), kont: Cons(KRecItems(tn, Nil, items, ms.env, ms.line), ms.kont), step: next_step}}
+    Field(obj, fnm) =>
+        {s: s, ms: {ms with ctrl: REval(obj), kont: Cons(KField(fnm, ms.line), ms.kont), step: next_step}}
+    Match(sc, arms) =>
+        {s: s, ms: {ms with ctrl: REval(sc), kont: Cons(KMatch(arms, ms.env, ms.line), ms.kont), step: next_step}}
+    _ => {s: s, ms: rpl_fail_ms({ms with step: next_step}, "unsupported AST expression in replay")}
+
+fn rpl_step_kont(s, ms, v, next_step) = match ms.kont
+    Nil =>
+        {s: s, ms: {ms with ctrl: RIdle, last_val: v, step: next_step}}
+    Cons(k, krest) => match k
+        KPrint(ln) =>
+            let line_txt = lsi_val_str(v) + "\n" in
+            let rt2 = {ms.rt with prints: Cons(line_txt, ms.rt.prints)} in
+            {s: s, ms: {ms with ctrl: RIdle, kont: krest, rt: rt2, last_val: v, line: ln, step: next_step}}
+        KExprS(ln) =>
+            {s: s, ms: {ms with ctrl: RIdle, kont: krest, last_val: v, line: ln, step: next_step}}
+        KLet(nm, body, saved_env, ln) =>
+            let cnames2 = match v
+                LsiCell(cid) => lsi_kv_set(ms.cell_names, str(cid), nm)
+                _ => ms.cell_names in
+            {s: s, ms: {ms with ctrl: REval(body), env: lsi_kv_set(saved_env, nm, v), kont: krest, line: ln, cell_names: cnames2, step: next_step}}
+        KAndR(right_e, saved_env, ln) =>
+            if not lsi_val_truthy(v) then
+                {s: s, ms: {ms with ctrl: RVal(LsiBool(0)), env: saved_env, kont: krest, line: ln, step: next_step}}
+            else
+                {s: s, ms: {ms with ctrl: REval(right_e), env: saved_env, kont: krest, line: ln, step: next_step}}
+        KOrR(right_e, saved_env, ln) =>
+            if lsi_val_truthy(v) then
+                {s: s, ms: {ms with ctrl: RVal(LsiBool(1)), env: saved_env, kont: krest, line: ln, step: next_step}}
+            else
+                {s: s, ms: {ms with ctrl: REval(right_e), env: saved_env, kont: krest, line: ln, step: next_step}}
+        KIf(th, el, saved_env, ln) =>
+            if lsi_val_truthy(v) then
+                {s: s, ms: {ms with ctrl: REval(th), env: saved_env, kont: krest, line: ln, step: next_step}}
+            else
+                {s: s, ms: {ms with ctrl: REval(el), env: saved_env, kont: krest, line: ln, step: next_step}}
+        KTry(_, saved_env, ln) =>
+            {s: s, ms: {ms with ctrl: RVal(v), env: saved_env, kont: krest, line: ln, step: next_step}}
+        KBinL(op, right_e, saved_env, ln) =>
+            {s: s, ms: {ms with ctrl: REval(right_e), env: saved_env, kont: Cons(KBinR(op, v, ln), krest), line: ln, step: next_step}}
+        KBinR(op, left_v, ln) =>
+            if lsi_is_dec_val(left_v) and lsi_is_dec_val(v) then
+                let dec_fn =
+                    if op == "+" then "decimal_add"
+                    else if op == "-" then "decimal_sub"
+                    else if op == "*" then "decimal_mul"
+                    else if op == "/" then "decimal_div"
+                    else "decimal_compare" in
+                let ms_k = {ms with kont: krest, line: ln} in
+                rpl_do_call(s, ms_k, dec_fn, [left_v, v], next_step)
+            else
+                let br = lsi_eval_bin(op, left_v, v, ms.rt) in
+                if not br.ok then
+                    {s: s, ms: rpl_fail_ms({ms with kont: krest, rt: br.rt, line: ln, step: next_step}, br.err)}
+                else
+                    {s: s, ms: {ms with ctrl: RVal(br.val), kont: krest, rt: br.rt, line: ln, step: next_step}}
+        KCallArgs(nm, done_rev, rem_es, saved_env, ln) =>
+            let done2 = Cons(v, done_rev) in
+            match rem_es
+                Nil =>
+                    let ms_k = {ms with env: saved_env, kont: krest, line: ln} in
+                    rpl_do_call(s, ms_k, nm, lsi_rev(done2), next_step)
+                Cons(nx, nrest) =>
+                    {s: s, ms: {ms with ctrl: REval(nx), env: saved_env, kont: Cons(KCallArgs(nm, done2, nrest, saved_env, ln), krest), line: ln, step: next_step}}
+        KRecItems(tn, done_rev, rem_items, saved_env, ln) =>
+            match rem_items
+                Cons(it, irest) =>
+                    let done2 = Cons({k: it.key, v: v}, done_rev) in
+                    match irest
+                        Nil =>
+                            {s: s, ms: {ms with ctrl: RVal(LsiRec(tn, lsi_rev(done2))), env: saved_env, kont: krest, line: ln, step: next_step}}
+                        Cons(nx, _) =>
+                            {s: s, ms: {ms with ctrl: REval(nx.val), env: saved_env, kont: Cons(KRecItems(tn, done2, irest, saved_env, ln), krest), line: ln, step: next_step}}
+                Nil =>
+                    {s: s, ms: {ms with ctrl: RVal(LsiRec(tn, lsi_rev(done_rev))), env: saved_env, kont: krest, line: ln, step: next_step}}
+        KField(fnm, ln) =>
+            match v
+                LsiRec(_, items) =>
+                    match lsi_rec_find(items, fnm)
+                        Some(fv) => {s: s, ms: {ms with ctrl: RVal(fv), kont: krest, line: ln, step: next_step}}
+                        None => {s: s, ms: rpl_fail_ms({ms with kont: krest, line: ln, step: next_step}, "record has no field '" + fnm + "'")}
+                _ => {s: s, ms: rpl_fail_ms({ms with kont: krest, line: ln, step: next_step}, "cannot read field '" + fnm + "' of non-record")}
+        KMatch(arms, saved_env, ln) =>
+            rpl_pick_arm(s, {ms with kont: krest, line: ln}, arms, v, saved_env, next_step)
+        KRetFrame(saved_env, saved_line) =>
+            let st2 = match ms.stack
+                Cons(_, sr) => sr
+                Nil => Nil in
+            {s: s, ms: {ms with ctrl: RVal(v), env: saved_env, kont: krest, stack: st2, line: saved_line, step: next_step}}
+
+fn rpl_pick_arm(s, ms, arms, sc_val, env, next_step) = match arms
+    Nil => {s: s, ms: rpl_fail_ms({ms with step: next_step}, "non-exhaustive match at runtime")}
+    Cons(arm, rest) =>
+        let m = lsi_match_pat(arm.pat, sc_val, env) in
+        if m.ok then
+            {s: s, ms: {ms with ctrl: REval(arm.body), env: m.env, step: next_step}}
+        else rpl_pick_arm(s, ms, rest, sc_val, env, next_step)
+
+fn rpl_do_call(s, ms, nm, args, next_step) =
+    if rpl_is_ext_call(nm) then
+        let ev = rpl_invoke_ext(s, nm, args, ms.step) in
+        {s: {s with event_log: ev.event_log}, ms: {ms with ctrl: RVal(ev.val), step: next_step}}
+    else if nm == "__lume_p_tbody" and lsi_len(args) == 1 then
+        match args
+            Cons(fval, Nil) =>
+                let r = lsi_call_val(fval, [LsiInt(0)], ms.rt) in
+                if r.ok then
+                    {s: s, ms: {ms with ctrl: RVal(LsiCtor("LumeV", [r.val])), rt: r.rt, step: next_step}}
+                else if lsi_is_limit_err(r.err) then
+                    {s: s, ms: rpl_fail_ms({ms with rt: r.rt, step: next_step}, r.err)}
+                else
+                    {s: s, ms: {ms with ctrl: RVal(LsiCtor("LumeFail", [LsiStr(r.err)])), rt: r.rt, step: next_step}}
+            _ => {s: s, ms: rpl_fail_ms({ms with step: next_step}, "bad __lume_p_tbody")}
+    else if nm == "__lume_cell_set" and lsi_len(args) == 2 then
+        match args
+            Cons(LsiCell(cid), Cons(val, Nil)) =>
+                let br = lsi_eval_builtin(nm, args, ms.rt) in
+                let ln = match lsi_kv_find(ms.cell_names, str(cid))
+                    Some(vnm) => rpl_line_of(s.linemap.assign_lines, vnm, ms.line)
+                    None => ms.line in
+                if not br.ok then {s: s, ms: rpl_fail_ms({ms with rt: br.rt, line: ln, step: next_step}, br.err)}
+                else {s: s, ms: {ms with ctrl: RVal(br.val), rt: br.rt, line: ln, step: next_step}}
+            _ => {s: s, ms: rpl_fail_ms({ms with step: next_step}, "bad __lume_cell_set")}
+    else if lsi_is_ctor(nm) then
+        {s: s, ms: {ms with ctrl: RVal(LsiCtor(nm, args)), step: next_step}}
+    else
+        match lsi_kv_find(ms.rt.fns, nm)
+            Some(fdef) =>
+                let fln = rpl_line_of(s.linemap.fn_lines, nm, ms.line) in
+                let k2 = Cons(KRetFrame(ms.env, ms.line), ms.kont) in
+                let st2 = Cons({fn_name: nm, line: ms.line}, ms.stack) in
+                let env2 = rpl_bind_params(fdef.params, args, Nil) in
+                {s: s, ms: {ms with ctrl: REval(fdef.body), env: env2, kont: k2, stack: st2, line: fln, step: next_step}}
+            None =>
+                let br = lsi_eval_builtin(nm, args, ms.rt) in
+                if not br.ok then {s: s, ms: rpl_fail_ms({ms with rt: br.rt, step: next_step}, br.err)}
+                else {s: s, ms: {ms with ctrl: RVal(br.val), rt: br.rt, step: next_step}}
+
+## --- Navigation & inspection API --------------------------------------------
+
+fn rpl_step(s) =
+    let r = rpl_step_one(s, s.ms) in
+    r.s
+
+fn rpl_find_best_ckpt(ckpts, target, best) = match ckpts
+    Nil => best
+    Cons(c, rest) =>
+        if c.step <= target and c.step > best.step then
+            rpl_find_best_ckpt(rest, target, c)
+        else
+            rpl_find_best_ckpt(rest, target, best)
+
+fn rpl_advance_to(s, target) =
+    if s.ms.step >= target or s.ms.status == "done" or s.ms.status == "failed" then s
+    else rpl_advance_to(rpl_step(s), target)
+
+fn rpl_goto(s, n) =
+    let target = if n < 0 then 0 else n in
+    let base = rpl_find_best_ckpt(s.ckpts, target, s.init_ms) in
+    let s0 = {s with ms: base, found_change: false} in
+    rpl_advance_to(s0, target)
+
+fn rpl_back(s) =
+    rpl_goto(s, if s.ms.step > 0 then s.ms.step - 1 else 0)
+
+fn rpl_clear_breaks(s) = {s with breakpoints: Nil}
+
+fn rpl_run_lp(s, first, prev_line) =
+    if s.ms.status == "done" or s.ms.status == "failed" then s
+    else if not first and s.ms.line != prev_line and rpl_has_int(s.breakpoints, s.ms.line) then
+        {s with ms: {s.ms with status: "paused"}}
+    else
+        let cur_line = s.ms.line in
+        rpl_run_lp(rpl_step(s), false, cur_line)
+
+fn rpl_run(s) = rpl_run_lp(s, true, s.ms.line)
+
+fn rpl_deref_val(rt, v) = match v
+    LsiCell(cid) =>
+        match lsi_kv_find(rt.cells, str(cid))
+            Some(cv) => cv
+            None => v
+    _ => v
+
+fn rpl_vars_from_kv(rt, xs, acc) = match xs
+    Nil => lsi_rev(acc)
+    Cons(p, rest) =>
+        let dv = rpl_deref_val(rt, p.v) in
+        rpl_vars_from_kv(rt, rest, Cons({name: p.k, value: lsi_unbox(dv), repr: lsi_val_str(dv)}, acc))
+
+fn rpl_vars(s) =
+    rpl_vars_from_kv(s.ms.rt, s.ms.env, Nil)
+
+fn rpl_var_repr(s, name) =
+    rpl_find_var_repr(rpl_vars(s), name)
+
+fn rpl_find_var_repr(vs, name) = match vs
+    Nil => {found: false, repr: ""}
+    Cons(v, rest) =>
+        if v.name == name then {found: true, repr: v.repr}
+        else rpl_find_var_repr(rest, name)
+
+fn rpl_where(s) =
+    let top_fn = match s.ms.stack
+        Cons(fr, _) => fr.fn_name
+        Nil => "<top level>" in
+    {
+        file: s.file,
+        line: s.ms.line,
+        fn_name: top_fn,
+        stack: s.ms.stack,
+        step: s.ms.step,
+        status: s.ms.status,
+        error: s.ms.error
+    }
+
+fn rpl_output(s) = joinall(own lsi_rev(s.ms.rt.prints))
+
+fn rpl_btc_lp(s, name, cur_repr, step_no) =
+    if step_no < 0 then {s with found_change: false}
+    else
+        let sp = rpl_goto(s, step_no) in
+        let vr = rpl_var_repr(sp, name) in
+        if not vr.found or vr.repr != cur_repr then
+            let s_chg = rpl_goto(s, step_no + 1) in
+            {s_chg with found_change: true}
+        else
+            rpl_btc_lp(s, name, cur_repr, step_no - 1)
+
+## Rewind `s` to the most recent step where variable `name` changed to its current value.
+fn rpl_back_to_change(s, name) =
+    let cur = rpl_var_repr(s, name) in
+    if not cur.found then
+        rpl_btc_find_last_bound(s, name, s.ms.step - 1)
+    else
+        rpl_btc_lp(s, name, cur.repr, s.ms.step - 1)
+
+fn rpl_btc_find_last_bound(s, name, step_no) =
+    if step_no < 0 then {s with found_change: false}
+    else
+        let sp = rpl_goto(s, step_no) in
+        let vr = rpl_var_repr(sp, name) in
+        if vr.found then
+            rpl_btc_lp(sp, name, vr.repr, step_no - 1)
+        else
+            rpl_btc_find_last_bound(s, name, step_no - 1)
+
+## --- Unit tests (`lume test --own compiler/stage1/replay.src`) --------------
+
+fn rpl_vars_sig(vs) = match vs
+    Nil => ""
+    Cons(v, r) => v.name + "=" + v.repr + ";" + rpl_vars_sig(r)
+
+fn rpl_record_trace(s, acc) =
+    let snap = str(s.ms.step) + "@" + str(s.ms.line) + "|" + rpl_vars_sig(rpl_vars(s)) + "|" + rpl_output(s) in
+    let acc2 = Cons(snap, acc) in
+    if s.ms.status == "done" or s.ms.status == "failed" then {s: s, trace: lsi_rev(acc2)}
+    else rpl_record_trace(rpl_step(s), acc2)
+
+fn rpl_eq_str_list(a, b) = match a
+    Nil => match b
+        Nil => true
+        _ => false
+    Cons(x, xr) => match b
+        Cons(y, yr) => x == y and rpl_eq_str_list(xr, yr)
+        Nil => false
+
+fn test_rpl_full_forward_back_forward_parity() =
+    let src = "type Pt = {x: int, y: int}\n" +
+              "fn fact(n: int) -> int = if n <= 1 then 1 else n * fact(n - 1)\n" +
+              "fn sum_loop(n: int) -> int =\n" +
+              "    let mut i = 1\n" +
+              "    let mut acc = 0\n" +
+              "    while i <= n\n" +
+              "        acc = acc + i\n" +
+              "        i = i + 1\n" +
+              "    acc\n" +
+              "let p = Pt{x: 3, y: 4}\n" +
+              "let t = if __lume_try_begin() == 0 then let v = 10 / 0 in let _e = __lume_try_end() in v else -1\n" +
+              "print p.x + p.y\n" +
+              "print fact(4)\n" +
+              "print sum_loop(5)\n" +
+              "print t\n" in
+    let s0 = rpl_load("parity.src", src) in
+    let r1 = rpl_record_trace(s0, Nil) in
+    let s_back = rpl_goto(r1.s, 0) in
+    let r2 = rpl_record_trace(s_back, Nil) in
+    s0.ok and r1.s.ms.status == "done" and
+    rpl_output(r1.s) == "7\n24\n15\n-1\n" and
+    rpl_eq_str_list(r1.trace, r2.trace)
+
+fn test_rpl_external_clock_rand_input_deterministic_replay() =
+    let calls = __lume_cell_new(0) in
+    let mk_clk = |xs|
+        let v = __lume_cell_get(calls) + 100 in
+        let _s = __lume_cell_set(calls, v) in v in
+    let mk_rnd = |xs|
+        let v = __lume_cell_get(calls) + 7 in
+        let _s = __lume_cell_set(calls, v) in v in
+    let mk_inp = |xs|
+        "in-" + str(__lume_cell_get(calls)) in
+    let src = "print rpl_clock()\nprint rpl_rand()\nprint rpl_input()\n" in
+    let s0 = rpl_set_input(rpl_set_rand(rpl_set_clock(rpl_load("ext.src", src), mk_clk), mk_rnd), mk_inp) in
+    let s1 = rpl_run(s0) in
+    let out1 = rpl_output(s1) in
+    let calls_after_1 = __lume_cell_get(calls) in
+    let s_rev = rpl_goto(s1, 0) in
+    let s2 = rpl_run(s_rev) in
+    let out2 = rpl_output(s2) in
+    let calls_after_2 = __lume_cell_get(calls) in
+    s0.ok and s1.ms.status == "done" and s2.ms.status == "done" and
+    out1 == out2 and calls_after_1 == calls_after_2 and calls_after_1 > 0
+
+fn test_rpl_breakpoint_and_failure_back_to_change() =
+    let src = "fn run_bug(a: int) -> int =\n" +
+              "    let denom = a - a\n" +
+              "    let bad = 100 / denom\n" +
+              "    bad\n" +
+              "print run_bug(5)\n" in
+    let s0 = rpl_load("bug.src", src) in
+    let s_bp = rpl_run(rpl_break(s0, 3)) in
+    let w_bp = rpl_where(s_bp) in
+    let s_fail = rpl_run(s_bp) in
+    let w_fail = rpl_where(s_fail) in
+    let s_orig = rpl_back_to_change(s_fail, "denom") in
+    let w_orig = rpl_where(s_orig) in
+    s0.ok and
+    w_bp.status == "paused" and w_bp.line == 3 and
+    w_fail.status == "failed" and lsi_has_sub(w_fail.error, "division by zero") and
+    s_orig.found_change and w_orig.line == 2 and
+    (rpl_var_repr(s_orig, "denom")).repr == "0"
