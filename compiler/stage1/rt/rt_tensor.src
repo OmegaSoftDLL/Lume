@@ -103,7 +103,7 @@ fn rtn_stw(p, k, v) =
 
 ## --- two numbers -------------------------------------------------------------------------------------------------------------------
 ## the state of a run (s, 64-bit words): 0 the answer, 1 operation, 2 3 4 kinds, 5 class (1 floats), 6 7 8 sizes, 9 control word, 10 11 12
-## steps of the last dimension in bytes; a working area of the x87 at 128
+## steps of the last dimension in bytes; a working area of the x87 at 128, the numbers of e^x at 320 (pairs)
 fn rtn_fop(op, x, y, s) =
     if op == 0 then fp_add(x, y)
     else if op == 1 then fp_sub(x, y)
@@ -179,7 +179,9 @@ fn rtn_fun(op, x, s) =
 fn rtn_fun2(op, x, c) = if op == 29 then (if c == 0 then 4607182418800017408 else 0) else if c == 2 then x else if c == 0 then 0 else fp_of_int(c)
 fn rtn_relu(x, c) = if c < 0 then 0 else x
 ## (the working area m: 160 bytes; the control word is the one of 64-bit mantissas for the whole run)
-fn rtn_exp(x, m) =
+## (from -708 to 708 the numbers of rt_xtensor.src, less than one place of the last bit away; the rest by the x87)
+fn rtn_exp(x, m) = if bit_and(x, 9223372036854775807) <= 4649438849678704640 then __rt_xt_exp(x, m + 192) else rtn_expx(x, m)
+fn rtn_expx(x, m) =
     let a = x87_ldd(m, x) in
     let c = x87_const(m + 16, 2) in
     let p = x87_mul(m + 80, m + 16, m) in
@@ -220,13 +222,43 @@ fn rtn_put(s, pa, pb, po, n) =
         let w = if c != 0 then rtn_st(po, load64(s + 32), f, rtn_ld(pb, load64(s + 24), f)) else 0 in
         let z = if w != 0 then rtn_bad(s, 2) else 0 in
         rtn_put(s, pa + load64(s + 80), pb + load64(s + 88), po + load64(s + 96), n - 1)
-## a sum along the row: the numbers are added as doubles and the total goes into the element
-fn rtn_sum(s, pb, n, acc) = if n <= 0 then acc else rtn_sum(s, pb + load64(s + 88), n - 1, fp_add(acc, rtn_ld(pb, load64(s + 24), 1)))
+## a sum along the row: the numbers are added as doubles, in four sums side by side (the element i goes into the sum i % 4), and the total goes
+## into the element
+fn rtn_sum(s, pb, n, acc) =
+    let m = bit_and(n, 0 - 4) in
+    let k = load64(s + 24) in
+    let t = load64(s + 88) in
+    let a = (if m == 0 then acc else fp_add(acc, if k < 2 and t == load64(s + 56) then __rt_xt_sum(k, pb, m) else rtn_sum4(k, t, pb, m, 0, 0, 0, 0))) in
+    rtn_sumr(k, t, pb + m * t, n - m, a)
+fn rtn_sumr(k, t, pb, n, acc) = if n <= 0 then acc else rtn_sumr(k, t, pb + t, n - 1, fp_add(acc, rtn_ld(pb, k, 1)))
+fn rtn_sum4(k, t, pb, n, a, b, c, d) =
+    if n <= 0 then
+        fp_add(fp_add(a, c), fp_add(b, d))
+    else
+        rtn_sum4(k, t, pb + 4 * t, n - 4, fp_add(a, rtn_ld(pb, k, 1)), fp_add(b, rtn_ld(pb + t, k, 1)), fp_add(c, rtn_ld(pb + 2 * t, k, 1)), fp_add(d, rtn_ld(pb + 3 * t, k, 1)))
+## e^x, tanh and the sigmoid of a row of f32 or f64, two at a time; a pair with a number out of the plain range goes one by one
+fn rtn_frow(s, pa, pb, po, n) =
+    if n <= 0 then
+        0
+    else
+        let k = __rt_xt_fn(s, pa, po, n) in
+        let a = pa + k * load64(s + 80) in
+        let b = pb + k * load64(s + 88) in
+        let o = po + k * load64(s + 96) in
+        let m = if n - k < 2 then n - k else 2 in
+        let z = rtn_row(s, a, b, o, m) in
+        rtn_frow(s, a + m * load64(s + 80), b + m * load64(s + 88), o + m * load64(s + 96), n - k - m)
+fn rtn_isf(s) =
+    let op = load64(s + 8) in
+    let k = load64(s + 16) in
+    if (op == 21 or op == 25 or op == 26) and k < 2 and load64(s + 32) == k and load64(s + 80) == load64(s + 48) and load64(s + 96) == load64(s + 64) then 1 else 0
 fn rtn_one(s, pa, pb, po, n) =
     if load64(s + 8) == 14 then
         rtn_put(s, pa, pb, po, n)
     else if load64(s + 8) == 0 and load64(s + 40) == 1 and load64(s + 96) == 0 and load64(s + 80) == 0 and pa == po then
         rtn_st(po, load64(s + 32), 1, rtn_sum(s, pb, n, rtn_ld(pa, load64(s + 16), 1)))
+    else if rtn_isf(s) == 1 then
+        rtn_frow(s, pa, pb, po, n)
     else
         let k = __rt_xt_row(s, pa, pb, po, n) in
         rtn_row(s, pa + k * load64(s + 80), pb + k * load64(s + 88), po + k * load64(s + 96), n - k)
@@ -276,7 +308,7 @@ fn __lume_vec(d, a, b, o) =
     else if rtn_fit(d, 0, a) == 0 or rtn_fit(d, 1, b) == 0 or rtn_fit(d, 2, o) == 0 then
         mkint(1)
     else
-        rtn_run(d, a, b, o, __lume_alloc_a(320), x87_getcw())
+        rtn_run(d, a, b, o, __lume_alloc_a(576), x87_getcw())
 fn rtn_run(d, a, b, o, s, cw) =
     let op = rtn_w(d, 0) in
     let ka = rtn_w(d, 1) in
@@ -295,7 +327,7 @@ fn rtn_run(d, a, b, o, s, cw) =
     let za = store64(s + 80, rtn_w(d, 16 + l) * rtn_size(ka)) in
     let zb = store64(s + 88, rtn_w(d, 24 + l) * rtn_size(kb)) in
     let zc = store64(s + 96, rtn_w(d, 32 + l) * rtn_size(ko)) in
-    let w = if op >= 21 and op <= 26 then x87_setcw(895) else 0 in
+    let w = if op >= 21 and op <= 26 then x87_setcw(895) + __rt_xt_tab(s + 320) else 0 in
     let g = rtn_go(d, s, 0, a + 8 + rtn_w(d, 5) * rtn_size(ka), b + 8 + rtn_w(d, 6) * rtn_size(kb), o + 8 + rtn_w(d, 7) * rtn_size(ko)) in
     let q = x87_setcw(cw) in
     mkint(load64(s))

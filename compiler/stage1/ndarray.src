@@ -1022,57 +1022,16 @@ fn nda_adam_step(opt, params, grads) =
 
 ## --- Low-level binary file I/O helpers ---------------------------------------
 
-fn nda_cstr(s) =
-    let n = count(s) in
-    let b = buf_new(n + 1) in
-    let _c = buf_copy(b, 0, buf_from_str(s), 0, n) in
-    b
-
-fn nda_o_wtrunc() = if os_platform() == "macos" then 1537 else 577
-
-fn nda_write_all_fd(fd, buf, off, n) =
-    if off >= n then true
-    else
-        let chunk = if n - off > 65536 then 65536 else n - off in
-        let r = sys_call(1, fd, buf_addr(buf) + off, chunk, 0, 0) in
-        if r <= 0 then false else nda_write_all_fd(fd, buf, off + r, n)
-
-fn nda_write_buf_file(path, buf) =
-    let p = nda_cstr(path) in
-    let fd = sys_call(2, buf_addr(p), nda_o_wtrunc(), 420, 0, 0) in
-    if fd < 0 then false
-    else
-        let ok = nda_write_all_fd(fd, buf, 0, buf_len(buf)) in
-        let _c = sys_call(3, fd, 0, 0, 0, 0) in
-        ok
-
-fn nda_read_chunks(fd, chunks, total) =
-    let b = buf_new(65536) in
-    let r = sys_call(0, fd, buf_addr(b), 65536, 0, 0) in
-    if r < 0 then {ok: false, buf: buf_new(0), err: "read error"}
-    else if r == 0 then
-        let out = buf_new(total) in
-        let _c = nda_join_chunks(nda_rev(chunks), out, 0) in
-        {ok: true, buf: out, err: ""}
-    else
-        nda_read_chunks(fd, Cons({b: b, n: r}, chunks), total + r)
-
-fn nda_join_chunks(chunks, out, off) = match chunks
-    Nil        => out
-    Cons(c, r) =>
-        let _k = buf_copy(out, off, c.b, 0, c.n) in
-        nda_join_chunks(r, out, off + c.n)
+fn nda_write_buf_file(path, buf) = fs_write_sync(path, buf_to_str(buf, 0, buf_len(buf))) == 1
 
 fn nda_read_buf_file(path) =
-    let p = nda_cstr(path) in
-    let fd = sys_call(2, buf_addr(p), 0, 0, 0, 0) in
-    if fd < 0 then {ok: false, buf: buf_new(0), err: "cannot open " + path}
-    else
-        let r = nda_read_chunks(fd, Nil, 0) in
-        let _c = sys_call(3, fd, 0, 0, 0, 0) in
-        r
+    if fs_path_exists(path) == 0 then {ok: false, buf: buf_new(0), err: "cannot open " + path}
+    else {ok: true, buf: buf_from_str(fs_read_file(path)), err: ""}
 
-## --- SafeTensors binary format (F32 / F64) -----------------------------------
+## --- SafeTensors binary format -----------------------------------------------
+
+fn nda_st_name(dt) = if dt == "f32" then "F32" else if dt == "f64" then "F64" else if dt == "int" then "I64" else if dt == "i32" then "I32" else if dt == "i16" then "I16" else if dt == "i8" then "I8" else if dt == "u8" then "U8" else if dt == "u16" then "U16" else if dt == "u32" then "U32" else "BOOL"
+fn nda_st_kind(s) = if s == "F32" then "f32" else if s == "F64" then "f64" else if s == "I64" then "int" else if s == "I32" then "i32" else if s == "I16" then "i16" else if s == "I8" then "i8" else if s == "U8" then "u8" else if s == "U16" then "u16" else if s == "U32" then "u32" else if s == "BOOL" then "bool" else ""
 
 fn nda_shape_json(shape) = match shape
     Nil        => ""
@@ -1085,7 +1044,7 @@ fn nda_st_hdr_loop(items, off, acc) = match items
     Cons(it, r) =>
         let arr = if nda_is_contig(it.arr) then it.arr else nda_contiguous(it.arr) in
         let sz = buf_len(arr.buf) in
-        let dt_s = if arr.dtype == "f32" then "F32" else "F64" in
+        let dt_s = nda_st_name(arr.dtype) in
         let sep = if acc == "" then "" else "," in
         let entry = sep + json_quote(it.name) + ":{\"dtype\":\"" + dt_s + "\",\"shape\":[" + nda_shape_json(arr.shape) + "],\"data_offsets\":[" + str(off) + "," + str(off + sz) + "]}" in
         nda_st_hdr_loop(r, off + sz, acc + entry)
@@ -1099,7 +1058,9 @@ fn nda_st_copy_loop(items, out, off) = match items
         nda_st_copy_loop(r, out, off + sz)
 
 ## Write a list of `{name, arr}` records in standard binary SafeTensors format.
-fn nda_safetensors_write(path, named_tensors) =
+fn nda_safetensors_write(path, named_tensors) = nda_write_buf_file(path, nda_safetensors_bytes(named_tensors))
+
+fn nda_safetensors_bytes(named_tensors) =
     let hinfo = nda_st_hdr_loop(named_tensors, 0, "") in
     let hdr_str = "{" + hinfo.json + "}" in
     let hdr_buf = buf_from_str(hdr_str) in
@@ -1108,7 +1069,25 @@ fn nda_safetensors_write(path, named_tensors) =
     let _l = buf_set_u64le(out, 0, hlen) in
     let _h = buf_copy(out, 8, hdr_buf, 0, hlen) in
     let _d = nda_st_copy_loop(named_tensors, out, 8 + hlen) in
-    nda_write_buf_file(path, out)
+    out
+
+## the SHA-256 of a buffer, in hexadecimal digits
+fn nda_sha256(b) =
+    let n = buf_len(b) in
+    let full = n / 64 * 64 in
+    let iv = nda_w32s(buf_new(32), [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225], 0) in
+    let st = crypto_sha256_blocks(iv, buf_to_str(b, 0, n), 0, full) in
+    let m = (if n - full < 56 then 64 else 128) in
+    let t = buf_new(m) in
+    let c = buf_copy(t, 0, b, full, n - full) in
+    let o = buf_set(t, n - full, 128) in
+    let w = nda_be64(t, m - 1, n * 8, 8) in
+    nda_hexw(crypto_sha256_blocks(st, buf_to_str(t, 0, m), 0, m), 0)
+fn nda_w32s(b, ws, i) = match ws
+    Nil        => b
+    Cons(h, t) => let w = nda_write_u32le(b, i, h) in nda_w32s(b, t, i + 4)
+fn nda_be64(b, i, v, k) = if k <= 0 then 0 else let w = buf_set(b, i, v % 256) in nda_be64(b, i - 1, v / 256, k - 1)
+fn nda_hexw(b, i) = if i >= 32 then "" else let v = buf_get(b, i / 4 * 4 + 3 - i % 4) in slice("0123456789abcdef", v / 16, v / 16 + 1) + slice("0123456789abcdef", v % 16, v % 16 + 1) + nda_hexw(b, i + 1)
 
 fn nda_json_int_list(jarr, i, n, acc) =
     if i >= n then nda_rev(acc)
@@ -1121,7 +1100,7 @@ fn nda_st_read_entries(buf, base, dlen, root, keys, acc) = match keys
         else
             let ent = json_get(root, k) in
             let dts = json_str(json_get(ent, "dtype")) in
-            let dt = if dts == "F32" then "f32" else if dts == "F64" then "f64" else "" in
+            let dt = nda_st_kind(dts) in
             if dt == "" then {ok: false, tensors: Nil, err: "unsupported safetensors dtype '" + dts + "'"}
             else
                 let jsh = json_get(ent, "shape") in
@@ -1161,6 +1140,9 @@ fn nda_safetensors_read(path) =
                     nda_st_read_entries(buf, 8 + hlen, flen - (8 + hlen), jp.value, json_keys(jp.value), Nil)
 
 ## --- ONNX binary Protobuf writer (onnx.ModelProto, ir_version=9, opset=21) --
+
+## the number of a kind of element in onnx.TensorProto.DataType
+fn nda_onnx_dt(dt) = if dt == "f32" then 1 else if dt == "f64" then 11 else if dt == "int" then 7 else if dt == "i32" then 6 else if dt == "i16" then 5 else if dt == "i8" then 3 else if dt == "u8" then 2 else if dt == "u16" then 4 else if dt == "u32" then 12 else 9
 
 fn nda_pb_varint_go(v, acc) =
     if v < 128 then nda_rev(Cons(v, acc))
@@ -1208,7 +1190,7 @@ fn nda_pb_str_list(fno, xs) = match xs
 
 fn nda_onnx_tensor_proto(item) =
     let arr = if nda_is_contig(item.arr) then item.arr else nda_contiguous(item.arr) in
-    let dt_code = if arr.dtype == "f32" then 1 else 11 in
+    let dt_code = nda_onnx_dt(arr.dtype) in
     let dims = nda_onnx_dims(arr.shape) in
     nda_pb_concat(nda_app(dims, Cons(nda_pb_field_varint(2, dt_code), Cons(nda_pb_field_str(8, item.name), Cons(nda_pb_field_bytes(9, arr.buf), Nil)))))
 
@@ -1218,23 +1200,37 @@ fn nda_onnx_dims(shape) = match shape
 
 fn nda_onnx_dim_protos(shape) = match shape
     Nil        => Nil
-    Cons(d, r) => Cons(nda_pb_field_bytes(1, nda_pb_field_varint(1, d)), nda_onnx_dim_protos(r))
+    Cons(d, r) => Cons(nda_pb_field_bytes(1, if __lume_kind(d) == 1 then nda_pb_field_str(2, d) else nda_pb_field_varint(1, d)), nda_onnx_dim_protos(r))
 
 fn nda_onnx_value_info(io_spec) =
-    let dt_code = if io_spec.dtype == "f32" then 1 else 11 in
+    let dt_code = nda_onnx_dt(io_spec.dtype) in
     let tshape = nda_pb_concat(nda_onnx_dim_protos(io_spec.shape)) in
     let ttype = nda_pb_concat(Cons(nda_pb_field_varint(1, dt_code), Cons(nda_pb_field_bytes(2, tshape), Nil))) in
     let type_proto = nda_pb_field_bytes(1, ttype) in
     nda_pb_concat(Cons(nda_pb_field_str(1, io_spec.name), Cons(nda_pb_field_bytes(2, type_proto), Nil)))
 
 fn nda_onnx_node_proto(nd) =
-    let ok_op = nd.op == "MatMul" or nd.op == "Add" or nd.op == "Relu" or nd.op == "Softmax" in
-    if not ok_op then ctfail("ndarray: unsupported ONNX op '" + nd.op + "'\n")
+    if nda_onnx_knows(" " + nd.op + " ", 0) == false then ctfail("ndarray: unsupported ONNX op '" + nd.op + "'\n")
     else
         let ins = nda_pb_str_list(1, nd.inputs) in
         let outs = nda_pb_str_list(2, nd.outputs) in
+        let at = nda_onnx_attrs(if __lume_part(nd, 0 - 1) > 4 then nd.attrs else Nil) in
         let core = Cons(nda_pb_field_str(4, nd.op), if nd.name != "" then Cons(nda_pb_field_str(3, nd.name), Nil) else Nil) in
-        nda_pb_concat(nda_app(ins, nda_app(outs, core)))
+        nda_pb_concat(nda_app(ins, nda_app(outs, nda_app(core, at))))
+
+fn nda_onnx_ops() = " MatMul Add Sub Mul Div Min Max Pow Mod Neg Abs Sqrt Relu Exp Log Sin Cos Tanh Sigmoid Floor Ceil Round Sign Softmax LogSoftmax Where Cast ReduceSum ReduceMax ReduceMin Expand Reshape Transpose Slice Squeeze Gather Concat Identity "
+fn nda_onnx_knows(w, i) = if i + count(w) > count(nda_onnx_ops()) then false else if slice(nda_onnx_ops(), i, i + count(w)) == w then true else nda_onnx_knows(w, i + 1)
+
+## an attribute is {name, i} with a whole number or {name, ints} with a list of them
+fn nda_onnx_attrs(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(nda_pb_field_bytes(5, nda_onnx_attr(h)), nda_onnx_attrs(t))
+fn nda_onnx_attr(h) =
+    if __lume_isty(h, ",name,i,") == 1 then nda_pb_concat([nda_pb_field_str(1, h.name), nda_pb_field_varint(3, h.i), nda_pb_field_varint(20, 2)])
+    else nda_pb_concat(nda_app([nda_pb_field_str(1, h.name)], nda_app(nda_onnx_ints(h.ints), [nda_pb_field_varint(20, 7)])))
+fn nda_onnx_ints(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(nda_pb_field_varint(8, h), nda_onnx_ints(t))
 
 fn nda_onnx_nodes_bufs(nodes) = match nodes
     Nil        => Nil
@@ -1251,7 +1247,8 @@ fn nda_onnx_ios_bufs(fno, ios) = match ios
 ## Write a valid binary `onnx.ModelProto` (ir_version=9, opset=21).
 ## `spec` record: `{name, inputs, outputs, nodes, initializers}` where:
 ##   inputs/outputs: list of `{name, dtype, shape}`
-##   nodes: list of `{op, name, inputs, outputs}` (op in MatMul, Add, Relu, Softmax)
+##          (a dimension is a number, or a name for one that is not fixed)
+##   nodes: list of `{op, name, inputs, outputs}`, and `attrs` for the operations that take them (nda_onnx_ops)
 ##   initializers: list of `{name, arr}`
 fn nda_onnx_write(path, spec) =
     let gparts = nda_app(nda_onnx_nodes_bufs(spec.nodes),

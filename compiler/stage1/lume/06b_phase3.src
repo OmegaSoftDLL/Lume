@@ -227,10 +227,10 @@ fn kinfer_closure_var(vnm, ksigs) = match keffsig_lookup(vnm, ksigs)
     Nil         => Cons("io", Nil)
 
 fn kinfer_closure_target(fe, ksigs, edecls, fns, d) = match fe
-    Var(vnm)                   => kinfer_closure_var(vnm, ksigs)
+    Var(vnm)                   => if kmemd(edecls) then Nil else kinfer_closure_var(vnm, ksigs)
     Rec(items)                 => kinfer_rec_fn(items, ksigs, edecls, fns, d)
     LambdaE(ps, tys, rt, body) => kinfer_effs_e(body, ksigs, edecls, fns, d)
-    _                          => Cons("io", Nil)
+    _                          => if kmemd(edecls) then Nil else Cons("io", Nil)
 
 fn kinfer_is_fnval(e) = match e
     Rec(items)                 => if afn_rec_fnid(items) >= 0 then 1 else 0
@@ -243,21 +243,30 @@ fn kinfer_rec_fn(items, ksigs, edecls, fns, d) = let base = kinfer_rec(items, ks
 fn kcov_mark(cnm) = if cnm == "_cov" then os_getenv("LUME_COVER") == "on" else false
 fn kinfer_call_effs(cnm, ksigs, edecls, fns, d) = if kcov_mark(cnm) or count(cnm) > 9 and slice(cnm, 0, 9) == "__lume_p_" then Nil else kinfer_call_effs1(cnm, ksigs, edecls, fns, d)
 fn kinfer_call_effs1(cnm, ksigs, edecls, fns, d) = match keffsig_lookup(cnm, ksigs)
-    Cons(ks, r) => keff_diff(ks.effs, Cons("pure", Nil))
-    Nil         => let pe = kprim_eff(cnm) in let ue = kop_effect(cnm, edecls) in let host_e = if cnm == "wasm_call_host_fs" then "fs" else if cnm == "wasm_call_host_net" then "net" else "" in let base = keff_add(host_e, keff_add(pe, keff_add(ue, Nil))) in if isnil(base) == 0 then base else if d <= 0 then (if isnil(vfnlookup(cnm, fns)) == 1 then Nil else Cons("?deep", Nil)) else kinfer_fn_lookup(cnm, fns, ksigs, edecls, d - 1)
+    Cons(ks, r) => if kmemd(edecls) and kis_shadow(ks.effs) then Nil else keff_diff(ks.effs, Cons("pure", Nil))
+    Nil         => let pe = (if (kx_pre(cnm, "buf_") or cnm == "__lume_global_get") and kmemd(edecls) then "" else kprim_eff(cnm)) in let ue = kop_effect(cnm, edecls) in let host_e = if cnm == "wasm_call_host_fs" then "fs" else if cnm == "wasm_call_host_net" then "net" else "" in let base = keff_add(host_e, keff_add(pe, keff_add(ue, Nil))) in if isnil(base) == 0 then base else if d <= 0 then (if isnil(vfnlookup(cnm, fns)) == 1 then Nil else Cons("?deep", Nil)) else kinfer_fn_lookup(cnm, fns, ksigs, edecls, d - 1)
 
 ## A name bound in a scope (parameter, `let`, pattern variable) is a VALUE there. Its entry shadows the signature of
 ## a program function of the same name: calling it is calling an unknown closure.
 fn kshadow(names, ksigs) = match names
     Nil        => ksigs
-    Cons(h, t) => Cons({nm: h, effs: Cons("io", Nil)}, kshadow(t, ksigs))
+    Cons(h, t) => Cons({nm: h, effs: Cons("pure", Cons("io", Nil))}, kshadow(t, ksigs))
+fn kis_shadow(effs) = match effs
+    Cons(h, t) => h == "pure" and isnil(t) == 0
+    _          => false
+## The numbers of a tensor are in a buffer of its own: what the functions of std/tensor and std/ndarray do with buffers is no effect of who computes with tensors.
+## A file, the network or the clock that one of them used would go on being one. A function that they are given counts where it is made, as the one given to `map`.
+fn kmem(nm, edecls) = if gd_lib(nm) and kx_pre(nm, "__tr_") == false and kmemd(edecls) == false then Cons({enm: "~mem", ops: Nil}, edecls) else edecls
+fn kmemd(edecls) = match edecls
+    Cons(h, t) => h.enm == "~mem"
+    _          => false
 ## The body of a callee is inferred against the WHOLE function list. (It used to be inferred against the tail of the
 ## list that starts at the callee, so a function defined above its caller's callee was invisible: with `fn w() =
 ## <effect>`, `fn k() = w()`, `fn top() / pure = k()` in that order, `top` was accepted.)
 fn kinfer_fn_lookup(cnm, fns, ksigs, edecls, d) = kinfer_fn_m(cnm, vfnlookup(cnm, fns), fns, ksigs, edecls, d)
 fn kinfer_fn_m(cnm, mf, fns, ksigs, edecls, d) = match mf
     Nil        => Nil
-    Cons(f, r) => kinfer_effs_e(f.body, kshadow(f.ps, Cons({nm: cnm, effs: Cons("pure", Nil)}, ksigs)), edecls, fns, d)
+    Cons(f, r) => kinfer_effs_e(f.body, kshadow(f.ps, Cons({nm: cnm, effs: Cons("pure", Nil)}, ksigs)), kmem(cnm, edecls), fns, d)
 
 fn kinfer_effs_list(xs, ksigs, edecls, fns, d) = match xs
     Nil        => Nil
@@ -478,7 +487,15 @@ fn kreach(todo, seen, ot, effs) = match todo
     Cons(h, t) => if isnil(keffsig_lookup(h, ot.ksigs)) == 0 or sm_has(seen, h) == 1 or ostarts(h, "__lume_p_") == 1 then kreach(t, seen, ot, effs) else kreach_fn(h, t, vfnlookup(h, ot.fm), {seen: seen, ot: ot, effs: effs})
 fn kreach_fn(h, t, mf, st) = match mf
     Nil        => kreach(t, st.seen, st.ot, st.effs)
-    Cons(f, r) => kreach(app(kc_e(f.body, Nil), t), sm_put(st.seen, h, 1), st.ot, keff_union(kprim_only(kinfer_effs_e(f.body, kshadow(f.ps, st.ot.ksigs), st.ot.edecls, st.ot.fm, 0)), st.effs))
+    Cons(f, r) => let ns = kc_e(f.body, Nil) in let ed = (if sm_has(st.seen, "~m " + h) == 1 then kmem("tz_", st.ot.edecls) else kmem(h, st.ot.edecls)) in kreach(app(if kmemd(ed) then kmemcs(ns) else ns, t), sm_put(if kmemd(ed) then kmemls(ns, st.seen) else st.seen, h, 1), st.ot, keff_union(kprim_only(kinfer_effs_e(f.body, kshadow(f.ps, st.ot.ksigs), ed, st.ot.fm, 0)), st.effs))
+## what std/tensor calls without knowing it is a function it was given: the table of all of them is not entered
+fn kmemcs(ns) = match ns
+    Nil        => Nil
+    Cons(h, t) => if ostarts(h, "__closure_call_") == 1 then kmemcs(t) else Cons(h, kmemcs(t))
+## the functions without a name that a function of std/tensor makes are of std/tensor too
+fn kmemls(ns, seen) = match ns
+    Nil        => seen
+    Cons(h, t) => kmemls(t, if ostarts(h, "__lambda_") == 1 or ostarts(h, "__fnval_") == 1 then sm_put(seen, "~m " + h, 1) else seen)
 fn kinfer_deep(inf, body, ot) = if omem("?deep", inf) == 0 then inf else keff_union(orem("?deep", inf), kreach(kc_e(body, Nil), Nil, ot, Nil))
 fn kfn_ps(mf) = match mf
     Nil        => Nil
@@ -493,7 +510,7 @@ fn kcap_sens(effs) = match effs
     Cons(h, t) => if kcap_is_sens(h) == 1 then Cons(h, kcap_sens(t)) else kcap_sens(t)
 ## a function without a name: what it does is counted where it is made (kinfer_rec_fn), so that is where the row is asked for
 fn kmade_fn(nm) = ostarts(nm, "__fn_") == 1 or ostarts(nm, "__for") == 1 or ostarts(nm, "__lambda_") == 1 or ostarts(nm, "__fnval_") == 1 or ostarts(nm, "__closure_call_") == 1
-fn kchk_fn_effs(nm, pubf, body, ot) = let zsh = kchk_shard_e(body, nm, ot) in let mks = keffsig_lookup(nm, ot.ksigs) in let dec = kget_dec_effs(mks) in let unk = kunknown_eff(dec, ot.edecls, ot.caps) in if unk != "" then ctfail("lume: effect error [E0200]: unknown effect '" + unk + "' in signature of '" + nm + "'\n") else if khas_await_e(body) == 1 and omem("async", dec) == 0 then ctfail("lume: effect error [E0200]: '.await' in synchronous function '" + nm + "' requires 'async fn' or effect '/ {{async}}' (fix-it: mark 'async fn " + nm + "' or wrap the future in 'block_on(...)')\n") else if pubf == 0 and isnil(mks) == 1 and isnil(ot.caps) == 1 and isnil(ot.edecls) == 1 then 1 else let ksg = kshadow(kfn_ps(vfnlookup(nm, ot.fm)), ot.ksigs) in let inf00 = keff_union(kinfer_effs_e(body, ksg, ot.edecls, ot.fm, kdepth()), kinfer_contract_effs(vsiglookup(nm, ot.vsigs), ksg, ot.edecls, ot.fm)) in let inf0 = if pubf == 1 or isnil(mks) == 0 then kinfer_deep(inf00, body, ot) else orem("?deep", inf00) in let inf = if kuses_ffi_e(body, ot.osigs) == 1 then keff_add("ffi", inf0) else inf0 in let ueffs = kfilter_edecls(inf, ot.edecls) in let missing_ueffs = if kmade_fn(nm) then Nil else if nm == "main" or nm == "<main>" then ueffs else keff_diff(ueffs, dec) in if isnil(missing_ueffs) == 0 then ctfail("lume: effect error [E0200]: function '" + nm + "' performs unhandled effect '{" + keff_join(missing_ueffs) + "}' (fix-it: handle it with 'with handler' or add '/ {" + keff_join(keff_union(dec, missing_ueffs)) + "}' to '" + nm + "')\n") else let missing_pub = if pubf == 1 and isnil(mks) == 1 then inf else keff_diff(inf, dec) in if (pubf == 1 or isnil(mks) == 0) and isnil(missing_pub) == 0 then ctfail("lume: effect error [E0200]: function '" + nm + "' performs undeclared effect '{" + keff_join(missing_pub) + "}' (fix-it: add '/ {" + keff_join(keff_union(dec, inf)) + "}' to the signature of '" + nm + "' or handle it with 'with handler')\n") else if (nm == "main" or nm == "<main>") and isnil(ot.caps) == 0 then (let infd = kinfer_deep(inf00, body, ot) in let infdf = if kuses_ffi_e(body, ot.osigs) == 1 then keff_add("ffi", infd) else infd in let uncap = kcap_sens(keff_diff(infdf, ot.caps)) in if isnil(uncap) == 0 then ctfail("lume: capability error [E0200]: the program (entry '" + nm + "') performs '{" + keff_join(uncap) + "}' beyond its granted capabilities (fix-it: add '@capability " + ohd_s(uncap, "io") + "' to the program's module or declare it in lume.toml; library functions it calls are covered transitively)\n") else 1) else 1
+fn kchk_fn_effs(nm, pubf, body, ot) = let zsh = kchk_shard_e(body, nm, ot) in let mks = keffsig_lookup(nm, ot.ksigs) in let dec = kget_dec_effs(mks) in let unk = kunknown_eff(dec, ot.edecls, ot.caps) in if unk != "" then ctfail("lume: effect error [E0200]: unknown effect '" + unk + "' in signature of '" + nm + "'\n") else if khas_await_e(body) == 1 and omem("async", dec) == 0 then ctfail("lume: effect error [E0200]: '.await' in synchronous function '" + nm + "' requires 'async fn' or effect '/ {{async}}' (fix-it: mark 'async fn " + nm + "' or wrap the future in 'block_on(...)')\n") else if pubf == 0 and isnil(mks) == 1 and isnil(ot.caps) == 1 and isnil(ot.edecls) == 1 then 1 else let ksg = kshadow(kfn_ps(vfnlookup(nm, ot.fm)), ot.ksigs) in let inf00 = keff_union(kinfer_effs_e(body, ksg, kmem(nm, ot.edecls), ot.fm, kdepth()), kinfer_contract_effs(vsiglookup(nm, ot.vsigs), ksg, ot.edecls, ot.fm)) in let inf0 = if pubf == 1 or isnil(mks) == 0 then kinfer_deep(inf00, body, ot) else orem("?deep", inf00) in let inf = if kuses_ffi_e(body, ot.osigs) == 1 then keff_add("ffi", inf0) else inf0 in let ueffs = kfilter_edecls(inf, ot.edecls) in let missing_ueffs = if kmade_fn(nm) then Nil else if nm == "main" or nm == "<main>" then ueffs else keff_diff(ueffs, dec) in if isnil(missing_ueffs) == 0 then ctfail("lume: effect error [E0200]: function '" + nm + "' performs unhandled effect '{" + keff_join(missing_ueffs) + "}' (fix-it: handle it with 'with handler' or add '/ {" + keff_join(keff_union(dec, missing_ueffs)) + "}' to '" + nm + "')\n") else let missing_pub = if pubf == 1 and isnil(mks) == 1 then inf else keff_diff(inf, dec) in if (pubf == 1 or isnil(mks) == 0) and isnil(missing_pub) == 0 then ctfail("lume: effect error [E0200]: function '" + nm + "' performs undeclared effect '{" + keff_join(missing_pub) + "}' (fix-it: add '/ {" + keff_join(keff_union(dec, inf)) + "}' to the signature of '" + nm + "' or handle it with 'with handler')\n") else if (nm == "main" or nm == "<main>") and isnil(ot.caps) == 0 then (let infd = kinfer_deep(inf00, body, ot) in let infdf = if kuses_ffi_e(body, ot.osigs) == 1 then keff_add("ffi", infd) else infd in let uncap = kcap_sens(keff_diff(infdf, ot.caps)) in if isnil(uncap) == 0 then ctfail("lume: capability error [E0200]: the program (entry '" + nm + "') performs '{" + keff_join(uncap) + "}' beyond its granted capabilities (fix-it: add '@capability " + ohd_s(uncap, "io") + "' to the program's module or declare it in lume.toml; library functions it calls are covered transitively)\n") else 1) else 1
 
 fn kget_dec_effs(mks) = match mks
     Nil         => Nil
@@ -4381,7 +4398,7 @@ fn gn_anyt(pts) = match pts
 fn t4_resolve_call(cnm, args, tenv, tctx) = let zgn = (if tctx.gen then gn_call(cnm, args, tenv, tctx) else 0) in let rargs = t4_resolve_args(args, tenv, tctx) in let tnm = t4_find_trait_op(cnm, tctx.traits) in if kx_pre(cnm, "__lume_p_bi_") then Call(slice(cnm, 12, count(cnm)), rargs) else if tnm == "" or isnil(rargs) == 1 then Call(cnm, rargs) else let rty = t4_expr_tyname(ohd_e(args), tenv, tctx) in if (rty == "" or t4_impl_op(cnm, rty, tctx.impls) == 0) and sm_has(tctx.fns, cnm) == 1 then Call(if rty == "" and omem(tr_dn(cnm, len(rargs)), tctx.dsp) == 1 then tr_dn(cnm, len(rargs)) else cnm, rargs) else if rty != "" and t4_impl_op(cnm, rty, tctx.impls) == 0 and kx_pre(cnm, "__prop_") then Field(ohd_e(rargs), slice(cnm, 7, count(cnm))) else if rty != "" and t4_impl_op(cnm, rty, tctx.impls) == 0 and kx_pre(cnm, "const_") then Field(ohd_e(rargs), slice(cnm, 6, count(cnm))) else if rty != "" and t4_impl_op(cnm, rty, tctx.impls) == 0 and kx_pre(cnm, "__pset_") then Call("__lume_rec_with", Cons(Str(""), Cons(ohd_e(rargs), s_one(Rec(s_one({key: slice(cnm, 7, count(cnm)), val: ohd_e(ptl(rargs))})))))) else if rty != "" and t4_impl_op(cnm, rty, tctx.impls) == 1 then Call("__impl_" + rty + "_" + cnm, rargs) else if omem(tr_dn(cnm, len(rargs)), tctx.dsp) == 1 and (rty == "" or omem(rty, tctx.dsp) == 0) then Call(tr_dn(cnm, len(rargs)), rargs) else if rty == "" then Call(cnm, rargs) else if t4_impl_op(cnm, rty, tctx.impls) == 0 and omem(tr_dn(cnm, len(rargs)), tctx.dsp) == 1 and tr_lib(cnm, rargs) != "" then Call(tr_lib(cnm, rargs), rargs) else if t4_impl_op(cnm, rty, tctx.impls) == 0 and tr_bi(cnm, len(rargs)) then Call(cnm, rargs) else if t4_has_impl(tnm, rty, tctx.impls) == 0 then ctfail("lume: trait error [T0401]: type '" + rty + "' does not implement trait '" + tnm + "' required by method '" + cnm + "' (fix-it: add 'impl " + tnm + " for " + rty + " { fn " + cnm + "(...) = ... }')\n") else Call("__impl_" + rty + "_" + cnm, rargs)
 
 fn t4_resolve_e(e, tenv, tctx) = match e
-    Bin(op, l, r)              => let a = t4_resolve_e(l, tenv, tctx) in let b = t4_resolve_e(r, tenv, tctx) in if tctx.ops then opx_bin(op, a, b, {l: t4_expr_tyname(l, tenv, tctx), r: t4_expr_tyname(r, tenv, tctx)}, tctx) else Bin(op, a, b)
+    Bin(op, l, r)              => let a = t4_resolve_e(l, tenv, tctx) in let b = t4_resolve_e(r, tenv, tctx) in if tctx.ops then (let ty = {l: t4_expr_tyname(l, tenv, tctx), r: t4_expr_tyname(r, tenv, tctx)} in if sm_has(tctx.fns, "~gd") == 1 then gd_bin(op, a, b, ty, tctx) else opx_bin(op, a, b, ty, tctx)) else Bin(op, a, b)
     If(c, t, e2)               => If(t4_resolve_e(c, tenv, tctx), t4_resolve_e(t, tenv, tctx), t4_resolve_e(e2, tenv, tctx))
     LetIn(nm, v, b)            => let rv = t4_resolve_e(v, tenv, tctx) in let vt = t4_expr_tyname(v, tenv, tctx) in let tenv2 = if vt != "" or tctx.ops then Cons({k: nm, v: vt}, tenv) else tenv in LetIn(nm, rv, t4_resolve_e(b, tenv2, tctx))
     VarIn(nm, v, b)            => let rv = t4_resolve_e(v, tenv, tctx) in let vt = t4_expr_tyname(v, tenv, tctx) in let tenv2 = if vt != "" or tctx.ops then Cons({k: nm, v: vt}, tenv) else tenv in VarIn(nm, rv, t4_resolve_e(b, tenv2, tctx))
@@ -4406,7 +4423,14 @@ fn t4_resolve_e(e, tenv, tctx) = match e
     CT(inner)                  => CT(t4_resolve_e(inner, tenv, tctx))
     _                          => e
 
-fn t4_resolve_stmt(st, tctx) = match st
+fn t4_resolve_stmt(st, tctx) = if sm_has(tctx.fns, "tensor_grad") == 0 then t4_resolve_st(st, tctx) else t4_resolve_st(st, match st
+    Fn(nm, ps, body)                 => gd_in(tctx, nm)
+    VContractSig(nm, ps, reqs, enss) => gd_in(tctx, nm)
+    Print(v)                         => gd_in(tctx, "~top")
+    ExprS(v)                         => gd_in(tctx, "~top")
+    ConstDecl(nm, v)                 => gd_in(tctx, "~top")
+    _                                => tctx)
+fn t4_resolve_st(st, tctx) = match st
     Fn(nm, ps, body)                 => if tctx.ops and (kx_pre(nm, "__tr_") or sm_has(tctx.fns, "~ct " + nm) == 1) then st else Fn(nm, ps, t4_resolve_e(body, app(t4_init_tenv_sig(tsiglookup(nm, tctx.sigs)), opx_hid(ps, Nil)), tctx))
     VContractSig(nm, ps, reqs, enss) => if tctx.ops and sm_has(tctx.fns, "~ct " + nm) == 1 then st else let sg = tsiglookup(nm, tctx.sigs) in let tenv = t4_init_tenv_sig(sg) in VContractSig(nm, ps, t4_resolve_args(reqs, tenv, tctx), t4_resolve_args(enss, t4_env_res(sg, tenv), tctx))
     VLawDecl(nm, ps, body)           => VLawDecl(nm, ps, t4_resolve_e(body, opx_hid(ps, Nil), tctx))
@@ -4418,7 +4442,7 @@ fn t4_resolve_stmt(st, tctx) = match st
 fn t4_resolve_prog(prog, traits, impls, sigs, ctors) = t4_resolve_stmts(prog, {traits: traits, impls: impls, sigs: sigs, ctors: ctors, recs: tcollectr(prog), dsp: t4_disps(prog), gen: gn_any(sigs), ops: false, ds: Nil, fns: t4_fnset(prog, Nil), gl: Nil})
 ## the same walk with the operators: it runs before the checks of types, which know only numbers and texts
 fn t4_resolve_progx(prog, traits, impls, sigs, ctors) = opx_go(prog, {traits: traits, impls: impls, sigs: sigs, ctors: ctors, recs: tcollectr(prog), dsp: t4_disps(prog), gen: false, ops: true, ds: opx_dists(prog), fns: t4_fnset(prog, Nil), gl: Nil})
-fn opx_go(prog, c) = let c2 = opx_gl(prog, c) in let r = t4_resolve_stmts(prog, c2) in if isnil(c2.ds) == 1 then r else sp_go(r, prog, c2, Nil)
+fn opx_go(prog, c) = let c2 = gd_ctx(opx_gl(prog, c), prog) in let r = t4_resolve_stmts(prog, c2) in if isnil(c2.ds) == 1 then r else sp_go(r, prog, c2, Nil)
 ## `fn twice(x) = x + x` called with an Hour (`mod 24`) has to add as hours do. The value is a plain number when the program runs, so the function is written
 ## once more for that type: __sp_5_twice_4_Hour. Copies made by copies come after, until there is no new one.
 fn sp_go(r, prog, c, done) = let nw = sp_new(sp_stmts(r, Nil), done, Nil) in if isnil(nw) == 1 then r else if len(done) > 2000 then ctfail("lume: compile error [T0401]: a generic function makes copies of itself without end\n") else let k = sp_mks(nw, prog) in app(r, sp_go(t4_resolve_stmts(k, sp_sigs(c, app(tcollects(k), c.sigs))), prog, c, app(nw, done)))
@@ -4566,7 +4590,8 @@ fn opx_rtm(m, ms) = match ms
     Nil        => ""
     Cons(h, t) => if h.op == m then t4_ty_name(h.rt) else opx_rtm(m, t)
 ## str(x), x[i] and print x, where an impl says how
-fn opx_call(nm, args, tenv, c) = if nf_tyapp(nm) == 1 and len(args) == 1 and (opx_var(ps_index_base(nm), tenv, c.gl) != "" or omem("__tr_index", c.dsp) == 1 and opx_inenv(ps_index_base(nm), tenv)) then opx_call("lidx", Cons(Var(ps_index_base(nm)), args), tenv, c) else if nm == "str" and len(args) == 1 then opx_show(pathd(args), tenv, c) else if nm == "__lume_text" and len(args) == 1 then opx_hole(pathd(args), tenv, c) else if nm == "lidx" and len(args) == 2 then (let t = t4_expr_tyname(pathd(args), tenv, c) in if t != "" and t4_impl_op("index", t, c.impls) == 1 then s_one(Call("__impl_" + t + "_index", t4_resolve_args(args, tenv, c))) else if t == "" and omem("__tr_index", c.dsp) == 1 and opx_isdyn(pathd(args)) == false then s_one(Call("__tr_index", t4_resolve_args(args, tenv, c))) else Nil) else if nm == "__lume_slice" or nm == "__lume_idx_end" or nm == "__lume_get" or nm == "__lume_set" then opx_ix(nm, args, tenv, c) else if nm == "__lume_dot" then (if isnil(tsiglookup("tensor_dot", c.sigs)) == 0 then s_one(Call("tensor_dot", t4_resolve_args(args, tenv, c))) else Nil) else if (nm == "__lume_p_pull" or nm == "__lume_p_list") and len(args) == 1 then opx_iter(nm, pathd(args), tenv, c) else if nm == "__lume_keyx" then s_one(opx_keyx(pathd(args), pathd(droponce(args)), tenv, c)) else if nm == "__lume_alt" then s_one(opx_alt(t4_expr_tyname(pathd(args), tenv, c), pathd(droponce(args)), droponce(droponce(droponce(args))), tenv, c)) else if slice(nm, 0, 2) == "__" then opx_text(nm, args, tenv, c) else Nil
+fn opx_call(nm, args, tenv, c) = let gd = (if sm_has(c.fns, "~gd") == 1 then gd_call1(nm, args, tenv, c) else Nil) in if isnil(gd) == 0 then gd else opx_call0(nm, args, tenv, c)
+fn opx_call0(nm, args, tenv, c) = if nm == "__lume_pow" and len(args) == 2 and sm_has(c.fns, "tensor_is") == 1 and gd_powt(t4_expr_tyname(ohd_e(args), tenv, c)) then (let y = Call("tz_bin", Cons(Num(6), Cons(Var("_gl"), s_one(Var("_gr"))))) in s_one(LetIn("_gl", t4_resolve_e(ohd_e(args), tenv, c), LetIn("_gr", t4_resolve_e(ohd_e(ptl(args)), tenv, c), If(Call("tensor_is", s_one(Var("_gl"))), y, If(Call("tensor_is", s_one(Var("_gr"))), y, Call(nm, Cons(Var("_gl"), s_one(Var("_gr")))))))))) else if nf_tyapp(nm) == 1 and len(args) == 1 and (opx_var(ps_index_base(nm), tenv, c.gl) != "" or omem("__tr_index", c.dsp) == 1 and opx_inenv(ps_index_base(nm), tenv)) then opx_call("lidx", Cons(Var(ps_index_base(nm)), args), tenv, c) else if nm == "str" and len(args) == 1 then opx_show(pathd(args), tenv, c) else if nm == "__lume_text" and len(args) == 1 then opx_hole(pathd(args), tenv, c) else if nm == "lidx" and len(args) == 2 then (let t = t4_expr_tyname(pathd(args), tenv, c) in if t != "" and t4_impl_op("index", t, c.impls) == 1 then s_one(Call("__impl_" + t + "_index", t4_resolve_args(args, tenv, c))) else if t == "" and omem("__tr_index", c.dsp) == 1 and opx_isdyn(pathd(args)) == false then s_one(Call("__tr_index", t4_resolve_args(args, tenv, c))) else Nil) else if nm == "__lume_slice" or nm == "__lume_idx_end" or nm == "__lume_get" or nm == "__lume_set" then opx_ix(nm, args, tenv, c) else if nm == "__lume_dot" then (if isnil(tsiglookup("tensor_dot", c.sigs)) == 0 then s_one(Call("tensor_dot", t4_resolve_args(args, tenv, c))) else Nil) else if (nm == "__lume_p_pull" or nm == "__lume_p_list") and len(args) == 1 then opx_iter(nm, pathd(args), tenv, c) else if nm == "__lume_keyx" then s_one(opx_keyx(pathd(args), pathd(droponce(args)), tenv, c)) else if nm == "__lume_alt" then s_one(opx_alt(t4_expr_tyname(pathd(args), tenv, c), pathd(droponce(args)), droponce(droponce(droponce(args))), tenv, c)) else if slice(nm, 0, 2) == "__" then opx_text(nm, args, tenv, c) else Nil
 ## __lume_alt(value, plain call, type, test, call, type, test, call ..): see ag_alt
 fn opx_alt(ty, plain, xs, tenv, c) = match xs
     Nil        => t4_resolve_e(plain, tenv, c)
@@ -6202,3 +6227,147 @@ fn opx_mhas(cnm, impls) = match impls
 fn opx_msame(cnm, ty, impls, sigs) = match impls
     Nil        => true
     Cons(h, t) => (tr_hasm(cnm, h.mths) == false or t4_sig_ret_tyname(tsiglookup("__impl_" + h.tty + "_" + cnm, sigs)) == ty) and opx_msame(cnm, ty, t, sigs)
+
+## --- functions that a gradient goes through ---------------------------------------------------------------------------------------------
+## While tensor_grad works, the numbers with a point that f was given are tensors of one number, which remember what is done with them. In the functions that can be
+## reached from f, an operation of numbers looks for them first; every other function is as it was. c.fns has "~gd NAME" for each such function, and "~gd" inside one.
+fn gd_lib(nm) = kx_pre(nm, "tensor_") or kx_pre(nm, "tz_") or kx_pre(nm, "nda_") or kx_pre(nm, "__impl_Tensor_") or kx_pre(nm, "__tr_")
+fn gd_op(nm) = nm == "tensor_grad" or nm == "tensor_value_and_grad" or nm == "tensor_jvp" or nm == "tensor_vjp"
+fn gd_ctx(c, prog) = if sm_has(c.fns, "tensor_grad") == 0 then c else let m = gd_index(prog, Nil) in let r = gd_roots(prog, m, {seen: Nil, any: false}) in if isnil(r.seen) == 1 and r.any == false then c else gd_with(c, gd_mark((if r.any then gd_vals(prog, prog, m, r) else r).seen, c.fns))
+fn gd_with(c, fns) = {traits: c.traits, impls: c.impls, sigs: c.sigs, ctors: c.ctors, recs: c.recs, dsp: c.dsp, gen: c.gen, ops: c.ops, ds: c.ds, fns: fns, gl: c.gl}
+fn gd_in(c, nm) = if sm_has(c.fns, "~gd " + nm) == 1 then gd_with(c, sm_put(c.fns, "~gd", 1)) else c
+fn gd_mark(xs, m) = match xs
+    Nil        => m
+    Cons(h, t) => gd_mark(t, sm_put(m, "~gd " + h, 1))
+## the body of each function by its name, and by ".NAME" the functions that are the method NAME of some type
+fn gd_index(prog, m) = match prog
+    Nil        => m
+    Cons(h, t) => gd_index(t, match h
+        Fn(nm, ps, b)          => sm_put(m, nm, {ps: ps, b: b})
+        ImplDecl(tnm, tty, ms) => if tty == "Tensor" then m else gd_meths(ms, m)
+        _                      => m)
+fn gd_meths(ms, m) = match ms
+    Nil        => m
+    Cons(h, t) => gd_meths(t, sm_put(m, "." + h.op, Cons(h.mangled, match sm_get(m, "." + h.op)
+        Cons(v, r) => v
+        _          => Nil)))
+fn gd_go(nm, m, r) = if omem(nm, r.seen) == 1 or gd_lib(nm) then r else match sm_get(m, nm)
+    Cons(f, q) => gd_walk(f.b, m, {seen: Cons(nm, r.seen), any: r.any})
+    _          => r
+fn gd_gol(ns, m, r) = match ns
+    Nil        => r
+    Cons(h, t) => gd_gol(t, m, gd_go(h, m, r))
+fn gd_meth(nm, m, r) = match sm_get(m, "." + nm)
+    Cons(v, q) => gd_gol(v, m, r)
+    _          => r
+fn gd_walk(e, m, r) = match e
+    Call(nm, args)  => gd_walkl(args, m, if nm == "_call" then (if gd_isfn(args, m) then r else {seen: r.seen, any: true}) else gd_meth(nm, m, gd_go(nm, m, r)))
+    Var(nm)         => gd_go(nm, m, r)
+    Bin(op, a, b)   => gd_walk(b, m, gd_walk(a, m, if opx_mth(op) == "" then r else gd_meth("r" + opx_mth(op), m, gd_meth(opx_mth(op), m, r))))
+    If(c, t, e2)    => gd_walk(e2, m, gd_walk(t, m, gd_walk(c, m, r)))
+    LetIn(nm, v, b) => gd_walk(b, m, gd_walk(v, m, r))
+    Field(o, nm)    => gd_walk(o, m, gd_meth("__prop_" + nm, m, r))
+    Rec(items)      => gd_walki(items, m, r)
+    RecT(tn, items) => gd_walki(items, m, r)
+    Match(sc, arms) => gd_walka(arms, m, gd_walk(sc, m, r))
+    _               => gd_walkl(ex_kids(e), m, r)
+fn gd_isfn(args, m) = match ohd_e(args)
+    Var(nm)                => sm_has(m, nm) == 1
+    LambdaE(ps, ts, rt, b) => true
+    _                      => false
+fn gd_walkl(xs, m, r) = match xs
+    Nil        => r
+    Cons(h, t) => gd_walkl(t, m, gd_walk(h, m, r))
+fn gd_walki(xs, m, r) = match xs
+    Nil        => r
+    Cons(h, t) => gd_walki(t, m, gd_walk(h.val, m, r))
+fn gd_walka(xs, m, r) = match xs
+    Nil        => r
+    Cons(h, t) => gd_walka(t, m, gd_walk(h.body, m, r))
+## where gradients are asked for: the function they are asked of, and the one that holds the lambda
+fn gd_roots(prog, m, r) = match prog
+    Nil        => r
+    Cons(h, t) => gd_roots(t, m, match h
+        Fn(nm, ps, b)    => if gd_lib(nm) then r else gd_rt(nm, b, m, r)
+        Print(v)         => gd_rt("~top", v, m, r)
+        ExprS(v)         => gd_rt("~top", v, m, r)
+        ConstDecl(nm, v) => gd_rt("~top", v, m, r)
+        _                => r)
+fn gd_rt(nm, b, m, r) = let fs = gd_asks(b, Nil) in if isnil(fs) == 1 then r else let w = gd_rtl(fs, m, r) in {seen: if gd_lams(fs) and omem(nm, w.seen) == 0 then Cons(nm, w.seen) else w.seen, any: w.any}
+fn gd_rtl(fs, m, r) = match fs
+    Nil        => r
+    Cons(h, t) => gd_rtl(t, m, match h
+        Var(nm)                => if sm_has(m, nm) == 1 then gd_go(nm, m, r) else {seen: r.seen, any: true}
+        LambdaE(ps, ts, rt, b) => gd_walk(b, m, r)
+        _                      => gd_walk(h, m, {seen: r.seen, any: true}))
+fn gd_lams(fs) = match fs
+    Nil        => false
+    Cons(h, t) => match h
+        Var(nm) => gd_lams(t)
+        _       => true
+fn gd_asks(e, acc) = match e
+    Call(nm, args)  => gd_asksl(args, if gd_op(nm) and isnil(args) == 0 then Cons(ohd_e(args), acc) else acc)
+    Bin(op, a, b)   => gd_asks(b, gd_asks(a, acc))
+    If(c, t, e2)    => gd_asks(e2, gd_asks(t, gd_asks(c, acc)))
+    LetIn(nm, v, b) => gd_asks(b, gd_asks(v, acc))
+    Field(o, nm)    => gd_asks(o, acc)
+    Rec(items)      => gd_asksi(items, acc)
+    RecT(tn, items) => gd_asksi(items, acc)
+    Match(sc, arms) => gd_asksa(arms, gd_asks(sc, acc))
+    _               => gd_asksl(ex_kids(e), acc)
+fn gd_asksl(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => gd_asksl(t, gd_asks(h, acc))
+fn gd_asksi(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => gd_asksi(t, gd_asks(h.val, acc))
+fn gd_asksa(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => gd_asksa(t, gd_asks(h.body, acc))
+## a gradient of a function that is not known by its name: every function that the program uses as a value, and every one that holds a lambda
+fn gd_vals(prog, all, m, r) = match prog
+    Nil        => r
+    Cons(h, t) => gd_vals(t, all, m, match h
+        Fn(nm, ps, b)    => if gd_lib(nm) or kx_pre(nm, "__lume_") then r else gd_val(nm, b, m, r)
+        Print(v)         => gd_val("~top", v, m, r)
+        ExprS(v)         => gd_val("~top", v, m, r)
+        ConstDecl(nm, v) => gd_val("~top", v, m, r)
+        _                => r)
+fn gd_val(nm, b, m, r) = let v = gd_vars(b, m, {seen: Nil, any: false}) in let w = gd_gol(v.seen, m, r) in if v.any and omem(nm, w.seen) == 0 then gd_walk(b, m, {seen: Cons(nm, w.seen), any: true}) else w
+fn gd_vars(e, m, r) = match e
+    Var(nm)                => if sm_has(m, nm) == 1 and omem(nm, r.seen) == 0 then {seen: Cons(nm, r.seen), any: r.any} else r
+    LambdaE(ps, ts, rt, b) => gd_vars(b, m, {seen: r.seen, any: true})
+    Call(nm, args)         => gd_varsl(args, m, r)
+    Bin(op, a, b)          => gd_vars(b, m, gd_vars(a, m, r))
+    If(c, t, e2)           => gd_vars(e2, m, gd_vars(t, m, gd_vars(c, m, r)))
+    LetIn(nm, v, b)        => gd_vars(b, m, gd_vars(v, m, r))
+    Field(o, nm)           => gd_vars(o, m, r)
+    Rec(items)             => gd_varsi(items, m, r)
+    RecT(tn, items)        => gd_varsi(items, m, r)
+    Match(sc, arms)        => gd_varsa(arms, m, gd_vars(sc, m, r))
+    _                      => gd_varsl(ex_kids(e), m, r)
+fn gd_varsl(xs, m, r) = match xs
+    Nil        => r
+    Cons(h, t) => gd_varsl(t, m, gd_vars(h, m, r))
+fn gd_varsi(xs, m, r) = match xs
+    Nil        => r
+    Cons(h, t) => gd_varsi(t, m, gd_vars(h.val, m, r))
+fn gd_varsa(xs, m, r) = match xs
+    Nil        => r
+    Cons(h, t) => gd_varsa(t, m, gd_vars(h.body, m, r))
+## `a * b` inside such a function: tensors when one of the two is, the operation it was if not
+fn gd_flt(t) = t == "f64" or t == "f32" or t == "decimal"
+fn gd_num1(t) = gd_flt(t) or t == "" or t == "any" or t == "int"
+fn gd_kop(op) = if op == "+" then 0 else if op == "-" then 1 else if op == "*" then 2 else if op == "/" then 3 else if op == "%" then 7 else 0 - 1
+fn gd_bin(op, a, b, ty, c) = if opx_mth(op) == "" or op == "@" or gd_num1(ty.l) == false or gd_num1(ty.r) == false or ty.l == "int" and ty.r == "int" then opx_bin(op, a, b, ty, c) else LetIn("_gl", a, LetIn("_gr", b, let y = gd_two(op) in If(Call("tensor_is", s_one(Var("_gl"))), y, If(Call("tensor_is", s_one(Var("_gr"))), y, opx_bin(op, Var("_gl"), Var("_gr"), ty, c)))))
+fn gd_two(op) = if gd_kop(op) >= 0 then Call("tz_bin", Cons(Num(gd_kop(op)), Cons(Var("_gl"), s_one(Var("_gr"))))) else if op == "==" then Call("tensor_same", Cons(Var("_gl"), s_one(Var("_gr")))) else if op == "!=" then Bin("==", Call("tensor_same", Cons(Var("_gl"), s_one(Var("_gr")))), Num(0)) else Bin(op, Call("tensor_order", Cons(Var("_gl"), s_one(Var("_gr")))), Num(0))
+fn gd_powt(t) = t == "" or t == "any" or t == "Tensor" or gd_flt(t)
+## the functions of numbers that the language has, over a value that may be followed
+fn gd_fn(nm) = if nm == "f64" or nm == "__lume_p_tof" then "f64" else if nm == "__lume_p_f32" then "f32" else if kx_pre(nm, "f64_") then slice(nm, 4, count(nm)) else ""
+fn gd_fn1(w) = w == "f64" or w == "f32" or w == "sqrt" or w == "exp" or w == "log" or w == "log10" or w == "sin" or w == "cos" or w == "tan" or w == "abs" or w == "floor" or w == "ceil" or w == "round" or w == "int" or w == "bits" or w == "is_nan"
+fn gd_call1(nm, args, tenv, c) =
+    let w = gd_fn(nm) in
+    if len(args) == 1 and gd_fn1(w) then (let a = t4_resolve_e(ohd_e(args), tenv, c) in s_one(LetIn("_gl", a, If(Call("tensor_is", s_one(Var("_gl"))), Call("tensor_fn", Cons(Str(w), s_one(Var("_gl")))), Call(nm, s_one(Var("_gl")))))))
+    else if len(args) == 2 and (w == "pow" or w == "atan2") then (let a = t4_resolve_e(ohd_e(args), tenv, c) in let b = t4_resolve_e(ohd_e(ptl(args)), tenv, c) in let y = Call("tensor_fn2", Cons(Str(w), Cons(Var("_gl"), s_one(Var("_gr"))))) in s_one(LetIn("_gl", a, LetIn("_gr", b, If(Call("tensor_is", s_one(Var("_gl"))), y, If(Call("tensor_is", s_one(Var("_gr"))), y, Call(nm, Cons(Var("_gl"), s_one(Var("_gr"))))))))))
+    else if (nm == "str" or nm == "__lume_text") and len(args) == 1 and gd_flt(t4_expr_tyname(ohd_e(args), tenv, c)) then (let a = t4_resolve_e(ohd_e(args), tenv, c) in s_one(LetIn("_gl", a, If(Call("tensor_is", s_one(Var("_gl"))), Call("tensor_text", s_one(Var("_gl"))), Call(nm, s_one(Var("_gl")))))))
+    else Nil
