@@ -2,6 +2,7 @@
 ## `sgd_step_mlp2` / `adam_step_mlp2`, `safetensors` / `onnx` Export, and PTX/SPIR-V Kernel Codegen.
 use std/tensor
 use std/ndarray
+use std/onnx
 
 fn nn_col_sum_step(t, r, c, rmax) = if r >= rmax then 0 else tensor_get(t, r, c) + nn_col_sum_step(t, r + 1, c, rmax)
 
@@ -249,127 +250,32 @@ fn onnx_write_bin(path, m, name) =
     } in
     if nda_onnx_write(path, spec) then 1 else 0
 
-fn nn_pb_varint(buf, off, end, mult, acc) =
-    if off >= end then {ok: false, val: 0, next: off}
-    else
-        let b = buf_get(buf, off) in
-        let v = acc + bit_and(b, 127) * mult in
-        if b < 128 then {ok: true, val: v, next: off + 1}
-        else nn_pb_varint(buf, off + 1, end, mult * 128, v)
-
-fn nn_pb_parse_opset(buf, off, end, ver) =
-    if off == end then {ok: true, ver: ver}
-    else if off > end then {ok: false, ver: 0}
-    else
-        let tag = nn_pb_varint(buf, off, end, 1, 0) in
-        if not tag.ok or tag.val <= 0 then {ok: false, ver: 0}
-        else
-            let fno = tag.val / 8 in
-            let wty = tag.val % 8 in
-            if wty == 0 then
-                let v = nn_pb_varint(buf, tag.next, end, 1, 0) in
-                if not v.ok then {ok: false, ver: 0}
-                else nn_pb_parse_opset(buf, v.next, end, if fno == 2 then v.val else ver)
-            else if wty == 2 then
-                let ln = nn_pb_varint(buf, tag.next, end, 1, 0) in
-                if not ln.ok or ln.next + ln.val > end then {ok: false, ver: 0}
-                else nn_pb_parse_opset(buf, ln.next + ln.val, end, ver)
-            else {ok: false, ver: 0}
-
-fn nn_pb_parse_tensor_last_w(buf, off, end, dt_code, raw_off, raw_len) =
-    if off == end then
-        if raw_len <= 0 then {ok: false, bytes: 0, last_w: 0}
-        else if dt_code == 11 and raw_len >= 8 and raw_len % 8 == 0 then
-            let v = f64_from_bits(buf_get_u64le(buf, raw_off + raw_len - 8)) in
-            {ok: true, bytes: raw_len, last_w: nn_round_i64(v)}
-        else if dt_code == 1 and raw_len >= 4 and raw_len % 4 == 0 then
-            let u = nda_read_u32le(buf, raw_off + raw_len - 4) in
-            let v = f64_from_bits(nda_f32_to_f64_bits(u)) in
-            {ok: true, bytes: raw_len, last_w: nn_round_i64(v)}
-        else {ok: false, bytes: raw_len, last_w: 0}
-    else if off > end then {ok: false, bytes: 0, last_w: 0}
-    else
-        let tag = nn_pb_varint(buf, off, end, 1, 0) in
-        if not tag.ok or tag.val <= 0 then {ok: false, bytes: 0, last_w: 0}
-        else
-            let fno = tag.val / 8 in
-            let wty = tag.val % 8 in
-            if wty == 0 then
-                let v = nn_pb_varint(buf, tag.next, end, 1, 0) in
-                if not v.ok then {ok: false, bytes: 0, last_w: 0}
-                else nn_pb_parse_tensor_last_w(buf, v.next, end, if fno == 2 then v.val else dt_code, raw_off, raw_len)
-            else if wty == 2 then
-                let ln = nn_pb_varint(buf, tag.next, end, 1, 0) in
-                if not ln.ok or ln.next + ln.val > end then {ok: false, bytes: 0, last_w: 0}
-                else if fno == 9 then
-                    nn_pb_parse_tensor_last_w(buf, ln.next + ln.val, end, dt_code, ln.next, ln.val)
-                else
-                    nn_pb_parse_tensor_last_w(buf, ln.next + ln.val, end, dt_code, raw_off, raw_len)
-            else {ok: false, bytes: 0, last_w: 0}
-
-fn nn_pb_walk_graph(buf, off, end, st) =
-    if off == end then st
-    else if off > end then {ok: false, nodes: 0, init_bytes: 0, last_w: 0}
-    else
-        let tag = nn_pb_varint(buf, off, end, 1, 0) in
-        if not tag.ok or tag.val <= 0 then {ok: false, nodes: 0, init_bytes: 0, last_w: 0}
-        else
-            let fno = tag.val / 8 in
-            let wty = tag.val % 8 in
-            if wty != 2 then {ok: false, nodes: 0, init_bytes: 0, last_w: 0}
-            else
-                let ln = nn_pb_varint(buf, tag.next, end, 1, 0) in
-                if not ln.ok or ln.val < 0 or ln.next + ln.val > end then {ok: false, nodes: 0, init_bytes: 0, last_w: 0}
-                else
-                    let nx = ln.next + ln.val in
-                    if fno == 1 then
-                        nn_pb_walk_graph(buf, nx, end, {st with nodes: st.nodes + 1})
-                    else if fno == 5 then
-                        let tp = nn_pb_parse_tensor_last_w(buf, ln.next, nx, 0, 0, 0) in
-                        if not tp.ok then {ok: false, nodes: 0, init_bytes: 0, last_w: 0}
-                        else nn_pb_walk_graph(buf, nx, end, {st with init_bytes: st.init_bytes + tp.bytes, last_w: tp.last_w})
-                    else
-                        nn_pb_walk_graph(buf, nx, end, st)
-
-fn nn_pb_walk_model(buf, off, end, st) =
-    if off == end then st
-    else if off > end then {ok: false, ir: 0, opset: 0, nodes: 0, init_bytes: 0, last_w: 0}
-    else
-        let tag = nn_pb_varint(buf, off, end, 1, 0) in
-        if not tag.ok or tag.val <= 0 then {ok: false, ir: 0, opset: 0, nodes: 0, init_bytes: 0, last_w: 0}
-        else
-            let fno = tag.val / 8 in
-            let wty = tag.val % 8 in
-            if wty == 0 then
-                let v = nn_pb_varint(buf, tag.next, end, 1, 0) in
-                if not v.ok then {ok: false, ir: 0, opset: 0, nodes: 0, init_bytes: 0, last_w: 0}
-                else nn_pb_walk_model(buf, v.next, end, if fno == 1 then {st with ir: v.val} else st)
-            else if wty == 2 then
-                let ln = nn_pb_varint(buf, tag.next, end, 1, 0) in
-                if not ln.ok or ln.val < 0 or ln.next + ln.val > end then {ok: false, ir: 0, opset: 0, nodes: 0, init_bytes: 0, last_w: 0}
-                else
-                    let nx = ln.next + ln.val in
-                    if fno == 7 then
-                        let g = nn_pb_walk_graph(buf, ln.next, nx, {ok: true, nodes: 0, init_bytes: 0, last_w: 0}) in
-                        if not g.ok then {ok: false, ir: 0, opset: 0, nodes: 0, init_bytes: 0, last_w: 0}
-                        else nn_pb_walk_model(buf, nx, end, {st with nodes: g.nodes, init_bytes: g.init_bytes, last_w: g.last_w})
-                    else if fno == 8 then
-                        let op = nn_pb_parse_opset(buf, ln.next, nx, 0) in
-                        if not op.ok then {ok: false, ir: 0, opset: 0, nodes: 0, init_bytes: 0, last_w: 0}
-                        else nn_pb_walk_model(buf, nx, end, {st with opset: op.ver})
-                    else
-                        nn_pb_walk_model(buf, nx, end, st)
-            else {ok: false, ir: 0, opset: 0, nodes: 0, init_bytes: 0, last_w: 0}
+## Single ONNX protobuf reader: delegates directly to `onnx.src` (`ox_read_file`).
+fn nn_ox_last_weight(inits, last_w) = match inits
+    Nil => last_w
+    Cons(t, r) =>
+        let raw = t.raw_data in
+        let n = buf_len(raw) in
+        let w =
+            if t.dtype == "f64" and n >= 8 and n % 8 == 0 then
+                nn_round_i64(f64_from_bits(buf_get_u64le(raw, n - 8)))
+            else if t.dtype == "f32" and n >= 4 and n % 4 == 0 then
+                let u = nda_read_u32le(raw, n - 4) in
+                nn_round_i64(f64_from_bits(nda_f32_to_f64_bits(u)))
+            else last_w in
+        nn_ox_last_weight(r, w)
 
 fn onnx_parse_bin_file(path) =
-    let rd = nda_read_buf_file(path) in
-    if not rd.ok or buf_len(rd.buf) < 8 then {ok: 0, ir_version: 0, opset: 0, nodes: 0, last_w: 0}
+    let rd = ox_read_file(path) in
+    if not rd.ok then {ok: 0, ir_version: 0, opset: 0, nodes: 0, last_w: 0}
     else
-        let st = nn_pb_walk_model(rd.buf, 0, buf_len(rd.buf), {ok: true, ir: 0, opset: 0, nodes: 0, init_bytes: 0, last_w: 0}) in
-        if not st.ok or st.ir <= 0 or st.opset <= 0 or st.nodes <= 0 or st.init_bytes <= 0 then
-            {ok: 0, ir_version: st.ir, opset: st.opset, nodes: st.nodes, last_w: 0}
+        let m = rd.model in
+        let n_nodes = ox_len(m.nodes) in
+        let n_inits = ox_len(m.initializers) in
+        if m.ir_version <= 0 or m.opset <= 0 or n_nodes <= 0 or n_inits <= 0 then
+            {ok: 0, ir_version: m.ir_version, opset: m.opset, nodes: n_nodes, last_w: 0}
         else
-            {ok: 1, ir_version: st.ir, opset: st.opset, nodes: st.nodes, last_w: st.last_w}
+            {ok: 1, ir_version: m.ir_version, opset: m.opset, nodes: n_nodes, last_w: nn_ox_last_weight(m.initializers, 0)}
 
 ## Reverse-mode Wengert tape autodiff (`ad_tape_new`, `ad_var`, `ad_add`, `ad_sub`, `ad_mul`, `ad_div`,
 ## `ad_relu`, `ad_tanh_milli`, `ad_sigmoid_milli`, `ad_exp_milli`, `ad_backward`) in milliscale (1000 = 1.0).
@@ -635,3 +541,41 @@ fn test_the_functions_of_a_layer() = relu([-1.0, 2.0]).to_list() == [0.0, 2.0] a
 fn test_the_losses() = nn_close(f64(cross_entropy([[0.0, 0.0]], [1])), 0.6931471805599453) and nn_close(f64(mse([1.0, 3.0], [1.0, 1.0])), 2.0) and nn_close(f64(mae([1.0, 3.0], [1.0, 1.0])), 1.0) and nn_close(f64(binary_cross_entropy([0.0], [1.0])), 0.6931471805599453)
 fn test_dropout() = dropout([1.0, 2.0], 0.0, 1).to_list() == [1.0, 2.0] and dropout([1.0, 2.0, 3.0], 0.5, 3).to_list() == dropout([1.0, 2.0, 3.0], 0.5, 3).to_list()
 fn test_accuracy() = nn_close(accuracy([[1.0, 2.0], [3.0, 1.0]], [1, 1]), 0.5)
+
+fn nn_train_sgd_steps(m, x, y, k, lr) =
+    if k <= 0 then m
+    else
+        let g = mlp2_grad(m, x, y) in
+        nn_train_sgd_steps(sgd_step_mlp2(m, g, lr), x, y, k - 1, lr)
+
+fn nn_max_abs_diff_2d(ox_arr, ref_t, r, c, rows, cols, best) =
+    if r >= rows then best
+    else if c >= cols then nn_max_abs_diff_2d(ox_arr, ref_t, r + 1, 0, rows, cols, best)
+    else
+        let ov = nda_get(ox_arr, [r, c]) in
+        let rv = f64(tensor_get(ref_t, r, c)) in
+        let d = f64_abs(ov - rv) in
+        nn_max_abs_diff_2d(ox_arr, ref_t, r, c + 1, rows, cols, if d > best then d else best)
+
+fn test_nn_train_export_onnx_and_ox_run_parity() =
+    let w1 = {rows: 2, cols: 2, data: [1, 0, 0, 1]} in
+    let b1 = {rows: 1, cols: 2, data: [0, 0]} in
+    let w2 = {rows: 2, cols: 2, data: [1, 2, 2, 1]} in
+    let b2 = {rows: 1, cols: 2, data: [0, 0]} in
+    let m0 = mlp2_new(w1, b1, w2, b2) in
+    let x = {rows: 2, cols: 2, data: [4, 0, 0, 4]} in
+    let y = [0, 1] in
+    let l0 = mlp2_loss(m0, x, y) in
+    let m_tr = nn_train_sgd_steps(m0, x, y, 4, 1) in
+    let l1 = mlp2_loss(m_tr, x, y) in
+    let nn_out = mlp2_forward(m_tr, x) in
+    let p = "build/_ox_nn_rt_" + str(os_getpid()) + ".onnx" in
+    let wr = onnx_write_bin(p, m_tr, "mlp2_trained") in
+    let x_nda = nn_tensor_to_nda(x) in
+    let run = ox_run_file(p, [{name: "x", arr: x_nda}]) in
+    let _rm = fs_remove(p) in
+    let ox_out = if run.ok then (ox_nth(run.outputs, 0, None)).arr else None in
+    let max_diff = if ox_out != None then nn_max_abs_diff_2d(ox_out, nn_out, 0, 0, nn_out.rows, nn_out.cols, 0.0) else 999.0 in
+    l1 < l0 and wr == 1 and run.ok and ox_out != None and
+    ox_eq_dims(ox_out.shape, [nn_out.rows, nn_out.cols]) and
+    max_diff <= f64("1e-6")

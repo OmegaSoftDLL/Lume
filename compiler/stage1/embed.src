@@ -12,12 +12,25 @@
 ##   lsi_load_named(st, filename, src) -> {ok, state, value, output, error, steps, bytes}
 ##   lsi_call(st, name, args) -> {ok, state, value, output, error, steps, bytes}
 ##
-## C-ready flat text/int wrappers (one function per operation):
-##   lsi_c_new(), lsi_c_limit(h, steps, bytes), lsi_c_set(h, name, val_s),
-##   lsi_c_get(h, name), lsi_c_load(h, src), lsi_c_call(h, name, args_s),
-##   lsi_c_ok(h), lsi_c_value(h), lsi_c_error(h).
+## Handle-table C-ready API (in-memory state by handle id, JSON for lists/records):
+##   lsi_h_new() -> int
+##   lsi_h_free(h) -> int
+##   lsi_h_limit(h, steps, bytes) -> int
+##   lsi_h_load(h, text) -> int
+##   lsi_h_set_int(h, name, v) -> int
+##   lsi_h_set_str(h, name, v) -> int
+##   lsi_h_set_f64(h, name, v) -> int
+##   lsi_h_fn(h, name, f) -> int
+##   lsi_h_call(h, name, args_json) -> int
+##   lsi_h_kind(h) -> str
+##   lsi_h_int(h) -> int
+##   lsi_h_f64(h) -> f64
+##   lsi_h_str(h) -> str
+##   lsi_h_error(h) -> str
+##   lsi_h_output(h) -> str
 
 use lumec
+use std/json
 
 ## --- Small list/string/map helpers ------------------------------------------
 
@@ -436,6 +449,7 @@ fn lsi_new() = {
     fns: Nil,
     globals: Nil,
     global_slots: Nil,
+    global_slot_names: Nil,
     host_fns: Nil,
     cells: Nil,
     next_cell: 0,
@@ -1377,6 +1391,33 @@ fn lsi_sync_host_globals(st, host_globals, fns) = match host_globals
                 else lsi_sync_host_globals(st, rest, fns)
             None => lsi_sync_host_globals(st, rest, fns)
 
+fn lsi_extract_host_var_name(e) = match e
+    Call(nm, args) =>
+        if nm == "__lsi_host_var" then
+            match args
+                Cons(Str(k), Nil) => k
+                _ => ""
+        else if nm == "__lume_bool" then
+            match args
+                Cons(inner, Nil) => lsi_extract_host_var_name(inner)
+                _ => ""
+        else ""
+    _ => ""
+
+fn lsi_collect_slot_names(prog, acc) = match prog
+    Nil => acc
+    Cons(st, rest) => match st
+        ExprS(Call(nm, args)) =>
+            if nm == "__lume_global_set" then
+                match args
+                    Cons(Num(slot), Cons(rhs, Nil)) =>
+                        let vname = lsi_extract_host_var_name(rhs) in
+                        if vname != "" then lsi_collect_slot_names(rest, lsi_kv_set(acc, vname, str(slot)))
+                        else lsi_collect_slot_names(rest, acc)
+                    _ => lsi_collect_slot_names(rest, acc)
+            else lsi_collect_slot_names(rest, acc)
+        _ => lsi_collect_slot_names(rest, acc)
+
 fn lsi_load_named(st, filename, src) =
     let prep = lsi_prep_source(st, src) in
     let tr = if __lume_try_begin() == 0 then
@@ -1391,7 +1432,8 @@ fn lsi_load_named(st, filename, src) =
     else
         let fns0 = lsi_collect_fns(tr.prog, st.fns) in
         let fns1 = lsi_sync_host_globals(st, st.globals, fns0) in
-        let rt0 = {st with fns: fns1, prints: Nil, steps: 0, bytes: 0, source_name: filename, source_text: src, line_offset: prep.offset, ok: true, error: ""} in
+        let snames = lsi_app(lsi_collect_slot_names(tr.prog, Nil), st.global_slot_names) in
+        let rt0 = {st with fns: fns1, global_slot_names: snames, prints: Nil, steps: 0, bytes: 0, source_name: filename, source_text: src, line_offset: prep.offset, ok: true, error: ""} in
         let er = lsi_exec_stmts(tr.prog, rt0, LsiUnit) in
         if not er.ok then
             let em = lsi_strip_limit(er.err) in
@@ -1403,145 +1445,207 @@ fn lsi_load_named(st, filename, src) =
 
 fn lsi_load(st, src) = lsi_load_named(st, st.source_name, src)
 
-fn lsi_call(st, name, args) =
+fn lsi_call_raw(st, name, boxed_args) =
     let rt0 = {st with prints: Nil, steps: 0, bytes: 0, ok: true, error: ""} in
-    let boxed = lsi_box_list(args) in
-    let r = lsi_call_by_name(name, boxed, rt0) in
+    let r = lsi_call_by_name(name, boxed_args, rt0) in
     if not r.ok then
         let em = lsi_strip_limit(r.err) in
         let out = joinall(own lsi_rev(r.rt.prints)) in
-        {ok: false, state: {r.rt with ok: false, error: em}, value: 0, output: out, error: em, steps: r.rt.steps, bytes: r.rt.bytes}
+        {ok: false, state: {r.rt with ok: false, error: em}, val: LsiUnit, value: 0, output: out, error: em, steps: r.rt.steps, bytes: r.rt.bytes}
     else
         let out = joinall(own lsi_rev(r.rt.prints)) in
-        {ok: true, state: {r.rt with ok: true, error: ""}, value: lsi_unbox(r.val), output: out, error: "", steps: r.rt.steps, bytes: r.rt.bytes}
+        {ok: true, state: {r.rt with ok: true, error: ""}, val: r.val, value: lsi_unbox(r.val), output: out, error: "", steps: r.rt.steps, bytes: r.rt.bytes}
 
-## --- C-ready flat text/int handle wrappers (one function per operation) -----
-## Handle format (plain text, zero mutable host globals):
-##   line 0: "ok=<0|1>\tmax_steps=<n>\tmax_bytes=<n>"
-##   line 1: value (escaped)
-##   line 2: error (escaped)
-##   line 3: globals k=v separated by '\t' (escaped)
-##   line 4+: source text
+fn lsi_call(st, name, args) =
+    let cr = lsi_call_raw(st, name, lsi_box_list(args)) in
+    {ok: cr.ok, state: cr.state, value: cr.value, output: cr.output, error: cr.error, steps: cr.steps, bytes: cr.bytes}
 
-fn lsi_esc(s) = lsi_esc_go(s, 0, count(s), "")
+## --- In-memory handle table C-ready API (`lsi_h_*`) --------------------------
 
-fn lsi_esc_go(s, i, n, acc) =
-    if i >= n then acc
+const lsi_h_tab = __lume_cell_new({next_id: 1, slots: Nil})
+
+fn lsi_h_get_slot(h) =
+    if h <= 0 then None
     else
-        let c = ord_at(s, i) in
-        let ch = if c == 92 then "\\\\"
-                 else if c == 10 then "\\n"
-                 else if c == 9 then "\\t"
-                 else if c == 13 then "\\r"
-                 else slice(s, i, i + 1) in
-        lsi_esc_go(s, i + 1, n, acc + ch)
+        let tab = __lume_cell_get(lsi_h_tab) in
+        match lsi_kv_find(tab.slots, str(h))
+            Some(s) => s
+            None => None
 
-fn lsi_unesc(s) = lsi_unesc_go(s, 0, count(s), "")
+fn lsi_h_put_slot(h, slot) =
+    let tab = __lume_cell_get(lsi_h_tab) in
+    let _s = __lume_cell_set(lsi_h_tab, {tab with slots: lsi_kv_set(tab.slots, str(h), slot)}) in
+    1
 
-fn lsi_unesc_go(s, i, n, acc) =
-    if i >= n then acc
-    else if ord_at(s, i) == 92 and i + 1 < n then
-        let d = ord_at(s, i + 1) in
-        let ch = if d == 110 then "\n"
-                 else if d == 116 then "\t"
-                 else if d == 114 then "\r"
-                 else slice(s, i + 1, i + 2) in
-        lsi_unesc_go(s, i + 2, n, acc + ch)
-    else lsi_unesc_go(s, i + 1, n, acc + slice(s, i, i + 1))
+fn lsi_h_invalid_err(h) = "invalid handle: " + str(h)
 
-fn lsi_c_pack(ok, max_steps, max_bytes, val_s, err_s, globals_s, src) =
-    (if ok then "1" else "0") + "\t" + str(max_steps) + "\t" + str(max_bytes) + "\n" +
-    lsi_esc(val_s) + "\n" +
-    lsi_esc(err_s) + "\n" +
-    globals_s + "\n" +
-    src
+fn lsi_h_new() =
+    let tab = __lume_cell_get(lsi_h_tab) in
+    let id = tab.next_id in
+    let slot = {state: lsi_new(), ok: true, val: LsiUnit, err: "", out: ""} in
+    let _s = __lume_cell_set(lsi_h_tab, {next_id: id + 1, slots: lsi_kv_set(tab.slots, str(id), slot)}) in
+    id
 
-fn lsi_c_unpack(h) =
-    let p0 = lsi_find_ch(h, 10, 0, count(h)) in
-    if p0 < 0 then {ok: false, max_steps: 200000, max_bytes: 4194304, val_s: "", err_s: "invalid handle", globals_s: "", src: ""}
+fn lsi_h_free(h) =
+    if h <= 0 then 0
     else
-        let l0 = slice(h, 0, p0) in
-        let parts = lsi_split_ch(l0, 9) in
-        let ok = match lsi_nth(parts, 0)
-            Some(s) => s == "1"
-            None => false in
-        let ms = match lsi_nth(parts, 1)
-            Some(s) => if lsi_is_int_str(s) then toint(s) else 200000
-            None => 200000 in
-        let mb = match lsi_nth(parts, 2)
-            Some(s) => if lsi_is_int_str(s) then toint(s) else 4194304
-            None => 4194304 in
-        let p1 = lsi_find_ch(h, 10, p0 + 1, count(h)) in
-        let val_s = if p1 >= 0 then lsi_unesc(slice(h, p0 + 1, p1)) else "" in
-        let p2 = if p1 >= 0 then lsi_find_ch(h, 10, p1 + 1, count(h)) else 0 - 1 in
-        let err_s = if p2 >= 0 then lsi_unesc(slice(h, p1 + 1, p2)) else "" in
-        let p3 = if p2 >= 0 then lsi_find_ch(h, 10, p2 + 1, count(h)) else 0 - 1 in
-        let globals_s = if p3 >= 0 then slice(h, p2 + 1, p3) else "" in
-        let src = if p3 >= 0 then slice(h, p3 + 1, count(h)) else "" in
-        {ok: ok, max_steps: ms, max_bytes: mb, val_s: val_s, err_s: err_s, globals_s: globals_s, src: src}
+        let tab = __lume_cell_get(lsi_h_tab) in
+        let k = str(h) in
+        if not lsi_kv_has(tab.slots, k) then 0
+        else
+            let _s = __lume_cell_set(lsi_h_tab, {tab with slots: lsi_kv_del(tab.slots, k, Nil)}) in
+            1
 
-fn lsi_c_parse_scalar(s) =
-    if lsi_is_int_str(s) then toint(s)
-    else if s == "true" then true
-    else if s == "false" then false
-    else s
-
-fn lsi_c_apply_globals(st, gs) =
-    let items = lsi_split_ch(gs, 9) in
-    lsi_c_apply_globals_go(st, items)
-
-fn lsi_c_apply_globals_go(st, items) = match items
-    Nil => st
-    Cons(kv, rest) =>
-        let eq = lsi_find_ch(kv, 61, 0, count(kv)) in
-        if eq > 0 then
-            let k = lsi_unesc(slice(kv, 0, eq)) in
-            let v = lsi_unesc(slice(kv, eq + 1, count(kv))) in
-            lsi_c_apply_globals_go(lsi_set(st, k, lsi_c_parse_scalar(v)), rest)
-        else lsi_c_apply_globals_go(st, rest)
-
-fn lsi_c_new() = lsi_c_pack(true, 200000, 4194304, "", "", "", "")
-
-fn lsi_c_limit(h, steps, bytes) =
-    let u = lsi_c_unpack(h) in
-    lsi_c_pack(u.ok, steps, bytes, u.val_s, u.err_s, u.globals_s, u.src)
-
-fn lsi_c_set(h, name, val_s) =
-    let u = lsi_c_unpack(h) in
-    let entry = lsi_esc(name) + "=" + lsi_esc(val_s) in
-    let g2 = if u.globals_s == "" then entry else u.globals_s + "\t" + entry in
-    lsi_c_pack(true, u.max_steps, u.max_bytes, val_s, "", g2, u.src)
-
-fn lsi_c_get(h, name) =
-    let u = lsi_c_unpack(h) in
-    let st = lsi_c_apply_globals(lsi_limit(lsi_new(), u.max_steps, u.max_bytes), u.globals_s) in
-    let g = lsi_get(st, name) in
-    if g.found then lsi_val_str(lsi_box(g.value)) else ""
-
-fn lsi_c_load(h, src) =
-    let u = lsi_c_unpack(h) in
-    let st = lsi_c_apply_globals(lsi_limit(lsi_new(), u.max_steps, u.max_bytes), u.globals_s) in
-    let r = lsi_load(st, src) in
-    lsi_c_pack(r.ok, u.max_steps, u.max_bytes, lsi_val_str(lsi_box(r.value)), r.error, u.globals_s, src)
-
-fn lsi_c_call(h, name, args_s) =
-    let u = lsi_c_unpack(h) in
-    let st0 = lsi_c_apply_globals(lsi_limit(lsi_new(), u.max_steps, u.max_bytes), u.globals_s) in
-    let lr = lsi_load(st0, u.src) in
-    if not lr.ok then lsi_c_pack(false, u.max_steps, u.max_bytes, "", lr.error, u.globals_s, u.src)
+fn lsi_h_limit(h, steps, bytes) =
+    let slot = lsi_h_get_slot(h) in
+    if slot == None then 0
     else
-        let raw_args = if args_s == "" then Nil else lsi_split_ch(args_s, 9) in
-        let parsed = lsi_c_parse_args(raw_args) in
-        let cr = lsi_call(lr.state, name, parsed) in
-        lsi_c_pack(cr.ok, u.max_steps, u.max_bytes, lsi_val_str(lsi_box(cr.value)), cr.error, u.globals_s, u.src)
+        lsi_h_put_slot(h, {slot with state: lsi_limit(slot.state, steps, bytes), ok: true, err: ""})
 
-fn lsi_c_parse_args(xs) = match xs
+fn lsi_h_set_val(h, name, lval) =
+    let slot = lsi_h_get_slot(h) in
+    if slot == None then 0
+    else
+        let st0 = slot.state in
+        let st1 = {st0 with globals: lsi_kv_set(st0.globals, name, lval)} in
+        let st2 = match lsi_kv_find(st1.global_slot_names, name)
+            Some(skey) =>
+                match lsi_kv_find(st1.global_slots, skey)
+                    Some(LsiCell(cid)) => {st1 with cells: lsi_kv_set(st1.cells, str(cid), lval)}
+                    _ => {st1 with global_slots: lsi_kv_set(st1.global_slots, skey, lval)}
+            None => st1 in
+        lsi_h_put_slot(h, {slot with state: st2, ok: true, val: lval, err: ""})
+
+fn lsi_h_set_int(h, name, v) = lsi_h_set_val(h, name, LsiInt(v))
+fn lsi_h_set_str(h, name, v) = lsi_h_set_val(h, name, LsiStr(v))
+fn lsi_h_set_f64(h, name, v) = lsi_h_set_val(h, name, LsiF64(f64_bits(f64(v))))
+
+fn lsi_h_fn(h, name, f) =
+    let slot = lsi_h_get_slot(h) in
+    if slot == None then 0
+    else
+        lsi_h_put_slot(h, {slot with state: lsi_fn(slot.state, name, f), ok: true, err: ""})
+
+fn lsi_h_load(h, text) =
+    let slot = lsi_h_get_slot(h) in
+    if slot == None then 0
+    else
+        let lr = lsi_load(slot.state, text) in
+        let _p = lsi_h_put_slot(h, {state: lr.state, ok: lr.ok, val: lsi_box(lr.value), err: lr.error, out: lr.output}) in
+        if lr.ok then 1 else 0
+
+fn lsi_json_to_val(jv) =
+    let k = json_kind(jv) in
+    if k == "null" then LsiCtor("None", Nil)
+    else if k == "bool" then LsiBool(if json_bool(jv) then 1 else 0)
+    else if k == "num" then
+        if lsi_is_int_str(jv.s) then LsiInt(toint(jv.s))
+        else LsiF64(f64_bits(f64(jv.s)))
+    else if k == "str" then LsiStr(jv.s)
+    else if k == "arr" then lsi_json_list_to_val(jv.items)
+    else if k == "obj" then LsiRec("", lsi_json_fields_to_items(jv.fields))
+    else LsiUnit
+
+fn lsi_json_list_to_val(xs) = match xs
+    Nil => LsiCtor("Nil", Nil)
+    Cons(h, t) => LsiCtor("Cons", [lsi_json_to_val(h), lsi_json_list_to_val(t)])
+
+fn lsi_json_fields_to_items(fs) = match fs
     Nil => Nil
-    Cons(s, t) => Cons(lsi_c_parse_scalar(lsi_unesc(s)), lsi_c_parse_args(t))
+    Cons(f, t) => Cons({k: f.key, v: lsi_json_to_val(f.value)}, lsi_json_fields_to_items(t))
 
-fn lsi_c_ok(h) = if (lsi_c_unpack(h)).ok then 1 else 0
-fn lsi_c_value(h) = (lsi_c_unpack(h)).val_s
-fn lsi_c_error(h) = (lsi_c_unpack(h)).err_s
+fn lsi_json_items_to_vals(xs) = match xs
+    Nil => Nil
+    Cons(h, t) => Cons(lsi_json_to_val(h), lsi_json_items_to_vals(t))
+
+fn lsi_val_to_json(v) = match v
+    LsiInt(n) => jv_int(n)
+    LsiBool(b) => jv_bool(b != 0)
+    LsiChar(c) => jv_str(chr(c))
+    LsiStr(s) => jv_str(s)
+    LsiF64(bits) => jv_f64(f64_from_bits(bits))
+    LsiUnit => jv_null()
+    LsiCell(id) => jv_int(id)
+    LsiRec(tn, items) =>
+        if lsi_is_dec_val(v) then jv_num(lsi_dec_str(items))
+        else jv_obj(lsi_items_to_json_fields(items))
+    LsiCtor(tag, args) =>
+        if lsi_is_list_val(v) then
+            jv_arr(lsi_vals_to_json_list(lsi_val_list_elems(v, Nil)))
+        else if tag == "None" and lsi_len(args) == 0 then jv_null()
+        else if tag == "Some" and lsi_len(args) == 1 then
+            match args
+                Cons(a, Nil) => lsi_val_to_json(a)
+                _ => jv_null()
+        else jv_obj([jv_field("tag", jv_str(tag)), jv_field("args", jv_arr(lsi_vals_to_json_list(args)))])
+
+fn lsi_items_to_json_fields(items) = match items
+    Nil => Nil
+    Cons(it, t) => Cons(jv_field(it.k, lsi_val_to_json(it.v)), lsi_items_to_json_fields(t))
+
+fn lsi_vals_to_json_list(xs) = match xs
+    Nil => Nil
+    Cons(h, t) => Cons(lsi_val_to_json(h), lsi_vals_to_json_list(t))
+
+fn lsi_h_call(h, name, args_json) =
+    let slot = lsi_h_get_slot(h) in
+    if slot == None then 0
+    else
+        let jp = if args_json == "" then {ok: true, value: jv_arr(Nil), error: ""} else json_parse(args_json) in
+        if not jp.ok then
+            let _p = lsi_h_put_slot(h, {slot with ok: false, val: LsiUnit, err: "invalid args JSON: " + jp.error, out: ""}) in
+            0
+        else if json_kind(jp.value) != "arr" then
+            let _p = lsi_h_put_slot(h, {slot with ok: false, val: LsiUnit, err: "args_json must be a JSON array", out: ""}) in
+            0
+        else
+            let jargs = lsi_json_items_to_vals(jp.value.items) in
+            let cr = lsi_call_raw(slot.state, name, jargs) in
+            let _p = lsi_h_put_slot(h, {state: cr.state, ok: cr.ok, val: cr.val, err: cr.error, out: cr.output}) in
+            if cr.ok then 1 else 0
+
+fn lsi_h_kind(h) =
+    let slot = lsi_h_get_slot(h) in
+    if slot == None or not slot.ok then "error"
+    else match slot.val
+        LsiInt(_) => "int"
+        LsiF64(_) => "f64"
+        LsiStr(_) => "str"
+        LsiBool(_) => "bool"
+        LsiChar(_) => "str"
+        LsiUnit => "unit"
+        LsiCell(_) => "int"
+        LsiRec(_, _) => "record"
+        LsiCtor(_, _) => if lsi_is_list_val(slot.val) then "list" else "ctor"
+
+fn lsi_h_int(h) =
+    let slot = lsi_h_get_slot(h) in
+    if slot == None or not slot.ok then 0
+    else lsi_as_int(slot.val)
+
+fn lsi_h_f64(h) =
+    let slot = lsi_h_get_slot(h) in
+    if slot == None or not slot.ok then 0.0
+    else lsi_as_f64(slot.val)
+
+fn lsi_h_str(h) =
+    let slot = lsi_h_get_slot(h) in
+    if slot == None or not slot.ok then ""
+    else match slot.val
+        LsiStr(s) => s
+        LsiRec(_, _) => if lsi_is_dec_val(slot.val) then lsi_val_str(slot.val) else json_write(lsi_val_to_json(slot.val))
+        LsiCtor(_, _) => if lsi_is_list_val(slot.val) then json_write(lsi_val_to_json(slot.val)) else lsi_val_str(slot.val)
+        _ => lsi_val_str(slot.val)
+
+fn lsi_h_error(h) =
+    let slot = lsi_h_get_slot(h) in
+    if slot == None then lsi_h_invalid_err(h)
+    else slot.err
+
+fn lsi_h_output(h) =
+    let slot = lsi_h_get_slot(h) in
+    if slot == None then ""
+    else slot.out
 
 ## --- Self-tests (differential vs compiled lume_driver run + negatives) -----
 
@@ -1606,14 +1710,97 @@ fn test_lsi_host_fn_vars_and_call() =
     let g = lsi_get(cr.state, "bonus") in
     lr.ok and cr.ok and cr.value == 22 and g.found and g.value == 7
 
-fn test_lsi_c_wrappers() =
-    let h0 = lsi_c_new() in
-    let h1 = lsi_c_limit(h0, 50000, 1048576) in
-    let h2 = lsi_c_set(h1, "base", "100") in
-    let h3 = lsi_c_load(h2, "fn add_base(x: int) -> int = x + base\n") in
-    let h4 = lsi_c_call(h3, "add_base", "23") in
-    let gv = lsi_c_get(h4, "base") in
-    lsi_c_ok(h4) == 1 and lsi_c_value(h4) == "123" and gv == "100"
+fn lsi_h_call_n_times(h, fn_name, n) =
+    if n <= 0 then true
+    else
+        let ok = lsi_h_call(h, fn_name, "[1]") in
+        ok == 1 and lsi_h_call_n_times(h, fn_name, n - 1)
+
+fn test_lsi_h_persistent_globals_and_isolation() =
+    let h1 = lsi_h_new() in
+    let h2 = lsi_h_new() in
+    let _l1 = lsi_h_set_int(h1, "base", 10) in
+    let _l2 = lsi_h_set_str(h1, "tag", "alpha") in
+    let _l3 = lsi_h_set_f64(h1, "scale", 2.5) in
+    let _l4 = lsi_h_set_int(h2, "base", 100) in
+    let src1 = "let counter = __lume_cell_new(0)\nfn inc(d: int) -> int =\n    let v = __lume_cell_get(counter) + d\n    let _s = __lume_cell_set(counter, v)\n    v + base\nfn info() -> str = tag\nfn scaled(x: int) -> f64 = f64(x) * scale\n" in
+    let src2 = "let counter = __lume_cell_new(0)\nfn inc(d: int) -> int =\n    let v = __lume_cell_get(counter) + d\n    let _s = __lume_cell_set(counter, v)\n    v + base\n" in
+    let ld1 = lsi_h_load(h1, src1) in
+    let ld2 = lsi_h_load(h2, src2) in
+    let c1a = lsi_h_call(h1, "inc", "[5]") in
+    let v1a = lsi_h_int(h1) in
+    let c1b = lsi_h_call(h1, "inc", "[3]") in
+    let v1b = lsi_h_int(h1) in
+    let c2a = lsi_h_call(h2, "inc", "[7]") in
+    let v2a = lsi_h_int(h2) in
+    let cs = lsi_h_call(h1, "info", "[]") in
+    let vs = lsi_h_str(h1) in
+    let cf = lsi_h_call(h1, "scaled", "[4]") in
+    let vf = lsi_h_f64(h1) in
+    let _f1 = lsi_h_free(h1) in
+    let _f2 = lsi_h_free(h2) in
+    h1 != h2 and ld1 == 1 and ld2 == 1 and
+    c1a == 1 and v1a == 15 and
+    c1b == 1 and v1b == 18 and
+    c2a == 1 and v2a == 107 and
+    cs == 1 and vs == "alpha" and
+    cf == 1 and f64_abs(vf - 10.0) < 0.0001
+
+fn test_lsi_h_json_lists_records_and_host_fn() =
+    let h = lsi_h_new() in
+    let _hf = lsi_h_fn(h, "host_boost", |xs| match xs
+        Cons(a, Nil) => a + 100
+        _ => 0) in
+    let src = "fn sum_list(xs: list[int]) -> int = match xs\n    Nil => 0\n    Cons(a, t) => a + sum_list(t)\nfn mk_rec(a: int, b: str) -> any = {n: host_boost(a), label: b}\nfn mk_list(a: int) -> list[int] = [a, a + 1, a + 2]\nfn echo_obj(r: any) -> int = r.x + r.y\n" in
+    let ld = lsi_h_load(h, src) in
+    let c1 = lsi_h_call(h, "sum_list", "[[10, 20, 30]]") in
+    let k1 = lsi_h_kind(h) in
+    let v1 = lsi_h_int(h) in
+    let c2 = lsi_h_call(h, "mk_list", "[5]") in
+    let k2 = lsi_h_kind(h) in
+    let s2 = lsi_h_str(h) in
+    let c3 = lsi_h_call(h, "mk_rec", "[7, \"ok\"]") in
+    let k3 = lsi_h_kind(h) in
+    let s3 = lsi_h_str(h) in
+    let c4 = lsi_h_call(h, "echo_obj", "[{\"x\": 4, \"y\": 9}]") in
+    let v4 = lsi_h_int(h) in
+    let _fr = lsi_h_free(h) in
+    ld == 1 and
+    c1 == 1 and k1 == "int" and v1 == 60 and
+    c2 == 1 and k2 == "list" and s2 == "[5,6,7]" and
+    c3 == 1 and k3 == "record" and lsi_has_sub(s3, "\"n\":107") and lsi_has_sub(s3, "\"label\":\"ok\"") and
+    c4 == 1 and v4 == 13
+
+fn test_lsi_h_invalid_and_freed_handles() =
+    let h = lsi_h_new() in
+    let f1 = lsi_h_free(h) in
+    let f2 = lsi_h_free(h) in
+    let bad0 = lsi_h_load(0, "print 1\n") in
+    let badn = lsi_h_call(0 - 5, "foo", "[]") in
+    let bad9 = lsi_h_call(999999, "foo", "[]") in
+    let badf = lsi_h_call(h, "foo", "[]") in
+    f1 == 1 and f2 == 0 and
+    bad0 == 0 and badn == 0 and bad9 == 0 and badf == 0 and
+    lsi_h_kind(h) == "error" and lsi_h_kind(999999) == "error" and
+    lsi_h_int(h) == 0 and lsi_h_str(h) == "" and
+    lsi_has_sub(lsi_h_error(h), "invalid handle") and
+    lsi_has_sub(lsi_h_error(999999), "invalid handle")
+
+fn test_lsi_h_10000_calls_no_memory_growth() =
+    let h = lsi_h_new() in
+    let _lm = lsi_h_limit(h, 10000, 1048576) in
+    let src = "let c = __lume_cell_new(0)\nfn bump(d: int) -> int =\n    let v = __lume_cell_get(c) + d\n    let _s = __lume_cell_set(c, v)\n    v\n" in
+    let ld = lsi_h_load(h, src) in
+    let w = lsi_h_call_n_times(h, "bump", 1000) in
+    let _g1 = __lume_gc_collect() in
+    let before = (__lume_heap_stats()).used in
+    let r = lsi_h_call_n_times(h, "bump", 10000) in
+    let _g2 = __lume_gc_collect() in
+    let after = (__lume_heap_stats()).used in
+    let final_v = lsi_h_int(h) in
+    let _fr = lsi_h_free(h) in
+    let delta = after - before in
+    ld == 1 and w and r and final_v == 11000 and delta < 524288
 
 fn test_lsi_negatives_errors_limits_and_sandbox() =
     let bad_syn = lsi_load_named(lsi_new(), "bad.src", "fn f(x: int) -> int = x +\n") in

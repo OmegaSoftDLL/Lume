@@ -838,6 +838,153 @@ fn ox_read_file(path) =
     if not rb.ok then {ok: false, model: None, error: "onnx: " + rb.err}
     else ox_decode_model(rb.buf)
 
+## --- ONNX Graph Executor (`ox_tensor_to_nda`, `ox_run`, `ox_run_file`) -------
+
+fn ox_env_find(env, nm) = match env
+    Nil => None
+    Cons(e, r) => if e.name == nm then e.arr else ox_env_find(r, nm)
+
+fn ox_env_set(env, nm, arr) = Cons({name: nm, arr: arr}, ox_env_del(env, nm, Nil))
+
+fn ox_env_del(env, nm, acc) = match env
+    Nil => ox_rev(acc)
+    Cons(e, r) => if e.name == nm then ox_env_del(r, nm, acc) else ox_env_del(r, nm, Cons(e, acc))
+
+## Convert a decoded ONNX TensorProto `{name, dtype, dims, raw_data}` to an `ndarray`.
+fn ox_tensor_to_nda(t) =
+    let dt = t.dtype in
+    if dt == "f32" or dt == "f64" or dt == "i64" or dt == "int" or dt == "i32" or dt == "u8" or dt == "i8" or dt == "i16" or dt == "u16" or dt == "u32" then
+        let nda_dt = if dt == "i64" then "int" else dt in
+        let n = buf_len(t.raw_data) in
+        let b = buf_new(n) in
+        let _c = if n > 0 then buf_copy(b, 0, t.raw_data, 0, n) else 0 in
+        {ok: true, arr: nda_from_buf(b, t.dims, nda_dt), error: ""}
+    else
+        {ok: false, arr: None, error: "onnx: unsupported tensor dtype '" + dt + "' for execution"}
+
+fn ox_load_inits(inits, env) = match inits
+    Nil => {ok: true, env: env, error: ""}
+    Cons(t, r) =>
+        let tr = ox_tensor_to_nda(t) in
+        if not tr.ok then {ok: false, env: env, error: tr.error}
+        else ox_load_inits(r, ox_env_set(env, t.name, tr.arr))
+
+fn ox_load_feed(feed, env) = match feed
+    Nil => env
+    Cons(f, r) => ox_load_feed(r, ox_env_set(env, f.name, f.arr))
+
+fn ox_attr_int(attrs, nm, dflt) =
+    let a = ox_find_attr(attrs, nm) in
+    if a == None then dflt else a.val
+
+fn ox_attr_float(attrs, nm, dflt) =
+    let a = ox_find_attr(attrs, nm) in
+    if a == None then dflt else f64(a.val)
+
+fn ox_read_shape_list(arr, in_shape, i, n, acc) =
+    if i >= n then ox_rev(acc)
+    else
+        let d0 = f64_int(nda_buf_read_val(arr.buf, arr.dtype, i)) in
+        let d = if d0 == 0 then ox_nth(in_shape, i, 0) else d0 in
+        ox_read_shape_list(arr, in_shape, i + 1, n, Cons(d, acc))
+
+fn ox_exec_node(nd, env) =
+    let op = nd.op in
+    let out_nm = ox_nth(nd.outputs, 0, "") in
+    if out_nm == "" then {ok: false, env: env, error: "onnx: node '" + nd.name + "' has no output"}
+    else
+        let tr = if __lume_try_begin() == 0 then
+            let res = ox_exec_node_inner(op, nd, env) in
+            let _e = __lume_try_end() in
+            res
+        else
+            {ok: false, arr: None, error: "onnx: " + op + " failed: " + __lume_try_msg()} in
+        if not tr.ok then {ok: false, env: env, error: tr.error}
+        else {ok: true, env: ox_env_set(env, out_nm, tr.arr), error: ""}
+
+fn ox_exec_node_inner(op, nd, env) =
+    let i0 = ox_nth(nd.inputs, 0, "") in
+    let i1 = ox_nth(nd.inputs, 1, "") in
+    let i2 = ox_nth(nd.inputs, 2, "") in
+    let a = ox_env_find(env, i0) in
+    if a == None then {ok: false, arr: None, error: "onnx: missing input '" + i0 + "' for " + op}
+    else if op == "Relu" then
+        {ok: true, arr: nda_relu(a), error: ""}
+    else if op == "Softmax" then
+        let axis = ox_attr_int(nd.attrs, "axis", 0 - 1) in
+        {ok: true, arr: nda_softmax(a, axis), error: ""}
+    else if op == "MatMul" or op == "Add" or op == "Sub" or op == "Mul" or op == "Div" then
+        let b = ox_env_find(env, i1) in
+        if b == None then {ok: false, arr: None, error: "onnx: missing input '" + i1 + "' for " + op}
+        else
+            let y = if op == "MatMul" then nda_matmul(a, b)
+                    else if op == "Add" then nda_add(a, b)
+                    else if op == "Sub" then nda_sub(a, b)
+                    else if op == "Mul" then nda_mul(a, b)
+                    else nda_div(a, b) in
+            {ok: true, arr: y, error: ""}
+    else if op == "Reshape" then
+        let sh_arr = ox_env_find(env, i1) in
+        if sh_arr == None then {ok: false, arr: None, error: "onnx: missing shape input '" + i1 + "' for Reshape"}
+        else
+            let n = nda_numel(sh_arr) in
+            let tgt = ox_read_shape_list(sh_arr, a.shape, 0, n, Nil) in
+            {ok: true, arr: nda_reshape(a, tgt), error: ""}
+    else if op == "Gemm" then
+        let b = ox_env_find(env, i1) in
+        if b == None then {ok: false, arr: None, error: "onnx: missing input '" + i1 + "' for Gemm"}
+        else
+            let alpha = ox_attr_float(nd.attrs, "alpha", 1.0) in
+            let beta = ox_attr_float(nd.attrs, "beta", 1.0) in
+            let ta = ox_attr_int(nd.attrs, "transA", 0) != 0 in
+            let tb = ox_attr_int(nd.attrs, "transB", 0) != 0 in
+            let a2 = if ta then nda_transpose(a, [1, 0]) else a in
+            let b2 = if tb then nda_transpose(b, [1, 0]) else b in
+            let mm = nda_matmul(a2, b2) in
+            let sc_mm = if alpha == 1.0 then mm else nda_mul(mm, nda_full([1], alpha, mm.dtype)) in
+            let out = if i2 == "" then sc_mm
+                else
+                    let c = ox_env_find(env, i2) in
+                    if c == None then sc_mm
+                    else
+                        let sc_c = if beta == 1.0 then c else nda_mul(c, nda_full([1], beta, c.dtype)) in
+                        nda_add(sc_mm, sc_c) in
+            {ok: true, arr: out, error: ""}
+    else
+        {ok: false, arr: None, error: "onnx: unsupported operator '" + op + "'"}
+
+fn ox_exec_nodes(nodes, env) = match nodes
+    Nil => {ok: true, env: env, error: ""}
+    Cons(nd, r) =>
+        let er = ox_exec_node(nd, env) in
+        if not er.ok then er else ox_exec_nodes(r, er.env)
+
+fn ox_collect_outputs(outs, env, acc) = match outs
+    Nil => {ok: true, outputs: ox_rev(acc), error: ""}
+    Cons(io, r) =>
+        let a = ox_env_find(env, io.name) in
+        if a == None then {ok: false, outputs: Nil, error: "onnx: graph output '" + io.name + "' was not produced"}
+        else ox_collect_outputs(r, env, Cons({name: io.name, arr: a}, acc))
+
+## Execute a decoded ONNX model with `feed` = `[{name, arr}, ...]`.
+## Returns `{ok, outputs, env, error}`.
+fn ox_run(model, feed) =
+    let li = ox_load_inits(model.initializers, Nil) in
+    if not li.ok then {ok: false, outputs: Nil, env: Nil, error: li.error}
+    else
+        let env0 = ox_load_feed(feed, li.env) in
+        let ex = ox_exec_nodes(model.nodes, env0) in
+        if not ex.ok then {ok: false, outputs: Nil, env: ex.env, error: ex.error}
+        else
+            let co = ox_collect_outputs(model.outputs, ex.env, Nil) in
+            {ok: co.ok, outputs: co.outputs, env: ex.env, error: co.error}
+
+## Read an ONNX file from disk using `ox_read_file` and execute it with `feed`.
+fn ox_run_file(path, feed) =
+    let rd = ox_read_file(path) in
+    if not rd.ok then {ok: false, outputs: Nil, env: Nil, error: rd.error}
+    else ox_run(rd.model, feed)
+
 ## --- Unit tests (`lume test --own compiler/stage1/onnx.src`) -----------------
 
 fn ox_eq_dims(a, b) = match a
@@ -854,6 +1001,47 @@ fn ox_abs_f(x) = if x < 0.0 then 0.0 - x else x
 fn ox_find_attr(xs, nm) = match xs
     Nil        => None
     Cons(a, r) => if a.name == nm then a else ox_find_attr(r, nm)
+
+fn test_ox_run_all_ops() =
+    let w = buf_new(16) in
+    let _0 = ox_f32_set_le(w, 0, 1.0) in
+    let _1 = ox_f32_set_le(w, 4, 2.0) in
+    let _2 = ox_f32_set_le(w, 8, 3.0) in
+    let _3 = ox_f32_set_le(w, 12, 4.0) in
+    let b = buf_new(8) in
+    let _b0 = ox_f32_set_le(b, 0, 1.0) in
+    let _b1 = ox_f32_set_le(b, 4, 0.0 - 1.0) in
+    let sh = buf_new(16) in
+    let _s0 = buf_set_u64le(sh, 0, 0 - 1) in
+    let _s1 = buf_set_u64le(sh, 8, 2) in
+    let spec = {
+        ir_version: 9, opset: 21, name: "run_test",
+        inputs: [{name: "X", dtype: "f32", shape: ["N", 2]}],
+        outputs: [{name: "Y", dtype: "f32", shape: ["N", 2]}],
+        nodes: [
+            {op: "Reshape", name: "r0", inputs: ["X", "S"], outputs: ["X1"], attrs: Nil},
+            {op: "Gemm", name: "g0", inputs: ["X1", "W", "B"], outputs: ["G"], attrs: [{name: "alpha", kind: "f", val: 1.0}, {name: "beta", kind: "f", val: 1.0}, {name: "transB", kind: "i", val: 0}]},
+            {op: "Relu", name: "rl0", inputs: ["G"], outputs: ["R"], attrs: Nil},
+            {op: "Softmax", name: "sm0", inputs: ["R"], outputs: ["Y"], attrs: [{name: "axis", kind: "i", val: 0 - 1}]}
+        ],
+        initializers: [
+            {name: "W", dtype: "f32", dims: [2, 2], raw_data: w},
+            {name: "B", dtype: "f32", dims: [2], raw_data: b},
+            {name: "S", dtype: "i64", dims: [2], raw_data: sh}
+        ]
+    } in
+    let enc = ox_encode_model(spec) in
+    let dec = if enc.ok then ox_decode_model(enc.buf) else {ok: false, model: None, error: enc.error} in
+    let x = nda_from_flat([1.0, 0.0, 0.0, 0.0 - 1.0], [1, 4], "f32") in
+    let x2 = nda_from_flat([1.0, 0.0], [1, 2], "f32") in
+    let r = if dec.ok then ox_run(dec.model, [{name: "X", arr: x2}]) else {ok: false, outputs: Nil, env: Nil, error: dec.error} in
+    let y = if r.ok then (ox_nth(r.outputs, 0, None)).arr else None in
+    let _u = x in
+    let y0 = if y != None then nda_get(y, [0, 0]) else 0.0 in
+    let y1 = if y != None then nda_get(y, [0, 1]) else 0.0 in
+    r.ok and y != None and ox_eq_dims(y.shape, [1, 2]) and
+    ox_abs_f((y0 + y1) - 1.0) < 0.000001 and
+    y0 > y1
 
 fn test_ox_roundtrip_all_ops_and_symbolic_batch() =
     let w = buf_new(16) in
