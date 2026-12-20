@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `let i = index t by city, balance desc`: an index as a value, with `seek`, `seek_soft`, `range` and a cursor; `relation placed_by: Order.customer_id -> Customer.id`, also in
+  `join .. on placed_by`, over rows in memory and in a database (`std/data`).
+- `report name(params)` (`std/report`): titles, pages, groups with their totals and columns, as text, HTML or CSV. `form name for T` (`std/ui`): one declaration that is a page, a dialog in the
+  terminal and the check of what was filled in.
+- A list as the type of the error: `T ! [E]`, and `fail [a, b]`.
 - `char` is a type of its own: written as the character, also in a list or a record; `'a'..='e'`, `97 as char`, `c as int`, patterns, `impl T for char`.
 - A range is a value (`let r = 1..5`, `1..10 step 3`, `5..`), parts of a record or a variant by name in a pattern (`Rect(h: 2, ..)`), `for own x in xs`, `list[T]`, labels at the top level,
   and a number with a point is an `f64` where one is asked.
@@ -36,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `query` only in a `let` at the top level, or with an aggregate inside a text (`"{count()} rows"`), did not compile. An `index` on the line after `table[T]()` made no index.
+- A local name that is also the name of a method (`let ask = ..; ask(x)`) called the method. `table[T]` of a type with a list in it did not compile.
 - A program with `impl Add` for a type (the dates, for example) did not compile when it also used the constant-time code of TLS: [C0009] or [C0011] in `__tr_add`.
 - A function of the program with the name of a method of a library, and a method and a function of one name, are told apart. `|c| c.x += 1` changes what it is given.
 - A value inside a list, a record or a variant is written by its `impl Show`. `lume fmt` keeps a `type` that is written over several lines.

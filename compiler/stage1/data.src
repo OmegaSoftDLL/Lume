@@ -3,6 +3,8 @@
 ##   let customers = table[Customer].read_csv("customers.csv")?     also table[Customer]() and table[Customer].of(a list)
 ##   index customers by id                                          index T by a, b; unique index T by a
 ##   let vip = query customers where balance > 1000 and city == "Curitiba" order by balance desc limit 20
+##   let by_city = index customers by city, balance desc             an index as a value: by_city.seek("Recife"), .range(a, b), .rows(), .cursor()
+##   relation placed_by: Order.customer_id -> Customer.id            `query orders join customers on placed_by`, placed_by.parent(order, customers)
 ##   persist table[Customer] store at "data/customers" key id       the same table, in a file; every change is whole or is not
 ##
 ##   table[Customer].in_db(pgsql_source(db), "customers")          a table of PostgreSQL, SQLite or DuckDB: the same words, answered there
@@ -31,7 +33,7 @@ pub type Table[T] = record
     cells: any
     store: any
 
-fn dat_table(ty: DatType) -> Table = Table(ty: ty, cells: cell({cs: dat_arrs(ty.cols), n: 0, ix: []}), store: cell(None))
+fn dat_table(ty: DatType) -> Table = Table(ty: ty, cells: cell({cs: dat_arrs(ty.cols), n: 0, ix: [], g: 0}), store: cell(None))
 fn dat_arrs(cols: [str]) -> [any] = [__lume_arr_new(16) for c in cols]
 fn dat_st(t: Table) -> any
     dat_sync(t)
@@ -60,12 +62,13 @@ fn dat_append(t: Table, row: any) -> any
     let vs = f(row)
     for x in s.ix
         dat_ixput(x, dat_ixkey(x, vs), s.n)
-    t.cells.set({cs: dat_put(s.cs, vs, s.n), n: s.n + 1, ix: s.ix})
+    t.cells.set({cs: dat_put(s.cs, vs, s.n), n: s.n + 1, ix: s.ix, g: s.g})
     row
 fn dat_fill(t: Table, rows: any) -> any
-    let old = (t.cells.get()).ix
+    let was = t.cells.get()
+    let old = was.ix
     let ix = [{cs: x.cs, at_: x.at_, one: x.one, m: cell(map_new())} for x in old]
-    t.cells.set({cs: dat_arrs(t.ty.cols), n: 0, ix: ix})
+    t.cells.set({cs: dat_arrs(t.ty.cols), n: 0, ix: ix, g: was.g + 1})
     for r in rows
         dat_append(t, r)
     0
@@ -85,12 +88,11 @@ fn dat_ixput(x: any, k: any, i: int) -> any = x.m.set(map_put(x.m.get(), k, Cons
 fn dat_colno(cols: any, c: str, i: int) -> int = match cols
     Nil        => 0 - 1
     Cons(h, r) => if h == c then i else dat_colno(r, c, i + 1)
-fn dat_index(t: any, cols: [str], one: bool) -> any
-    for c in cols
-        if dat_colno(t.ty.cols, c, 0) < 0
-            panic("index: " + t.ty.name + " has no column '" + c + "' (it has: " + t.ty.cols.join(", ") + ")")
+fn dat_index(t: any, names: [str], one: bool) -> any
+    let cols = [dat_ixname(c) for c in names]
+    dat_ixcheck(t.ty, cols)
     match dat_dbof(t)
-        Some(d) => return dat_dbindex(t, d, cols, one)
+        Some(d) => return dat_dbindex(t, d, names, one)
         _       => 0
     let s = dat_st(t)
     let x = {cs: cols, at_: [dat_colno(t.ty.cols, c, 0) for c in cols], one: one, m: cell(map_new())}
@@ -99,7 +101,7 @@ fn dat_index(t: any, cols: [str], one: bool) -> any
         if one and dat_ixget(x, k) != Nil
             panic("unique index: two rows of " + t.ty.name + " have the same " + cols.join(", ") + ": " + dat_show(k))
         dat_ixput(x, k, i)
-    t.cells.set({cs: s.cs, n: s.n, ix: s.ix.concat([x])})
+    t.cells.set({cs: s.cs, n: s.n, ix: s.ix.concat([x]), g: s.g})
     0
 fn dat_show(k: [any]) -> str = [str(v) for v in k].join(", ")
 ## why a row cannot enter, or ""
@@ -114,12 +116,21 @@ fn dat_twice(t: Table, row: any, but: int) -> str
                     return "there is a " + t.ty.name + " with the same " + x.cs.join(", ") + ": " + dat_show(k)
     ""
 
+## a column of an index: `balance desc`
+fn dat_ixname(c: str) -> str = if c.ends_with(" desc") then slice(c, 0, count(c) - 5) else c
+fn dat_ixcheck(ty: DatType, cols: [str]) -> any
+    for c in cols
+        if dat_colno(ty.cols, c, 0) < 0
+            panic("index: " + ty.name + " has no column '" + c + "' (it has: " + ty.cols.join(", ") + ")")
+    0
+
 ## --- rows ------------------------------------------------------------------------------------------------------------------------
 fn dat_row(t: Table, s: any, i: int) -> any = let f = t.ty.make in f(s.cs, i)
 fn dat_rows(t: Table) -> any = let s = dat_st(t) in dat_rowsgo(t, s, s.n - 1, Nil)
 fn dat_rowsgo(t: Table, s: any, i: int, acc: any) -> any = if i < 0 then acc else dat_rowsgo(t, s, i - 1, Cons(dat_row(t, s, i), acc))
 fn dat_list(x: any) -> any = match x
     Table(ty, cells, store) => dat_rows(x)
+    TableIndex(t, cols, at_, downs, now) => x.rows()
     _                       => [r for r in x]
 fn dat_istable(x: any) -> bool = match x
     Table(ty, cells, store) => true
@@ -545,7 +556,7 @@ fn dat_some1(v: any) -> any = match v
 ## The compiler gives dat_sql a query twice: as data, which becomes one statement when every part of it means the same to the database, and as the plan in
 ## memory, which answers otherwise over the rows that the parts of `where` the database does understand let through.
 type DatExt = enum DatDb(src: any, name: str, hint: any)
-fn dat_in_db(ty: DatType, src: any, name: str) -> Table = Table(ty: ty, cells: cell({cs: dat_arrs(ty.cols), n: 0, ix: []}), store: cell(DatDb(src, name, cell(None))))
+fn dat_in_db(ty: DatType, src: any, name: str) -> Table = Table(ty: ty, cells: cell({cs: dat_arrs(ty.cols), n: 0, ix: [], g: 0}), store: cell(DatDb(src, name, cell(None))))
 fn dat_dbof(t: any) -> any = match t
     Table(ty, cells, store) => (match store.get()
         DatDb(s, n, h) => Some({src: s, name: n, hint: h})
@@ -619,6 +630,7 @@ fn dat_qv(v: any) -> any = {k: "val", v: v}
 fn dat_qo(o: str, l: any, r: any) -> any = {k: "op", o: o, l: l, r: r}
 fn dat_qi(c: any, l: any, r: any) -> any = {k: "if", c: c, l: l, r: r}
 fn dat_qa(f: str, x: any) -> any = {k: "ag", f: f, x: x}
+fn dat_qs(x: any) -> any = {k: "some", x: x}
 fn dat_qn() -> any = {k: "no"}
 ## what kind of value it gives: int, decimal, f64, str, bool, date, time, datetime, with `?` before it when it may be None, "null", or "" when it has no place in SQL
 fn dat_kd(e: any, ts: any) -> str
@@ -634,6 +646,9 @@ fn dat_kd(e: any, ts: any) -> str
     if e.k == "if"
         let a = dat_kd(e.l, ts)
         return if dat_kd(e.c, ts) == "bool" and a == dat_kd(e.r, ts) and a != "null" then a else ""
+    if e.k == "some"
+        let k = dat_kd(e.x, ts)
+        return if k == "" or k == "null" or dat_optk(k) then "" else "?" + k
     if e.k == "ag"
         return if e.f == "count" or e.f == "countv" or e.f == "countd" then "int" else dat_basek(dat_kd(e.x, ts))
     if e.k == "op"
@@ -697,6 +712,8 @@ fn dat_sx(st: any, e: any, top: bool) -> str
         return dat_param(st, e.v, dat_basek(k))
     if e.k == "if"
         return "CASE WHEN " + dat_sx(st, e.c, false) + " THEN " + dat_sx(st, e.l, false) + " ELSE " + dat_sx(st, e.r, false) + " END"
+    if e.k == "some"
+        return dat_sx(st, e.x, false)
     if e.k == "ag"
         return dat_sxa(st, e)
     let a = dat_kd(e.l, st.ts)
@@ -711,7 +728,7 @@ fn dat_sx(st: any, e: any, top: bool) -> str
             return "(" + (if a == "null" then r else l) + (if e.o == "==" then " IS NULL)" else " IS NOT NULL)")
         if not dat_alike(a, b) or dat_optk(a) != dat_optk(b)
             return dat_bad(st)
-        if not dat_optk(a) or top and e.o == "==" and (e.l.k == "val" or e.r.k == "val")
+        if not dat_optk(a) or top and e.o == "==" and (dat_known(e.l) or dat_known(e.r))
             return "(" + l + (if e.o == "==" then " = " else " <> ") + r + ")"
         return "(" + l + (if d == "sqlite" then (if e.o == "==" then " IS " else " IS NOT ") else if e.o == "==" then " IS NOT DISTINCT FROM " else " IS DISTINCT FROM ") + r + ")"
     if dat_optk(a) or dat_optk(b) or a == "null" or b == "null"
@@ -725,6 +742,7 @@ fn dat_sx(st: any, e: any, top: bool) -> str
     if k == "decimal" and d == "sqlite"
         return dat_bad(st)
     "(" + l + " " + (if e.o == "/" and d == "duckdb" then "//" else e.o) + " " + r + ")"
+fn dat_known(e: any) -> bool = e.k == "val" or e.k == "some"
 fn dat_sxt(st: any, o: str, d: str, l: str, r: str) -> str
     if o == "contains"
         return if d == "postgres" then "(position(" + r + " IN " + l + ") > 0)" else if d == "sqlite" then "(instr(" + l + ", " + r + ") > 0)" else "contains(" + l + ", " + r + ")"
@@ -745,7 +763,7 @@ fn dat_sxa(st: any, e: any) -> str
     if not dat_numk(k) or st.src.name == "sqlite" and k.starts_with("decimal")
         return dat_bad(st)
     if e.f == "sum" then "coalesce(sum(" + x + "), 0)" else "avg(" + x + ")"
-fn dat_hasavg(e: any) -> bool = if e.k == "ag" then e.f == "avg" else if e.k == "op" then dat_hasavg(e.l) or dat_hasavg(e.r) else e.k == "if" and (dat_hasavg(e.c) or dat_hasavg(e.l) or dat_hasavg(e.r))
+fn dat_hasavg(e: any) -> bool = if e.k == "ag" then e.f == "avg" else if e.k == "op" then dat_hasavg(e.l) or dat_hasavg(e.r) else if e.k == "some" then dat_hasavg(e.x) else e.k == "if" and (dat_hasavg(e.c) or dat_hasavg(e.l) or dat_hasavg(e.r))
 
 ## --- the whole query. q: {src: [{a, t, left, on}], w, g, grp, h, o: [{e, d}], s: [{n, e}], dis, off, lim, mk}
 fn dat_sql(t: any, desc: any, plan: any) -> any
@@ -891,7 +909,199 @@ fn dat_dbrep(t: Table, d: any, diff: any) -> int ! str
             fail "a row of " + t.ty.name + " was changed by somebody else meanwhile"
     len(diff)
 fn dat_dbindex(t: Table, d: any, cols: [str], one: bool) -> any
-    let nm = d.name.replace(".", "_") + "_" + cols.join("_") + (if one then "_one" else "_ix")
-    dat_ask(d.src, "CREATE " + (if one then "UNIQUE " else "") + "INDEX IF NOT EXISTS " + dat_qid(nm) + " ON " + dat_qname(d.name) + " (" + [dat_qid(c) for c in cols].join(", ") + ")", Nil)
+    let nm = d.name.replace(".", "_") + "_" + cols.join("_").replace(" ", "_") + (if one then "_one" else "_ix")
+    dat_ask(d.src, "CREATE " + (if one then "UNIQUE " else "") + "INDEX IF NOT EXISTS " + dat_qid(nm) + " ON " + dat_qname(d.name) + " (" + [dat_qid(dat_ixname(c)) + (if c.ends_with(" desc") then " DESC" else "") for c in cols].join(", ") + ")", Nil)
     0
 fn dat_dblen(d: any) -> int = toint((dat_hd(dat_hd((dat_ask(d.src, "SELECT count(*) FROM " + dat_qname(d.name), Nil)).rows))).v)
+
+## --- an index as a value: the rows of a table in the order of some columns. `now` has the order that was worked out last, {g, n, s, a}: the table as it was and the
+## numbers of its rows, each with its key. Rows that were only added are sorted apart and merged; any other change sorts the table again ---------------------------
+pub type TableIndex[T] = record
+    t: Table
+    cols: [str]
+    at_: [int]
+    downs: [bool]
+    now: any
+fn dat_order(t: any, names: [str], one: bool) -> TableIndex
+    let cols = [dat_ixname(c) for c in names]
+    dat_ixcheck(t.ty, cols)
+    if one
+        dat_index(t, cols, true)
+    TableIndex(t: t, cols: cols, at_: [dat_colno(t.ty.cols, c, 0) for c in cols], downs: [c.ends_with(" desc") for c in names], now: cell({g: 0 - 1, n: 0, s: 0, a: __lume_arr_new(0)}))
+fn dat_sorted(x: TableIndex) -> any
+    let s = dat_st(x.t)
+    let was = x.now.get()
+    if was.g == s.g and was.n == s.n
+        return was
+    let from = if was.g == s.g then was.n else 0
+    let cs = [dat_nth(s.cs, j) for j in x.at_]
+    let more = dat_msort([{k: [lidx(c, i) for c in cs], i: i} for i in from..s.n], s.n - from, x.downs)
+    let all = if from == 0 then more else dat_merge(dat_arrlist(was.a, 0, was.n - 1, Nil), more, x.downs, Nil)
+    let a = __lume_arr_new(s.n)
+    dat_arrfill(a, all, 0)
+    let now = {g: s.g, n: s.n, s: s, a: a}
+    x.now.set(now)
+    now
+fn dat_arrlist(a: any, from: int, i: int, acc: any) -> any = if i < from then acc else dat_arrlist(a, from, i - 1, Cons(lidx(a, i), acc))
+fn dat_arrfill(a: any, xs: any, i: int) -> any = match xs
+    Nil        => a
+    Cons(h, t) => let z = __lume_arr_set(a, i, h) in dat_arrfill(a, t, i + 1)
+## the values looked for: one value, a pair `(a, b)` or a list
+fn dat_keys(k: any) -> any = match k
+    Nil        => Nil
+    Cons(h, t) => k
+    _          => if __lume_kind(k) == 3 then [__lume_part(k, i) for i in 0..__lume_part(k, 0 - 1)] else [k]
+fn dat_keysof(x: TableIndex, k: any) -> any
+    let ks = dat_keys(k)
+    if len(ks) > len(x.cols)
+        panic("index: " + str(len(ks)) + " values are looked for, and the index has " + str(len(x.cols)) + ": " + x.cols.join(", "))
+    ks
+## a value of a column against one looked for, which may be written without its Some
+fn dat_same(a: any, b: any) -> bool = match a
+    Some(x) => (match b
+        None    => false
+        Some(y) => x == y
+        _       => x == b)
+    None    => b == None
+    _       => a == b
+fn dat_cmp(k: any, q: any, downs: any) -> int = match q
+    Nil        => 0
+    Cons(v, r) => if dat_same(dat_hd(k), v) then dat_cmp(dat_tl(k), r, dat_tl(downs)) else if dat_less(dat_hd(k), v) != dat_hd(downs) then 0 - 1 else 1
+## the first place whose key is not before q; with `past`, the first whose key is after it
+fn dat_place(x: TableIndex, o: any, q: any, past: bool, lo: int, hi: int) -> int
+    if lo >= hi
+        return lo
+    let m = (lo + hi) / 2
+    let c = dat_cmp((lidx(o.a, m)).k, q, x.downs)
+    if c < 0 or past and c == 0 then dat_place(x, o, q, past, m + 1, hi) else dat_place(x, o, q, past, lo, m)
+fn dat_at(x: TableIndex, o: any, p: int) -> any = if p < 0 or p >= o.n then None else Some(dat_row(x.t, o.s, (lidx(o.a, p)).i))
+fn dat_between(x: TableIndex, o: any, p: int, q: int, acc: any) -> any = if q <= p then acc else dat_between(x, o, p, q - 1, Cons(dat_row(x.t, o.s, (lidx(o.a, q - 1)).i), acc))
+
+## the same questions to a table of a database
+fn dat_qcol(x: TableIndex, i: int) -> any = dat_qc("t", dat_nth(x.cols, i))
+fn dat_qval(x: TableIndex, i: int, v: any) -> any = if dat_optk(dat_nth(x.t.ty.db, dat_nth(x.at_, i))) == false then dat_qv(v) else match v
+    None    => dat_qv(v)
+    Some(y) => dat_qv(v)
+    _       => dat_qv(Some(v))
+fn dat_qeqs(x: TableIndex, ks: any) -> any = [dat_qo("==", dat_qcol(x, i), dat_qval(x, i, v)) for (i, v) in ks.enumerate()]
+## the rows from the key ks on (up: false), or up to it
+fn dat_qfrom(x: TableIndex, ks: any, i: int, up: bool) -> any
+    let o = if dat_nth(x.downs, i) == up then ">" else "<"
+    let c = dat_qcol(x, i)
+    let v = dat_qval(x, i, dat_hd(ks))
+    if dat_tl(ks) == Nil
+        return dat_qo(o + "=", c, v)
+    dat_qo("or", dat_qo(o, c, v), dat_qo("and", dat_qo("==", c, v), dat_qfrom(x, dat_tl(ks), i + 1, up)))
+fn dat_ordsql(x: TableIndex, w: any, lim: any, plan: any) -> any = dat_sql(x.t, fn() => {src: [{a: "t", t: x.t, left: false, on: true}], w: w, g: Nil, h: Nil, o: [{e: dat_qcol(x, i), d: d} for (i, d) in x.downs.enumerate()], s: Nil, dis: false, off: 0, lim: lim, mk: fn(v) => v}, plan)
+fn dat_head(xs: any) -> any = match xs
+    Nil        => None
+    Cons(h, t) => Some(h)
+
+impl TableIndex
+    ## the first row whose columns are these values, or None. Fewer values than columns is right
+    fn seek(self, key: any) -> any
+        let ks = dat_keysof(self, key)
+        dat_head(dat_ordsql(self, dat_qeqs(self, ks), Some(1), fn() => dat_seekm(self, ks, true)))
+    ## the same, or the first row after that place
+    fn seek_soft(self, key: any) -> any
+        let ks = dat_keysof(self, key)
+        dat_head(dat_ordsql(self, if ks == Nil then Nil else [dat_qfrom(self, ks, 0, false)], Some(1), fn() => dat_seekm(self, ks, false)))
+    ## the rows from one key to another, both in, in the order of the index
+    fn range(self, from: any, to: any) -> [any]
+        let a = dat_keysof(self, from)
+        let b = dat_keysof(self, to)
+        dat_ordsql(self, (if a == Nil then Nil else [dat_qfrom(self, a, 0, false)]).concat(if b == Nil then Nil else [dat_qfrom(self, b, 0, true)]), None, fn() => dat_rangem(self, a, b))
+    fn rows(self) -> [any] = dat_ordsql(self, Nil, None, fn() => dat_rangem(self, Nil, Nil))
+    fn len(self) -> int = self.t.len()
+    fn cursor(self) -> Cursor = Cursor(ix: self, at_: cell({o: dat_sorted(self), p: 0}))
+impl IntoIter for TableIndex
+    fn iter(self) = self.rows()
+fn dat_seekm(x: TableIndex, ks: any, exact: bool) -> any
+    let o = dat_sorted(x)
+    let p = dat_place(x, o, ks, false, 0, o.n)
+    if p >= o.n or exact and dat_cmp((lidx(o.a, p)).k, ks, x.downs) != 0 then Nil else dat_between(x, o, p, p + 1, Nil)
+fn dat_rangem(x: TableIndex, a: any, b: any) -> any = let o = dat_sorted(x) in dat_between(x, o, dat_place(x, o, a, false, 0, o.n), dat_place(x, o, b, true, 0, o.n), Nil)
+
+## --- a place in an index, which moves. It sees the table as it was when the cursor was made, until `refresh`
+pub type Cursor[T] = record
+    ix: TableIndex
+    at_: any
+fn dat_go(c: Cursor, p0: int) -> bool
+    let s = c.at_.get()
+    let p = if p0 < 0 then 0 - 1 else if p0 > s.o.n then s.o.n else p0
+    c.at_.set({o: s.o, p: p})
+    p >= 0 and p < s.o.n
+impl Cursor
+    ## each move answers whether there is a row there
+    fn top(self) -> bool = dat_go(self, 0)
+    fn bottom(self) -> bool = dat_go(self, self.len() - 1)
+    fn skip(self, n: int = 1) -> bool = dat_go(self, self.pos() + n)
+    fn pos(self) -> int = (self.at_.get()).p
+    fn len(self) -> int = (self.at_.get()).o.n
+    fn eof(self) -> bool = self.pos() >= self.len()
+    fn bof(self) -> bool = self.pos() < 0
+    fn row(self) -> any = dat_at(self.ix, (self.at_.get()).o, self.pos())
+    ## where nothing is found the cursor is at the end
+    fn seek(self, key: any) -> bool
+        let ks = dat_keysof(self.ix, key)
+        let o = (self.at_.get()).o
+        let p = dat_place(self.ix, o, ks, false, 0, o.n)
+        dat_go(self, if p < o.n and dat_cmp((lidx(o.a, p)).k, ks, self.ix.downs) == 0 then p else o.n)
+    fn seek_soft(self, key: any) -> bool
+        let o = (self.at_.get()).o
+        dat_go(self, dat_place(self.ix, o, dat_keysof(self.ix, key), false, 0, o.n))
+    ## the table as it is now, at the same row when it is still there, or at the one that took its place
+    fn refresh(self) -> bool
+        let s = self.at_.get()
+        let was = self.row()
+        let o = dat_sorted(self.ix)
+        let p = match was
+            None    => if s.p < 0 then 0 - 1 else o.n
+            Some(r) => (let k = (lidx(s.o.a, s.p)).k in dat_again(self.ix, o, k, r, dat_place(self.ix, o, k, false, 0, o.n)))
+        self.at_.set({o: o, p: p})
+        p >= 0 and p < o.n
+fn dat_again(x: TableIndex, o: any, k: any, r: any, p: int) -> int = dat_againgo(x, o, k, r, p, p)
+fn dat_againgo(x: TableIndex, o: any, k: any, r: any, p: int, first: int) -> int
+    if p >= o.n or dat_cmp((lidx(o.a, p)).k, k, x.downs) != 0
+        return first
+    if dat_row(x.t, o.s, (lidx(o.a, p)).i) == r then p else dat_againgo(x, o, k, r, p + 1, first)
+
+## --- `relation name: Child.column -> Parent.column`: a row of the one belongs to a row of the other ---------------------------------------------------------
+pub type Relation = record
+    name: str
+    of_: DatType
+    cols: [str]
+    to_: DatType
+    keys: [str]
+fn dat_relation(name: str, a: DatType, cols: [str], b: DatType, keys: [str]) -> Relation = Relation(name: name, of_: a, cols: cols, to_: b, keys: keys)
+fn dat_colvals(ty: DatType, cols: [str], row: any) -> any
+    let f = ty.vals
+    let vs = f(row)
+    [dat_nth(vs, dat_colno(ty.cols, c, 0)) for c in cols]
+fn dat_bareopt(v: any) -> any = match v
+    Some(x) => x
+    _       => v
+## the rows of src whose columns have these values
+fn dat_find(src: any, ty: DatType, cols: [str], vs: any, most: int) -> [any]
+    let eqs = [{c: c, v: dat_fitk(dat_nth(ty.db, dat_colno(ty.cols, c, 0)), dat_bareopt(v))} for (c, v) in cols.zip(vs)]
+    dat_sql(src, fn() => {src: [{a: "t", t: src, left: false, on: true}], w: [dat_qo("==", dat_qc("t", e.c), dat_qv(e.v)) for e in eqs], g: Nil, h: Nil, o: Nil, s: Nil, dis: false, off: 0, lim: if most < 0 then None else Some(most), mk: fn(v) => v}, fn() => dat_where(src, fn(r) => dat_alleq(dat_colvals(ty, cols, r), eqs), [{c: e.c, v: fn() => e.v} for e in eqs], cols, fn(a, i) => dat_alleq([lidx(c, i) for c in a], eqs), most))
+fn dat_fitk(k: str, v: any) -> any = if dat_optk(k) then Some(v) else v
+fn dat_alleq(vs: any, eqs: any) -> bool = match eqs
+    Nil        => true
+    Cons(e, r) => dat_same(dat_hd(vs), e.v) and dat_alleq(dat_tl(vs), r)
+impl Relation
+    ## the row that this one belongs to
+    fn parent(self, row: any, parents: any) -> any
+        let vs = dat_colvals(self.of_, self.cols, row)
+        if vs.contains(None) then None else dat_head(dat_find(parents, self.to_, self.keys, vs, 1))
+    fn children(self, row: any, children: any) -> [any]
+        let vs = dat_colvals(self.to_, self.keys, row)
+        if vs.contains(None) then [] else dat_find(children, self.of_, self.cols, vs, 0 - 1)
+    ## the rows that say they belong to a row that is not there
+    fn orphans(self, children: any, parents: any) -> [any]
+        var m = map_new()
+        for p in dat_list(parents)
+            m = map_put(m, dat_relkey(dat_colvals(self.to_, self.keys, p)), 1)
+        [c for c in dat_list(children) if dat_orphan(m, dat_colvals(self.of_, self.cols, c))]
+fn dat_relkey(vs: any) -> any = [dat_key(dat_bareopt(v)) for v in vs]
+fn dat_orphan(m: any, vs: any) -> bool = not vs.contains(None) and map_has(m, dat_relkey(vs)) == 0

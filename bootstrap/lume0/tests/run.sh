@@ -1729,6 +1729,11 @@ EOF
         if LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/harness/$gate.src -o ../../build/bin/$gate 2>"$ntmp/$gate.err" && printf '@root %s\n' "$(cd ../.. && pwd)" | LUME_BIN_DIR="$(cd ../.. && pwd)/build/bin" ../../build/bin/$gate >"$ntmp/$gate.out" 2>>"$ntmp/$gate.err"; then ok "$(tail -n 1 "$ntmp/$gate.out" | cut -c1-200)"; else bad "$gate"; tail -n 5 "$ntmp/$gate.out" "$ntmp/$gate.err"; fi
     done
     if LUME_BIN_DIR="$ntmp" ../../lume test ../../tests/runtime/format_ok.src 2>&1 | grep -q "1 passed, 0 failed"; then ok "the format of a hole of a text: precision, width, fill, sign, base (format_ok.src)"; else bad "the format of a hole of a text (format_ok.src)"; fi
+    ## the language as it is written since 2026.51.19: each file has its own tests, and a file that cannot run on this system says so
+    for _lg in language_ok compile_time_ok rules_persistent_ok sharing_ok pipeline_ok dates_ok data_query_ok data_index_ok report_form_ok secret_operators_ok data_database_ok; do
+        LUME_BIN_DIR="$ntmp" ../../lume test --own "../../tests/language/$_lg.src" >"$ntmp/lg_$_lg.out" 2>&1
+        if [ $? = 0 ] && grep -q " passed, 0 failed" "$ntmp/lg_$_lg.out"; then ok "language: tests/language/$_lg.src"; else bad "language: tests/language/$_lg.src"; tail -8 "$ntmp/lg_$_lg.out" | cut -c1-400; fi
+    done
 
 
     # 6. Phase 3 Track S (#193) + K7: Real OS Multi-Process Parallelism (`sys_fork` + `sys_pipe` + `sys_wait4`) & Hardware Atomics (`lock xaddq`, spinlocks):

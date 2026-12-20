@@ -568,7 +568,11 @@ store.update(where: |c| c.id == 1, set: |c| c.balance += 10)?
   Both give the same answer, with one difference that is of databases: without `order by` the rows have no order. `index` makes the index there; `update` and `delete` find each row by all the
   values it had, and either every row changes or none does.
 - `persist table[T] name at "path" key a`: the table in a file; each change is whole or is not there, also when the machine stops in the middle. `key` is the column that tells rows apart.
-- `relation` declares a typed foreign-key relation usable in `join` by name (Clipper `SET RELATION`).
+- `relation` declares a typed foreign-key relation usable in `join` by name (Clipper `SET RELATION`). `relation placed_by: Order.customer_id -> Customer.id`; also `.parent(row, parents)`,
+  `.children(row, children)` and `.orphans(children, parents)`.
+- `index t by a, b desc` where a value goes is a `TableIndex[T]`: `seek`, `seek_soft`, `range`, `rows`, `for`, and a `Cursor` that moves over it as over the records of a `.dbf`.
+- `report name(params)` (`std/report`) is a function that answers a `Report`; its lines are `of`, `title`, `page`, `group` (with `header`, `footer` and groups inside), `column` and `footer`.
+- `form name for T` (`std/ui`) is a value of type `Form`; its lines are `title`, `field` and `check`. What `read` takes from the outside is only what the form lets be filled in.
 - `rule` (Datalog), with `use std/rules`: `rule ancestor(x, z) when PARENT(x, y), ancestor(y, z)`. The rules of one name are one function; `ancestor()` gives the list of what they find, each
   answer once, and goes on until nothing is new. After `when`: a condition over another rule, a list of the program or a function without parameters that gives a list (a record by name:
   `people(name: n, age: a)`), `_` for what does not matter, `not p(x, _)`, any condition (`a > 50`) and `let d = a + b`. A name that is nowhere in the program is a parameter of the function:

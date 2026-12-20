@@ -6,6 +6,9 @@ What a program that compiled and ran with the version before may have to change.
 
 Since 2026.51.18.
 
+- A field `decimal` or `f64` of a constructor takes only a number: a record, or a Duration as `10.00d`, was accepted there without a word and is [T0001] now. An int goes into an `f64` field.
+- `customer_id == 3` in a `query` over a column that may be None is true for `Some(3)`; it was never true.
+- `name(x)` where `name` is a parameter or a `let` is always the call of that value, also when some type has a method `name`.
 - A bool inside a list, a record or a map, or from a function without a declared type, is written `true` / `false`; it was `1` / `0`. It is still equal to 1 or 0 and `str(b)` still
   gives `1` / `0`. The same for a bool given to a closure.
 - `'a'` is written `a`; it was written `97`. Next to an operator, or where an `int` is asked, it is the number, as before. `'a' as int` is the number anywhere else.

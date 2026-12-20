@@ -371,7 +371,7 @@ languages and the line of docs/01 that promised it.
 | 237 | Clojure | Persistent vectors and maps with a literal of their own; atomic references | done 2026-12-20 |
 | | | **Data** | |
 | 238 | SQL, C#, dBase, Progress | `query rows where .. order by .. group by .. join ..` in the native compiler, over lists, `table` and PostgreSQL with the same words | done 2026-12-20: `std/data`, the same query in memory, PostgreSQL 18, SQLite and DuckDB (`tests/language/data_query_ok.src`, `data_database_ok.src`) |
-| 239 | dBase, 4GL | `report`, forms, `index`, `seek` and relations as declared things | open |
+| 239 | dBase, 4GL | `report`, forms, `index`, `seek` and relations as declared things | done 2026-12-20: `index` as a value with `seek`, ranges and a cursor, `relation`, `report` (`std/report`) and `form` (`std/ui`), over rows in memory, SQLite, PostgreSQL 18 and DuckDB (`tests/language/data_index_ok.src`, `report_form_ok.src`, `dbtable_cases.src`); `.dbf` files have theirs in `std/xbase` |
 | 240 | Prolog, CLIPS, Datalog | `rule .. when ..` and fixed points over tables | done 2026-12-20 |
 | 241 | Perl, awk | `re"(?<year>\d{4})"` checked when it is compiled, with typed captures (the library `regex` exists) | done 2026-12-20 |
 | 242 | Bash, Nushell | `run "ls" \| lines \| filter ..`: pipelines of processes as expressions | done 2026-12-20 |
