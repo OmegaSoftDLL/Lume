@@ -3,7 +3,7 @@
   Lume — Formally Verified Systems, AI &amp; Quantum Programming Language
 </h1>
 
-**Compile-Time Mathematical Verification (`OmniProof-v4`: `QF_LIA` / `QF_NIA` / `lcert` / `ltv` / `lsmt`) · 100% Self-Hosted Zero-C Compiler (`stage2 == stage3`) · `118` `[C0011]` Constant-Time Crypto Kernels · `2oo2D` Clean-Room Safety Envelope · 9-Ecosystem Chameleon FFI · 27 Target Architectures**
+**Compile-Time Mathematical Verification (`OmniProof-v4`: `QF_LIA` / `QF_NIA` / `lcert` / `ltv` / `lsmt`) · 100% Self-Hosted Zero-C Compiler (`stage2 == stage3`) · `118` `[C0011]` Constant-Time Crypto Kernels · `2oo2D` Clean-Room Safety Envelope · 9-Ecosystem Chameleon FFI · 38 Target Triples (`+ safetensors`)**
 
 <br clear="left"/>
 
@@ -16,17 +16,17 @@
 [![Tool Qualification Dossier](https://img.shields.io/badge/Qualification%20Dossier-PASS%20%28106%2F106%20Probes%20%C2%B7%2021%2F21%20Gates%20%C2%B7%200%2F9%2C618%20Uncovered%20MC%2FDC%29-success)](docs/certification/QUALIFICATION_DOSSIER.md)
 [![Constant-Time Crypto](https://img.shields.io/badge/Constant--Time%20Crypto-118%20%5BC0011%5D%20Kernels%20%C2%B7%20X.509v3%20%C2%B7%20TLS%201.3-16a34a)](#constant-time-cryptography-x509v3-pki--tls-13)
 [![Chameleon Polyglot](https://img.shields.io/badge/Chameleon%20FFI-9%20Ecosystems%20%5BI0003%5D-00d2ff)](#universal-chameleon-polyglot-interoperability-9-ecosystems)
-[![Targets](https://img.shields.io/badge/targets-27%20architectures-orange)](#27-universal-targets--system-packagers)
+[![Targets](https://img.shields.io/badge/targets-38%20triples%20%2B%20safetensors-orange)](#38-universal-targets--system-packagers)
 [![LumeLabs R&D](https://img.shields.io/badge/LumeLabs-7%20R%26D%20Divisions-8b5cf6)](LUMELABS.md)
 [![Community](https://img.shields.io/badge/community-EN%20%26%20PT--BR-38bdf8)](COMMUNITY.md)
 [![Open in GitHub Codespaces](https://img.shields.io/badge/GitHub%20Codespaces-Open%201--Click%20IDE-181717?logo=github)](https://codespaces.new/OmegaSoftDLL/Lume?quickstart=1)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](#license)
 
-[**Overview**](#overview--what-lume-is--how-it-is-built) · [**Installation**](#installation--toolchain-setup) · [**Quickstart**](#quickstart) · [**Compiler & Assurance Pipeline**](#how-lume-works--compiler--mutual-assurance-pipeline) · [**Memory Architecture (`31.8×`)**](#memory-architecture--4-tier-atomic-compactor) · [**Qualification & Safety (`PASS`)**](docs/certification/QUALIFICATION_DOSSIER.md) · [**Audit Report (`PT-BR`)**](docs/RELATORIO_AUDITORIA_E_CERTIFICACAO_CLAUDE_PT_BR.md) · [**Chameleon Polyglot (`9` Ecosystems)**](#universal-chameleon-polyglot-interoperability-9-ecosystems) · [**AI, Cyber-Physical & Quantum**](#ai-neural-execution-cyber-physical--quantum-engines) · [**27 Targets**](#27-universal-targets--system-packagers) · [**Repository Structure**](#repository-structure) · [**Verification Gates**](#verification--quality-gates-100-lume-generates-lume) · [**Manual (`EN` / `PT-BR`)**](#built-in-bilingual-manual--developer-tooling)
+[**Overview**](#overview--what-lume-is--how-it-is-built) · [**Installation**](#installation--toolchain-setup) · [**Quickstart**](#quickstart) · [**Compiler & Assurance Pipeline**](#how-lume-works--compiler--mutual-assurance-pipeline) · [**Memory Architecture (`31.8×`)**](#memory-architecture--4-tier-atomic-compactor) · [**Qualification & Safety (`PASS`)**](docs/certification/QUALIFICATION_DOSSIER.md) · [**Audit Report (`PT-BR`)**](docs/RELATORIO_AUDITORIA_E_CERTIFICACAO_CLAUDE_PT_BR.md) · [**Chameleon Polyglot (`9` Ecosystems)**](#universal-chameleon-polyglot-interoperability-9-ecosystems) · [**AI, Cyber-Physical & Quantum**](#ai-neural-execution-cyber-physical--quantum-engines) · [**27 Targets**](#38-universal-targets--system-packagers) · [**Repository Structure**](#repository-structure) · [**Verification Gates**](#verification--quality-gates-100-lume-generates-lume) · [**Manual (`EN` / `PT-BR`)**](#built-in-bilingual-manual--developer-tooling)
 
 <br/>
 
-![Lume v1.1.0 Live Programming, Formal Verification & 27-Target Native Compilation](docs/assets/lume-hero-animated.svg)
+![Lume v1.2.0 Live Programming, Formal Verification & 38-Target Native Compilation](docs/assets/lume-hero-animated.svg)
 
 </div>
 
@@ -41,10 +41,10 @@
 Unlike conventional toolchains that rely on external C/C++ compiler backends, third-party assemblers, or unverified runtime libraries, **Lume's entire production toolchain is written 100% in Lume itself**:
 
 1. **Auditable Seed & Diverse Double-Compilation (`bootstrap/lume0/`):** Bootstrap begins from a minimal, frozen ~4.8k-LoC C11 interpreter and ELF64 emitter locked by `bootstrap/lume0/SEED_FREEZE.sha256`. Using **David A. Wheeler's Diverse Double-Compilation (DDC)**, compiling the self-hosted compiler from independent C compilers (`cc` and `clang`) converges to the exact same SHA-256 native compiler binary (`0` byte difference).
-2. **Zero-C Self-Hosted Fixpoint (`lumec1 == lumec2 == lumec3`):** In steady state, Lume compiles, assembles, links, formats, tests, proves, and packages itself in **`~3.8 s`** with all external C compilers and system assemblers/linkers blocked (`lume zero-c`), verified across **`134` SHA-256-locked manifest files** (`MANIFEST.sha256`) and **`114` table-driven CLI commands (`226` command & alias names, `0` parity drift)**.
+2. **Zero-C Self-Hosted Fixpoint (`lumec1 == lumec2 == lumec3`):** In steady state, Lume compiles, assembles, links, formats, tests, proves, and packages itself in **`~3.8 s`** with all external C compilers and system assemblers/linkers blocked (`lume zero-c`), verified across **`134` SHA-256-locked manifest files** (`MANIFEST.sha256`, `v1.1.0` Linux x86-64 snapshot) and **`130` table-driven CLI commands (`241` unique command & alias names, `0` parity drift)**.
 3. **Clean-Room Mutual Verification:** No single component is trusted in isolation. Compiler proofs (`lcaas.src`) are re-checked by a standalone zero-compiler-import proof kernel (`lcert.src`); emitted x86-64, AArch64, and RISC-V machine code is verified against AST semantics by symbolic translation validators (`ltv.src`, `ltv_multiarch.src`) and runtime-helper verifiers (`ltv_rt.src`); `.smt2` proof obligations are independently discharged by both a clean-room native solver (`lsmt.src`) and external `z3`; structural coverage is confirmed on native binaries by a Masking MC/DC engine (`lmcdc.src`, **`0/9,618` uncovered conditions**); and critical kernels execute in **`2oo2D` dual-channel lockstep** (`lsafety_envelope.src`) against a clean-room RV32IM compiler (`lrv32_lowered.src`) sharing **`0/3,169` functions** with `lumec`.
 
-> 🇧🇷 **Resumo em Português (`pt-BR`):** A **Lume (`v1.2.0`, Edição 2026)** é uma linguagem de programação estaticamente tipada e formalmente verificada para **sistemas críticos, inteligência artificial, controle ciberfísico e computação quântica**, 100% auto-hospedada em código nativo (**Zero-C**, ponto fixo bit a bit `stage2 == stage3` em `~3,8 s` e verificada por *Diverse Double-Compilation*). Reúne provador matemático embarcado **`OmniProof-v4`** (**`1.682` obrigações formais provadas em `16` baterias**, **`0` refutadas ou pendentes em runtime**, **`372` testes unitários**, **`122` domínios soberanos**), validação simbólica de código de máquina (`ltv` em **`694` funções** + `ltv_rt` nos **`18/18` helpers de runtime** + checador `.smt2` *clean-room* `lsmt` & `z3`), **`0/9.618` condições MC/DC descobertas**, **`118` kernels criptográficos *constant-time* `[C0011]`** (TLS 1.3, X.509v3 Ed25519 e entropia NIST SP 800-90B), envelope **`2oo2D` *clean-room* RV32IM**, compactador atômico de memória (**`31,8×` mais rápido** e **`2.733×` menos RAM**), interoperabilidade poliglota **Camaleão para 9 ecossistemas (`[I0003]`)**, dossiê de qualificação assinado (**`lume qualify` `PASS`: `106/106` sondas e `21/21` gates**) e compilação direta para **27 arquiteturas**.
+> 🇧🇷 **Resumo em Português (`pt-BR`):** A **Lume (`v1.2.0`, Edição 2026)** é uma linguagem de programação estaticamente tipada e formalmente verificada para **sistemas críticos, inteligência artificial, controle ciberfísico e computação quântica**, 100% auto-hospedada em código nativo (**Zero-C**, ponto fixo bit a bit `stage2 == stage3` em `~3,8 s` e verificada por *Diverse Double-Compilation*). Reúne provador matemático embarcado **`OmniProof-v4`** (**`1.682` obrigações formais provadas em `16` baterias**, **`0` refutadas ou pendentes em runtime**, **`372` testes unitários**, **`122` domínios soberanos**), validação simbólica de código de máquina (`ltv` em **`694` funções** + `ltv_rt` nos **`18/18` helpers de runtime** + checador `.smt2` *clean-room* `lsmt` & `z3`), **`0/9.618` condições MC/DC descobertas**, **`118` kernels criptográficos *constant-time* `[C0011]`** (TLS 1.3, X.509v3 Ed25519 e entropia NIST SP 800-90B), envelope **`2oo2D` *clean-room* RV32IM**, compactador atômico de memória (**`31,8×` mais rápido** e **`2.733×` menos RAM**), interoperabilidade poliglota **Camaleão para 9 ecossistemas (`[I0003]`)**, dossiê de qualificação assinado (**`lume qualify` `PASS`: `106/106` sondas e `21/21` gates**) e compilação direta para **38 alvos** (`+ safetensors`; `9` marcados como `model` em `lume targets --json`).
 
 <br clear="right"/>
 
@@ -52,12 +52,12 @@ Unlike conventional toolchains that rely on external C/C++ compiler backends, th
 
 | Pillar | Core Implementation (`compiler/stage1/`) | Verified Technical Guarantee |
 | :--- | :--- | :--- |
-| **1. Self-Hosted Zero-C Compiler & Assembler** | `lume/01_lexer.src` .. `07_driver.src`, `lasm.src`, `lmod.src`, `lfmt.src`, `ltest.src`, `lume_driver.src`, `lcli.src` | Bit-identical triple-bootstrap fixpoint (`stage2 == stage3`, `0 diff`); native ELF64/PE32+/Mach-O/VEX/EVEX/DWARF v4 assembler byte-verified against GNU `as` across **`39,968` instructions**; **`114`-row CLI parity (`0` mismatches)** |
+| **1. Self-Hosted Zero-C Compiler & Assembler** | `lume/01_lexer.src` .. `07_driver.src`, `lasm.src`, `lmod.src`, `lfmt.src`, `ltest.src`, `lume_driver.src`, `lcli.src` | Bit-identical triple-bootstrap fixpoint (`stage2 == stage3`, `0 diff`); native ELF64/PE32+/Mach-O/VEX/EVEX/DWARF v4 assembler byte-verified against GNU `as` across **`39,968` instructions**; **`130`-row CLI parity (`241` names, `0` mismatches)** |
 | **2. Multi-Theory Theorem Prover & Proof Kernel** | `06_typecheck.src`, `06b_phase3.src`, `lcaas.src`, `lcert.src`, `lproof_cache.src` | `QF_LIA` (Fourier-Motzkin, cutting planes, Farkas dual certificates), `QF_NIA` (Horner/Bernstein envelopes, native quadratic square-completion), `QF_BV` bit-shifts, relational octagons, DAG/loop ranking, `@bound` WCET (`[V0002]`), Separation Logic, `< 10 ms` SHA-256 proof cache, and independent `lcert --check-source` AST binding (`[K0005]`, `[K0006]`) |
 | **3. Binary Assurance, MC/DC & `2oo2D` Lockstep** | `ltv.src`, `ltv_rt.src`, `lsmt.src`, `ltv_multiarch.src`, `lmcdc.src`, `lstack.src`, `lsafety_envelope.src`, `lrv32_lowered.src`, `lqualify.src` | **`694` functions** translation-validated (`687/687` 1-to-1 AST-to-object branch correlation), **`18/18` runtime helpers** verified (`268` paths / `462` obligations), **`100%` `.smt2` `unsat`** in `lsmt` & `z3`, static `@no_alloc` stack bounds (`lstack`), **`0/9,618` uncovered MC/DC**, clean-room RV32IM Channel B (`87,224` injected faults → `0` false negatives), and signed **`lume qualify` `PASS`** (`106/106` probes, `21/21` gates) |
 | **4. Ownership, Perceus Reuse & 4-Tier Memory** | `own_flow.src`, `runtime_core.lume`, `arena.src`, `capsule.src` | Affine `own` / `&T` / `&mut T` borrow & alias safety, compile-time Perceus cell reuse, 63-bit unboxed integers & 7-byte inline UTF-8 strings (`0 B` heap), `24 B` `Cons`, `32 B` shared-shape records, 43-class segregated Mark & Lazy-Sweep GC, and demand-paged `LZ1` cold-arena compaction (**`31.8×` faster**, **`2,733×` lower RAM**) |
 | **5. Constant-Time Cryptography, X.509v3 & TLS 1.3** | `lcrypto_tls.src`, `lx509.src`, `lprotect.src`, `protect.src` | **`118` `@secret @no_alloc` `[C0011]` constant-time kernels** lowered branch-free (`cmov`) and machine-verified (`[C0010]` `ltv` + `lstack` max `536 B` + `24`-target `dudect` Welch `\|t\| <= 2.690 < 4.5`), SHA-256/512, HMAC, HKDF, ChaCha20-Poly1305, X25519, Ed25519, TLS 1.3, DER/PEM X.509v3 (`6,000/6,000` tampered chains refused), and NIST SP 800-90B entropy health checks |
-| **6. Polyglot FFI, Differentiable AI, Cyber-Physical & 27 Targets** | `lchameleon.src`, `tensor.src`, `nn.src`, `lneural_cartridge.src`, `lume_llm_core.src`, `gfx.src`, `net.src`, `lume_quantum_nexus_engine.src`, `ltarget.src` | **9-ecosystem `[I0003]` Chameleon FFI** (with built-in C header preprocessor & Linux `io_uring` syscalls `425..427`), shape-checked tensors + reverse/forward autodiff + `.safetensors` / `LumePuter` weight-compiled neural VMs, 7-DOF robotics / Subsea / Singularity $\Omega$ / IEC 62443 OT / Omega-Mesh P2P, linear-qubit Quantum Nexus, and **27 compilation targets** |
+| **6. Polyglot FFI, Differentiable AI, Cyber-Physical & 38 Targets** | `lchameleon.src`, `tensor.src`, `nn.src`, `lneural_cartridge.src`, `lume_llm_core.src`, `gfx.src`, `net.src`, `lume_quantum_nexus_engine.src`, `ltarget.src` | **9-ecosystem `[I0003]` Chameleon FFI** (with built-in C header preprocessor & Linux `io_uring` syscalls `425..427`), shape-checked tensors + reverse/forward autodiff + `.safetensors` / `LumePuter` weight-compiled neural VMs, 7-DOF robotics / Subsea / Singularity $\Omega$ / IEC 62443 OT / Omega-Mesh P2P, linear-qubit Quantum Nexus, and **38 target triples** (`+ safetensors`; `9` marked `model`) |
 
 ---
 
@@ -83,7 +83,7 @@ Every Lume source program (`.src`) passes through a deterministic, mutually-audi
         ▼
   [4] Native Code Generation & Direct Binary Assembly  ──► 05_codegen.src + runtime_core.lume ──► lasm.src / ltarget.src
         │   Perceus reuse, SRA, DWARF v4 (-g), --critical check retention, AVX2 VEX / AVX-512 EVEX SIMD,
-        │   27 target architectures (ELF64, PE32+, Win64 GUI, Mach-O 64, AArch64, RV64/RV32, WASM, PTX, SPIR-V, RTL, QASM3)
+        │   38 target triples + safetensors (ELF64, PE32+, Win64 GUI, Mach-O 64, AArch64, RV64/RV32, WASM, PTX, SPIR-V, RTL, QASM3)
         ▼
   [5] Post-Codegen Binary Assurance & Safety Envelope
         ├── lume tv        (ltv.src / ltv_multiarch.src) : Symbolic machine-code equivalence & [C0010] CT check
@@ -143,7 +143,7 @@ lume --version
 lume self verify
 ```
 
-> **Windows x64 is native since `v1.2.0`:** the archive carries the full toolchain built as PE executables by Lume itself (`lumec`, `lasm`, `lcli`, every tool), with results identical to Linux on the whole test universe. **macOS and Linux AArch64/RISC-V** (`v1.1.0`) still ship the seed toolchain (`lume0`) and the cross-compilation targets.
+> **Windows x64 is native since `v1.2.0`:** the archive carries the full toolchain built as PE executables by Lume itself (`lumec`, `lasm`, `lcli`, every tool), with results identical to Linux on the whole test universe. **macOS Intel (`x86_64`)** has an in-tree native self-hosting toolchain (`docs/42-windows-native-toolchain.md` §10); prebuilt **`v1.1.0` macOS and Linux AArch64/RISC-V** release archives still ship the seed toolchain (`lume0`) and the cross-compilation targets. The signed `v1.1.0` Qualification Dossier covers **Linux x86-64** (Windows and macOS re-qualification runs after the full multi-OS battery).
 
 ### 4. OCI Container Image (GitHub Container Registry)
 
@@ -417,9 +417,9 @@ Lume includes self-hosted, mathematically verified domain engines across `compil
 
 ---
 
-## 27 Universal Targets & System Packagers
+## 38 Universal Targets & System Packagers
 
-Lume compiles `.src` programs directly across **27 target triples** (`ISA × Container × OS/ABI`) plus neural weight cartridges and one-command mobile/bootable system images via `lumec`, `lasm`, `larm64`, `lriscv`, and `ltarget`:
+Lume compiles `.src` programs directly across **38 target triples** (`ISA × Container × OS/ABI`, including `9` embedded/experimental triples marked `"status":"model"` in `lume targets --json`) plus `--target safetensors` neural weight cartridges (`39` total) and one-command mobile/bootable system images via `lumec`, `lasm`, `larm64`, `lriscv`, and `ltarget`:
 
 ```sh
 lume targets                                              # List all supported target triples
@@ -458,7 +458,7 @@ lume manual --pt                   # Indice completo em Portugues (pt-BR)
 lume manual syntax                 # Syntax & language ergonomics
 lume manual contracts              # Formal verification (QF_LIA / QF_NIA / @no_alloc / @secret)
 lume manual stdlib                 # Standard library, Chameleon FFI & domain engines
-lume manual targets                # 27 compilation targets & system packagers
+lume manual targets                # 38 target triples (+ safetensors) & system packagers
 lume manual commands               # Complete CLI reference
 lume manual all                    # Print full 10-chapter manual
 lume manual --export MANUAL.md     # Export Markdown manual to disk
@@ -482,7 +482,7 @@ Pre-exported manuals in the repository:
 ```text
 .
 ├── lume                                      # Thin POSIX bootstrap launcher -> execs native build/bin/lume_driver
-├── VERSION                                   # Canonical release version (1.1.0)
+├── VERSION                                   # Canonical release version (1.2.0)
 ├── MANIFEST.sha256                           # Cryptographic SHA-256 inventory verified by `lume self verify` (134 files)
 ├── Formula/lume.rb                           # Official Homebrew formula (macOS Apple Silicon/Intel & Linux)
 ├── .github/workflows/                        # CI (17 jobs), CodeQL, Linguist grammar check & multi-platform Release (4 jobs)
@@ -500,7 +500,7 @@ Pre-exported manuals in the repository:
 │   ├── runtime_core.lume                     # Single-source x86-64 runtime, 43-class mark-sweep GC & 4-tier tagged values
 │   ├── own_flow.src / name_flow.src          # Affine ownership/borrow dataflow & lexical resolution passes
 │   ├── lasm.src / larm64.src / lriscv.src    # Native x86-64 (ELF/PE/Mach-O/VEX/EVEX/DWARF), AArch64 & RISC-V assemblers/backends
-│   ├── lkir.src / ltarget.src                # Kernel IR, 27 universal targets, LumeMIR SSA & APK/IPA/ISO/UEFI packagers
+│   ├── lkir.src / ltarget.src                # Kernel IR, 38 target triples (+ safetensors), LumeMIR SSA & APK/IPA/ISO/UEFI packagers
 │   ├── lcaas.src / lproof_cache.src          # Compiler-as-a-Service JSON oracle, multi-theory prover & SHA-256 proof cache
 │   ├── lcert.src                             # Zero-compiler-import proof certificate kernel (`--check-source` [K0005], [K0006])
 │   ├── ltv.src / ltv_rt.src / ltv_multiarch.src # Symbolic x86-64, runtime-helper (18/18) & AArch64/RISC-V translation validators
@@ -508,7 +508,7 @@ Pre-exported manuals in the repository:
 │   ├── lsafety_envelope.src / lrv32_lowered.src # 2oo2D lockstep voter, clean-room RV32IM Channel B compiler & --split bundles
 │   ├── lcrypto_tls.src / lx509.src           # 118 [C0011] constant-time crypto kernels, TLS 1.3, Ed25519 X.509v3 & SP 800-90B
 │   ├── lqualify.src / levidence.src          # Signed tool qualification harness (TOR, TQP, RTM, dossier) & renewable evidence
-│   ├── lume_driver.src / lcli.src            # Native 114-row table-driven CLI driver, `OmniProof-v4` & package/evolve control plane
+│   ├── lume_driver.src / lcli.src            # Native 130-row table-driven CLI driver (241 names), `OmniProof-v4` & package/evolve control plane
 │   ├── lmod.src / lfmt.src / ltest.src / ldoc.src # Native module bundler, canonical formatter, test runner & doc extractor
 │   ├── linteractive.src / lmanual.src        # Native LSP, DAP, REPL/Jupyter kernel & built-in 10-chapter EN/PT-BR manual
 │   ├── lchameleon.src                        # 9-ecosystem [I0003] polyglot FFI, Singularity Omega, SPC & LumePuter weight VM
@@ -520,7 +520,7 @@ Pre-exported manuals in the repository:
 ├── stdlib/                                   # Surface `.lume` standard library modules (`std.lume`, `crypto.lume`)
 ├── scripts/                                  # Native Lume build/install/CI tools (`amalgamate.src`, `bootstrap.src`, `lume_make.src`, `zero_c.src`, `install.src`, `docs_ci.src`, `linguist_grammar.src`)
 ├── tests/
-│   ├── harness/                              # 24 native Lume verification gates (`synergy_gate.src`, `claude_audit_gate.src`, `tv_gate.src`, `tv_rt_gate.src`, `smt_cert_gate.src`, `safety_envelope_gate.src`, `crypto_tls_gate.src`, `multi_arch_gate.src`, `realtime_gate.src`, `concurrency_gate.src`, `cert_source_gate.src`, `dwarf_cache_gate.src`, `safetensors_gate.src`, `lcaas_scale_gate.src`, `prover_fuzz_gate.src`, `soak_battle_gate.src`, `ownership_gate.src`, `runtime_sync_gate.src`, `gc_gate.src`, `lasm_gate.src`, `c_adapter_gate.src`)
+│   ├── harness/                              # 26 native Lume verification gates (32 `.src` files: `audit_2026_12_19_gate.src`, `builtins_gate.src`, `synergy_gate.src`, `claude_audit_gate.src`, `tv_gate.src`, `tv_rt_gate.src`, `smt_cert_gate.src`, `safety_envelope_gate.src`, `crypto_tls_gate.src`, `multi_arch_gate.src`, `realtime_gate.src`, `concurrency_gate.src`, `cert_source_gate.src`, `dwarf_cache_gate.src`, `safetensors_gate.src`, `lcaas_scale_gate.src`, `prover_fuzz_gate.src`, `soak_battle_gate.src`, `ownership_gate.src`, `runtime_sync_gate.src`, `gc_gate.src`, `lasm_gate.src`, `c_adapter_gate.src`, `raw_abi_gate.src`, `seed_safe_gate.src`, `trust_root_gate.src`)
 │   ├── cli/                                  # CLI parity, incremental build, interactive LSP/DAP/REPL, arena & evolve gates (`driver_gate.src` .. `make_gate.src`)
 │   ├── conformance/ & fixtures/              # Language, compiler, negative diagnostic & cross-target conformance suites
 │   └── capstones/, memory/, registry/, economic_benchmark/, acceptance_matrix/, llm_gen_eval/
@@ -528,7 +528,7 @@ Pre-exported manuals in the repository:
 │   ├── 01_hello.lume .. 09_stdlib.lume       # Guided tour of surface `.lume` syntax
 │   ├── safety_envelope/ & synergy/           # Certified `2oo2D` safety kernels (`critical_kernels.src`) & 17-stage `critical_pipeline.src`
 │   ├── intent/ & interop/                    # `.intent` synthesis specs & polyglot FFI examples
-│   └── apps/                                 # 16 verified end-to-end applications (`pix_fraud_trace`, `dfe_pix_bacen`, `brasil_public_id`, `verified_accounting`, `sentry_uav_guard`, `omniroute_guard`, `sovereign_llm_router`, `zero_breach_forensics`, `p0_rtc_kernel`, `p0_tenant_ledger`, `lume_os`, `mnist`, `agent`, `inventory`, `job_server`, `supply_chain_demo`)
+│   └── apps/                                 # 18 verified end-to-end applications (`pix_fraud_trace`, `dfe_pix_bacen`, `brasil_public_id`, `verified_accounting`, `sentry_uav_guard`, `omniroute_guard`, `sovereign_llm_router`, `zero_breach_forensics`, `p0_rtc_kernel`, `p0_tenant_ledger`, `lume_os`, `mnist`, `agent`, `inventory`, `job_server`, `supply_chain_demo`, `notepad_plus_lume`, `saas`)
 ├── docs/
 │   ├── certification/                        # Ed25519 + X.509v3 signed Qualification Dossier (`PASS`), TOR, TQP, RTM & evidence JSON
 │   ├── LUME_MANUAL_EN.md & LUME_MANUAL_PT_BR.md # Exported 10-chapter bilingual programmer's manuals
@@ -554,7 +554,7 @@ Every compiler fixpoint check, formal proof battery, binary translation validato
 ./lume bootstrap                                          # Verify triple self-build fixpoint (lumec1 == lumec2 == lumec3, 0 diff)
 ./lume zero-c                                             # Verify full self-compilation with cc/clang/as/ld blocked
 ./lume self verify                                        # Verify SHA-256 integrity of all 134 installed manifest files
-./lume cli-parity                                         # Verify 0 drift across 114 CLI rows, --help, manuals, README & SKILL.md
+./lume cli-parity                                         # Verify 0 drift across 130 CLI rows (241 names), --help, manuals, README & SKILL.md
 
 # 2. Embedded OmniProof-v4, Cross-Module Synergy & Acceptance Gates
 ./lume self-prove                                         # 16 batteries: 1,682 formal proofs (0 runtime/refuted), 372 tests, 122 domains
