@@ -37,10 +37,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `read_csv`, and `persist table[T] name at "path"`, a table in a file that a stop in the middle does not break (`std/data`, [P0009], [T0612]).
 - `2026-12-20d`, `14:30t` and the other literals of time, with `std/date`.
 - A pair inside a pair in a pattern: `let (a, (b, c)) = ..`, `for (k, (v, w)) in ..`, `fn((x, y), z) => ..`.
+- `tensor[f32, 2, 3]` is a value as well as a type (`std/tensor`): a list becomes a tensor where one is asked, `tensor[f32]([[1, 2], [3, 4]])`, `tensor[f32, 2, 3].zeros()`; `+ - * /` that spread
+  one shape over another, `@`, `.+ .- .* ./ .% .** .== .!= .< .<= .> .>=`, `t[1, 0..2]`, `t[.., -1]`, `t[..., 0]`, `t[a..b step k]`, a tensor of bools as an index, assignment to a place or a
+  piece, sums and the others along an axis, `einsum`, `concat`, `stack`, and gradients (`tensor_grad`, `tensor_value_and_grad`). Sizes are numbers or names, of any number of dimensions, checked
+  when the program is compiled and again where a value enters ([T0300]).
+- The dotted operators work on lists too: `[1, 2, 3] .* 2`. `xs[-1] = v` and `xs[a..b] = ys` change a list from its end and by pieces.
 - Libraries `pcoll` (persistent vectors and maps), `rules` (Datalog), `xbase` (indexes, relations and reports over .dbf), `ndarray`, `qtable`, `pln` and `chdr`.
 
 ### Fixed
 
+- A parameter that holds a function and has the name of a function of the program (`fn apply(f, n: int) = f(n)` beside `fn f(a: W) -> W`) was checked as the other one: [T0001] or [T0500] in a
+  correct program, also in a library that the program uses.
+- A method whose parameters have values of their own, and an operator of the right side (`impl RAdd`), were not found when the type is seen only while the program runs.
+- `m[-1]` of a map is its key -1; it was taken as a place from the end. `let .. in` in a function that answers `T ! E`.
 - A `query` only in a `let` at the top level, or with an aggregate inside a text (`"{count()} rows"`), did not compile. An `index` on the line after `table[T]()` made no index.
 - A local name that is also the name of a method (`let ask = ..; ask(x)`) called the method. `table[T]` of a type with a list in it did not compile.
 - A program with `impl Add` for a type (the dates, for example) did not compile when it also used the constant-time code of TLS: [C0009] or [C0011] in `__tr_add`.

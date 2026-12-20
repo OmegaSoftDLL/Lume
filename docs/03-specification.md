@@ -683,6 +683,12 @@ extern llm fn extract(text: str) -> Invoice ! LlmError / {llm}
 - `tensor[T, dims…]`: dims are comptime integers or symbolic names unified across a function.
   `@` is matrix multiplication (`std.ops.MatMul`); broadcasting operators `.+ .* ./`; `einsum`
   typed. Shape mismatch is error `T0300`.
+- A tensor is a value of `std/tensor`. A list becomes one where a `tensor[..]` is asked; `tensor[f32](list)` makes one anywhere, `tensor[f32, 2, 3].zeros()` (and `ones`, `full(v)`, `eye(n)`, `arange`,
+  `linspace`, `rand`, `randn`) without a list. Number types: `f32 f64 i8 i16 i32 i64 u8 u16 u32 bool`. Two tensors of different number types do not mix without `.cast("f32")`.
+- An index has one part for each dimension: a number (from the end when it is under 0), a piece `a..b`, `a..=b`, `a..b step k`, `..` for all of the dimension, `...` for all that are not named, a list of places
+  or a tensor of bools. A piece shares the memory of the tensor; an assignment to a `var` never changes another name.
+- `+ - * /` and the dotted operators spread a size of 1 and the missing dimensions at the left. The dotted ones work on lists also, element by element.
+- The shape is checked by the compiler where the sizes are known, with the names bound for the whole function, and by the program where a value enters a declared `tensor[..]`.
 - `grad`, `vjp`, `jvp`, `vmap`, `jit`, `shard` are compiler intrinsics on pure functions with
   tensor types (including control flow).
 - `prob` effect: `sample`, `observe`, `infer … with algorithm` as handlers.
