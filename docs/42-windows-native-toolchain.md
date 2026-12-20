@@ -30,9 +30,9 @@ only wrote ELF.
 | 2 | `lasm --pe`: Windows x64 PE32+ console executables with a real import table | **shipped** |
 | 3 | Win64 hosted runtime: collector on `VirtualAlloc`/`VirtualFree`, files, directories, argv, environment and clocks on `KERNEL32` | **in the working tree, tested** |
 | 4 | Processes: `os_run*` on `CreateProcessW`/`CreatePipe`/`WaitForSingleObject` (timeouts, captured output, exit status); the driver stops depending on `/bin/sh` | **in the working tree, tested** |
-| 5 | `lume_driver`, `lumec`, `lasm`, `lmod` built as `.exe`; the full suite runs on Windows; the Windows archive ships them and its gate runs the same checks as Linux (`check`, `test` with `law`, `prove`, `fmt` preserving the file) | planned |
+| 5 | `lume_driver`, `lumec`, `lasm`, `lmod` built as `.exe`; the full suite runs on Windows; the Windows archive ships them and its gate runs the same checks as Linux (`check`, `test` with `law`, `prove`, `fmt` preserving the file) | **shipped in `v1.2.0`** |
 
-Until part 5 ships, the full toolchain on Windows means Linux x86_64, for example under WSL.
+Part 5 shipped in `v1.2.0` (native PE32+ toolchain built by Lume itself); the Intel macOS self-hosting toolchain is in-tree (§10).
 
 ## 3. Part 1 — fail closed (shipped)
 
@@ -146,17 +146,17 @@ process, no different performance. Where Windows has no equivalent, one is built
 | Processes: `os_run*`, `os_spawn_capture`, pipes, `waitpid`, `kill`, timeouts | `CreateProcessW`, `CreatePipe`, `WaitForSingleObject`, `TerminateProcess` | shipped (fork + execve emulated exactly) |
 | `os_fork` without `execve` (both processes go on) | a real fork: the same image started, its memory and handles copied, its thread resumed at the fork (§7) | shipped; 20/20 runs of a fork + socket exchange |
 | Environment for children (`os_setenv`, `os_unsetenv`, `env NAME=VALUE prog`) | the envp passed to `CreateProcessW` as a UTF-16 block | shipped |
-| `io_uring` | IoRing (Windows 11) / IOCP | to build |
+| `io_uring` | the three syscalls answer as Linux (empty queues; no ring-mapping builtin) | done 2026-11-13 (§9 #6) |
 | Sockets (`net.src`: TCP, UDP, shutdown) | Winsock (`ws2_32.dll` from System32, loaded on first use), sockets in the fd table | shipped |
-| epoll | IOCP / `WSAPoll` | to build |
-| X11 frames (GUI) | Win32 windowing | to build |
-| DWARF v4 (`-g`) | CodeView / PDB | to build |
-| Shared memory (`os_shm_map`) | `CreateFileMapping` / `MapViewOfFile` | to build |
+| epoll | `epoll_create1` / `epoll_ctl` / `epoll_wait` (pipes by `PeekNamedPipe`, sockets by `WSAPoll`, level-triggered) | done 2026-11-13 (§9 #5) |
+| X11 frames (GUI) | Win32 windowing (`compiler/stage1/winsys.src`) | in progress (full `gui.src` parity pending) |
+| DWARF v4 (`-g`) | CodeView / PDB (`compiler/stage1/pdb.src`) | shipped in-tree |
+| Shared memory (`os_shm_map`) | `CreateFileMapping` / `MapViewOfFileNuma2` pagefile section, shared with real-fork child | done 2026-11-13 (§9 #2) |
 | Multi-worker concurrency (`lconcurrency`, concurrency gate) | Lume worker compiled for the host, started with `os_spawn_capture` (no `sh`) | shipped |
 | Safety envelope voter (channel commands, channel A) | command lines run without a shell (`hio_cmdline_ict`), channel A built for the host (PE on Windows) | shipped; pipelines in a channel command need an `sh` on the PATH; QEMU channels need QEMU |
 | `/bin/mkdir`, `rm`, `cp`, `mv`, `chmod`, `ls`, `pwd`, `printenv`, `test`, `env`, `date`, `uname` started by tools and gates | `compiler/stage1/hostio.src`: the same work in Lume, no process | shipped |
 | `lume qualify` on a Windows host, signed Windows evidence | same batteries on Windows | part 5 |
-| Mach-O output in `lasm` (claimed in the v1.0 inventory, not present) | — | to build if kept as a claim |
+| Mach-O output in `lasm` | `lasm --macho` (static, dyld, dylib, `--macho-obj`, `-g` DWARF) | shipped (§10) |
 
 Measured parity (same machine, Linux under WSL2, 2026-11-12, after the EcoQoS opt-out and the memory work of §6.1).
 Times inside the process come from `os_monotonic_ns`; launch times come from the same Lume launcher
@@ -353,8 +353,8 @@ which the real fork and Winsock now pass in isolation (20/20); the full re-run i
 | 7 | C FFI: Win64 ABI stubs, `--link` DLLs (`-lc` = `ucrtbase.dll`), start-up binding with the ld.so message and status 127: **done 2026-11-13** (`t/ffi.src`, `t/ffi_win64_args.src`). Library output (`.so` / `.dll`) is not migrated on either system | medium |
 | 8 | `scripts/lume_legacy.sh` routes (pkg `~publish` / `~audit`, `.lume` surfaces, the `.wasm` target, `fmt` outside `.src`, `self` with `LUME_HOME`): rewrite in Lume (POSIX sh today) | large |
 | 9 | DWARF to CodeView / PDB (`-g`, `dwarf_cache_gate`, native witnesses of `lproof_cache`) | large |
-| 10 | GUI: `gui.src` speaks the X11 protocol; Windows needs Win32 windowing | large |
-| 11 | `curl`, `git`, `7z` replaced by Lume: an HTTP client over real TLS 1.3 (the Lume TLS is a sans-IO state machine today), `git ls-files` and zip are medium, 7z is large | large |
+| 10 | GUI: `compiler/stage1/winsys.src` ships Win32 windowing; full `gui.src` parity over X11/Win32 remains open | large |
+| 11 | `curl`, `git`, `7z` replaced by Lume: `compiler/stage1/tls.src`, `tlsd.src`, `http.src`, and `httpd.src` now implement TLS 1.3 and HTTP/1.1 in Lume; `git ls-files` and `7z` remain open | medium / large |
 | 12 | `lume qualify` on a Windows host: the 21 gates, signed evidence, regenerated `MANIFEST.sha256` | medium, after 4 and 9 |
 
 Items 1-7 close parity for everything that runs (runtime, tools, tests); items 8-12 are each the size of the real
@@ -531,8 +531,7 @@ commpage clock, incremental, dwarf_cache, safetensors, gc, ownership, prover_fuz
 the capstone gate passes with `@bin`, and lcaas_scale_gate measured no memory because it called GNU `time -f %M`
 (the BSD `time` of macOS takes `-l` and reports bytes; fixed). What is left fails the same way on every platform and
 is not a macOS item: the translation-validation cluster (ltv / ltv_rt / lstack / tv / tv_rt / smt_cert / crypto_tls /
-safety_envelope: they still expect the asm trap stubs `__rt_ovf` and `ctfail` that the runtime now compiles from Lume,
-and `.p2align 5` under `LUME_SRC_MAP`), the oversize certificate term (cert_source, lcaas_scale: lcaas now proves the
+safety_envelope: Stage 2 audit fixes `PRV-H10`/`PRV-M14` updated `lstack.src`/`ltv.src`/`ltv_rt.src`; full Mac re-run pending), the oversize certificate term (cert_source, lcaas_scale: lcaas now proves the
 fixture within the limit), a `V0001` counterexample in realtime_gate, self-prove in claude_audit_gate; and the host
 limits lasm_gate (GNU `as`), multi_arch and synergy (qemu-user, readelf). `driver_gate` with every tool built: 22
 checks run, the 7 failures are that cluster; its cli_parity section (114 commands, 229 names, 239 options) has 0
@@ -546,7 +545,7 @@ ledger server runs until the timeout, and the sidecar host needs its `payment_co
 | C3 | FFI marshaller for the Apple AArch64 ABI + `objc_msgSend` variants (`_stret`/`_fpret` on x86-64; single entry on arm64) | Mac-only to validate | large | [~] x86-64: dyld-loaded Mach-O (`.need`/`.extern`, flat binds), Lume dylibs (`MH_DYLIB`), Lume <-> C both ways, the `objc_msgSend` `_stret` / `_fpret` variants and f64 / long double / struct marshalling (C2); left: AArch64 |
 | C4 | `darwin_layer.s`: the irreducible Darwin ABI floor — Mach-O `_start`, BSD/Mach syscall boundary (class `0x2000000`), dyld symbol resolver (`dlopen`/`dlsym`) | Mac-only | large | [~] v2: `_start` + 4 GiB stack, `__darwin_dyld_start`, ~50 syscalls (poll, fcntl, sockets, kqueue epoll), XNU pass-through, signals; nanosecond monotonic clock from the commpage; io_uring answers -38 as on a Linux kernel that disables it (XNU has none; documented, not faked), and no Lume code calls accept4 |
 | C5 | Swift export (3a): emit C-ABI exports + `.h` + `module.modulemap` + optional generated `.swift` shim so `swiftc` compiles against a Lume library | draft on Linux, compile on Mac | large | [x] `lasm --macho-obj`, `.a` both ways; a macOS library build writes `<lib>.h` (every export), `<lib>.modulemap` and the generated `<lib>.swift` shim (`enum Lume`, Int / String) from lcaas; `swiftc` imports and calls it (two battery checks) |
-| C6 | Swift import (3b): generated `@_cdecl`/`@objc` shim `.dylib` for Swift-only APIs (SwiftUI) the chameleon calls as C | Mac-only to validate | medium | [ ] |
+| C6 | Swift import (3b): generated `@_cdecl`/`@objc` shim `.dylib` for Swift-only APIs (SwiftUI) the chameleon calls as C | Mac-only to validate | medium | [~] headless `@_cdecl` shim dylib validated on Intel Mac (180 deg -> 3142 mrad, 90 deg -> 1571 mrad); left: AppKit run loop / blocks |
 | C7 | Code signing in `lume build`: ad-hoc `codesign -s -` (required to launch on Apple Silicon); optional `arm64`+`x86_64` universal binary | Mac-only | medium | [~] `lume build` signs ad hoc (`-i lume`, deterministic; `LUME_CODESIGN=0` opts out); lasm ends every Mach-O in a `__LINKEDIT` so codesign accepts it; `codesign --verify` passes on static, `-g` and dyld images; left: the universal binary (needs the AArch64 backend, C3) |
 | C8 | Validation: frozen-seed battery 438/0 on macOS, full test universe + programs byte-identical to Linux/Windows, measured perf not below Linux, `swiftc` bridge compiles and matches, `codesign --verify` + clean launch | Mac-only | — | [~] battery 425/0/3 (3 skips: GNU as, QEMU); universe 3611/0; `-g` DWARF Mach-O + dwarf_cache_gate; programs and gates as on Linux, CLI parity 0 mismatches (left: the cross-platform ltv cluster); perf measured (docs/43: no syscall in the hot sections, same checksum; no same-hardware Linux); codesign --verify on built programs |
 
