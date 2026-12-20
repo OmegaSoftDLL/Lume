@@ -1,0 +1,470 @@
+## apidiff.src -- Public API extractor, semantic diff classifier (major/minor/patch),
+## and SemVer validator for `lume publish`.
+##
+## Import with `use apidiff` / `use std/apidiff`. All public symbols use the
+## `apidiff_` or `apd_` prefix.
+
+## --- Small list/string helpers -----------------------------------------------
+
+fn apd_len(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + apd_len(t)
+
+fn apd_rev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => apd_rev_go(t, Cons(h, acc))
+
+fn apd_rev(xs) = apd_rev_go(xs, Nil)
+
+fn apd_nth(xs, i, dflt) = match xs
+    Nil        => dflt
+    Cons(h, t) => if i <= 0 then h else apd_nth(t, i - 1, dflt)
+
+fn apd_app(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, apd_app(t, b))
+
+fn apd_is_ws(c) = c == 32 or c == 9 or c == 13
+fn apd_is_digit(c) = c >= 48 and c <= 57
+fn apd_is_alpha(c) = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+fn apd_is_alnum(c) = apd_is_alpha(c) or apd_is_digit(c)
+
+fn apd_skip_ws(s, i, n) = if i < n and apd_is_ws(ord_at(s, i)) then apd_skip_ws(s, i + 1, n) else i
+fn apd_rtrim_end(s, e) = if e > 0 and apd_is_ws(ord_at(s, e - 1)) then apd_rtrim_end(s, e - 1) else e
+
+fn apd_trim(s) =
+    let n = count(s) in
+    let a = apd_skip_ws(s, 0, n) in
+    let b = apd_rtrim_end(s, n) in
+    if a >= b then "" else slice(s, a, b)
+
+fn apd_starts_with(s, pfx) =
+    let np = count(pfx) in
+    count(s) >= np and slice(s, 0, np) == pfx
+
+fn apd_find_ch(s, ch, i, n) =
+    if i >= n then n else if ord_at(s, i) == ch then i else apd_find_ch(s, ch, i + 1, n)
+
+fn apd_find_sub(s, pat, i, n, m) =
+    if i + m > n then 0 - 1
+    else if slice(s, i, i + m) == pat then i
+    else apd_find_sub(s, pat, i + 1, n, m)
+
+fn apd_split_lines_lp(s, i, n, st, acc) =
+    if i >= n then apd_rev(if i > st then Cons(slice(s, st, i), acc) else acc)
+    else if ord_at(s, i) == 10 then apd_split_lines_lp(s, i + 1, n, i + 1, Cons(slice(s, st, i), acc))
+    else apd_split_lines_lp(s, i + 1, n, st, acc)
+
+fn apd_str_in(xs, s) = match xs
+    Nil        => false
+    Cons(h, t) => h == s or apd_str_in(t, s)
+
+fn apd_str_insert_sorted(xs, s) = match xs
+    Nil        => Cons(s, Nil)
+    Cons(h, t) =>
+        if s == h then xs
+        else if s < h then Cons(s, xs)
+        else Cons(h, apd_str_insert_sorted(t, s))
+
+fn apd_sort_uniq(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => apd_sort_uniq(t, apd_str_insert_sorted(acc, h))
+
+fn apd_join_sep(xs, sep, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => apd_join_sep(t, sep, if acc == "" then h else acc + sep + h)
+
+fn apd_id_end(s, i, n) = if i < n and apd_is_alnum(ord_at(s, i)) then apd_id_end(s, i + 1, n) else i
+
+fn apd_norm_ws_lp(s, i, n, in_ws, acc) =
+    if i >= n then acc
+    else
+        let c = ord_at(s, i) in
+        if c == 32 or c == 9 or c == 13 or c == 10 then
+            if in_ws or acc == "" then apd_norm_ws_lp(s, i + 1, n, true, acc)
+            else apd_norm_ws_lp(s, i + 1, n, true, acc + " ")
+        else
+            apd_norm_ws_lp(s, i + 1, n, false, acc + at(s, i))
+
+fn apd_norm_ws(s) = apd_trim(apd_norm_ws_lp(s, 0, count(s), false, ""))
+
+fn apd_split_top_lp(s, i, n, sep, depth, st, acc) =
+    if i >= n then
+        let part = apd_trim(slice(s, st, n)) in
+        apd_rev(if part == "" then acc else Cons(part, acc))
+    else
+        let c = ord_at(s, i) in
+        if c == 40 or c == 91 or c == 123 then
+            apd_split_top_lp(s, i + 1, n, sep, depth + 1, st, acc)
+        else if c == 41 or c == 93 or c == 125 then
+            apd_split_top_lp(s, i + 1, n, sep, if depth > 0 then depth - 1 else 0, st, acc)
+        else if c == sep and depth == 0 then
+            let part = apd_trim(slice(s, st, i)) in
+            apd_split_top_lp(s, i + 1, n, sep, 0, i + 1, if part == "" then acc else Cons(part, acc))
+        else
+            apd_split_top_lp(s, i + 1, n, sep, depth, st, acc)
+
+fn apd_split_top(s, sep) = apd_split_top_lp(s, 0, count(s), sep, 0, 0, Nil)
+
+## --- Signature & contract parsing --------------------------------------------
+
+fn apd_find_eq_top(s, i, n, d) =
+    if i >= n then n
+    else
+        let c = ord_at(s, i) in
+        if c == 40 or c == 91 or c == 123 then apd_find_eq_top(s, i + 1, n, d + 1)
+        else if c == 41 or c == 93 or c == 125 then apd_find_eq_top(s, i + 1, n, if d > 0 then d - 1 else 0)
+        else if c == 61 and d == 0 then
+            let prev = if i > 0 then ord_at(s, i - 1) else 0 in
+            let next = if i + 1 < n then ord_at(s, i + 1) else 0 in
+            if prev == 61 or prev == 33 or prev == 60 or prev == 62 or next == 61 or next == 62 then
+                apd_find_eq_top(s, i + 1, n, 0)
+            else i
+        else apd_find_eq_top(s, i + 1, n, d)
+
+fn apd_find_close_paren(s, i, n, d) =
+    if i >= n then n
+    else
+        let c = ord_at(s, i) in
+        if c == 40 then apd_find_close_paren(s, i + 1, n, d + 1)
+        else if c == 41 then (if d == 1 then i else apd_find_close_paren(s, i + 1, n, d - 1))
+        else apd_find_close_paren(s, i + 1, n, d)
+
+fn apd_parse_param_one(raw) =
+    let s = apd_trim(raw) in
+    let s1 = if apd_starts_with(s, "own ") then apd_trim(slice(s, 4, count(s)))
+             else if apd_starts_with(s, "mut ") then apd_trim(slice(s, 4, count(s)))
+             else s in
+    let co = apd_find_ch(s1, 58, 0, count(s1)) in
+    if co >= count(s1) then {name: s1, ty: "any"}
+    else
+        let pnm = apd_trim(slice(s1, 0, co)) in
+        let rest = apd_trim(slice(s1, co + 1, count(s1))) in
+        let eq = apd_find_eq_top(rest, 0, count(rest), 0) in
+        let ty = apd_norm_ws(slice(rest, 0, eq)) in
+        {name: pnm, ty: if ty == "" then "any" else ty}
+
+fn apd_parse_params(raw_list) = match raw_list
+    Nil        => Nil
+    Cons(p, r) => Cons(apd_parse_param_one(p), apd_parse_params(r))
+
+fn apd_parse_effects(eff_raw) =
+    let s = apd_trim(eff_raw) in
+    let n = count(s) in
+    let inner = if n >= 2 and ord_at(s, 0) == 123 and ord_at(s, n - 1) == 125 then slice(s, 1, n - 1) else s in
+    apd_sort_uniq(apd_split_top(inner, 44), Nil)
+
+fn apd_find_top_slash(s, i, n, d) =
+    if i >= n then n
+    else
+        let c = ord_at(s, i) in
+        if c == 40 or c == 91 or c == 123 then apd_find_top_slash(s, i + 1, n, d + 1)
+        else if c == 41 or c == 93 or c == 125 then apd_find_top_slash(s, i + 1, n, if d > 0 then d - 1 else 0)
+        else if c == 47 and d == 0 then i
+        else apd_find_top_slash(s, i + 1, n, d)
+
+fn apd_find_top_bang(s, i, n, d) =
+    if i >= n then n
+    else
+        let c = ord_at(s, i) in
+        if c == 40 or c == 91 or c == 123 then apd_find_top_bang(s, i + 1, n, d + 1)
+        else if c == 41 or c == 93 or c == 125 then apd_find_top_bang(s, i + 1, n, if d > 0 then d - 1 else 0)
+        else if c == 33 and d == 0 then i
+        else apd_find_top_bang(s, i + 1, n, d)
+
+fn apd_parse_fn_header(after_fn) =
+    let s = apd_trim(after_fn) in
+    let n = count(s) in
+    let ne = apd_id_end(s, 0, n) in
+    let name = slice(s, 0, ne) in
+    let op = apd_find_ch(s, 40, ne, n) in
+    let cl = if op < n then apd_find_close_paren(s, op, n, 0) else n in
+    let ps_raw = if op < cl then apd_split_top(slice(s, op + 1, cl), 44) else Nil in
+    let params = apd_parse_params(ps_raw) in
+    let tail = if cl + 1 < n then apd_trim(slice(s, cl + 1, n)) else "" in
+    let arrow = apd_find_sub(tail, "->", 0, count(tail), 2) in
+    let after_ret = if arrow >= 0 then apd_trim(slice(tail, arrow + 2, count(tail))) else "" in
+    let eq = apd_find_eq_top(after_ret, 0, count(after_ret), 0) in
+    let sig_ret = apd_trim(slice(after_ret, 0, eq)) in
+    let sl = apd_find_top_slash(sig_ret, 0, count(sig_ret), 0) in
+    let ret_part = apd_trim(slice(sig_ret, 0, sl)) in
+    let effs = if sl < count(sig_ret) then apd_parse_effects(slice(sig_ret, sl + 1, count(sig_ret))) else Nil in
+    let bg = apd_find_top_bang(ret_part, 0, count(ret_part), 0) in
+    let ret_ty = apd_norm_ws(slice(ret_part, 0, bg)) in
+    let err_ty = if bg < count(ret_part) then apd_norm_ws(slice(ret_part, bg + 1, count(ret_part))) else "" in
+    let ret_final = if arrow < 0 then "any" else if ret_ty == "" then "unit" else ret_ty in
+    {kind: "fn", name: name, params: params, ret: ret_final, err_ty: err_ty, effects: effs, requires: Nil, ensures: Nil, body_sig: ""}
+
+fn apd_scan_contracts(lines, reqs, enss) = match lines
+    Nil        => {reqs: apd_rev(reqs), enss: apd_rev(enss)}
+    Cons(ln, r) =>
+        let tr = apd_trim(ln) in
+        if tr == "" or apd_starts_with(tr, "#") then
+            apd_scan_contracts(r, reqs, enss)
+        else if count(ln) > 0 and apd_is_ws(ord_at(ln, 0)) then
+            if apd_starts_with(tr, "requires ") then
+                apd_scan_contracts(r, Cons(apd_norm_ws(slice(tr, 9, count(tr))), reqs), enss)
+            else if apd_starts_with(tr, "ensures ") then
+                apd_scan_contracts(r, reqs, Cons(apd_norm_ws(slice(tr, 8, count(tr))), enss))
+            else
+                {reqs: apd_rev(reqs), enss: apd_rev(enss)}
+        else
+            {reqs: apd_rev(reqs), enss: apd_rev(enss)}
+
+fn apd_collect_indented(lines, acc) = match lines
+    Nil        => apd_rev(acc)
+    Cons(ln, r) =>
+        let tr = apd_trim(ln) in
+        if tr == "" then apd_collect_indented(r, acc)
+        else if count(ln) > 0 and apd_is_ws(ord_at(ln, 0)) and not apd_starts_with(tr, "#") then
+            apd_collect_indented(r, Cons(apd_norm_ws(tr), acc))
+        else apd_rev(acc)
+
+fn apd_extract_lines(lines, acc) = match lines
+    Nil        => apd_rev(acc)
+    Cons(ln, r) =>
+        if count(ln) == 0 or apd_is_ws(ord_at(ln, 0)) or apd_starts_with(ln, "#") then
+            apd_extract_lines(r, acc)
+        else if apd_starts_with(ln, "pub fn ") then
+            let f0 = apd_parse_fn_header(slice(ln, 7, count(ln))) in
+            let cs = apd_scan_contracts(r, Nil, Nil) in
+            let item = {f0 with requires: cs.reqs, ensures: cs.enss} in
+            apd_extract_lines(r, Cons(item, acc))
+        else if apd_starts_with(ln, "pub extern \"c\" fn ") then
+            let f0 = apd_parse_fn_header(slice(ln, 18, count(ln))) in
+            let item = {f0 with kind: "extern_fn"} in
+            apd_extract_lines(r, Cons(item, acc))
+        else if apd_starts_with(ln, "pub type ") then
+            let rest = apd_trim(slice(ln, 9, count(ln))) in
+            let ne = apd_id_end(rest, 0, count(rest)) in
+            let nm = slice(rest, 0, ne) in
+            let ind = apd_collect_indented(r, Nil) in
+            let head_sig = apd_norm_ws(slice(rest, ne, count(rest))) in
+            let bsig = if apd_len(ind) == 0 then head_sig else head_sig + " { " + apd_join_sep(ind, "; ", "") + " }" in
+            let item = {kind: "type", name: nm, params: Nil, ret: "", err_ty: "", effects: Nil, requires: Nil, ensures: Nil, body_sig: apd_trim(bsig)} in
+            apd_extract_lines(r, Cons(item, acc))
+        else if apd_starts_with(ln, "pub trait ") then
+            let rest = apd_trim(slice(ln, 10, count(ln))) in
+            let ne = apd_id_end(rest, 0, count(rest)) in
+            let nm = slice(rest, 0, ne) in
+            let ind = apd_collect_indented(r, Nil) in
+            let head_sig = apd_norm_ws(slice(rest, ne, count(rest))) in
+            let bsig = if apd_len(ind) == 0 then head_sig else head_sig + " { " + apd_join_sep(ind, "; ", "") + " }" in
+            let item = {kind: "trait", name: nm, params: Nil, ret: "", err_ty: "", effects: Nil, requires: Nil, ensures: Nil, body_sig: apd_trim(bsig)} in
+            apd_extract_lines(r, Cons(item, acc))
+        else if apd_starts_with(ln, "pub const ") then
+            let rest = apd_trim(slice(ln, 10, count(ln))) in
+            let ne = apd_id_end(rest, 0, count(rest)) in
+            let nm = slice(rest, 0, ne) in
+            let tail = apd_trim(slice(rest, ne, count(rest))) in
+            let eq = apd_find_eq_top(tail, 0, count(tail), 0) in
+            let ty_part = apd_norm_ws(slice(tail, 0, eq)) in
+            let item = {kind: "const", name: nm, params: Nil, ret: ty_part, err_ty: "", effects: Nil, requires: Nil, ensures: Nil, body_sig: ty_part} in
+            apd_extract_lines(r, Cons(item, acc))
+        else
+            apd_extract_lines(r, acc)
+
+## Extract the public API surface from a Lume module source string.
+fn apidiff_extract(src) =
+    apd_extract_lines(apd_split_lines_lp(src, 0, count(src), 0, Nil), Nil)
+
+## --- Diff Classifier (`major` / `minor` / `patch`) ----------------------------
+
+fn apd_find_item(items, name) = match items
+    Nil        => None
+    Cons(it, r) => if it.name == name then it else apd_find_item(r, name)
+
+fn apd_mk_chg(sev, kind, name, detail) = {severity: sev, kind: kind, name: name, detail: detail}
+
+fn apd_params_eq(ps1, ps2) = match ps1
+    Nil => match ps2
+        Nil => true
+        _   => false
+    Cons(a, ar) => match ps2
+        Nil         => false
+        Cons(b, br) => a.ty == b.ty and apd_params_eq(ar, br)
+
+fn apd_diff_effects(name, old_e, new_e, acc) =
+    let added = apd_str_diff(new_e, old_e, Nil) in
+    let removed = apd_str_diff(old_e, new_e, Nil) in
+    let a1 = apd_emit_eff_chgs(added, "major", name, "effect added: ", acc) in
+    apd_emit_eff_chgs(removed, "minor", name, "effect removed: ", a1)
+
+fn apd_str_diff(a, b, acc) = match a
+    Nil        => apd_rev(acc)
+    Cons(h, t) => apd_str_diff(t, b, if apd_str_in(b, h) then acc else Cons(h, acc))
+
+fn apd_emit_eff_chgs(xs, sev, name, pfx, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => apd_emit_eff_chgs(t, sev, name, pfx, Cons(apd_mk_chg(sev, "fn", name, pfx + h), acc))
+
+fn apd_diff_contracts(name, old_req, new_req, old_ens, new_ens, acc) =
+    let req_add = apd_str_diff(new_req, old_req, Nil) in
+    let req_rem = apd_str_diff(old_req, new_req, Nil) in
+    let ens_add = apd_str_diff(new_ens, old_ens, Nil) in
+    let ens_rem = apd_str_diff(old_ens, new_ens, Nil) in
+    let a1 = apd_emit_eff_chgs(req_add, "major", name, "requires added/changed: ", acc) in
+    let a2 = apd_emit_eff_chgs(req_rem, "minor", name, "requires removed: ", a1) in
+    let a3 = apd_emit_eff_chgs(ens_rem, "major", name, "ensures removed/changed: ", a2) in
+    apd_emit_eff_chgs(ens_add, "minor", name, "ensures added: ", a3)
+
+fn apd_diff_item(o, n, acc) =
+    if o.kind != n.kind then
+        Cons(apd_mk_chg("major", o.kind, o.name, "kind changed from " + o.kind + " to " + n.kind), acc)
+    else if o.kind == "fn" or o.kind == "extern_fn" then
+        let a1 = if apd_len(o.params) != apd_len(n.params) then
+                     Cons(apd_mk_chg("major", o.kind, o.name, "parameter count changed from " + str(apd_len(o.params)) + " to " + str(apd_len(n.params))), acc)
+                 else if not apd_params_eq(o.params, n.params) then
+                     Cons(apd_mk_chg("major", o.kind, o.name, "parameter type changed"), acc)
+                 else acc in
+        let a2 = if o.ret != n.ret then
+                     Cons(apd_mk_chg("major", o.kind, o.name, "return type changed from " + o.ret + " to " + n.ret), a1)
+                 else a1 in
+        let a3 = if o.err_ty != n.err_ty then
+                     Cons(apd_mk_chg("major", o.kind, o.name, "error type changed from '" + o.err_ty + "' to '" + n.err_ty + "'"), a2)
+                 else a2 in
+        let a4 = apd_diff_effects(o.name, o.effects, n.effects, a3) in
+        apd_diff_contracts(o.name, o.requires, n.requires, o.ensures, n.ensures, a4)
+    else
+        if o.body_sig != n.body_sig then
+            Cons(apd_mk_chg("major", o.kind, o.name, o.kind + " definition changed"), acc)
+        else acc
+
+fn apd_diff_old(old_items, new_items, acc) = match old_items
+    Nil        => acc
+    Cons(o, r) =>
+        let n = apd_find_item(new_items, o.name) in
+        let a2 = if n == None then Cons(apd_mk_chg("major", o.kind, o.name, "removed public " + o.kind), acc)
+                 else apd_diff_item(o, n, acc) in
+        apd_diff_old(r, new_items, a2)
+
+fn apd_diff_new(new_items, old_items, acc) = match new_items
+    Nil        => acc
+    Cons(n, r) =>
+        let a2 = if apd_find_item(old_items, n.name) == None then
+                     Cons(apd_mk_chg("minor", n.kind, n.name, "added public " + n.kind), acc)
+                 else acc in
+        apd_diff_new(r, old_items, a2)
+
+fn apd_max_level(changes, cur) = match changes
+    Nil        => cur
+    Cons(c, r) =>
+        let nxt = if c.severity == "major" then "major"
+                  else if c.severity == "minor" and cur != "major" then "minor"
+                  else cur in
+        apd_max_level(r, nxt)
+
+## Compare public interfaces of two Lume source versions.
+## Returns `{level: "major"|"minor"|"patch", changes}`.
+fn apidiff_diff(old_src, new_src) =
+    let old_items = apidiff_extract(old_src) in
+    let new_items = apidiff_extract(new_src) in
+    let chgs = apd_rev(apd_diff_new(new_items, old_items, apd_diff_old(old_items, new_items, Nil))) in
+    {level: apd_max_level(chgs, "patch"), changes: chgs}
+
+## --- Strict SemVer Parsing & Check -------------------------------------------
+
+fn apd_all_digits(s, i, n) =
+    if i >= n then n > 0
+    else apd_is_digit(ord_at(s, i)) and apd_all_digits(s, i + 1, n)
+
+## Parse strict `X.Y.Z` SemVer string.
+fn apidiff_parse_semver(s) =
+    let n = count(s) in
+    let d1 = apd_find_ch(s, 46, 0, n) in
+    let d2 = if d1 < n then apd_find_ch(s, 46, d1 + 1, n) else n in
+    if d1 == 0 or d1 >= n or d2 <= d1 + 1 or d2 >= n or d2 + 1 >= n then
+        {ok: false, major: 0, minor: 0, patch: 0, error: "invalid semver '" + s + "' (expected X.Y.Z)"}
+    else
+        let p0 = slice(s, 0, d1) in
+        let p1 = slice(s, d1 + 1, d2) in
+        let p2 = slice(s, d2 + 1, n) in
+        if not apd_all_digits(p0, 0, count(p0)) or not apd_all_digits(p1, 0, count(p1)) or not apd_all_digits(p2, 0, count(p2)) then
+            {ok: false, major: 0, minor: 0, patch: 0, error: "invalid semver '" + s + "' (non-numeric component)"}
+        else
+            {ok: true, major: toint(p0), minor: toint(p1), patch: toint(p2), error: ""}
+
+fn apd_level_rank(lvl) = if lvl == "major" then 3 else if lvl == "minor" then 2 else if lvl == "patch" then 1 else 0
+
+fn apd_suggest(old_v, required) =
+    if required == "major" then str(old_v.major + 1) + ".0.0"
+    else if required == "minor" then str(old_v.major) + "." + str(old_v.minor + 1) + ".0"
+    else str(old_v.major) + "." + str(old_v.minor) + "." + str(old_v.patch + 1)
+
+fn apd_reasons(changes, acc) = match changes
+    Nil        => apd_rev(acc)
+    Cons(c, r) => apd_reasons(r, Cons(c.severity + ": " + c.name + " (" + c.detail + ")", acc))
+
+## Validate whether bumping `old_ver` -> `new_ver` satisfies the API diff between
+## `old_src` and `new_src`.
+## Returns `{ok, required, actual, old_ver, new_ver, suggested_version, changes, reasons, error}`.
+fn apidiff_check(old_src, new_src, old_ver, new_ver) =
+    let ov = apidiff_parse_semver(old_ver) in
+    if not ov.ok then
+        {ok: false, required: "", actual: "", old_ver: old_ver, new_ver: new_ver, suggested_version: "", changes: Nil, reasons: [ov.error], error: ov.error}
+    else
+        let nv = apidiff_parse_semver(new_ver) in
+        if not nv.ok then
+            {ok: false, required: "", actual: "", old_ver: old_ver, new_ver: new_ver, suggested_version: "", changes: Nil, reasons: [nv.error], error: nv.error}
+        else
+            let diff = apidiff_diff(old_src, new_src) in
+            let sug = apd_suggest(ov, diff.level) in
+            let actual =
+                if nv.major > ov.major then "major"
+                else if nv.major < ov.major then "downgrade"
+                else if nv.minor > ov.minor then "minor"
+                else if nv.minor < ov.minor then "downgrade"
+                else if nv.patch > ov.patch then "patch"
+                else if nv.patch < ov.patch then "downgrade"
+                else "none" in
+            let rs = apd_reasons(diff.changes, Nil) in
+            if actual == "downgrade" or actual == "none" then
+                let msg = "version " + new_ver + " must be greater than " + old_ver + "; expected at least " + sug in
+                {ok: false, required: diff.level, actual: actual, old_ver: old_ver, new_ver: new_ver, suggested_version: sug, changes: diff.changes, reasons: Cons(msg, rs), error: msg}
+            else if apd_level_rank(actual) < apd_level_rank(diff.level) then
+                let msg = diff.level + " change requires at least " + sug + " (got " + new_ver + ", which is " + actual + ")" in
+                {ok: false, required: diff.level, actual: actual, old_ver: old_ver, new_ver: new_ver, suggested_version: sug, changes: diff.changes, reasons: Cons(msg, rs), error: msg}
+            else
+                {ok: true, required: diff.level, actual: actual, old_ver: old_ver, new_ver: new_ver, suggested_version: sug, changes: diff.changes, reasons: rs, error: ""}
+
+## --- Unit tests (`lume test --own compiler/stage1/apidiff.src`) --------------
+
+fn test_apd_patch_changes() =
+    let v1 = "## doc\npub fn add(a: int, b: int) -> int = a + b\nfn helper(x: int) = x\n" in
+    let v2 = "## updated doc\npub fn add(a: int, b: int) -> int = b + a\nfn helper(x: int) = x * 2\n" in
+    let d = apidiff_diff(v1, v2) in
+    let c_ok = apidiff_check(v1, v2, "1.2.3", "1.2.4") in
+    let c_same = apidiff_check(v1, v2, "1.2.3", "1.2.3") in
+    d.level == "patch" and apd_len(d.changes) == 0 and c_ok.ok and not c_same.ok and c_same.suggested_version == "1.2.4"
+
+fn test_apd_minor_additions_and_relaxations() =
+    let v1 = "pub fn f(x: int) -> int / {{io}}\n    requires x > 0\n    = x\n" in
+    let v2 = "pub fn f(x: int) -> int\n    ensures result >= 0\n    = if x < 0 then 0 else x\npub fn g(y: str) -> str = y\n" in
+    let d = apidiff_diff(v1, v2) in
+    let c_bad = apidiff_check(v1, v2, "1.2.3", "1.2.4") in
+    let c_ok = apidiff_check(v1, v2, "1.2.3", "1.3.0") in
+    d.level == "minor" and not c_bad.ok and c_bad.suggested_version == "1.3.0" and c_ok.ok
+
+fn test_apd_major_breaking_changes() =
+    let base = "pub fn compute(x: int) -> int\n    requires x >= 0\n    = x\npub fn gone(a: int) -> int = a\npub type User = {{id: int, name: str}}\n" in
+    let rem = "pub fn compute(x: int) -> int\n    requires x >= 0\n    = x\npub type User = {{id: int, name: str}}\n" in
+    let eff = "pub fn compute(x: int) -> int / {{io}}\n    requires x >= 0\n    = x\npub fn gone(a: int) -> int = a\npub type User = {{id: int, name: str}}\n" in
+    let req = "pub fn compute(x: int) -> int\n    requires x > 10\n    = x\npub fn gone(a: int) -> int = a\npub type User = {{id: int, name: str}}\n" in
+    let ret = "pub fn compute(x: int) -> str\n    requires x >= 0\n    = str(x)\npub fn gone(a: int) -> int = a\npub type User = {{id: int, name: str}}\n" in
+    let c_rem = apidiff_check(base, rem, "1.2.3", "1.3.0") in
+    let c_eff = apidiff_check(base, eff, "1.2.3", "1.3.0") in
+    let c_req = apidiff_check(base, req, "1.2.3", "1.3.0") in
+    let c_ret = apidiff_check(base, ret, "1.2.3", "2.0.0") in
+    not c_rem.ok and c_rem.required == "major" and c_rem.suggested_version == "2.0.0" and
+    not c_eff.ok and c_eff.required == "major" and
+    not c_req.ok and c_req.required == "major" and
+    c_ret.ok and c_ret.required == "major"
+
+fn test_apd_semver_validation_and_suggestions() =
+    let s1 = apidiff_parse_semver("2.10.4") in
+    let s_bad1 = apidiff_parse_semver("2.10") in
+    let s_bad2 = apidiff_parse_semver("v1.0.0") in
+    let down = apidiff_check("pub fn a() -> int = 1\n", "pub fn a() -> int = 1\n", "2.0.0", "1.9.9") in
+    s1.ok and s1.major == 2 and s1.minor == 10 and s1.patch == 4 and
+    not s_bad1.ok and not s_bad2.ok and
+    not down.ok and down.actual == "downgrade"
