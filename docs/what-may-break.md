@@ -2,6 +2,14 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.22
+
+Since 2026.51.21.
+
+- `dyn Trait`: a program with `impl`s of one method for two types that are the same value when it runs (two `distinct int`, or a `distinct int` and `int`, or a `mod N` and `int`) is refused, [T0404]; before, a `dyn` value of one of them called the `impl` of the other. Make one of them a record.
+- `dyn Trait`: `true` and `false` in a list of `dyn` values find the `impl` for `bool`, no longer the one for `int`.
+- A function that a program exports and C calls from another thread holds the collector while it runs.
+
 ## 2026.51.21
 
 Since 2026.51.20.

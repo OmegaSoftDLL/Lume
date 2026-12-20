@@ -63,6 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `dyn Trait` (audit LNG-C3): `distinct` and `mod N` values find their `impl`, `true` is not taken for `1`, and two types that are the same value at run time are refused with [T0404] instead of calling the wrong `impl`.
+- Exported functions (audit SEC-H7): the collector's stack top of the caller is kept, a callback in a program's main thread scans up to the top of that thread, and a call from another thread holds the collector; a callback that collected corrupted the caller's data in 2026.51.21.
+- A kernel no longer needs `buf_slice`; the C header and Swift files of a macOS `.dylib` are named after the library.
 - `@soa` columns are copied when an element is written through `ps[i] = p`: a copy made before keeps its values (audit of 2026-12-20).
 - `b"..."`: a slice is a buffer, `b[i] = n` writes the byte, `.bytes()` answers the bytes; they stopped the program.
 - `undefined`: a record field of that name, and `p.x` read beside a variable `x` given `undefined`, no longer refused a correct program ([R0200], [T0614]).
