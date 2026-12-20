@@ -1,0 +1,731 @@
+## xbase.src -- dBase/xBase index files (.xbx), table relations, and grouped text reports.
+## Pure Lume built on top of `dbf.src` (ledger item 239):
+##   - On-disk sorted index files (.xbx) with atomic save, numeric/compound key normalization,
+##     exact seek, approximate soft-seek, top/bottom/skip navigation, and corrupt-file refusal.
+##   - Index maintenance across append, field update, delete, recall, and pack.
+##   - 1-to-1 and 1-to-many relations between two tables via an index.
+##   - Grouped text report generator with exact fixed-point integer subtotals, grand total,
+##     joined related-table columns (`REL:FIELD`), and page breaks with repeated headers.
+##
+## Every public function carries the `xb_` prefix.
+
+use dbf
+
+## --- Small byte/string/list helpers ---
+
+fn xb_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => xb_rev(t, Cons(h, acc))
+
+fn xb_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => xb_len(t, n + 1)
+
+fn xb_split_char(s: str, ch: int, i: int, start: int, acc) =
+    if i >= count(s) then xb_rev(Cons(slice(s, start, i), acc), Nil)
+    else if ord_at(s, i) == ch then xb_split_char(s, ch, i + 1, i + 1, Cons(slice(s, start, i), acc))
+    else xb_split_char(s, ch, i + 1, start, acc)
+
+fn xb_pad_right(s: str, w: int) =
+    let n = count(s) in
+    if n >= w then slice(s, 0, w) else s + dbf_spaces(w - n)
+
+fn xb_pad_left(s: str, w: int) =
+    let n = count(s) in
+    if n >= w then slice(s, 0, w) else dbf_spaces(w - n) + s
+
+fn xb_pad_zero(s: str, w: int) =
+    let n = count(s) in
+    if n >= w then slice(s, n - w, n) else dbf_rep("0", w - n, "") + s
+
+fn xb_comp_9(s: str, i: int, acc: str) =
+    if i >= count(s) then acc
+    else
+        let c = ord_at(s, i) in
+        let d = if c >= 48 and c <= 57 then chr(105 - c) else slice(s, i, i + 1) in
+        xb_comp_9(s, i + 1, acc + d)
+
+## Normalizes a single field value into a fixed-width lexicographically sortable key.
+## Signed numeric fields (`N`, `F`, `I`) encode negative values with `'0'` + 9s-complement
+## and non-negative values with `'1'` + zero-padded digits so `-100 < -2 < 0 < 5 < 20`.
+fn xb_norm_field(f, raw_val: str) =
+    if f.kind == "N" or f.kind == "F" or f.kind == "I" then
+        let v = dbf_trim(raw_val) in
+        let neg = if v != "" and ord_at(v, 0) == 45 then 1 else 0 in
+        let body = if v == "" then "0" else slice(v, neg, count(v)) in
+        let dot = dbf_index(body, 46, 0) in
+        let iw = if dot < 0 then body else slice(body, 0, dot) in
+        let fw = if dot < 0 then "" else slice(body, dot + 1, count(body)) in
+        let w_int = if f.kind == "I" then 11 else f.size in
+        let w_dec = if f.dec > 0 then f.dec else 0 in
+        let ip = xb_pad_zero(if iw == "" then "0" else iw, w_int) in
+        let fp = if w_dec > 0 then xb_pad_right(fw, w_dec) else "" in
+        let fpz = if w_dec > 0 then (if count(fw) < w_dec then fw + dbf_rep("0", w_dec - count(fw), "") else slice(fw, 0, w_dec)) else "" in
+        let digits = ip + fpz in
+        if neg == 1 and digits != dbf_rep("0", count(digits), "") then "0" + xb_comp_9(digits, 0, "")
+        else "1" + digits
+    else
+        xb_pad_right(dbf_rtrim(raw_val, count(raw_val)), f.size)
+
+fn xb_spec_fields(t, spec: str) =
+    let parts = xb_split_char(dbf_upper(spec, 0, ""), 43, 0, 0, Nil) in
+    xb_spec_fields_lp(t, parts, Nil)
+
+fn xb_spec_fields_lp(t, parts, acc) = match parts
+    Nil        => xb_rev(acc, Nil)
+    Cons(p, r) =>
+        let nm = dbf_trim(p) in
+        let f = dbf_field(t, nm) in
+        if f.name == "" then {ok: 0, err: "unknown index field: " + nm, fields: Nil}
+        else
+            let next = xb_spec_fields_lp(t, r, Cons(f, acc)) in
+            next
+
+fn xb_fields_collect(t, parts, acc) = match parts
+    Nil        => {ok: 1, err: "", fields: xb_rev(acc, Nil)}
+    Cons(p, r) =>
+        let nm = dbf_trim(p) in
+        let f = dbf_field(t, nm) in
+        if f.name == "" then {ok: 0, err: "unknown index field: " + nm, fields: Nil}
+        else xb_fields_collect(t, r, Cons(f, acc))
+
+fn xb_spec_resolve(t, spec: str) =
+    let parts = xb_split_char(dbf_upper(spec, 0, ""), 43, 0, 0, Nil) in
+    if spec == "" then {ok: 0, err: "empty index key specification", fields: Nil}
+    else xb_fields_collect(t, parts, Nil)
+
+fn xb_key_len_of(fs, acc: int) = match fs
+    Nil        => acc
+    Cons(f, r) =>
+        let w = if f.kind == "N" or f.kind == "F" or f.kind == "I" then 1 + (if f.kind == "I" then 11 else f.size) + (if f.dec > 0 then f.dec else 0) else f.size in
+        xb_key_len_of(r, acc + w)
+
+fn xb_key_kind_of(fs) = match fs
+    Nil        => "C"
+    Cons(f, Nil) => f.kind
+    _          => "C"
+
+fn xb_key_from_row(t, recno: int, fs, acc: str) = match fs
+    Nil        => acc
+    Cons(f, r) => xb_key_from_row(t, recno, r, acc + xb_norm_field(f, dbf_value(t, recno, f)))
+
+fn xb_key_from_query(fs, qparts, acc: str) = match fs
+    Nil        => acc
+    Cons(f, r) =>
+        let qv = match qparts
+            Cons(h, _) => h
+            Nil        => ""
+        in
+        let qr = match qparts
+            Cons(_, t) => t
+            Nil        => Nil
+        in
+        xb_key_from_query(r, qr, acc + xb_norm_field(f, qv))
+
+fn xb_norm_query(idx, key: str) =
+    let qparts = xb_split_char(key, 43, 0, 0, Nil) in
+    if idx.spec_fields != Nil then xb_key_from_query(idx.spec_fields, qparts, "")
+    else if idx.key_kind == "N" or idx.key_kind == "F" or idx.key_kind == "I" then
+        let fake = {name: "", kind: idx.key_kind, size: idx.key_len - 1, dec: 0, off: 0} in
+        xb_norm_field(fake, key)
+    else xb_pad_right(key, idx.key_len)
+
+## --- Sorting (stable merge sort) and flat binary buffer representation ---
+
+fn xb_entry_lt(a, b) = if a.key < b.key then true else if a.key > b.key then false else a.recno < b.recno
+
+fn xb_split_list(xs, a, b, flip: int) = match xs
+    Nil        => {a: a, b: b}
+    Cons(h, t) =>
+        if flip == 0 then xb_split_list(t, Cons(h, a), b, 1)
+        else xb_split_list(t, a, Cons(h, b), 0)
+
+fn xb_merge(a, b, acc) = match a
+    Nil => xb_rev(acc, b)
+    Cons(ha, ta) => match b
+        Nil => xb_rev(acc, a)
+        Cons(hb, tb) =>
+            if xb_entry_lt(ha, hb) then xb_merge(ta, b, Cons(ha, acc))
+            else xb_merge(a, tb, Cons(hb, acc))
+
+fn xb_sort(xs) = match xs
+    Nil          => Nil
+    Cons(_, Nil) => xs
+    _ =>
+        let sp = xb_split_list(xs, Nil, Nil, 0) in
+        xb_merge(xb_sort(sp.a), xb_sort(sp.b), Nil)
+
+fn xb_pack_entries(es, b, i: int, klen: int) = match es
+    Nil        => i
+    Cons(e, t) =>
+        let esz = klen + 4 in
+        let off = i * esz in
+        let _k = buf_copy(b, off, e.key, 0, klen) in
+        let r = e.recno in
+        let _0 = buf_set(b, off + klen, r % 256) in
+        let _1 = buf_set(b, off + klen + 1, (r / 256) % 256) in
+        let _2 = buf_set(b, off + klen + 2, (r / 65536) % 256) in
+        let _3 = buf_set(b, off + klen + 3, (r / 16777216) % 256) in
+        xb_pack_entries(t, b, i + 1, klen)
+
+fn xb_entries_to_raw(es, klen: int) =
+    let n = xb_len(es, 0) in
+    let b = buf_new(n * (klen + 4)) in
+    let _ = xb_pack_entries(es, b, 0, klen) in
+    {count: n, data: buf_to_str(b, 0, n * (klen + 4))}
+
+fn xb_bad_idx(err: str) =
+    {ok: 0, err: err, path: "", spec: "", spec_fields: Nil, key_kind: "C", key_len: 0, count: 0, data: ""}
+
+fn xb_raw_key(idx, pos: int) =
+    let esz = idx.key_len + 4 in
+    slice(idx.data, pos * esz, pos * esz + idx.key_len)
+
+fn xb_raw_recno(idx, pos: int) =
+    let esz = idx.key_len + 4 in
+    dbf_u32(idx.data, pos * esz + idx.key_len)
+
+fn xb_collect_live(t, fs, i: int, acc) =
+    if i >= t.rows then acc
+    else if dbf_deleted(t, i) then xb_collect_live(t, fs, i + 1, acc)
+    else xb_collect_live(t, fs, i + 1, Cons({key: xb_key_from_row(t, i, fs, ""), recno: i}, acc))
+
+fn xb_idx_serialize(idx) =
+    "XBX1" +
+    chr(0) +
+    slice(idx.key_kind, 0, 1) +
+    dbf_b16(idx.key_len) +
+    dbf_b32(idx.count) +
+    dbf_b16(count(idx.spec)) +
+    idx.spec +
+    idx.data
+
+## Atomically persists index `idx` to `path` (write `.new` then rename).
+fn xb_idx_save(idx, path: str) =
+    if idx.ok != 1 then {ok: 0, err: idx.err}
+    else if path == "" then {ok: 1, err: ""}
+    else
+        let tmp = path + ".new" in
+        if fs_write_sync(tmp, xb_idx_serialize(idx)) != 1 then {ok: 0, err: "cannot write " + tmp}
+        else if fs_rename(tmp, path) != 1 then {ok: 0, err: "cannot replace " + path}
+        else {ok: 1, err: ""}
+
+## Creates a sorted index over live records of `t` for `spec` (e.g. `"NAME"` or `"DEPT+NAME"`).
+## If `path != ""`, saves the `.xbx` index file atomically to disk.
+fn xb_idx_create(t, spec: str, path: str) =
+    if t.ok != 1 then xb_bad_idx(t.err)
+    else
+        let res = xb_spec_resolve(t, spec) in
+        if res.ok != 1 then xb_bad_idx(res.err)
+        else
+            let klen = xb_key_len_of(res.fields, 0) in
+            let kkind = xb_key_kind_of(res.fields) in
+            let sorted = xb_sort(xb_collect_live(t, res.fields, 0, Nil)) in
+            let packed = xb_entries_to_raw(sorted, klen) in
+            let idx = {ok: 1, err: "", path: path, spec: dbf_upper(spec, 0, ""), spec_fields: res.fields, key_kind: kkind, key_len: klen, count: packed.count, data: packed.data} in
+            if path == "" then idx
+            else
+                let sv = xb_idx_save(idx, path) in
+                if sv.ok != 1 then xb_bad_idx(sv.err) else idx
+
+## Opens and validates a `.xbx` index file from disk, optionally binding it to table `t` for writes.
+fn xb_idx_open(path: str) =
+    if fs_path_exists(path) != 1 then xb_bad_idx("index not found: " + path)
+    else
+        let raw = fs_read_file(path) in
+        if count(raw) < 14 then xb_bad_idx("damaged index: shorter than header")
+        else if slice(raw, 0, 4) != "XBX1" then xb_bad_idx("not an XBX1 index file")
+        else
+            let kkind = slice(raw, 5, 6) in
+            let klen = dbf_u16(raw, 6) in
+            let cnt = dbf_u32(raw, 8) in
+            let slen = dbf_u16(raw, 12) in
+            let hsz = 14 + slen in
+            if klen < 1 or hsz > count(raw) then xb_bad_idx("damaged index header")
+            else if hsz + cnt * (klen + 4) != count(raw) then xb_bad_idx("truncated or corrupt index entries")
+            else
+                let spec = slice(raw, 14, hsz) in
+                {ok: 1, err: "", path: path, spec: spec, spec_fields: Nil, key_kind: kkind, key_len: klen, count: cnt, data: slice(raw, hsz, count(raw))}
+
+## Attaches field metadata from table `t` to a reopened index so future writes normalize keys properly.
+fn xb_idx_bind(idx, t) =
+    if idx.ok != 1 then idx
+    else
+        let res = xb_spec_resolve(t, idx.spec) in
+        if res.ok != 1 then xb_bad_idx(res.err)
+        else {idx with spec_fields: res.fields}
+
+## --- Navigation and binary search ---
+
+## Returns the number of live entries in index `idx`.
+fn xb_count(idx) = if idx.ok == 1 then idx.count else 0
+
+## Returns the position of the first entry (0), or -1 when empty.
+fn xb_top(idx) = if idx.ok == 1 and idx.count > 0 then 0 else 0 - 1
+
+## Returns the position of the last entry (`count - 1`), or -1 when empty.
+fn xb_bottom(idx) = if idx.ok == 1 and idx.count > 0 then idx.count - 1 else 0 - 1
+
+## Returns `true` when `pos` is past the end of `idx`.
+fn xb_eof(idx, pos: int) = idx.ok != 1 or pos >= idx.count
+
+## Returns `true` when `pos` is before the start of `idx`.
+fn xb_bof(idx, pos: int) = idx.ok != 1 or pos < 0
+
+## Moves cursor `pos` by `delta` entries (positive forward, negative backward).
+fn xb_skip(idx, pos: int, delta: int) =
+    let next = pos + delta in
+    if idx.ok != 1 or idx.count == 0 then 0 - 1
+    else if next < 0 then 0 - 1
+    else if next >= idx.count then idx.count
+    else next
+
+## Returns the DBF record number at index position `pos`, or -1 if BOF/EOF.
+fn xb_recno(idx, pos: int) =
+    if xb_bof(idx, pos) or xb_eof(idx, pos) then 0 - 1 else xb_raw_recno(idx, pos)
+
+## Returns the normalized key string stored at index position `pos`, or `""` if BOF/EOF.
+fn xb_key_at(idx, pos: int) =
+    if xb_bof(idx, pos) or xb_eof(idx, pos) then "" else xb_raw_key(idx, pos)
+
+fn xb_lower_bound(idx, nkey: str, lo: int, hi: int) =
+    if lo >= hi then lo
+    else
+        let mid = (lo + hi) / 2 in
+        if xb_raw_key(idx, mid) < nkey then xb_lower_bound(idx, nkey, mid + 1, hi)
+        else xb_lower_bound(idx, nkey, lo, mid)
+
+## Approximate (soft) binary search for `key`. Lands on the first entry `>= key` (or EOF).
+## Returns `{found: 0|1, pos: int, recno: int, eof: 0|1}`.
+fn xb_seek_soft(idx, key: str) =
+    if idx.ok != 1 or idx.count == 0 then {found: 0, pos: idx.count, recno: 0 - 1, eof: 1}
+    else
+        let nk = xb_norm_query(idx, key) in
+        let pos = xb_lower_bound(idx, nk, 0, idx.count) in
+        if pos >= idx.count then {found: 0, pos: pos, recno: 0 - 1, eof: 1}
+        else if xb_raw_key(idx, pos) == nk then {found: 1, pos: pos, recno: xb_raw_recno(idx, pos), eof: 0}
+        else {found: 0, pos: pos, recno: xb_raw_recno(idx, pos), eof: 0}
+
+## Exact binary search for `key` (returns first matching entry when duplicates exist).
+## Returns `{found: 0|1, pos: int, recno: int, eof: 0|1}`.
+fn xb_seek(idx, key: str) =
+    let r = xb_seek_soft(idx, key) in
+    if r.found == 1 then r else {found: 0, pos: idx.count, recno: 0 - 1, eof: 1}
+
+## --- Maintaining indexes on write / update / delete / recall / pack ---
+
+fn xb_idx_insert_one(idx, key_norm: str, recno: int) =
+    let pos = xb_lower_bound(idx, key_norm, 0, idx.count) in
+    let esz = idx.key_len + 4 in
+    let entry = key_norm + dbf_b32(recno) in
+    let data = slice(idx.data, 0, pos * esz) + entry + slice(idx.data, pos * esz, idx.count * esz) in
+    let ni = {idx with count: idx.count + 1, data: data} in
+    if ni.path == "" then ni
+    else
+        let sv = xb_idx_save(ni, ni.path) in
+        if sv.ok != 1 then xb_bad_idx(sv.err) else ni
+
+fn xb_idx_remove_recno(idx, recno: int) =
+    let esz = idx.key_len + 4 in
+    let nd = xb_rm_rec_lp(idx, recno, 0, esz, "") in
+    let ni = {idx with count: count(nd) / esz, data: nd} in
+    if ni.path == "" then ni
+    else
+        let sv = xb_idx_save(ni, ni.path) in
+        if sv.ok != 1 then xb_bad_idx(sv.err) else ni
+
+fn xb_rm_rec_lp(idx, recno: int, i: int, esz: int, acc: str) =
+    if i >= idx.count then acc
+    else
+        let off = i * esz in
+        if dbf_u32(idx.data, off + idx.key_len) == recno then xb_rm_rec_lp(idx, recno, i + 1, esz, acc)
+        else xb_rm_rec_lp(idx, recno, i + 1, esz, acc + slice(idx.data, off, off + esz))
+
+fn xb_idx_fields_for(idx, t) =
+    if idx.spec_fields != Nil then idx.spec_fields
+    else (xb_spec_resolve(t, idx.spec)).fields
+
+fn xb_ins_all(t, recno: int, idxs, acc) = match idxs
+    Nil          => {ok: 1, err: "", idxs: xb_rev(acc, Nil)}
+    Cons(idx, r) =>
+        let fs = xb_idx_fields_for(idx, t) in
+        let ni = xb_idx_insert_one(xb_idx_bind(idx, t), xb_key_from_row(t, recno, fs, ""), recno) in
+        if ni.ok != 1 then {ok: 0, err: ni.err, idxs: Nil}
+        else xb_ins_all(t, recno, r, Cons(ni, acc))
+
+fn xb_del_all(idxs, recno: int, acc) = match idxs
+    Nil          => {ok: 1, err: "", idxs: xb_rev(acc, Nil)}
+    Cons(idx, r) =>
+        let ni = xb_idx_remove_recno(idx, recno) in
+        if ni.ok != 1 then {ok: 0, err: ni.err, idxs: Nil}
+        else xb_del_all(r, recno, Cons(ni, acc))
+
+fn xb_upd_all(old_t, new_t, recno: int, idxs, acc) = match idxs
+    Nil          => {ok: 1, err: "", idxs: xb_rev(acc, Nil)}
+    Cons(idx, r) =>
+        let bi = xb_idx_bind(idx, new_t) in
+        let old_k = xb_key_from_row(old_t, recno, bi.spec_fields, "") in
+        let new_k = xb_key_from_row(new_t, recno, bi.spec_fields, "") in
+        let ni = if old_k == new_k then bi
+            else
+                let d1 = xb_idx_remove_recno(bi, recno) in
+                if d1.ok != 1 then d1 else xb_idx_insert_one(d1, new_k, recno)
+        in
+        if ni.ok != 1 then {ok: 0, err: ni.err, idxs: Nil}
+        else xb_upd_all(old_t, new_t, recno, r, Cons(ni, acc))
+
+fn xb_rebuild_all(t, idxs, acc) = match idxs
+    Nil          => {ok: 1, err: "", idxs: xb_rev(acc, Nil)}
+    Cons(idx, r) =>
+        let ni = xb_idx_create(t, idx.spec, idx.path) in
+        if ni.ok != 1 then {ok: 0, err: ni.err, idxs: Nil}
+        else xb_rebuild_all(t, r, Cons(ni, acc))
+
+## Appends a record to `t` and inserts it into every index in `idxs` (persisting those with a path).
+fn xb_append(t, idxs, values) =
+    let t2 = dbf_append(t, values) in
+    if t2.ok != 1 then {ok: 0, err: t2.err, table: t, idxs: idxs}
+    else
+        let r = xb_ins_all(t2, t2.rows - 1, idxs, Nil) in
+        if r.ok != 1 then {ok: 0, err: r.err, table: t, idxs: idxs}
+        else {ok: 1, err: "", table: t2, idxs: r.idxs}
+
+## Updates `field` of record `recno` in `t` and moves affected keys in every index in `idxs`.
+fn xb_put(t, idxs, recno: int, field: str, value: str) =
+    let t2 = dbf_put(t, recno, field, value) in
+    if t2.ok != 1 then {ok: 0, err: t2.err, table: t, idxs: idxs}
+    else if dbf_deleted(t2, recno) then {ok: 1, err: "", table: t2, idxs: idxs}
+    else
+        let r = xb_upd_all(t, t2, recno, idxs, Nil) in
+        if r.ok != 1 then {ok: 0, err: r.err, table: t, idxs: idxs}
+        else {ok: 1, err: "", table: t2, idxs: r.idxs}
+
+## Marks record `recno` deleted in `t` and removes it from every index in `idxs`.
+fn xb_delete(t, idxs, recno: int) =
+    let t2 = dbf_delete(t, recno) in
+    if t2.ok != 1 then {ok: 0, err: t2.err, table: t, idxs: idxs}
+    else
+        let r = xb_del_all(idxs, recno, Nil) in
+        if r.ok != 1 then {ok: 0, err: r.err, table: t, idxs: idxs}
+        else {ok: 1, err: "", table: t2, idxs: r.idxs}
+
+## Recalls deleted record `recno` in `t` and re-inserts it into every index in `idxs`.
+fn xb_recall(t, idxs, recno: int) =
+    let was_del = dbf_deleted(t, recno) in
+    let t2 = dbf_recall(t, recno) in
+    if t2.ok != 1 then {ok: 0, err: t2.err, table: t, idxs: idxs}
+    else if not was_del then {ok: 1, err: "", table: t2, idxs: idxs}
+    else
+        let r = xb_ins_all(t2, recno, idxs, Nil) in
+        if r.ok != 1 then {ok: 0, err: r.err, table: t, idxs: idxs}
+        else {ok: 1, err: "", table: t2, idxs: r.idxs}
+
+## Packs deleted records out of `t` and rebuilds every index in `idxs` with compacted recnos.
+fn xb_pack(t, idxs) =
+    let t2 = dbf_pack(t) in
+    if t2.ok != 1 then {ok: 0, err: t2.err, table: t, idxs: idxs}
+    else
+        let r = xb_rebuild_all(t2, idxs, Nil) in
+        if r.ok != 1 then {ok: 0, err: r.err, table: t, idxs: idxs}
+        else {ok: 1, err: "", table: t2, idxs: r.idxs}
+
+## --- Relations between two tables via an index ---
+
+## Declares a relation from `parent_table.(parent_key_field)` into `child_table` via `child_idx`.
+fn xb_rel_new(parent_table, parent_key_field: str, child_table, child_idx) =
+    {parent_table: parent_table, parent_key: parent_key_field, child_table: child_table, child_idx: child_idx}
+
+## Looks up the first matching child record for `parent_recno`.
+## Returns `{found: 0|1, recno: int, row: list}`.
+fn xb_rel_lookup(rel, parent_recno: int) =
+    let k = dbf_get(rel.parent_table, parent_recno, rel.parent_key) in
+    let s = xb_seek(rel.child_idx, k) in
+    if s.found == 1 then {found: 1, recno: s.recno, row: dbf_row(rel.child_table, s.recno)}
+    else {found: 0, recno: 0 - 1, row: Nil}
+
+fn xb_rel_all_lp(rel, nk: str, pos: int, acc) =
+    if xb_eof(rel.child_idx, pos) or xb_raw_key(rel.child_idx, pos) != nk then xb_rev(acc, Nil)
+    else
+        let rn = xb_raw_recno(rel.child_idx, pos) in
+        xb_rel_all_lp(rel, nk, pos + 1, Cons({recno: rn, row: dbf_row(rel.child_table, rn)}, acc))
+
+## Returns all matching child records (`{recno, row}`) for `parent_recno` in child index order.
+fn xb_rel_all(rel, parent_recno: int) =
+    let k = dbf_get(rel.parent_table, parent_recno, rel.parent_key) in
+    let s = xb_seek(rel.child_idx, k) in
+    if s.found == 0 then Nil
+    else xb_rel_all_lp(rel, xb_norm_query(rel.child_idx, k), s.pos, Nil)
+
+## Returns the value of `child_field` from the first matching related child record, or `""`.
+fn xb_rel_get(rel, parent_recno: int, child_field: str) =
+    let lk = xb_rel_lookup(rel, parent_recno) in
+    if lk.found == 1 then dbf_get(rel.child_table, lk.recno, child_field) else ""
+
+## --- Grouped text report generator with exact fixed-point subtotals ---
+
+## Defines a report column. `field` may be `"FIELD"` or `"REL:FIELD"` (reads from `spec.rel`).
+## `align` is `"L"` or `"R"`; `sum_flag` is `1` to sum this column in group subtotals and grand total.
+fn xb_col(header: str, field: str, width: int, align: str, sum_flag: int, dec: int) =
+    {header: header, field: field, width: width, align: dbf_upper(align, 0, ""), sum_flag: sum_flag, dec: dec}
+
+## Defines a grouped text report specification (`page_lines`: lines per page before form-feed break).
+fn xb_rep_spec(title: str, page_lines: int, group_by: str, cols, rel) =
+    {title: title, page_lines: (if page_lines < 6 then 6 else page_lines), group_by: group_by, cols: cols, rel: rel}
+
+fn xb_pow10(k: int, acc: int) = if k <= 0 then acc else xb_pow10(k - 1, acc * 10)
+
+## Parses a decimal string into exact scaled integer units (`val * 10^dec`).
+fn xb_parse_scaled(text: str, dec: int) =
+    let v = dbf_trim(text) in
+    if v == "" then 0
+    else
+        let neg = if ord_at(v, 0) == 45 then 1 else 0 in
+        let body = slice(v, neg, count(v)) in
+        let dot = dbf_index(body, 46, 0) in
+        let iw = if dot < 0 then body else slice(body, 0, dot) in
+        let fw = if dot < 0 then "" else slice(body, dot + 1, count(body)) in
+        let fw_pad = if count(fw) >= dec then slice(fw, 0, dec) else fw + dbf_rep("0", dec - count(fw), "") in
+        let iv = if iw == "" or not dbf_digits(iw, 0) then 0 else toint(iw) in
+        let fv = if dec <= 0 or fw_pad == "" or not dbf_digits(fw_pad, 0) then 0 else toint(fw_pad) in
+        let mag = iv * xb_pow10(dec, 1) + fv in
+        if neg == 1 then 0 - mag else mag
+
+## Formats exact scaled integer units back to decimal text with `dec` digits.
+fn xb_fmt_scaled(v: int, dec: int) =
+    if dec <= 0 then str(v)
+    else
+        let neg = if v < 0 then 1 else 0 in
+        let mag = if v < 0 then 0 - v else v in
+        let scale = xb_pow10(dec, 1) in
+        let ip = mag / scale in
+        let fp = mag % scale in
+        (if neg == 1 then "-" else "") + str(ip) + "." + xb_pad_zero(str(fp), dec)
+
+fn xb_field_val(t, recno: int, rel, field: str) =
+    if count(field) > 4 and slice(field, 0, 4) == "REL:" then
+        if rel == Nil then "" else xb_rel_get(rel, recno, slice(field, 4, count(field)))
+    else dbf_get(t, recno, field)
+
+fn xb_fmt_cell(c, txt: str) =
+    if c.align == "R" then xb_pad_left(txt, c.width) else xb_pad_right(txt, c.width)
+
+fn xb_hdr_line(cols, acc: str) = match cols
+    Nil        => acc
+    Cons(c, r) => xb_hdr_line(r, (if acc == "" then "" else acc + " ") + xb_fmt_cell(c, c.header))
+
+fn xb_sep_line(cols, acc: str) = match cols
+    Nil        => acc
+    Cons(c, r) => xb_sep_line(r, (if acc == "" then "" else acc + " ") + dbf_rep("-", c.width, ""))
+
+fn xb_row_line(t, recno: int, rel, cols, acc: str) = match cols
+    Nil        => acc
+    Cons(c, r) => xb_row_line(t, recno, rel, r, (if acc == "" then "" else acc + " ") + xb_fmt_cell(c, xb_field_val(t, recno, rel, c.field)))
+
+fn xb_zero_sums(cols, acc) = match cols
+    Nil        => xb_rev(acc, Nil)
+    Cons(_, r) => xb_zero_sums(r, Cons(0, acc))
+
+fn xb_add_sums(t, recno: int, rel, cols, sums, acc) = match cols
+    Nil => xb_rev(acc, Nil)
+    Cons(c, cr) =>
+        let sv = match sums
+            Cons(h, _) => h
+            Nil        => 0
+        in
+        let sr = match sums
+            Cons(_, st) => st
+            Nil         => Nil
+        in
+        let nv = if c.sum_flag == 1 then sv + xb_parse_scaled(xb_field_val(t, recno, rel, c.field), c.dec) else sv in
+        xb_add_sums(t, recno, rel, cr, sr, Cons(nv, acc))
+
+fn xb_sum_line(label: str, cols, sums, acc: str, first: int) = match cols
+    Nil => acc
+    Cons(c, cr) =>
+        let sv = match sums
+            Cons(h, _) => h
+            Nil        => 0
+        in
+        let sr = match sums
+            Cons(_, st) => st
+            Nil         => Nil
+        in
+        let txt = if c.sum_flag == 1 then xb_fmt_scaled(sv, c.dec) else if first == 1 then label else "" in
+        xb_sum_line(label, cr, sr, (if acc == "" then "" else acc + " ") + xb_fmt_cell(c, txt), 0)
+
+fn xb_page_hdr(spec, page: int) =
+    let h1 = spec.title + "  (Page " + str(page) + ")\n" in
+    let h2 = xb_hdr_line(spec.cols, "") + "\n" in
+    let h3 = xb_sep_line(spec.cols, "") + "\n" in
+    {text: h1 + h2 + h3, lines: 3}
+
+fn xb_emit_line(st, spec, line: str) =
+    if st.line >= spec.page_lines then
+        let ph = xb_page_hdr(spec, st.page + 1) in
+        {text: st.text + "\f\n" + ph.text + line + "\n", page: st.page + 1, line: ph.lines + 1}
+    else
+        {text: st.text + line + "\n", page: st.page, line: st.line + 1}
+
+fn xb_report_lp(t, idx, spec, pos: int, cur_grp: str, has_grp: int, gsub, gtot, st) =
+    if xb_eof(idx, pos) then
+        let st1 = if has_grp == 1 and spec.group_by != "" then
+            xb_emit_line(st, spec, xb_sum_line("Subtotal " + cur_grp, spec.cols, gsub, "", 1))
+        else st in
+        let st2 = xb_emit_line(st1, spec, xb_sep_line(spec.cols, "")) in
+        let st3 = xb_emit_line(st2, spec, xb_sum_line("TOTAL", spec.cols, gtot, "", 1)) in
+        st3.text
+    else
+        let rn = xb_raw_recno(idx, pos) in
+        let grp = if spec.group_by == "" then "" else dbf_get(t, rn, spec.group_by) in
+        let broke = (spec.group_by != "" and has_grp == 1 and grp != cur_grp) in
+        let st1 = if broke then
+            xb_emit_line(st, spec, xb_sum_line("Subtotal " + cur_grp, spec.cols, gsub, "", 1))
+        else st in
+        let gsub1 = if broke or has_grp == 0 then xb_zero_sums(spec.cols, Nil) else gsub in
+        let st2 = if spec.group_by != "" and (has_grp == 0 or broke) then
+            xb_emit_line(st1, spec, "[" + spec.group_by + ": " + grp + "]")
+        else st1 in
+        let st3 = xb_emit_line(st2, spec, xb_row_line(t, rn, spec.rel, spec.cols, "")) in
+        let gsub2 = xb_add_sums(t, rn, spec.rel, spec.cols, gsub1, Nil) in
+        let gtot2 = xb_add_sums(t, rn, spec.rel, spec.cols, gtot, Nil) in
+        xb_report_lp(t, idx, spec, pos + 1, grp, 1, gsub2, gtot2, st3)
+
+## Generates a grouped, paginated text report over `t` ordered by `idx` according to `spec`.
+fn xb_report(t, idx, spec) =
+    if t.ok != 1 then "ERROR: " + t.err + "\n"
+    else if idx.ok != 1 then "ERROR: " + idx.err + "\n"
+    else
+        let ph = xb_page_hdr(spec, 1) in
+        let st0 = {text: ph.text, page: 1, line: ph.lines} in
+        let z = xb_zero_sums(spec.cols, Nil) in
+        xb_report_lp(t, idx, spec, 0, "", 0, z, z, st0)
+
+## --- Self-contained tests and timing benchmark ---
+
+fn xb_t_log(s) = fs_append_sync("/dev/stdout", s + "\n")
+fn xb_t_has_at(s, pat, i, n, m) = if i + m > n then 0 else if slice(s, i, i + m) == pat then 1 else xb_t_has_at(s, pat, i + 1, n, m)
+fn xb_t_has(s, pat) = xb_t_has_at(s, pat, 0, count(s), count(pat))
+fn xb_t_path(name) =
+    let d = os_getenv("TMPDIR") in
+    let w = os_getenv("TEMP") in
+    let base = if os_platform() == "windows" then (if w != "" then w else ".") else if d != "" then d else "/tmp" in
+    base + "/lume-xb-" + str(os_getpid()) + "-" + name
+
+fn test_xb_index_file_seek_and_skip() =
+    let p_idx = xb_t_path("items.xbx") in
+    let p_num = xb_t_path("nums.xbx") in
+    let p_cmp = xb_t_path("cmp.xbx") in
+    let cols = [dbf_col("DEPT", "C", 4, 0), dbf_col("NAME", "C", 10, 0), dbf_col("BAL", "N", 8, 2)] in
+    let t0 = dbf_new(cols) in
+    let t1 = dbf_append(dbf_append(dbf_append(dbf_append(t0, ["B", "Zoe", "100.00"]), ["A", "Bia", "-10.50"]), ["A", "Ana", "2.00"]), ["B", "Caio", "-2.25"]) in
+    let ix = xb_idx_create(t1, "NAME", p_idx) in
+    let ix_re = xb_idx_bind(xb_idx_open(p_idx), t1) in
+    let inum = xb_idx_create(t1, "BAL", p_num) in
+    let icmp = xb_idx_create(t1, "DEPT+NAME", p_cmp) in
+    let s_exact = xb_seek(ix_re, "Bia") in
+    let s_miss = xb_seek(ix_re, "Ben") in
+    let s_soft = xb_seek_soft(ix_re, "Ben") in
+    let s_end = xb_seek_soft(ix_re, "Zzz") in
+    let p0 = xb_top(ix_re) in
+    let p1 = xb_skip(ix_re, p0, 1) in
+    let p_back = xb_skip(ix_re, xb_bottom(ix_re), 0 - 1) in
+    let bad = xb_idx_open(p_idx) in
+    let _wbad = fs_write_sync(p_idx + ".bad", "BAD1" + dbf_zeros(16)) in
+    let rbad = xb_idx_open(p_idx + ".bad") in
+    let _rm = fs_remove(p_idx) + fs_remove(p_num) + fs_remove(p_cmp) + fs_remove(p_idx + ".bad") in
+    ix.ok == 1 and ix_re.ok == 1 and xb_count(ix_re) == 4 and
+    s_exact.found == 1 and s_exact.recno == 1 and
+    s_miss.found == 0 and s_miss.eof == 1 and
+    s_soft.found == 0 and s_soft.eof == 0 and s_soft.recno == 1 and
+    s_end.found == 0 and s_end.eof == 1 and
+    xb_recno(ix_re, p0) == 2 and xb_recno(ix_re, p1) == 1 and xb_recno(ix_re, p_back) == 3 and
+    xb_recno(inum, 0) == 1 and xb_recno(inum, 1) == 3 and xb_recno(inum, 2) == 2 and xb_recno(inum, 3) == 0 and
+    xb_recno(icmp, 0) == 2 and xb_recno(icmp, 1) == 1 and xb_recno(icmp, 2) == 3 and xb_recno(icmp, 3) == 0 and
+    bad.ok == 1 and rbad.ok == 0
+
+fn test_xb_index_maintained_on_write_delete_recall_pack() =
+    let p_idx = xb_t_path("maint.xbx") in
+    let t0 = dbf_new([dbf_col("CODE", "C", 6, 0), dbf_col("AMT", "N", 8, 2)]) in
+    let ix0 = xb_idx_create(t0, "CODE", p_idx) in
+    let r1 = xb_append(t0, [ix0], ["C002", "10.00"]) in
+    let r2 = xb_append(r1.table, r1.idxs, ["C001", "20.00"]) in
+    let r3 = xb_append(r2.table, r2.idxs, ["C003", "30.00"]) in
+    let r4 = xb_put(r3.table, r3.idxs, 0, "CODE", "C004") in
+    let r5 = xb_delete(r4.table, r4.idxs, 1) in
+    let ix_del = xb_idx_open(p_idx) in
+    let r6 = xb_recall(r5.table, r5.idxs, 1) in
+    let r7 = xb_delete(r6.table, r6.idxs, 1) in
+    let r8 = xb_pack(r7.table, r7.idxs) in
+    let ix_pk = xb_idx_bind(xb_idx_open(p_idx), r8.table) in
+    let _rm = fs_remove(p_idx) in
+    r8.ok == 1 and
+    (xb_seek(ix_del, "C001")).found == 0 and
+    (xb_seek(ix_del, "C004")).found == 1 and
+    (xb_seek(match r6.idxs Cons(h, _) => h Nil => xb_bad_idx(""), "C001")).found == 1 and
+    r8.table.rows == 2 and xb_count(ix_pk) == 2 and
+    (xb_seek(ix_pk, "C003")).recno == 1 and
+    (xb_seek(ix_pk, "C004")).recno == 0
+
+fn test_xb_relation_one_to_one_and_one_to_many() =
+    let custs = dbf_append(dbf_append(dbf_new([dbf_col("CID", "C", 4, 0), dbf_col("CNAME", "C", 12, 0)]), ["C1", "Acme"]), ["C2", "Globex"]) in
+    let cix = xb_idx_create(custs, "CID", "") in
+    let ords = dbf_append(dbf_append(dbf_append(dbf_new([dbf_col("CID", "C", 4, 0), dbf_col("AMT", "N", 8, 2)]), ["C1", "10.00"]), ["C2", "20.00"]), ["C1", "5.50"]) in
+    let oix = xb_idx_create(ords, "CID", "") in
+    let rel_1_1 = xb_rel_new(ords, "CID", custs, cix) in
+    let rel_1_n = xb_rel_new(custs, "CID", ords, oix) in
+    let all_c1 = xb_rel_all(rel_1_n, 0) in
+    let all_c2 = xb_rel_all(rel_1_n, 1) in
+    xb_rel_get(rel_1_1, 0, "CNAME") == "Acme" and
+    xb_rel_get(rel_1_1, 1, "CNAME") == "Globex" and
+    xb_rel_get(rel_1_1, 2, "CNAME") == "Acme" and
+    xb_len(all_c1, 0) == 2 and
+    xb_len(all_c2, 0) == 1
+
+fn xb_t_add_orders(t, i: int, n: int) =
+    if i >= n then t
+    else
+        let dept = if i % 3 == 0 then "ENG" else if i % 3 == 1 then "OPS" else "SLS" in
+        let cid = if i % 2 == 0 then "C1" else "C2" in
+        let amt = str(i + 1) + ".25" in
+        xb_t_add_orders(dbf_append(t, [dept, cid, amt]), i + 1, n)
+
+fn test_xb_report_groups_subtotals_total_and_page_breaks() =
+    let custs = dbf_append(dbf_append(dbf_new([dbf_col("CID", "C", 4, 0), dbf_col("CNAME", "C", 10, 0)]), ["C1", "Acme"]), ["C2", "Globex"]) in
+    let cix = xb_idx_create(custs, "CID", "") in
+    let ords = xb_t_add_orders(dbf_new([dbf_col("DEPT", "C", 4, 0), dbf_col("CID", "C", 4, 0), dbf_col("AMT", "N", 8, 2)]), 0, 12) in
+    let oix = xb_idx_create(ords, "DEPT", "") in
+    let rel = xb_rel_new(ords, "CID", custs, cix) in
+    let cols = [xb_col("DEPT", "DEPT", 14, "L", 0, 0), xb_col("CLIENT", "REL:CNAME", 10, "L", 0, 0), xb_col("AMT", "AMT", 10, "R", 1, 2)] in
+    let spec = xb_rep_spec("Orders Report", 10, "DEPT", cols, rel) in
+    let txt = xb_report(ords, oix, spec) in
+    ## ENG: 1.25+4.25+7.25+10.25 = 23.00; OPS: 2.25+5.25+8.25+11.25 = 27.00; SLS: 3.25+6.25+9.25+12.25 = 31.00; TOTAL = 81.00
+    xb_t_has(txt, "Page 1") == 1 and
+    xb_t_has(txt, "Page 2") == 1 and
+    xb_t_has(txt, "\f\n") == 1 and
+    xb_t_has(txt, "Acme") == 1 and
+    xb_t_has(txt, "Globex") == 1 and
+    xb_t_has(txt, "Subtotal ENG") == 1 and xb_t_has(txt, "23.00") == 1 and
+    xb_t_has(txt, "Subtotal OPS") == 1 and xb_t_has(txt, "27.00") == 1 and
+    xb_t_has(txt, "Subtotal SLS") == 1 and xb_t_has(txt, "31.00") == 1 and
+    xb_t_has(txt, "TOTAL") == 1 and xb_t_has(txt, "81.00") == 1
+
+fn xb_t_seeks(idx, i: int, n: int, hits: int) =
+    if i >= n then hits
+    else
+        let r = xb_seek(idx, str((i * 7) % 500 + 1) + ".25") in
+        xb_t_seeks(idx, i + 1, n, hits + r.found)
+
+fn test_xb_bench_index_and_report() =
+    let p_idx = xb_t_path("bench.xbx") in
+    let t = xb_t_add_orders(dbf_new([dbf_col("DEPT", "C", 4, 0), dbf_col("CID", "C", 4, 0), dbf_col("AMT", "N", 8, 2)]), 0, 2000) in
+    let t0 = os_monotonic_ns() / 1000000 in
+    let ix = xb_idx_create(t, "AMT", p_idx) in
+    let t1 = os_monotonic_ns() / 1000000 in
+    let hits = xb_t_seeks(ix, 0, 1000, 0) in
+    let t2 = os_monotonic_ns() / 1000000 in
+    let cols = [xb_col("DEPT", "DEPT", 14, "L", 0, 0), xb_col("AMT", "AMT", 12, "R", 1, 2)] in
+    let txt = xb_report(t, ix, xb_rep_spec("Bench", 50, "", cols, Nil)) in
+    let t3 = os_monotonic_ns() / 1000000 in
+    let _rm = fs_remove(p_idx) in
+    let _l = xb_t_log("  xbase 2k: index_ms=" + str(t1 - t0) + " 1k_seek_ms=" + str(t2 - t1) + " report_ms=" + str(t3 - t2)) in
+    ix.ok == 1 and hits == 1000 and xb_t_has(txt, "TOTAL") == 1
