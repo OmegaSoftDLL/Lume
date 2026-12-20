@@ -450,6 +450,8 @@ fn fetch(url: str) -> str ! NetError / {net, async}
   `net`, `env`, `time`, `rand`, `async`, `panic`, `unsafe`, `ffi`, `gpu`, `prob`, `llm`,
   `interrupt`, `realtime`, `comptime`. User effects can be declared (`effect Logger …`) with
   handlers: `handle e with`, where an arm goes on with `resume(v)`, once, several times or never.
+- `io` allows `env` too (reading the environment), and `llm` allows what asking a model does: the network, the clock, the files
+  of kept answers.
 - Effects are **inferred** for private functions and **required** on `pub` signatures (the
   compiler suggests the row). A caller's effects must include its callees' effects unless it
   *handles* them (`with handler … `).
@@ -643,6 +645,9 @@ pub fn _start() -> never / {interrupt} …
 - Layout attributes are contracts (P18). Default record layout is compiler-chosen (reordered for
   size) unless `@repr(c)`.
 - `import c "header.h"` makes C declarations available as `extern "C"` items with mapped types;
+  `as z` puts them behind a name (`z.crc32(..)`, `z.z_stream`, `z.Z_OK`), `link "z"` links the library, `(crc32, Z_OK)` takes
+  only those. Structs keep the offsets of C and go by value or by `ptr[z.T]`; a `char *` is a text; only what the program uses
+  is declared, and using what has no form in Lume (a `long double`) is refused where it is used, with the line of the header.
   `@export("C")` exposes Lume functions to C.
 - `kernel fn` compiles for the active accelerator target; `@gpu` memory spaces in tensor types;
   `@schedule(…)` / `@autotune`.

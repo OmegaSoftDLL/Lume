@@ -2,6 +2,15 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.20
+
+Since 2026.51.19.
+
+- `save`, `load` and `export_onnx` of a `type M = model`, and `accuracy`, `dropout`, `clip_grad`, the losses and the functions of a layer in `std/nn`, say that they allocate: a function that
+  declares its effects and calls them needs `alloc` in its row ([E0200] tells the row to write).
+- Reading the environment is the effect `env`; a row with `io` allows it, so only a row with neither is told another word.
+- A function imported from C may have more than 6 parameters; [I0004] is left for the functions exported to C.
+
 ## 2026.51.19
 
 Since 2026.51.18.

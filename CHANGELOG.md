@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Pointers and the machine: `ptr[T]`, `p[i]`, `p.read()`, `p.write(v)`, fields of a record through a pointer, `@repr(c)`, `@packed`, `@bits`, `@mmio(address) var`, `asm` with operands, all
+  inside `unsafe`. Functions of C with any number of parameters, numbers with a point, structs by value and `...`.
+- `import c "zlib.h" as z link "z"`: what the program uses of a header of C is declared by reading the header (`std/cimport`, `std/chdr`).
+- The effect `env`; `llm` covers what asking a model does. `lume check`: a function is tested by any `test_` function that calls it ([P35]).
 - `shard(f)(x, ..)`: the first dimension of tensors and lists divided among the processors. `qty: int in 1..5` where a type is named: a field, a parameter, a result, a `let`.
 - `std/ppl`, `std/llmx`, `std/qsql` and `std/tform`: more of probabilistic programs, of language models, of queries made as values and of forms in the terminal.
 - `std/prob`: `sample`, `observe .. ~ ..`, `infer .. with mcmc | importance | exact`, fourteen distributions, and what one asks of the answer.
@@ -53,6 +57,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On macOS, making private a folder that exists (`fs_mkdir_private`) always failed, and the C door refused libraries for two processors.
+- A function named `loop` called at the start of a line was read as the statement `loop` (2026.51.18 and 2026.51.19).
+- `let p: int = e` inside an arm of a `match` was refused in a program with no other annotation.
+- A function of C with an `f64` beside an `int`, or two of them, ended the program (`pow`, `ldexp`).
+- `lume tv` refused every program since numbers of two shapes can be equal (3.0 and 3).
 - A parameter that holds a function and has the name of a function of the program (`fn apply(f, n: int) = f(n)` beside `fn f(a: W) -> W`) was checked as the other one: [T0001] or [T0500] in a
   correct program, also in a library that the program uses.
 - A method whose parameters have values of their own, and an operator of the right side (`impl RAdd`), were not found when the type is seen only while the program runs.
