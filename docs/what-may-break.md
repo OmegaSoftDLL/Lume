@@ -2,6 +2,17 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.21
+
+Since 2026.51.20.
+
+- `@soa`: `let snap = ps` and then `ps[i] = p` leave `snap` as it was (a column was shared). A program that counted on the change being seen through the copy sees it no longer.
+- `b"..."[a..b]` is a buffer of its own, `b[i] = n` writes the byte and `.bytes()` of a buffer is its list of bytes (all three stopped the program).
+- `lume debug --replay` counts a statement of the top level that is not a `let` (a loop, a `print`) as a step: the step numbers of such a program are larger by those statements. `-x` may come after the file, and a program with `use` is replayed with its modules.
+- A Windows library (`.dll`) frees its heap and its argument area when it is unloaded, and binds its `extern "c"` functions before its first call.
+- A field named `undefined`, or `p.x` beside a variable `x` given `undefined`, no longer refuse a correct program.
+- A macOS library named `.dylib` exports its functions (only `.so` did). `lume doc -o=DIR` is `-o DIR`.
+
 ## 2026.51.20
 
 Since 2026.51.19.
