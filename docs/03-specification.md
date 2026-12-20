@@ -690,7 +690,7 @@ extern llm fn extract(text: str) -> Invoice ! llm.Error / {llm}
 - `+ - * /` and the dotted operators spread a size of 1 and the missing dimensions at the left. The dotted ones work on lists also, element by element.
 - The shape is checked by the compiler where the sizes are known, with the names bound for the whole function, and by the program where a value enters a declared `tensor[..]`.
 - `grad`, `vjp`, `jvp`, `vmap`, `jit`, `shard` are compiler intrinsics on pure functions with
-  tensor types (including control flow).
+  tensor types (including control flow). `shard(f)(x, ..)` divides the first dimension among the processors and joins the answers along it.
 - `prob` effect (`std/prob`): `sample d`, `observe x ~ d`, `infer e with mcmc(..) | importance(..) | exact()`. A distribution is a type with the trait `Dist`. A run that the data
   make impossible ends where it became so; the same seed gives the same answer.
 - `extern llm fn`: the docstring is the instruction; the signature is the schema (constrained

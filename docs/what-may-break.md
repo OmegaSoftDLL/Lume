@@ -7,6 +7,15 @@ What a program that compiled and ran with the version before may have to change.
 Since 2026.51.18.
 
 - `/ {}` after a signature is a promise to do nothing, as `/ pure`, and is checked; it was read and forgotten.
+- `shard(f)` without numbers is the function divided among the processors, as `vmap(f)`; `shard(f, a, b)` with a function of ints is what it was.
+- A function and a method of one name are two: a method `step(mut self)` no longer makes `step(x)`, a function that changes nothing, a call that changes its argument ([T0606]).
+- A function that reads or writes tensors has no effect of its own; `rand` and files have theirs. `.+ .- .* ./`, `sum` and `**` on values of a type use its `impl Add`, `Mul`, `Pow`.
+- A method may be written in the body of its type. `1e3`, `2.5e-7` are literals of `f64`; they were refused. `{a @ b}`, `{grad(f)(x)}` in a text are worked out.
+- `sum(f)` and `product(f)` take a function. A sum of floats in a tensor is made in pieces (pairwise), so its last digits may differ from the sum one by one. `exp` of a tensor is worked
+  out by vectors, within one unit of the last place.
+- `grad` of a record answers a record of the same fields; `value_and_grad` answers `{val, grad}`.
+- Tensors of shapes that do not go together stop with [T0300]; `tensor_matmul_` and others answered a wrong or an empty tensor.
+- `csv` tells the line and the column of what is wrong (`col`, `loc`, `csv_err_text`).
 - A quotient of written numbers where an `f64` is asked (`let a: f64 = 1.0 / 3.0`, an argument, a result) is worked out as `f64`: 0.3333333333333333. It was the exact
   quotient of seven places, 0.3333333.
 - A type may have a method with the name of a builtin and another number of parameters (`meter.read()`); the call was [R0202].

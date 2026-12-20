@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `shard(f)(x, ..)`: the first dimension of tensors and lists divided among the processors. `qty: int in 1..5` where a type is named: a field, a parameter, a result, a `let`.
+- `std/ppl`, `std/llmx`, `std/qsql` and `std/tform`: more of probabilistic programs, of language models, of queries made as values and of forms in the terminal.
 - `std/prob`: `sample`, `observe .. ~ ..`, `infer .. with mcmc | importance | exact`, fourteen distributions, and what one asks of the answer.
 - `std/llm`: `extern llm fn` with its instruction: the answer is read as the declared type, held to `ensures`, asked again with the reason; `llm.local`, `openai`, `claude`, `replay`,
   `recorded`, `custom`, with a budget; `test llm f with "cases/*.txt" expect E` in `lume test`.

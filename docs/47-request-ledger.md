@@ -379,7 +379,7 @@ languages and the line of docs/01 that promised it.
 | | | **Below and around** | |
 | 244 | Lisp, Nim, Rust | `macro name(x) = quote ..` by the user, `lume expand`, `comptime` blocks with constants, `when` (`quote` / `splice` and `comptime (expr)` work) | done 2026-12-20 |
 | 245 | C, Zig | `import c "header.h"`; `unsafe` blocks, `ptr[T]` and `asm` inside a program (`extern "c"` needs `-l`) | open |
-| 246 | Jax, Zygote, Stan, Pyro, DSPy | `grad(f)` as a function, `vmap`, `sample` / `observe` / `infer`, `extern llm fn` with a checked answer (`grad(f, x)`, `model` and `llm fn` exist) | open |
+| 246 | Jax, Zygote, Stan, Pyro, DSPy | `grad(f)` as a function, `vmap`, `sample` / `observe` / `infer`, `extern llm fn` with a checked answer (`grad(f, x)`, `model` and `llm fn` exist) | done 2026-12-20 |
 | 247 | Lua | Lume as the scripting language of another program: a library with a C interface that runs source | open |
 | 248 | Lisp, Erlang, Smalltalk, Elm, Nim and the others | Not tried yet, to be tried the same way: functions changed in a running program, a debugger that goes back in time, `lume doc`, `lume publish` refusing a wrong version number, @soa / @packed / @bits having an effect, fusion of pipelines, `undefined`, effects `realtime` / `interrupt`, rank-polymorphic operations, FPGA, embedding in a boot sector | open |
 

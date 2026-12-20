@@ -1820,6 +1820,129 @@ fn lffi_x_leave(nm) = "    decq .Lrt_xdepth(%rip)\n    jne .Lxd_" + nm + "\n    
 fn lffi_x_bss(osigs) = match osigs
     Nil        => ""
     Cons(o, r) => if o.exp == 1 then "    .lcomm .Lrt_xlock, 8\n    .lcomm .Lrt_xown, 8\n    .lcomm .Lrt_xdepth, 8\n" else lffi_x_bss(r)
+## --- calls of C functions, `asm` and the address of a function ----------------------------------------------------------------------
+## The stub of a function of C: each argument becomes the word or the words C asks for its type (a `cstr` is a text or an address; a struct is a buffer
+## here and goes by its bytes there), they go where the convention of the system puts them, and what comes back is cut to its size.
+## Names of functions that are not written by hand begin with `c__`: c__NAME the function NAME of C, c__va_SIG__NAME a call of it with more arguments than
+## it declares, c__adr_NAME the address of NAME, c__asm_HEX the instructions of an `asm`, c__out_K its K-th result after the first.
+fn lcc_pre(s, p) = count(s) >= count(p) and slice(s, 0, count(p)) == p
+fn lcc_us2(s, i) = if i + 2 > count(s) then count(s) else if slice(s, i, i + 2) == "__" then i else lcc_us2(s, i + 1)
+fn lcc_sym(nm) = if lcc_pre(nm, "c__va_") then slice(nm, lcc_us2(nm, 6) + 2, count(nm)) else if lcc_pre(nm, "c__") then slice(nm, 3, count(nm)) else nm
+fn lcc_tn(ty) = match ty
+    TyName(n)      => n
+    TyApply(k, e)  => "ptr"
+    TyRefine(b, p) => lcc_tn(b)
+    _              => "int"
+## the kind of a type: d f (numbers with a point), s (a text), v (nothing), b (a truth), x (a struct), and for a number its bits with u or i before
+fn lcc_k(ty) = let n = lcc_tn(ty) in if n == "f64" or n == "float" then "d" else if n == "f32" then "f" else if n == "str" or n == "cstr" then "s" else if n == "unit" or n == "void" then "v" else if n == "bool" then "b" else if lcc_pre(n, "cs__") then "x" else if n == "u8" or n == "i8" or n == "u16" or n == "i16" or n == "u32" or n == "i32" then n else if n == "char" then "u32" else "i64"
+fn lcc_isf(k) = k == "d" or k == "f"
+## cs__SIZE__CLASSES: the size of a struct, and for each 8 bytes of one of up to 16 whether C passes them as a number with a point (d) or not (i)
+fn lcc_xsz(ty) = let n = lcc_tn(ty) in toint(slice(n, 4, lcc_us2(n, 4)))
+fn lcc_xcl(ty) = let n = lcc_tn(ty) in slice(n, lcc_us2(n, 4) + 2, count(n))
+fn lcc_up(n, a) = (n + a - 1) / a * a
+fn lcc_m(o) = str(0 - o) + "(%rbp)"
+## the bytes at the address in %rcx to the frame (o is counted down from %rbp), or from the frame to them
+fn lcc_cpin(i, n, o) = if i >= n then "" else let s = str(i) + "(%rcx)" in let t = lcc_m(o - i) in if n - i >= 8 then "    movq " + s + ", %rax\n    movq %rax, " + t + "\n" + lcc_cpin(i + 8, n, o) else if n - i >= 4 then "    movl " + s + ", %eax\n    movl %eax, " + t + "\n" + lcc_cpin(i + 4, n, o) else if n - i >= 2 then "    movzwq " + s + ", %rax\n    movw %ax, " + t + "\n" + lcc_cpin(i + 2, n, o) else "    movzbq " + s + ", %rax\n    movb %al, " + t + "\n"
+fn lcc_cpout(i, n, o) = if i >= n then "" else let s = lcc_m(o - i) in let t = str(i) + "(%rcx)" in if n - i >= 8 then "    movq " + s + ", %rax\n    movq %rax, " + t + "\n" + lcc_cpout(i + 8, n, o) else if n - i >= 4 then "    movl " + s + ", %eax\n    movl %eax, " + t + "\n" + lcc_cpout(i + 4, n, o) else if n - i >= 2 then "    movzwq " + s + ", %rax\n    movw %ax, " + t + "\n" + lcc_cpout(i + 2, n, o) else "    movzbq " + s + ", %rax\n    movb %al, " + t + "\n"
+## the parameters: i their number, k the kind, o the place of the word in the frame, t of the copy of a struct
+fn lcc_ps(pl, i, n, t) = match pl
+    Nil        => Nil
+    Cons(p, r) => if p.cf == 1 then lcc_ps(r, i, n, t) else let k = lcc_k(p.pt) in let t2 = (if k == "x" then t + lcc_up(lcc_xsz(p.pt), 8) else t) in Cons({i: i, k: k, o: 8 * (i + 1), p: 8 * (n + i + 1), t: t2, ty: p.pt}, lcc_ps(r, i + 1, n, t2))
+fn lcc_end(ps, t) = match ps
+    Nil        => t
+    Cons(h, r) => lcc_end(r, h.t)
+fn lcc_save(ps) = match ps
+    Nil        => ""
+    Cons(h, r) => (if h.i < 6 then "    movq " + areg(h.i) + ", " + lcc_m(h.p) + "\n" else "    movq " + str(16 + 8 * (h.i - 6)) + "(%rbp), %rax\n    movq %rax, " + lcc_m(h.p) + "\n") + lcc_save(r)
+fn lcc_conv(ps, nm) = match ps
+    Nil        => ""
+    Cons(h, r) => let lb = nm + "_" + str(h.i) in "    movq " + lcc_m(h.p) + ", %rdi\n" + (if h.k == "s" then "    movq %rdi, %rax\n    andq $1, %rax\n    testq %rax, %rax\n    jne .Lcci_" + lb + "\n    call __rt_cstr\n    jmp .Lccj_" + lb + "\n.Lcci_" + lb + ":\n    call __rt_uint\n.Lccj_" + lb + ":\n" else if lcc_isf(h.k) then "    call f64_bits\n    movq %rax, %rdi\n    call __rt_uint\n" else if h.k == "x" then "    call buf_addr\n    movq %rax, %rdi\n    call __rt_uint\n" else "    call __rt_uint\n") + "    movq %rax, " + lcc_m(h.o) + "\n" + (if h.k == "f" then "    movsd " + lcc_m(h.o) + ", %xmm0\n    cvtsd2ss %xmm0, %xmm0\n    movsd %xmm0, " + lcc_m(h.o) + "\n" else if h.k == "x" then "    movq %rax, %rcx\n" + lcc_cpin(0, lcc_xsz(h.ty), h.t) else "") + lcc_conv(r, nm)
+## System V: k whole numbers and j with a point are in registers so far, s are the words that go on the stack
+fn lcc_sv(ps, k, j, rg, st) = match ps
+    Nil        => {rg: rg, st: st, j: j}
+    Cons(h, r) => if h.k == "x" then (let cl = lcc_xcl(h.ty) in let nd = lcc_cnt(cl, 0, "d") in let ni = count(cl) - nd in if cl != "m" and k + ni <= 6 and j + nd <= 8 then lcc_sv(r, k + ni, j + nd, rg + lcc_xreg(cl, 0, k, j, h.t), st) else lcc_sv(r, k, j, rg, lcc_words(0, lcc_up(lcc_xsz(h.ty), 8), h.t, st)))
+        else if lcc_isf(h.k) then (if j < 8 then lcc_sv(r, k, j + 1, rg + "    movsd " + lcc_m(h.o) + ", %xmm" + str(j) + "\n", st) else lcc_sv(r, k, j, rg, Cons(h.o, st)))
+        else if k < 6 then lcc_sv(r, k + 1, j, rg + "    movq " + lcc_m(h.o) + ", " + areg(k) + "\n", st) else lcc_sv(r, k, j, rg, Cons(h.o, st))
+fn lcc_cnt(s, i, c) = if i >= count(s) then 0 else (if at(s, i) == c then 1 else 0) + lcc_cnt(s, i + 1, c)
+fn lcc_xreg(cl, i, k, j, t) = if i >= count(cl) then "" else if at(cl, i) == "d" then "    movsd " + lcc_m(t - 8 * i) + ", %xmm" + str(j) + "\n" + lcc_xreg(cl, i + 1, k, j + 1, t) else "    movq " + lcc_m(t - 8 * i) + ", " + areg(k) + "\n" + lcc_xreg(cl, i + 1, k + 1, j, t)
+fn lcc_words(i, n, t, st) = if i >= n then st else lcc_words(i + 8, n, t, Cons(t - i, st))
+## the last word is pushed first: st has it first
+fn lcc_push(st) = match st
+    Nil        => ""
+    Cons(o, r) => "    pushq " + lcc_m(o) + "\n" + lcc_push(r)
+fn lcc_len(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + lcc_len(t)
+fn lcc_callsv(ps, sym, va, hid) = let z = lcc_sv(ps, if hid > 0 then 1 else 0, 0, "", Nil) in (if lcc_len(z.st) % 2 == 1 then "    subq $8, %rsp\n" else "") + lcc_push(z.st) + z.rg + (if hid > 0 then "    leaq " + lcc_m(hid) + ", %rdi\n" else "") + (if va then "    movq $" + str(z.j) + ", %rax\n" else "") + "    call " + sym + "\n"
+## Windows: each argument has one place, %rcx %rdx %r8 %r9 (and %xmm0 .. %xmm3 for a number with a point) and then the stack past 32 bytes; a struct that
+## is not of 1, 2, 4 or 8 bytes goes by the address of a copy
+fn lcc_wreg(i) = if i == 0 then "%rcx" else if i == 1 then "%rdx" else if i == 2 then "%r8" else "%r9"
+fn lcc_w8(n) = n == 1 or n == 2 or n == 4 or n == 8
+fn lcc_wsrc(h) = if h.k == "x" and lcc_w8(lcc_xsz(h.ty)) == false then "    leaq " + lcc_m(h.t) + ", %rax\n" else "    movq " + lcc_m(if h.k == "x" then h.t else h.o) + ", %rax\n"
+fn lcc_wst(ps, i) = match ps
+    Nil        => ""
+    Cons(h, r) => (if i < 4 then "" else lcc_wsrc(h) + "    movq %rax, " + str(32 + 8 * (i - 4)) + "(%rsp)\n") + lcc_wst(r, i + 1)
+fn lcc_wrg(ps, i) = match ps
+    Nil        => ""
+    Cons(h, r) => if i > 3 then "" else lcc_wsrc(h) + "    movq %rax, " + lcc_wreg(i) + "\n" + (if lcc_isf(h.k) then "    movsd " + lcc_m(h.o) + ", %xmm" + str(i) + "\n" else "") + lcc_wrg(r, i + 1)
+fn lcc_callw(ps, sym, hid) = let b = (if hid > 0 then 1 else 0) in let n = lcc_len(ps) + b in "    subq $" + str(lcc_up(32 + (if n > 4 then 8 * (n - 4) else 0), 16)) + ", %rsp\n" + lcc_wst(ps, b) + lcc_wrg(ps, b) + (if hid > 0 then "    leaq " + lcc_m(hid) + ", %rcx\n" else "") + "    movq .Lffi_fn_" + sym + "(%rip), %rax\n    call *%rax\n"
+## what comes back, to a value; r is a word of the frame, t the room for a struct
+fn lcc_sh(op, n) = "    salq $" + str(64 - n) + ", %rax\n    " + op + " $" + str(64 - n) + ", %rax\n"
+fn lcc_int(s) = s + "    movq %rax, %rdi\n    call mkint\n"
+fn lcc_back(rt, r, t, win) = let k = lcc_k(rt) in
+    if k == "v" then "    movq $1, %rax\n"
+    else if lcc_isf(k) then (if k == "f" then "    cvtss2sd %xmm0, %xmm0\n" else "") + "    movsd %xmm0, " + lcc_m(r) + "\n    movq " + lcc_m(r) + ", %rdi\n    call mkint\n    movq %rax, %rdi\n    call f64_from_bits\n"
+    else if k == "s" then "    movq $0, " + lcc_m(r) + "\n    movq %rax, %rdi\n    testq %rdi, %rdi\n    jne 1f\n    leaq " + lcc_m(r) + ", %rdi\n1:\n    call mkstr\n"
+    else if k == "x" then lcc_xback(rt, r, t, win)
+    else if k == "i64" then lcc_int("")
+    else if k == "b" then lcc_int(lcc_sh("shrq", 8))
+    else lcc_int(lcc_sh(if at(k, 0) == "u" then "shrq" else "sarq", toint(slice(k, 1, count(k)))))
+fn lcc_hid(rt, win) = lcc_k(rt) == "x" and (if win then lcc_w8(lcc_xsz(rt)) == false else lcc_xcl(rt) == "m")
+fn lcc_xgot(cl, i, k, j, t) = if i >= count(cl) then "" else if at(cl, i) == "d" then "    movsd %xmm" + str(j) + ", " + lcc_m(t - 8 * i) + "\n" + lcc_xgot(cl, i + 1, k, j + 1, t) else "    movq " + (if k == 0 then "%rax" else "%rdx") + ", " + lcc_m(t - 8 * i) + "\n" + lcc_xgot(cl, i + 1, k + 1, j, t)
+fn lcc_xback(rt, r, t, win) = let n = lcc_xsz(rt) in (if lcc_hid(rt, win) then "" else if win then "    movq %rax, " + lcc_m(t) + "\n" else lcc_xgot(lcc_xcl(rt), 0, 0, 0, t)) + "    movq $" + str(2 * n + 1) + ", %rdi\n    call buf_new\n    movq %rax, " + lcc_m(r) + "\n    movq %rax, %rdi\n    call buf_addr\n    movq %rax, %rdi\n    call __rt_uint\n    movq %rax, %rcx\n" + lcc_cpout(0, n, t) + "    movq " + lcc_m(r) + ", %rax\n"
+## 1f / 1: are written with a name of their own: the assembler has no local numbers
+fn lcc_lab(s, nm, i, a) = if i + 2 > count(s) then a + slice(s, i, count(s)) else if slice(s, i, i + 2) == "1f" then a + ".Lccz_" + nm + slice(s, i + 2, count(s)) else lcc_lab(s, nm, i + 1, a + at(s, i))
+fn lcc_lab2(s, nm, i, a) = if i + 4 > count(s) then a + slice(s, i, count(s)) else if slice(s, i, i + 4) == "\n1:\n" then a + "\n.Lccz_" + nm + ":" + slice(s, i + 3, count(s)) else lcc_lab2(s, nm, i + 1, a + at(s, i))
+fn lcc_import(o) =
+    let win = mz_os() == "windows" in let n = lffi_nparams(o.pl) in let ps = lcc_ps(o.pl, 0, n, 8 * (2 * n + 1)) in let t0 = lcc_end(ps, 8 * (2 * n + 1)) in
+    let x = lcc_k(o.rty) == "x" in let t = (if x then t0 + (if lcc_xsz(o.rty) < 16 then 16 else lcc_up(lcc_xsz(o.rty), 8)) else t0) in let hid = (if lcc_hid(o.rty, win) then t else 0) in let r = 8 * (2 * n + 1) in let sy = lcc_sym(o.nm) in
+    let b = lcc_back(o.rty, r, t, win) in
+    "    .extern " + sy + "\n__lume_ffi_" + o.nm + ":\n    pushq %rbp\n    movq %rsp, %rbp\n    subq $" + str(lcc_up(t, 16)) + ", %rsp\n" + lcc_save(ps) + lcc_conv(ps, o.nm) + (if win then lcc_callw(ps, sy, hid) else lcc_callsv(ps, sy, lcc_pre(o.nm, "c__va_"), hid)) + (if lcc_k(o.rty) == "s" then lcc_lab2(lcc_lab(b, o.nm, 0, ""), o.nm, 0, "") else b) + "    movq %rbp, %rsp\n    popq %rbp\n    ret\n"
+fn lcc_adr(o) = "__lume_ffi_" + o.nm + ":\n    subq $8, %rsp\n    leaq " + slice(o.nm, 7, count(o.nm)) + "(%rip), %rdi\n    call mkint\n    addq $8, %rsp\n    ret\n"
+## `asm`: the name holds, in hexadecimal, the registers the arguments go in, those the results are in, and the instructions, one on each line
+fn lcc_hx(c) = if c < 58 then c - 48 else c - 87
+fn lcc_unhex(s, i, a) = if i + 1 >= count(s) then a else lcc_unhex(s, i + 2, a + chr(16 * lcc_hx(ord_at(s, i)) + lcc_hx(ord_at(s, i + 1))))
+fn lcc_to(s, c, i) = if i >= count(s) or at(s, i) == c then i else lcc_to(s, c, i + 1)
+fn lcc_regs(s) = if s == "" then Nil else let i = lcc_to(s, ",", 0) in Cons(slice(s, 0, i), lcc_regs(slice(s, i + 1, count(s))))
+fn lcc_args(i, n) = if i >= n then "" else "    movq " + (if i < 6 then areg(i) else str(16 + 8 * (i - 6)) + "(%rbp)") + (if i < 6 then "" else ", %rax\n    movq %rax") + ", " + lcc_m(48 + 8 * i) + "\n" + lcc_args(i + 1, n)
+fn lcc_argw(i, n) = if i >= n then "" else "    movq " + lcc_m(48 + 8 * i) + ", %rdi\n    call __rt_uint\n    movq %rax, " + lcc_m(48 + 8 * i) + "\n" + lcc_argw(i + 1, n)
+fn lcc_ain(rs, i) = match rs
+    Nil        => ""
+    Cons(h, t) => "    movq " + lcc_m(48 + 8 * i) + ", %" + h + "\n" + lcc_ain(t, i + 1)
+fn lcc_aout(rs, i) = match rs
+    Nil        => ""
+    Cons(h, t) => "    movq %" + h + ", " + lcc_m(48 + 8 * i) + "\n" + lcc_aout(t, i + 1)
+fn lcc_akeep(i, n) = if i >= n then "" else "    movq " + lcc_m(48 + 8 * i) + ", %rax\n    movq %rax, .Lccout_" + str(i) + "(%rip)\n" + lcc_akeep(i + 1, n)
+fn lcc_asm(o) =
+    let s = lcc_unhex(o.nm, 7, "") in let a = lcc_to(s, "\n", 0) in let b = lcc_to(s, "\n", a + 1) in let ins = lcc_regs(slice(s, 0, a)) in let outs = lcc_regs(slice(s, a + 1, b)) in let n = lcc_len(ins) in let m = lcc_len(outs) in
+    "__lume_ffi_" + o.nm + ":\n    pushq %rbp\n    movq %rsp, %rbp\n    subq $" + str(lcc_up(48 + 8 * (if n > m then n else m), 16)) + ", %rsp\n    movq %rbx, -8(%rbp)\n    movq %r12, -16(%rbp)\n    movq %r13, -24(%rbp)\n    movq %r14, -32(%rbp)\n    movq %r15, -40(%rbp)\n" + lcc_args(0, n) + lcc_argw(0, n) + lcc_ain(ins, 0) + slice(s, b + 1, count(s)) + "\n" + lcc_aout(outs, 0) + "    movq -8(%rbp), %rbx\n    movq -16(%rbp), %r12\n    movq -24(%rbp), %r13\n    movq -32(%rbp), %r14\n    movq -40(%rbp), %r15\n" + lcc_akeep(1, m) + (if m == 0 then "    movq $1, %rax\n" else "    movq -48(%rbp), %rdi\n    call mkint\n") + "    movq %rbp, %rsp\n    popq %rbp\n    ret\n"
+fn lcc_out(o) = "__lume_ffi_" + o.nm + ":\n    subq $8, %rsp\n    movq .Lccout_" + slice(o.nm, 7, count(o.nm)) + "(%rip), %rdi\n    call mkint\n    addq $8, %rsp\n    ret\n"
+fn lcc_stub(o) = if lcc_pre(o.nm, "c__adr_") then lcc_adr(o) else if lcc_pre(o.nm, "c__asm_") then lcc_asm(o) else if lcc_pre(o.nm, "c__out_") then lcc_out(o) else lcc_import(o)
+fn lcc_anyasm(osigs) = match osigs
+    Nil        => false
+    Cons(o, r) => lcc_pre(o.nm, "c__asm_") or lcc_anyasm(r)
+fn lcc_outs(i) = if i > 15 then "" else "    .lcomm .Lccout_" + str(i) + ", 8\n" + lcc_outs(i + 1)
+fn lcc_bss(osigs) = if lcc_anyasm(osigs) then lcc_outs(1) else ""
+## what the plain stub does not do: numbers with a point, results of their own size, structs, more than 6 arguments, the names of `import c`
+fn lcc_is(o) = lcc_pre(o.nm, "c__") or lcc_wide(lcc_k(o.rty)) or lffi_nparams(o.pl) > 6 or lcc_isp(o.pl)
+fn lcc_wide(k) = k != "i64" and k != "s" and k != "v"
+fn lcc_isp(pl) = match pl
+    Nil        => false
+    Cons(p, r) => p.cf != 1 and (lcc_isf(lcc_k(p.pt)) or lcc_k(p.pt) == "x") or lcc_isp(r)
+fn lcc_isfs(pl) = match pl
+    Nil        => false
+    Cons(p, r) => p.cf != 1 and lcc_isf(lcc_k(p.pt)) or lcc_isfs(r)
+fn lcc_usef(o) = lcc_isf(lcc_k(o.rty)) or lcc_isfs(o.pl)
 ## An exported function with `f64` / `f32` parameters or result (a callback C calls with doubles or floats; the
 ## Lume function always sees an f64). C passes the
 ## integer and pointer arguments in rdi.. in their own order and the doubles in xmm0.. in theirs; each is stored in
@@ -1838,7 +1961,7 @@ fn lffi_fp_any(pl) = match pl
 fn lffi_fp_osig(o) = if o.exp == 1 and (lffi_fp_any(o.pl) == 1 or lis_fp_ty(o.rty) == 1) then 1 else 0
 fn lffi_fp_osigs(osigs) = match osigs
     Nil        => 0
-    Cons(o, r) => if lffi_fp_osig(o) == 1 then 1 else lffi_fp_osigs(r)
+    Cons(o, r) => if lffi_fp_osig(o) == 1 or o.exp != 1 and lcc_usef(o) then 1 else lffi_fp_osigs(r)
 fn lffi_fp_slot(i) = str(0 - (48 + i * 8)) + "(%rbp)"
 fn lffi_fp_save(pl, i, k, j) = match pl
     Nil        => ""
@@ -1857,10 +1980,10 @@ fn lffi_nparams(pl) = match pl
     Cons(p, r) => lffi_nparams(r) + (if p.cf == 1 then 0 else 1)
 fn lffi_lim(osigs) = match osigs
     Nil        => 0
-    Cons(o, r) => if lffi_nparams(o.pl) > 6 then ctfail("lume: ffi error [I0004]: '" + o.nm + "' has " + str(lffi_nparams(o.pl)) + " parameters, and a C function takes at most 6 on x86-64 (fix-it: pass the address of a buffer that holds the others)\n") else lffi_lim(r)
+    Cons(o, r) => if lffi_nparams(o.pl) > 6 and o.exp == 1 then ctfail("lume: ffi error [I0004]: '" + o.nm + "' has " + str(lffi_nparams(o.pl)) + " parameters, and a C function takes at most 6 on x86-64 (fix-it: pass the address of a buffer that holds the others)\n") else lffi_lim(r)
 fn lffi_stubs(osigs) = match osigs
     Nil        => ""
-    Cons(o, r) => (if o.exp != 1 then lffi_import_stub(o) else if lffi_fp_osig(o) == 1 then lffi_export_stub_fp(o) else lffi_export_stub(o)) + lffi_stubs(r)
+    Cons(o, r) => (if o.exp != 1 then (if lcc_is(o) then lcc_stub(o) else lffi_import_stub(o)) else if lffi_fp_osig(o) == 1 then lffi_export_stub_fp(o) else lffi_export_stub(o)) + lffi_stubs(r)
 fn luses_sys_expr(e) = match e
     Call(nm, args)  => if lis_sys_call(nm) then 1 else luses_sys_args(args)
     LetIn(nm, v, b) => if luses_sys_expr(v) == 1 then 1 else luses_sys_expr(b)
@@ -1983,7 +2106,7 @@ fn runtime_tier_tail() = "__lume_rc_new:\n    pushq %r12\n    movq %rdi, %r12\n 
 ## does the program call an f64 builtin (or pass one as a value)? Then its runtime carries the f64 code (rt_f64).
 
 ## (or one of the builtins of the numbers past 64 bits, `__lume_w..`, which are in the same part of the runtime)
-fn lis_wide_name(nm) = nm == "__lume_vec" or nm == "__lume_vmm" or nm == "__lume_wop" or nm == "__lume_wfit" or nm == "__lume_wlit" or nm == "__lume_wcut" or nm == "__lume_wwrap" or nm == "__lume_wbit"
+fn lis_wide_name(nm) = nm == "__lume_vec" or nm == "__lume_vmm" or nm == "__lume_wop" or nm == "__lume_wfit" or nm == "__lume_wlit" or nm == "__lume_wcut" or nm == "__lume_wwrap" or nm == "__lume_wbit" or nm == "__lume_mf32" or nm == "__lume_mb32"
 fn lis_f64_name(nm) = lis_wide_name(nm) or count(nm) >= 3 and slice(nm, 0, 3) == "f64" and (count(nm) == 3 or at(nm, 3) == "_")
 fn luses_f64_prog(prog) = match prog
     Nil        => 0
@@ -3418,7 +3541,7 @@ fn lpeep(text) = if text == "" then text else lp_join(lp_go(lp_go(lp_lines(text,
 ## at the link of an incremental build (relink 1) the code of the fragments went through the peephole pass when
 ## each module was compiled: running it again over the whole program cost as much as compiling the program
 fn lgen_emit(a) = lgen_emit_src(a, "")
-fn lgen_emit_src(a, src) = let zlim = lffi_lim(a.ffi_osigs) in let mains_p = lpf_mains(lpeep(a.mains_s), a) in let funcs_s = (if a.is_krn == 1 then "    .kernel\n" else "") + a.ffi_links + lst_wrap(lpf_funcs((if a.relink == 1 then a.funcs_raw else lpeep(a.funcs_raw)), a), a, mains_p) + lffi_stubs(a.ffi_osigs) in let mprol = lst_mprol(a) in let bss = runtime_bss_head() + ldbg_bss(a) + lffi_x_bss(a.ffi_osigs) + (if a.has_mem == 1 or a.is_krn == 0 then "    .lcomm .Lrt_ar_table, 96\n" else "") + (if a.has_sys == 1 then "    .lcomm .Lrt_irq32_cnt, 8\n    .lcomm .Lrt_pf14_cnt, 8\n    .lcomm .Lrt_pf14_addr, 8\n    .lcomm .Lrt_ctx_sp_a, 8\n    .lcomm .Lrt_ctx_sp_b, 8\n    .lcomm .Lrt_ctx_sw_cnt, 8\n    .lcomm .Lrt_hw_scratch, 8192\n    .lcomm .Lrt_wstat, 8\n    .lcomm .Lrt_tmo, 8\n    .lcomm .Lrt_pipefd, 8\n    .lcomm .Lrt_pipeint, 8\n    .lcomm .Lrt_static_arena, 65536\n" else "") + (if a.is_krn == 1 then "" else runtime_bss_gc()) in let rodata = lst_table(a, src, mains_p) + ldbg_table(a, src) + runtime_rodata_head() + (if a.has_crypto == 1 then rt_crypto_rodata() else "") + (if a.is_krn == 1 then "" else runtime_rodata_gc()) + (if a.has_mem == 1 then ".Lrt_ar_msg_secret:\n    .asciz \"lume: arena error: a secret arena is never compressed (decompression timing leaks it, [C0009])\\n\"\n.Lrt_ar_msg_many:\n    .asciz \"lume: arena error: too many live arenas (the runtime supports 4)\\n\"\n.Lrt_ar_msg_dead:\n    .asciz \"lume: arena error: no live arena at this handle (arena_new first)\\n\"\n.Lrt_ar_msg_handle:\n    .asciz \"lume: arena error: invalid arena handle\\n\"\n.Lrt_ar_msg_budget:\n    .asciz \"lume: arena error: arena capacity exceeded (arena_new cap_hint is a hard budget)\\n\"\n.Lrt_ar_msg_size:\n    .asciz \"lume: arena error: arena_alloc size must be positive\\n\"\n" else "") + (if a.has_tier == 1 then ".Lrt_uaf_msg:\n    .asciz \"lume: ownership error [O0001]: use of dropped rc/arc reference\\n\"\n" else "") + (if a.has_sys == 1 then ".Lrt_idt_ptr:\n    .byte 255, 15, 0, 80, 0, 0, 0, 0, 0, 0\n.Lrt_ap_tramp:\n    .byte 250, 49, 192, 142, 216, 142, 192, 142, 208, 188, 0, 112, 15, 32, 224, 12, 32, 15, 34, 224, 102, 184, 0, 16, 0, 0, 15, 34, 216, 102, 185, 128, 0, 0, 192, 15, 50, 128, 204, 1, 15, 48, 15, 1, 22, 216, 124, 15, 32, 192, 102, 13, 1, 0, 0, 128, 15, 34, 192, 234, 64, 112, 8, 0, 102, 184, 16, 0, 142, 216, 142, 192, 142, 208, 72, 199, 196, 0, 240, 7, 0, 72, 199, 193, 0, 88, 0, 0, 72, 199, 192, 1, 0, 0, 0, 72, 135, 1, 72, 133, 192, 117, 241, 72, 139, 65, 8, 72, 1, 192, 72, 131, 192, 12, 72, 137, 65, 16, 72, 199, 1, 0, 0, 0, 0, 72, 199, 192, 1, 0, 0, 0, 240, 72, 15, 193, 65, 24, 15, 174, 240, 250, 244, 235, 252\n" else "") in let heapinit = if a.is_krn == 1 then "    movq $1017, %rdx\n    xorq %rax, %rax\n    outb %al, %dx\n    movq $1019, %rdx\n    movq $128, %rax\n    outb %al, %dx\n    movq $1016, %rdx\n    movq $3, %rax\n    outb %al, %dx\n    movq $1017, %rdx\n    xorq %rax, %rax\n    outb %al, %dx\n    movq $1019, %rdx\n    movq $3, %rax\n    outb %al, %dx\n    movq $2097152, %rax\n    movq %rax, .Lrt_heap_cur(%rip)\n    movq $4128768, %rax\n    movq %rax, .Lrt_heap_end(%rip)\n" + (if a.has_crypto == 1 then "    movq $1, %rax\n    movq %rax, __rt_xc(%rip)\n" else "") else runtime_hosted_init() in let base_rt0 = if a.is_krn == 1 then runtime_krn_tail() else if a.uses_fs == 1 then runtime_tail() + runtime_argv_tail() + runtime_fs_tail() else runtime_tail() + runtime_argv_tail() in let base_rtf = if a.is_krn == 1 then base_rt0 + rt_f64_stub() else base_rt0 + (if a.has_f64 == 1 then rt_f64() else rt_f64_stub()) + (if a.has_dec == 1 then rt_dec_dyn() else rt_dec_dyn_stub()) + (if a.has_crypto == 1 then rt_crypto() else ldbg_stub()) in let base_rt = if a.has_tier == 1 then base_rtf + runtime_tier_tail() else base_rtf in let base_rtm = if a.has_mem == 1 then base_rt + runtime_mem_tail() else base_rt in let rtail = if a.has_sys == 1 then base_rtm + runtime_sys_tail(a.isr_fn, a.is_krn) else base_rtm in let exittail = if a.is_krn == 1 then "    movq $244, %rdx\n    xorq %rax, %rax\n    outb %al, %dx\n    cli\n    hlt\n" else "    movq $231, %rax\n    xorq %rdi, %rdi\n    syscall\n" in joinall(own Cons(bss, Cons(rodata, Cons(if a.relink == 1 then ldt_relink(a.dt_s) else a.dt_s, Cons("    .section .text\n", Cons(funcs_s, Cons("    ## __lume_rt_boundary\n" + rtail, Cons("    .globl _start\n_start:\n", Cons(heapinit, lst_tail(a, mprol, mains_p, exittail))))))))))
+fn lgen_emit_src(a, src) = let zlim = lffi_lim(a.ffi_osigs) in let mains_p = lpf_mains(lpeep(a.mains_s), a) in let funcs_s = (if a.is_krn == 1 then "    .kernel\n" else "") + a.ffi_links + lst_wrap(lpf_funcs((if a.relink == 1 then a.funcs_raw else lpeep(a.funcs_raw)), a), a, mains_p) + lffi_stubs(a.ffi_osigs) in let mprol = lst_mprol(a) in let bss = runtime_bss_head() + ldbg_bss(a) + lffi_x_bss(a.ffi_osigs) + lcc_bss(a.ffi_osigs) + (if a.has_mem == 1 or a.is_krn == 0 then "    .lcomm .Lrt_ar_table, 96\n" else "") + (if a.has_sys == 1 then "    .lcomm .Lrt_irq32_cnt, 8\n    .lcomm .Lrt_pf14_cnt, 8\n    .lcomm .Lrt_pf14_addr, 8\n    .lcomm .Lrt_ctx_sp_a, 8\n    .lcomm .Lrt_ctx_sp_b, 8\n    .lcomm .Lrt_ctx_sw_cnt, 8\n    .lcomm .Lrt_hw_scratch, 8192\n    .lcomm .Lrt_wstat, 8\n    .lcomm .Lrt_tmo, 8\n    .lcomm .Lrt_pipefd, 8\n    .lcomm .Lrt_pipeint, 8\n    .lcomm .Lrt_static_arena, 65536\n" else "") + (if a.is_krn == 1 then "" else runtime_bss_gc()) in let rodata = lst_table(a, src, mains_p) + ldbg_table(a, src) + runtime_rodata_head() + (if a.has_crypto == 1 then rt_crypto_rodata() else "") + (if a.is_krn == 1 then "" else runtime_rodata_gc()) + (if a.has_mem == 1 then ".Lrt_ar_msg_secret:\n    .asciz \"lume: arena error: a secret arena is never compressed (decompression timing leaks it, [C0009])\\n\"\n.Lrt_ar_msg_many:\n    .asciz \"lume: arena error: too many live arenas (the runtime supports 4)\\n\"\n.Lrt_ar_msg_dead:\n    .asciz \"lume: arena error: no live arena at this handle (arena_new first)\\n\"\n.Lrt_ar_msg_handle:\n    .asciz \"lume: arena error: invalid arena handle\\n\"\n.Lrt_ar_msg_budget:\n    .asciz \"lume: arena error: arena capacity exceeded (arena_new cap_hint is a hard budget)\\n\"\n.Lrt_ar_msg_size:\n    .asciz \"lume: arena error: arena_alloc size must be positive\\n\"\n" else "") + (if a.has_tier == 1 then ".Lrt_uaf_msg:\n    .asciz \"lume: ownership error [O0001]: use of dropped rc/arc reference\\n\"\n" else "") + (if a.has_sys == 1 then ".Lrt_idt_ptr:\n    .byte 255, 15, 0, 80, 0, 0, 0, 0, 0, 0\n.Lrt_ap_tramp:\n    .byte 250, 49, 192, 142, 216, 142, 192, 142, 208, 188, 0, 112, 15, 32, 224, 12, 32, 15, 34, 224, 102, 184, 0, 16, 0, 0, 15, 34, 216, 102, 185, 128, 0, 0, 192, 15, 50, 128, 204, 1, 15, 48, 15, 1, 22, 216, 124, 15, 32, 192, 102, 13, 1, 0, 0, 128, 15, 34, 192, 234, 64, 112, 8, 0, 102, 184, 16, 0, 142, 216, 142, 192, 142, 208, 72, 199, 196, 0, 240, 7, 0, 72, 199, 193, 0, 88, 0, 0, 72, 199, 192, 1, 0, 0, 0, 72, 135, 1, 72, 133, 192, 117, 241, 72, 139, 65, 8, 72, 1, 192, 72, 131, 192, 12, 72, 137, 65, 16, 72, 199, 1, 0, 0, 0, 0, 72, 199, 192, 1, 0, 0, 0, 240, 72, 15, 193, 65, 24, 15, 174, 240, 250, 244, 235, 252\n" else "") in let heapinit = if a.is_krn == 1 then "    movq $1017, %rdx\n    xorq %rax, %rax\n    outb %al, %dx\n    movq $1019, %rdx\n    movq $128, %rax\n    outb %al, %dx\n    movq $1016, %rdx\n    movq $3, %rax\n    outb %al, %dx\n    movq $1017, %rdx\n    xorq %rax, %rax\n    outb %al, %dx\n    movq $1019, %rdx\n    movq $3, %rax\n    outb %al, %dx\n    movq $2097152, %rax\n    movq %rax, .Lrt_heap_cur(%rip)\n    movq $4128768, %rax\n    movq %rax, .Lrt_heap_end(%rip)\n" + (if a.has_crypto == 1 then "    movq $1, %rax\n    movq %rax, __rt_xc(%rip)\n" else "") else runtime_hosted_init() in let base_rt0 = if a.is_krn == 1 then runtime_krn_tail() else if a.uses_fs == 1 then runtime_tail() + runtime_argv_tail() + runtime_fs_tail() else runtime_tail() + runtime_argv_tail() in let base_rtf = if a.is_krn == 1 then base_rt0 + rt_f64_stub() else base_rt0 + (if a.has_f64 == 1 then rt_f64() else rt_f64_stub()) + (if a.has_dec == 1 then rt_dec_dyn() else rt_dec_dyn_stub()) + (if a.has_crypto == 1 then rt_crypto() else ldbg_stub()) in let base_rt = if a.has_tier == 1 then base_rtf + runtime_tier_tail() else base_rtf in let base_rtm = if a.has_mem == 1 then base_rt + runtime_mem_tail() else base_rt in let rtail = if a.has_sys == 1 then base_rtm + runtime_sys_tail(a.isr_fn, a.is_krn) else base_rtm in let exittail = if a.is_krn == 1 then "    movq $244, %rdx\n    xorq %rax, %rax\n    outb %al, %dx\n    cli\n    hlt\n" else "    movq $231, %rax\n    xorq %rdi, %rdi\n    syscall\n" in joinall(own Cons(bss, Cons(rodata, Cons(if a.relink == 1 then ldt_relink(a.dt_s) else a.dt_s, Cons("    .section .text\n", Cons(funcs_s, Cons("    ## __lume_rt_boundary\n" + rtail, Cons("    .globl _start\n_start:\n", Cons(heapinit, lst_tail(a, mprol, mains_p, exittail))))))))))
 ## --- profiler: `lume run --profile` compiles with LUME_PROFILE naming the output file. The generated code then keeps,
 ## per user function, the calls, the time in its own code (self), the time below an outer call (total), the allocations,
 ## and the GC time, and writes them to that file at exit (the driver prints the table). Time is rdtsc, attributed at each
