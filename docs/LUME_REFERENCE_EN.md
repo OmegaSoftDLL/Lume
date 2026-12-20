@@ -140,14 +140,18 @@ Since 2026.51.18. These forms work on every system that the native compiler reac
 | `Some(n) if n > 5`, `1 \| 2`, `[a, b, ..]`, `{x, y}`, `all @ [a, ..]`, `1..9`, `'a'..='z'` | patterns of `match` |
 | `T ! E`, `type E = error ..`, `fail E1`, `f()?`, `f() catch v` | errors as values: `Ok(v)` or `Err(e)` |
 | `T?`, `a?.b`, `a ?? b`, `guard let x = e else ..` | a value that may be missing: `Some(v)` or `None` |
-| `u8` `u16` `u32` `u64` `usize` `i8` `i16` `i32` `i64` `f32` | numbers of a declared size: an `int` (or an `f64` rounded to 32 bits) that is looked at where it arrives: `let`, fields, arguments, results. Any other value is [T0608]. Arithmetic between them is that of `int`; `u64` goes to 2^63 - 1. The elements of a list are looked at in a `let` |
+| `u8` `u16` `u32` `u64` `u128` `usize` `i8` `i16` `i32` `i64` `i128` `f32` | numbers of a declared size, looked at where they arrive: `let`, fields, arguments, results, the items of a list, an option, a map or a set. Any other value is [T0608]. What `+`, `-` and `*` give has to fit the size too: `u8` 200 + 100 stops the program |
 | `e as T`, `e as? T`, `e as! T` | to a number, `str`, `bool`, a range type or a `distinct` one: stops when it does not fit, gives an option, cuts the bits |
-| `type Age = int in 0..=150`, `x: int where x > 0` | range and condition types |
+| `type Age = int in 0..=150`, `qty: int in 1..5`, `kind: str in ["a", "b"]`, `x: int where x > 0` | range and condition types |
 | `type Uid = distinct int` | another type over the same word: `Uid(7)`, `u.raw()`; it does not mix with `int` ([T0604]) |
 | `type Hour = mod 24` | numbers that go round: `Hour(23) + Hour(5)` is `Hour(4)` |
 | `[T; n]`, `[v; n]`, `fn dot[n: int](a: [int; n], b: [int; n])` | a list of n elements, a list filled with v, a length with a name |
 | `prop name: T = e`, or `get = e` and `set(v) requires c = self.f = v` | a property of a record: read and written as a field |
-| `@derive(Show, Eq, Ord, Hash, Clone, Default)` | the usual functions, written by the compiler; `Serde` is not there yet |
+| `@derive(Show, Eq, Ord, Hash, Clone, Default, Serde)` | the usual functions, written by the compiler |
+| `@derive(Serde)` | `v.to_json()`, `T.from_json(text)`, `v.to_value()`, `T.from_value(j)` and, for a type of plain fields, `T.from_row(names, cells)`. Reading gives `T ! str`, and the error names the place: `$.lines[2].price: a number is wanted, not a text`. A `T?` may be missing or `null`, a field with a default may be missing, a decimal keeps its digits. `impl Serde for T` writes a form of its own |
+| `type Order = schema "shop.sql"`, `schema "shop.sql#orders"` | the type that a file describes: a table of SQL, a message of Protocol Buffers, a JSON Schema or an example in JSON, a CSV with a header. The path is from the folder of the source; the name after `#` picks one of several. The file is read when the program is compiled, and a file that does not fit is [R0211] |
+| `decimal`, `decimal(12, 2)` | a number kept digit by digit, as a type of a field, a parameter or a result: more digits than declared are refused, never rounded |
+| `text.find(part)`, `xs.find(f)` | the place of a text in a text, or the first item that f accepts: `Some(v)` or `None` |
 | `f64[m/s]`, `int[px]`, `unit px`, `unit knot = km/h` | units of measure: the SI ones and their usual multiples are there, others are declared. `*` and `/` make the unit of the answer, `+`, `-` and comparisons want the same one ([T0610]). `x as f64` takes the unit off; nothing is left of it when the program runs |
 | `fn sq[u: unit](x: f64[u]) -> f64[u^2]` | a function for every unit |
 | `using h = open(p)`, `using h = e with f` | closes h at the end of the block, whichever way the block ends (`return`, `fail`, `break`), the last one first: by `drop` of its type, by a method or a function `close`, or by `f(h)`. A type that nothing closes is [T0611] |
@@ -161,7 +165,45 @@ Since 2026.51.18. These forms work on every system that the native compiler reac
 | `Point(x, y: 0)`, `Rect(h: 2, ..)`, `6.. => e` | parts of a record or a variant by name, and a range without an end, in a pattern |
 | `for own x in xs` | each item is owned by its turn |
 | `list[T]` | the same type as `[T]` |
+| `re"(?<year>\d{4})-(?<month>\d\d)"` | a regular expression checked when the program is compiled ([P0005] tells the column). `r.find(s)` gives `Some(m)` with `m.text`, `m.start`, `m.stop` and a field for each named group (`T?` when the group may be missing); `r.find_all(s)`, `r.is_match(s)`, `r.full(s)`, `r.split(s)`, `r.replace(s, "$<year>")`. It is a pattern of `match` too, with the groups as names. The time grows with the text and never explodes |
+| `macro unless(cond, body)` with `quote` | a new form of the language: `$name` puts the argument in its place, `body` takes the indented block of the call, and the names the macro makes are its own. An error in it is [P0006]. `lume expand app.src` shows the program that is left |
+| `when target.os == "windows"` .. `elif` .. `else` | a choice made when the program is compiled, at the top level, in a function or as a value (`when c then a else b`): the branch not taken is not even read. It knows `target.os`, `target.arch`, `target.bits` and the constants of the program |
+| `comptime` and a block | constants, functions and `assert` worked out when the program is compiled; the program holds the values only. `comptime (expr)` and `let x = comptime` with a block are the same in one place |
+| `fn vec[T, n: usize]() -> [T; n]`, `vec[int, 3]()` | a value in brackets, known when the program is compiled. Without brackets it comes from the argument: `fn dot[n: usize](a: [int; n], b: [int; n])` refuses lists of different lengths |
+| `rule path(x, z) when EDGE(x, y), path(y, z)` | with `use std/rules`: the rules of one name are a function that gives every answer, `path()`. Conditions: another rule, a list of the program, a record by name (`people(name: n, age: a)`), `_`, `not p(x)`, `a > 50`, `let d = a + b`. A name the program does not have is a parameter: `reach(start: [1])` ([P0007]) |
+| `run "ls -la" \| lines \| filter it.ends_with(".src")` | with `use std/sh`: programs and stages in one expression. `\| run ".."` joins two programs with a pipe of the system; `< path`, `<<< text`, `> path`, `>> path`; a hole is one argument whatever it holds, and no shell reads the text. Stages: `lines`, `text`, `ok`, `code`, `save path`, `append path` and every function on lists; `it` is the value. A program that fails stops this one, or is an error with `catch` and `?` ([P0008]) |
+| `rc(v)`, `arc(v)`, `r.downgrade()` | a value with several owners: the count goes up where the name is given to another name, a list or a record, and down where a name ends; the last one drops the value (`impl Drop`). `r.strong_count()`, `r.get()`, `r.drop()`; `w.upgrade(other)` of a `weak`. Fields, methods, indexes and loops take the value inside |
+| `cell(v)` | a place whose value changes: `c.get()`, `c.set(v)`; type `cell[T]` |
+| `mutex(v)`, `rwlock(v)`, `atomic(n)` | with `use std/sync`: `using g = m.lock()` then `g.get()`, `g.set(v)`; `m.with(f)`, `m.update(f)`; `l.read()`, `l.write()`; `n.add(1)`, `n.cas(old, new)`, `n.load()`. Types `mutex[T]`, `rwlock[T]`, `atomic[int]` |
+| `query t where a > 1 order by b desc select (a, sum(c) as total) limit 10` | with `use std/data`: over a list, a `table[T]` or a table of a database, the same words: `join u on ..`, `left join`, `where`, `group by`, `having`, `order by`, `select`, `distinct`, `limit`, `offset`. A name is a column of the row, checked against its type; `t.a` says whose ([P0009], [T0612]). The result is a list |
+| `table[T]()`, `index t by a, b`, `unique index t by a`, `persist table[T] t at "path" key a` | with `use std/data`: a typed table, its indexes, and a table in a file whose changes are whole or are not there. `table[T].in_db(pgsql_source(db), "name")` is a table of PostgreSQL, SQLite (`sqlite_source`) or DuckDB (`duckdb_source`): a `query` over it runs there |
+| `let i = index t by city, balance desc` | an index as a value: the rows in that order, also after a change of `t`. `i.seek(key)` (Some(row) or None), `i.seek_soft(key)` (the first not before it), `i.range(from, to)`, `i.rows()`, `for row in i`; a key of several columns is `(a, b)`, and its first columns alone are a key too. `i.cursor()`: `top`, `bottom`, `skip(n)`, `seek`, `row`, `pos`, `eof`, `bof`, `refresh` |
+| `relation placed_by: Order.customer_id -> Customer.id` | two types tied by their columns, `Child.(a, b) -> Parent.(c, d)` for several: `query orders join customers on placed_by`, `placed_by.parent(order, customers)`, `.children(customer, orders)`, `.orphans(orders, customers)`. The columns and their types are checked ([T0612]) |
+| `report name(params)` and, under it, `of rows`, `title`, `page n`, `group key` (with `header`, `footer` and groups in it), `column e as "T" width n right sum`, `footer` | with `use std/report`: a function that answers a Report: `.text()`, `.pages()`, `.html()`, `.csv()`, `.write(path)`. A name is a column of the rows, checked ([T0612]); sum, count, avg, min, max, first and last ask over the group. A number too wide for its column is written `***`, never cut |
+| `form name for T` and, under it, `title`, `field f as "Label" readonly required width n long hidden choose list check cond else "why"`, `check cond else "why"` | with `use std/ui`: `name.view(row)`, `.html(row, action:, errors:, hidden:)`, `.read(sent, onto: row)` (`T ! [FormError]`: what is not shown, or is readonly, is never taken from what was sent), `.ask(row)` in the terminal |
+| `2026-12-20d`, `14:30t`, `1.5h`, `250ms` | with `use std/date`: a day, a time of the day and a length of time, checked when the program is compiled. `d + 3d`, `d2 - d1`, `d + 14:30t`; the types are `date`, `time`, `datetime` and `duration` |
+| `let (a, (b, c)) = p`, `for (k, (v, w)) in xs`, `fn((x, y), z) => ..` | a pair inside a pair, taken apart where it is named |
+| `pvec[1, 2]`, `pmap{"a": 1}`, `pset{1, 2}`, `atom(v)` | with `use std/persistent`: collections that are never changed (`v.push(x)`, `m.set(k, x)` give a new one), and a place that holds a value: `a.get()`, `a.set(v)`, `a.swap(f)`, `a.cas(old, new)`, `a.watch(f)` |
+| `impl Iter for T` (`fn next(mut self) -> X?`), `impl IntoIter for T` (`fn iter(self)`) | `for x in value` and `[f(x) for x in value]` over a type of the program |
+| `a / b` of decimals | exact when it ends within 18 digits; if not, 6 places more than the finer operand, rounded half to even: `1.0 / 3.0` is `0.3333333` |
+| `fn power(comptime n: int, x: int)` | a parameter that the compiler knows: one copy of the function for each value, with the `if` and the `match` over it already settled. `comptime T: type` takes a type |
+| `f[int]`, `T.default()`, `T.zero()` | the function of one type as a value; the function that a trait gives to the type of the parameter |
+| `fn big[T](a: T, b: T) -> T where T: Ord + Show` | the bounds of a type parameter after the result |
+| `type Ids = [u64]`, `type Table[T] = map[str, T]`, `const Word: type = u32`, `fn Pair(comptime T: type) -> type = ..` | another name of a type |
+| `embed "logo.png"` | the bytes of a file of the folder of the source, read when the program is compiled (a buffer). A change of the file builds the program again; [C0271] when it is missing or outside the folder |
+| `t.0`, `t.1` | the parts of a tuple |
+| `fn area(w: int, h: int = w)` | a default may use the parameters before it |
 | `?`, `_` | a hole: the program does not compile, and the message tells the type that is wanted ([A0001]) |
+| `a +% b`, `a +\| b`, `a +? b` (and `-`, `*`) | cut the bits, stop at the edge of the size, or give an option; `@overflow(wrap)` before a function makes its plain operators cut |
+| `type Pair[A, B] = {a: A, b: B}`, `Pair[int, str]` | a type with several parameters |
+| `fn evens(n: int) -> gen[int]` with `yield i` inside | a generator: the body goes on from the `yield` each time a value is asked for. It goes into `for`, `map`, `filter`, `zip`, `take(n)`, `find`, `to_list()`; `g.next()` gives `Some(v)` or `None`, and `g.send(v)` makes v the value of the `yield` where it stopped |
+| `lazy e`, `force(z)`, `z.force()` | a value worked out the first time it is asked for, and kept |
+| `scope s` with `s.spawn f(x)` or `s.spawn` and a block | tasks that take turns in one process, without a lock and without a data race; the scope ends when all of them did. `h.await` is the result, `h.cancel()` ends it, `sleep(ms)` lets the others go on |
+| `let (tx, rx) = chan[int](capacity: 16)`, `let c = chan[int]()` | a channel, by its two ends or as one value (a field of type `chan[int]` too). `tx.send(v)` waits while it is full, `rx.recv()` gives `Some(v)`, or `None` after `tx.close()`; `for v in rx` goes on until it is closed |
+| `select` with `v = rx.recv() => e`, `tx.send(v) => e`, `x = h.await => e`, `after(ms) => e`, `else => e` | the first one that can go on; with `else` it does not wait |
+| `250.ms`, `1.s`, `5.min`, `2.h` | a time with its unit: a number of milliseconds |
+| `par for i in 0..n`, `xs.par_map(f)`, `xs.par_filter(f)`, `xs.par_reduce(v, f)` | the turns divided among the processors, with the answer of the plain loop: `out[i] = v`, `sum += v`, `best = max(best, v)` and `out.push(v)` come back in the order of the turns. A turn that reads what another one changes is an error |
+| `effect Ask {fn ask() -> int}`, `handle f() with` and `ask() => resume(4)` | an effect and who answers it: `resume(v)` goes on from the call with v, once, several times, or never (then the arm is the value of the whole `handle`); `return v => e` works on the result. `with handler Ask {fn ask() -> int = 4} in e` is the short form for an answer without `resume` |
 | `todo`, `todo "why"` | a part to be written: the program compiles with a warning that tells the type ([W0100]), and stops where it gets there |
 
 `bool` values are written `true` and `false`, also inside a list or a record and where no type is declared; `str(b)` of one is still `1` or `0`.
@@ -241,6 +283,40 @@ None
 3.14
 8
 starts with 1
+```
+
+Generators, tasks and handlers work in native programs; `--target wasm32-web-dom` refuses them by name ([T0902]).
+
+```lume
+effect Ask {fn ask() -> int}
+fn twice() -> int / {Ask} = ask() * 10 + ask()
+fn squares() -> gen[int] =
+    var i = 1
+    loop
+        yield i * i
+        i += 1
+fn both() -> int =
+    let (tx, rx) = chan[int](capacity: 2)
+    var sum = 0
+    scope s
+        s.spawn
+            for x in squares().take(4)
+                tx.send(x)
+            tx.close()
+        for v in rx
+            sum += v
+    sum
+let r = handle twice() with
+    ask() => resume(4)
+    return v => "got {v}"
+print r
+print both()
+print squares().take(3)
+```
+```output
+got 44
+30
+[1, 4, 9]
 ```
 
 ## 3. Errors at run time
@@ -343,6 +419,11 @@ both checked by the examples gate on every release.
 | `P0004` | `@derive` of a name that cannot be derived | compiler | - |
 | `P0003` | two statements or functions on one line | compiler | `P0003_two_functions` |
 | `P0004` | unknown attribute (a typo in `@no_alloc`, `@secret`...) | compiler | `P0004_unknown_attribute` |
+| `P0005` | a regular expression that cannot be read (an open parenthesis, a repeat of nothing, a group named twice) | compiler | `P0005_regular_expression` |
+| `P0006` | a `macro`, `when` or `comptime` written wrong, or with a value that exists only when the program runs | compiler | `P0006_macro_argument` |
+| `P0007` | a `rule` written wrong: a name nothing binds, a `not` through the rule itself, or rules of one name with different sizes | compiler | `P0007_rule` |
+| `P0008` | a pipeline `run ".." \| ..` written wrong: no program in the text, a program after a stage on values, a stage with no name, or no `use std/sh` | compiler | `P0008_pipeline` |
+| `P0009` | a `query`, `table[T]`, `index` or `persist` written wrong: a clause twice, an empty one, an item of `select` without a name, or no `use std/data` | compiler | `P0009_query` |
 | `PC0002` | proof cache entry rejected (version, schema or digest) | lproof_cache | - |
 | `PC0003` | the prover binary is missing for the missed obligations | lproof_cache | - |
 | `PC0005` | cache misses where all hits were required | lproof_cache | - |
@@ -360,6 +441,9 @@ both checked by the examples gate on every release.
 | `R0206` | a capitalized name in a pattern is read as a variable (it is a constructor: the arm never runs) | compiler | `R0206_capitalized_pattern_name` |
 | `R0207` | `buf_addr(f(...))`: the address of a buffer nothing holds (the collector may free it) | compiler | `R0207_address_of_unnamed_buffer` |
 | `R0208` | a name of a module imported with a list, `use m (a, b)`, that is not in the list (or a listed name the module does not define) | bundler | `R0208_unlisted_import` |
+| `R0209` | a name that would hide a variable the block changes, or a name that cannot change there | compiler | `R0209_hides_a_variable` |
+| `R0210` | an argument or a part by a name that is not there, given twice, or before one by place | compiler | `R0210_no_such_parameter` |
+| `R0211` | `type T = schema "file"` with a file that is missing, does not fit, or holds more than one type | driver | `R0211_schema_file` |
 | `S0001` | spawn outside a scope, or capturing a non-Send or `var` value | compiler | `S0001_spawn_captures_var` |
 | `T0001` | type error (argument, branch or return of another type) | compiler | `T0001_type_error` |
 | `T0300` | tensor shapes that do not agree | compiler | `T0300_tensor_shape` |
@@ -379,6 +463,7 @@ both checked by the examples gate on every release.
 | `T0609` | `as` to a type there is no conversion to | compiler | - |
 | `T0610` | a unit of measure nobody declared, or two different units in a sum, a comparison, an argument or a result | compiler | - |
 | `T0611` | `using` with a value that nothing closes | compiler | - |
+| `T0612` | a `query` names a column that its rows do not have, that two of its tables have, or that is also a name of the program; or sums where one row is looked at | compiler | `T0612_query_column` |
 | `T0900` | construct outside the fragment of the chosen target | ltarget | - |
 | `T0901` | source outside the kernel fragment for a bare-metal target | ltarget | - |
 | `T0902` | the lumec front end rejected the source (its diagnostic follows); on `wasm32-web-dom`: the program needs what a page does not have (processes, sockets of the system, hardware) | ltarget, lwasm | - |
@@ -1034,6 +1119,7 @@ AP boot, task switch, `vga_*`) are refused in a hosted program with [K0007].
 | `json` | `json_parse(text)` -> `{ok, value, err, pos, line, col}` (strict RFC 8259: number grammar, every escape, `\u` surrogate pairs, lone surrogates and ill-formed UTF-8 refused, depth 512), values `{k, s, items, fields}` (numbers keep their exact text), `json_get` / `json_has` / `json_at` / `json_len` / `json_keys` / `json_pointer` (RFC 6901), `json_str` / `json_int` / `json_f64` / `json_bool` / `json_is_null`, builders `jv_*`, `json_set` / `json_remove` / `json_push`, `json_write` / `json_write_ascii` / `json_pretty` / `json_quote` | experimental |
 | `csv` | `csv_parse(text)` (RFC 4180: quotes, separators and line breaks inside fields), `csv_format(rows)`, `csv_parse_sep` / `csv_format_sep`, `csv_parse_checked` / `csv_parse_checked_sep` (strict: `{ok, rows, err, line}` on an unterminated quote or text after a closing quote), `csv_field`, `csv_index` / `csv_get(header, row, name)` | stable |
 | `utf8` | `utf8_len`, `utf8_decode` / `utf8_encode` / `utf8_encode_cp`, `utf8_char`, `utf8_cp`, `utf8_slice`, `utf8_offset`, `utf8_next` / `utf8_fold` (walk by code point without a list), `utf8_valid` / `utf8_check` (offset of the first ill-formed byte) / `utf8_sanitize` (U+FFFD), `utf8_to_utf16` / `utf8_from_utf16`, `utf8_upper` / `utf8_lower` (ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic), `utf8_reverse` (strings are bytes; these count characters) | stable |
+| `date`, `data` | the literals of time, and tables with `query` (section 2a) | experimental |
 | `datetime` | `dt_from_unix`, `dt_to_unix`, `dt_iso`, `dt_parse_iso`, `dt_parse` (ISO 8601 / RFC 3339 extended and basic forms, nanoseconds, the written offset), `dt_format(t, off, pattern)` (strftime subset), `dt_weekday`, `dt_yday`, `dt_iso_week`, `dt_add_days` / `dt_add_months`, `dt_offset(zone, t)` / `dt_local` / `dt_iso_local` (fixed offsets, US / EU / Sydney daylight rules) | stable |
 | `tz` | `tz_zone(spec)`: a fixed offset, a POSIX TZ rule (`EST5EDT,M3.2.0,M11.1.0`, Jn / n / Mm.w.d dates) or an IANA name read from tzdata; `tz_load(name)` (TZif files, RFC 8536 versions 1-4, the footer rule; `$TZDIR`, `/usr/share/zoneinfo`, ...), `tz_from_tzif(bytes, name)`, `tz_offset`, `tz_abbr`, `tz_is_dst`, `tz_local`, `tz_iso`, `tz_from_local` (gaps and overlaps resolved) | experimental; Windows has no tzdata: `tz_load` needs `TZDIR` there (fixed offsets and POSIX rules work everywhere) |
 | `regex` | `re_match`, `re_search`, `re_find`, `re_find_all`, `re_find_all_groups`, `re_groups`, `re_named`, `re_group_names`, `re_replace` (`$1`), `re_split`: classes (ranges across UTF-8 lengths), `\d \w \s`, `\xHH`, anchors, `\b \B`, groups, named groups `(?<n>...)`, backreferences `\1`..`\9`, lookahead `(?=...)` `(?!...)`, alternation, greedy and lazy quantifiers, `(?i)` (ASCII); a backtracking matcher (no lookbehind) | stable |

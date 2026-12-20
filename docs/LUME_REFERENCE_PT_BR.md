@@ -140,14 +140,18 @@ Desde a 2026.51.18. Estas formas valem em todo sistema que o compilador nativo a
 | `Some(n) if n > 5`, `1 \| 2`, `[a, b, ..]`, `{x, y}`, `all @ [a, ..]`, `1..9`, `'a'..='z'` | padroes do `match` |
 | `T ! E`, `type E = error ..`, `fail E1`, `f()?`, `f() catch v` | erros como valores: `Ok(v)` ou `Err(e)` |
 | `T?`, `a?.b`, `a ?? b`, `guard let x = e else ..` | um valor que pode faltar: `Some(v)` ou `None` |
-| `u8` `u16` `u32` `u64` `usize` `i8` `i16` `i32` `i64` `f32` | numeros de tamanho declarado: um `int` (ou um `f64` arredondado para 32 bits) conferido onde chega: `let`, campos, argumentos, resultados. Outro valor e [T0608]. A conta entre eles e a de `int`; `u64` vai ate 2^63 - 1. Os elementos de uma lista sao conferidos no `let` |
+| `u8` `u16` `u32` `u64` `u128` `usize` `i8` `i16` `i32` `i64` `i128` `f32` | numeros de tamanho declarado, conferidos onde chegam: `let`, campos, argumentos, resultados, os itens de uma lista, opcao, mapa ou conjunto. Outro valor e [T0608]. O que `+`, `-` e `*` dao tambem tem de caber: `u8` 200 + 100 para o programa |
 | `e as T`, `e as? T`, `e as! T` | para numero, `str`, `bool`, tipo de faixa ou `distinct`: para quando nao cabe, da uma opcao, corta os bits |
-| `type Age = int in 0..=150`, `x: int where x > 0` | tipos de faixa e de condicao |
+| `type Age = int in 0..=150`, `qty: int in 1..5`, `kind: str in ["a", "b"]`, `x: int where x > 0` | tipos de faixa e de condicao |
 | `type Uid = distinct int` | outro tipo sobre a mesma palavra: `Uid(7)`, `u.raw()`; nao se mistura com `int` ([T0604]) |
 | `type Hour = mod 24` | numeros que dao a volta: `Hour(23) + Hour(5)` e `Hour(4)` |
 | `[T; n]`, `[v; n]`, `fn dot[n: int](a: [int; n], b: [int; n])` | lista de n elementos, lista preenchida com v, um tamanho com nome |
 | `prop name: T = e`, ou `get = e` e `set(v) requires c = self.f = v` | propriedade de um registro: lida e escrita como um campo |
-| `@derive(Show, Eq, Ord, Hash, Clone, Default)` | as funcoes de sempre, escritas pelo compilador; `Serde` ainda nao existe |
+| `@derive(Show, Eq, Ord, Hash, Clone, Default, Serde)` | as funcoes de sempre, escritas pelo compilador |
+| `@derive(Serde)` | `v.to_json()`, `T.from_json(texto)`, `v.to_value()`, `T.from_value(j)` e, para um tipo de campos simples, `T.from_row(nomes, celulas)`. Ler da `T ! str`, e o erro diz o lugar: `$.lines[2].price: a number is wanted, not a text`. Um `T?` pode faltar ou ser `null`, um campo com valor padrao pode faltar, um decimal guarda os digitos. `impl Serde for T` escreve uma forma propria |
+| `type Order = schema "shop.sql"`, `schema "shop.sql#orders"` | o tipo que um arquivo descreve: uma tabela SQL, uma mensagem de Protocol Buffers, um JSON Schema ou um exemplo em JSON, um CSV com cabecalho. O caminho parte da pasta do fonte; o nome depois de `#` escolhe um entre varios. O arquivo e lido quando o programa e compilado, e um arquivo que nao serve e [R0211] |
+| `decimal`, `decimal(12, 2)` | um numero guardado digito por digito, como tipo de campo, parametro ou resultado: digitos alem do declarado sao recusados, nunca arredondados |
+| `texto.find(parte)`, `xs.find(f)` | o lugar de um texto dentro de outro, ou o primeiro item que f aceita: `Some(v)` ou `None` |
 | `f64[m/s]`, `int[px]`, `unit px`, `unit knot = km/h` | unidades de medida: as do SI e seus multiplos usuais ja existem, as outras se declaram. `*` e `/` fazem a unidade do resultado; `+`, `-` e comparacoes pedem a mesma ([T0610]). `x as f64` tira a unidade; nada dela resta quando o programa roda |
 | `fn sq[u: unit](x: f64[u]) -> f64[u^2]` | uma funcao para qualquer unidade |
 | `using h = open(p)`, `using h = e with f` | fecha h no fim do bloco, seja qual for a saida (`return`, `fail`, `break`), o ultimo primeiro: pelo `drop` do tipo, por um metodo ou funcao `close`, ou por `f(h)`. Um tipo que nada fecha e [T0611] |
@@ -161,7 +165,45 @@ Desde a 2026.51.18. Estas formas valem em todo sistema que o compilador nativo a
 | `Point(x, y: 0)`, `Rect(h: 2, ..)`, `6.. => e` | partes de um registro ou variante pelo nome, e uma faixa sem fim, em um padrao |
 | `for own x in xs` | cada item pertence a sua volta |
 | `list[T]` | o mesmo tipo que `[T]` |
+| `re"(?<year>\d{4})-(?<month>\d\d)"` | uma expressao regular conferida na compilacao ([P0005] diz a coluna). `r.find(s)` da `Some(m)` com `m.text`, `m.start`, `m.stop` e um campo por grupo com nome (`T?` quando o grupo pode faltar); `r.find_all(s)`, `r.is_match(s)`, `r.full(s)`, `r.split(s)`, `r.replace(s, "$<year>")`. Tambem e um padrao de `match`, com os grupos como nomes. O tempo cresce com o texto, nunca de forma explosiva |
+| `macro unless(cond, body)` com `quote` | uma forma nova da linguagem: `$nome` poe o argumento no lugar, `body` recebe o bloco recuado da chamada e os nomes que a macro cria sao so dela. Um erro nela e [P0006]. `lume expand app.src` mostra o programa que sobra |
+| `when target.os == "windows"` .. `elif` .. `else` | escolha feita na compilacao, no nivel de cima, numa funcao ou como valor (`when c then a else b`): o ramo nao escolhido nem e lido. Conhece `target.os`, `target.arch`, `target.bits` e as constantes do programa |
+| `comptime` e um bloco | constantes, funcoes e `assert` calculados na compilacao; o programa leva so os valores. `comptime (expr)` e `let x = comptime` com um bloco sao o mesmo num lugar so |
+| `fn vec[T, n: usize]() -> [T; n]`, `vec[int, 3]()` | um valor entre colchetes, conhecido na compilacao. Sem colchetes ele vem do argumento: `fn dot[n: usize](a: [int; n], b: [int; n])` recusa listas de tamanhos diferentes |
+| `rule path(x, z) when EDGE(x, y), path(y, z)` | com `use std/rules`: as regras de um nome sao uma funcao que da todas as respostas, `path()`. Condicoes: outra regra, uma lista do programa, um registro por nome (`people(name: n, age: a)`), `_`, `not p(x)`, `a > 50`, `let d = a + b`. Um nome que o programa nao tem e um parametro: `reach(start: [1])` ([P0007]) |
+| `run "ls -la" \| lines \| filter it.ends_with(".src")` | com `use std/sh`: programas e etapas numa expressao. `\| run ".."` liga dois programas por um pipe do sistema; `< caminho`, `<<< texto`, `> caminho`, `>> caminho`; um furo e um argumento, tenha o que tiver, e nenhum shell le o texto. Etapas: `lines`, `text`, `ok`, `code`, `save caminho`, `append caminho` e toda funcao de listas; `it` e o valor. Um programa que falha para este, ou e um erro com `catch` e `?` ([P0008]) |
+| `rc(v)`, `arc(v)`, `r.downgrade()` | um valor com varios donos: a conta sobe quando o nome e dado a outro nome, a uma lista ou a um registro, e desce onde um nome acaba; o ultimo solta o valor (`impl Drop`). `r.strong_count()`, `r.get()`, `r.drop()`; `w.upgrade(other)` de um `weak`. Campos, metodos, indices e lacos usam o valor de dentro |
+| `cell(v)` | um lugar cujo valor muda: `c.get()`, `c.set(v)`; tipo `cell[T]` |
+| `mutex(v)`, `rwlock(v)`, `atomic(n)` | com `use std/sync`: `using g = m.lock()` e entao `g.get()`, `g.set(v)`; `m.with(f)`, `m.update(f)`; `l.read()`, `l.write()`; `n.add(1)`, `n.cas(old, new)`, `n.load()`. Tipos `mutex[T]`, `rwlock[T]`, `atomic[int]` |
+| `query t where a > 1 order by b desc select (a, sum(c) as total) limit 10` | com `use std/data`: sobre uma lista, um `table[T]` ou uma tabela de um banco, as mesmas palavras: `join u on ..`, `left join`, `where`, `group by`, `having`, `order by`, `select`, `distinct`, `limit`, `offset`. Um nome e uma coluna da linha, conferida com o tipo; `t.a` diz de quem ([P0009], [T0612]). O resultado e uma lista |
+| `table[T]()`, `index t by a, b`, `unique index t by a`, `persist table[T] t at "caminho" key a` | com `use std/data`: uma tabela com tipo, seus indices, e uma tabela num arquivo cujas mudancas acontecem inteiras ou nao acontecem. `table[T].in_db(pgsql_source(db), "nome")` e uma tabela do PostgreSQL, SQLite (`sqlite_source`) ou DuckDB (`duckdb_source`): um `query` sobre ela roda la |
+| `let i = index t by city, balance desc` | um indice como valor: as linhas nessa ordem, tambem depois de uma mudanca em `t`. `i.seek(chave)` (Some(linha) ou None), `i.seek_soft(chave)` (a primeira que nao vem antes), `i.range(de, ate)`, `i.rows()`, `for row in i`; a chave de varias colunas e `(a, b)`, e so as primeiras tambem servem de chave. `i.cursor()`: `top`, `bottom`, `skip(n)`, `seek`, `row`, `pos`, `eof`, `bof`, `refresh` |
+| `relation placed_by: Order.customer_id -> Customer.id` | dois tipos ligados pelas colunas, `Filho.(a, b) -> Pai.(c, d)` para varias: `query orders join customers on placed_by`, `placed_by.parent(order, customers)`, `.children(customer, orders)`, `.orphans(orders, customers)`. As colunas e os tipos sao conferidos ([T0612]) |
+| `report nome(params)` e, embaixo, `of linhas`, `title`, `page n`, `group chave` (com `header`, `footer` e outros grupos dentro), `column e as "T" width n right sum`, `footer` | com `use std/report`: uma funcao que responde um Report: `.text()`, `.pages()`, `.html()`, `.csv()`, `.write(caminho)`. Um nome e uma coluna das linhas, conferida ([T0612]); sum, count, avg, min, max, first e last perguntam sobre o grupo. Um numero largo demais para a coluna sai como `***`, nunca cortado |
+| `form nome for T` e, embaixo, `title`, `field f as "Rotulo" readonly required width n long hidden choose lista check cond else "motivo"`, `check cond else "motivo"` | com `use std/ui`: `nome.view(linha)`, `.html(linha, action:, errors:, hidden:)`, `.read(enviado, onto: linha)` (`T ! [FormError]`: o que nao aparece, ou e readonly, nunca vem do que foi enviado), `.ask(linha)` no terminal |
+| `2026-12-20d`, `14:30t`, `1.5h`, `250ms` | com `use std/date`: um dia, uma hora do dia e uma duracao, conferidos quando o programa e compilado. `d + 3d`, `d2 - d1`, `d + 14:30t`; os tipos sao `date`, `time`, `datetime` e `duration` |
+| `let (a, (b, c)) = p`, `for (k, (v, w)) in xs`, `fn((x, y), z) => ..` | um par dentro de um par, desfeito onde recebe nome |
+| `pvec[1, 2]`, `pmap{"a": 1}`, `pset{1, 2}`, `atom(v)` | com `use std/persistent`: colecoes que nunca mudam (`v.push(x)`, `m.set(k, x)` dao uma nova), e um lugar que guarda um valor: `a.get()`, `a.set(v)`, `a.swap(f)`, `a.cas(old, new)`, `a.watch(f)` |
+| `impl Iter for T` (`fn next(mut self) -> X?`), `impl IntoIter for T` (`fn iter(self)`) | `for x in value` e `[f(x) for x in value]` sobre um tipo do programa |
+| `a / b` de decimais | exato quando termina em 18 digitos; se nao, 6 casas a mais que o operando mais fino, arredondado ao par: `1.0 / 3.0` e `0.3333333` |
+| `fn power(comptime n: int, x: int)` | um parametro que o compilador conhece: uma copia da funcao para cada valor, com os `if` e `match` sobre ele ja resolvidos. `comptime T: type` recebe um tipo |
+| `f[int]`, `T.default()`, `T.zero()` | a funcao de um so tipo como valor; a funcao que um trait da ao tipo do parametro |
+| `fn big[T](a: T, b: T) -> T where T: Ord + Show` | os limites de um parametro de tipo depois do resultado |
+| `type Ids = [u64]`, `type Table[T] = map[str, T]`, `const Word: type = u32`, `fn Pair(comptime T: type) -> type = ..` | outro nome para um tipo |
+| `embed "logo.png"` | os bytes de um arquivo da pasta da fonte, lidos na compilacao (um buffer). Mudar o arquivo refaz o programa; [C0271] quando falta ou esta fora da pasta |
+| `t.0`, `t.1` | as partes de uma tupla |
+| `fn area(w: int, h: int = w)` | um valor padrao pode usar os parametros antes dele |
 | `?`, `_` | um buraco: o programa nao compila, e a mensagem diz o tipo esperado ([A0001]) |
+| `a +% b`, `a +\| b`, `a +? b` (e `-`, `*`) | corta os bits, para no limite do tamanho, ou da uma opcao; `@overflow(wrap)` antes de uma funcao faz os operadores simples dela cortarem |
+| `type Pair[A, B] = {a: A, b: B}`, `Pair[int, str]` | um tipo com varios parametros |
+| `fn evens(n: int) -> gen[int]` com `yield i` dentro | um gerador: o corpo continua do `yield` cada vez que se pede um valor. Vai em `for`, `map`, `filter`, `zip`, `take(n)`, `find`, `to_list()`; `g.next()` da `Some(v)` ou `None`, e `g.send(v)` faz de v o valor do `yield` em que parou |
+| `lazy e`, `force(z)`, `z.force()` | um valor calculado na primeira vez que se pede, e guardado |
+| `scope s` com `s.spawn f(x)` ou `s.spawn` e um bloco | tarefas que se revezam num processo, sem trava e sem corrida de dados; o escopo termina quando todas terminam. `h.await` e o resultado, `h.cancel()` a encerra, `sleep(ms)` deixa as outras andarem |
+| `let (tx, rx) = chan[int](capacity: 16)`, `let c = chan[int]()` | um canal, pelas duas pontas ou como um valor so (tambem num campo do tipo `chan[int]`). `tx.send(v)` espera enquanto ele esta cheio, `rx.recv()` da `Some(v)`, ou `None` depois de `tx.close()`; `for v in rx` segue ate ele ser fechado |
+| `select` com `v = rx.recv() => e`, `tx.send(v) => e`, `x = h.await => e`, `after(ms) => e`, `else => e` | o primeiro que pode andar; com `else` nao espera |
+| `250.ms`, `1.s`, `5.min`, `2.h` | um tempo com a unidade: um numero de milissegundos |
+| `par for i in 0..n`, `xs.par_map(f)`, `xs.par_filter(f)`, `xs.par_reduce(v, f)` | as voltas divididas entre os processadores, com a resposta do laco comum: `out[i] = v`, `sum += v`, `best = max(best, v)` e `out.push(v)` voltam na ordem das voltas. Uma volta que le o que outra muda e erro |
+| `effect Ask {fn ask() -> int}`, `handle f() with` e `ask() => resume(4)` | um efeito e quem o responde: `resume(v)` continua da chamada com v, uma vez, varias, ou nenhuma (entao o braco e o valor do `handle` inteiro); `return v => e` trabalha sobre o resultado. `with handler Ask {fn ask() -> int = 4} in e` e a forma curta para uma resposta sem `resume` |
 | `todo`, `todo "por que"` | uma parte por escrever: o programa compila com um aviso que diz o tipo ([W0100]), e para quando chega ali |
 
 Valores `bool` sao escritos `true` e `false`, tambem dentro de uma lista ou registro e onde nenhum tipo e declarado; `str(b)` continua `1` ou `0`.
@@ -241,6 +283,40 @@ None
 3.14
 8
 starts with 1
+```
+
+Geradores, tarefas e tratadores valem em programas nativos; `--target wasm32-web-dom` os recusa pelo nome ([T0902]).
+
+```lume
+effect Ask {fn ask() -> int}
+fn twice() -> int / {Ask} = ask() * 10 + ask()
+fn squares() -> gen[int] =
+    var i = 1
+    loop
+        yield i * i
+        i += 1
+fn both() -> int =
+    let (tx, rx) = chan[int](capacity: 2)
+    var sum = 0
+    scope s
+        s.spawn
+            for x in squares().take(4)
+                tx.send(x)
+            tx.close()
+        for v in rx
+            sum += v
+    sum
+let r = handle twice() with
+    ask() => resume(4)
+    return v => "got {v}"
+print r
+print both()
+print squares().take(3)
+```
+```output
+got 44
+30
+[1, 4, 9]
 ```
 
 ## 3. Erros em tempo de execucao
@@ -343,6 +419,11 @@ pelo gate dos exemplos a cada versao.
 | `P0004` | `@derive` de um nome que nao pode ser derivado | compilador | - |
 | `P0003` | duas instrucoes ou funcoes na mesma linha | compilador | `P0003_two_functions` |
 | `P0004` | atributo desconhecido (erro em `@no_alloc`, `@secret`...) | compilador | `P0004_unknown_attribute` |
+| `P0005` | expressao regular que nao se le (parentese aberto, repeticao de nada, grupo repetido) | compilador | `P0005_regular_expression` |
+| `P0006` | `macro`, `when` ou `comptime` mal escrito, ou com um valor que so existe quando o programa roda | compilador | `P0006_macro_argument` |
+| `P0007` | uma `rule` mal escrita: um nome que nada liga, um `not` que passa pela propria regra, ou regras de um nome com tamanhos diferentes | compilador | `P0007_rule` |
+| `P0008` | um pipeline `run ".." \| ..` mal escrito: texto sem programa, um programa depois de uma etapa sobre valores, uma etapa sem nome, ou sem `use std/sh` | compilador | `P0008_pipeline` |
+| `P0009` | um `query`, `table[T]`, `index` ou `persist` mal escrito: uma clausula repetida ou vazia, um item de `select` sem nome, ou sem `use std/data` | compilador | `P0009_query` |
 | `PC0002` | entrada do cache de provas recusada (versao, esquema ou digest) | lproof_cache | - |
 | `PC0003` | binario do provador ausente para as obrigacoes nao cacheadas | lproof_cache | - |
 | `PC0005` | falhas de cache onde todas deviam acertar | lproof_cache | - |
@@ -360,6 +441,9 @@ pelo gate dos exemplos a cada versao.
 | `R0206` | nome com inicial maiuscula num padrao e lido como variavel (e construtor: o braco nunca roda) | compilador | `R0206_capitalized_pattern_name` |
 | `R0207` | `buf_addr(f(...))`: endereco de um buffer que nada segura (o coletor pode libera-lo) | compilador | `R0207_address_of_unnamed_buffer` |
 | `R0208` | nome de um modulo importado com lista, `use m (a, b)`, que nao esta na lista (ou nome listado que o modulo nao define) | bundler | `R0208_unlisted_import` |
+| `R0209` | um nome que esconderia uma variavel que o bloco muda, ou um nome que nao pode mudar ali | compilador | `R0209_hides_a_variable` |
+| `R0210` | um argumento ou uma parte por um nome que nao existe, dado duas vezes, ou antes de um por posicao | compilador | `R0210_no_such_parameter` |
+| `R0211` | `type T = schema "arquivo"` com um arquivo que falta, nao serve ou tem mais de um tipo | driver | `R0211_schema_file` |
 | `S0001` | spawn fora de scope, ou capturando valor nao Send ou `var` | compilador | `S0001_spawn_captures_var` |
 | `T0001` | erro de tipo (argumento, ramo ou retorno de outro tipo) | compilador | `T0001_type_error` |
 | `T0300` | formas de tensor que nao concordam | compilador | `T0300_tensor_shape` |
@@ -379,6 +463,7 @@ pelo gate dos exemplos a cada versao.
 | `T0609` | `as` para um tipo sem conversao | compilador | - |
 | `T0610` | unidade de medida nao declarada, ou duas unidades diferentes numa soma, comparacao, argumento ou resultado | compilador | - |
 | `T0611` | `using` com um valor que nada fecha | compilador | - |
+| `T0612` | um `query` com uma coluna que as linhas nao tem, que duas tabelas tem, ou que tambem e um nome do programa; ou que soma onde se olha uma linha so | compilador | `T0612_query_column` |
 | `T0900` | construcao fora do fragmento do alvo escolhido | ltarget | - |
 | `T0901` | fonte fora do fragmento de kernel para alvo bare-metal | ltarget | - |
 | `T0902` | o front end lumec recusou a fonte (o diagnostico segue); em `wasm32-web-dom`: o programa precisa do que uma pagina nao tem (processos, sockets do sistema, hardware) | ltarget, lwasm | - |
@@ -1042,6 +1127,7 @@ invlpg, a IDT, interrupcoes, boot de AP, troca de tarefa, `vga_*`) sao recusados
 | `json` | `json_parse(texto)` -> `{ok, value, err, pos, line, col}` (RFC 8259 estrita: gramatica dos numeros, todos os escapes, pares substitutos `\u`, substituto isolado e UTF-8 malformado recusados, profundidade 512), valores `{k, s, items, fields}` (numeros guardam o texto exato), `json_get` / `json_has` / `json_at` / `json_len` / `json_keys` / `json_pointer` (RFC 6901), `json_str` / `json_int` / `json_f64` / `json_bool` / `json_is_null`, construtores `jv_*`, `json_set` / `json_remove` / `json_push`, `json_write` / `json_write_ascii` / `json_pretty` / `json_quote` | experimental |
 | `csv` | `csv_parse(texto)` (RFC 4180: aspas, separadores e quebras de linha dentro de campos), `csv_format(linhas)`, `csv_parse_sep` / `csv_format_sep`, `csv_parse_checked` / `csv_parse_checked_sep` (estrita: `{ok, rows, err, line}` com aspas sem fechar ou texto depois da aspa de fechamento), `csv_field`, `csv_index` / `csv_get(cabecalho, linha, nome)` | estavel |
 | `utf8` | `utf8_len`, `utf8_decode` / `utf8_encode` / `utf8_encode_cp`, `utf8_char`, `utf8_cp`, `utf8_slice`, `utf8_offset`, `utf8_next` / `utf8_fold` (percorre por ponto de codigo sem lista), `utf8_valid` / `utf8_check` (posicao do primeiro byte malformado) / `utf8_sanitize` (U+FFFD), `utf8_to_utf16` / `utf8_from_utf16`, `utf8_upper` / `utf8_lower` (ASCII, Latin-1, Latin Extended-A, grego, cirilico), `utf8_reverse` (strings sao bytes; estas contam caracteres) | estavel |
+| `date`, `data` | os literais de tempo, e tabelas com `query` (secao 2a) | experimental |
 | `datetime` | `dt_from_unix`, `dt_to_unix`, `dt_iso`, `dt_parse_iso`, `dt_parse` (ISO 8601 / RFC 3339 nas formas estendida e basica, nanossegundos, o deslocamento escrito), `dt_format(t, desl, padrao)` (subconjunto do strftime), `dt_weekday`, `dt_yday`, `dt_iso_week`, `dt_add_days` / `dt_add_months`, `dt_offset(fuso, t)` / `dt_local` / `dt_iso_local` (deslocamentos fixos, horario de verao EUA / UE / Sydney) | estavel |
 | `tz` | `tz_zone(spec)`: deslocamento fixo, regra TZ POSIX (`EST5EDT,M3.2.0,M11.1.0`, datas Jn / n / Mm.w.d) ou nome IANA lido do tzdata; `tz_load(nome)` (arquivos TZif, RFC 8536 versoes 1-4, a regra do rodape; `$TZDIR`, `/usr/share/zoneinfo`, ...), `tz_from_tzif(bytes, nome)`, `tz_offset`, `tz_abbr`, `tz_is_dst`, `tz_local`, `tz_iso`, `tz_from_local` (lacunas e sobreposicoes resolvidas) | experimental; o Windows nao tem tzdata: la o `tz_load` precisa de `TZDIR` (deslocamentos fixos e regras POSIX funcionam em todo lugar) |
 | `regex` | `re_match`, `re_search`, `re_find`, `re_find_all`, `re_find_all_groups`, `re_groups`, `re_named`, `re_group_names`, `re_replace` (`$1`), `re_split`: classes (faixas entre comprimentos UTF-8 diferentes), `\d \w \s`, `\xHH`, ancoras, `\b \B`, grupos, grupos nomeados `(?<n>...)`, retrorreferencias `\1`..`\9`, lookahead `(?=...)` `(?!...)`, alternancia, quantificadores gulosos e preguicosos, `(?i)` (ASCII); casamento com retrocesso (sem lookbehind) | estavel |

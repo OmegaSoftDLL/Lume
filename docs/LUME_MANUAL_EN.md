@@ -241,9 +241,107 @@ fn area(s) = match s
 - `comptime table_schema(Row)` Inspects record schema at compile time (`[D0273]`).
 
 ## 3.4 Shape-Checked Tensors & Autodiff (`tensor[DType, D1, D2, ...]`)
-- Shape mismatches are caught at compile time with diagnostic `[T0300]`.
-- Supports forward/reverse automatic differentiation (`grad`, `value_and_grad`, `jvp`, `vjp`).
+- A tensor is a value (`use std/tensor`). A list becomes one where a `tensor[..]` is asked; `tensor[f32](list)` makes one anywhere.
+```lume
+use std/tensor
 
+fn forward(w: tensor[f32, n, m], x: tensor[f32, batch, n]) -> tensor[f32, batch, m]
+    (x @ w).relu()
+
+let w = tensor[f32]([[1, 2], [3, 4]])
+print forward(w, [[1.0, 0.5]])          # [[2.5, 4.0]]
+print w .* w .+ 1                       # [[2.0, 5.0], [10.0, 17.0]]
+print w[1, 0..2]                        # [3.0, 4.0]
+print w[.., -1]                         # [2.0, 4.0]
+print w.sum(axis: 0)                    # [4.0, 6.0]
+print tensor_grad(|v| (v * v).sum(), w) # [[2.0, 4.0], [6.0, 8.0]]
+```
+- `tensor[f32, 2, 3].zeros()`, `.ones()`, `.full(v)`, `.rand()`, `.randn()`, `.eye(n)`, `.arange(from, to, step)`, `.linspace(a, b, n)`; without
+  sizes in the type the shape is the argument: `tensor[f32].zeros([2, 3])`.
+- Numbers: `f32 f64 int i8 i16 i32 i64 u8 u16 u32 bool`. Two tensors of different numbers go together after `.cast("f32")`.
+- `+ - * / %` and `@`; the dotted `.+ .- .* ./ .% .** .== .!= .< .<= .> .>=` go element by element, on lists too.
+- An index: a place (under 0: from the end), `a..b`, `a..=b`, `a..b step k`, `..` all of a dimension, `...` all that are not named, a list of
+  places, or a tensor of bools. A `var` takes `t[0, 1] = 5`, `t[1] = [7, 8]`, `t[1, 0] += 1`.
+- Methods: `sum mean max min argmax argmin variance` (with `axis:` and `keep:`), `relu exp log sqrt sin cos tanh sigmoid softmax log_softmax`,
+  `reshape transpose t unsqueeze squeeze flatten broadcast_to gather clip cross_entropy`; `tensor_einsum("ij,jk->ik", [a, b])`, `tensor_concat`,
+  `tensor_stack`, `tensor_where`.
+- A size is a number or a name, the same name one size in the whole function. A shape that does not fit is `[T0300]` when the program is
+  compiled, if the sizes are known there, and where the value enters if they are not.
+- `tensor_grad(f, x)` and `tensor_value_and_grad(f, x)`: x is a tensor, a number or a record or list of them, and the gradient has its form.
+- Supports forward/reverse automatic differentiation (`grad`, `value_and_grad`, `jvp`, `vjp`).
+- `vmap(f)(x, ..)` runs f on each item of the first dimension. `shard(f)(x, ..)` divides the first dimension among the processors, runs f on each piece in a
+  process of its own and joins the answers along it; a number from each piece becomes a tensor with one for each. What every piece needs whole goes in a
+  closure: `shard(|x| f(w, x))(data)`.
+
+## 3.4.1 Models and training (`use std/nn`)
+```lume
+use std/nn
+
+type Net = model
+    w: tensor[f32, 2, 8]
+    v: tensor[f32, 8, 2]
+    fn forward(self, x: tensor[f32, n, 2]) -> tensor[f32, n, 2] = relu(x @ self.w) @ self.v
+fn loss(m: Net, x: tensor[f32, n, 2], y: tensor[int, n]) -> f32 = cross_entropy(m.forward(x), y)
+
+let x = tensor[f32]([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
+let y = tensor[int]([0, 1, 1, 0])
+var m = Net.init(3)
+var opt = Adam(lr: 1e-2)
+let g = grad(loss)
+for i in 0..300
+    m = opt.step(m, g(m, x, y))
+print accuracy(m.forward(x), y)
+```
+- `type T = model` is a record whose tensors are its parameters: `T.init(seed)`, `save(path)`, `T.load(path)` (safetensors), `export_onnx(path)`,
+  `version()` (a hash of the numbers), and `+ - * /` over all of them, so `m -= lr * g(m, x, y)` is a step as well.
+- `SGD(lr, momentum, decay)`, `Adam(lr, beta1, beta2, eps, decay)`; `relu sigmoid softmax gelu dropout cross_entropy mse mae binary_cross_entropy accuracy
+  grad_norm clip_grad`.
+
+## 3.4.2 Probability (`use std/prob`)
+```lume
+use std/prob
+
+fn coin(heads: int, n: int) -> f64 / {prob}
+    let p = sample Beta(1.0, 1.0)
+    observe heads ~ Binomial(n, p)
+    p
+let r = infer coin(7, 10) with mcmc(steps: 4000, seed: 1)
+print r.mean()                          # near 0.667
+print r.interval(0.9)
+print r.prob(|p| p > 0.5)
+```
+- `sample d` is a number of the distribution d; `observe x ~ d` says that x (a number or a list) came from d; `infer e with how` gives the answers of e, each
+  as likely as the data make it. How: `mcmc(steps, burn, chains, seed)`, `importance(steps, seed)`, `exact()` (every way, when each `sample` has a list of values).
+- `Bernoulli Binomial Categorical UniformInt Poisson Geometric Uniform Normal LogNormal HalfNormal StudentT Exponential Gamma Beta`, or a type of yours with
+  `impl Dist for`. Of the answer: `mean variance sd median quantile interval prob expect map table mode rhat`, and `evidence`.
+
+## 3.4.3 Functions a language model answers (`use std/llm`)
+```lume
+use std/llm
+
+type Item = record
+    name: str
+    amount: f64
+type Invoice = record
+    total: f64
+    items: [Item]
+extern llm fn extract(text: str) -> Invoice ! llm.Error / {llm}
+    """Extract the invoice fields from the text."""
+    ensures result.total == result.items.sum(.amount)
+
+with llm.handler = llm.local("qwen3-8b", budget: 2.00)
+    match extract("Tea 2.00, cake 3.50, total 5.50")
+        Ok(v)  => print v.total
+        Err(e) => print e
+```
+- The text is the instruction, the parameters go as JSON, and the type of the answer is the JSON schema the model has to keep to. An answer that does not
+  read as the type, or breaks an `ensures`, goes back with the reason; after `retries` it is `BadAnswer`. The type and the contract hold; whether the
+  answer is true is another matter.
+- Who answers: `llm.local(model, ..)` (Ollama, llama.cpp, vLLM at LUME_LLM_URL), `llm.openai(model, key, ..)`, `llm.claude(model, key, ..)`,
+  `llm.replay(answers)`, `llm.recorded(file, ask: h)`, `llm.custom(f)`. `budget`, with `price_in` and `price_out` per million of tokens, and `tokens` are limits.
+- `T.json_schema()` of any type with `@derive(Serde)`.
+- `test llm extract with "cases/*.txt" expect result.total > 0.0` is a test of `lume test`. The answers are kept in `cases/extract.answers.json` and the
+  test asks nobody; `LUME_TEST_LLM=local:MODEL` (`openai:MODEL`, `claude:MODEL`) asks that model again and keeps what it says.
 ## 3.5 Ownership, Borrowing & Hardware Capabilities
 - Linear ownership (`own T`), shared borrows (`ref T`), exclusive borrows (`mut T`)
   verified by the borrow checker (`[O0001]`..`[O0030]`) + Perceus reuse (`__perceus_reuse_1`).
@@ -1424,6 +1522,7 @@ named by LUME_TEST_BROWSERS.
                                          `--corpus=<dir>` inputs to begin with, where the new ones are kept,
                                          `--replay=<file>` runs one input again, `--coverage=<mod>,..` the
                                          modules of the library that lead it too
+  lume expand <source.src>               The program after its macros, its `when` and its `comptime` blocks (`--target <target>`)
   lume exports <source.src>              The functions another module can call in that file (not `priv`, not a
                                          test): the signature as written and the `##` comment above each one.
   lume manual ai for [<word>]             For each need, the module to use and what goes along in the deployment
@@ -1891,6 +1990,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]
   lume exports <source.src>    [stable]
+  lume expand [--target] <source.src>    [experimental]
   lume explain <name>    [stable]
   lume fix [--imports] [--check] [file|dir]...    [experimental]
   lume new saas <directory>    [experimental]

@@ -229,9 +229,107 @@ fn taxa(p) = match p
 - `table[T]`          Tabela relacional tipada (`use table`); num arquivo com `use std/persist`.
 
 ## 3.4 Tensores Verificados e Diferenciacao Automatica (`tensor`)
-- `tensor[f32, 64, 128]` Verifica dimensoes em tempo de compilacao (`[T0300]`).
-- Suporta autodiff reverso e direto (`grad`, `value_and_grad`, `jvp`, `vjp`).
+- Um tensor e um valor (`use std/tensor`). Uma lista vira tensor onde se pede `tensor[..]`; `tensor[f32](lista)` cria um em qualquer lugar.
+```lume
+use std/tensor
 
+fn forward(w: tensor[f32, n, m], x: tensor[f32, batch, n]) -> tensor[f32, batch, m]
+    (x @ w).relu()
+
+let w = tensor[f32]([[1, 2], [3, 4]])
+print forward(w, [[1.0, 0.5]])          # [[2.5, 4.0]]
+print w .* w .+ 1                       # [[2.0, 5.0], [10.0, 17.0]]
+print w[1, 0..2]                        # [3.0, 4.0]
+print w[.., -1]                         # [2.0, 4.0]
+print w.sum(axis: 0)                    # [4.0, 6.0]
+print tensor_grad(|v| (v * v).sum(), w) # [[2.0, 4.0], [6.0, 8.0]]
+```
+- `tensor[f32, 2, 3].zeros()`, `.ones()`, `.full(v)`, `.rand()`, `.randn()`, `.eye(n)`, `.arange(de, ate, passo)`, `.linspace(a, b, n)`; sem
+  tamanhos no tipo, a forma e o argumento: `tensor[f32].zeros([2, 3])`.
+- Numeros: `f32 f64 int i8 i16 i32 i64 u8 u16 u32 bool`. Dois tensores de numeros diferentes combinam depois de `.cast("f32")`.
+- `+ - * / %` e `@`; os pontuados `.+ .- .* ./ .% .** .== .!= .< .<= .> .>=` vao elemento a elemento, tambem em listas.
+- Um indice: um lugar (abaixo de 0: do fim), `a..b`, `a..=b`, `a..b step k`, `..` a dimensao toda, `...` todas as nao citadas, uma lista de
+  lugares, ou um tensor de bools. Um `var` aceita `t[0, 1] = 5`, `t[1] = [7, 8]`, `t[1, 0] += 1`.
+- Metodos: `sum mean max min argmax argmin variance` (com `axis:` e `keep:`), `relu exp log sqrt sin cos tanh sigmoid softmax log_softmax`,
+  `reshape transpose t unsqueeze squeeze flatten broadcast_to gather clip cross_entropy`; `tensor_einsum("ij,jk->ik", [a, b])`, `tensor_concat`,
+  `tensor_stack`, `tensor_where`.
+- Um tamanho e um numero ou um nome, e o mesmo nome e um tamanho so na funcao toda. Uma forma que nao cabe e `[T0300]` na compilacao, se os
+  tamanhos sao conhecidos ali, e onde o valor entra se nao sao.
+- `tensor_grad(f, x)` e `tensor_value_and_grad(f, x)`: x e um tensor, um numero ou um registro ou lista deles, e o gradiente tem a mesma forma.
+- Suporta autodiff reverso e direto (`grad`, `value_and_grad`, `jvp`, `vjp`).
+- `vmap(f)(x, ..)` roda f em cada item da primeira dimensao. `shard(f)(x, ..)` divide a primeira dimensao entre os processadores, roda f em cada pedaco em um
+  processo proprio e junta as respostas por ela; um numero de cada pedaco vira um tensor com um para cada. O que todo pedaco precisa inteiro vai em uma
+  closure: `shard(|x| f(w, x))(dados)`.
+
+## 3.4.1 Modelos e treino (`use std/nn`)
+```lume
+use std/nn
+
+type Net = model
+    w: tensor[f32, 2, 8]
+    v: tensor[f32, 8, 2]
+    fn forward(self, x: tensor[f32, n, 2]) -> tensor[f32, n, 2] = relu(x @ self.w) @ self.v
+fn loss(m: Net, x: tensor[f32, n, 2], y: tensor[int, n]) -> f32 = cross_entropy(m.forward(x), y)
+
+let x = tensor[f32]([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]])
+let y = tensor[int]([0, 1, 1, 0])
+var m = Net.init(3)
+var opt = Adam(lr: 1e-2)
+let g = grad(loss)
+for i in 0..300
+    m = opt.step(m, g(m, x, y))
+print accuracy(m.forward(x), y)
+```
+- `type T = model` e um registro cujos tensores sao os parametros: `T.init(semente)`, `save(caminho)`, `T.load(caminho)` (safetensors),
+  `export_onnx(caminho)`, `version()` (um hash dos numeros), e `+ - * /` sobre todos eles; `m -= lr * g(m, x, y)` tambem e um passo.
+- `SGD(lr, momentum, decay)`, `Adam(lr, beta1, beta2, eps, decay)`; `relu sigmoid softmax gelu dropout cross_entropy mse mae binary_cross_entropy accuracy
+  grad_norm clip_grad`.
+
+## 3.4.2 Probabilidade (`use std/prob`)
+```lume
+use std/prob
+
+fn coin(heads: int, n: int) -> f64 / {prob}
+    let p = sample Beta(1.0, 1.0)
+    observe heads ~ Binomial(n, p)
+    p
+let r = infer coin(7, 10) with mcmc(steps: 4000, seed: 1)
+print r.mean()                          # near 0.667
+print r.interval(0.9)
+print r.prob(|p| p > 0.5)
+```
+- `sample d` e um numero da distribuicao d; `observe x ~ d` diz que x (um numero ou uma lista) veio de d; `infer e with como` da as respostas de e, cada uma
+  tao provavel quanto os dados a tornam. Como: `mcmc(steps, burn, chains, seed)`, `importance(steps, seed)`, `exact()` (todos os caminhos).
+- `Bernoulli Binomial Categorical UniformInt Poisson Geometric Uniform Normal LogNormal HalfNormal StudentT Exponential Gamma Beta`, ou um tipo seu com
+  `impl Dist for`. Da resposta: `mean variance sd median quantile interval prob expect map table mode rhat`, e `evidence`.
+
+## 3.4.3 Funcoes que um modelo de linguagem responde (`use std/llm`)
+```lume
+use std/llm
+
+type Item = record
+    name: str
+    amount: f64
+type Invoice = record
+    total: f64
+    items: [Item]
+extern llm fn extract(text: str) -> Invoice ! llm.Error / {llm}
+    """Extract the invoice fields from the text."""
+    ensures result.total == result.items.sum(.amount)
+
+with llm.handler = llm.local("qwen3-8b", budget: 2.00)
+    match extract("Tea 2.00, cake 3.50, total 5.50")
+        Ok(v)  => print v.total
+        Err(e) => print e
+```
+- O texto e a instrucao, os parametros vao como JSON, e o tipo da resposta e o esquema JSON que o modelo tem de seguir. Uma resposta que nao se le como o
+  tipo, ou que quebra um `ensures`, volta com o motivo; depois de `retries` vezes e `BadAnswer`. O tipo e o contrato valem; se a resposta e verdadeira e
+  outra questao.
+- Quem responde: `llm.local(modelo, ..)` (Ollama, llama.cpp, vLLM em LUME_LLM_URL), `llm.openai(modelo, chave, ..)`, `llm.claude(modelo, chave, ..)`,
+  `llm.replay(respostas)`, `llm.recorded(arquivo, ask: h)`, `llm.custom(f)`. `budget`, com `price_in` e `price_out` por milhao de tokens, e `tokens` sao limites.
+- `T.json_schema()` de todo tipo com `@derive(Serde)`.
+- `test llm extract with "casos/*.txt" expect result.total > 0.0` e um teste do `lume test`. As respostas ficam em `casos/extract.answers.json` e o teste
+  nao pergunta a ninguem; `LUME_TEST_LLM=local:MODELO` (`openai:MODELO`, `claude:MODELO`) pergunta de novo a esse modelo e guarda o que ele diz.
 ## 3.5 Ownership, Borrow Checker e Capacidades de Hardware
 - `own T` (posse linear), `ref T` (emprestimo compartilhado), `mut T` (emprestimo exclusivo)
   verificados em tempo de compilacao (`[O0001]`..`[O0030]`) com reuso Perceus.
@@ -1404,6 +1502,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          `--corpus=<pasta>` entradas do comeco, onde as novas ficam,
                                          `--replay=<arquivo>` roda uma entrada de novo, `--coverage=<mod>,..` os
                                          modulos da biblioteca que tambem guiam
+  lume expand <fonte.src>                O programa depois das macros, dos `when` e dos blocos `comptime` (`--target <alvo>`)
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
   lume manual ai for [<palavra>]          Para cada necessidade, o modulo a usar e o que vai junto na implantacao
@@ -1859,6 +1958,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]
   lume exports <source.src>    [stable]
+  lume expand [--target] <source.src>    [experimental]
   lume explain <name>    [stable]
   lume fix [--imports] [--check] [file|dir]...    [experimental]
   lume new saas <directory>    [experimental]
