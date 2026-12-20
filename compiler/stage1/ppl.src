@@ -1,0 +1,572 @@
+## ppl.src -- Probabilistic Programming Language runtime (ledger item 246).
+## Provides pure functional PRNG, exact log-density/log-mass functions,
+## sampling primitives (Box-Muller Normal, Marsaglia-Tsang Gamma, Beta, Poisson,
+## Bernoulli, Uniform, Categorical), `ppl_sample`/`ppl_observe`, and real
+## inference engines: Importance Sampling (IS), trace Metropolis-Hastings (MH),
+## and 1D deterministic Grid quadrature.
+##
+## Import with `use ppl`. All public symbols use the `ppl_` prefix.
+
+## --- Small helpers -----------------------------------------------------------
+
+fn ppl_len(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + ppl_len(t)
+
+fn ppl_rev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => ppl_rev_go(t, Cons(h, acc))
+
+fn ppl_rev(xs) = ppl_rev_go(xs, Nil)
+
+fn ppl_nth(xs, i, dflt) = match xs
+    Nil        => dflt
+    Cons(h, t) => if i <= 0 then h else ppl_nth(t, i - 1, dflt)
+
+fn ppl_any(x: any) -> any = x
+
+fn ppl_pi() = f64("3.141592653589793")
+fn ppl_log_2pi() = f64("1.8378770664093453")
+
+## --- SplitMix64 pure functional PRNG -----------------------------------------
+
+## Create a new PRNG state from an integer seed.
+fn ppl_rng(seed) = {seed: seed}
+
+fn ppl_mix64(x) =
+    let z0 = x +% (0 - 7046029254386353131) in
+    let z1 = (bit_xor(z0, bit_shr(z0, 30))) *% (0 - 4658895280553007687) in
+    let z2 = (bit_xor(z1, bit_shr(z1, 27))) *% (0 - 7723592293110705685) in
+    bit_xor(z2, bit_shr(z2, 31))
+
+## Draw a non-negative 62-bit integer and advance RNG state.
+fn ppl_next_u64(rng) =
+    let s1 = rng.seed +% (0 - 7046029254386353131) in
+    let v = bit_and(ppl_mix64(s1), 4611686018427387903) in
+    {val: v, rng: {seed: s1}}
+
+## Draw a uniform f64 strictly in (0, 1) (safe for f64_log and Box-Muller).
+fn ppl_uniform01(rng) =
+    let r = ppl_next_u64(rng) in
+    let u53 = bit_and(r.val, 9007199254740991) in
+    let x = (f64(u53) + f64("0.5")) / f64("9007199254740992.0") in
+    {val: x, rng: r.rng}
+
+## --- Special math functions (Lanczos log-gamma) ------------------------------
+
+fn ppl_lanczos_sum(z, k, acc) =
+    let c =
+        if k == 1 then f64("676.5203681218851")
+        else if k == 2 then f64("-1259.1392167224028")
+        else if k == 3 then f64("771.32342877765313")
+        else if k == 4 then f64("-176.61502916214059")
+        else if k == 5 then f64("12.507343278686905")
+        else if k == 6 then f64("-0.13857109526572012")
+        else if k == 7 then f64("0.0000099843695780195716")
+        else f64("0.00000015056327351493116") in
+    let acc2 = acc + c / (z + f64(k)) in
+    if k >= 8 then acc2 else ppl_lanczos_sum(z, k + 1, acc2)
+
+## Lanczos approximation of ln(Gamma(x)) for x > 0 (g=7, 9 terms).
+fn ppl_lgamma(x) =
+    let xf = f64(x) in
+    if xf <= 0.0 then ctfail("ppl: lgamma requires x > 0\n")
+    else if xf < f64("0.5") then
+        let s = f64_sin(ppl_pi() * xf) in
+        f64_log(ppl_pi() / f64_abs(s)) - ppl_lgamma(1.0 - xf)
+    else
+        let z = xf - 1.0 in
+        let a = ppl_lanczos_sum(z, 1, f64("0.99999999999980993")) in
+        let t = z + f64("7.5") in
+        f64("0.9189385332046727") + (z + f64("0.5")) * f64_log(t) - t + f64_log(a)
+
+fn ppl_log_beta(a, b) = ppl_lgamma(a) + ppl_lgamma(b) - ppl_lgamma(a + b)
+
+fn ppl_lfact(k) = ppl_lgamma(f64(k + 1))
+
+fn ppl_pow(base, exp) =
+    let b = f64(base) in
+    if b <= 0.0 then 0.0 else f64_exp(f64(exp) * f64_log(b))
+
+## --- Distributions (fail-closed validation) ----------------------------------
+
+fn ppl_bernoulli(p) =
+    let pf = f64(p) in
+    if f64_is_nan(pf) or pf < 0.0 or pf > 1.0 then
+        ctfail("ppl: bernoulli requires 0 <= p <= 1\n")
+    else {kind: "bernoulli", a: pf, b: 0.0, probs: Nil}
+
+fn ppl_beta(alpha, beta) =
+    let a = f64(alpha) in
+    let b = f64(beta) in
+    if f64_is_nan(a) or f64_is_nan(b) or a <= 0.0 or b <= 0.0 then
+        ctfail("ppl: beta requires alpha > 0 and beta > 0\n")
+    else {kind: "beta", a: a, b: b, probs: Nil}
+
+fn ppl_normal(mu, sigma) =
+    let m = f64(mu) in
+    let s = f64(sigma) in
+    if f64_is_nan(m) or f64_is_nan(s) or s <= 0.0 then
+        ctfail("ppl: normal requires sigma > 0\n")
+    else {kind: "normal", a: m, b: s, probs: Nil}
+
+fn ppl_uniform(lo, hi) =
+    let a = f64(lo) in
+    let b = f64(hi) in
+    if f64_is_nan(a) or f64_is_nan(b) or a >= b then
+        ctfail("ppl: uniform requires lo < hi\n")
+    else {kind: "uniform", a: a, b: b, probs: Nil}
+
+fn ppl_gamma(shape, rate) =
+    let a = f64(shape) in
+    let r = f64(rate) in
+    if f64_is_nan(a) or f64_is_nan(r) or a <= 0.0 or r <= 0.0 then
+        ctfail("ppl: gamma requires shape > 0 and rate > 0\n")
+    else {kind: "gamma", a: a, b: r, probs: Nil}
+
+fn ppl_poisson(rate) =
+    let r = f64(rate) in
+    if f64_is_nan(r) or r <= 0.0 then
+        ctfail("ppl: poisson requires rate > 0\n")
+    else {kind: "poisson", a: r, b: 0.0, probs: Nil}
+
+fn ppl_sum_weights(ws, acc) = match ws
+    Nil        => acc
+    Cons(w, r) =>
+        let wf = f64(w) in
+        if f64_is_nan(wf) or wf < 0.0 then ctfail("ppl: categorical weights must be >= 0\n")
+        else ppl_sum_weights(r, acc + wf)
+
+fn ppl_norm_weights(ws, total) = match ws
+    Nil        => Nil
+    Cons(w, r) => Cons(f64(w) / total, ppl_norm_weights(r, total))
+
+fn ppl_categorical(weights) =
+    if ppl_len(weights) == 0 then ctfail("ppl: categorical requires non-empty weights\n")
+    else
+        let total = ppl_sum_weights(weights, 0.0) in
+        if total <= 0.0 then ctfail("ppl: categorical weights must sum to > 0\n")
+        else {kind: "categorical", a: 0.0, b: 0.0, probs: ppl_norm_weights(weights, total)}
+
+## Negative infinity sentinel for zero-probability support points.
+fn ppl_neg_inf() = f64("-1e300")
+
+## Exact log-pdf / log-pmf of `x` under `dist`.
+fn ppl_log_prob(dist, x) =
+    let k = dist.kind in
+    if k == "bernoulli" then
+        let xi = f64_int(f64(x)) in
+        let p = dist.a in
+        if xi == 1 then (if p <= 0.0 then ppl_neg_inf() else f64_log(p))
+        else if xi == 0 then (if p >= 1.0 then ppl_neg_inf() else f64_log(1.0 - p))
+        else ppl_neg_inf()
+    else if k == "beta" then
+        let xf = f64(x) in
+        if xf <= 0.0 or xf >= 1.0 then ppl_neg_inf()
+        else (dist.a - 1.0) * f64_log(xf) + (dist.b - 1.0) * f64_log(1.0 - xf) - ppl_log_beta(dist.a, dist.b)
+    else if k == "normal" then
+        let xf = f64(x) in
+        let z = (xf - dist.a) / dist.b in
+        f64("-0.5") * (ppl_log_2pi() + z * z) - f64_log(dist.b)
+    else if k == "uniform" then
+        let xf = f64(x) in
+        if xf < dist.a or xf > dist.b then ppl_neg_inf()
+        else 0.0 - f64_log(dist.b - dist.a)
+    else if k == "gamma" then
+        let xf = f64(x) in
+        if xf <= 0.0 then ppl_neg_inf()
+        else dist.a * f64_log(dist.b) - ppl_lgamma(dist.a) + (dist.a - 1.0) * f64_log(xf) - dist.b * xf
+    else if k == "poisson" then
+        let xf = f64(x) in
+        let xi = f64_int(xf) in
+        if xi < 0 or xf != f64(xi) then ppl_neg_inf()
+        else f64(xi) * f64_log(dist.a) - dist.a - ppl_lfact(xi)
+    else if k == "categorical" then
+        let xi = f64_int(f64(x)) in
+        if xi < 0 or xi >= ppl_len(dist.probs) then ppl_neg_inf()
+        else
+            let p = ppl_nth(dist.probs, xi, 0.0) in
+            if p <= 0.0 then ppl_neg_inf() else f64_log(p)
+    else ctfail("ppl: unknown distribution '" + k + "'\n")
+
+## --- Samplers ----------------------------------------------------------------
+
+fn ppl_sample_std_normal(rng) =
+    let r1 = ppl_uniform01(rng) in
+    let r2 = ppl_uniform01(r1.rng) in
+    let mag = f64_sqrt(f64("-2.0") * f64_log(r1.val)) in
+    let z = mag * f64_cos(f64("2.0") * ppl_pi() * r2.val) in
+    {val: z, rng: r2.rng}
+
+## Marsaglia & Tsang (2000) sampler for Gamma(shape, rate=1).
+fn ppl_sample_gamma_ge1(d, c, rng) =
+    let nr = ppl_sample_std_normal(rng) in
+    let x = nr.val in
+    let v = 1.0 + c * x in
+    if v <= 0.0 then ppl_sample_gamma_ge1(d, c, nr.rng)
+    else
+        let v3 = v * v * v in
+        let ur = ppl_uniform01(nr.rng) in
+        let u = ur.val in
+        let x2 = x * x in
+        if u < 1.0 - f64("0.0331") * x2 * x2 then
+            {val: d * v3, rng: ur.rng}
+        else if f64_log(u) < f64("0.5") * x2 + d * (1.0 - v3 + f64_log(v3)) then
+            {val: d * v3, rng: ur.rng}
+        else
+            ppl_sample_gamma_ge1(d, c, ur.rng)
+
+fn ppl_sample_gamma_unit(shape, rng) =
+    if shape < 1.0 then
+        let r = ppl_sample_gamma_unit(shape + 1.0, rng) in
+        let ur = ppl_uniform01(r.rng) in
+        {val: r.val * ppl_pow(ur.val, 1.0 / shape), rng: ur.rng}
+    else
+        let d = shape - f64("0.3333333333333333") in
+        let c = 1.0 / f64_sqrt(f64("9.0") * d) in
+        ppl_sample_gamma_ge1(d, c, rng)
+
+fn ppl_sample_poisson_knuth(l_exp, k, p, rng) =
+    let r = ppl_uniform01(rng) in
+    let p2 = p * r.val in
+    if p2 <= l_exp then {val: f64(k), rng: r.rng}
+    else ppl_sample_poisson_knuth(l_exp, k + 1, p2, r.rng)
+
+fn ppl_sample_poisson(rate, rng) =
+    if rate < 30.0 then
+        ppl_sample_poisson_knuth(f64_exp(0.0 - rate), 0, 1.0, rng)
+    else
+        let g = ppl_sample_gamma_unit(rate, rng) in
+        let nr = ppl_sample_std_normal(g.rng) in
+        let raw = rate + f64_sqrt(rate) * nr.val + f64("0.5") in
+        {val: f64(if raw < 0.0 then 0 else f64_int(raw)), rng: nr.rng}
+
+fn ppl_sample_cat_lp(probs, u, idx, acc) = match probs
+    Nil        => f64(idx - 1)
+    Cons(p, r) =>
+        let acc2 = acc + p in
+        if u <= acc2 or ppl_len(r) == 0 then f64(idx)
+        else ppl_sample_cat_lp(r, u, idx + 1, acc2)
+
+## Draw one sample from `dist` using RNG state `rng`. Returns `{val, rng}`.
+fn ppl_sample_dist(dist, rng) =
+    let k = dist.kind in
+    if k == "bernoulli" then
+        let r = ppl_uniform01(rng) in
+        {val: if r.val < dist.a then 1.0 else 0.0, rng: r.rng}
+    else if k == "uniform" then
+        let r = ppl_uniform01(rng) in
+        {val: dist.a + (dist.b - dist.a) * r.val, rng: r.rng}
+    else if k == "normal" then
+        let r = ppl_sample_std_normal(rng) in
+        {val: dist.a + dist.b * r.val, rng: r.rng}
+    else if k == "gamma" then
+        let r = ppl_sample_gamma_unit(dist.a, rng) in
+        {val: r.val / dist.b, rng: r.rng}
+    else if k == "beta" then
+        let r1 = ppl_sample_gamma_unit(dist.a, rng) in
+        let r2 = ppl_sample_gamma_unit(dist.b, r1.rng) in
+        let s = r1.val + r2.val in
+        let v = if s <= 0.0 then f64("0.5") else r1.val / s in
+        {val: v, rng: r2.rng}
+    else if k == "poisson" then
+        ppl_sample_poisson(dist.a, rng)
+    else if k == "categorical" then
+        let r = ppl_uniform01(rng) in
+        {val: ppl_sample_cat_lp(dist.probs, r.val, 0, 0.0), rng: r.rng}
+    else ctfail("ppl: unknown distribution '" + k + "'\n")
+
+## --- Program context (`ppl_sample` / `ppl_observe` / `ppl_factor`) -----------
+
+fn ppl_trace_find(trace, site) = match trace
+    Nil        => None
+    Cons(e, r) => if e.site == site then e else ppl_trace_find(r, site)
+
+fn ppl_trace_set(trace, site, val, dist) = match trace
+    Nil        => Cons({site: site, val: val, dist: dist}, Nil)
+    Cons(e, r) =>
+        if e.site == site then Cons({site: site, val: val, dist: dist}, r)
+        else Cons(e, ppl_trace_set(r, site, val, dist))
+
+## Create a fresh execution context for a probabilistic model.
+fn ppl_ctx_new(seed) = {rng: ppl_rng(seed), log_w: 0.0, log_prior: 0.0, trace: Nil, replay: Nil}
+
+## Create a replay context for Metropolis-Hastings proposals.
+fn ppl_ctx_with_trace(seed, replay) = {rng: ppl_rng(seed), log_w: 0.0, log_prior: 0.0, trace: Nil, replay: replay}
+
+## Sample a latent variable named `site` from `dist`.
+## Under replay (MH), uses the replayed value and adds its exact prior log-density.
+fn ppl_sample(ctx, site, dist) =
+    let prev = ppl_trace_find(ctx.replay, site) in
+    let res =
+        if prev == None then ppl_sample_dist(dist, ctx.rng)
+        else {val: prev.val, rng: ctx.rng} in
+    let lp = ppl_log_prob(dist, res.val) in
+    let tr2 = Cons({site: site, val: res.val, dist: dist}, ctx.trace) in
+    {val: res.val, ctx: {ctx with rng: res.rng, log_prior: ctx.log_prior + lp, trace: tr2}}
+
+## Condition the model on observed value `obs` from likelihood `dist`.
+fn ppl_observe(ctx, dist, obs) =
+    let lp = ppl_log_prob(dist, obs) in
+    {ctx with log_w: ctx.log_w + lp}
+
+## Add an arbitrary log-likelihood factor.
+fn ppl_factor(ctx, log_lik) =
+    {ctx with log_w: ctx.log_w + f64(log_lik)}
+
+## Observe a list of i.i.d. values under `dist`.
+fn ppl_observe_all(ctx, dist, obs_list) = match obs_list
+    Nil        => ctx
+    Cons(x, r) => ppl_observe_all(ppl_observe(ctx, dist, x), dist, r)
+
+## Execute `model(ctx)` once; expects `model` to return `{val, ctx}`.
+fn ppl_model_run(model, seed) =
+    let r = model(ppl_ctx_new(seed)) in
+    {val: r.val, log_w: r.ctx.log_w, log_prior: r.ctx.log_prior, log_joint: r.ctx.log_w + r.ctx.log_prior, trace: ppl_rev(r.ctx.trace), rng: r.ctx.rng}
+
+## --- Log-sum-exp & weighted summary stats ------------------------------------
+
+fn ppl_max_f64(xs, best) = match xs
+    Nil        => best
+    Cons(x, r) => ppl_max_f64(r, if x > best then x else best)
+
+fn ppl_lse_sum(xs, m, acc) = match xs
+    Nil        => acc
+    Cons(x, r) => ppl_lse_sum(r, m, acc + f64_exp(x - m))
+
+fn ppl_log_sum_exp(xs) =
+    if ppl_len(xs) == 0 then ppl_neg_inf()
+    else
+        let m = ppl_max_f64(xs, ppl_neg_inf()) in
+        if m <= f64("-1e299") then ppl_neg_inf()
+        else m + f64_log(ppl_lse_sum(xs, m, 0.0))
+
+fn ppl_norm_log_weights(lws, lse) = match lws
+    Nil        => Nil
+    Cons(lw, r) => Cons(f64_exp(lw - lse), ppl_norm_log_weights(r, lse))
+
+fn ppl_weighted_mean_lp(vals, ws, acc) = match vals
+    Nil        => acc
+    Cons(v, vr) => match ws
+        Nil         => acc
+        Cons(w, wr) => ppl_weighted_mean_lp(vr, wr, acc + f64(v) * w)
+
+fn ppl_weighted_var_lp(vals, ws, mu, acc) = match vals
+    Nil        => acc
+    Cons(v, vr) => match ws
+        Nil         => acc
+        Cons(w, wr) =>
+            let d = f64(v) - mu in
+            ppl_weighted_var_lp(vr, wr, mu, acc + w * d * d)
+
+fn ppl_sum_sq(ws, acc) = match ws
+    Nil        => acc
+    Cons(w, r) => ppl_sum_sq(r, acc + w * w)
+
+## --- Inference 1: Importance Sampling (IS) -----------------------------------
+
+fn ppl_is_loop(model, i, n, rng, vals, lws) =
+    if i >= n then {vals: ppl_rev(vals), lws: ppl_rev(lws)}
+    else
+        let ctx0 = {rng: rng, log_w: 0.0, log_prior: 0.0, trace: Nil, replay: Nil} in
+        let r = model(ctx0) in
+        ppl_is_loop(model, i + 1, n, r.ctx.rng, Cons(f64(r.val), vals), Cons(r.ctx.log_w, lws))
+
+## Importance Sampling with prior proposal and log-sum-exp stabilization.
+## Returns `{mean, var, ess, log_z, weights, values}`.
+fn ppl_infer_is(model, n_samples, seed) =
+    if n_samples <= 0 then ctfail("ppl: ppl_infer_is requires n_samples > 0\n")
+    else
+        let raw = ppl_is_loop(model, 0, n_samples, ppl_rng(seed), Nil, Nil) in
+        let lse = ppl_log_sum_exp(raw.lws) in
+        let ws = ppl_norm_log_weights(raw.lws, lse) in
+        let mu = ppl_weighted_mean_lp(raw.vals, ws, 0.0) in
+        let vr = ppl_weighted_var_lp(raw.vals, ws, mu, 0.0) in
+        let sq = ppl_sum_sq(ws, 0.0) in
+        let ess = if sq <= 0.0 then 0.0 else 1.0 / sq in
+        {mean: mu, var: vr, ess: ess, log_z: lse - f64_log(f64(n_samples)), weights: ws, values: raw.vals}
+
+## --- Inference 2: Random-Walk Metropolis-Hastings (MH) -----------------------
+
+fn ppl_propose_trace(trace, sd, rng, acc) = match trace
+    Nil        => {trace: ppl_rev(acc), rng: rng}
+    Cons(e, r) =>
+        let nr = ppl_sample_std_normal(rng) in
+        let nv = e.val + sd * nr.val in
+        ppl_propose_trace(r, sd, nr.rng, Cons({site: e.site, val: nv, dist: e.dist}, acc))
+
+fn ppl_mh_eval(model, trace, seed) =
+    let r = model(ppl_ctx_with_trace(seed, trace)) in
+    {val: f64(r.val), log_joint: r.ctx.log_w + r.ctx.log_prior, trace: ppl_rev(r.ctx.trace)}
+
+fn ppl_trace_in_support(trace) = match trace
+    Nil        => true
+    Cons(e, r) =>
+        ppl_log_prob(e.dist, e.val) > f64("-1e299") and ppl_trace_in_support(r)
+
+fn ppl_mh_loop(st, step, total, cur, rng, vals) =
+    if step >= total then {vals: ppl_rev(vals), accepted: st.accepted, total: st.proposals}
+    else
+        let prop = ppl_propose_trace(cur.trace, st.sd, rng, Nil) in
+        let ur = ppl_uniform01(prop.rng) in
+        let in_sup = ppl_trace_in_support(prop.trace) in
+        let pe = if in_sup then ppl_mh_eval(st.model, prop.trace, step + st.seed + 1) else cur in
+        let diff = pe.log_joint - cur.log_joint in
+        let accept = in_sup and pe.log_joint > f64("-1e299") and (diff >= 0.0 or f64_log(ur.val) < diff) in
+        let nxt = if accept then pe else cur in
+        let acc2 = if accept then st.accepted + 1 else st.accepted in
+        let keep = step >= st.burn_in and (step - st.burn_in) % st.thin == 0 in
+        let vals2 = if keep then Cons(nxt.val, vals) else vals in
+        ppl_mh_loop({st with accepted: acc2, proposals: st.proposals + 1}, step + 1, total, nxt, ur.rng, vals2)
+
+## Random-walk Metropolis-Hastings over all continuous latent trace sites.
+## `spec`: `{n_samples, burn_in, thin, proposal_sd, seed}`.
+## Returns `{mean, var, accept_rate, values}`.
+fn ppl_infer_mh(model, spec) =
+    let n_samp = spec.n_samples in
+    let burn = spec.burn_in in
+    let thin = if spec.thin <= 0 then 1 else spec.thin in
+    let sd = f64(spec.proposal_sd) in
+    if n_samp <= 0 or sd <= 0.0 then ctfail("ppl: invalid MH spec\n")
+    else
+        let init = ppl_model_run(model, spec.seed) in
+        let cur0 = {val: f64(init.val), log_joint: init.log_joint, trace: init.trace} in
+        let total = burn + n_samp * thin in
+        let st = {model: model, sd: sd, burn_in: burn, thin: thin, seed: spec.seed, accepted: 0, proposals: 0} in
+        let res = ppl_mh_loop(st, 0, total, cur0, init.rng, Nil) in
+        let m = ppl_len(res.vals) in
+        let w = if m <= 0 then 0.0 else 1.0 / f64(m) in
+        let ws = ppl_repeat_f64(m, w, Nil) in
+        let mu = ppl_weighted_mean_lp(res.vals, ws, 0.0) in
+        let vr = ppl_weighted_var_lp(res.vals, ws, mu, 0.0) in
+        let ar = if res.total <= 0 then 0.0 else f64(res.accepted) / f64(res.total) in
+        {mean: mu, var: vr, accept_rate: ar, values: res.vals}
+
+fn ppl_repeat_f64(n, v, acc) =
+    if n <= 0 then acc else ppl_repeat_f64(n - 1, v, Cons(v, acc))
+
+## --- Inference 3: 1D Grid quadrature -----------------------------------------
+
+fn ppl_grid_lp(log_post_fn, lo, dx, i, n, xs, lws) =
+    if i >= n then {xs: ppl_rev(xs), lws: ppl_rev(lws)}
+    else
+        let x = lo + (f64(i) + f64("0.5")) * dx in
+        ppl_grid_lp(log_post_fn, lo, dx, i + 1, n, Cons(x, xs), Cons(f64(log_post_fn(x)), lws))
+
+fn ppl_argmax_lp(xs, ws, best_x, best_w) = match xs
+    Nil        => best_x
+    Cons(x, xr) => match ws
+        Nil         => best_x
+        Cons(w, wr) =>
+            if w > best_w then ppl_argmax_lp(xr, wr, x, w)
+            else ppl_argmax_lp(xr, wr, best_x, best_w)
+
+## Deterministic midpoint-rule 1D grid posterior inference.
+## Returns `{mean, var, map_x, xs, weights}`.
+fn ppl_infer_grid(log_post_fn, lo, hi, n_grid) =
+    let a = f64(lo) in
+    let b = f64(hi) in
+    if a >= b or n_grid <= 1 then ctfail("ppl: invalid grid bounds or count\n")
+    else
+        let dx = (b - a) / f64(n_grid) in
+        let raw = ppl_grid_lp(log_post_fn, a, dx, 0, n_grid, Nil, Nil) in
+        let lse = ppl_log_sum_exp(raw.lws) in
+        let ws = ppl_norm_log_weights(raw.lws, lse) in
+        let mu = ppl_weighted_mean_lp(raw.xs, ws, 0.0) in
+        let vr = ppl_weighted_var_lp(raw.xs, ws, mu, 0.0) in
+        let mx = ppl_argmax_lp(raw.xs, ws, a, ppl_neg_inf()) in
+        {mean: mu, var: vr, map_x: mx, xs: raw.xs, weights: ws}
+
+## --- Unit tests (`lume test --own compiler/stage1/ppl.src`) ------------------
+
+fn ppl_catch_err(f) =
+    if __lume_try_begin() == 0 then
+        let _r = f() in
+        let _e = __lume_try_end() in
+        ""
+    else
+        __lume_try_msg()
+
+fn ppl_bb_model(ctx) =
+    let s = ppl_sample(ctx, "theta", ppl_beta(2.0, 3.0)) in
+    let c1 = ppl_observe_all(s.ctx, ppl_bernoulli(s.val), [1, 1, 1, 1, 1, 1, 1, 0, 0, 0]) in
+    {val: s.val, ctx: c1}
+
+fn ppl_nn_model(ctx) =
+    let s = ppl_sample(ctx, "mu", ppl_normal(0.0, 2.0)) in
+    let c1 = ppl_observe_all(s.ctx, ppl_normal(s.val, 1.0), [3.0, 4.0, 5.0]) in
+    {val: s.val, ctx: c1}
+
+fn ppl_gp_model(ctx) =
+    let s = ppl_sample(ctx, "rate", ppl_gamma(2.0, 1.0)) in
+    let c1 = ppl_observe_all(s.ctx, ppl_poisson(s.val), [3, 5, 4, 2]) in
+    {val: s.val, ctx: c1}
+
+## Beta(2,3) + 7 heads, 3 tails -> Beta(9,6): mean=9/15=0.6, var=54/3600=0.015
+fn test_ppl_beta_binomial_exact_posterior() =
+    let exact_m = f64("9.0") / f64("15.0") in
+    let exact_v = f64("54.0") / f64("3600.0") in
+    let ris = ppl_infer_is(ppl_bb_model, 1200, 101) in
+    let rmh = ppl_infer_mh(ppl_bb_model, {n_samples: 1000, burn_in: 300, thin: 2, proposal_sd: 0.25, seed: 202}) in
+    let rg = ppl_infer_grid(fn(t) => ppl_log_prob(ppl_beta(2.0, 3.0), t) + 7.0 * f64_log(t) + 3.0 * f64_log(1.0 - t), 0.0, 1.0, 200) in
+    f64_abs(rg.mean - exact_m) < f64("0.001") and
+    f64_abs(rg.var - exact_v) < f64("0.001") and
+    f64_abs(ris.mean - exact_m) < f64("0.04") and
+    f64_abs(ris.var - exact_v) < f64("0.01") and
+    f64_abs(rmh.mean - exact_m) < f64("0.04") and
+    f64_abs(rmh.var - exact_v) < f64("0.01") and
+    rmh.accept_rate > f64("0.2") and rmh.accept_rate < f64("0.9")
+
+## Normal(0, 2) + [3, 4, 5] (sigma=1) -> mean = 12/3.25, var = 1/3.25
+fn test_ppl_normal_normal_exact_posterior() =
+    let exact_m = f64("12.0") / f64("3.25") in
+    let exact_v = f64("1.0") / f64("3.25") in
+    let ris = ppl_infer_is(ppl_nn_model, 1500, 303) in
+    let rmh = ppl_infer_mh(ppl_nn_model, {n_samples: 1000, burn_in: 300, thin: 2, proposal_sd: 1.0, seed: 404}) in
+    let rg = ppl_infer_grid(fn(m) =>
+        ppl_log_prob(ppl_normal(0.0, 2.0), m) +
+        ppl_log_prob(ppl_normal(m, 1.0), 3.0) +
+        ppl_log_prob(ppl_normal(m, 1.0), 4.0) +
+        ppl_log_prob(ppl_normal(m, 1.0), 5.0),
+        f64("-2.0"), f64("9.0"), 220) in
+    f64_abs(rg.mean - exact_m) < f64("0.001") and
+    f64_abs(rg.var - exact_v) < f64("0.001") and
+    f64_abs(ris.mean - exact_m) < f64("0.12") and
+    f64_abs(ris.var - exact_v) < f64("0.12") and
+    f64_abs(rmh.mean - exact_m) < f64("0.15") and
+    f64_abs(rmh.var - exact_v) < f64("0.15")
+
+## Gamma(2, 1) + [3, 5, 4, 2] -> Gamma(16, 5): mean=3.2, var=0.64
+fn test_ppl_gamma_poisson_exact_posterior() =
+    let exact_m = f64("3.2") in
+    let exact_v = f64("0.64") in
+    let ris = ppl_infer_is(ppl_gp_model, 1500, 505) in
+    let rmh = ppl_infer_mh(ppl_gp_model, {n_samples: 1000, burn_in: 300, thin: 2, proposal_sd: 1.2, seed: 606}) in
+    let rg = ppl_infer_grid(fn(lam) =>
+        ppl_log_prob(ppl_gamma(2.0, 1.0), lam) +
+        ppl_log_prob(ppl_poisson(lam), 3) +
+        ppl_log_prob(ppl_poisson(lam), 5) +
+        ppl_log_prob(ppl_poisson(lam), 4) +
+        ppl_log_prob(ppl_poisson(lam), 2),
+        0.0, f64("12.0"), 240) in
+    f64_abs(rg.mean - exact_m) < f64("0.002") and
+    f64_abs(rg.var - exact_v) < f64("0.005") and
+    f64_abs(ris.mean - exact_m) < f64("0.15") and
+    f64_abs(rmh.mean - exact_m) < f64("0.20") and
+    f64_abs(rmh.var - exact_v) < f64("0.20")
+
+fn test_ppl_invalid_params_fail_closed() =
+    let e1 = ppl_catch_err(fn() => ppl_bernoulli(f64("1.5"))) in
+    let e2 = ppl_catch_err(fn() => ppl_beta(0.0, 1.0)) in
+    let e3 = ppl_catch_err(fn() => ppl_normal(0.0, 0.0 - 1.0)) in
+    let e4 = ppl_catch_err(fn() => ppl_uniform(5.0, 2.0)) in
+    let e5 = ppl_catch_err(fn() => ppl_gamma(1.0, 0.0)) in
+    let e6 = ppl_catch_err(fn() => ppl_poisson(0.0)) in
+    let e7 = ppl_catch_err(fn() => ppl_categorical(Nil)) in
+    let e8 = ppl_catch_err(fn() => ppl_categorical([0.0, 0.0])) in
+    let lg_ok = f64_abs(ppl_lgamma(5.0) - f64_log(24.0)) < f64("1e-9") in
+    let cat = ppl_categorical([1.0, 3.0]) in
+    let cat_ok = f64_abs(f64_exp(ppl_log_prob(cat, 1)) - f64("0.75")) < f64("1e-9") in
+    e1 != "" and e2 != "" and e3 != "" and e4 != "" and
+    e5 != "" and e6 != "" and e7 != "" and e8 != "" and
+    lg_ok and cat_ok

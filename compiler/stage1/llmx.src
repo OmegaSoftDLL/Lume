@@ -1,0 +1,440 @@
+## llmx.src -- Typed LLM invocation with strict JSON schema decoding, contract
+## validation, retry/repair loop, token/cost budget enforcement, tool-plan
+## dispatch, and local test handlers (ledger item 246). Zero network/downloads.
+##
+## Import with `use llmx`. All public symbols use the `lx_` prefix and avoid
+## every existing `lx_*` symbol in `lmorph.src`.
+use std/json
+use std/decimal
+
+## --- Small list/string helpers -----------------------------------------------
+
+fn lx_jlen(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + lx_jlen(t)
+
+fn lx_jrev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => lx_jrev_go(t, Cons(h, acc))
+
+fn lx_jrev(xs) = lx_jrev_go(xs, Nil)
+
+fn lx_jnth(xs, i, dflt) = match xs
+    Nil        => dflt
+    Cons(h, t) => if i <= 0 then h else lx_jnth(t, i - 1, dflt)
+
+fn lx_jstr_in(xs, s) = match xs
+    Nil        => false
+    Cons(h, t) => if h == s then true else lx_jstr_in(t, s)
+
+fn lx_jjoin_sep(xs, sep, acc) = match xs
+    Nil        => acc
+    Cons(h, t) =>
+        let s = if acc == "" then h else acc + sep + h in
+        lx_jjoin_sep(t, sep, s)
+
+fn lx_is_ws(c) = c == 32 or c == 9 or c == 10 or c == 13
+
+fn lx_trim_l(s, i, n) =
+    if i >= n or not lx_is_ws(ord_at(s, i)) then i else lx_trim_l(s, i + 1, n)
+
+fn lx_trim_r(s, i) =
+    if i <= 0 or not lx_is_ws(ord_at(s, i - 1)) then i else lx_trim_r(s, i - 1)
+
+fn lx_trim(s) =
+    let n = count(s) in
+    let l = lx_trim_l(s, 0, n) in
+    let r = lx_trim_r(s, n) in
+    if l >= r then "" else slice(s, l, r)
+
+fn lx_starts_with(s, pfx) =
+    let np = count(pfx) in
+    count(s) >= np and slice(s, 0, np) == pfx
+
+fn lx_find_nl(s, i, n) =
+    if i >= n then n else if ord_at(s, i) == 10 then i else lx_find_nl(s, i + 1, n)
+
+fn lx_find_fence_end(s, i, n) =
+    if i + 3 > n then n
+    else if slice(s, i, i + 3) == "```" then i
+    else lx_find_fence_end(s, i + 1, n)
+
+## Strip an optional ```json ... ``` or ``` ... ``` markdown code fence.
+fn lx_strip_fence(raw) =
+    let s = lx_trim(raw) in
+    if not lx_starts_with(s, "```") then s
+    else
+        let n = count(s) in
+        let nl = lx_find_nl(s, 3, n) in
+        if nl >= n then s
+        else
+            let rest_start = nl + 1 in
+            let end = lx_find_fence_end(s, rest_start, n) in
+            if end >= n then s
+            else lx_trim(slice(s, rest_start, end))
+
+## --- Typed Schema Builders ---------------------------------------------------
+
+fn lx_ty_str() = {kind: "str", elem: None, fields: Nil, values: Nil, required: true}
+fn lx_ty_int() = {kind: "int", elem: None, fields: Nil, values: Nil, required: true}
+fn lx_ty_f64() = {kind: "f64", elem: None, fields: Nil, values: Nil, required: true}
+fn lx_ty_dec() = {kind: "decimal", elem: None, fields: Nil, values: Nil, required: true}
+fn lx_ty_bool() = {kind: "bool", elem: None, fields: Nil, values: Nil, required: true}
+fn lx_ty_opt(inner) = {kind: "opt", elem: inner, fields: Nil, values: Nil, required: false}
+fn lx_ty_list(inner) = {kind: "list", elem: inner, fields: Nil, values: Nil, required: true}
+fn lx_ty_enum(values) = {kind: "enum", elem: None, fields: Nil, values: values, required: true}
+fn lx_fld(name, ty) = {name: name, ty: ty}
+fn lx_ty_obj(fields) = {kind: "obj", elem: None, fields: fields, values: Nil, required: true}
+
+fn lx_schema_fields_json(fields, acc) = match fields
+    Nil        => acc
+    Cons(f, r) =>
+        let entry = json_quote(f.name) + ":" + lx_schema_json(f.ty) in
+        let s = if acc == "" then entry else acc + "," + entry in
+        lx_schema_fields_json(r, s)
+
+fn lx_schema_req_json(fields, acc) = match fields
+    Nil        => acc
+    Cons(f, r) =>
+        if not f.ty.required then lx_schema_req_json(r, acc)
+        else
+            let s = if acc == "" then json_quote(f.name) else acc + "," + json_quote(f.name) in
+            lx_schema_req_json(r, s)
+
+fn lx_schema_enum_json(vals, acc) = match vals
+    Nil        => acc
+    Cons(v, r) =>
+        let s = if acc == "" then json_quote(v) else acc + "," + json_quote(v) in
+        lx_schema_enum_json(r, s)
+
+## Serialize a typed schema as JSON Schema text for prompting / validation docs.
+fn lx_schema_json(ty) =
+    let k = ty.kind in
+    if k == "str" then "{\"type\":\"string\"}"
+    else if k == "int" then "{\"type\":\"integer\"}"
+    else if k == "f64" then "{\"type\":\"number\"}"
+    else if k == "decimal" then "{\"type\":\"string\",\"format\":\"decimal\"}"
+    else if k == "bool" then "{\"type\":\"boolean\"}"
+    else if k == "opt" then "{\"anyOf\":[" + lx_schema_json(ty.elem) + ",{\"type\":\"null\"}]}"
+    else if k == "list" then "{\"type\":\"array\",\"items\":" + lx_schema_json(ty.elem) + "}"
+    else if k == "enum" then "{\"type\":\"string\",\"enum\":[" + lx_schema_enum_json(ty.values, "") + "]}"
+    else if k == "obj" then
+        "{\"type\":\"object\",\"properties\":{" + lx_schema_fields_json(ty.fields, "") +
+        "},\"required\":[" + lx_schema_req_json(ty.fields, "") + "],\"additionalProperties\":false}"
+    else "{\"type\":\"any\"}"
+
+## --- Strict JSON-to-Typed Decoder & Validator --------------------------------
+
+fn lx_any(x: any) -> any = x
+
+fn lx_dec_ok(v) = {ok: true, val: lx_any(v), errors: Nil}
+fn lx_dec_err(path, msg) = {ok: false, val: lx_any(None), errors: Cons(path + ": " + msg, Nil)}
+
+fn lx_is_digits_int(s, i, n) =
+    if i >= n then true
+    else
+        let c = ord_at(s, i) in
+        c >= 48 and c <= 57 and lx_is_digits_int(s, i + 1, n)
+
+fn lx_strict_int_str(s) =
+    let n = count(s) in
+    if n == 0 then {ok: false, val: 0}
+    else
+        let st = if ord_at(s, 0) == 45 then 1 else 0 in
+        if st >= n or (n - st) > 18 or not lx_is_digits_int(s, st, n) then {ok: false, val: 0}
+        else
+            let mag = toint(slice(s, st, n)) in
+            {ok: true, val: if st == 1 then 0 - mag else mag}
+
+fn lx_field_names(fields, acc) = match fields
+    Nil        => acc
+    Cons(f, r) => lx_field_names(r, Cons(f.name, acc))
+
+fn lx_check_extra_keys(keys, allowed, path, errs) = match keys
+    Nil        => errs
+    Cons(k, r) =>
+        let e2 = if lx_jstr_in(allowed, k) then errs else Cons(path + "." + k + ": unexpected field", errs) in
+        lx_check_extra_keys(r, allowed, path, e2)
+
+fn lx_decode_list_items(jval, elem_ty, path, i, n, acc, errs) =
+    if i >= n then {vals: lx_jrev(acc), errs: errs}
+    else
+        let sub = lx_decode_node(json_at(jval, i), elem_ty, path + "[" + str(i) + "]") in
+        if sub.ok then
+            lx_decode_list_items(jval, elem_ty, path, i + 1, n, Cons(sub.val, acc), errs)
+        else
+            lx_decode_list_items(jval, elem_ty, path, i + 1, n, acc, lx_append_errs(errs, sub.errors))
+
+fn lx_append_errs(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, lx_append_errs(t, b))
+
+fn lx_decode_obj_fields(jval, fields, path, acc, errs) = match fields
+    Nil        => {fields: lx_jrev(acc), errs: errs}
+    Cons(f, r) =>
+        let fp = path + "." + f.name in
+        if not json_has(jval, f.name) then
+            if not f.ty.required then
+                lx_decode_obj_fields(jval, r, path, Cons({key: f.name, val: lx_any(None)}, acc), errs)
+            else
+                lx_decode_obj_fields(jval, r, path, acc, Cons(fp + ": missing required field", errs))
+        else
+            let sub = lx_decode_node(json_get(jval, f.name), f.ty, fp) in
+            if sub.ok then
+                lx_decode_obj_fields(jval, r, path, Cons({key: f.name, val: sub.val}, acc), errs)
+            else
+                lx_decode_obj_fields(jval, r, path, acc, lx_append_errs(errs, sub.errors))
+
+fn lx_decode_node(jval, ty, path) =
+    let jk = json_kind(jval) in
+    let tk = ty.kind in
+    if tk == "opt" then
+        if jk == "null" or jk == "none" then lx_dec_ok(None)
+        else lx_decode_node(jval, ty.elem, path)
+    else if tk == "str" then
+        if jk == "str" then lx_dec_ok(json_str(jval))
+        else lx_dec_err(path, "expected string, got " + jk)
+    else if tk == "bool" then
+        if jk == "bool" then lx_dec_ok(json_bool(jval))
+        else lx_dec_err(path, "expected boolean, got " + jk)
+    else if tk == "int" then
+        if jk != "num" then lx_dec_err(path, "expected integer, got " + jk)
+        else
+            let pi = lx_strict_int_str(jval.s) in
+            if pi.ok then lx_dec_ok(pi.val)
+            else lx_dec_err(path, "expected exact integer, got '" + jval.s + "'")
+    else if tk == "f64" then
+        if jk == "num" then lx_dec_ok(json_f64(jval))
+        else lx_dec_err(path, "expected number, got " + jk)
+    else if tk == "decimal" then
+        let txt = if jk == "str" then json_str(jval) else if jk == "num" then jval.s else "" in
+        if (jk != "str" and jk != "num") or decimal_valid(txt, 0, 0, 0) == 0 then
+            lx_dec_err(path, "expected exact decimal, got " + jk)
+        else
+            lx_dec_ok(decimal_parse(txt))
+    else if tk == "enum" then
+        if jk != "str" then lx_dec_err(path, "expected enum string, got " + jk)
+        else
+            let sv = json_str(jval) in
+            if lx_jstr_in(ty.values, sv) then lx_dec_ok(sv)
+            else lx_dec_err(path, "value '" + sv + "' not in enum [" + lx_jjoin_sep(ty.values, ", ", "") + "]")
+    else if tk == "list" then
+        if jk != "arr" then lx_dec_err(path, "expected array, got " + jk)
+        else
+            let res = lx_decode_list_items(jval, ty.elem, path, 0, json_len(jval), Nil, Nil) in
+            if lx_jlen(res.errs) == 0 then lx_dec_ok(res.vals)
+            else {ok: false, val: lx_any(None), errors: res.errs}
+    else if tk == "obj" then
+        if jk != "obj" then lx_dec_err(path, "expected object, got " + jk)
+        else
+            let res = lx_decode_obj_fields(jval, ty.fields, path, Nil, Nil) in
+            let allowed = lx_field_names(ty.fields, Nil) in
+            let errs2 = lx_check_extra_keys(json_keys(jval), allowed, path, res.errs) in
+            if lx_jlen(errs2) == 0 then lx_dec_ok(res.fields)
+            else {ok: false, val: lx_any(None), errors: errs2}
+    else lx_dec_err(path, "unsupported schema type '" + tk + "'")
+
+## Look up a decoded object field by key (`None` if absent).
+fn lx_obj_get(obj_fields, key) = match obj_fields
+    Nil        => lx_any(None)
+    Cons(f, r) => if f.key == key then lx_any(f.val) else lx_obj_get(r, key)
+
+## Strictly parse (stripping optional markdown fence) and validate against `schema`.
+## Returns `{ok, val, errors}`.
+fn lx_decode_typed(raw_text, schema) =
+    let clean = lx_strip_fence(raw_text) in
+    let jp = json_parse(clean) in
+    if not jp.ok then lx_dec_err("$", "invalid JSON: " + jp.err)
+    else lx_decode_node(jp.value, schema, "$")
+
+## --- Local Test Handlers & Budget Tracking (zero network) --------------------
+
+## Budget configuration: `max_tokens` (0 = unlimited), `max_cost_cents` (0 = unlimited).
+fn lx_budget_new(max_tokens, max_cost_cents) = {max_tokens: max_tokens, max_cost_cents: max_cost_cents}
+
+## Local scripted handler returning responses in order.
+## Each entry is `{text, tokens, cost_cents}`.
+fn lx_h_scripted(responses) = {kind: "scripted", responses: responses, idx: 0, call_fn: None}
+
+## Local callback handler: `f(prompt, attempt, last_error) -> {text, tokens, cost_cents}`.
+fn lx_h_fn(f) = {kind: "fn", responses: Nil, idx: 0, call_fn: f}
+
+fn lx_handler_step(handler, prompt, attempt, last_err) =
+    if handler.kind == "scripted" then
+        let n = lx_jlen(handler.responses) in
+        if handler.idx >= n then
+            {ok: false, text: "", tokens: 0, cost_cents: 0, err: "scripted handler exhausted", handler: handler}
+        else
+            let resp = lx_jnth(handler.responses, handler.idx, None) in
+            {ok: true, text: resp.text, tokens: resp.tokens, cost_cents: resp.cost_cents, err: "", handler: {handler with idx: handler.idx + 1}}
+    else if handler.kind == "fn" then
+        let resp = (handler.call_fn)(prompt, attempt, last_err) in
+        {ok: true, text: resp.text, tokens: resp.tokens, cost_cents: resp.cost_cents, err: "", handler: handler}
+    else
+        {ok: false, text: "", tokens: 0, cost_cents: 0, err: "unknown handler kind", handler: handler}
+
+## --- Retry / Repair Invocation Loop ------------------------------------------
+
+## Request specification record.
+fn lx_req(prompt, schema, contract_fn) = {prompt: prompt, schema: schema, contract_fn: contract_fn}
+
+## Invocation configuration: `max_retries` (>= 0), `budget` (`lx_budget_new`).
+fn lx_cfg(max_retries, budget) = {max_retries: max_retries, budget: budget}
+
+fn lx_build_prompt(base_prompt, schema, attempt, last_err) =
+    if attempt == 0 then
+        base_prompt + "\nRespond with JSON matching schema: " + lx_schema_json(schema)
+    else
+        base_prompt + "\nPrevious response failed validation:\n" + last_err +
+        "\nRepair and return valid JSON matching schema: " + lx_schema_json(schema)
+
+fn lx_invoke_lp(req, cfg, st) =
+    let max_att = cfg.max_retries + 1 in
+    if st.attempt >= max_att then
+        {ok: false, val: lx_any(None), attempts: st.attempt, tokens_used: st.tokens, cost_cents: st.cost, errors: st.all_errs, raw: st.last_raw, err: "max retries exceeded: " + st.last_err}
+    else
+        let prompt = lx_build_prompt(req.prompt, req.schema, st.attempt, st.last_err) in
+        let call = lx_handler_step(st.handler, prompt, st.attempt, st.last_err) in
+        if not call.ok then
+            {ok: false, val: lx_any(None), attempts: st.attempt + 1, tokens_used: st.tokens, cost_cents: st.cost, errors: Cons(call.err, st.all_errs), raw: "", err: call.err}
+        else
+            let tok2 = st.tokens + call.tokens in
+            let cost2 = st.cost + call.cost_cents in
+            let over_tok = cfg.budget.max_tokens > 0 and tok2 > cfg.budget.max_tokens in
+            let over_cost = cfg.budget.max_cost_cents > 0 and cost2 > cfg.budget.max_cost_cents in
+            if over_tok or over_cost then
+                let bmsg = if over_tok then "token budget exceeded (" + str(tok2) + " > " + str(cfg.budget.max_tokens) + ")" else "cost budget exceeded (" + str(cost2) + " > " + str(cfg.budget.max_cost_cents) + ")" in
+                {ok: false, val: lx_any(None), attempts: st.attempt + 1, tokens_used: tok2, cost_cents: cost2, errors: Cons(bmsg, st.all_errs), raw: call.text, err: bmsg}
+            else
+                let dec = lx_decode_typed(call.text, req.schema) in
+                if not dec.ok then
+                    let emsg = lx_jjoin_sep(dec.errors, "; ", "") in
+                    lx_invoke_lp(req, cfg, {handler: call.handler, attempt: st.attempt + 1, tokens: tok2, cost: cost2, last_raw: call.text, last_err: emsg, all_errs: Cons(emsg, st.all_errs)})
+                else
+                    let cerr = if req.contract_fn == None then "" else (req.contract_fn)(dec.val) in
+                    if cerr == "" then
+                        {ok: true, val: dec.val, attempts: st.attempt + 1, tokens_used: tok2, cost_cents: cost2, errors: st.all_errs, raw: call.text, err: ""}
+                    else
+                        lx_invoke_lp(req, cfg, {handler: call.handler, attempt: st.attempt + 1, tokens: tok2, cost: cost2, last_raw: call.text, last_err: "contract: " + cerr, all_errs: Cons("contract: " + cerr, st.all_errs)})
+
+## Execute a typed LLM call with schema validation, contract checking, repair
+## retries, and hard token/cost budget limits.
+fn lx_invoke(handler, req, cfg) =
+    if cfg.max_retries < 0 then ctfail("llmx: max_retries must be >= 0\n")
+    else
+        lx_invoke_lp(req, cfg, {handler: handler, attempt: 0, tokens: 0, cost: 0, last_raw: "", last_err: "", all_errs: Nil})
+
+## --- Tool-Call / Finish Plan Decoding ----------------------------------------
+
+fn lx_tool_def(name, args_schema) = {name: name, args_schema: args_schema}
+
+fn lx_find_tool(tools, name) = match tools
+    Nil        => None
+    Cons(t, r) => if t.name == name then t else lx_find_tool(r, name)
+
+fn lx_plan_schema() = lx_ty_obj([
+    lx_fld("kind", lx_ty_enum(["tool_call", "finish"])),
+    lx_fld("tool", lx_ty_opt(lx_ty_str())),
+    lx_fld("args", lx_ty_opt(lx_ty_str())),
+    lx_fld("answer", lx_ty_opt(lx_ty_str()))
+])
+
+## Decode and validate an agent plan JSON against the registered `tools`.
+## Returns `{ok, kind, tool, args, answer, err}`.
+fn lx_decode_plan(raw_text, tools) =
+    let d = lx_decode_typed(raw_text, lx_plan_schema()) in
+    if not d.ok then
+        {ok: false, kind: "", tool: "", args: lx_any(None), answer: "", err: lx_jjoin_sep(d.errors, "; ", "")}
+    else
+        let kind = lx_obj_get(d.val, "kind") in
+        if kind == "finish" then
+            let ans = lx_obj_get(d.val, "answer") in
+            if ans == None then {ok: false, kind: "finish", tool: "", args: lx_any(None), answer: "", err: "finish requires answer"}
+            else {ok: true, kind: "finish", tool: "", args: lx_any(None), answer: ans, err: ""}
+        else
+            let tname = lx_obj_get(d.val, "tool") in
+            let args_raw = lx_obj_get(d.val, "args") in
+            if tname == None or args_raw == None then
+                {ok: false, kind: "tool_call", tool: "", args: lx_any(None), answer: "", err: "tool_call requires tool and args"}
+            else
+                let tdef = lx_find_tool(tools, tname) in
+                if tdef == None then
+                    {ok: false, kind: "tool_call", tool: tname, args: lx_any(None), answer: "", err: "unknown tool '" + tname + "'"}
+                else
+                    let da = lx_decode_typed(args_raw, tdef.args_schema) in
+                    if not da.ok then
+                        {ok: false, kind: "tool_call", tool: tname, args: lx_any(None), answer: "", err: "bad tool args: " + lx_jjoin_sep(da.errors, "; ", "")}
+                    else
+                        {ok: true, kind: "tool_call", tool: tname, args: da.val, answer: "", err: ""}
+
+## --- Unit tests (`lume test --own compiler/stage1/llmx.src`) -----------------
+
+fn lx_invoice_schema() = lx_ty_obj([
+    lx_fld("vendor", lx_ty_str()),
+    lx_fld("amount", lx_ty_dec()),
+    lx_fld("currency", lx_ty_enum(["BRL", "USD", "EUR"])),
+    lx_fld("paid", lx_ty_bool()),
+    lx_fld("note", lx_ty_opt(lx_ty_str())),
+    lx_fld("tags", lx_ty_list(lx_ty_str()))
+])
+
+fn lx_invoice_contract(val) =
+    let amt = lx_obj_get(val, "amount") in
+    if decimal_compare(amt, decimal_make(0, 0)) <= 0 then "amount must be positive"
+    else ""
+
+fn test_lx_invoice_extraction_and_fence() =
+    let fenced = "```json\n{\"vendor\":\"ODSI\",\"amount\":\"1250.75\",\"currency\":\"BRL\",\"paid\":true,\"note\":null,\"tags\":[\"ai\",\"lume\"]}\n```" in
+    let h = lx_h_scripted([{text: fenced, tokens: 40, cost_cents: 2}]) in
+    let req = lx_req("Extract invoice", lx_invoice_schema(), lx_invoice_contract) in
+    let r = lx_invoke(h, req, lx_cfg(2, lx_budget_new(200, 10))) in
+    r.ok and r.attempts == 1 and r.tokens_used == 40 and r.cost_cents == 2 and
+    lx_obj_get(r.val, "vendor") == "ODSI" and
+    decimal_format(lx_obj_get(r.val, "amount")) == "1250.75" and
+    lx_obj_get(r.val, "currency") == "BRL" and
+    lx_obj_get(r.val, "paid") == true and
+    lx_obj_get(r.val, "note") == None and
+    lx_jlen(lx_obj_get(r.val, "tags")) == 2
+
+fn test_lx_repair_loop_four_attempts() =
+    let h = lx_h_scripted([
+        {text: "not valid json", tokens: 10, cost_cents: 1},
+        {text: "{\"vendor\":\"X\",\"amount\":\"10.00\",\"currency\":\"JPY\",\"paid\":false,\"tags\":[]}", tokens: 15, cost_cents: 1},
+        {text: "{\"vendor\":\"X\",\"amount\":\"-5.00\",\"currency\":\"USD\",\"paid\":false,\"tags\":[]}", tokens: 15, cost_cents: 1},
+        {text: "{\"vendor\":\"X\",\"amount\":\"42.50\",\"currency\":\"USD\",\"paid\":true,\"tags\":[\"ok\"]}", tokens: 20, cost_cents: 2}
+    ]) in
+    let req = lx_req("Extract invoice", lx_invoice_schema(), lx_invoice_contract) in
+    let r = lx_invoke(h, req, lx_cfg(4, lx_budget_new(500, 50))) in
+    r.ok and r.attempts == 4 and r.tokens_used == 60 and r.cost_cents == 5 and
+    lx_jlen(r.errors) == 3 and
+    decimal_format(lx_obj_get(r.val, "amount")) == "42.50"
+
+fn test_lx_exhausted_retries_and_budget_cap() =
+    let h1 = lx_h_fn(fn(prompt, att, err) => {text: "{bad", tokens: 10, cost_cents: 1}) in
+    let req = lx_req("Extract", lx_invoice_schema(), lx_invoice_contract) in
+    let r1 = lx_invoke(h1, req, lx_cfg(2, lx_budget_new(500, 50))) in
+    let h2 = lx_h_scripted([
+        {text: "{bad", tokens: 60, cost_cents: 1},
+        {text: "{\"vendor\":\"X\",\"amount\":\"10.00\",\"currency\":\"USD\",\"paid\":true,\"tags\":[]}", tokens: 60, cost_cents: 1}
+    ]) in
+    let r2 = lx_invoke(h2, req, lx_cfg(3, lx_budget_new(100, 50))) in
+    let h3 = lx_h_scripted([
+        {text: "{\"vendor\":\"X\",\"amount\":\"10.00\",\"currency\":\"USD\",\"paid\":true,\"tags\":[]}", tokens: 10, cost_cents: 12}
+    ]) in
+    let r3 = lx_invoke(h3, req, lx_cfg(1, lx_budget_new(100, 10))) in
+    let extra = lx_decode_typed("{\"vendor\":\"X\",\"amount\":\"10.00\",\"currency\":\"USD\",\"paid\":true,\"tags\":[],\"rogue\":1}", lx_invoice_schema()) in
+    not r1.ok and r1.attempts == 3 and
+    not r2.ok and r2.attempts == 2 and r2.tokens_used == 120 and
+    not r3.ok and r3.cost_cents == 12 and
+    not extra.ok
+
+fn test_lx_tool_call_and_finish_plan() =
+    let tools = [lx_tool_def("lookup_tax", lx_ty_obj([lx_fld("country", lx_ty_str()), lx_fld("year", lx_ty_int())]))] in
+    let tc = lx_decode_plan("{\"kind\":\"tool_call\",\"tool\":\"lookup_tax\",\"args\":\"{\\\"country\\\":\\\"BR\\\",\\\"year\\\":2026}\"}", tools) in
+    let fin = lx_decode_plan("{\"kind\":\"finish\",\"answer\":\"done\"}", tools) in
+    let bad_tool = lx_decode_plan("{\"kind\":\"tool_call\",\"tool\":\"rm_rf\",\"args\":\"{}\"}", tools) in
+    let bad_arg = lx_decode_plan("{\"kind\":\"tool_call\",\"tool\":\"lookup_tax\",\"args\":\"{\\\"country\\\":\\\"BR\\\",\\\"year\\\":20.5}\"}", tools) in
+    tc.ok and tc.kind == "tool_call" and tc.tool == "lookup_tax" and
+    lx_obj_get(tc.args, "country") == "BR" and lx_obj_get(tc.args, "year") == 2026 and
+    fin.ok and fin.kind == "finish" and fin.answer == "done" and
+    not bad_tool.ok and not bad_arg.ok

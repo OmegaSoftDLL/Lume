@@ -508,7 +508,7 @@ Pre-exported manuals in the repository:
 │   ├── lsafety_envelope.src / lrv32_lowered.src # 2oo2D lockstep voter, clean-room RV32IM Channel B compiler & --split bundles
 │   ├── lcrypto_tls.src / lx509.src           # 118 [C0011] constant-time crypto kernels, TLS 1.3, Ed25519 X.509v3 & SP 800-90B
 │   ├── lqualify.src / levidence.src          # Signed tool qualification harness (TOR, TQP, RTM, dossier) & renewable evidence
-│   ├── lume_driver.src / lcli.src            # Native 130-row table-driven CLI driver (241 names), `OmniProof-v4` & package/evolve control plane
+│   ├── lume_driver.src / lcli.src            # Native 131-row table-driven CLI driver (242 names), `OmniProof-v4` & package/evolve control plane
 │   ├── lmod.src / lfmt.src / ltest.src / ldoc.src # Native module bundler, canonical formatter, test runner & doc extractor
 │   ├── linteractive.src / lmanual.src        # Native LSP, DAP, REPL/Jupyter kernel & built-in 10-chapter EN/PT-BR manual
 │   ├── lchameleon.src                        # 9-ecosystem [I0003] polyglot FFI, Singularity Omega, SPC & LumePuter weight VM
@@ -554,7 +554,7 @@ Every compiler fixpoint check, formal proof battery, binary translation validato
 ./lume bootstrap                                          # Verify triple self-build fixpoint (lumec1 == lumec2 == lumec3, 0 diff)
 ./lume zero-c                                             # Verify full self-compilation with cc/clang/as/ld blocked
 ./lume self verify                                        # Verify SHA-256 integrity of all 134 installed manifest files
-./lume cli-parity                                         # Verify 0 drift across 130 CLI rows (241 names), --help, manuals, README & SKILL.md
+./lume cli-parity                                         # Verify 0 drift across 131 CLI rows (242 names), --help, manuals, README & SKILL.md
 
 # 2. Embedded OmniProof-v4, Cross-Module Synergy & Acceptance Gates
 ./lume self-prove                                         # 16 batteries: 1,682 formal proofs (0 runtime/refuted), 372 tests, 122 domains

@@ -1,0 +1,427 @@
+## qsql.src -- Strictly parameterized SQL builder for PostgreSQL ($1..$N) and
+## SQLite (?1..?N) (ledger item 238). Values are NEVER interpolated into SQL
+## text; identifiers are strictly validated and double-quoted.
+##
+## Import with `use qsql`. All public symbols use the `qs_` prefix.
+use std/decimal
+
+## --- Small list/string helpers -----------------------------------------------
+
+fn qs_len(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + qs_len(t)
+
+fn qs_rev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => qs_rev_go(t, Cons(h, acc))
+
+fn qs_rev(xs) = qs_rev_go(xs, Nil)
+
+fn qs_app(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, qs_app(t, b))
+
+fn qs_nth(xs, i, dflt) = match xs
+    Nil        => dflt
+    Cons(h, t) => if i <= 0 then h else qs_nth(t, i - 1, dflt)
+
+fn qs_any(x: any) -> any = x
+
+fn qs_join_sep(xs, sep, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => qs_join_sep(t, sep, if acc == "" then h else acc + sep + h)
+
+## --- Dialect & identifier validation -----------------------------------------
+
+fn qs_check_dialect(dialect) =
+    if dialect == "postgres" or dialect == "sqlite" then dialect
+    else ctfail("qsql: unsupported dialect '" + dialect + "' (expected \"postgres\" or \"sqlite\")\n")
+
+fn qs_placeholder(dialect, idx) =
+    if dialect == "postgres" then "$" + str(idx)
+    else "?" + str(idx)
+
+fn qs_is_id_start(c) =
+    (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+
+fn qs_is_id_char(c) =
+    qs_is_id_start(c) or (c >= 48 and c <= 57)
+
+fn qs_check_seg_lp(s, i, n) =
+    if i >= n then true
+    else qs_is_id_char(ord_at(s, i)) and qs_check_seg_lp(s, i + 1, n)
+
+fn qs_quote_seg(seg) =
+    let n = count(seg) in
+    if n == 0 or not qs_is_id_start(ord_at(seg, 0)) or not qs_check_seg_lp(seg, 1, n) then
+        ctfail("qsql: invalid SQL identifier '" + seg + "'\n")
+    else
+        "\"" + seg + "\""
+
+fn qs_find_dot(s, i, n) =
+    if i >= n then n
+    else if ord_at(s, i) == 46 then i
+    else qs_find_dot(s, i + 1, n)
+
+fn qs_quote_ident_lp(s, st, n, acc) =
+    let d = qs_find_dot(s, st, n) in
+    let seg = slice(s, st, d) in
+    let qseg = qs_quote_seg(seg) in
+    let acc2 = if acc == "" then qseg else acc + "." + qseg in
+    if d >= n then acc2
+    else if d + 1 >= n then ctfail("qsql: trailing dot in SQL identifier '" + s + "'\n")
+    else qs_quote_ident_lp(s, d + 1, n, acc2)
+
+## Validate and quote an identifier (supports dotted names like `"orders.total"`).
+fn qs_ident(name) =
+    if count(name) == 0 then ctfail("qsql: empty SQL identifier\n")
+    else qs_quote_ident_lp(name, 0, count(name), "")
+
+## --- Typed parameters (never interpolated into SQL) --------------------------
+
+fn qs_p_null() = {kind: "null", val: qs_any(None)}
+fn qs_p_int(v) = {kind: "int", val: qs_any(v)}
+fn qs_p_f64(v) = {kind: "f64", val: qs_any(f64(v))}
+fn qs_p_dec(v) = {kind: "decimal", val: qs_any(v)}
+fn qs_p_str(v) = {kind: "str", val: qs_any(v)}
+fn qs_p_bool(v) = {kind: "bool", val: qs_any(v)}
+fn qs_p_date(v) = {kind: "date", val: qs_any(v)}
+
+## --- Expressions -------------------------------------------------------------
+
+fn qs_col(name) = {kind: "col", name: name, op: "", a: None, b: None, c: None, params: Nil, alias: ""}
+fn qs_lit(param) = {kind: "lit", name: "", op: "", a: None, b: None, c: None, params: [param], alias: ""}
+fn qs_star() = {kind: "star", name: "", op: "", a: None, b: None, c: None, params: Nil, alias: ""}
+
+fn qs_bin(op, a, b) = {kind: "bin", name: "", op: op, a: a, b: b, c: None, params: Nil, alias: ""}
+fn qs_eq(a, b) = qs_bin("=", a, b)
+fn qs_ne(a, b) = qs_bin("<>", a, b)
+fn qs_lt(a, b) = qs_bin("<", a, b)
+fn qs_le(a, b) = qs_bin("<=", a, b)
+fn qs_gt(a, b) = qs_bin(">", a, b)
+fn qs_ge(a, b) = qs_bin(">=", a, b)
+fn qs_like(a, pat_param) = qs_bin("LIKE", a, qs_lit(pat_param))
+fn qs_and(a, b) = qs_bin("AND", a, b)
+fn qs_or(a, b) = qs_bin("OR", a, b)
+fn qs_not(a) = {kind: "not", name: "", op: "NOT", a: a, b: None, c: None, params: Nil, alias: ""}
+fn qs_is_null(a) = {kind: "null_chk", name: "", op: "IS NULL", a: a, b: None, c: None, params: Nil, alias: ""}
+fn qs_is_not_null(a) = {kind: "null_chk", name: "", op: "IS NOT NULL", a: a, b: None, c: None, params: Nil, alias: ""}
+fn qs_in(expr, params) = {kind: "in", name: "", op: "IN", a: expr, b: None, c: None, params: params, alias: ""}
+fn qs_between(expr, lo_param, hi_param) = {kind: "between", name: "", op: "BETWEEN", a: expr, b: qs_lit(lo_param), c: qs_lit(hi_param), params: Nil, alias: ""}
+
+fn qs_agg(fn_name, arg) = {kind: "agg", name: fn_name, op: "", a: arg, b: None, c: None, params: Nil, alias: ""}
+fn qs_count_all() = qs_agg("COUNT", qs_star())
+fn qs_count(col_name) = qs_agg("COUNT", qs_col(col_name))
+fn qs_sum(col_name) = qs_agg("SUM", qs_col(col_name))
+fn qs_avg(col_name) = qs_agg("AVG", qs_col(col_name))
+fn qs_min(col_name) = qs_agg("MIN", qs_col(col_name))
+fn qs_max(col_name) = qs_agg("MAX", qs_col(col_name))
+fn qs_as(expr, alias) = {expr with alias: alias}
+
+## --- Expression compiler (`st = {dialect, params, next_idx}`) ----------------
+
+fn qs_bind(st, param) =
+    let ph = qs_placeholder(st.dialect, st.next_idx) in
+    {sql: ph, st: {st with params: Cons(param, st.params), next_idx: st.next_idx + 1}}
+
+fn qs_emit_in_list(st, params, acc) = match params
+    Nil        => {sql: acc, st: st}
+    Cons(p, r) =>
+        let b = qs_bind(st, p) in
+        let acc2 = if acc == "" then b.sql else acc + ", " + b.sql in
+        qs_emit_in_list(b.st, r, acc2)
+
+## the operators and the aggregates that exist: a name that comes from outside is refused, never written into the text
+fn qs_check_op(op) =
+    if op == "=" or op == "<>" or op == "<" or op == "<=" or op == ">" or op == ">=" or op == "LIKE" or op == "AND" or op == "OR" or op == "+" or op == "-" or op == "*" or op == "/" then op
+    else ctfail("qsql: unsupported operator '" + op + "'\n")
+
+fn qs_check_agg(nm) =
+    if nm == "COUNT" or nm == "SUM" or nm == "AVG" or nm == "MIN" or nm == "MAX" then nm
+    else ctfail("qsql: unsupported aggregate '" + nm + "'\n")
+
+## an operand that is itself a condition or a calculation goes in parentheses (AND and OR have their own)
+fn qs_opnd(e, sql) =
+    if e.kind == "bin" and e.op != "AND" and e.op != "OR" or e.kind == "not" or e.kind == "null_chk" or e.kind == "in" or e.kind == "between" then "(" + sql + ")"
+    else sql
+
+fn qs_emit_expr_core(st, e) =
+    let k = e.kind in
+    if k == "col" then {sql: qs_ident(e.name), st: st}
+    else if k == "star" then {sql: "*", st: st}
+    else if k == "lit" then qs_bind(st, qs_nth(e.params, 0, qs_p_null()))
+    else if k == "not" then
+        let sub = qs_emit_expr_core(st, e.a) in
+        {sql: "NOT (" + sub.sql + ")", st: sub.st}
+    else if k == "null_chk" then
+        let sub = qs_emit_expr_core(st, e.a) in
+        {sql: qs_opnd(e.a, sub.sql) + " " + (if e.op == "IS NULL" or e.op == "IS NOT NULL" then e.op else qs_check_op(e.op)), st: sub.st}
+    else if k == "bin" then
+        let l = qs_emit_expr_core(st, e.a) in
+        let r = qs_emit_expr_core(l.st, e.b) in
+        if e.op == "AND" or e.op == "OR" then
+            {sql: "(" + l.sql + " " + e.op + " " + r.sql + ")", st: r.st}
+        else
+            {sql: qs_opnd(e.a, l.sql) + " " + qs_check_op(e.op) + " " + qs_opnd(e.b, r.sql), st: r.st}
+    else if k == "in" then
+        if qs_len(e.params) == 0 then {sql: "1 = 0", st: st}
+        else
+            let lhs = qs_emit_expr_core(st, e.a) in
+            let rhs = qs_emit_in_list(lhs.st, e.params, "") in
+            {sql: qs_opnd(e.a, lhs.sql) + " IN (" + rhs.sql + ")", st: rhs.st}
+    else if k == "between" then
+        let x = qs_emit_expr_core(st, e.a) in
+        let lo = qs_emit_expr_core(x.st, e.b) in
+        let hi = qs_emit_expr_core(lo.st, e.c) in
+        {sql: qs_opnd(e.a, x.sql) + " BETWEEN " + lo.sql + " AND " + hi.sql, st: hi.st}
+    else if k == "agg" then
+        let sub = qs_emit_expr_core(st, e.a) in
+        {sql: qs_check_agg(e.name) + "(" + sub.sql + ")", st: sub.st}
+    else ctfail("qsql: unsupported expression kind '" + k + "'\n")
+
+fn qs_emit_select_item(st, e) =
+    let r = qs_emit_expr_core(st, e) in
+    if e.alias == "" then r
+    else {sql: r.sql + " AS " + qs_ident(e.alias), st: r.st}
+
+fn qs_emit_select_list(st, xs, acc) = match xs
+    Nil        => {sql: acc, st: st}
+    Cons(e, r) =>
+        let item = qs_emit_select_item(st, e) in
+        let acc2 = if acc == "" then item.sql else acc + ", " + item.sql in
+        qs_emit_select_list(item.st, r, acc2)
+
+fn qs_emit_conj(st, exprs, acc) = match exprs
+    Nil        => {sql: acc, st: st}
+    Cons(e, r) =>
+        let s = qs_emit_expr_core(st, e) in
+        let acc2 = if acc == "" then s.sql else acc + " AND " + s.sql in
+        qs_emit_conj(s.st, r, acc2)
+
+fn qs_emit_idents(cols, acc) = match cols
+    Nil        => acc
+    Cons(c, r) =>
+        let qi = qs_ident(c) in
+        qs_emit_idents(r, if acc == "" then qi else acc + ", " + qi)
+
+fn qs_emit_orders(orders, acc) = match orders
+    Nil        => acc
+    Cons(o, r) =>
+        let part = qs_ident(o.col) + " " + o.dir in
+        qs_emit_orders(r, if acc == "" then part else acc + ", " + part)
+
+fn qs_check_join_kind(jk) =
+    if jk == "INNER" or jk == "LEFT" or jk == "RIGHT" or jk == "FULL" then jk
+    else ctfail("qsql: unsupported join kind '" + jk + "'\n")
+
+fn qs_emit_joins(st, joins, acc) = match joins
+    Nil        => {sql: acc, st: st}
+    Cons(j, r) =>
+        let on = qs_emit_expr_core(st, j.on) in
+        let part = " " + qs_check_join_kind(j.kind) + " JOIN " + qs_ident(j.table) + " ON " + on.sql in
+        qs_emit_joins(on.st, r, acc + part)
+
+## --- SELECT Builder ----------------------------------------------------------
+
+## Start a SELECT query against `table`.
+fn qs_from(table) = {
+    table: table,
+    distinct: false,
+    selects: Nil,
+    joins: Nil,
+    wheres: Nil,
+    groups: Nil,
+    havings: Nil,
+    orders: Nil,
+    limit: 0 - 1,
+    offset: 0 - 1
+}
+
+fn qs_distinct(q) = {q with distinct: true}
+fn qs_select(q, exprs) = {q with selects: exprs}
+fn qs_join(q, kind, table, on_expr) = {q with joins: qs_app(q.joins, [{kind: kind, table: table, on: on_expr}])}
+fn qs_where(q, expr) = {q with wheres: qs_app(q.wheres, [expr])}
+fn qs_group_by(q, cols) = {q with groups: qs_app(q.groups, cols)}
+fn qs_having(q, expr) = {q with havings: qs_app(q.havings, [expr])}
+fn qs_order_by(q, col, dir) =
+    if dir != "ASC" and dir != "DESC" then ctfail("qsql: ORDER BY direction must be ASC or DESC\n")
+    else {q with orders: qs_app(q.orders, [{col: col, dir: dir}])}
+fn qs_limit(q, n) =
+    if n < 0 then ctfail("qsql: LIMIT must be >= 0\n")
+    else {q with limit: n}
+fn qs_offset(q, n) =
+    if n < 0 then ctfail("qsql: OFFSET must be >= 0\n")
+    else {q with offset: n}
+
+## Compile a SELECT query for `dialect` (`"postgres"` or `"sqlite"`).
+## Returns `{sql, params}` with 1-based placeholders and ordered param list.
+fn qs_compile(dialect, q) =
+    let d = qs_check_dialect(dialect) in
+    let st0 = {dialect: d, params: Nil, next_idx: 1} in
+    let sel_r =
+        if qs_len(q.selects) == 0 then {sql: "*", st: st0}
+        else qs_emit_select_list(st0, q.selects, "") in
+    let dist_s = if q.distinct then "DISTINCT " else "" in
+    let s1 = "SELECT " + dist_s + sel_r.sql + " FROM " + qs_ident(q.table) in
+    let jn_r = qs_emit_joins(sel_r.st, q.joins, "") in
+    let s2 = s1 + jn_r.sql in
+    let wh_r =
+        if qs_len(q.wheres) == 0 then {sql: "", st: jn_r.st}
+        else qs_emit_conj(jn_r.st, q.wheres, "") in
+    let s3 = if wh_r.sql == "" then s2 else s2 + " WHERE " + wh_r.sql in
+    let s4 = if qs_len(q.groups) == 0 then s3 else s3 + " GROUP BY " + qs_emit_idents(q.groups, "") in
+    let hv_r =
+        if qs_len(q.havings) == 0 then {sql: "", st: wh_r.st}
+        else qs_emit_conj(wh_r.st, q.havings, "") in
+    let s5 = if hv_r.sql == "" then s4 else s4 + " HAVING " + hv_r.sql in
+    let s6 = if qs_len(q.orders) == 0 then s5 else s5 + " ORDER BY " + qs_emit_orders(q.orders, "") in
+    let lim_r =
+        if q.limit < 0 then {sql: "", st: hv_r.st}
+        else
+            let b = qs_bind(hv_r.st, qs_p_int(q.limit)) in
+            {sql: " LIMIT " + b.sql, st: b.st} in
+    let off_r =
+        if q.offset < 0 then {sql: "", st: lim_r.st}
+        else
+            let b = qs_bind(lim_r.st, qs_p_int(q.offset)) in
+            {sql: " OFFSET " + b.sql, st: b.st} in
+    {sql: s6 + lim_r.sql + off_r.sql, params: qs_rev(off_r.st.params)}
+
+## --- DML Builders (INSERT / UPDATE / DELETE, strictly parameterized) ---------
+
+fn qs_kv(col, param) = {col: col, param: param}
+
+fn qs_emit_ins_cols(pairs, cols, phs, st) = match pairs
+    Nil        => {cols: cols, phs: phs, st: st}
+    Cons(p, r) =>
+        let qc = qs_ident(p.col) in
+        let b = qs_bind(st, p.param) in
+        let c2 = if cols == "" then qc else cols + ", " + qc in
+        let p2 = if phs == "" then b.sql else phs + ", " + b.sql in
+        qs_emit_ins_cols(r, c2, p2, b.st)
+
+## Compile a parameterized INSERT statement. `pairs`: non-empty list of `qs_kv`.
+fn qs_insert(dialect, table, pairs) =
+    let d = qs_check_dialect(dialect) in
+    if qs_len(pairs) == 0 then ctfail("qsql: INSERT requires at least one column\n")
+    else
+        let r = qs_emit_ins_cols(pairs, "", "", {dialect: d, params: Nil, next_idx: 1}) in
+        {sql: "INSERT INTO " + qs_ident(table) + " (" + r.cols + ") VALUES (" + r.phs + ")", params: qs_rev(r.st.params)}
+
+fn qs_emit_sets(pairs, acc, st) = match pairs
+    Nil        => {sql: acc, st: st}
+    Cons(p, r) =>
+        let qc = qs_ident(p.col) in
+        let b = qs_bind(st, p.param) in
+        let part = qc + " = " + b.sql in
+        qs_emit_sets(r, if acc == "" then part else acc + ", " + part, b.st)
+
+## Compile a parameterized UPDATE statement (requires explicit `where_expr`).
+fn qs_update(dialect, table, set_pairs, where_expr) =
+    let d = qs_check_dialect(dialect) in
+    if qs_len(set_pairs) == 0 then ctfail("qsql: UPDATE requires at least one SET assignment\n")
+    else if where_expr == None then ctfail("qsql: UPDATE requires an explicit WHERE clause\n")
+    else
+        let st0 = {dialect: d, params: Nil, next_idx: 1} in
+        let sr = qs_emit_sets(set_pairs, "", st0) in
+        let wr = qs_emit_expr_core(sr.st, where_expr) in
+        {sql: "UPDATE " + qs_ident(table) + " SET " + sr.sql + " WHERE " + wr.sql, params: qs_rev(wr.st.params)}
+
+## Compile a parameterized DELETE statement (requires explicit `where_expr`).
+fn qs_delete(dialect, table, where_expr) =
+    let d = qs_check_dialect(dialect) in
+    if where_expr == None then ctfail("qsql: DELETE requires an explicit WHERE clause\n")
+    else
+        let wr = qs_emit_expr_core({dialect: d, params: Nil, next_idx: 1}, where_expr) in
+        {sql: "DELETE FROM " + qs_ident(table) + " WHERE " + wr.sql, params: qs_rev(wr.st.params)}
+
+## --- Unit tests (`lume test --own compiler/stage1/qsql.src`) -----------------
+
+fn qs_str_has(hay, needle, i) =
+    let nh = count(hay) in
+    let nn = count(needle) in
+    if nn == 0 then true
+    else if i + nn > nh then false
+    else if slice(hay, i, i + nn) == needle then true
+    else qs_str_has(hay, needle, i + 1)
+
+fn qs_catch(f) =
+    if __lume_try_begin() == 0 then
+        let _r = f() in
+        let _e = __lume_try_end() in
+        ""
+    else
+        __lume_try_msg()
+
+fn test_qs_select_pg_and_sqlite_parity() =
+    let q = qs_from("orders") in
+    let q = qs_distinct(q) in
+    let q = qs_select(q, [qs_col("orders.customer_id"), qs_as(qs_sum("orders.total"), "spent"), qs_as(qs_count_all(), "n")]) in
+    let q = qs_join(q, "LEFT", "customers", qs_eq(qs_col("orders.customer_id"), qs_col("customers.id"))) in
+    let q = qs_where(q, qs_and(qs_in(qs_col("orders.status"), [qs_p_str("paid"), qs_p_str("shipped")]), qs_is_not_null(qs_col("customers.email")))) in
+    let q = qs_where(q, qs_between(qs_col("orders.created_at"), qs_p_date("2026-01-01"), qs_p_date("2026-12-31"))) in
+    let q = qs_group_by(q, ["orders.customer_id"]) in
+    let q = qs_having(q, qs_ge(qs_sum("orders.total"), qs_lit(qs_p_dec(decimal_parse("100.00"))))) in
+    let q = qs_order_by(q, "spent", "DESC") in
+    let q = qs_offset(qs_limit(q, 20), 40) in
+    let pg = qs_compile("postgres", q) in
+    let sq = qs_compile("sqlite", q) in
+    let want_pg = "SELECT DISTINCT \"orders\".\"customer_id\", SUM(\"orders\".\"total\") AS \"spent\", COUNT(*) AS \"n\" FROM \"orders\" LEFT JOIN \"customers\" ON \"orders\".\"customer_id\" = \"customers\".\"id\" WHERE (\"orders\".\"status\" IN ($1, $2) AND \"customers\".\"email\" IS NOT NULL) AND \"orders\".\"created_at\" BETWEEN $3 AND $4 GROUP BY \"orders\".\"customer_id\" HAVING SUM(\"orders\".\"total\") >= $5 ORDER BY \"spent\" DESC LIMIT $6 OFFSET $7" in
+    let want_sq = "SELECT DISTINCT \"orders\".\"customer_id\", SUM(\"orders\".\"total\") AS \"spent\", COUNT(*) AS \"n\" FROM \"orders\" LEFT JOIN \"customers\" ON \"orders\".\"customer_id\" = \"customers\".\"id\" WHERE (\"orders\".\"status\" IN (?1, ?2) AND \"customers\".\"email\" IS NOT NULL) AND \"orders\".\"created_at\" BETWEEN ?3 AND ?4 GROUP BY \"orders\".\"customer_id\" HAVING SUM(\"orders\".\"total\") >= ?5 ORDER BY \"spent\" DESC LIMIT ?6 OFFSET ?7" in
+    pg.sql == want_pg and sq.sql == want_sq and
+    qs_len(pg.params) == 7 and qs_len(sq.params) == 7 and
+    (qs_nth(pg.params, 0, qs_p_null())).val == "paid" and
+    (qs_nth(pg.params, 5, qs_p_null())).val == 20 and
+    (qs_nth(pg.params, 6, qs_p_null())).val == 40
+
+fn test_qs_injection_and_empty_in_and_null() =
+    let payload = "'; DROP TABLE users; --" in
+    let q = qs_where(qs_where(qs_from("users"), qs_eq(qs_col("name"), qs_lit(qs_p_str(payload)))), qs_is_null(qs_col("deleted_at"))) in
+    let pg = qs_compile("postgres", q) in
+    let q_empty = qs_where(qs_from("users"), qs_in(qs_col("id"), Nil)) in
+    let sq_empty = qs_compile("sqlite", q_empty) in
+    let q_like = qs_where(qs_from("users"), qs_like(qs_col("email"), qs_p_str("%@odsi.ai"))) in
+    let pg_like = qs_compile("postgres", q_like) in
+    not qs_str_has(pg.sql, "DROP TABLE", 0) and
+    not qs_str_has(pg.sql, payload, 0) and
+    qs_len(pg.params) == 1 and
+    (qs_nth(pg.params, 0, qs_p_null())).val == payload and
+    sq_empty.sql == "SELECT * FROM \"users\" WHERE 1 = 0" and
+    qs_len(sq_empty.params) == 0 and
+    pg_like.sql == "SELECT * FROM \"users\" WHERE \"email\" LIKE $1" and
+    qs_len(pg_like.params) == 1
+
+fn test_qs_dml_parameterized() =
+    let ins_pg = qs_insert("postgres", "items", [qs_kv("name", qs_p_str("a'b")), qs_kv("qty", qs_p_int(3))]) in
+    let ins_sq = qs_insert("sqlite", "items", [qs_kv("name", qs_p_str("a'b")), qs_kv("qty", qs_p_int(3))]) in
+    let upd_pg = qs_update("postgres", "items", [qs_kv("qty", qs_p_int(10))], qs_eq(qs_col("id"), qs_lit(qs_p_int(7)))) in
+    let del_sq = qs_delete("sqlite", "items", qs_eq(qs_col("id"), qs_lit(qs_p_int(7)))) in
+    ins_pg.sql == "INSERT INTO \"items\" (\"name\", \"qty\") VALUES ($1, $2)" and
+    ins_sq.sql == "INSERT INTO \"items\" (\"name\", \"qty\") VALUES (?1, ?2)" and
+    not qs_str_has(ins_pg.sql, "a'b", 0) and
+    upd_pg.sql == "UPDATE \"items\" SET \"qty\" = $1 WHERE \"id\" = $2" and
+    qs_len(upd_pg.params) == 2 and
+    del_sq.sql == "DELETE FROM \"items\" WHERE \"id\" = ?1" and
+    qs_len(del_sq.params) == 1
+
+fn test_qs_invalid_inputs_fail_closed() =
+    let e1 = qs_catch(fn() => qs_compile("mysql", qs_from("t"))) in
+    let e2 = qs_catch(fn() => qs_ident("users; DROP TABLE x")) in
+    let e3 = qs_catch(fn() => qs_ident("a--b")) in
+    let e4 = qs_catch(fn() => qs_ident("1bad")) in
+    let e5 = qs_catch(fn() => qs_ident("")) in
+    let e6 = qs_catch(fn() => qs_limit(qs_from("t"), 0 - 1)) in
+    let e7 = qs_catch(fn() => qs_offset(qs_from("t"), 0 - 5)) in
+    let e8 = qs_catch(fn() => qs_update("postgres", "t", [qs_kv("a", qs_p_int(1))], None)) in
+    let e9 = qs_catch(fn() => qs_delete("sqlite", "t", None)) in
+    let e10 = qs_catch(fn() => qs_insert("postgres", "t", Nil)) in
+    e1 != "" and e2 != "" and e3 != "" and e4 != "" and e5 != "" and
+    e6 != "" and e7 != "" and e8 != "" and e9 != "" and e10 != ""
+
+fn test_qs_operators_and_aggregates_are_a_closed_list() =
+    let one = qs_lit(qs_p_int(1)) in
+    let run = fn(e) => qs_compile("postgres", qs_where(qs_from("t"), e)) in
+    let nested = run(qs_eq(qs_gt(qs_col("a"), one), qs_is_null(qs_col("b")))) in
+    qs_str_has(qs_catch(fn() => run(qs_bin("= 1 OR 1", qs_col("a"), one))), "unsupported operator", 0) and
+    qs_str_has(qs_catch(fn() => run(qs_agg("pg_sleep", one))), "unsupported aggregate", 0) and
+    nested.sql == "SELECT * FROM \"t\" WHERE (\"a\" > $1) = (\"b\" IS NULL)"
