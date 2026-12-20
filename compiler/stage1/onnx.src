@@ -1,0 +1,982 @@
+## onnx.src -- Pure Lume ONNX binary Protobuf writer, reader, and validator
+## (`onnx.ModelProto`, `ir_version = 9`, `opset = 21`).
+##
+## Supported operators: MatMul, Add, Relu, Softmax, Gemm, Reshape.
+## Supports symbolic batch dimensions (`dim_param`) alongside numeric `dim_value`,
+## packed and unpacked numeric fields, strict varint bounds (rejects truncated
+## and overlong >10-byte / overflow varints), and raw_data size validation.
+##
+## Import with `use onnx` / `use std/onnx`. All public symbols use the `ox_` prefix.
+use std/ndarray
+
+## --- Small list helpers ------------------------------------------------------
+
+fn ox_len_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(_, t) => ox_len_go(t, acc + 1)
+
+fn ox_len(xs) = ox_len_go(xs, 0)
+
+fn ox_rev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => ox_rev_go(t, Cons(h, acc))
+
+fn ox_rev(xs) = ox_rev_go(xs, Nil)
+
+fn ox_app(a, b) = ox_rev_go(ox_rev(a), b)
+
+fn ox_nth(xs, i, dflt) = match xs
+    Nil        => dflt
+    Cons(h, t) => if i <= 0 then h else ox_nth(t, i - 1, dflt)
+
+fn ox_buf_total(bufs, acc) = match bufs
+    Nil        => acc
+    Cons(b, r) => ox_buf_total(r, acc + buf_len(b))
+
+fn ox_buf_copy_all(bufs, out, off) = match bufs
+    Nil        => off
+    Cons(b, r) =>
+        let bn = buf_len(b) in
+        let _c = if bn > 0 then buf_copy(out, off, b, 0, bn) else 0 in
+        ox_buf_copy_all(r, out, off + bn)
+
+fn ox_buf_concat(bufs) =
+    let total = ox_buf_total(bufs, 0) in
+    let out = buf_new(total) in
+    let _c = ox_buf_copy_all(bufs, out, 0) in
+    out
+
+fn ox_buf_slice(b, off, len) =
+    let out = buf_new(len) in
+    let _c = if len > 0 then buf_copy(out, 0, b, off, len) else 0 in
+    out
+
+fn ox_buf_str(b, off, len) =
+    if len <= 0 then "" else buf_to_str(b, off, len)
+
+## --- Little-endian scalar pack/unpack ----------------------------------------
+
+fn ox_u32_get_le(b, off) =
+    buf_get(b, off) +
+    bit_shl(buf_get(b, off + 1), 8) +
+    bit_shl(buf_get(b, off + 2), 16) +
+    bit_shl(buf_get(b, off + 3), 24)
+
+fn ox_u32_set_le(b, off, v) =
+    let _0 = buf_set(b, off, bit_and(v, 255)) in
+    let _1 = buf_set(b, off + 1, bit_and(bit_shr(v, 8), 255)) in
+    let _2 = buf_set(b, off + 2, bit_and(bit_shr(v, 16), 255)) in
+    buf_set(b, off + 3, bit_and(bit_shr(v, 24), 255))
+
+fn ox_i32_get_le(b, off) =
+    let u = ox_u32_get_le(b, off) in
+    if u >= 2147483648 then u - 4294967296 else u
+
+fn ox_f32_get_le(b, off) =
+    f64_from_bits(nda_f32_to_f64_bits(ox_u32_get_le(b, off)))
+
+fn ox_f32_set_le(b, off, v) =
+    let u = nda_f64_bits_to_f32(f64_bits(f64(v))) in
+    ox_u32_set_le(b, off, u)
+
+fn ox_f64_get_le(b, off) =
+    f64_from_bits(buf_get_u64le(b, off))
+
+fn ox_f64_set_le(b, off, v) =
+    buf_set_u64le(b, off, f64_bits(f64(v)))
+
+fn ox_f32_buf(v) =
+    let b = buf_new(4) in
+    let _w = ox_f32_set_le(b, 0, v) in
+    b
+
+fn ox_f64_buf(v) =
+    let b = buf_new(8) in
+    let _w = ox_f64_set_le(b, 0, v) in
+    b
+
+## --- Protobuf wire codec (strict varint & bounds checking) -------------------
+
+## Logical unsigned right shift by 7 bits on a 64-bit integer:
+## mask = (1 << 57) - 1 = 144115188075855871.
+fn ox_lshr7(v) = bit_and(bit_shr(v, 7), 144115188075855871)
+
+fn ox_varint_bytes_go(v, acc) =
+    let low = bit_and(v, 127) in
+    let nx = ox_lshr7(v) in
+    if nx == 0 then ox_rev(Cons(low, acc))
+    else ox_varint_bytes_go(nx, Cons(bit_or(low, 128), acc))
+
+fn ox_put_bytes(b, xs, i) = match xs
+    Nil        => i
+    Cons(h, t) =>
+        let _w = buf_set(b, i, h) in
+        ox_put_bytes(b, t, i + 1)
+
+## Encode a 64-bit signed/unsigned integer as standard Protobuf base-128 varint.
+## Negative values (e.g. Softmax axis = -1) encode as exact 10-byte two's complement.
+fn ox_encode_varint(v) =
+    let bs = ox_varint_bytes_go(v, Nil) in
+    let b = buf_new(ox_len(bs)) in
+    let _w = ox_put_bytes(b, bs, 0) in
+    b
+
+fn ox_decode_varint_go(buf, off, end, step, acc) =
+    if off >= end then
+        {ok: false, val: 0, next: off, error: "protobuf: truncated varint"}
+    else if step >= 10 then
+        {ok: false, val: 0, next: off, error: "protobuf: overlong varint (>10 bytes)"}
+    else
+        let byte = buf_get(buf, off) in
+        if step == 9 and byte > 1 then
+            {ok: false, val: 0, next: off, error: "protobuf: varint overflow in 10th byte"}
+        else
+            let payload = bit_and(byte, 127) in
+            let acc2 = bit_or(acc, bit_shl(payload, step * 7)) in
+            if bit_and(byte, 128) == 0 then
+                {ok: true, val: acc2, next: off + 1, error: ""}
+            else
+                ox_decode_varint_go(buf, off + 1, end, step + 1, acc2)
+
+## Decode a Protobuf base-128 varint within `[off, end)`.
+## Rejects truncated varints, >10-byte varints, and 10th-byte overflow (>1).
+fn ox_decode_varint(buf, off, end) =
+    ox_decode_varint_go(buf, off, end, 0, 0)
+
+## Read a Protobuf field header `(field_no, wire_type, next)`.
+## Rejects field_no == 0 and unsupported/deprecated wire types (3, 4, >5).
+fn ox_read_field_hdr(buf, off, end) =
+    let tv = ox_decode_varint(buf, off, end) in
+    if not tv.ok then
+        {ok: false, field: 0, wire: 0, next: off, error: tv.error}
+    else if tv.val < 0 then
+        {ok: false, field: 0, wire: 0, next: off, error: "protobuf: negative field tag"}
+    else
+        let wt = bit_and(tv.val, 7) in
+        let fno = bit_shr(tv.val, 3) in
+        if fno <= 0 then
+            {ok: false, field: 0, wire: wt, next: off, error: "protobuf: invalid field number 0"}
+        else if wt != 0 and wt != 1 and wt != 2 and wt != 5 then
+            {ok: false, field: fno, wire: wt, next: off, error: "protobuf: unsupported wire type " + str(wt)}
+        else
+            {ok: true, field: fno, wire: wt, next: tv.next, error: ""}
+
+fn ox_skip_field(buf, wire, off, end) =
+    if wire == 0 then
+        let v = ox_decode_varint(buf, off, end) in
+        if not v.ok then {ok: false, next: off, error: v.error} else {ok: true, next: v.next, error: ""}
+    else if wire == 1 then
+        if off + 8 > end then {ok: false, next: off, error: "protobuf: truncated 64-bit field"}
+        else {ok: true, next: off + 8, error: ""}
+    else if wire == 5 then
+        if off + 4 > end then {ok: false, next: off, error: "protobuf: truncated 32-bit field"}
+        else {ok: true, next: off + 4, error: ""}
+    else if wire == 2 then
+        let lv = ox_decode_varint(buf, off, end) in
+        if not lv.ok then {ok: false, next: off, error: lv.error}
+        else if lv.val < 0 or lv.val > end - lv.next then
+            {ok: false, next: off, error: "protobuf: truncated length-delimited field"}
+        else {ok: true, next: lv.next + lv.val, error: ""}
+    else
+        {ok: false, next: off, error: "protobuf: unsupported wire type " + str(wire)}
+
+fn ox_read_ld(buf, off, end) =
+    let lv = ox_decode_varint(buf, off, end) in
+    if not lv.ok then {ok: false, start: 0, stop: 0, next: off, error: lv.error}
+    else if lv.val < 0 or lv.val > end - lv.next then
+        {ok: false, start: 0, stop: 0, next: off, error: "protobuf: truncated length-delimited payload"}
+    else
+        {ok: true, start: lv.next, stop: lv.next + lv.val, next: lv.next + lv.val, error: ""}
+
+fn ox_pb_varint(fno, v) =
+    ox_buf_concat([ox_encode_varint(fno * 8), ox_encode_varint(v)])
+
+fn ox_pb_f32(fno, v) =
+    ox_buf_concat([ox_encode_varint(fno * 8 + 5), ox_f32_buf(v)])
+
+fn ox_pb_bytes(fno, payload) =
+    ox_buf_concat([ox_encode_varint(fno * 8 + 2), ox_encode_varint(buf_len(payload)), payload])
+
+fn ox_pb_str(fno, s) = ox_pb_bytes(fno, buf_from_str(s))
+
+fn ox_pb_strs(fno, xs, acc) = match xs
+    Nil        => ox_rev(acc)
+    Cons(h, t) => ox_pb_strs(fno, t, Cons(ox_pb_str(fno, h), acc))
+
+## --- ONNX schema tables & validation -----------------------------------------
+
+fn ox_is_supported_op(op) =
+    op == "MatMul" or op == "Add" or op == "Relu" or
+    op == "Softmax" or op == "Gemm" or op == "Reshape"
+
+fn ox_dt_code(dt) =
+    if dt == "f32" then 1
+    else if dt == "u8" then 2
+    else if dt == "i8" then 3
+    else if dt == "u16" then 4
+    else if dt == "i16" then 5
+    else if dt == "i32" then 6
+    else if dt == "i64" or dt == "int" then 7
+    else if dt == "bool" then 9
+    else if dt == "f64" then 11
+    else if dt == "u32" then 12
+    else if dt == "u64" then 13
+    else 0
+
+fn ox_dt_name(code) =
+    if code == 1 then "f32"
+    else if code == 2 then "u8"
+    else if code == 3 then "i8"
+    else if code == 4 then "u16"
+    else if code == 5 then "i16"
+    else if code == 6 then "i32"
+    else if code == 7 then "i64"
+    else if code == 9 then "bool"
+    else if code == 11 then "f64"
+    else if code == 12 then "u32"
+    else if code == 13 then "u64"
+    else ""
+
+fn ox_dt_size(code) =
+    if code == 1 or code == 6 or code == 12 then 4
+    else if code == 7 or code == 11 or code == 13 then 8
+    else if code == 4 or code == 5 then 2
+    else if code == 2 or code == 3 or code == 9 then 1
+    else 0
+
+fn ox_prod_dims(dims, acc) = match dims
+    Nil        => {ok: true, count: acc, error: ""}
+    Cons(d, r) =>
+        if d < 0 then {ok: false, count: 0, error: "onnx: negative tensor dimension " + str(d)}
+        else if d == 0 then {ok: true, count: 0, error: ""}
+        else if acc > 1073741824 / d then {ok: false, count: 0, error: "onnx: tensor dimension product overflow"}
+        else ox_prod_dims(r, acc * d)
+
+fn ox_validate_tensor(t) =
+    let dc = ox_dt_code(t.dtype) in
+    if dc == 0 then {ok: false, error: "onnx: unsupported tensor dtype '" + t.dtype + "'"}
+    else
+        let pr = ox_prod_dims(t.dims, 1) in
+        if not pr.ok then {ok: false, error: pr.error}
+        else
+            let esz = ox_dt_size(dc) in
+            let want = pr.count * esz in
+            let got = buf_len(t.raw_data) in
+            if got != want then
+                {ok: false, error: "onnx: tensor '" + t.name + "' raw_data size " + str(got) + " does not match expected " + str(want)}
+            else {ok: true, error: ""}
+
+fn ox_validate_nodes(nodes) = match nodes
+    Nil        => {ok: true, error: ""}
+    Cons(nd, r) =>
+        if not ox_is_supported_op(nd.op) then
+            {ok: false, error: "onnx: unsupported operator '" + nd.op + "'"}
+        else ox_validate_nodes(r)
+
+fn ox_validate_inits(inits) = match inits
+    Nil        => {ok: true, error: ""}
+    Cons(t, r) =>
+        let vt = ox_validate_tensor(t) in
+        if not vt.ok then vt else ox_validate_inits(r)
+
+## Validate an ONNX model record (`name`, `inputs`, `outputs`, `nodes`, `initializers`).
+fn ox_validate_model(model) =
+    let vn = ox_validate_nodes(model.nodes) in
+    if not vn.ok then vn
+    else ox_validate_inits(model.initializers)
+
+## --- ONNX encoder (`ox_encode_model` / `ox_write_file`) ----------------------
+
+fn ox_enc_attr_floats(xs, acc) = match xs
+    Nil        => ox_rev(acc)
+    Cons(h, t) => ox_enc_attr_floats(t, Cons(ox_pb_f32(7, h), acc))
+
+fn ox_enc_attr_ints(xs, acc) = match xs
+    Nil        => ox_rev(acc)
+    Cons(h, t) => ox_enc_attr_ints(t, Cons(ox_pb_varint(8, h), acc))
+
+## Attribute record: `{name, kind, val}` where `kind` is:
+##   "f" (FLOAT=1), "i" (INT=2), "s" (STRING=3), "fs" (FLOATS=6), "is" (INTS=7).
+fn ox_enc_attr(a) =
+    if a.kind == "f" then
+        {ok: true, buf: ox_pb_bytes(5, ox_buf_concat([ox_pb_str(1, a.name), ox_pb_f32(2, a.val), ox_pb_varint(20, 1)])), error: ""}
+    else if a.kind == "i" then
+        {ok: true, buf: ox_pb_bytes(5, ox_buf_concat([ox_pb_str(1, a.name), ox_pb_varint(3, a.val), ox_pb_varint(20, 2)])), error: ""}
+    else if a.kind == "s" then
+        {ok: true, buf: ox_pb_bytes(5, ox_buf_concat([ox_pb_str(1, a.name), ox_pb_str(4, a.val), ox_pb_varint(20, 3)])), error: ""}
+    else if a.kind == "fs" then
+        let fs = ox_enc_attr_floats(a.val, Nil) in
+        {ok: true, buf: ox_pb_bytes(5, ox_buf_concat(ox_app([ox_pb_str(1, a.name)], ox_app(fs, [ox_pb_varint(20, 6)])))), error: ""}
+    else if a.kind == "is" then
+        let is = ox_enc_attr_ints(a.val, Nil) in
+        {ok: true, buf: ox_pb_bytes(5, ox_buf_concat(ox_app([ox_pb_str(1, a.name)], ox_app(is, [ox_pb_varint(20, 7)])))), error: ""}
+    else
+        {ok: false, buf: buf_new(0), error: "onnx: unsupported attribute kind '" + a.kind + "'"}
+
+fn ox_enc_attrs(xs, acc) = match xs
+    Nil        => {ok: true, bufs: ox_rev(acc), error: ""}
+    Cons(a, r) =>
+        let ea = ox_enc_attr(a) in
+        if not ea.ok then {ok: false, bufs: Nil, error: ea.error}
+        else ox_enc_attrs(r, Cons(ea.buf, acc))
+
+fn ox_enc_node(nd) =
+    if not ox_is_supported_op(nd.op) then
+        {ok: false, buf: buf_new(0), error: "onnx: unsupported operator '" + nd.op + "'"}
+    else
+        let ins = ox_pb_strs(1, nd.inputs, Nil) in
+        let outs = ox_pb_strs(2, nd.outputs, Nil) in
+        let nm = if nd.name != "" then [ox_pb_str(3, nd.name)] else Nil in
+        let op = [ox_pb_str(4, nd.op)] in
+        let ats = ox_enc_attrs(nd.attrs, Nil) in
+        if not ats.ok then {ok: false, buf: buf_new(0), error: ats.error}
+        else
+            let parts = ox_app(ins, ox_app(outs, ox_app(nm, ox_app(op, ats.bufs)))) in
+            {ok: true, buf: ox_pb_bytes(1, ox_buf_concat(parts)), error: ""}
+
+fn ox_enc_nodes(xs, acc) = match xs
+    Nil        => {ok: true, bufs: ox_rev(acc), error: ""}
+    Cons(h, t) =>
+        let en = ox_enc_node(h) in
+        if not en.ok then {ok: false, bufs: Nil, error: en.error}
+        else ox_enc_nodes(t, Cons(en.buf, acc))
+
+fn ox_enc_dims_proto(shape, acc) = match shape
+    Nil        => ox_rev(acc)
+    Cons(d, r) =>
+        let dp = if __lume_kind(d) == 1 then ox_pb_str(2, d) else ox_pb_varint(1, d) in
+        ox_enc_dims_proto(r, Cons(ox_pb_bytes(1, dp), acc))
+
+fn ox_enc_value_info(fno, io) =
+    let dc = ox_dt_code(io.dtype) in
+    if dc == 0 then {ok: false, buf: buf_new(0), error: "onnx: unsupported io dtype '" + io.dtype + "'"}
+    else
+        let tshape = ox_buf_concat(ox_enc_dims_proto(io.shape, Nil)) in
+        let ttype = ox_buf_concat([ox_pb_varint(1, dc), ox_pb_bytes(2, tshape)]) in
+        let tproto = ox_pb_bytes(1, ttype) in
+        let vi = ox_buf_concat([ox_pb_str(1, io.name), ox_pb_bytes(2, tproto)]) in
+        {ok: true, buf: ox_pb_bytes(fno, vi), error: ""}
+
+fn ox_enc_ios(fno, xs, acc) = match xs
+    Nil        => {ok: true, bufs: ox_rev(acc), error: ""}
+    Cons(h, t) =>
+        let ev = ox_enc_value_info(fno, h) in
+        if not ev.ok then {ok: false, bufs: Nil, error: ev.error}
+        else ox_enc_ios(fno, t, Cons(ev.buf, acc))
+
+fn ox_enc_tensor_dims(dims, acc) = match dims
+    Nil        => ox_rev(acc)
+    Cons(d, r) => ox_enc_tensor_dims(r, Cons(ox_pb_varint(1, d), acc))
+
+fn ox_enc_tensor(t) =
+    let vt = ox_validate_tensor(t) in
+    if not vt.ok then {ok: false, buf: buf_new(0), error: vt.error}
+    else
+        let dc = ox_dt_code(t.dtype) in
+        let ds = ox_enc_tensor_dims(t.dims, Nil) in
+        let tail = [ox_pb_varint(2, dc), ox_pb_str(8, t.name), ox_pb_bytes(9, t.raw_data)] in
+        {ok: true, buf: ox_pb_bytes(5, ox_buf_concat(ox_app(ds, tail))), error: ""}
+
+fn ox_enc_inits(xs, acc) = match xs
+    Nil        => {ok: true, bufs: ox_rev(acc), error: ""}
+    Cons(h, t) =>
+        let et = ox_enc_tensor(h) in
+        if not et.ok then {ok: false, bufs: Nil, error: et.error}
+        else ox_enc_inits(t, Cons(et.buf, acc))
+
+## Encode an ONNX `ModelProto` (`ir_version = 9`, default `opset = 21`) to a binary buffer.
+## Returns `{ok, buf, error}`.
+fn ox_encode_model(spec) =
+    let nds = ox_enc_nodes(spec.nodes, Nil) in
+    if not nds.ok then {ok: false, buf: buf_new(0), error: nds.error}
+    else
+        let ins_i = ox_enc_inits(spec.initializers, Nil) in
+        if not ins_i.ok then {ok: false, buf: buf_new(0), error: ins_i.error}
+        else
+            let ios_in = ox_enc_ios(11, spec.inputs, Nil) in
+            if not ios_in.ok then {ok: false, buf: buf_new(0), error: ios_in.error}
+            else
+                let ios_out = ox_enc_ios(12, spec.outputs, Nil) in
+                if not ios_out.ok then {ok: false, buf: buf_new(0), error: ios_out.error}
+                else
+                    let gparts = ox_app(nds.bufs, ox_app([ox_pb_str(2, spec.name)], ox_app(ins_i.bufs, ox_app(ios_in.bufs, ios_out.bufs)))) in
+                    let graph = ox_buf_concat(gparts) in
+                    let ir = if spec.ir_version > 0 then spec.ir_version else 9 in
+                    let opset = if spec.opset > 0 then spec.opset else 21 in
+                    let opset_p = ox_pb_varint(2, opset) in
+                    let model = ox_buf_concat([ox_pb_varint(1, ir), ox_pb_bytes(7, graph), ox_pb_bytes(8, opset_p)]) in
+                    {ok: true, buf: model, error: ""}
+
+## Encode and write an ONNX model to `path`. Returns `{ok, error}`.
+fn ox_write_file(path, spec) =
+    let em = ox_encode_model(spec) in
+    if not em.ok then {ok: false, error: em.error}
+    else if nda_write_buf_file(path, em.buf) then {ok: true, error: ""}
+    else {ok: false, error: "onnx: failed to write file '" + path + "'"}
+
+## --- ONNX decoder (`ox_decode_model` / `ox_read_file`) -----------------------
+
+fn ox_dec_packed_varints(buf, off, end, acc) =
+    if off >= end then {ok: true, vals: ox_rev(acc), error: ""}
+    else
+        let v = ox_decode_varint(buf, off, end) in
+        if not v.ok then {ok: false, vals: Nil, error: v.error}
+        else ox_dec_packed_varints(buf, v.next, end, Cons(v.val, acc))
+
+fn ox_dec_packed_f32(buf, off, end, acc) =
+    if off >= end then {ok: true, vals: ox_rev(acc), error: ""}
+    else if off + 4 > end then {ok: false, vals: Nil, error: "protobuf: truncated packed float"}
+    else ox_dec_packed_f32(buf, off + 4, end, Cons(ox_f32_get_le(buf, off), acc))
+
+fn ox_dec_packed_i32(buf, off, end, acc) =
+    if off >= end then {ok: true, vals: ox_rev(acc), error: ""}
+    else if off + 4 > end then {ok: false, vals: Nil, error: "protobuf: truncated packed i32"}
+    else ox_dec_packed_i32(buf, off + 4, end, Cons(ox_i32_get_le(buf, off), acc))
+
+fn ox_dec_packed_f64(buf, off, end, acc) =
+    if off >= end then {ok: true, vals: ox_rev(acc), error: ""}
+    else if off + 8 > end then {ok: false, vals: Nil, error: "protobuf: truncated packed double"}
+    else ox_dec_packed_f64(buf, off + 8, end, Cons(ox_f64_get_le(buf, off), acc))
+
+fn ox_dec_attr_lp(buf, off, end, st) =
+    if off >= end then
+        let k = if st.tcode == 1 then "f" else if st.tcode == 2 then "i" else if st.tcode == 3 then "s" else if st.tcode == 6 then "fs" else if st.tcode == 7 then "is" else "" in
+        let v = if st.tcode == 1 then st.fval else if st.tcode == 2 then st.ival else if st.tcode == 3 then st.sval else if st.tcode == 6 then ox_rev(st.fvals) else if st.tcode == 7 then ox_rev(st.ivals) else 0 in
+        {ok: true, attr: {name: st.name, kind: k, val: v}, error: ""}
+    else
+        let h = ox_read_field_hdr(buf, off, end) in
+        if not h.ok then {ok: false, attr: None, error: h.error}
+        else if h.field == 1 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, attr: None, error: ld.error}
+            else ox_dec_attr_lp(buf, ld.next, end, {st with name: ox_buf_str(buf, ld.start, ld.stop - ld.start)})
+        else if h.field == 2 and h.wire == 5 then
+            if h.next + 4 > end then {ok: false, attr: None, error: "protobuf: truncated attr float"}
+            else ox_dec_attr_lp(buf, h.next + 4, end, {st with fval: ox_f32_get_le(buf, h.next)})
+        else if h.field == 3 and h.wire == 0 then
+            let v = ox_decode_varint(buf, h.next, end) in
+            if not v.ok then {ok: false, attr: None, error: v.error}
+            else ox_dec_attr_lp(buf, v.next, end, {st with ival: v.val})
+        else if h.field == 4 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, attr: None, error: ld.error}
+            else ox_dec_attr_lp(buf, ld.next, end, {st with sval: ox_buf_str(buf, ld.start, ld.stop - ld.start)})
+        else if h.field == 7 and h.wire == 5 then
+            if h.next + 4 > end then {ok: false, attr: None, error: "protobuf: truncated attr floats item"}
+            else ox_dec_attr_lp(buf, h.next + 4, end, {st with fvals: Cons(ox_f32_get_le(buf, h.next), st.fvals)})
+        else if h.field == 7 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, attr: None, error: ld.error}
+            else
+                let ps = ox_dec_packed_f32(buf, ld.start, ld.stop, Nil) in
+                if not ps.ok then {ok: false, attr: None, error: ps.error}
+                else ox_dec_attr_lp(buf, ld.next, end, {st with fvals: ox_rev_go(ps.vals, st.fvals)})
+        else if h.field == 8 and h.wire == 0 then
+            let v = ox_decode_varint(buf, h.next, end) in
+            if not v.ok then {ok: false, attr: None, error: v.error}
+            else ox_dec_attr_lp(buf, v.next, end, {st with ivals: Cons(v.val, st.ivals)})
+        else if h.field == 8 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, attr: None, error: ld.error}
+            else
+                let ps = ox_dec_packed_varints(buf, ld.start, ld.stop, Nil) in
+                if not ps.ok then {ok: false, attr: None, error: ps.error}
+                else ox_dec_attr_lp(buf, ld.next, end, {st with ivals: ox_rev_go(ps.vals, st.ivals)})
+        else if h.field == 20 and h.wire == 0 then
+            let v = ox_decode_varint(buf, h.next, end) in
+            if not v.ok then {ok: false, attr: None, error: v.error}
+            else ox_dec_attr_lp(buf, v.next, end, {st with tcode: v.val})
+        else
+            let sk = ox_skip_field(buf, h.wire, h.next, end) in
+            if not sk.ok then {ok: false, attr: None, error: sk.error}
+            else ox_dec_attr_lp(buf, sk.next, end, st)
+
+fn ox_dec_node_lp(buf, off, end, st) =
+    if off >= end then
+        if not ox_is_supported_op(st.op) then
+            {ok: false, node: None, error: "onnx: unsupported operator '" + st.op + "'"}
+        else
+            {ok: true, node: {op: st.op, name: st.name, inputs: ox_rev(st.inputs), outputs: ox_rev(st.outputs), attrs: ox_rev(st.attrs)}, error: ""}
+    else
+        let h = ox_read_field_hdr(buf, off, end) in
+        if not h.ok then {ok: false, node: None, error: h.error}
+        else if h.field == 1 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, node: None, error: ld.error}
+            else ox_dec_node_lp(buf, ld.next, end, {st with inputs: Cons(ox_buf_str(buf, ld.start, ld.stop - ld.start), st.inputs)})
+        else if h.field == 2 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, node: None, error: ld.error}
+            else ox_dec_node_lp(buf, ld.next, end, {st with outputs: Cons(ox_buf_str(buf, ld.start, ld.stop - ld.start), st.outputs)})
+        else if h.field == 3 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, node: None, error: ld.error}
+            else ox_dec_node_lp(buf, ld.next, end, {st with name: ox_buf_str(buf, ld.start, ld.stop - ld.start)})
+        else if h.field == 4 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, node: None, error: ld.error}
+            else ox_dec_node_lp(buf, ld.next, end, {st with op: ox_buf_str(buf, ld.start, ld.stop - ld.start)})
+        else if h.field == 5 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, node: None, error: ld.error}
+            else
+                let a0 = {name: "", tcode: 0, fval: 0.0, ival: 0, sval: "", fvals: Nil, ivals: Nil} in
+                let da = ox_dec_attr_lp(buf, ld.start, ld.stop, a0) in
+                if not da.ok then {ok: false, node: None, error: da.error}
+                else ox_dec_node_lp(buf, ld.next, end, {st with attrs: Cons(da.attr, st.attrs)})
+        else
+            let sk = ox_skip_field(buf, h.wire, h.next, end) in
+            if not sk.ok then {ok: false, node: None, error: sk.error}
+            else ox_dec_node_lp(buf, sk.next, end, st)
+
+fn ox_dec_dim_lp(buf, off, end, dim) =
+    if off >= end then {ok: true, dim: dim, error: ""}
+    else
+        let h = ox_read_field_hdr(buf, off, end) in
+        if not h.ok then {ok: false, dim: dim, error: h.error}
+        else if h.field == 1 and h.wire == 0 then
+            let v = ox_decode_varint(buf, h.next, end) in
+            if not v.ok then {ok: false, dim: dim, error: v.error}
+            else ox_dec_dim_lp(buf, v.next, end, v.val)
+        else if h.field == 2 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, dim: dim, error: ld.error}
+            else ox_dec_dim_lp(buf, ld.next, end, ox_buf_str(buf, ld.start, ld.stop - ld.start))
+        else
+            let sk = ox_skip_field(buf, h.wire, h.next, end) in
+            if not sk.ok then {ok: false, dim: dim, error: sk.error}
+            else ox_dec_dim_lp(buf, sk.next, end, dim)
+
+fn ox_dec_shape_lp(buf, off, end, acc) =
+    if off >= end then {ok: true, shape: ox_rev(acc), error: ""}
+    else
+        let h = ox_read_field_hdr(buf, off, end) in
+        if not h.ok then {ok: false, shape: Nil, error: h.error}
+        else if h.field == 1 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, shape: Nil, error: ld.error}
+            else
+                let d = ox_dec_dim_lp(buf, ld.start, ld.stop, 0) in
+                if not d.ok then {ok: false, shape: Nil, error: d.error}
+                else ox_dec_shape_lp(buf, ld.next, end, Cons(d.dim, acc))
+        else
+            let sk = ox_skip_field(buf, h.wire, h.next, end) in
+            if not sk.ok then {ok: false, shape: Nil, error: sk.error}
+            else ox_dec_shape_lp(buf, sk.next, end, acc)
+
+fn ox_dec_ttype_lp(buf, off, end, st) =
+    if off >= end then {ok: true, dtype: ox_dt_name(st.dc), shape: st.shape, error: ""}
+    else
+        let h = ox_read_field_hdr(buf, off, end) in
+        if not h.ok then {ok: false, dtype: "", shape: Nil, error: h.error}
+        else if h.field == 1 and h.wire == 0 then
+            let v = ox_decode_varint(buf, h.next, end) in
+            if not v.ok then {ok: false, dtype: "", shape: Nil, error: v.error}
+            else ox_dec_ttype_lp(buf, v.next, end, {st with dc: v.val})
+        else if h.field == 2 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, dtype: "", shape: Nil, error: ld.error}
+            else
+                let sh = ox_dec_shape_lp(buf, ld.start, ld.stop, Nil) in
+                if not sh.ok then {ok: false, dtype: "", shape: Nil, error: sh.error}
+                else ox_dec_ttype_lp(buf, ld.next, end, {st with shape: sh.shape})
+        else
+            let sk = ox_skip_field(buf, h.wire, h.next, end) in
+            if not sk.ok then {ok: false, dtype: "", shape: Nil, error: sk.error}
+            else ox_dec_ttype_lp(buf, sk.next, end, st)
+
+fn ox_dec_type_proto_lp(buf, off, end, st) =
+    if off >= end then {ok: true, dtype: st.dtype, shape: st.shape, error: ""}
+    else
+        let h = ox_read_field_hdr(buf, off, end) in
+        if not h.ok then {ok: false, dtype: "", shape: Nil, error: h.error}
+        else if h.field == 1 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, dtype: "", shape: Nil, error: ld.error}
+            else
+                let tt = ox_dec_ttype_lp(buf, ld.start, ld.stop, {dc: 0, shape: Nil}) in
+                if not tt.ok then tt
+                else ox_dec_type_proto_lp(buf, ld.next, end, {dtype: tt.dtype, shape: tt.shape})
+        else
+            let sk = ox_skip_field(buf, h.wire, h.next, end) in
+            if not sk.ok then {ok: false, dtype: "", shape: Nil, error: sk.error}
+            else ox_dec_type_proto_lp(buf, sk.next, end, st)
+
+fn ox_dec_vi_lp(buf, off, end, st) =
+    if off >= end then {ok: true, io: {name: st.name, dtype: st.dtype, shape: st.shape}, error: ""}
+    else
+        let h = ox_read_field_hdr(buf, off, end) in
+        if not h.ok then {ok: false, io: None, error: h.error}
+        else if h.field == 1 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, io: None, error: ld.error}
+            else ox_dec_vi_lp(buf, ld.next, end, {st with name: ox_buf_str(buf, ld.start, ld.stop - ld.start)})
+        else if h.field == 2 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, io: None, error: ld.error}
+            else
+                let tp = ox_dec_type_proto_lp(buf, ld.start, ld.stop, {dtype: "", shape: Nil}) in
+                if not tp.ok then {ok: false, io: None, error: tp.error}
+                else ox_dec_vi_lp(buf, ld.next, end, {st with dtype: tp.dtype, shape: tp.shape})
+        else
+            let sk = ox_skip_field(buf, h.wire, h.next, end) in
+            if not sk.ok then {ok: false, io: None, error: sk.error}
+            else ox_dec_vi_lp(buf, sk.next, end, st)
+
+fn ox_pack_f32_list(xs, b, i) = match xs
+    Nil        => b
+    Cons(h, t) =>
+        let _w = ox_f32_set_le(b, i * 4, h) in
+        ox_pack_f32_list(t, b, i + 1)
+
+fn ox_pack_i32_list(xs, b, i) = match xs
+    Nil        => b
+    Cons(h, t) =>
+        let _w = ox_u32_set_le(b, i * 4, h) in
+        ox_pack_i32_list(t, b, i + 1)
+
+fn ox_pack_i64_list(xs, b, i) = match xs
+    Nil        => b
+    Cons(h, t) =>
+        let _w = buf_set_u64le(b, i * 8, h) in
+        ox_pack_i64_list(t, b, i + 1)
+
+fn ox_pack_f64_list(xs, b, i) = match xs
+    Nil        => b
+    Cons(h, t) =>
+        let _w = ox_f64_set_le(b, i * 8, h) in
+        ox_pack_f64_list(t, b, i + 1)
+
+fn ox_dec_tensor_lp(buf, off, end, st) =
+    if off >= end then
+        let dt = ox_dt_name(st.dc) in
+        let raw = if st.has_raw then st.raw
+                  else if st.dc == 1 and st.f32s != Nil then ox_pack_f32_list(ox_rev(st.f32s), buf_new(ox_len(st.f32s) * 4), 0)
+                  else if st.dc == 6 and st.i32s != Nil then ox_pack_i32_list(ox_rev(st.i32s), buf_new(ox_len(st.i32s) * 4), 0)
+                  else if st.dc == 7 and st.i64s != Nil then ox_pack_i64_list(ox_rev(st.i64s), buf_new(ox_len(st.i64s) * 8), 0)
+                  else if st.dc == 11 and st.f64s != Nil then ox_pack_f64_list(ox_rev(st.f64s), buf_new(ox_len(st.f64s) * 8), 0)
+                  else buf_new(0) in
+        let t = {name: st.name, dtype: dt, dims: ox_rev(st.dims), raw_data: raw} in
+        let vt = ox_validate_tensor(t) in
+        if not vt.ok then {ok: false, tensor: None, error: vt.error}
+        else {ok: true, tensor: t, error: ""}
+    else
+        let h = ox_read_field_hdr(buf, off, end) in
+        if not h.ok then {ok: false, tensor: None, error: h.error}
+        else if h.field == 1 and h.wire == 0 then
+            let v = ox_decode_varint(buf, h.next, end) in
+            if not v.ok then {ok: false, tensor: None, error: v.error}
+            else ox_dec_tensor_lp(buf, v.next, end, {st with dims: Cons(v.val, st.dims)})
+        else if h.field == 1 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, tensor: None, error: ld.error}
+            else
+                let ps = ox_dec_packed_varints(buf, ld.start, ld.stop, Nil) in
+                if not ps.ok then {ok: false, tensor: None, error: ps.error}
+                else ox_dec_tensor_lp(buf, ld.next, end, {st with dims: ox_rev_go(ps.vals, st.dims)})
+        else if h.field == 2 and h.wire == 0 then
+            let v = ox_decode_varint(buf, h.next, end) in
+            if not v.ok then {ok: false, tensor: None, error: v.error}
+            else ox_dec_tensor_lp(buf, v.next, end, {st with dc: v.val})
+        else if h.field == 4 and h.wire == 5 then
+            if h.next + 4 > end then {ok: false, tensor: None, error: "protobuf: truncated float_data"}
+            else ox_dec_tensor_lp(buf, h.next + 4, end, {st with f32s: Cons(ox_f32_get_le(buf, h.next), st.f32s)})
+        else if h.field == 4 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, tensor: None, error: ld.error}
+            else
+                let ps = ox_dec_packed_f32(buf, ld.start, ld.stop, Nil) in
+                if not ps.ok then {ok: false, tensor: None, error: ps.error}
+                else ox_dec_tensor_lp(buf, ld.next, end, {st with f32s: ox_rev_go(ps.vals, st.f32s)})
+        else if h.field == 5 and h.wire == 0 then
+            let v = ox_decode_varint(buf, h.next, end) in
+            if not v.ok then {ok: false, tensor: None, error: v.error}
+            else ox_dec_tensor_lp(buf, v.next, end, {st with i32s: Cons(v.val, st.i32s)})
+        else if h.field == 5 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, tensor: None, error: ld.error}
+            else
+                let ps = ox_dec_packed_i32(buf, ld.start, ld.stop, Nil) in
+                if not ps.ok then {ok: false, tensor: None, error: ps.error}
+                else ox_dec_tensor_lp(buf, ld.next, end, {st with i32s: ox_rev_go(ps.vals, st.i32s)})
+        else if h.field == 7 and h.wire == 0 then
+            let v = ox_decode_varint(buf, h.next, end) in
+            if not v.ok then {ok: false, tensor: None, error: v.error}
+            else ox_dec_tensor_lp(buf, v.next, end, {st with i64s: Cons(v.val, st.i64s)})
+        else if h.field == 7 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, tensor: None, error: ld.error}
+            else
+                let ps = ox_dec_packed_varints(buf, ld.start, ld.stop, Nil) in
+                if not ps.ok then {ok: false, tensor: None, error: ps.error}
+                else ox_dec_tensor_lp(buf, ld.next, end, {st with i64s: ox_rev_go(ps.vals, st.i64s)})
+        else if h.field == 8 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, tensor: None, error: ld.error}
+            else ox_dec_tensor_lp(buf, ld.next, end, {st with name: ox_buf_str(buf, ld.start, ld.stop - ld.start)})
+        else if h.field == 9 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, tensor: None, error: ld.error}
+            else ox_dec_tensor_lp(buf, ld.next, end, {st with raw: ox_buf_slice(buf, ld.start, ld.stop - ld.start), has_raw: true})
+        else if h.field == 10 and h.wire == 1 then
+            if h.next + 8 > end then {ok: false, tensor: None, error: "protobuf: truncated double_data"}
+            else ox_dec_tensor_lp(buf, h.next + 8, end, {st with f64s: Cons(ox_f64_get_le(buf, h.next), st.f64s)})
+        else if h.field == 10 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, tensor: None, error: ld.error}
+            else
+                let ps = ox_dec_packed_f64(buf, ld.start, ld.stop, Nil) in
+                if not ps.ok then {ok: false, tensor: None, error: ps.error}
+                else ox_dec_tensor_lp(buf, ld.next, end, {st with f64s: ox_rev_go(ps.vals, st.f64s)})
+        else
+            let sk = ox_skip_field(buf, h.wire, h.next, end) in
+            if not sk.ok then {ok: false, tensor: None, error: sk.error}
+            else ox_dec_tensor_lp(buf, sk.next, end, st)
+
+fn ox_dec_graph_lp(buf, off, end, st) =
+    if off >= end then
+        {ok: true, graph: {name: st.name, nodes: ox_rev(st.nodes), initializers: ox_rev(st.inits), inputs: ox_rev(st.inputs), outputs: ox_rev(st.outputs)}, error: ""}
+    else
+        let h = ox_read_field_hdr(buf, off, end) in
+        if not h.ok then {ok: false, graph: None, error: h.error}
+        else if h.field == 1 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, graph: None, error: ld.error}
+            else
+                let n0 = {op: "", name: "", inputs: Nil, outputs: Nil, attrs: Nil} in
+                let dn = ox_dec_node_lp(buf, ld.start, ld.stop, n0) in
+                if not dn.ok then {ok: false, graph: None, error: dn.error}
+                else ox_dec_graph_lp(buf, ld.next, end, {st with nodes: Cons(dn.node, st.nodes)})
+        else if h.field == 2 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, graph: None, error: ld.error}
+            else ox_dec_graph_lp(buf, ld.next, end, {st with name: ox_buf_str(buf, ld.start, ld.stop - ld.start)})
+        else if h.field == 5 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, graph: None, error: ld.error}
+            else
+                let t0 = {name: "", dc: 0, dims: Nil, raw: buf_new(0), has_raw: false, f32s: Nil, i32s: Nil, i64s: Nil, f64s: Nil} in
+                let dt = ox_dec_tensor_lp(buf, ld.start, ld.stop, t0) in
+                if not dt.ok then {ok: false, graph: None, error: dt.error}
+                else ox_dec_graph_lp(buf, ld.next, end, {st with inits: Cons(dt.tensor, st.inits)})
+        else if h.field == 11 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, graph: None, error: ld.error}
+            else
+                let dv = ox_dec_vi_lp(buf, ld.start, ld.stop, {name: "", dtype: "", shape: Nil}) in
+                if not dv.ok then {ok: false, graph: None, error: dv.error}
+                else ox_dec_graph_lp(buf, ld.next, end, {st with inputs: Cons(dv.io, st.inputs)})
+        else if h.field == 12 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, graph: None, error: ld.error}
+            else
+                let dv = ox_dec_vi_lp(buf, ld.start, ld.stop, {name: "", dtype: "", shape: Nil}) in
+                if not dv.ok then {ok: false, graph: None, error: dv.error}
+                else ox_dec_graph_lp(buf, ld.next, end, {st with outputs: Cons(dv.io, st.outputs)})
+        else
+            let sk = ox_skip_field(buf, h.wire, h.next, end) in
+            if not sk.ok then {ok: false, graph: None, error: sk.error}
+            else ox_dec_graph_lp(buf, sk.next, end, st)
+
+fn ox_dec_opset_lp(buf, off, end, ver) =
+    if off >= end then {ok: true, ver: ver, error: ""}
+    else
+        let h = ox_read_field_hdr(buf, off, end) in
+        if not h.ok then {ok: false, ver: ver, error: h.error}
+        else if h.field == 2 and h.wire == 0 then
+            let v = ox_decode_varint(buf, h.next, end) in
+            if not v.ok then {ok: false, ver: ver, error: v.error}
+            else ox_dec_opset_lp(buf, v.next, end, v.val)
+        else
+            let sk = ox_skip_field(buf, h.wire, h.next, end) in
+            if not sk.ok then {ok: false, ver: ver, error: sk.error}
+            else ox_dec_opset_lp(buf, sk.next, end, ver)
+
+fn ox_dec_model_lp(buf, off, end, st) =
+    if off >= end then
+        if not st.has_graph then
+            {ok: false, model: None, error: "onnx: missing graph field in ModelProto"}
+        else
+            let m = {ir_version: st.ir, opset: st.opset, name: st.graph.name, nodes: st.graph.nodes, initializers: st.graph.initializers, inputs: st.graph.inputs, outputs: st.graph.outputs} in
+            {ok: true, model: m, error: ""}
+    else
+        let h = ox_read_field_hdr(buf, off, end) in
+        if not h.ok then {ok: false, model: None, error: h.error}
+        else if h.field == 1 and h.wire == 0 then
+            let v = ox_decode_varint(buf, h.next, end) in
+            if not v.ok then {ok: false, model: None, error: v.error}
+            else ox_dec_model_lp(buf, v.next, end, {st with ir: v.val})
+        else if h.field == 7 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, model: None, error: ld.error}
+            else
+                let g0 = {name: "", nodes: Nil, inits: Nil, inputs: Nil, outputs: Nil} in
+                let dg = ox_dec_graph_lp(buf, ld.start, ld.stop, g0) in
+                if not dg.ok then {ok: false, model: None, error: dg.error}
+                else ox_dec_model_lp(buf, ld.next, end, {st with graph: dg.graph, has_graph: true})
+        else if h.field == 8 and h.wire == 2 then
+            let ld = ox_read_ld(buf, h.next, end) in
+            if not ld.ok then {ok: false, model: None, error: ld.error}
+            else
+                let dp = ox_dec_opset_lp(buf, ld.start, ld.stop, 0) in
+                if not dp.ok then {ok: false, model: None, error: dp.error}
+                else ox_dec_model_lp(buf, ld.next, end, {st with opset: dp.ver})
+        else
+            let sk = ox_skip_field(buf, h.wire, h.next, end) in
+            if not sk.ok then {ok: false, model: None, error: sk.error}
+            else ox_dec_model_lp(buf, sk.next, end, st)
+
+## Decode a binary ONNX `ModelProto` buffer. Returns `{ok, model, error}`.
+fn ox_decode_model(buf) =
+    let n = buf_len(buf) in
+    if n <= 0 then {ok: false, model: None, error: "onnx: empty protobuf buffer"}
+    else ox_dec_model_lp(buf, 0, n, {ir: 0, opset: 0, graph: None, has_graph: false})
+
+## Read and decode an ONNX model file from disk. Returns `{ok, model, error}`.
+fn ox_read_file(path) =
+    let rb = nda_read_buf_file(path) in
+    if not rb.ok then {ok: false, model: None, error: "onnx: " + rb.err}
+    else ox_decode_model(rb.buf)
+
+## --- Unit tests (`lume test --own compiler/stage1/onnx.src`) -----------------
+
+fn ox_eq_dims(a, b) = match a
+    Nil        => match b
+        Nil => true
+        _   => false
+    Cons(x, r) => match b
+        Nil        => false
+        Cons(y, s) =>
+            __lume_kind(x) == __lume_kind(y) and x == y and ox_eq_dims(r, s)
+
+fn ox_abs_f(x) = if x < 0.0 then 0.0 - x else x
+
+fn ox_find_attr(xs, nm) = match xs
+    Nil        => None
+    Cons(a, r) => if a.name == nm then a else ox_find_attr(r, nm)
+
+fn test_ox_roundtrip_all_ops_and_symbolic_batch() =
+    let w = buf_new(16) in
+    let _0 = ox_f32_set_le(w, 0, 1.5) in
+    let _1 = ox_f32_set_le(w, 4, 0.0 - 2.25) in
+    let _2 = ox_f32_set_le(w, 8, 3.0) in
+    let _3 = ox_f32_set_le(w, 12, 0.5) in
+    let shape_i64 = buf_new(16) in
+    let _s0 = buf_set_u64le(shape_i64, 0, 0 - 1) in
+    let _s1 = buf_set_u64le(shape_i64, 8, 2) in
+    let spec = {
+        ir_version: 9,
+        opset: 21,
+        name: "lume_ox_test",
+        inputs: [{name: "X", dtype: "f32", shape: ["N", 2]}],
+        outputs: [{name: "Y", dtype: "f32", shape: ["N", 2]}],
+        nodes: [
+            {op: "Reshape", name: "r0", inputs: ["X", "S"], outputs: ["X1"], attrs: Nil},
+            {op: "Gemm", name: "g0", inputs: ["X1", "W", "B"], outputs: ["G"], attrs: [
+                {name: "alpha", kind: "f", val: 1.5},
+                {name: "beta", kind: "f", val: 0.5},
+                {name: "transA", kind: "i", val: 0},
+                {name: "transB", kind: "i", val: 1}
+            ]},
+            {op: "MatMul", name: "m0", inputs: ["G", "W"], outputs: ["M"], attrs: Nil},
+            {op: "Add", name: "a0", inputs: ["M", "B"], outputs: ["A"], attrs: Nil},
+            {op: "Relu", name: "rl0", inputs: ["A"], outputs: ["R"], attrs: Nil},
+            {op: "Softmax", name: "sm0", inputs: ["R"], outputs: ["Y"], attrs: [{name: "axis", kind: "i", val: 0 - 1}]}
+        ],
+        initializers: [
+            {name: "W", dtype: "f32", dims: [2, 2], raw_data: w},
+            {name: "B", dtype: "f32", dims: [2], raw_data: ox_buf_slice(w, 0, 8)},
+            {name: "S", dtype: "i64", dims: [2], raw_data: shape_i64}
+        ]
+    } in
+    let p = "build/ox_rt_" + str(os_getpid()) + ".onnx" in
+    let wr = ox_write_file(p, spec) in
+    let rd = ox_read_file(p) in
+    let _rm = fs_remove(p) in
+    let m = rd.model in
+    let n_gemm = if rd.ok then ox_nth(m.nodes, 1, None) else None in
+    let n_sm = if rd.ok then ox_nth(m.nodes, 5, None) else None in
+    let t_w = if rd.ok then ox_nth(m.initializers, 0, None) else None in
+    let t_s = if rd.ok then ox_nth(m.initializers, 2, None) else None in
+    let a_alpha = if n_gemm != None then ox_find_attr(n_gemm.attrs, "alpha") else None in
+    let a_axis = if n_sm != None then ox_find_attr(n_sm.attrs, "axis") else None in
+    wr.ok and rd.ok and
+    m.ir_version == 9 and m.opset == 21 and m.name == "lume_ox_test" and
+    ox_len(m.nodes) == 6 and ox_len(m.initializers) == 3 and
+    ox_eq_dims((ox_nth(m.inputs, 0, None)).shape, ["N", 2]) and
+    ox_eq_dims((ox_nth(m.outputs, 0, None)).shape, ["N", 2]) and
+    n_gemm.op == "Gemm" and a_alpha != None and ox_abs_f(a_alpha.val - 1.5) < 0.0001 and
+    n_sm.op == "Softmax" and a_axis != None and a_axis.val == (0 - 1) and
+    ox_abs_f(ox_f32_get_le(t_w.raw_data, 4) - (0.0 - 2.25)) < 0.0001 and
+    buf_get_u64le(t_s.raw_data, 0) == (0 - 1) and buf_get_u64le(t_s.raw_data, 8) == 2
+
+fn ox_mk_overlong(n, last_b) =
+    let b = buf_new(n) in
+    let _f = ox_fill_cont(b, 0, n - 1) in
+    let _l = buf_set(b, n - 1, last_b) in
+    b
+
+fn ox_fill_cont(b, i, n) =
+    if i >= n then 0
+    else
+        let _w = buf_set(b, i, 128) in
+        ox_fill_cont(b, i + 1, n)
+
+fn test_ox_negative_truncated_and_overlong_varint() =
+    let empty = ox_decode_model(buf_new(0)) in
+    let trunc_vi = ox_decode_varint(ox_mk_overlong(3, 128), 0, 3) in
+    let over_11 = ox_decode_varint(ox_mk_overlong(11, 1), 0, 11) in
+    let over_10 = ox_decode_varint(ox_mk_overlong(10, 2), 0, 10) in
+    let bad_f0 = ox_decode_model(ox_encode_varint(0)) in
+    let bad_wt = ox_decode_model(ox_encode_varint(11)) in
+    let trunc_ld = buf_new(3) in
+    let _t0 = buf_set(trunc_ld, 0, 58) in
+    let _t1 = buf_set(trunc_ld, 1, 20) in
+    let _t2 = buf_set(trunc_ld, 2, 1) in
+    let r_tld = ox_decode_model(trunc_ld) in
+    let bad_op_spec = {
+        ir_version: 9, opset: 21, name: "bad",
+        inputs: Nil, outputs: Nil,
+        nodes: [{op: "Conv", name: "c0", inputs: ["X"], outputs: ["Y"], attrs: Nil}],
+        initializers: Nil
+    } in
+    let r_op = ox_encode_model(bad_op_spec) in
+    let bad_raw = {name: "W", dtype: "f32", dims: [2, 2], raw_data: buf_new(12)} in
+    let r_raw = ox_validate_tensor(bad_raw) in
+    let good_spec = {
+        ir_version: 9, opset: 21, name: "ok",
+        inputs: [{name: "X", dtype: "f32", shape: ["N", 2]}],
+        outputs: [{name: "Y", dtype: "f32", shape: ["N", 2]}],
+        nodes: [{op: "Relu", name: "r0", inputs: ["X"], outputs: ["Y"], attrs: Nil}],
+        initializers: Nil
+    } in
+    let full = ox_encode_model(good_spec) in
+    let cut = ox_decode_model(ox_buf_slice(full.buf, 0, buf_len(full.buf) - 1)) in
+    not empty.ok and
+    not trunc_vi.ok and
+    not over_11.ok and
+    not over_10.ok and
+    not bad_f0.ok and
+    not bad_wt.ok and
+    not r_tld.ok and
+    not r_op.ok and
+    not r_raw.ok and
+    full.ok and not cut.ok
+
+fn test_ox_varint_negative_and_packed_fields() =
+    let enc_m1 = ox_encode_varint(0 - 1) in
+    let dec_m1 = ox_decode_varint(enc_m1, 0, buf_len(enc_m1)) in
+    let packed_t = ox_buf_concat([
+        ox_pb_bytes(1, ox_buf_concat([ox_encode_varint(2), ox_encode_varint(1)])),
+        ox_pb_varint(2, 1),
+        ox_pb_bytes(4, ox_buf_concat([ox_f32_buf(2.0), ox_f32_buf(0.0 - 4.0)])),
+        ox_pb_str(8, "P")
+    ]) in
+    let t0 = {name: "", dc: 0, dims: Nil, raw: buf_new(0), has_raw: false, f32s: Nil, i32s: Nil, i64s: Nil, f64s: Nil} in
+    let dt = ox_dec_tensor_lp(packed_t, 0, buf_len(packed_t), t0) in
+    buf_len(enc_m1) == 10 and dec_m1.ok and dec_m1.val == (0 - 1) and
+    dt.ok and dt.tensor.name == "P" and dt.tensor.dtype == "f32" and
+    ox_eq_dims(dt.tensor.dims, [2, 1]) and
+    buf_len(dt.tensor.raw_data) == 8 and
+    ox_abs_f(ox_f32_get_le(dt.tensor.raw_data, 0) - 2.0) < 0.0001 and
+    ox_abs_f(ox_f32_get_le(dt.tensor.raw_data, 4) - (0.0 - 4.0)) < 0.0001
