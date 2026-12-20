@@ -596,6 +596,133 @@ fn nda_matmul(a0, b0) =
             let _r = nda_mm_batch_lp(st, 0, nda_prod(batch_out)) in
             {dtype: dt, shape: out_shape, strides: nda_contig_strides(out_shape), offset: 0, buf: out_buf}
 
+## --- J/APL rank operators (nda_rank / nda_rank2) -----------------------------
+
+fn nda_fmt_ints_go(xs, first) = match xs
+    Nil        => ""
+    Cons(h, t) => (if first then "" else ", ") + str(h) + nda_fmt_ints_go(t, false)
+
+fn nda_fmt_shape(sh) = "[" + nda_fmt_ints_go(sh, true) + "]"
+
+fn nda_is_array(x) = __lume_isty(x, ",dtype,shape,strides,offset,buf,") == 1
+
+fn nda_eff_rank(ndim, k) =
+    if k >= 0 then
+        if k > ndim then ndim else k
+    else
+        let c = ndim + k in
+        if c < 0 then 0 else c
+
+fn nda_dot_int(a, b, acc) = match a
+    Nil        => acc
+    Cons(x, r) => match b
+        Nil        => acc
+        Cons(y, s) => nda_dot_int(r, s, acc + x * y)
+
+fn nda_lin_to_idx_rev(rshape, lin, acc) = match rshape
+    Nil        => acc
+    Cons(d, r) => nda_lin_to_idx_rev(r, lin / d, Cons(lin % d, acc))
+
+fn nda_lin_to_idx(shape, lin) = nda_lin_to_idx_rev(nda_rev(shape), lin, Nil)
+
+fn nda_cell_at(a, flen, fstrides, fidx) =
+    let off = nda_dot_int(fidx, fstrides, a.offset) in
+    {dtype: a.dtype, shape: nda_drop(a.shape, flen), strides: nda_drop(a.strides, flen), offset: off, buf: a.buf}
+
+fn nda_as_cell(res, fallback_dt) =
+    if nda_is_array(res) then res
+    else nda_from_flat(Cons(res, Nil), Nil, fallback_dt)
+
+fn nda_copy_cell_lp(out_buf, out_dt, out_base, src, i, total) =
+    if i >= total then out_buf
+    else
+        let v = nda_buf_read_val(src.buf, src.dtype, nda_elem_off(src, i)) in
+        let _w = nda_buf_write_val(out_buf, out_dt, out_base + i, v) in
+        nda_copy_cell_lp(out_buf, out_dt, out_base, src, i + 1, total)
+
+fn nda_rank1_lp(f, a, frame, flen, fstrides, lin, ncells, r_shape, csz, out_buf, out_dt) =
+    if lin >= ncells then
+        let out_shape = nda_app(frame, r_shape) in
+        {dtype: out_dt, shape: out_shape, strides: nda_contig_strides(out_shape), offset: 0, buf: out_buf}
+    else
+        let fidx = nda_lin_to_idx(frame, lin) in
+        let cell = nda_cell_at(a, flen, fstrides, fidx) in
+        let res = nda_as_cell(f(cell), a.dtype) in
+        if not nda_eq_int_list(res.shape, r_shape) then
+            ctfail("ndarray: nda_rank cell result shape mismatch: " + nda_fmt_shape(r_shape) + " vs " + nda_fmt_shape(res.shape) + "\n")
+        else
+            let _cp = nda_copy_cell_lp(out_buf, out_dt, lin * csz, res, 0, csz) in
+            nda_rank1_lp(f, a, frame, flen, fstrides, lin + 1, ncells, r_shape, csz, out_buf, out_dt)
+
+## Apply `f` to every k-cell of `a` (J/APL rank operator) and assemble the results along the frame.
+## Negative `k` counts from the outer end (`max(0, ndim + k)`); `k > ndim` clamps to `ndim` (empty frame `[]`).
+fn nda_rank(f, k, a) =
+    let r = nda_ndim(a) in
+    let c = nda_eff_rank(r, k) in
+    let fl = r - c in
+    let frame = nda_take(a.shape, fl) in
+    let fstrides = nda_take(a.strides, fl) in
+    let ncells = nda_prod(frame) in
+    if ncells == 0 then nda_new(frame, a.dtype)
+    else
+        let fidx0 = nda_lin_to_idx(frame, 0) in
+        let cell0 = nda_cell_at(a, fl, fstrides, fidx0) in
+        let res0 = nda_as_cell(f(cell0), a.dtype) in
+        let r_shape = res0.shape in
+        let out_dt = res0.dtype in
+        let csz = nda_prod(r_shape) in
+        let out_buf = buf_new(ncells * csz * nda_dtype_size(out_dt)) in
+        let _cp = nda_copy_cell_lp(out_buf, out_dt, 0, res0, 0, csz) in
+        nda_rank1_lp(f, a, frame, fl, fstrides, 1, ncells, r_shape, csz, out_buf, out_dt)
+
+fn nda_rank2_lp(f, a, b, base_dt, frame, na, fsa, nb, fsb, lin, ncells, r_shape, csz, out_buf, out_dt) =
+    if lin >= ncells then
+        let out_shape = nda_app(frame, r_shape) in
+        {dtype: out_dt, shape: out_shape, strides: nda_contig_strides(out_shape), offset: 0, buf: out_buf}
+    else
+        let idx = nda_lin_to_idx(frame, lin) in
+        let ca = nda_cell_at(a, na, fsa, nda_take(idx, na)) in
+        let cb = nda_cell_at(b, nb, fsb, nda_take(idx, nb)) in
+        let res = nda_as_cell(f(ca, cb), base_dt) in
+        if not nda_eq_int_list(res.shape, r_shape) then
+            ctfail("ndarray: nda_rank2 cell result shape mismatch: " + nda_fmt_shape(r_shape) + " vs " + nda_fmt_shape(res.shape) + "\n")
+        else
+            let _cp = nda_copy_cell_lp(out_buf, out_dt, lin * csz, res, 0, csz) in
+            nda_rank2_lp(f, a, b, base_dt, frame, na, fsa, nb, fsb, lin + 1, ncells, r_shape, csz, out_buf, out_dt)
+
+## Apply binary `f` to matched (ka, kb)-cells of `a` and `b` using J/APL frame-prefix agreement.
+## Frames that do not share a common prefix fail with both frame shapes printed.
+fn nda_rank2(f, ka, kb, a, b) =
+    let ra = nda_ndim(a) in
+    let rb = nda_ndim(b) in
+    let ca = nda_eff_rank(ra, ka) in
+    let cb = nda_eff_rank(rb, kb) in
+    let na = ra - ca in
+    let nb = rb - cb in
+    let fa = nda_take(a.shape, na) in
+    let fb = nda_take(b.shape, nb) in
+    let m = if na < nb then na else nb in
+    if not nda_eq_int_list(nda_take(fa, m), nda_take(fb, m)) then
+        ctfail("ndarray: nda_rank2 frame mismatch: " + nda_fmt_shape(fa) + " vs " + nda_fmt_shape(fb) + " (input shapes " + nda_fmt_shape(a.shape) + " and " + nda_fmt_shape(b.shape) + ")\n")
+    else
+        let frame = if na >= nb then fa else fb in
+        let fsa = nda_take(a.strides, na) in
+        let fsb = nda_take(b.strides, nb) in
+        let base_dt = nda_promote_dt(a.dtype, b.dtype) in
+        let ncells = nda_prod(frame) in
+        if ncells == 0 then nda_new(frame, base_dt)
+        else
+            let idx0 = nda_lin_to_idx(frame, 0) in
+            let ca0 = nda_cell_at(a, na, fsa, nda_take(idx0, na)) in
+            let cb0 = nda_cell_at(b, nb, fsb, nda_take(idx0, nb)) in
+            let res0 = nda_as_cell(f(ca0, cb0), base_dt) in
+            let r_shape = res0.shape in
+            let out_dt = res0.dtype in
+            let csz = nda_prod(r_shape) in
+            let out_buf = buf_new(ncells * csz * nda_dtype_size(out_dt)) in
+            let _cp = nda_copy_cell_lp(out_buf, out_dt, 0, res0, 0, csz) in
+            nda_rank2_lp(f, a, b, base_dt, frame, na, fsa, nb, fsb, 1, ncells, r_shape, csz, out_buf, out_dt)
+
 ## --- Axis reductions (sum, mean, max) ----------------------------------------
 
 fn nda_norm_axis(axis, ndim) =
@@ -1750,3 +1877,95 @@ fn test_nda_acceptance_xor_mlp_training() =
     let dt = os_monotonic_ns() / 1000000 - t0 in
     let _l = fs_append_sync("/dev/stdout", "nda xor: loss_before=" + f64_str(loss_before, 6) + " loss_after=" + f64_str(loss_after, 6) + " acc=" + str(correct) + "/16 ms=" + str(dt) + "\n") in
     ok_st and ok_ox and loss_before > 0.3 and loss_after < 0.05 and correct == 16
+
+fn nda_has_sub_str(s, sub) =
+    let ns = count(s) in
+    let np = count(sub) in
+    if np == 0 then true
+    else nda_has_sub_at(s, sub, ns, np, 0)
+
+fn nda_has_sub_at(s, sub, ns, np, i) =
+    if i + np > ns then false
+    else if slice(s, i, i + np) == sub then true
+    else nda_has_sub_at(s, sub, ns, np, i + 1)
+
+fn nda_seq_arr(shape, dtype) =
+    let n = nda_prod(shape) in
+    let xs = nda_seq_list(1, n, Nil) in
+    nda_from_flat(xs, shape, dtype)
+
+fn nda_seq_list(i, n, acc) =
+    if i > n then nda_rev(acc)
+    else nda_seq_list(i + 1, n, Cons(f64(i), acc))
+
+fn test_nda_rank_monadic_rows_cols_norms_neg_over_empty() =
+    let m = nda_from_list([[3.0, 4.0], [5.0, 12.0], [8.0, 15.0]], "f64") in
+    let row_sums = nda_rank(nda_sum, 1, m) in
+    let exp_rows = nda_sum_axis(m, 1, 0) in
+    let col_sums = nda_rank(nda_sum, 1, nda_T(m)) in
+    let exp_cols = nda_sum_axis(m, 0, 0) in
+    let norm_fn = |r| f64_sqrt(nda_sum(nda_mul(r, r))) in
+    let norms = nda_rank(norm_fn, 1, m) in
+    let a3 = nda_seq_arr([2, 3, 4], "f64") in
+    let neg1 = nda_rank(nda_sum, 0 - 1, a3) in
+    let neg2 = nda_rank(nda_sum, 0 - 2, a3) in
+    let neg5 = nda_rank(|c| nda_scale(c, 2.0), 0 - 5, a3) in
+    let over = nda_rank(nda_sum, 5, m) in
+    let empty_f = nda_rank(nda_sum, 2, m) in
+    nda_eq_int_list(row_sums.shape, [3]) and
+    nda_arr_approx(row_sums, exp_rows, 0.0000001) and
+    nda_eq_int_list(col_sums.shape, [2]) and
+    nda_arr_approx(col_sums, exp_cols, 0.0000001) and
+    nda_eq_int_list(norms.shape, [3]) and
+    nda_approx(nda_get(norms, [0]), 5.0, 0.0000001) and
+    nda_approx(nda_get(norms, [1]), 13.0, 0.0000001) and
+    nda_approx(nda_get(norms, [2]), 17.0, 0.0000001) and
+    nda_eq_int_list(neg1.shape, [2]) and
+    nda_arr_approx(neg1, nda_sum_axis(nda_sum_axis(a3, 2, 0), 1, 0), 0.0000001) and
+    nda_eq_int_list(neg2.shape, [2, 3]) and
+    nda_arr_approx(neg2, nda_sum_axis(a3, 2, 0), 0.0000001) and
+    nda_eq_int_list(neg5.shape, [2, 3, 4]) and
+    nda_arr_approx(neg5, nda_scale(a3, 2.0), 0.0000001) and
+    nda_eq_int_list(over.shape, Nil) and
+    nda_approx(nda_get(over, Nil), nda_sum(m), 0.0000001) and
+    nda_eq_int_list(empty_f.shape, Nil) and
+    nda_approx(nda_get(empty_f, Nil), nda_sum(m), 0.0000001)
+
+fn test_nda_rank2_batched_matmul_prefix_empty_and_mismatch() =
+    let ba = nda_seq_arr([3, 2, 4], "f64") in
+    let bb = nda_scale(nda_seq_arr([3, 4, 2], "f64"), 0.5) in
+    let r_batch = nda_rank2(nda_matmul, 2, 2, ba, bb) in
+    let exp_batch = nda_matmul(ba, bb) in
+    let pa = nda_seq_arr([2, 3, 2, 4], "f64") in
+    let pb = nda_scale(nda_seq_arr([2, 4, 2], "f64"), 0.25) in
+    let r_pfx = nda_rank2(nda_matmul, 2, 2, pa, pb) in
+    let p_chk =
+        nda_arr_approx(
+            nda_cell_at(r_pfx, 2, r_pfx.strides, [0, 2]),
+            nda_matmul(nda_cell_at(pa, 2, pa.strides, [0, 2]), nda_cell_at(pb, 1, pb.strides, [0])),
+            0.0000001
+        ) and
+        nda_arr_approx(
+            nda_cell_at(r_pfx, 2, r_pfx.strides, [1, 1]),
+            nda_matmul(nda_cell_at(pa, 2, pa.strides, [1, 1]), nda_cell_at(pb, 1, pb.strides, [1])),
+            0.0000001
+        ) in
+    let mb = nda_scale(nda_seq_arr([4, 2], "f64"), 0.1) in
+    let r_ef1 = nda_rank2(nda_matmul, 2, 2, ba, mb) in
+    let r_ef2 = nda_rank2(nda_matmul, 2, 2, nda_seq_arr([2, 4], "f64"), mb) in
+    let ef_chk =
+        nda_eq_int_list(r_ef1.shape, [3, 2, 2]) and
+        nda_arr_approx(nda_cell_at(r_ef1, 1, r_ef1.strides, [2]), nda_matmul(nda_cell_at(ba, 1, ba.strides, [2]), mb), 0.0000001) and
+        nda_eq_int_list(r_ef2.shape, [2, 2]) and
+        nda_arr_approx(r_ef2, nda_matmul(nda_seq_arr([2, 4], "f64"), mb), 0.0000001) in
+    let bad_msg =
+        if __lume_try_begin() == 0 then
+            let _x = nda_rank2(nda_add, 1, 1, nda_zeros([2, 3, 4], "f64"), nda_zeros([2, 5, 4], "f64")) in
+            let _e = __lume_try_end() in
+            ""
+        else __lume_try_msg() in
+    nda_eq_int_list(r_batch.shape, [3, 2, 2]) and
+    nda_arr_approx(r_batch, exp_batch, 0.0000001) and
+    nda_eq_int_list(r_pfx.shape, [2, 3, 2, 2]) and
+    p_chk and ef_chk and
+    nda_has_sub_str(bad_msg, "[2, 3]") and nda_has_sub_str(bad_msg, "[2, 5]")
