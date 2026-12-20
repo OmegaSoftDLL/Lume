@@ -1,0 +1,789 @@
+## repl_loop.src -- Freestanding-safe serial line framing & stateful Lume-subset REPL evaluator (K3).
+## Prefix: sr_.
+##
+## Designed with ZERO mutual recursion (passes kernel [K0006]) and ZERO hosted-only runtime
+## dependencies (no buf_*, f64, __lume_try_*, __lume_cell_*, os_*, fs_*), so the exact same
+## module runs both inside `@freestanding` x86-64 kernels and under `lume test --own`.
+##
+## Supported REPL commands/forms:
+##   let <name> = <expr>           bind or update persistent variable
+##   fn <name>(p1, p2) = <expr>    define persistent function (called with step/depth limits)
+##   print <expr>                  evaluate and print value
+##   <expr>                        evaluate expression and print value
+##   if <c> then <a> else <b>      conditional expression (branching)
+##   :vars                         list bound variables
+##   :reset                        clear variables and functions
+##   :quit                         signal kernel/host loop to exit cleanly
+##
+## Note: Why not `use std/embed` inside `main.src`?
+##   `embed.src` depends on `lumec` (mutually recursive -> rejected by [K0006]),
+##   `f64`, `__lume_try_*`, and `__lume_cell_*`, which are omitted from `@freestanding`
+##   kernels (`05_codegen.src:3504,3545`). `repl_embed_test.src` drives `embed.src`
+##   through the exact same `sr_run_stream` / `sr_feed_byte` framing loop on hosted OSes.
+
+## --- Tiny pure list/string helpers (all leaf or direct self-tail-recursive) ---
+
+fn sr_rev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => sr_rev_go(t, Cons(h, acc))
+
+fn sr_rev(xs) = sr_rev_go(xs, Nil)
+
+fn sr_len_go(xs, n) = match xs
+    Nil        => n
+    Cons(_h, t) => sr_len_go(t, n + 1)
+
+fn sr_len(xs) = sr_len_go(xs, 0)
+
+fn sr_app_go(r, b) = match r
+    Nil        => b
+    Cons(h, t) => sr_app_go(t, Cons(h, b))
+
+fn sr_app(a, b) = sr_app_go(sr_rev(a), b)
+
+fn sr_trim_l(s, i, n) =
+    if i < n and (ord_at(s, i) == 32 or ord_at(s, i) == 9 or ord_at(s, i) == 13 or ord_at(s, i) == 10) then
+        sr_trim_l(s, i + 1, n)
+    else i
+
+fn sr_trim_r(s, j) =
+    if j > 0 and (ord_at(s, j - 1) == 32 or ord_at(s, j - 1) == 9 or ord_at(s, j - 1) == 13 or ord_at(s, j - 1) == 10) then
+        sr_trim_r(s, j - 1)
+    else j
+
+fn sr_trim(s) =
+    let n = count(s) in
+    let a = sr_trim_l(s, 0, n) in
+    let b = sr_trim_r(s, n) in
+    if b <= a then "" else slice(s, a, b)
+
+fn sr_is_digit(c) = c >= 48 and c <= 57
+fn sr_is_alpha(c) = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+fn sr_is_alnum(c) = sr_is_alpha(c) or sr_is_digit(c)
+
+fn sr_kv_get(kvs, key) = match kvs
+    Nil        => {found: false, val: {kind: "unit", iv: 0, sv: "", bv: false}}
+    Cons(h, t) => if h.k == key then {found: true, val: h.v} else sr_kv_get(t, key)
+
+fn sr_kv_set_go(kvs, key, val, acc, replaced) = match kvs
+    Nil        => sr_rev(if replaced then acc else Cons({k: key, v: val}, acc))
+    Cons(h, t) =>
+        if h.k == key then sr_kv_set_go(t, key, val, Cons({k: key, v: val}, acc), true)
+        else sr_kv_set_go(t, key, val, Cons(h, acc), replaced)
+
+fn sr_kv_set(kvs, key, val) = sr_kv_set_go(kvs, key, val, Nil, false)
+
+fn sr_fn_get(fns, name) = match fns
+    Nil        => {found: false, fn_def: {name: "", params: Nil, body: Nil}}
+    Cons(h, t) => if h.name == name then {found: true, fn_def: h} else sr_fn_get(t, name)
+
+fn sr_fn_set_go(fns, fd, acc, replaced) = match fns
+    Nil        => sr_rev(if replaced then acc else Cons(fd, acc))
+    Cons(h, t) =>
+        if h.name == fd.name then sr_fn_set_go(t, fd, Cons(fd, acc), true)
+        else sr_fn_set_go(t, fd, Cons(h, acc), replaced)
+
+fn sr_fn_set(fns, fd) = sr_fn_set_go(fns, fd, Nil, false)
+
+## --- Values & formatting -----------------------------------------------------
+
+fn sr_vint(n) = {kind: "int", iv: n, sv: "", bv: false}
+fn sr_vstr(s) = {kind: "str", iv: 0, sv: s, bv: false}
+fn sr_vbool(b) = {kind: "bool", iv: 0, sv: "", bv: b}
+fn sr_vunit() = {kind: "unit", iv: 0, sv: "", bv: false}
+
+fn sr_fmt_val(v) =
+    if v.kind == "int" then str(v.iv)
+    else if v.kind == "str" then v.sv
+    else if v.kind == "bool" then (if v.bv then "true" else "false")
+    else ""
+
+fn sr_fmt_vars_go(kvs, acc) = match kvs
+    Nil        => acc
+    Cons(h, t) =>
+        let item = h.k + "=" + sr_fmt_val(h.v) in
+        sr_fmt_vars_go(t, if acc == "" then item else acc + " " + item)
+
+## --- Checked 64-bit signed arithmetic (never traps) --------------------------
+
+fn sr_i64_max() = 9223372036854775807
+fn sr_i64_min() = 0 - 9223372036854775807 - 1
+
+fn sr_chk_add(a, b) =
+    if b > 0 and a > sr_i64_max() - b then {ok: false, val: 0, err: "integer overflow in +"}
+    else if b < 0 and a < sr_i64_min() - b then {ok: false, val: 0, err: "integer overflow in +"}
+    else {ok: true, val: a + b, err: ""}
+
+fn sr_chk_sub(a, b) =
+    if b < 0 and a > sr_i64_max() + b then {ok: false, val: 0, err: "integer overflow in -"}
+    else if b > 0 and a < sr_i64_min() + b then {ok: false, val: 0, err: "integer overflow in -"}
+    else {ok: true, val: a - b, err: ""}
+
+fn sr_chk_mul(a, b) =
+    if a == 0 or b == 0 then {ok: true, val: 0, err: ""}
+    else if a == 0 - 1 and b == sr_i64_min() then {ok: false, val: 0, err: "integer overflow in *"}
+    else if b == 0 - 1 and a == sr_i64_min() then {ok: false, val: 0, err: "integer overflow in *"}
+    else if a > 0 and b > 0 and a > sr_i64_max() / b then {ok: false, val: 0, err: "integer overflow in *"}
+    else if a > 0 and b < 0 and b < sr_i64_min() / a then {ok: false, val: 0, err: "integer overflow in *"}
+    else if a < 0 and b > 0 and a < sr_i64_min() / b then {ok: false, val: 0, err: "integer overflow in *"}
+    else if a < 0 and b < 0 and a < sr_i64_max() / b then {ok: false, val: 0, err: "integer overflow in *"}
+    else {ok: true, val: a * b, err: ""}
+
+fn sr_chk_div(a, b) =
+    if b == 0 then {ok: false, val: 0, err: "division by zero"}
+    else if a == sr_i64_min() and b == 0 - 1 then {ok: false, val: 0, err: "integer overflow in /"}
+    else {ok: true, val: a / b, err: ""}
+
+fn sr_chk_mod(a, b) =
+    if b == 0 then {ok: false, val: 0, err: "modulo by zero"}
+    else if a == sr_i64_min() and b == 0 - 1 then {ok: true, val: 0, err: ""}
+    else {ok: true, val: a % b, err: ""}
+
+## --- Serial line framing (shared by kernel UART loop and hosted tests) -------
+
+fn sr_buf_new(max_len) = {line: "", max_len: max_len, saw_cr: false}
+
+## Feed one byte (0..255) into line buffer.
+## Returns `{buf, ready, line, ctrl_c, echo}`.
+fn sr_feed_byte(fb, raw) =
+    let b = bit_and(raw, 255) in
+    if b == 3 then
+        ## Ctrl-C resets current line
+        {buf: {fb with line: "", saw_cr: false}, ready: false, line: "", ctrl_c: true, echo: "^C\r\n"}
+    else if b == 13 then
+        ## CR completes line; ignore an immediately following LF
+        {buf: {fb with line: "", saw_cr: true}, ready: true, line: fb.line, ctrl_c: false, echo: "\r\n"}
+    else if b == 10 then
+        if fb.saw_cr then
+            {buf: {fb with saw_cr: false}, ready: false, line: "", ctrl_c: false, echo: ""}
+        else
+            {buf: {fb with line: "", saw_cr: false}, ready: true, line: fb.line, ctrl_c: false, echo: "\r\n"}
+    else if b == 8 or b == 127 then
+        let n = count(fb.line) in
+        let next = if n > 0 then slice(fb.line, 0, n - 1) else "" in
+        {buf: {fb with line: next, saw_cr: false}, ready: false, line: "", ctrl_c: false, echo: if n > 0 then chr(8) + " " + chr(8) else ""}
+    else if b >= 32 and b <= 126 then
+        if count(fb.line) >= fb.max_len then
+            {buf: {fb with saw_cr: false}, ready: false, line: "", ctrl_c: false, echo: ""}
+        else
+            let ch = chr(b) in
+            {buf: {fb with line: fb.line + ch, saw_cr: false}, ready: false, line: "", ctrl_c: false, echo: ch}
+    else
+        {buf: {fb with saw_cr: false}, ready: false, line: "", ctrl_c: false, echo: ""}
+
+## Stream driver: feeds every byte of `text` through `sr_feed_byte` and invokes `eval_fn(st, line)`.
+fn sr_stream_go(eval_fn, st, fb, text, i, n, outs, errs, quit) =
+    if quit then
+        {st: st, outs: sr_rev(outs), errs: sr_rev(errs), quit: true}
+    else if i >= n then
+        let rem = sr_trim(fb.line) in
+        if rem == "" then
+            {st: st, outs: sr_rev(outs), errs: sr_rev(errs), quit: false}
+        else
+            let r = eval_fn(st, rem) in
+            {
+                st: r.st,
+                outs: sr_rev(if r.out != "" then Cons(r.out, outs) else outs),
+                errs: sr_rev(if r.err != "" then Cons(r.err, errs) else errs),
+                quit: r.quit
+            }
+    else
+        let fr = sr_feed_byte(fb, ord_at(text, i)) in
+        if fr.ready then
+            let r = eval_fn(st, fr.line) in
+            sr_stream_go(
+                eval_fn,
+                r.st,
+                fr.buf,
+                text,
+                i + 1,
+                n,
+                if r.out != "" then Cons(r.out, outs) else outs,
+                if r.err != "" then Cons(r.err, errs) else errs,
+                r.quit
+            )
+        else
+            sr_stream_go(eval_fn, st, fr.buf, text, i + 1, n, outs, errs, false)
+
+fn sr_run_stream(eval_fn, st, text) =
+    sr_stream_go(eval_fn, st, sr_buf_new(256), text, 0, count(text), Nil, Nil, false)
+
+## --- Lexer (single self-tail-recursive loop) ---------------------------------
+
+fn sr_scan_num(s, i, n) =
+    if i < n and sr_is_digit(ord_at(s, i)) then sr_scan_num(s, i + 1, n) else i
+
+fn sr_scan_id(s, i, n) =
+    if i < n and sr_is_alnum(ord_at(s, i)) then sr_scan_id(s, i + 1, n) else i
+
+fn sr_scan_str(s, i, n, acc) =
+    if i >= n then {ok: false, next: n, val: "", err: "unterminated string literal"}
+    else
+        let c = ord_at(s, i) in
+        if c == 34 then {ok: true, next: i + 1, val: acc, err: ""}
+        else if c == 92 and i + 1 < n then
+            let nc = ord_at(s, i + 1) in
+            let ch = if nc == 110 then "\n" else if nc == 114 then "\r" else if nc == 116 then "\t" else chr(nc) in
+            sr_scan_str(s, i + 2, n, acc + ch)
+        else
+            sr_scan_str(s, i + 1, n, acc + chr(c))
+
+fn sr_lex_go(s, i, n, acc, max_toks) =
+    if sr_len(acc) > max_toks then
+        {ok: false, toks: Nil, err: "memory limit exceeded (too many tokens)"}
+    else if i >= n then
+        {ok: true, toks: sr_rev(acc), err: ""}
+    else
+        let c = ord_at(s, i) in
+        if c == 32 or c == 9 or c == 13 or c == 10 then
+            sr_lex_go(s, i + 1, n, acc, max_toks)
+        else if sr_is_digit(c) then
+            let j = sr_scan_num(s, i, n) in
+            sr_lex_go(s, j, n, Cons({k: "int", t: slice(s, i, j)}, acc), max_toks)
+        else if sr_is_alpha(c) then
+            let j = sr_scan_id(s, i, n) in
+            let w = slice(s, i, j) in
+            let kd = if w == "true" or w == "false" then "bool"
+                     else if w == "and" or w == "or" or w == "not" then "op"
+                     else if w == "if" or w == "then" or w == "else" or w == "let" or w == "fn" or w == "print" then "kw"
+                     else "id" in
+            sr_lex_go(s, j, n, Cons({k: kd, t: w}, acc), max_toks)
+        else if c == 34 then
+            let sr = sr_scan_str(s, i + 1, n, "") in
+            if not sr.ok then {ok: false, toks: Nil, err: sr.err}
+            else sr_lex_go(s, sr.next, n, Cons({k: "str", t: sr.val}, acc), max_toks)
+        else if i + 1 < n and (slice(s, i, i + 2) == "==" or slice(s, i, i + 2) == "!=" or slice(s, i, i + 2) == "<=" or slice(s, i, i + 2) == ">=") then
+            sr_lex_go(s, i + 2, n, Cons({k: "op", t: slice(s, i, i + 2)}, acc), max_toks)
+        else if c == 43 or c == 45 or c == 42 or c == 47 or c == 37 or c == 60 or c == 62 then
+            sr_lex_go(s, i + 1, n, Cons({k: "op", t: chr(c)}, acc), max_toks)
+        else if c == 40 or c == 41 or c == 44 or c == 61 then
+            sr_lex_go(s, i + 1, n, Cons({k: "p", t: chr(c)}, acc), max_toks)
+        else
+            {ok: false, toks: Nil, err: "unexpected character '" + chr(c) + "'"}
+
+fn sr_lex(s, max_toks) = sr_lex_go(s, 0, count(s), Nil, max_toks)
+
+## --- Shunting-Yard compiler to flat bytecode (zero mutual recursion) ---------
+## Instructions:
+##   {op: "push", val} | {op: "load", name} | {op: "bin", name} | {op: "un", name}
+##   {op: "call", name, argc} | {op: "jif", tgt} | {op: "jmp", tgt}
+##   {op: "mark"} (internal)
+
+fn sr_prec(op) =
+    if op == "or" then 1
+    else if op == "and" then 2
+    else if op == "==" or op == "!=" then 3
+    else if op == "<" or op == "<=" or op == ">" or op == ">=" then 4
+    else if op == "+" or op == "-" then 5
+    else if op == "*" or op == "/" or op == "%" then 6
+    else if op == "neg" or op == "not" then 7
+    else 0
+
+fn sr_is_right_assoc(op) = op == "neg" or op == "not"
+
+fn sr_pop_ops_prec(op_st, out, cur_op) = match op_st
+    Nil => {ops: Nil, out: out}
+    Cons(top, rest) =>
+        if top.kind != "op" then {ops: op_st, out: out}
+        else
+            let tp = sr_prec(top.t) in
+            let cp = sr_prec(cur_op) in
+            let should_pop = if sr_is_right_assoc(cur_op) then tp > cp else tp >= cp in
+            if should_pop then
+                let ins = if top.t == "neg" or top.t == "not" then {op: "un", name: top.t, argc: 0, iv: 0, sv: "", bv: false}
+                          else {op: "bin", name: top.t, argc: 0, iv: 0, sv: "", bv: false} in
+                sr_pop_ops_prec(rest, Cons(ins, out), cur_op)
+            else
+                {ops: op_st, out: out}
+
+fn sr_pop_to_paren(op_st, out) = match op_st
+    Nil => {ok: false, ops: Nil, out: out, call_fn: false, fn_name: "", argc: 0, err: "unmatched ')'"}
+    Cons(top, rest) =>
+        if top.kind == "lp" then
+            match rest
+                Cons(fnm, rest2) =>
+                    if fnm.kind == "call" then
+                        let c_ins = {op: "call", name: fnm.t, argc: fnm.argc, iv: 0, sv: "", bv: false} in
+                        {ok: true, ops: rest2, out: Cons(c_ins, out), call_fn: true, fn_name: fnm.t, argc: fnm.argc, err: ""}
+                    else
+                        {ok: true, ops: rest, out: out, call_fn: false, fn_name: "", argc: 0, err: ""}
+                Nil =>
+                    {ok: true, ops: Nil, out: out, call_fn: false, fn_name: "", argc: 0, err: ""}
+        else if top.kind == "op" then
+            let ins = if top.t == "neg" or top.t == "not" then {op: "un", name: top.t, argc: 0, iv: 0, sv: "", bv: false}
+                      else {op: "bin", name: top.t, argc: 0, iv: 0, sv: "", bv: false} in
+            sr_pop_to_paren(rest, Cons(ins, out))
+        else
+            {ok: false, ops: Nil, out: out, call_fn: false, fn_name: "", argc: 0, err: "unexpected delimiter inside parentheses"}
+
+fn sr_pop_to_kw(op_st, out, stop_kind) = match op_st
+    Nil => {ok: false, ops: Nil, out: out, err: "unexpected '" + stop_kind + "' without matching 'if'"}
+    Cons(top, rest) =>
+        if top.kind == stop_kind then
+            {ok: true, ops: rest, out: out, err: ""}
+        else if top.kind == "op" then
+            let ins = if top.t == "neg" or top.t == "not" then {op: "un", name: top.t, argc: 0, iv: 0, sv: "", bv: false}
+                      else {op: "bin", name: top.t, argc: 0, iv: 0, sv: "", bv: false} in
+            sr_pop_to_kw(rest, Cons(ins, out), stop_kind)
+        else
+            {ok: false, ops: Nil, out: out, err: "unclosed expression before '" + stop_kind + "'"}
+
+fn sr_drain_ops(op_st, out) = match op_st
+    Nil => {ok: true, out: sr_rev(out), err: ""}
+    Cons(top, rest) =>
+        if top.kind == "op" then
+            let ins = if top.t == "neg" or top.t == "not" then {op: "un", name: top.t, argc: 0, iv: 0, sv: "", bv: false}
+                      else {op: "bin", name: top.t, argc: 0, iv: 0, sv: "", bv: false} in
+            sr_drain_ops(rest, Cons(ins, out))
+        else
+            {ok: false, out: Nil, err: "unclosed '(' or 'if'"}
+
+fn sr_bump_call_argc(op_st, acc) = match op_st
+    Nil => sr_rev(acc)
+    Cons(top, rest) =>
+        if top.kind == "call" then
+            sr_app(sr_rev(acc), Cons({top with argc: top.argc + 1}, rest))
+        else
+            sr_bump_call_argc(rest, Cons(top, acc))
+
+fn sr_patch_jump(code, at_idx, target, idx, acc) = match code
+    Nil => sr_rev(acc)
+    Cons(ins, r) =>
+        let ni = if idx == at_idx then {ins with argc: target} else ins in
+        sr_patch_jump(r, at_idx, target, idx + 1, Cons(ni, acc))
+
+fn sr_mk_push_int(v) = {op: "push_int", name: "", argc: 0, iv: v, sv: "", bv: false}
+fn sr_mk_push_str(v) = {op: "push_str", name: "", argc: 0, iv: 0, sv: v, bv: false}
+fn sr_mk_push_bool(v) = {op: "push_bool", name: "", argc: 0, iv: 0, sv: "", bv: v}
+fn sr_mk_load(nm) = {op: "load", name: nm, argc: 0, iv: 0, sv: "", bv: false}
+
+## Single-pass Shunting-Yard compiler supporting `if c then a else b` with jump patching.
+fn sr_compile_expr(toks, max_nodes) =
+    sr_compile_simple(toks, Nil, Nil, true, Nil, max_nodes)
+
+fn sr_close_if_e(ops, out, ifs) = match ops
+    Nil => {ops: Nil, out: out, ifs: ifs}
+    Cons(top, rest) =>
+        if top.kind == "if_e" then
+            match ifs
+                Cons(inf, ifs_rest) =>
+                    let end_pc = sr_len(out) in
+                    let patched = sr_rev(sr_patch_jump(sr_rev(out), inf.jmp, end_pc, 0, Nil)) in
+                    sr_close_if_e(rest, patched, ifs_rest)
+                Nil => {ops: rest, out: out, ifs: Nil}
+        else if top.kind == "op" then
+            let ins = if top.t == "neg" or top.t == "not" then {op: "un", name: top.t, argc: 0, iv: 0, sv: "", bv: false}
+                      else {op: "bin", name: top.t, argc: 0, iv: 0, sv: "", bv: false} in
+            sr_close_if_e(rest, Cons(ins, out), ifs)
+        else {ops: ops, out: out, ifs: ifs}
+
+fn sr_has_if_e(ops) = match ops
+    Nil => false
+    Cons(top, rest) =>
+        if top.kind == "if_e" then true
+        else if top.kind == "op" then sr_has_if_e(rest)
+        else false
+
+fn sr_compile_simple(toks, ops, out, expect_val, ifs, max_nodes) =
+    if sr_len(out) > max_nodes then
+        {ok: false, code: Nil, err: "memory limit exceeded (expression too large)"}
+    else match toks
+        Nil =>
+            if expect_val then {ok: false, code: Nil, err: "expected expression"}
+            else
+                let cl = sr_close_if_e(ops, out, ifs) in
+                if sr_len(cl.ifs) > 0 then {ok: false, code: Nil, err: "unclosed 'if' (missing 'else')"}
+                else
+                    let d = sr_drain_ops(cl.ops, cl.out) in
+                    if not d.ok then {ok: false, code: Nil, err: d.err}
+                    else {ok: true, code: d.out, err: ""}
+        Cons(tok, rest) =>
+            if tok.k == "int" then
+                if not expect_val then {ok: false, code: Nil, err: "unexpected number '" + tok.t + "'"}
+                else sr_compile_simple(rest, ops, Cons(sr_mk_push_int(toint(tok.t)), out), false, ifs, max_nodes)
+            else if tok.k == "str" then
+                if not expect_val then {ok: false, code: Nil, err: "unexpected string"}
+                else sr_compile_simple(rest, ops, Cons(sr_mk_push_str(tok.t), out), false, ifs, max_nodes)
+            else if tok.k == "bool" then
+                if not expect_val then {ok: false, code: Nil, err: "unexpected boolean '" + tok.t + "'"}
+                else sr_compile_simple(rest, ops, Cons(sr_mk_push_bool(tok.t == "true"), out), false, ifs, max_nodes)
+            else if tok.k == "id" then
+                if not expect_val then {ok: false, code: Nil, err: "unexpected identifier '" + tok.t + "'"}
+                else match rest
+                    Cons(nx, rest2) =>
+                        if nx.k == "p" and nx.t == "(" then
+                            match rest2
+                                Cons(nx2, rest3) =>
+                                    if nx2.k == "p" and nx2.t == ")" then
+                                        let cins = {op: "call", name: tok.t, argc: 0, iv: 0, sv: "", bv: false} in
+                                        sr_compile_simple(rest3, ops, Cons(cins, out), false, ifs, max_nodes)
+                                    else
+                                        let ops1 = Cons({kind: "lp", t: "(", argc: 0}, Cons({kind: "call", t: tok.t, argc: 1}, ops)) in
+                                        sr_compile_simple(rest2, ops1, out, true, ifs, max_nodes)
+                                Nil => {ok: false, code: Nil, err: "unclosed '(' in call to '" + tok.t + "'"}
+                        else
+                            sr_compile_simple(rest, ops, Cons(sr_mk_load(tok.t), out), false, ifs, max_nodes)
+                    Nil =>
+                        sr_compile_simple(Nil, ops, Cons(sr_mk_load(tok.t), out), false, ifs, max_nodes)
+            else if tok.k == "p" and tok.t == "(" then
+                if not expect_val then {ok: false, code: Nil, err: "unexpected '('"}
+                else sr_compile_simple(rest, Cons({kind: "lp", t: "(", argc: 0}, ops), out, true, ifs, max_nodes)
+            else if tok.k == "p" and tok.t == "," then
+                if expect_val then {ok: false, code: Nil, err: "unexpected ','"}
+                else
+                    let cl = if sr_has_if_e(ops) then sr_close_if_e(ops, out, ifs) else {ops: ops, out: out, ifs: ifs} in
+                    let pr = sr_pop_to_kw(cl.ops, cl.out, "lp") in
+                    if not pr.ok then {ok: false, code: Nil, err: "unexpected ',' outside call"}
+                    else
+                        let ops1 = Cons({kind: "lp", t: "(", argc: 0}, sr_bump_call_argc(pr.ops, Nil)) in
+                        sr_compile_simple(rest, ops1, pr.out, true, cl.ifs, max_nodes)
+            else if tok.k == "p" and tok.t == ")" then
+                if expect_val then {ok: false, code: Nil, err: "unexpected ')'"}
+                else
+                    let cl = if sr_has_if_e(ops) then sr_close_if_e(ops, out, ifs) else {ops: ops, out: out, ifs: ifs} in
+                    let pr = sr_pop_to_paren(cl.ops, cl.out) in
+                    if not pr.ok then {ok: false, code: Nil, err: pr.err}
+                    else sr_compile_simple(rest, pr.ops, pr.out, false, cl.ifs, max_nodes)
+            else if tok.k == "kw" and tok.t == "if" then
+                if not expect_val then {ok: false, code: Nil, err: "unexpected 'if'"}
+                else sr_compile_simple(rest, Cons({kind: "if_c", t: "if", argc: 0}, ops), out, true, ifs, max_nodes)
+            else if tok.k == "kw" and tok.t == "then" then
+                if expect_val then {ok: false, code: Nil, err: "unexpected 'then'"}
+                else
+                    let cl = if sr_has_if_e(ops) then sr_close_if_e(ops, out, ifs) else {ops: ops, out: out, ifs: ifs} in
+                    let pr = sr_pop_to_kw(cl.ops, cl.out, "if_c") in
+                    if not pr.ok then {ok: false, code: Nil, err: pr.err}
+                    else
+                        let jif_idx = sr_len(pr.out) in
+                        let jif = {op: "jif", name: "", argc: 0, iv: 0, sv: "", bv: false} in
+                        sr_compile_simple(rest, Cons({kind: "if_t", t: "then", argc: 0}, pr.ops), Cons(jif, pr.out), true, Cons({jif: jif_idx, jmp: 0 - 1}, cl.ifs), max_nodes)
+            else if tok.k == "kw" and tok.t == "else" then
+                if expect_val then {ok: false, code: Nil, err: "unexpected 'else'"}
+                else
+                    let cl = if sr_has_if_e(ops) then sr_close_if_e(ops, out, ifs) else {ops: ops, out: out, ifs: ifs} in
+                    let pr = sr_pop_to_kw(cl.ops, cl.out, "if_t") in
+                    if not pr.ok then {ok: false, code: Nil, err: pr.err}
+                    else match cl.ifs
+                        Nil => {ok: false, code: Nil, err: "unexpected 'else' without matching 'then'"}
+                        Cons(inf, ifs_rest) =>
+                            let jmp_idx = sr_len(pr.out) in
+                            let jmp = {op: "jmp", name: "", argc: 0, iv: 0, sv: "", bv: false} in
+                            let out1 = Cons(jmp, pr.out) in
+                            let patched = sr_rev(sr_patch_jump(sr_rev(out1), inf.jif, jmp_idx + 1, 0, Nil)) in
+                            sr_compile_simple(rest, Cons({kind: "if_e", t: "else", argc: 0}, pr.ops), patched, true, Cons({jif: inf.jif, jmp: jmp_idx}, ifs_rest), max_nodes)
+            else if tok.k == "op" then
+                if expect_val then
+                    if tok.t == "-" or tok.t == "not" then
+                        let uo = if tok.t == "-" then "neg" else "not" in
+                        sr_compile_simple(rest, Cons({kind: "op", t: uo, argc: 0}, ops), out, true, ifs, max_nodes)
+                    else {ok: false, code: Nil, err: "unexpected operator '" + tok.t + "'"}
+                else
+                    let popped = sr_pop_ops_prec(ops, out, tok.t) in
+                    sr_compile_simple(rest, Cons({kind: "op", t: tok.t, argc: 0}, popped.ops), popped.out, true, ifs, max_nodes)
+            else
+                {ok: false, code: Nil, err: "unexpected token '" + tok.t + "'"}
+
+## --- Flat stack VM (single self-tail-recursive loop, zero mutual recursion) --
+
+fn sr_code_nth(code, i) = match code
+    Nil        => {ok: false, ins: {op: "nop", name: "", argc: 0, iv: 0, sv: "", bv: false}}
+    Cons(h, t) => if i == 0 then {ok: true, ins: h} else sr_code_nth(t, i - 1)
+
+fn sr_take_args(stk, argc, acc) =
+    if argc <= 0 then {ok: true, args: acc, rest: stk}
+    else match stk
+        Nil        => {ok: false, args: Nil, rest: Nil}
+        Cons(v, r) => sr_take_args(r, argc - 1, Cons(v, acc))
+
+fn sr_bind_args(params, args, env) = match params
+    Nil => env
+    Cons(p, pr) => match args
+        Nil        => env
+        Cons(v, vr) => sr_bind_args(pr, vr, sr_kv_set(env, p, v))
+
+fn sr_eval_bin(op, a, b) =
+    if op == "+" then
+        if a.kind == "int" and b.kind == "int" then
+            let r = sr_chk_add(a.iv, b.iv) in
+            if r.ok then {ok: true, val: sr_vint(r.val), err: ""} else {ok: false, val: sr_vunit(), err: r.err}
+        else if a.kind == "str" and b.kind == "str" then
+            {ok: true, val: sr_vstr(a.sv + b.sv), err: ""}
+        else {ok: false, val: sr_vunit(), err: "type error in +"}
+    else if op == "-" then
+        if a.kind == "int" and b.kind == "int" then
+            let r = sr_chk_sub(a.iv, b.iv) in
+            if r.ok then {ok: true, val: sr_vint(r.val), err: ""} else {ok: false, val: sr_vunit(), err: r.err}
+        else {ok: false, val: sr_vunit(), err: "type error in -"}
+    else if op == "*" then
+        if a.kind == "int" and b.kind == "int" then
+            let r = sr_chk_mul(a.iv, b.iv) in
+            if r.ok then {ok: true, val: sr_vint(r.val), err: ""} else {ok: false, val: sr_vunit(), err: r.err}
+        else {ok: false, val: sr_vunit(), err: "type error in *"}
+    else if op == "/" then
+        if a.kind == "int" and b.kind == "int" then
+            let r = sr_chk_div(a.iv, b.iv) in
+            if r.ok then {ok: true, val: sr_vint(r.val), err: ""} else {ok: false, val: sr_vunit(), err: r.err}
+        else {ok: false, val: sr_vunit(), err: "type error in /"}
+    else if op == "%" then
+        if a.kind == "int" and b.kind == "int" then
+            let r = sr_chk_mod(a.iv, b.iv) in
+            if r.ok then {ok: true, val: sr_vint(r.val), err: ""} else {ok: false, val: sr_vunit(), err: r.err}
+        else {ok: false, val: sr_vunit(), err: "type error in %"}
+    else if op == "==" then
+        let eq = if a.kind != b.kind then false
+                 else if a.kind == "int" then a.iv == b.iv
+                 else if a.kind == "str" then a.sv == b.sv
+                 else if a.kind == "bool" then a.bv == b.bv
+                 else true in
+        {ok: true, val: sr_vbool(eq), err: ""}
+    else if op == "!=" then
+        let eq = if a.kind != b.kind then false
+                 else if a.kind == "int" then a.iv == b.iv
+                 else if a.kind == "str" then a.sv == b.sv
+                 else if a.kind == "bool" then a.bv == b.bv
+                 else true in
+        {ok: true, val: sr_vbool(not eq), err: ""}
+    else if op == "<" or op == "<=" or op == ">" or op == ">=" then
+        if a.kind == "int" and b.kind == "int" then
+            let bres = if op == "<" then a.iv < b.iv
+                       else if op == "<=" then a.iv <= b.iv
+                       else if op == ">" then a.iv > b.iv
+                       else a.iv >= b.iv in
+            {ok: true, val: sr_vbool(bres), err: ""}
+        else {ok: false, val: sr_vunit(), err: "type error in comparison"}
+    else if op == "and" then
+        if a.kind == "bool" and b.kind == "bool" then {ok: true, val: sr_vbool(a.bv and b.bv), err: ""}
+        else {ok: false, val: sr_vunit(), err: "type error in and"}
+    else if op == "or" then
+        if a.kind == "bool" and b.kind == "bool" then {ok: true, val: sr_vbool(a.bv or b.bv), err: ""}
+        else {ok: false, val: sr_vunit(), err: "type error in or"}
+    else {ok: false, val: sr_vunit(), err: "unknown operator '" + op + "'"}
+
+fn sr_vm_go(code, pc, env, stk, frames, fns, steps, max_steps, max_nodes) =
+    if steps >= max_steps then
+        {ok: false, val: sr_vunit(), steps: steps, err: "step limit exceeded (" + str(max_steps) + ")"}
+    else if sr_len(stk) + sr_len(frames) > max_nodes then
+        {ok: false, val: sr_vunit(), steps: steps, err: "memory limit exceeded (" + str(max_nodes) + " slots)"}
+    else
+        let fetched = sr_code_nth(code, pc) in
+        if not fetched.ok then
+            match frames
+                Nil =>
+                    match stk
+                        Cons(res, _r) => {ok: true, val: res, steps: steps, err: ""}
+                        Nil           => {ok: true, val: sr_vunit(), steps: steps, err: ""}
+                Cons(fr, frest) =>
+                    let ret_val = match stk
+                        Cons(v, _r) => v
+                        Nil         => sr_vunit() in
+                    sr_vm_go(fr.code, fr.pc, fr.env, Cons(ret_val, fr.stk), frest, fns, steps + 1, max_steps, max_nodes)
+        else
+            let ins = fetched.ins in
+            if ins.op == "push_int" then
+                sr_vm_go(code, pc + 1, env, Cons(sr_vint(ins.iv), stk), frames, fns, steps + 1, max_steps, max_nodes)
+            else if ins.op == "push_str" then
+                sr_vm_go(code, pc + 1, env, Cons(sr_vstr(ins.sv), stk), frames, fns, steps + 1, max_steps, max_nodes)
+            else if ins.op == "push_bool" then
+                sr_vm_go(code, pc + 1, env, Cons(sr_vbool(ins.bv), stk), frames, fns, steps + 1, max_steps, max_nodes)
+            else if ins.op == "load" then
+                let lk = sr_kv_get(env, ins.name) in
+                if not lk.found then {ok: false, val: sr_vunit(), steps: steps + 1, err: "unknown variable '" + ins.name + "'"}
+                else sr_vm_go(code, pc + 1, env, Cons(lk.val, stk), frames, fns, steps + 1, max_steps, max_nodes)
+            else if ins.op == "un" then
+                match stk
+                    Nil => {ok: false, val: sr_vunit(), steps: steps + 1, err: "stack underflow in unary op"}
+                    Cons(a, r) =>
+                        if ins.name == "neg" then
+                            if a.kind != "int" then {ok: false, val: sr_vunit(), steps: steps + 1, err: "type error in unary -"}
+                            else if a.iv == sr_i64_min() then {ok: false, val: sr_vunit(), steps: steps + 1, err: "integer overflow in unary -"}
+                            else sr_vm_go(code, pc + 1, env, Cons(sr_vint(0 - a.iv), r), frames, fns, steps + 1, max_steps, max_nodes)
+                        else
+                            if a.kind != "bool" then {ok: false, val: sr_vunit(), steps: steps + 1, err: "type error in not"}
+                            else sr_vm_go(code, pc + 1, env, Cons(sr_vbool(not a.bv), r), frames, fns, steps + 1, max_steps, max_nodes)
+            else if ins.op == "bin" then
+                match stk
+                    Cons(b, Cons(a, r)) =>
+                        let rv = sr_eval_bin(ins.name, a, b) in
+                        if not rv.ok then {ok: false, val: sr_vunit(), steps: steps + 1, err: rv.err}
+                        else sr_vm_go(code, pc + 1, env, Cons(rv.val, r), frames, fns, steps + 1, max_steps, max_nodes)
+                    _ => {ok: false, val: sr_vunit(), steps: steps + 1, err: "stack underflow in binary op"}
+            else if ins.op == "jif" then
+                match stk
+                    Cons(cond, r) =>
+                        if cond.kind != "bool" then {ok: false, val: sr_vunit(), steps: steps + 1, err: "if condition must be bool"}
+                        else if cond.bv then sr_vm_go(code, pc + 1, env, r, frames, fns, steps + 1, max_steps, max_nodes)
+                        else sr_vm_go(code, ins.argc, env, r, frames, fns, steps + 1, max_steps, max_nodes)
+                    Nil => {ok: false, val: sr_vunit(), steps: steps + 1, err: "stack underflow in if"}
+            else if ins.op == "jmp" then
+                sr_vm_go(code, ins.argc, env, stk, frames, fns, steps + 1, max_steps, max_nodes)
+            else if ins.op == "call" then
+                let ta = sr_take_args(stk, ins.argc, Nil) in
+                if not ta.ok then {ok: false, val: sr_vunit(), steps: steps + 1, err: "stack underflow in call"}
+                else if ins.name == "str" and ins.argc == 1 then
+                    let v0 = match ta.args
+                        Cons(x, _r) => x
+                        Nil => sr_vunit() in
+                    sr_vm_go(code, pc + 1, env, Cons(sr_vstr(sr_fmt_val(v0)), ta.rest), frames, fns, steps + 1, max_steps, max_nodes)
+                else if ins.name == "count" and ins.argc == 1 then
+                    let v0 = match ta.args
+                        Cons(x, _r) => x
+                        Nil => sr_vunit() in
+                    if v0.kind != "str" then {ok: false, val: sr_vunit(), steps: steps + 1, err: "count expects string"}
+                    else sr_vm_go(code, pc + 1, env, Cons(sr_vint(count(v0.sv)), ta.rest), frames, fns, steps + 1, max_steps, max_nodes)
+                else
+                    let fl = sr_fn_get(fns, ins.name) in
+                    if not fl.found then {ok: false, val: sr_vunit(), steps: steps + 1, err: "unknown function '" + ins.name + "'"}
+                    else if sr_len(fl.fn_def.params) != ins.argc then
+                        {ok: false, val: sr_vunit(), steps: steps + 1, err: "wrong argument count for '" + ins.name + "'"}
+                    else
+                        let call_env = sr_bind_args(fl.fn_def.params, ta.args, env) in
+                        let fr = {code: code, pc: pc + 1, env: env, stk: ta.rest} in
+                        sr_vm_go(fl.fn_def.body, 0, call_env, Nil, Cons(fr, frames), fns, steps + 1, max_steps, max_nodes)
+            else
+                {ok: false, val: sr_vunit(), steps: steps + 1, err: "invalid opcode '" + ins.op + "'"}
+
+## --- Stateful REPL session API -----------------------------------------------
+
+fn sr_new(max_steps, max_nodes) = {
+    env: Nil,
+    fns: Nil,
+    max_steps: max_steps,
+    max_nodes: max_nodes,
+    total_steps: 0
+}
+
+fn sr_parse_params(toks, acc) = match toks
+    Nil => {ok: false, params: Nil, rest: Nil, err: "unclosed '(' in fn header"}
+    Cons(t, r) =>
+        if t.k == "p" and t.t == ")" then {ok: true, params: sr_rev(acc), rest: r, err: ""}
+        else if t.k == "id" then
+            match r
+                Cons(nx, r2) =>
+                    if nx.k == "p" and nx.t == "," then sr_parse_params(r2, Cons(t.t, acc))
+                    else if nx.k == "p" and nx.t == ")" then {ok: true, params: sr_rev(Cons(t.t, acc)), rest: r2, err: ""}
+                    else {ok: false, params: Nil, rest: Nil, err: "expected ',' or ')' in parameter list"}
+                Nil => {ok: false, params: Nil, rest: Nil, err: "unclosed '(' in fn header"}
+        else {ok: false, params: Nil, rest: Nil, err: "expected parameter name in fn header"}
+
+## Evaluate one REPL line against persistent state `st`.
+## Never traps on syntax/type/math/limit errors; returns `{st, out, err, quit}`.
+fn sr_eval_line(st, raw_line) =
+    let line = sr_trim(raw_line) in
+    if line == "" then
+        {st: st, out: "", err: "", quit: false}
+    else if line == ":quit" or line == ":q" then
+        {st: st, out: "bye", err: "", quit: true}
+    else if line == ":reset" then
+        {st: sr_new(st.max_steps, st.max_nodes), out: "reset", err: "", quit: false}
+    else if line == ":vars" then
+        let vs = sr_fmt_vars_go(st.env, "") in
+        {st: st, out: if vs == "" then "(empty)" else vs, err: "", quit: false}
+    else
+        let lx = sr_lex(line, st.max_nodes) in
+        if not lx.ok then {st: st, out: "", err: "error: " + lx.err, quit: false}
+        else match lx.toks
+            Nil => {st: st, out: "", err: "", quit: false}
+            Cons(t0, r0) =>
+                if t0.k == "kw" and t0.t == "let" then
+                    match r0
+                        Cons(nm, Cons(eq, expr_toks)) =>
+                            if nm.k != "id" or eq.k != "p" or eq.t != "=" then
+                                {st: st, out: "", err: "error: expected 'let <name> = <expr>'", quit: false}
+                            else if sr_len(st.env) >= st.max_nodes then
+                                {st: st, out: "", err: "error: memory limit exceeded (too many bindings)", quit: false}
+                            else
+                                let cp = sr_compile_expr(expr_toks, st.max_nodes) in
+                                if not cp.ok then {st: st, out: "", err: "error: " + cp.err, quit: false}
+                                else
+                                    let ev = sr_vm_go(cp.code, 0, st.env, Nil, Nil, st.fns, 0, st.max_steps, st.max_nodes) in
+                                    if not ev.ok then
+                                        {st: {st with total_steps: st.total_steps + ev.steps}, out: "", err: "error: " + ev.err, quit: false}
+                                    else
+                                        let st1 = {st with env: sr_kv_set(st.env, nm.t, ev.val), total_steps: st.total_steps + ev.steps} in
+                                        {st: st1, out: nm.t + " = " + sr_fmt_val(ev.val), err: "", quit: false}
+                        _ => {st: st, out: "", err: "error: expected 'let <name> = <expr>'", quit: false}
+                else if t0.k == "kw" and t0.t == "fn" then
+                    match r0
+                        Cons(nm, Cons(lp, r1)) =>
+                            if nm.k != "id" or lp.k != "p" or lp.t != "(" then
+                                {st: st, out: "", err: "error: expected 'fn <name>(...) = <expr>'", quit: false}
+                            else
+                                let pp = sr_parse_params(r1, Nil) in
+                                if not pp.ok then {st: st, out: "", err: "error: " + pp.err, quit: false}
+                                else match pp.rest
+                                    Cons(eq, body_toks) =>
+                                        if eq.k != "p" or eq.t != "=" then
+                                            {st: st, out: "", err: "error: expected '=' in fn definition", quit: false}
+                                        else if sr_len(st.fns) >= st.max_nodes then
+                                            {st: st, out: "", err: "error: memory limit exceeded (too many functions)", quit: false}
+                                        else
+                                            let cp = sr_compile_expr(body_toks, st.max_nodes) in
+                                            if not cp.ok then {st: st, out: "", err: "error: " + cp.err, quit: false}
+                                            else
+                                                let fd = {name: nm.t, params: pp.params, body: cp.code} in
+                                                {st: {st with fns: sr_fn_set(st.fns, fd)}, out: "fn " + nm.t, err: "", quit: false}
+                                    Nil => {st: st, out: "", err: "error: expected '=' in fn definition", quit: false}
+                        _ => {st: st, out: "", err: "error: expected 'fn <name>(...) = <expr>'", quit: false}
+                else
+                    let expr_toks = if t0.k == "kw" and t0.t == "print" then r0 else lx.toks in
+                    let cp = sr_compile_expr(expr_toks, st.max_nodes) in
+                    if not cp.ok then {st: st, out: "", err: "error: " + cp.err, quit: false}
+                    else
+                        let ev = sr_vm_go(cp.code, 0, st.env, Nil, Nil, st.fns, 0, st.max_steps, st.max_nodes) in
+                        if not ev.ok then
+                            {st: {st with total_steps: st.total_steps + ev.steps}, out: "", err: "error: " + ev.err, quit: false}
+                        else
+                            {st: {st with total_steps: st.total_steps + ev.steps}, out: sr_fmt_val(ev.val), err: "", quit: false}
+
+## --- Unit tests (`lume test --own examples/apps/serial_repl/repl_loop.src`) ---
+
+fn sr_eq_strs(a, b) = match a
+    Nil => match b
+        Nil => true
+        _   => false
+    Cons(x, xr) => match b
+        Cons(y, yr) => x == y and sr_eq_strs(xr, yr)
+        Nil         => false
+
+fn test_sr_line_framing_crlf_backspace_ctrlc() =
+    let f0 = sr_buf_new(16) in
+    let f1 = sr_feed_byte(f0, 97) in  ## a
+    let f2 = sr_feed_byte(f1.buf, 98) in  ## b
+    let f3 = sr_feed_byte(f2.buf, 8) in   ## backspace
+    let f4 = sr_feed_byte(f3.buf, 99) in  ## c
+    let f5 = sr_feed_byte(f4.buf, 13) in  ## CR -> ready "ac"
+    let f6 = sr_feed_byte(f5.buf, 10) in  ## LF after CR -> ignored
+    let f7 = sr_feed_byte(f6.buf, 120) in ## x
+    let f8 = sr_feed_byte(f7.buf, 3) in   ## Ctrl-C
+    let f9 = sr_feed_byte(f8.buf, 10) in  ## LF -> empty line
+    f5.ready and f5.line == "ac" and not f6.ready and f8.ctrl_c and f9.ready and f9.line == ""
+
+fn test_sr_stateful_session_and_functions() =
+    let script =
+        "let x = 10\r\n" +
+        "let y = x * 3 + 2\n" +
+        "fn sq(n) = n * n\n" +
+        "sq(y)\n" +
+        "if x > 5 then sq(x) else 0\n" +
+        ":quit\n" +
+        "999\n" in
+    let res = sr_run_stream(sr_eval_line, sr_new(1000, 128), script) in
+    res.quit and sr_len(res.errs) == 0 and
+    sr_eq_strs(res.outs, ["x = 10", "y = 32", "fn sq", "1024", "100", "bye"])
+
+fn test_sr_errors_do_not_crash_and_limits_hold() =
+    let s0 = sr_new(200, 64) in
+    let r1 = sr_eval_line(s0, "let ok = 42") in
+    let r2 = sr_eval_line(r1.st, "10 / 0") in
+    let r3 = sr_eval_line(r2.st, "9223372036854775807 + 1") in
+    let r4 = sr_eval_line(r3.st, "missing_var + 1") in
+    let r5 = sr_eval_line(r4.st, "fn loop(n) = loop(n + 1)") in
+    let r6 = sr_eval_line(r5.st, "loop(0)") in
+    let r7 = sr_eval_line(r6.st, "ok + 8") in
+    r1.err == "" and r1.out == "ok = 42" and
+    r2.err == "error: division by zero" and
+    r3.err == "error: integer overflow in +" and
+    r4.err == "error: unknown variable 'missing_var'" and
+    r5.err == "" and
+    r6.err != "" and
+    r7.err == "" and r7.out == "50"
