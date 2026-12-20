@@ -394,3 +394,74 @@ fn test_audit_stage4_item5_driver_jobs_and_freestanding_compile() =
     aud_has(cg, "os_exec(\"/usr/bin/env\"") == 0 and
     rc_k.rc == 0 and
     rc_j.rc == 0 and aud_has(rc_j.out, "18 passed, 0 failed") == 1
+
+## --- Stage 5: A1 (refuse try-unwind on mid-GC stack overflow) ---
+
+fn aud_a1_lets(i, n, acc) =
+    if i >= n then acc
+    else aud_a1_lets(i + 1, n, acc + "    let v" + str(i) + " = n + " + str(i) + " in\n")
+
+fn aud_a1_sum(i, n, acc) =
+    if i >= n then acc
+    else aud_a1_sum(i + 1, n, if acc == "" then "v" + str(i) else acc + " + v" + str(i))
+
+fn aud_a1_midgc_src() =
+    "use arena\n" +
+    "fn wr_i(b, v) = let _0 = buf_set(b, 0, v % 256) in let _1 = buf_set(b, 1, (v / 256) % 256) in let _2 = buf_set(b, 2, (v / 65536) % 256) in buf_set(b, 3, (v / 16777216) % 256)\n" +
+    "fn rd_i(b) = buf_get(b, 0) + buf_get(b, 1) * 256 + buf_get(b, 2) * 65536 + buf_get(b, 3) * 16777216\n" +
+    "fn step_gc(k) = if k <= 0 then gc_collect() else 1 + step_gc(k - 1)\n" +
+    "fn dive_gc(n, lim, steps, cnt) =\n    let _w = wr_i(cnt, n) in\n" +
+    aud_a1_lets(0, 160, "") +
+    "    let r = if n >= lim then step_gc(steps) else dive_gc(n + 1, lim, steps, cnt) in\n    r + (" + aud_a1_sum(0, 160, "") + ")\n" +
+    "fn try_d(lim, steps, cnt) = if __lume_try_begin() == 0 then (let _ = dive_gc(0, lim, steps, cnt) in let _e = __lume_try_end() in 1) else 0\n" +
+    "fn scan(lim, s, hi, cnt) = if s > hi then \"NONE\" else if try_d(lim, s, cnt) == 0 then \"CAUGHT_MID_GC\" else scan(lim, s + 1, hi, cnt)\n" +
+    "fn main() = let cnt = buf_new(8) in let _ = try_d(100000000, 0, cnt) in scan(rd_i(cnt) - 1, 0, 80, cnt)\n" +
+    "print main()\n"
+
+fn test_audit_stage5_a1_gc_stack_overflow() =
+    let rc_src = fs_read_file("compiler/stage1/runtime_core.lume") in
+    let src_ok = aud_has(rc_src, ".Lwv_in_gc") == 1 and aud_has(rc_src, ".Lwv_so_walk") == 1 and aud_has(rc_src, ".Lwv_so_die") == 1 in
+    if os_platform() != "windows" then
+        src_ok
+    else
+        let p = "build/audit_s5_a1_" + str(os_getpid()) in
+        let w = fs_write_sync(p + ".src", aud_a1_midgc_src()) in
+        let rb = aud_run_drv(["build", p + ".src", "-o", p + ".exe"], p + "b") in
+        let rr = os_run_input_capture_timeout(p + ".exe", Nil, "/dev/null", p + ".out", p + ".err", 60000) in
+        let out = fs_read_file(p + ".out") in
+        let err = fs_read_file(p + ".err") in
+        let _c = aud_rm(p + ".src") + aud_rm(p + ".exe") + aud_rm(p + ".out") + aud_rm(p + ".err") in
+        src_ok and w == 1 and rb.rc == 0 and (rr == 12 or rr == 3072) and aud_has(out, "CAUGHT_MID_GC") == 0 and aud_has(err, "stack overflow") == 1
+
+fn aud_rd_i32(b, off) = buf_get(b, off) + buf_get(b, off + 1) * 256 + buf_get(b, off + 2) * 65536 + buf_get(b, off + 3) * 16777216
+fn aud_read_all_fd(fd, acc) =
+    let rb = buf_new(4096) in
+    let n = sys_call(0, fd, buf_addr(rb), 4096, 0, 0) in
+    if n <= 0 then acc else aud_read_all_fd(fd, acc + buf_to_str(rb, 0, n))
+
+fn test_audit_stage5_a2_run_fork_stdio_redirect() =
+    let rc_src = fs_read_file("compiler/stage1/runtime_core.lume") in
+    let src_ok = aud_has(rc_src, ".Lws_ex_uninh_next") == 1 in
+    if os_platform() != "windows" then
+        src_ok
+    else
+        let p = "build/audit_s5_a2_" + str(os_getpid()) in
+        let e_src = "let msg = if os_arg_count() >= 2 then os_arg_at(1) else \"?\"\nlet _ = fs_append_sync(\"/dev/stdout\", \"RUN:\" + msg + \"\\n\") in 0\n" in
+        let w_src = "fn main() = let e = \"" + p + "_echo.exe\" in let _r1 = os_run(e, [\"1\"]) in let pid = os_fork() in if pid == 0 then (let _w = os_fd_write(1, \"FORK:1\\n\") in os_exit(0)) else (let _st = os_waitpid_status(pid) in let _r2 = os_run(e, [\"2\"]) in 0)\nlet _ = main() in 0\n" in
+        let _w1 = fs_write_sync(p + "_echo.src", e_src) in
+        let _w2 = fs_write_sync(p + "_wrk.src", w_src) in
+        let b1 = aud_run_drv(["build", p + "_echo.src", "-o", p + "_echo.exe"], p + "b1") in
+        let b2 = aud_run_drv(["build", p + "_wrk.src", "-o", p + "_wrk.exe"], p + "b2") in
+        let rc_f = os_run_input_capture_timeout(p + "_wrk.exe", Nil, "/dev/null", p + ".out", p + ".err", 30000) in
+        let sf = fs_read_file(p + ".out") in
+        let ok_f = rc_f == 0 and aud_has(sf, "RUN:1") == 1 and aud_has(sf, "FORK:1") == 1 and aud_has(sf, "RUN:2") == 1 in
+        let pfd = buf_new(8) in
+        let pr = sys_call(22, buf_addr(pfd), 0, 0, 0, 0) in
+        let rfd = aud_rd_i32(pfd, 0) in
+        let wfd = aud_rd_i32(pfd, 4) in
+        let pid = sys_call(58, 0, 0, 0, 0, 0) in
+        let sp = if pid == 0 then (let _d = sys_call(33, wfd, 1, 0, 0, 0) in let _x = os_exec(p + "_wrk.exe", Nil) in os_exit(127))
+                 else (let _cw = sys_call(3, wfd, 0, 0, 0, 0) in let s = aud_read_all_fd(rfd, "") in let _cr = sys_call(3, rfd, 0, 0, 0, 0) in let _st = os_waitpid_status(pid) in s) in
+        let ok_p = pr == 0 and aud_has(sp, "RUN:1") == 1 and aud_has(sp, "FORK:1") == 1 and aud_has(sp, "RUN:2") == 1 in
+        let _c = aud_rm(p + "_echo.src") + aud_rm(p + "_wrk.src") + aud_rm(p + "_echo.exe") + aud_rm(p + "_wrk.exe") + aud_rm(p + ".out") + aud_rm(p + ".err") in
+        src_ok and b1.rc == 0 and b2.rc == 0 and ok_f and ok_p
