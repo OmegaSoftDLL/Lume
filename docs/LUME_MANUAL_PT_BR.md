@@ -335,6 +335,39 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
   verificados em tempo de compilacao (`[O0001]`..`[O0030]`) com reuso Perceus.
 - Capacidades lineares de hardware para sistemas operacionais: `cap[Page]`, `cap[Port]`, `cap[Irq]`.
 
+## 3.6 Ponteiros, leiautes, C e instrucoes (`unsafe`)
+```lume
+import c "zlib.h" as z link "z"                # reads the header; nothing is written by hand
+extern "c" fn sprintf(b: ptr[u8], f: cstr, ...) -> i32
+extern "c" fn cmp_i32(a: ptr[i32], b: ptr[i32]) -> i32 = unsafe a.read() - b.read()   # C calls it
+
+@repr(c) type Header = record { magic: u32, size: u16, kind: u8 }
+@bits    type Status = record { ready: 1, mode: 3, _: 4 }
+@mmio(0x4000_0000) var UART: Status
+
+fn first(b) -> int
+    unsafe
+        let h = b.as_ptr() as ptr[Header]
+        h.size = 12
+        h.magic as int
+
+unsafe fn peek(p: ptr[u8]) -> u8 = p[0]
+fn twice(a: int) -> int
+    unsafe
+        asm "mov {out}, {a}\nadd {out}, {out}" out = own r: u64, a = a
+        r as int
+```
+
+- `ptr[T]`: `p.read()`, `p.write(v)`, `p[i]`, `p + n` (n valores), `p - q`, `p.is_null()`, `p as ptr[U]`, `p as int`, `b.as_ptr()` de um buffer, `p.text()`. `rawptr` aponta para qualquer coisa, `cstr` e um texto de C,
+  `null` nao aponta para nada, `size_of[T]()` e o tamanho. Um campo e lido e escrito pelo ponteiro.
+- Ler, escrever, mover um ponteiro, um `asm` e chamar uma `unsafe fn` sao [E0201] fora de `unsafe`. `/ {unsafe}` na linha de efeitos diz o mesmo da funcao inteira.
+- `@repr(c)` tem as posicoes de C, `@packed` nao deixa espaco entre os campos, `@bits` da um numero de bits a cada um. Tem lugar os tipos `u8 .. i64`, `f32`, `f64`, `bool`, `[T; n]`, outro leiaute e `ptr[T]`; [T0612] diz qual nao tem.
+- `import c "h" [as z] [link "lib"] [(nomes)]`: funcoes, structs, enums e constantes. O cabecalho e procurado ao lado do fonte, em `LUME_C_INCLUDE` (pastas, como no PATH) e nas pastas do sistema. O que o cabecalho
+  declara e nao tem forma na Lume e recusado so onde for usado.
+- Structs vao e voltam de C por valor. Uma funcao de C recebe qualquer numero de parametros, `f32` / `f64` e `...` tambem. `extern "c" fn` com corpo e uma funcao que C chama: o nome e o endereco (`cmp_i32 as rawptr`).
+- `asm` usa a forma da Intel, ou a da AT&T quando tem um `%`; `{nome}` e um operando, `nome = valor` entra, `nome = own v: T` sai, `clobber rcx` se perde.
+- `lume audit unsafe <arquivo>` lista cada linha dessas em um programa.
+
 # CAPITULO 4: CONTRATOS, LEIS MATEMATICAS E VERIFICACAO FORMAL
 
 ## 4.1 Pre-condicoes (`requires`) e Pos-condicoes (`ensures`)
@@ -1393,6 +1426,9 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                     Escreve no stderr; a saida do programa nao muda. Quando os comandos acabam, o
                                     programa roda ate o fim. O corpo de uma funcao anonima roda sem parar nele; nada e
                                     expandido inline.
+  lume debug --replay [-x <cmd>]... <src>   Executa um programa e volta no tempo nele: step, back, goto N, run, break LINHA,
+                                    change NOME (volta a instrucao que deu o valor a NOME), vars, print NOME, where,
+                                    output. Comandos de -x ou da entrada padrao. Linguagem do interpretador (std/embed).
   lume debug --dap                  O mesmo depurador como servidor Debug Adapter Protocol no stdin / stdout
                                     (Content-Length ou um JSON por linha) para editores e agentes de IA:
                                     launch (program, args, stopOnEntry), setBreakpoints, setFunctionBreakpoints,
@@ -1503,6 +1539,8 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          `--replay=<arquivo>` roda uma entrada de novo, `--coverage=<mod>,..` os
                                          modulos da biblioteca que tambem guiam
   lume expand <fonte.src>                O programa depois das macros, dos `when` e dos blocos `comptime` (`--target <alvo>`)
+  lume audit unsafe <fonte.src> [--all]  Cada linha do programa com codigo nao seguro (`unsafe`, `asm`, funcoes de C,
+                                         chamadas do sistema, enderecos), e quantas cada modulo da biblioteca tem
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
   lume manual ai for [<palavra>]          Para cada necessidade, o modulo a usar e o que vai junto na implantacao
@@ -1541,6 +1579,9 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume fmt <src.src> [--check|--stdout]  Formatador canonico de codigo (funcao com mais de 120 colunas
                                          vira um let / ramo de if / argumento por linha)
   lume doc <src.src> [--json]            Gera documentacao e executa doctests
+  lume doc <pasta> [-o <pasta>]          Paginas de todos os modulos de uma pasta; os exemplos `## >>> expr` e suas respostas sao executados
+  lume doc <src.src> --html              A pagina de um modulo
+  lume build <src.src> --fn=NOME -o NOME.v   Uma funcao de numeros inteiros como circuito (Verilog)
   lume query defs|callers|calls [--json] <NOME> [CAMINHO]
                                          Onde NOME e definido (arquivo:linha, assinatura, comentario
                                          de documentacao), quais definicoes o chamam (~80 caracteres
@@ -1958,6 +1999,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]
   lume exports <source.src>    [stable]
+  lume audit unsafe <source.src> [--all]    [experimental]
   lume expand [--target] <source.src>    [experimental]
   lume explain <name>    [stable]
   lume fix [--imports] [--check] [file|dir]...    [experimental]
@@ -1965,15 +2007,15 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
-  lume build [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
-  lume debug [--commands <value>] [-x <value>] [--dap] <source.src> [program-arguments]    [experimental]
+  lume build [--fn <value>] [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
+  lume debug [--commands <value>] [-x <value>] [--dap] [--replay] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
   lume check [--json] [--diagnostics] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
   lume fmt [--check] [--stdout] <source.src>...    [stable]
-  lume doc [--json] <source.src>    [experimental]
+  lume doc [--json] [--html] [-o <value>] <source.src|folder>    [experimental]
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]    [experimental]
   lume prove [--json] [--lean] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
   lume certify [--json] [--watch] <source.src>    [stable]
