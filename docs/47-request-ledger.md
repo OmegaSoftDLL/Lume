@@ -375,7 +375,7 @@ languages and the line of docs/01 that promised it.
 | 240 | Prolog, CLIPS, Datalog | `rule .. when ..` and fixed points over tables | done 2026-12-20 |
 | 241 | Perl, awk | `re"(?<year>\d{4})"` checked when it is compiled, with typed captures (the library `regex` exists) | done 2026-12-20 |
 | 242 | Bash, Nushell | `run "ls" \| lines \| filter ..`: pipelines of processes as expressions | done 2026-12-20 |
-| 243 | FORTRAN, APL, NumPy, Julia | Arrays: `a + b`, `.+`, `@`, axes and slices over `tensor`; a tensor can be named as a type and not made from a list (`[1.0, 2.0]` is refused where a `tensor` is asked) | open |
+| 243 | FORTRAN, APL, NumPy, Julia | Arrays: `a + b`, `.+`, `@`, axes and slices over `tensor`; a tensor can be named as a type and not made from a list (`[1.0, 2.0]` is refused where a `tensor` is asked) | done 2026-12-20 |
 | | | **Below and around** | |
 | 244 | Lisp, Nim, Rust | `macro name(x) = quote ..` by the user, `lume expand`, `comptime` blocks with constants, `when` (`quote` / `splice` and `comptime (expr)` work) | done 2026-12-20 |
 | 245 | C, Zig | `import c "header.h"`; `unsafe` blocks, `ptr[T]` and `asm` inside a program (`extern "c"` needs `-l`) | open |

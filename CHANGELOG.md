@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `std/prob`: `sample`, `observe .. ~ ..`, `infer .. with mcmc | importance | exact`, fourteen distributions, and what one asks of the answer.
+- `std/llm`: `extern llm fn` with its instruction: the answer is read as the declared type, held to `ensures`, asked again with the reason; `llm.local`, `openai`, `claude`, `replay`,
+  `recorded`, `custom`, with a budget; `test llm f with "cases/*.txt" expect E` in `lume test`.
+- `std/nn`: `SGD`, `Adam` (with `decay`, AdamW), the usual losses and layers, `clip_grad`, `dropout`, for `type M = model`.
+- `T.json_schema()` with `@derive(Serde)`. `.field` where a function is asked: `people.map(.name)`, `items.sum(.amount)`; `product(f)`.
 - `let i = index t by city, balance desc`: an index as a value, with `seek`, `seek_soft`, `range` and a cursor; `relation placed_by: Order.customer_id -> Customer.id`, also in
   `join .. on placed_by`, over rows in memory and in a database (`std/data`).
 - `report name(params)` (`std/report`): titles, pages, groups with their totals and columns, as text, HTML or CSV. `form name for T` (`std/ui`): one declaration that is a page, a dialog in the

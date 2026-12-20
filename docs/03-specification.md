@@ -674,7 +674,7 @@ fn coin(prior: Beta) -> f64 / {prob}
     p
 let post = infer coin(Beta(1, 1)) with mcmc(steps: 10_000)
 
-extern llm fn extract(text: str) -> Invoice ! LlmError / {llm}
+extern llm fn extract(text: str) -> Invoice ! llm.Error / {llm}
     """Extract invoice fields. Dates ISO-8601, amounts decimal."""
     ensures result.total == result.items.sum(.amount)
 ```
@@ -691,10 +691,12 @@ extern llm fn extract(text: str) -> Invoice ! LlmError / {llm}
 - The shape is checked by the compiler where the sizes are known, with the names bound for the whole function, and by the program where a value enters a declared `tensor[..]`.
 - `grad`, `vjp`, `jvp`, `vmap`, `jit`, `shard` are compiler intrinsics on pure functions with
   tensor types (including control flow).
-- `prob` effect: `sample`, `observe`, `infer … with algorithm` as handlers.
+- `prob` effect (`std/prob`): `sample d`, `observe x ~ d`, `infer e with mcmc(..) | importance(..) | exact()`. A distribution is a type with the trait `Dist`. A run that the data
+  make impossible ends where it became so; the same seed gives the same answer.
 - `extern llm fn`: the docstring is the instruction; the signature is the schema (constrained
   decoding); `ensures` validates; retries/budget/model in the `llm` handler configuration;
-  `test llm` cases in the test runner.
+  `test llm f with "cases/*.txt" expect E` cases in the test runner, over answers kept in a file.
+  The text of an answer that does not read as the type, or breaks an `ensures`, goes back to the model with the reason.
 
 ---
 

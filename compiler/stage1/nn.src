@@ -191,6 +191,8 @@ fn ad_grad_of(adjs, id) = ad_adj_get(adjs, id)
 
 ## GPU Accelerator Kernel Compilation (`kernel fn` AST lowering -> SSA CUDA PTX 8.0 & Vulkan SPIR-V 1.6)
 ## + Faithful Instruction-Level PTX & SPIR-V Virtual Machine Emulators (#250).
+## the expression of a kernel
+type KExpr = enum KNum(n: any) | KVar(name: any) | KBin(op: any, l: any, r: any) | KIf(c: any, t: any, e: any) | KLet(name: any, v: any, body: any)
 fn kernel_ptx_params(ps) = match ps
     Nil        => ".param .u64 p_out"
     Cons(p, r) => ".param .s64 p_" + p + ", " + kernel_ptx_params(r)
@@ -289,6 +291,100 @@ fn spirv_vm_launch_1d(spirv_src, pnm, xs, base_env) = spirv_vm_launch_lines(kvm_
 fn nn_lumeputer_compile_rv32_vx_layers(base_layers, enable_vx_npu) = {prepended_layers: if enable_vx_npu == 1 then 13 else 11, total_layers: base_layers + (if enable_vx_npu == 1 then 13 else 11), rom_kb: 256, drom_kb: 128, ram_kb: 32, vx_wrom_chunks: if enable_vx_npu == 1 then 4608 else 0, zero_bf16_drift: 1}
 
 fn nn_deltanet_ram_row_step(old_row_val, new_row_val, beta_gate) = if beta_gate == 1 then new_row_val else old_row_val
+
+## --- training with `type M = model`, `grad` and tensors ------------------------------------------------------------------------------------------------
+##   var opt = Adam(lr: 1e-3)
+##   let g = grad(loss)
+##   for (x, y) in batches
+##       m = opt.step(m, g(m, x, y))
+pub fn relu(x: any) -> any = tensor_of("", x).relu()
+pub fn sigmoid(x: any) -> any = tensor_of("", x).sigmoid()
+pub fn softmax(x: any, axis: int = -1) -> any = tensor_of("", x).softmax(axis)
+## x times the normal distribution's part under x, in the form that tanh gives
+pub fn gelu(x: any) -> any = let t = tensor_of("", x) in t * 0.5 * (((t + t ** 3 * 0.044715) * 0.7978845608028654).tanh() + 1.0)
+## the mean of -log(the probability of the right class): x has a row of numbers for each case, y the right place of each, or a row of probabilities
+pub fn cross_entropy(x: any, y: any) -> any = tensor_of("", x).cross_entropy(y)
+pub fn mse(x: any, y: any) -> any = let d = tensor_of("", x) - y in (d * d).mean()
+pub fn mae(x: any, y: any) -> any = (tensor_of("", x) - y).abs().mean()
+## x before the sigmoid, y 0 or 1 (or between): the form that holds for large numbers also
+pub fn binary_cross_entropy(x: any, y: any) -> any =
+    let t = tensor_of("", x) in
+    (t.relu() - t * y + ((-t.abs()).exp() + 1.0).log()).mean()
+## the part of the rows of x whose largest number is at the place y
+pub fn accuracy(x: any, y: any) -> f64 =
+    let p = tensor_of("", x).argmax(1).to_list() in
+    let q = (if tensor_is(y) then y.to_list() else y) in
+    nn_right(p, q, 0, 0)
+fn nn_right(p: any, q: any, k: int, n: int) -> f64 = match p
+    Nil        => if count(q) > 0 then ctfail("lume: shape error [T0300]: accuracy: there are more right answers than rows\n") else if n == 0 then f64(0) else f64(k) / f64(n)
+    Cons(a, r) => match q
+        Cons(b, s) => nn_right(r, s, if a == b then k + 1 else k, n + 1)
+        Nil        => ctfail("lume: shape error [T0300]: accuracy: there are more rows than right answers\n")
+## while training: each number is 0 with the chance p, and the others grow so that the sum stays; another seed, other places
+pub fn dropout(x: any, p: f64, seed: int) -> any =
+    let t = tensor_of("", x) in
+    let keep = f64(1) - p in
+    t * ((tensor_new_rand(t.dtype, t.shape, seed) + keep).floor() / keep)
+
+## f over the numbers that go together in the models of xs (all of one type): a field that is no tensor and no number with a point stays as in the first
+fn nn_zip(f: any, xs: any) -> any =
+    let x = xs[0] in
+    let k = __lume_kind(x) in
+    if tensor_is(x) then f(xs)
+    else if k == 5 or k == 4 then f(xs.map(|v| tensor_of("f64", v))).item()
+    else if k == 3 then nn_zipp(f, xs, x, __lume_part(x, 0 - 1) - 1)
+    else match x
+        Cons(h, t) => Cons(nn_zip(f, xs.map(|v| v[0])), nn_zip(f, xs.map(|v| v[1..])))
+        _          => x
+fn nn_zipp(f: any, xs: any, o: any, i: int) -> any = if i < 0 then o else nn_zipp(f, xs, __lume_setpart(o, i, nn_zip(f, xs.map(|v| __lume_part(v, i)))), i - 1)
+## the length of all the numbers of a gradient as one vector
+pub fn grad_norm(g: any) -> f64 = f64_sqrt(nn_sq(tensor_params(g), f64(0)))
+fn nn_sq(xs: any, a: f64) -> f64 = match xs
+    Nil        => a
+    Cons(h, t) => let d = h.cast("f64") in nn_sq(t, a + (d * d).sum())
+## the same direction, not longer than `most`
+fn clip_grad(g: any, most: f64) -> any = let n = grad_norm(g) in if n <= most then g else nn_zip(|xs| xs[0] * (most / n), [g])
+
+## a step against the gradient; with `momentum` it goes on in the direction of the steps before, `decay` draws the weights to 0
+type SGD = record
+    lr: f64 = 0.01
+    momentum: f64 = 0.0
+    decay: f64 = 0.0
+    v: any = None
+    n: int = 0
+impl SGD
+    fn step(mut self, m: any, g: any) -> any
+        let d = if self.decay == 0.0 then g else nn_zip(|xs| xs[0] + xs[1] * self.decay, [g, m])
+        if self.momentum == 0.0
+            nn_zip(|xs| xs[0] - xs[1] * self.lr, [m, d])
+        else
+            self.v = if self.n == 0 then d else nn_zip(|xs| xs[0] * self.momentum + xs[1], [self.v, d])
+            self.n += 1
+            nn_zip(|xs| xs[0] - xs[1] * self.lr, [m, self.v])
+## Adam: each number has a step of its own size, from the mean of its gradients and of their squares. With `decay` it is AdamW: the weights are drawn to
+## 0 apart from the gradient.
+type Adam = record
+    lr: f64 = 0.001
+    beta1: f64 = 0.9
+    beta2: f64 = 0.999
+    eps: f64 = 1e-8
+    decay: f64 = 0.0
+    t: int = 0
+    a: any = None
+    v: any = None
+impl Adam
+    fn step(mut self, m: any, g: any) -> any
+        self.t += 1
+        let b1 = self.beta1
+        let b2 = self.beta2
+        self.a = if self.t == 1 then nn_zip(|xs| xs[0] * (1.0 - b1), [g]) else nn_zip(|xs| xs[0] * b1 + xs[1] * (1.0 - b1), [self.a, g])
+        self.v = if self.t == 1 then nn_zip(|xs| xs[0] * xs[0] * (1.0 - b2), [g]) else nn_zip(|xs| xs[0] * b2 + xs[1] * xs[1] * (1.0 - b2), [self.v, g])
+        let c1 = 1.0 - f64_pow(b1, f64(self.t))
+        let c2 = 1.0 - f64_pow(b2, f64(self.t))
+        let lr = self.lr
+        let eps = self.eps
+        let dk = 1.0 - self.lr * self.decay
+        nn_zip(|xs| xs[0] * dk - xs[1] / c1 * lr / ((xs[2] / c2).sqrt() + eps), [m, self.a, self.v])
 
 ## Unit tests for `lume test compiler/stage1/nn.src`
 fn test_nn_mlp2_forward_and_loss() = let w1 = {rows: 2, cols: 2, data: Cons(1, Cons(0, Cons(0, Cons(1, Nil))))} in let b1 = {rows: 1, cols: 2, data: Cons(0, Cons(0, Nil))} in let w2 = {rows: 2, cols: 2, data: Cons(2, Cons(0, Cons(0, Cons(2, Nil))))} in let b2 = {rows: 1, cols: 2, data: Cons(0, Cons(0, Nil))} in let m = mlp2_new(w1, b1, w2, b2) in let x = {rows: 2, cols: 2, data: Cons(3, Cons(1, Cons(1, Cons(4, Nil))))} in let y = Cons(0, Cons(1, Nil)) in if mlp2_accuracy(m, x, y) == 100 and mlp2_loss(m, x, y) >= 0 then 1 else 0

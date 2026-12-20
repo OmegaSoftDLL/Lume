@@ -6,6 +6,11 @@ What a program that compiled and ran with the version before may have to change.
 
 Since 2026.51.18.
 
+- `/ {}` after a signature is a promise to do nothing, as `/ pure`, and is checked; it was read and forgotten.
+- A quotient of written numbers where an `f64` is asked (`let a: f64 = 1.0 / 3.0`, an argument, a result) is worked out as `f64`: 0.3333333333333333. It was the exact
+  quotient of seven places, 0.3333333.
+- A type may have a method with the name of a builtin and another number of parameters (`meter.read()`); the call was [R0202].
+- `sample`, `observe`, `infer` in a program with `use std/prob`, and `with llm.handler = e`, `test llm` in one with `use std/llm`, begin the forms of those libraries.
 - `m[-1]` where `m` is a map reads the key -1; it read from the end. An index with several parts reaches `index` of a type of the program as a tuple, and a piece `a..b` in it as `{from, to, ends, step}`.
 - In a program with `use std/tensor`, a value that enters a parameter, a field, a result or an annotated `let` of type `tensor[..]` is a Tensor of that number type and shape: another shape stops there with
   [T0300], another number type with [T0604]. A list of numbers becomes a Tensor.
