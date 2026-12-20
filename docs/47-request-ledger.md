@@ -305,7 +305,7 @@ checks a proof covers 85, inlining 86, vectors 37 and 87, collector pauses 88, b
 | 184 | Real projects are compiled and tested before each stable version; LumeDesk offers itself as one | open |
 | 185 | Goal: eight weeks without a serious defect in the stable channel | open: counts from the first stable version |
 | 186 | Every day, random programs give the same result with and without each optimization, also with places outside of a buffer and sums that overflow. Goal: 30 days without a difference | part, 2026-12-19: `scripts/optfuzz.src` makes the programs (numbers, buffers, records, places outside, overflow) and compares five ways of building them; left: every day by itself, and the count of days |
-| 187 | The code that uses addresses (`sys_call`, `buf_addr`, native calls) is marked and listed | open |
+| 187 | The code that uses addresses (`sys_call`, `buf_addr`, native calls) is marked and listed | done 2026-12-20 |
 | 188 | Processes by a safe identifier (a handle on Windows, pidfd on Linux), not by number | open: `os_kill_tree` and `os_child_exited` look only at children not waited for (179, 180) |
 | 189 | A review of memory safety by somebody from outside | outside: the owner's decision |
 | 190 | `--incremental` on a program of the size of LumeDesk, also on Windows: what it reuses, measured. Goals: whole build under 20 s, 2 s after a change in one file | open |
@@ -378,7 +378,7 @@ languages and the line of docs/01 that promised it.
 | 243 | FORTRAN, APL, NumPy, Julia | Arrays: `a + b`, `.+`, `@`, axes and slices over `tensor`; a tensor can be named as a type and not made from a list (`[1.0, 2.0]` is refused where a `tensor` is asked) | done 2026-12-20 |
 | | | **Below and around** | |
 | 244 | Lisp, Nim, Rust | `macro name(x) = quote ..` by the user, `lume expand`, `comptime` blocks with constants, `when` (`quote` / `splice` and `comptime (expr)` work) | done 2026-12-20 |
-| 245 | C, Zig | `import c "header.h"`; `unsafe` blocks, `ptr[T]` and `asm` inside a program (`extern "c"` needs `-l`) | open |
+| 245 | C, Zig | `import c "header.h"`; `unsafe` blocks, `ptr[T]` and `asm` inside a program (`extern "c"` needs `-l`) | done 2026-12-20 |
 | 246 | Jax, Zygote, Stan, Pyro, DSPy | `grad(f)` as a function, `vmap`, `sample` / `observe` / `infer`, `extern llm fn` with a checked answer (`grad(f, x)`, `model` and `llm fn` exist) | done 2026-12-20 |
 | 247 | Lua | Lume as the scripting language of another program: a library with a C interface that runs source | open |
 | 248 | Lisp, Erlang, Smalltalk, Elm, Nim and the others | Not tried yet, to be tried the same way: functions changed in a running program, a debugger that goes back in time, `lume doc`, `lume publish` refusing a wrong version number, @soa / @packed / @bits having an effect, fusion of pipelines, `undefined`, effects `realtime` / `interrupt`, rank-polymorphic operations, FPGA, embedding in a boot sector | open |
