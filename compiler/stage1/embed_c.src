@@ -1,0 +1,136 @@
+## embed_c.src -- Stable C ABI shared library over `std/embed`'s handle table (`lsi_h_*`, item L1).
+##
+## Build library + C header on any host:
+##   lume build compiler/stage1/embed_c.src -o embed_c.dll --emit-c-header embed_c.h
+##   lume build compiler/stage1/embed_c.src -o libembed_c.so --emit-c-header embed_c.h
+##
+## String output convention:
+##   Every text-returning function takes `(h, out_buf, cap)` where `out_buf` is a caller-owned
+##   writable buffer address (or 0 to query length) and `cap` is its byte capacity.
+##   When `out_buf != 0 && cap > 0`, at most `cap - 1` bytes plus a trailing NUL are written.
+##   The return value is always the exact required byte length (excluding the trailing NUL).
+##
+## Host callback convention (`lume_fn`):
+##   int64_t callback(int64_t userdata, const char* args_json, char* out_buf, int64_t out_cap);
+##   - Return >= 0: number of JSON (or plain text) bytes written to `out_buf`.
+##     Returning 0 with `out_buf[0] == '\0'` yields 0.
+##   - Return < 0: callback failed; optional NUL-terminated error message in `out_buf`
+##     is caught cleanly inside `embed.src` as a script error without crashing the host.
+
+use std/embed
+use std/cmem
+use std/json
+
+## --- Internal helpers --------------------------------------------------------
+
+fn ec_copy_out(s: str, out_buf: int, cap: int) -> int =
+    let n = count(s) in
+    if out_buf != 0 and cap > 0 then
+        let k = if n < cap then n else cap - 1 in
+        let b = buf_copy(buf_new(k + 1), 0, buf_from_str(s), 0, k) in
+        let _w = cmem_write(out_buf, b) in
+        n
+    else n
+
+fn ec_cstr_end(b, i, n) =
+    if i >= n then n
+    else if buf_get(b, i) == 0 then i
+    else ec_cstr_end(b, i + 1, n)
+
+fn ec_buf_cstr(b, cap) =
+    let n = ec_cstr_end(b, 0, cap) in
+    if n <= 0 then "" else buf_to_str(b, 0, n)
+
+fn ec_args_to_json(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(lsi_val_to_json(lsi_box(h)), ec_args_to_json(t))
+
+when target.os == "windows"
+    fn ec_call_cb4(fp: int, a0: int, a1: int, a2: int, a3: int) -> int =
+        let ab = buf_new(32) in
+        let _0 = buf_set_u64le(ab, 0, a0) in
+        let _1 = buf_set_u64le(ab, 8, a1) in
+        let _2 = buf_set_u64le(ab, 16, a2) in
+        let _3 = buf_set_u64le(ab, 24, a3) in
+        let r = sys_call(1011, fp, buf_addr(ab), 4, 0, 0) in
+        if buf_len(ab) >= 32 then r else 0
+else
+    fn ec_call_cb4(fp: int, a0: int, a1: int, a2: int, a3: int) -> int =
+        var res = 0
+        unsafe
+            asm "call *%r11" rax = own r: i64, r11 = fp, rdi = a0, rsi = a1, rdx = a2, rcx = a3
+            res = r as int
+        res
+
+fn ec_make_cb(fn_ptr: int, userdata: int) =
+    fn(args) =>
+        let j = json_write(jv_arr(ec_args_to_json(args))) in
+        let jn = count(j) in
+        let in_buf = buf_copy(buf_new(jn + 1), 0, buf_from_str(j), 0, jn) in
+        let out_cap = 4096 in
+        let out_buf = buf_new(out_cap) in
+        let rc = ec_call_cb4(fn_ptr, userdata, buf_addr(in_buf), buf_addr(out_buf), out_cap) in
+        let keep = buf_len(in_buf) + buf_len(out_buf) in
+        if keep < 0 then 0
+        else if rc < 0 then
+            let em = ec_buf_cstr(out_buf, out_cap) in
+            ctfail(if em == "" then "host callback error" else em)
+        else if rc == 0 then
+            if buf_get(out_buf, 0) == 0 then 0
+            else
+                let txt0 = ec_buf_cstr(out_buf, out_cap) in
+                let jp0 = json_parse(txt0) in
+                if jp0.ok then lsi_unbox(lsi_json_to_val(jp0.value)) else txt0
+        else
+            let rn = if rc > out_cap then out_cap else rc in
+            let txt = buf_to_str(out_buf, 0, rn) in
+            let jp = json_parse(txt) in
+            if jp.ok then lsi_unbox(lsi_json_to_val(jp.value)) else txt
+
+## --- Exported C ABI (`pub extern "c" fn`) ------------------------------------
+
+pub extern "c" fn lume_new() -> int / {alloc} =
+    lsi_h_new()
+
+pub extern "c" fn lume_free(h: int) -> int / {alloc} =
+    lsi_h_free(h)
+
+pub extern "c" fn lume_limit(h: int, steps: int, bytes: int) -> int / {alloc} =
+    lsi_h_limit(h, steps, bytes)
+
+pub extern "c" fn lume_set_int(h: int, name: str, v: int) -> int / {alloc} =
+    lsi_h_set_int(h, name, v)
+
+pub extern "c" fn lume_set_str(h: int, name: str, v: str) -> int / {alloc} =
+    lsi_h_set_str(h, name, v)
+
+pub extern "c" fn lume_set_f64(h: int, name: str, v: f64) -> int / {alloc} =
+    lsi_h_set_f64(h, name, v)
+
+pub extern "c" fn lume_load(h: int, text: str) -> int / {sys, io, fs, alloc} =
+    lsi_h_load(h, text)
+
+pub extern "c" fn lume_call(h: int, name: str, args_json: str) -> int / {sys, alloc, io} =
+    lsi_h_call(h, name, args_json)
+
+pub extern "c" fn lume_kind(h: int, out_buf: int, cap: int) -> int / {env, sys, alloc} =
+    ec_copy_out(lsi_h_kind(h), out_buf, cap)
+
+pub extern "c" fn lume_int(h: int) -> int / {alloc} =
+    lsi_h_int(h)
+
+pub extern "c" fn lume_f64(h: int) -> f64 / {alloc} =
+    lsi_h_f64(h)
+
+pub extern "c" fn lume_str(h: int, out_buf: int, cap: int) -> int / {env, sys, alloc} =
+    ec_copy_out(lsi_h_str(h), out_buf, cap)
+
+pub extern "c" fn lume_error(h: int, out_buf: int, cap: int) -> int / {env, sys, alloc} =
+    ec_copy_out(lsi_h_error(h), out_buf, cap)
+
+pub extern "c" fn lume_output(h: int, out_buf: int, cap: int) -> int / {env, sys, alloc} =
+    ec_copy_out(lsi_h_output(h), out_buf, cap)
+
+pub extern "c" fn lume_fn(h: int, name: str, fn_ptr: int, userdata: int) -> int / {sys, alloc} =
+    if fn_ptr == 0 then 0
+    else lsi_h_fn(h, name, ec_make_cb(fn_ptr, userdata))
