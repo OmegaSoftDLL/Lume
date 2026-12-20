@@ -1,0 +1,72 @@
+## Memory as the machine has it: one access of the size of the type, queues that an interrupt may fill, and the table of pages the processor uses.
+##   use std.mem
+##   unsafe mem.read_volatile(ptr[u8](0xB8000))     and unsafe mem.write_volatile(p, v): the compiler makes them, of the size of the type
+##   const keys = mem.ring(64)               keys.push_nonblocking(code): false when it is full; keys.take(): an option
+##   const table = mem.current_pages()          unsafe table.install(own page, at): the frame of a cap[Page] at the address `at`
+## What these keep is in the static memory of the program (64 KiB), so that an interrupt takes no memory of the heap. The first 64 bytes of it hold
+## what std.os.cap counts and how much of the rest is taken.
+## n bytes that begin at a multiple of `unit`, with zeros
+fn mem_take(n: int, unit: int) -> int
+    let a = static_arena_addr()
+    let used = mmio_volatile_read64(a + 8)
+    let at_ = ((a + (if used < 64 then 64 else used)) + unit - 1) / unit * unit
+    if at_ + n > a + static_arena_cap()
+        ctfail("mem: the static memory has no {n} bytes left\n")
+    mmio_volatile_write64(a + 8, at_ + n - a)
+    mem_zero(at_, at_ + n)
+fn mem_zero(a: int, end_: int) -> int
+    var p = a
+    while p < end_
+        mmio_volatile_write8(p, 0)
+        p += 1
+    a
+
+## one who puts (an interrupt) and one who takes: each writes its own count only
+type Ring = record
+    at_: int
+    size: int
+fn ring(size: int) -> Ring = Ring(at_: mem_take(size * 8 + 16, 8), size: size)
+impl Ring
+    fn push_nonblocking(self, v: int) -> bool
+        let put = mmio_volatile_read64(self.at_)
+        if put - mmio_volatile_read64(self.at_ + 8) >= self.size
+            return false
+        mmio_volatile_write64(self.at_ + 16 + put % self.size * 8, v)
+        mmio_volatile_write64(self.at_, put + 1)
+        true
+    fn take(self) -> any
+        let taken = mmio_volatile_read64(self.at_ + 8)
+        if taken >= mmio_volatile_read64(self.at_)
+            return None
+        let v = mmio_volatile_read64(self.at_ + 16 + taken % self.size * 8)
+        mmio_volatile_write64(self.at_ + 8, taken + 1)
+        Some(v)
+    fn len(self) -> int = mmio_volatile_read64(self.at_) - mmio_volatile_read64(self.at_ + 8)
+
+## the four levels the processor goes through (Intel SDM vol. 3, 5.5): the tables that are missing are made here
+type PageTable = record
+    root: int
+fn current_pages() -> PageTable = PageTable(root: cpu_read_cr3() / 4096 * 4096)
+fn mem_frame(entry: int) -> int = entry / 4096 % 1099511627776 * 4096
+fn mem_level(table: int, at_: int, span: int) -> int
+    let e = table + at_ / span % 512 * 8
+    let v = mmio_volatile_read64(e)
+    if v % 2 == 0
+        let t = mem_take(4096, 4096)
+        mmio_volatile_write64(e, t + 3)
+        return t
+    if v / 128 % 2 == 1
+        ctfail("mem: the address {at_} is of a large page already\n")
+    mem_frame(v)
+impl PageTable
+    ## 0, or the program stops: an address that has a page already is not given another
+    fn install(self, page: own any, at_: int) -> int / {unsafe}
+        if at_ % 4096 != 0
+            ctfail("mem: {at_} is not the beginning of a page\n")
+        let t = mem_level(mem_level(mem_level(self.root, at_, 549755813888), at_, 1073741824), at_, 2097152)
+        let e = t + at_ / 4096 % 512 * 8
+        if mmio_volatile_read64(e) % 2 == 1
+            ctfail("mem: {at_} has a page\n")
+        mmio_volatile_write64(e, page.of.frame + 3)
+        let z = cpu_invlpg(at_)
+        0
