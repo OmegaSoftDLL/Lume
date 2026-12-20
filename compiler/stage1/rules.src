@@ -1,0 +1,547 @@
+## rules.src -- stratified semi-naive Datalog engine in pure Lume.
+## Ledger item 240: facts, named rules with variables, semi-naive fixpoint evaluation with
+## column-indexed joins (built on `pcoll`), stratified negation (rejecting negative cycles
+## and naming the offending rules), and pattern queries with variables.
+##
+## Every public function carries the `rl_` prefix.
+
+use pcoll
+
+## Term inside a rule head, body literal, or query pattern.
+type RlTerm =
+    RlVar(name: str)
+    | RlVal(v: any)
+
+## --- Public constructors ---
+
+## Creates a logic variable term.
+fn rl_var(name: str) = RlVar(name)
+
+## Creates a constant value term.
+fn rl_val(v: any) = RlVal(v)
+
+## Creates a positive body literal `pred(args...)`.
+fn rl_pos(pred: str, args) = {neg: 0, pred: pred, args: args}
+
+## Creates a negated body literal `not pred(args...)`.
+fn rl_neg(pred: str, args) = {neg: 1, pred: pred, args: args}
+
+## Creates a named rule `name: head_pred(head_args...) :- body...`.
+fn rl_rule(name: str, head_pred: str, head_args, body) =
+    {name: name, head_pred: head_pred, head_args: head_args, body: body}
+
+## Returns an empty rules program (no facts, no rules).
+fn rl_new() = {facts: Nil, rules: Nil}
+
+## Adds a single ground fact `pred(args...)` to `prog`.
+fn rl_add_fact(prog, pred: str, args) =
+    {facts: Cons({pred: pred, args: args}, prog.facts), rules: prog.rules}
+
+fn rl_add_facts_lp(pred: str, tuples, acc) = match tuples
+    Nil        => acc
+    Cons(t, r) => rl_add_facts_lp(pred, r, Cons({pred: pred, args: t}, acc))
+
+## Adds a list of ground tuples for predicate `pred` to `prog`.
+fn rl_add_facts(prog, pred: str, tuples) =
+    {facts: rl_add_facts_lp(pred, tuples, prog.facts), rules: prog.rules}
+
+## Adds a named rule to `prog`.
+fn rl_add_rule(prog, name: str, head_pred: str, head_args, body) =
+    {facts: prog.facts, rules: Cons(rl_rule(name, head_pred, head_args, body), prog.rules)}
+
+## --- Small list/string helpers ---
+
+fn rl_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => rl_rev(t, Cons(h, acc))
+
+fn rl_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => rl_len(t, n + 1)
+
+fn rl_mem_str(s: str, xs) = match xs
+    Nil        => false
+    Cons(h, t) => if h == s then true else rl_mem_str(s, t)
+
+fn rl_add_uniq_str(s: str, xs) = if rl_mem_str(s, xs) then xs else Cons(s, xs)
+
+fn rl_join_sep(xs, sep: str, acc: str) = match xs
+    Nil        => acc
+    Cons(h, t) => rl_join_sep(t, sep, if acc == "" then h else acc + sep + h)
+
+fn rl_tuple_key_lp(args, acc: str) = match args
+    Nil        => acc
+    Cons(v, t) =>
+        let s = str(v) in
+        rl_tuple_key_lp(t, acc + str(count(s)) + ":" + s + "|")
+
+fn rl_tuple_key(args) = rl_tuple_key_lp(args, "")
+
+fn rl_nth(xs, i: int) = match xs
+    Nil        => 0
+    Cons(h, t) => if i <= 0 then h else rl_nth(t, i - 1)
+
+fn rl_app(xs, ys) = rl_rev(rl_rev(xs, Nil), ys)
+
+## --- Relations with deduplication set and per-column hash index ---
+
+fn rl_rel_empty() = {seen: pc_map_new(), rows: pc_vec_new(), by_col: pc_vec_new(), arity: 0}
+
+fn rl_init_cols(k: int, acc) =
+    if k <= 0 then acc else rl_init_cols(k - 1, pc_vec_push(acc, pc_map_new()))
+
+fn rl_idx_add_cols(by_col, args, i: int, row_idx: int) = match args
+    Nil        => by_col
+    Cons(v, t) =>
+        let cm = pc_vec_get(by_col, i) in
+        let old = pc_map_get_or(cm, v, Nil) in
+        let cm2 = pc_map_set(cm, v, Cons(row_idx, old)) in
+        rl_idx_add_cols(pc_vec_set(by_col, i, cm2), t, i + 1, row_idx)
+
+fn rl_rel_insert(rel, args) =
+    let k = rl_tuple_key(args) in
+    if pc_map_has(rel.seen, k) then {rel: rel, added: 0}
+    else
+        let ar = if rel.arity == 0 then rl_len(args, 0) else rel.arity in
+        let bc0 = if pc_vec_len(rel.by_col) == 0 then rl_init_cols(ar, pc_vec_new()) else rel.by_col in
+        let ridx = pc_vec_len(rel.rows) in
+        let bc1 = rl_idx_add_cols(bc0, args, 0, ridx) in
+        {rel: {seen: pc_map_set(rel.seen, k, 1), rows: pc_vec_push(rel.rows, args), by_col: bc1, arity: ar}, added: 1}
+
+fn rl_rel_contains(rel, args) = pc_map_has(rel.seen, rl_tuple_key(args))
+
+fn rl_db_get(db, pred: str) = pc_map_get_or(db, pred, rl_rel_empty())
+
+fn rl_db_insert(db, pred: str, args) =
+    let rel = rl_db_get(db, pred) in
+    let r = rl_rel_insert(rel, args) in
+    if r.added == 0 then {db: db, added: 0}
+    else {db: pc_map_set(db, pred, r.rel), added: 1}
+
+## --- Stratification and range-restriction checking ---
+
+fn rl_collect_term_vars(t, acc) = match t
+    RlVar(nm) => rl_add_uniq_str(nm, acc)
+    RlVal(_)  => acc
+
+fn rl_collect_args_vars(args, acc) = match args
+    Nil        => acc
+    Cons(a, r) => rl_collect_args_vars(r, rl_collect_term_vars(a, acc))
+
+fn rl_body_pos_vars(body, acc) = match body
+    Nil        => acc
+    Cons(l, r) => rl_body_pos_vars(r, if l.neg == 0 then rl_collect_args_vars(l.args, acc) else acc)
+
+fn rl_all_in(xs, allowed) = match xs
+    Nil        => ""
+    Cons(v, r) => if rl_mem_str(v, allowed) then rl_all_in(r, allowed) else v
+
+fn rl_check_neg_safe(body, pvars) = match body
+    Nil        => ""
+    Cons(l, r) =>
+        if l.neg == 1 then
+            let bad = rl_all_in(rl_collect_args_vars(l.args, Nil), pvars) in
+            if bad != "" then bad else rl_check_neg_safe(r, pvars)
+        else rl_check_neg_safe(r, pvars)
+
+fn rl_check_rules_safe(rules) = match rules
+    Nil        => ""
+    Cons(ru, t) =>
+        let pvars = rl_body_pos_vars(ru.body, Nil) in
+        let bh = rl_all_in(rl_collect_args_vars(ru.head_args, Nil), pvars) in
+        if bh != "" then "rule '" + ru.name + "': unbound head variable '" + bh + "'"
+        else
+            let bn = rl_check_neg_safe(ru.body, pvars) in
+            if bn != "" then "rule '" + ru.name + "': unbound variable '" + bn + "' in negated literal"
+            else rl_check_rules_safe(t)
+
+fn rl_edges_of_body(head_pred: str, rname: str, body, acc) = match body
+    Nil        => acc
+    Cons(l, t) => rl_edges_of_body(head_pred, rname, t, Cons({from: l.pred, to: head_pred, neg: l.neg, rule: rname}, acc))
+
+fn rl_build_edges(rules, acc) = match rules
+    Nil         => acc
+    Cons(ru, t) => rl_build_edges(t, rl_edges_of_body(ru.head_pred, ru.name, ru.body, acc))
+
+fn rl_collect_preds(rules, facts, acc) = match rules
+    Nil => match facts
+        Nil        => acc
+        Cons(f, t) => rl_collect_preds(Nil, t, rl_add_uniq_str(f.pred, acc))
+    Cons(ru, t) =>
+        let a1 = rl_add_uniq_str(ru.head_pred, acc) in
+        let a2 = rl_collect_body_preds(ru.body, a1) in
+        rl_collect_preds(t, facts, a2)
+
+fn rl_collect_body_preds(body, acc) = match body
+    Nil        => acc
+    Cons(l, t) => rl_collect_body_preds(t, rl_add_uniq_str(l.pred, acc))
+
+fn rl_init_strata(preds, m) = match preds
+    Nil        => m
+    Cons(p, t) => rl_init_strata(t, pc_map_set(m, p, 0))
+
+fn rl_relax_once(edges, strata, changed) = match edges
+    Nil        => {strata: strata, changed: changed}
+    Cons(e, t) =>
+        let sf = pc_map_get_or(strata, e.from, 0) in
+        let st = pc_map_get_or(strata, e.to, 0) in
+        let need = sf + e.neg in
+        if need > st then rl_relax_once(t, pc_map_set(strata, e.to, need), 1)
+        else rl_relax_once(t, strata, changed)
+
+fn rl_relax_lp(edges, strata, iter: int, lim: int) =
+    if iter > lim then {strata: strata, cycled: 1}
+    else
+        let r = rl_relax_once(edges, strata, 0) in
+        if r.changed == 0 then {strata: r.strata, cycled: 0}
+        else rl_relax_lp(edges, r.strata, iter + 1, lim)
+
+fn rl_max_stratum_lp(preds, strata, best: int) = match preds
+    Nil        => best
+    Cons(p, t) =>
+        let s = pc_map_get_or(strata, p, 0) in
+        rl_max_stratum_lp(t, strata, if s > best then s else best)
+
+## Extracts the exact rules participating in a negative cycle via DFS from every negative edge.
+fn rl_find_neg_dfs(edges, cur: str, target: str, visited, rules_acc) =
+    if cur == target and rl_len(rules_acc, 0) > 0 then {found: 1, rules: rules_acc}
+    else if rl_mem_str(cur, visited) then {found: 0, rules: Nil}
+    else rl_find_neg_adj(edges, edges, cur, target, Cons(cur, visited), rules_acc)
+
+fn rl_find_neg_adj(all_edges, rem, cur: str, target: str, visited, rules_acc) = match rem
+    Nil        => {found: 0, rules: Nil}
+    Cons(e, t) =>
+        if e.from == cur then
+            let r = rl_find_neg_dfs(all_edges, e.to, target, visited, rl_add_uniq_str(e.rule, rules_acc)) in
+            if r.found == 1 then r
+            else rl_find_neg_adj(all_edges, t, cur, target, visited, rules_acc)
+        else rl_find_neg_adj(all_edges, t, cur, target, visited, rules_acc)
+
+fn rl_cycle_rules_lp(all_edges, rem, acc) = match rem
+    Nil        => rl_rev(acc, Nil)
+    Cons(e, t) =>
+        if e.neg == 1 then
+            let r = rl_find_neg_dfs(all_edges, e.to, e.from, Nil, [e.rule]) in
+            if r.found == 1 then
+                let merged = rl_merge_strs(r.rules, acc) in
+                rl_cycle_rules_lp(all_edges, t, merged)
+            else rl_cycle_rules_lp(all_edges, t, acc)
+        else rl_cycle_rules_lp(all_edges, t, acc)
+
+fn rl_merge_strs(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => rl_merge_strs(t, rl_add_uniq_str(h, acc))
+
+## Computes a stratification for `prog`. Returns `{ok, err, strata, max_stratum, cycle_rules}`.
+fn rl_stratify(prog) =
+    let s_err = rl_check_rules_safe(prog.rules) in
+    if s_err != "" then
+        {ok: 0, err: s_err, strata: pc_map_new(), max_stratum: 0, cycle_rules: Nil}
+    else
+        let preds = rl_collect_preds(prog.rules, prog.facts, Nil) in
+        let edges = rl_build_edges(prog.rules, Nil) in
+        let np = rl_len(preds, 0) in
+        let st0 = rl_init_strata(preds, pc_map_new()) in
+        let rel = rl_relax_lp(edges, st0, 0, np) in
+        if rel.cycled == 1 then
+            let cr = rl_cycle_rules_lp(edges, edges, Nil) in
+            let msg = "unstratifiable negative cycle in rules: " + rl_join_sep(cr, ", ", "") in
+            {ok: 0, err: msg, strata: pc_map_new(), max_stratum: 0, cycle_rules: cr}
+        else
+            {ok: 1, err: "", strata: rel.strata, max_stratum: rl_max_stratum_lp(preds, rel.strata, 0), cycle_rules: Nil}
+
+## --- Unification and indexed semi-naive evaluation ---
+
+fn rl_unify_args(pat, row, env) = match pat
+    Nil => match row
+        Nil => {ok: 1, env: env}
+        _   => {ok: 0, env: env}
+    Cons(t, pr) => match row
+        Nil => {ok: 0, env: env}
+        Cons(v, rr) => match t
+            RlVal(c) => if c == v then rl_unify_args(pr, rr, env) else {ok: 0, env: env}
+            RlVar(nm) =>
+                if pc_map_has(env, nm) then
+                    if pc_map_get(env, nm) == v then rl_unify_args(pr, rr, env) else {ok: 0, env: env}
+                else
+                    rl_unify_args(pr, rr, pc_map_set(env, nm, v))
+
+fn rl_subst_args(args, env, acc) = match args
+    Nil        => rl_rev(acc, Nil)
+    Cons(t, r) =>
+        let v = match t
+            RlVal(c)  => c
+            RlVar(nm) => pc_map_get(env, nm)
+        in
+        rl_subst_args(r, env, Cons(v, acc))
+
+## Finds the best indexed column `(col_idx, bound_val)` for a literal given `env`, or `col_idx = -1`.
+fn rl_pick_bound(args, env, i: int) = match args
+    Nil        => {col: 0 - 1, val: 0}
+    Cons(t, r) => match t
+        RlVal(c)  => {col: i, val: c}
+        RlVar(nm) => if pc_map_has(env, nm) then {col: i, val: pc_map_get(env, nm)} else rl_pick_bound(r, env, i + 1)
+
+fn rl_check_negs(negs, db, env) = match negs
+    Nil        => true
+    Cons(l, t) =>
+        let rel = rl_db_get(db, l.pred) in
+        let tup = rl_subst_args(l.args, env, Nil) in
+        if rl_rel_contains(rel, tup) then false else rl_check_negs(t, db, env)
+
+fn rl_split_body(body, pos_acc, neg_acc) = match body
+    Nil        => {pos: rl_rev(pos_acc, Nil), neg: rl_rev(neg_acc, Nil)}
+    Cons(l, t) =>
+        if l.neg == 0 then rl_split_body(t, Cons(l, pos_acc), neg_acc)
+        else rl_split_body(t, pos_acc, Cons(l, neg_acc))
+
+fn rl_emit_head(head_pred: str, head_args, env, db, next_delta) =
+    let tup = rl_subst_args(head_args, env, Nil) in
+    let tot = rl_db_get(db, head_pred) in
+    if rl_rel_contains(tot, tup) then next_delta
+    else
+        let drel = rl_db_get(next_delta, head_pred) in
+        let r = rl_rel_insert(drel, tup) in
+        if r.added == 0 then next_delta
+        else pc_map_set(next_delta, head_pred, r.rel)
+
+fn rl_join_rest_idx(rel, row_idxs, lit, rest, negs, head_pred: str, head_args, db, env, next_delta) = match row_idxs
+    Nil          => next_delta
+    Cons(ri, rt) =>
+        let row = pc_vec_get(rel.rows, ri) in
+        let u = rl_unify_args(lit.args, row, env) in
+        let nd = if u.ok == 1 then rl_join_pos(rest, negs, head_pred, head_args, db, u.env, next_delta) else next_delta in
+        rl_join_rest_idx(rel, rt, lit, rest, negs, head_pred, head_args, db, env, nd)
+
+fn rl_join_rest_scan(rel, i: int, n: int, lit, rest, negs, head_pred: str, head_args, db, env, next_delta) =
+    if i >= n then next_delta
+    else
+        let row = pc_vec_get(rel.rows, i) in
+        let u = rl_unify_args(lit.args, row, env) in
+        let nd = if u.ok == 1 then rl_join_pos(rest, negs, head_pred, head_args, db, u.env, next_delta) else next_delta in
+        rl_join_rest_scan(rel, i + 1, n, lit, rest, negs, head_pred, head_args, db, env, nd)
+
+fn rl_join_pos(pos, negs, head_pred: str, head_args, db, env, next_delta) = match pos
+    Nil =>
+        if rl_check_negs(negs, db, env) then rl_emit_head(head_pred, head_args, env, db, next_delta)
+        else next_delta
+    Cons(lit, rest) =>
+        let rel = rl_db_get(db, lit.pred) in
+        let n = pc_vec_len(rel.rows) in
+        if n == 0 then next_delta
+        else
+            let pick = rl_pick_bound(lit.args, env, 0) in
+            if pick.col >= 0 and pick.col < pc_vec_len(rel.by_col) then
+                let idxs = pc_map_get_or(pc_vec_get(rel.by_col, pick.col), pick.val, Nil) in
+                rl_join_rest_idx(rel, idxs, lit, rest, negs, head_pred, head_args, db, env, next_delta)
+            else
+                rl_join_rest_scan(rel, 0, n, lit, rest, negs, head_pred, head_args, db, env, next_delta)
+
+fn rl_remove_idx(xs, target: int, i: int, acc) = match xs
+    Nil        => rl_rev(acc, Nil)
+    Cons(h, t) => rl_remove_idx(t, target, i + 1, if i == target then acc else Cons(h, acc))
+
+fn rl_drive_delta(drel, i: int, n: int, dlit, others, negs, head_pred: str, head_args, db, next_delta) =
+    if i >= n then next_delta
+    else
+        let row = pc_vec_get(drel.rows, i) in
+        let u = rl_unify_args(dlit.args, row, pc_map_new()) in
+        let nd = if u.ok == 1 then rl_join_pos(others, negs, head_pred, head_args, db, u.env, next_delta) else next_delta in
+        rl_drive_delta(drel, i + 1, n, dlit, others, negs, head_pred, head_args, db, nd)
+
+fn rl_eval_rule_semi_idx(pos, negs, head_pred: str, head_args, db, delta, i: int, n: int, next_delta) =
+    if i >= n then next_delta
+    else
+        let dlit = rl_nth(pos, i) in
+        let drel = rl_db_get(delta, dlit.pred) in
+        let dn = pc_vec_len(drel.rows) in
+        let nd = if dn > 0 then rl_drive_delta(drel, 0, dn, dlit, rl_remove_idx(pos, i, 0, Nil), negs, head_pred, head_args, db, next_delta) else next_delta in
+        rl_eval_rule_semi_idx(pos, negs, head_pred, head_args, db, delta, i + 1, n, nd)
+
+fn rl_eval_rules_init(rules, db, next_delta) = match rules
+    Nil         => next_delta
+    Cons(ru, t) =>
+        let sp = rl_split_body(ru.body, Nil, Nil) in
+        let nd = rl_join_pos(sp.pos, sp.neg, ru.head_pred, ru.head_args, db, pc_map_new(), next_delta) in
+        rl_eval_rules_init(t, db, nd)
+
+fn rl_eval_rules_semi(rules, db, delta, next_delta) = match rules
+    Nil         => next_delta
+    Cons(ru, t) =>
+        let sp = rl_split_body(ru.body, Nil, Nil) in
+        let nd = rl_eval_rule_semi_idx(sp.pos, sp.neg, ru.head_pred, ru.head_args, db, delta, 0, rl_len(sp.pos, 0), next_delta) in
+        rl_eval_rules_semi(t, db, delta, nd)
+
+fn rl_merge_rel_rows(pred: str, rows, i: int, n: int, db, added: int) =
+    if i >= n then {db: db, added: added}
+    else
+        let r = rl_db_insert(db, pred, pc_vec_get(rows, i)) in
+        rl_merge_rel_rows(pred, rows, i + 1, n, r.db, added + r.added)
+
+fn rl_merge_delta_entries(entries, db, added: int) = match entries
+    Nil        => {db: db, added: added}
+    Cons(p, t) =>
+        let r = rl_merge_rel_rows(p.k, p.v.rows, 0, pc_vec_len(p.v.rows), db, added) in
+        rl_merge_delta_entries(t, r.db, r.added)
+
+fn rl_merge_delta(delta, db) = rl_merge_delta_entries(pc_map_to_list(delta), db, 0)
+
+fn rl_stratum_rules(rules, strata, s: int, acc) = match rules
+    Nil         => rl_rev(acc, Nil)
+    Cons(ru, t) =>
+        let rs = pc_map_get_or(strata, ru.head_pred, 0) in
+        rl_stratum_rules(t, strata, s, if rs == s then Cons(ru, acc) else acc)
+
+fn rl_fixpoint_lp(rules, db, delta, iters: int) =
+    if pc_map_len(delta) == 0 then {db: db, iters: iters}
+    else
+        let nd = rl_eval_rules_semi(rules, db, delta, pc_map_new()) in
+        let m = rl_merge_delta(nd, db) in
+        rl_fixpoint_lp(rules, m.db, if m.added == 0 then pc_map_new() else nd, iters + 1)
+
+fn rl_eval_strata_lp(all_rules, strata, s: int, max_s: int, db, iters: int) =
+    if s > max_s then {db: db, iters: iters}
+    else
+        let srules = rl_stratum_rules(all_rules, strata, s, Nil) in
+        if rl_len(srules, 0) == 0 then rl_eval_strata_lp(all_rules, strata, s + 1, max_s, db, iters)
+        else
+            let d0 = rl_eval_rules_init(srules, db, pc_map_new()) in
+            let m0 = rl_merge_delta(d0, db) in
+            let fp = rl_fixpoint_lp(srules, m0.db, if m0.added == 0 then pc_map_new() else d0, iters + 1) in
+            rl_eval_strata_lp(all_rules, strata, s + 1, max_s, fp.db, fp.iters)
+
+fn rl_seed_facts(facts, db) = match facts
+    Nil        => db
+    Cons(f, t) => rl_seed_facts(t, (rl_db_insert(db, f.pred, f.args)).db)
+
+## Evaluates `prog` with stratified semi-naive fixpoint evaluation.
+## Returns `{ok, err, db, iterations, cycle_rules}`.
+fn rl_eval(prog) =
+    let st = rl_stratify(prog) in
+    if st.ok == 0 then
+        {ok: 0, err: st.err, db: pc_map_new(), iterations: 0, cycle_rules: st.cycle_rules}
+    else
+        let db0 = rl_seed_facts(prog.facts, pc_map_new()) in
+        let res = rl_eval_strata_lp(prog.rules, st.strata, 0, st.max_stratum, db0, 0) in
+        {ok: 1, err: "", db: res.db, iterations: res.iters, cycle_rules: Nil}
+
+## --- Queries and result accessors ---
+
+fn rl_query_idx(rel, idxs, pattern, acc) = match idxs
+    Nil          => rl_rev(acc, Nil)
+    Cons(ri, rt) =>
+        let row = pc_vec_get(rel.rows, ri) in
+        let u = rl_unify_args(pattern, row, pc_map_new()) in
+        rl_query_idx(rel, rt, pattern, if u.ok == 1 then Cons(u.env, acc) else acc)
+
+fn rl_query_scan(rel, i: int, n: int, pattern, acc) =
+    if i >= n then rl_rev(acc, Nil)
+    else
+        let row = pc_vec_get(rel.rows, i) in
+        let u = rl_unify_args(pattern, row, pc_map_new()) in
+        rl_query_scan(rel, i + 1, n, pattern, if u.ok == 1 then Cons(u.env, acc) else acc)
+
+## Queries `pred` against `pattern` (a list of `rl_var`/`rl_val` terms).
+## Returns a list of binding maps (read each variable with `rl_bind_get`).
+fn rl_query(res, pred: str, pattern) =
+    let rel = rl_db_get(res.db, pred) in
+    let n = pc_vec_len(rel.rows) in
+    if n == 0 then Nil
+    else
+        let pick = rl_pick_bound(pattern, pc_map_new(), 0) in
+        if pick.col >= 0 and pick.col < pc_vec_len(rel.by_col) then
+            let idxs = pc_map_get_or(pc_vec_get(rel.by_col, pick.col), pick.val, Nil) in
+            rl_query_idx(rel, idxs, pattern, Nil)
+        else
+            rl_query_scan(rel, 0, n, pattern, Nil)
+
+## Reads the bound value for variable `name` from a binding returned by `rl_query`.
+fn rl_bind_get(env, name: str) = pc_map_get(env, name)
+
+## Returns all ground tuples derived for predicate `pred`.
+fn rl_facts(res, pred: str) = pc_vec_to_list((rl_db_get(res.db, pred)).rows)
+
+## Returns the number of ground tuples derived for predicate `pred`.
+fn rl_count(res, pred: str) = pc_vec_len((rl_db_get(res.db, pred)).rows)
+
+## --- Self-contained tests and 10,000-edge benchmark ---
+
+fn rl_t_log(s) = fs_append_sync("/dev/stdout", s + "\n")
+
+fn rl_t_has_int(xs, v: int) = match xs
+    Nil        => false
+    Cons(h, t) => if h == v then true else rl_t_has_int(t, v)
+
+fn rl_t_vals(envs, name: str, acc) = match envs
+    Nil        => acc
+    Cons(e, t) => rl_t_vals(t, name, Cons(rl_bind_get(e, name), acc))
+
+fn test_rl_ancestor_cyclic_graph() =
+    let p0 = rl_new() in
+    let p1 = rl_add_facts(p0, "edge", [[1, 2], [2, 3], [3, 1], [3, 4], [4, 5]]) in
+    let p2 = rl_add_rule(p1, "base", "ancestor", [rl_var("X"), rl_var("Y")], [rl_pos("edge", [rl_var("X"), rl_var("Y")])]) in
+    let p3 = rl_add_rule(p2, "step", "ancestor", [rl_var("X"), rl_var("Z")], [rl_pos("ancestor", [rl_var("X"), rl_var("Y")]), rl_pos("edge", [rl_var("Y"), rl_var("Z")])]) in
+    let res = rl_eval(p3) in
+    let from1 = rl_t_vals(rl_query(res, "ancestor", [rl_val(1), rl_var("Y")]), "Y", Nil) in
+    let selfs = rl_t_vals(rl_query(res, "ancestor", [rl_var("X"), rl_var("X")]), "X", Nil) in
+    res.ok == 1 and
+    rl_count(res, "ancestor") == 16 and
+    rl_len(from1, 0) == 5 and
+    rl_t_has_int(from1, 1) and rl_t_has_int(from1, 2) and rl_t_has_int(from1, 3) and rl_t_has_int(from1, 4) and rl_t_has_int(from1, 5) and
+    rl_len(selfs, 0) == 3 and
+    rl_t_has_int(selfs, 1) and rl_t_has_int(selfs, 2) and rl_t_has_int(selfs, 3) and
+    not rl_t_has_int(selfs, 4) and not rl_t_has_int(selfs, 5)
+
+fn test_rl_stratified_negation_ok() =
+    let p0 = rl_new() in
+    let p1 = rl_add_facts(p0, "node", [[1], [2], [3], [4], [5]]) in
+    let p2 = rl_add_facts(p1, "edge", [[1, 2], [2, 3]]) in
+    let p3 = rl_add_fact(p2, "start", [1]) in
+    let p4 = rl_add_rule(p3, "r0", "reach", [rl_var("X")], [rl_pos("start", [rl_var("X")])]) in
+    let p5 = rl_add_rule(p4, "r1", "reach", [rl_var("Y")], [rl_pos("reach", [rl_var("X")]), rl_pos("edge", [rl_var("X"), rl_var("Y")])]) in
+    let p6 = rl_add_rule(p5, "r2", "unreach", [rl_var("X")], [rl_pos("node", [rl_var("X")]), rl_neg("reach", [rl_var("X")])]) in
+    let res = rl_eval(p6) in
+    let us = rl_t_vals(rl_query(res, "unreach", [rl_var("X")]), "X", Nil) in
+    res.ok == 1 and
+    rl_count(res, "reach") == 3 and
+    rl_count(res, "unreach") == 2 and
+    rl_t_has_int(us, 4) and rl_t_has_int(us, 5) and not rl_t_has_int(us, 1)
+
+fn test_rl_rejects_negative_cycle_naming_rules() =
+    let p0 = rl_add_facts(rl_new(), "node", [[1], [2]]) in
+    let p2 = rl_add_rule(p0, "r_p", "p", [rl_var("X")], [rl_pos("node", [rl_var("X")]), rl_neg("q", [rl_var("X")])]) in
+    let p3 = rl_add_rule(p2, "r_q", "q", [rl_var("X")], [rl_pos("node", [rl_var("X")]), rl_neg("p", [rl_var("X")])]) in
+    let r2 = rl_eval(p3) in
+    let q0 = rl_add_facts(rl_new(), "node", [[1]]) in
+    let q1 = rl_add_rule(q0, "r1", "a", [rl_var("X")], [rl_pos("node", [rl_var("X")]), rl_pos("b", [rl_var("X")])]) in
+    let q2 = rl_add_rule(q1, "r2", "b", [rl_var("X")], [rl_pos("node", [rl_var("X")]), rl_neg("c", [rl_var("X")])]) in
+    let q3 = rl_add_rule(q2, "r3", "c", [rl_var("X")], [rl_pos("node", [rl_var("X")]), rl_pos("a", [rl_var("X")])]) in
+    let r3 = rl_eval(q3) in
+    let u0 = rl_add_rule(rl_new(), "bad_range", "h", [rl_var("X"), rl_var("Y")], [rl_pos("edge", [rl_var("X")])]) in
+    let ru = rl_eval(u0) in
+    r2.ok == 0 and rl_mem_str("r_p", r2.cycle_rules) and rl_mem_str("r_q", r2.cycle_rules) and
+    r3.ok == 0 and rl_mem_str("r1", r3.cycle_rules) and rl_mem_str("r2", r3.cycle_rules) and rl_mem_str("r3", r3.cycle_rules) and
+    ru.ok == 0
+
+fn rl_t_add_cycles(prog, c: int, nc: int, clen: int, j: int) =
+    if c >= nc then prog
+    else if j >= clen then rl_t_add_cycles(prog, c + 1, nc, clen, 0)
+    else
+        let u = c * clen + j in
+        let v = c * clen + ((j + 1) % clen) in
+        rl_t_add_cycles(rl_add_fact(prog, "edge", [u, v]), c, nc, clen, j + 1)
+
+fn test_rl_bench_10k_edges() =
+    ## 2,000 disjoint 5-node cycles = 10,000 edges -> exact 2,000 * 5 * 5 = 50,000 ancestor tuples.
+    let p0 = rl_t_add_cycles(rl_new(), 0, 2000, 5, 0) in
+    let p1 = rl_add_rule(p0, "base", "ancestor", [rl_var("X"), rl_var("Y")], [rl_pos("edge", [rl_var("X"), rl_var("Y")])]) in
+    let p2 = rl_add_rule(p1, "step", "ancestor", [rl_var("X"), rl_var("Z")], [rl_pos("ancestor", [rl_var("X"), rl_var("Y")]), rl_pos("edge", [rl_var("Y"), rl_var("Z")])]) in
+    let t0 = os_monotonic_ns() / 1000000 in
+    let res = rl_eval(p2) in
+    let t1 = os_monotonic_ns() / 1000000 in
+    let q = rl_query(res, "ancestor", [rl_val(500), rl_var("Y")]) in
+    let _l = rl_t_log("  rules 10k edges: derived=" + str(rl_count(res, "ancestor")) + " iters=" + str(res.iterations) + " eval_ms=" + str(t1 - t0)) in
+    res.ok == 1 and
+    rl_count(res, "edge") == 10000 and
+    rl_count(res, "ancestor") == 50000 and
+    rl_len(q, 0) == 5
