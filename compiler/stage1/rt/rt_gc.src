@@ -70,8 +70,7 @@ fn __gc_mark_large(hidx, off, lo, top) =
         if load64(head + 40) != 0 then
             top
         else
-            let w = store64(top, head + load64(head + 24)) in
-            top + 8
+            __gc_push(top, head + load64(head + 24))
 
 ## small object: base is the chunk header, offreg the offset within the 64 KiB chunk.
 fn __gc_mark_small(base, offreg, top) =
@@ -90,28 +89,87 @@ fn __gc_mark_small(base, offreg, top) =
             if load64(base + 40) != 0 then
                 top
             else
-                let w = store64(top, base + load64(base + 24) + slot * load64(base)) in
-                top + 8
+                __gc_push(top, base + load64(base + 24) + slot * load64(base))
+
+fn __gc_stack_ok(sp) =
+    let top = load64(sym_addr("__gc_stack_top")) in
+    if top <= 0 or sp <= 0 or sp >= top or top - sp > 4294967296 then 0 else 1
+
+fn __gc_stack_bad() =
+    let w = sys_call(1, 2, sym_addr("__gc_stk_msg"), strlen(sym_addr("__gc_stk_msg")), 0, 0) in
+    sys_call(231, 12, 0, 0, 0, 0)
+
+fn __gc_push(top, obj) =
+    if top >= load64(sym_addr("__gc_ms_end")) then
+        let f = store64(sym_addr("__gc_ms_ovf"), 1) in
+        top
+    else
+        let w = store64(top, obj) in
+        top + 8
 
 ## ---- the collection, called from the assembly shim with sp = %rsp after the six callee-saved pushes.
 fn __gc_collect_lume(sp) =
-    let n = store64(sym_addr("__gc_count"), load64(sym_addr("__gc_count")) + 1) in
-    let pk = __rt_peak() in
-    let um = __gc_unmark() in
-    let msz = load64(sym_addr("__gc_nchunks")) * 32768 + 4096 in
-    let ssz = store64(sym_addr("__gc_ms_size"), msz) in
-    let base = sys_call(9, 0, msz, 3, 16418, 0 - 1) in
-    if base < 0 then
-        __gc_ms_oom()
+    if __gc_stack_ok(sp) == 0 then
+        __gc_stack_bad()
     else
+        let n = store64(sym_addr("__gc_count"), load64(sym_addr("__gc_count")) + 1) in
+        let pk = __rt_peak() in
+        let um = __gc_unmark() in
+        let raw = load64(sym_addr("__gc_nchunks")) * 32768 + 4096 in
+        let msz = if raw > 4194304 then 4194304 else raw in
+        let mbase = sys_call(9, 0, msz, 3, 16418, 0 - 1) in
+        let mapped = if mbase < 0 then 0 else 1 in
+        let base = if mapped == 1 then mbase else sym_addr("__gc_ms_fb") in
+        let actual = if mapped == 1 then msz else 65536 in
+        let ssz = store64(sym_addr("__gc_ms_size"), actual) in
         let sb = store64(sym_addr("__gc_ms_base"), base) in
+        let se = store64(sym_addr("__gc_ms_end"), base + actual) in
+        let so = store64(sym_addr("__gc_ms_ovf"), 0) in
         let t1 = __gc_scan(sp, load64(sym_addr("__gc_stack_top")), base) in
         let t2 = __gc_scan(sym_addr("__gc_bss_lo"), sym_addr("__gc_bss_hi"), t1) in
         let t3 = __gc_scan_arenas(sym_addr(".Lrt_ar_table"), sym_addr("__rt_az"), sym_addr(".Lrt_ar_table") + 96, t2) in
         let t4 = __gc_drain(base, t3) in
+        let ag = __gc_again(base) in
         let sw = __gc_sweep() in
-        let mu = sys_call(11, base, msz, 0, 0, 0) in
+        let mu = if mapped == 1 then sys_call(11, base, actual, 0, 0, 0) else 0 in
         __rt_az_tick()
+
+fn __gc_again(base) =
+    if load64(sym_addr("__gc_ms_ovf")) == 0 then
+        0
+    else
+        let cl = store64(sym_addr("__gc_ms_ovf"), 0) in
+        let z = __gc_rescan_loop(0, base) in
+        __gc_again(base)
+
+fn __gc_rescan_loop(i, base) =
+    if i >= load64(sym_addr("__gc_nchunks")) then
+        0
+    else
+        let e = load64(load64(sym_addr("__gc_tab")) + i * 8) in
+        if e == 0 or e < 0 then
+            __gc_rescan_loop(i + 1, base)
+        else if e == 2 then
+            let ch = i * 65536 + load64(sym_addr("__gc_lo")) in
+            let z = if load8(ch + 64) != 0 and load64(ch + 40) == 0 then
+                __gc_drain(base, __gc_scan(ch + load64(ch + 24), ch + load64(ch + 24) + load64(ch), base))
+            else 0 in
+            __gc_rescan_loop(i + load64(ch + 56), base)
+        else
+            let ch = i * 65536 + load64(sym_addr("__gc_lo")) in
+            let z = if load64(ch + 48) != 0 and load64(ch + 40) == 0 then
+                __gc_rescan_small(ch, 0, load64(ch + 8), load64(ch), ch + load64(ch + 24), base)
+            else 0 in
+            __gc_rescan_loop(i + 1, base)
+
+fn __gc_rescan_small(ch, s, n, esz, p, base) =
+    if s >= n then
+        0
+    else
+        let z = if load8(ch + 64 + s) != 0 then
+            __gc_drain(base, __gc_scan(p, p + esz, base))
+        else 0 in
+        __gc_rescan_small(ch, s + 1, n, esz, p + esz, base)
 
 ## the four arena table entries (24 bytes each) with their parallel __rt_az entries (64 bytes each): an arena is a
 ## root when its az slot's +32 is zero (not cold / not secret) and the arena holds data (+16 != 0).

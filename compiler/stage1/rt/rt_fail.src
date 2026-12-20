@@ -233,19 +233,60 @@ fn __rt_cr_calls2() = let f = rtf_ufr(frame_ptr(), frame_ptr(), 0) in rt_trace(l
 fn __rt_alloc_oom() = let o = __rt_cr_open() in let w = __rt_cr_w(sym_addr(".Lrt_oom_msg"), 36) in let t = __rt_cr_calls2() in sys_call(231, 12, 0, 0, 0, 0)
 
 ## --- the signal set-up of every hosted program (was runtime_core assembly) -------------------------------------------
-## an integer division fault (SIGFPE, or the Windows layer's exception filter): the message, exit 3
-fn __rt_on_fpe(sig, si, uc) = __rt_sg_die(uc, sym_addr("__rt_div_msg"), 3)
-## a fault at an address (siginfo + 16): the page of a frozen arena comes back and the instruction runs again; near the stack pointer it is the stack
-## that ended (exit 12); anything else is a fault of the program or of foreign code (exit 139)
-fn __rt_on_segv(sig, si, uc) =
-    let at = load64(si + 16) in
-    let k = __rt_sg_arena(at, 0) in
-    if k < 4 then
-        __rt_az_in(rta_tab(k), rta_az(k), bit_shr(at - load64(rta_tab(k)), 12))
-    else if at - load64(uc + 160) >= 0 - 1048576 and at - load64(uc + 160) <= 1048576 then
-        __rt_sg_die(uc, sym_addr("__rt_ov_msg"), 12)
+## trampoline run on the unwound main stack after rt_sigreturn / XNU SYS_sigreturn cleanly exits sigaltstack
+fn __rt_sig_tramp() = __rt_try_fail(mkstr(load64(sym_addr("__rt_sig_msg"))))
+fn __rt_sg_in_gc(ip) =
+    if ip >= sym_addr("alloc") and ip < sym_addr("__rt_sigret") then 1
+    else if ip >= sym_addr("__gc_scan") and ip < sym_addr("buf_len") then 1
+    else 0
+fn __rt_sg_walk(bp, sp, top, depth) =
+    if depth >= 64 or bp < sp or bp >= top or bp == 0 then 0
+    else if __rt_sg_in_gc(load64(bp + 8)) != 0 then 1
     else
-        __rt_sg_die(uc, sym_addr("__rt_fault_msg"), 139)
+        let nbp = load64(bp) in
+        if nbp <= bp then 0 else __rt_sg_walk(nbp, sp, top, depth + 1)
+fn __rt_sg_try(uc, m, is_so) =
+    if load8(sym_addr(".Lrt_platform")) == 119 or load64(sym_addr("__rt_try_n")) == 0 then
+        0
+    else if is_so != 0 and (__rt_sg_in_gc(load64(uc + 168)) != 0 or __rt_sg_walk(load64(uc + 120), load64(uc + 160), load64(sym_addr("__gc_stack_top")), 0) != 0) then
+        0
+    else
+        let slot = sym_addr("__rt_try_stk") + (load64(sym_addr("__rt_try_n")) - 1) * 24 in
+        let a = store64(sym_addr("__rt_sig_msg"), m) in
+        let b = store64(uc + 120, load64(slot + 16)) in
+        let c = store64(uc + 160, bit_and(load64(slot + 8) - 16, 0 - 16) - 8) in
+        let d = store64(uc + 168, sym_addr("__rt_sig_tramp")) in
+        let e = store64(sym_addr("__rt_in_sig"), 0) in
+        1
+## an integer division fault (SIGFPE, or the Windows layer's exception filter): try-unwind on Linux/macOS, else message and exit 3
+fn __rt_on_fpe(sig, si, uc) =
+    if load64(sym_addr("__rt_in_sig")) != 0 then
+        sys_call(231, 3, 0, 0, 0, 0)
+    else
+        let g = store64(sym_addr("__rt_in_sig"), 1) in
+        if __rt_sg_try(uc, sym_addr("__rt_div_msg"), 0) != 0 then
+            0
+        else
+            __rt_sg_die(uc, sym_addr("__rt_div_msg"), 3)
+## a fault at an address (siginfo + 16): the page of a frozen arena comes back and the instruction runs again; near the stack pointer it is the stack
+## that ended (exit 12, or try-unwind on Linux/macOS when not inside the collector); anything else is a fault of the program or of foreign code (exit 139)
+fn __rt_on_segv(sig, si, uc) =
+    if load64(sym_addr("__rt_in_sig")) != 0 then
+        sys_call(231, 139, 0, 0, 0, 0)
+    else
+        let g = store64(sym_addr("__rt_in_sig"), 1) in
+        let at = load64(si + 16) in
+        let k = __rt_sg_arena(at, 0) in
+        if k < 4 then
+            let r = __rt_az_in(rta_tab(k), rta_az(k), bit_shr(at - load64(rta_tab(k)), 12)) in
+            store64(sym_addr("__rt_in_sig"), 0)
+        else if at - load64(uc + 160) >= 0 - 1048576 and at - load64(uc + 160) <= 1048576 then
+            if __rt_sg_try(uc, sym_addr("__rt_ov_msg"), 1) != 0 then
+                0
+            else
+                __rt_sg_die(uc, sym_addr("__rt_ov_msg"), 12)
+        else
+            __rt_sg_die(uc, sym_addr("__rt_fault_msg"), 139)
 fn __rt_sg_arena(at, k) =
     if k >= 4 then
         4
@@ -260,15 +301,17 @@ fn __rt_sg_die(uc, m, st) =
     sys_call(231, st, 0, 0, 0, 0)
 
 ## a 32 KiB alternate stack (sigaltstack), then SIGSEGV -> __rt_on_segv and SIGFPE -> __rt_on_fpe through
-## rt_sigaction (flags SA_SIGINFO | SA_ONSTACK | SA_RESTORER, the restorer __rt_sigret calling rt_sigreturn)
+## rt_sigaction (flags SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER = 1275068420, restorer __rt_sigret)
 fn __rt_stack_guard() =
     let a = store64(sym_addr("__rt_ss"), sym_addr("__rt_altstack")) in
     let b = store64(sym_addr("__rt_ss") + 16, 32768) in
     let c = sys_call(131, sym_addr("__rt_ss"), 0, 0, 0, 0) in
     let d = store64(sym_addr("__rt_sa"), sym_addr("__rt_on_segv")) in
     let e = store64(sym_addr("__rt_sa") + 16, sym_addr("__rt_sigret")) in
-    let f = store64(sym_addr("__rt_sa") + 8, 201326596) in
+    let f = store64(sym_addr("__rt_sa") + 8, 1275068420) in
+    let m1 = store64(sym_addr("__rt_sa") + 24, 0) in
     let g = sys_call(13, 11, sym_addr("__rt_sa"), 0, 8, 0) in
     let h = store64(sym_addr("__rt_sa"), sym_addr("__rt_on_fpe")) in
-    let i = store64(sym_addr("__rt_sa") + 16, sym_addr("__rt_on_fpe")) in
+    let i = store64(sym_addr("__rt_sa") + 16, sym_addr("__rt_sigret")) in
+    let m2 = store64(sym_addr("__rt_sa") + 24, 0) in
     sys_call(13, 8, sym_addr("__rt_sa"), 0, 8, 0)

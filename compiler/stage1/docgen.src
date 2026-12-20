@@ -147,15 +147,15 @@ fn dgn_scan_lines(lines, cur_doc, mod_doc, seen, items) = match lines
     Nil        => {mod_doc: mod_doc, items: dgn_rev(items)}
     Cons(ln, r) =>
         let tr = dgn_trim(ln) in
-        if dgn_is_doc_line(tr) then
+        if count(ln) > 0 and dgn_is_ws(ord_at(ln, 0)) then
+            dgn_scan_lines(r, Nil, mod_doc, true, items)
+        else if dgn_is_doc_line(tr) then
             dgn_scan_lines(r, Cons(dgn_doc_text(tr), cur_doc), mod_doc, seen, items)
         else if tr == "" then
             if not seen and mod_doc == "" and dgn_len(cur_doc) > 0 then
                 dgn_scan_lines(r, Nil, dgn_join_sep(dgn_rev(cur_doc), "\n", ""), true, items)
             else
                 dgn_scan_lines(r, Nil, mod_doc, seen, items)
-        else if count(ln) > 0 and dgn_is_ws(ord_at(ln, 0)) then
-            dgn_scan_lines(r, cur_doc, mod_doc, seen, items)
         else
             let pk = dgn_pub_kind(ln) in
             if pk.kind == "" then
@@ -170,10 +170,101 @@ fn dgn_scan_lines(lines, cur_doc, mod_doc, seen, items) = match lines
                 let it = {kind: pk.kind, name: nm, sig: sig, effects: eff, contracts: cts, doc: dgn_join_sep(dgn_rev(cur_doc), "\n", "")} in
                 dgn_scan_lines(r, Nil, mod_doc, true, Cons(it, items))
 
-## Parse a Lume module source and extract module docs plus all public items.
+## --- Doctest Extraction & Execution (`## >>> expr`) -------------------------
+
+fn dgn_collect_ex_want(lines, line_no, acc) = match lines
+    Nil => {want: dgn_join_sep(dgn_rev(acc), "\n", ""), rest: Nil, line_no: line_no, count: dgn_len(acc)}
+    Cons(ln, r) =>
+        let tr = dgn_trim(ln) in
+        if dgn_starts_with(tr, "## >>> ") then
+            {want: dgn_join_sep(dgn_rev(acc), "\n", ""), rest: lines, line_no: line_no, count: dgn_len(acc)}
+        else if dgn_starts_with(tr, "## ") then
+            dgn_collect_ex_want(r, line_no + 1, Cons(slice(tr, 3, count(tr)), acc))
+        else if tr == "##" then
+            dgn_collect_ex_want(r, line_no + 1, Cons("", acc))
+        else
+            {want: dgn_join_sep(dgn_rev(acc), "\n", ""), rest: lines, line_no: line_no, count: dgn_len(acc)}
+
+fn dgn_scan_examples(lines, line_no, ex_acc, warn_acc) = match lines
+    Nil => {examples: dgn_rev(ex_acc), warnings: dgn_rev(warn_acc)}
+    Cons(ln, r) =>
+        let tr = dgn_trim(ln) in
+        if dgn_starts_with(tr, "## >>> ") then
+            let expr = dgn_trim(slice(tr, 7, count(tr))) in
+            let ind = count(ln) > 0 and dgn_is_ws(ord_at(ln, 0)) in
+            let w = dgn_collect_ex_want(r, line_no + 1, Nil) in
+            let ex = {line: line_no, expr: expr, want: w.want, indented: ind} in
+            let w2 = if w.count == 0 then Cons("line " + str(line_no) + ": example '## >>> " + expr + "' has no expected output line", warn_acc) else warn_acc in
+            dgn_scan_examples(w.rest, w.line_no, Cons(ex, ex_acc), w2)
+        else
+            dgn_scan_examples(r, line_no + 1, ex_acc, warn_acc)
+
+## Extract all `## >>> <expr>` examples (both column-0 and indented), supporting multi-line expected output.
+fn docgen_extract_examples(src) =
+    dgn_scan_examples(dgn_split_lines_lp(src, 0, count(src), 0, Nil), 1, Nil, Nil)
+
+fn dgn_ex_runner_src(exs, idx, acc) = match exs
+    Nil        => acc
+    Cons(ex, r) =>
+        let s = "print \"@dgn_ex_" + str(idx) + "_begin\"\nprint " + ex.expr + "\nprint \"@dgn_ex_" + str(idx) + "_end\"\n" in
+        dgn_ex_runner_src(r, idx + 1, acc + s)
+
+fn dgn_strip_cr(s) =
+    let n = count(s) in
+    if n > 0 and ord_at(s, n - 1) == 13 then slice(s, 0, n - 1) else s
+
+fn dgn_between_markers(lines, start_m, end_m, in_blk, acc) = match lines
+    Nil => dgn_join_sep(dgn_rev(acc), "\n", "")
+    Cons(raw, r) =>
+        let ln = dgn_strip_cr(raw) in
+        if not in_blk then
+            if ln == start_m then dgn_between_markers(r, start_m, end_m, true, Nil)
+            else dgn_between_markers(r, start_m, end_m, false, Nil)
+        else
+            if ln == end_m then dgn_join_sep(dgn_rev(acc), "\n", "")
+            else dgn_between_markers(r, start_m, end_m, true, Cons(ln, acc))
+
+fn dgn_cmp_examples(file_path, exs, out_lines, idx, passed, failed, errs) = match exs
+    Nil => {ok: failed == 0, total: passed + failed, passed: passed, failed: failed, errors: dgn_rev(errs)}
+    Cons(ex, r) =>
+        let got = dgn_between_markers(out_lines, "@dgn_ex_" + str(idx) + "_begin", "@dgn_ex_" + str(idx) + "_end", false, Nil) in
+        if got == ex.want then
+            dgn_cmp_examples(file_path, r, out_lines, idx + 1, passed + 1, failed, errs)
+        else
+            let msg = file_path + ":" + str(ex.line) + ": example '" + ex.expr + "' printed '" + got + "', expected '" + ex.want + "'" in
+            dgn_cmp_examples(file_path, r, out_lines, idx + 1, passed, failed + 1, Cons(msg, errs))
+
+## Run all `## >>>` examples (column-0 and indented, single- or multi-line output) in `file_path`.
+fn docgen_run_examples(file_path, lume_bin) =
+    let src = fs_read_file(file_path) in
+    let exr = docgen_extract_examples(src) in
+    if dgn_len(exr.examples) == 0 then
+        {ok: true, total: 0, passed: 0, failed: 0, errors: Nil, warnings: exr.warnings}
+    else
+        let tmp = file_path + ".dgn_ex_" + str(os_getpid()) + ".src" in
+        let out_f = tmp + ".out" in
+        let err_f = tmp + ".err" in
+        let runner = src + "\n" + dgn_ex_runner_src(exr.examples, 0, "") in
+        let _w = fs_write_sync(tmp, runner) in
+        let rc = os_run_capture_timeout(lume_bin, Cons("run", Cons(tmp, Nil)), out_f, err_f, 120000) in
+        let out_txt = fs_read_file(out_f) in
+        let err_txt = fs_read_file(err_f) in
+        let _r1 = fs_remove(tmp) in
+        let _r2 = fs_remove(out_f) in
+        let _r3 = fs_remove(err_f) in
+        if rc != 0 then
+            let n = dgn_len(exr.examples) in
+            {ok: false, total: n, passed: 0, failed: n, errors: Cons(file_path + ": examples failed to run: " + dgn_trim(err_txt), Nil), warnings: exr.warnings}
+        else
+            let out_lines = dgn_split_lines_lp(out_txt, 0, count(out_txt), 0, Nil) in
+            let cr = dgn_cmp_examples(file_path, exr.examples, out_lines, 0, 0, 0, Nil) in
+            {ok: cr.ok, total: cr.total, passed: cr.passed, failed: cr.failed, errors: cr.errors, warnings: exr.warnings}
+
+## Parse a Lume module source and extract module docs, public items, and `## >>>` examples.
 fn docgen_parse(mod_name, src) =
     let r = dgn_scan_lines(dgn_split_lines_lp(src, 0, count(src), 0, Nil), Nil, "", false, Nil) in
-    {name: mod_name, module_doc: r.mod_doc, items: r.items}
+    let ex = docgen_extract_examples(src) in
+    {name: mod_name, module_doc: r.mod_doc, items: r.items, examples: ex.examples, warnings: ex.warnings}
 
 ## --- Type Cross-Linking Helpers ----------------------------------------------
 
@@ -344,3 +435,41 @@ fn test_dgn_html_escaping_and_xss_defense() =
     dgn_has_sub(html, "&lt;script&gt;alert(1)&lt;/script&gt;") and
     dgn_has_sub(html, "&quot;quoted&quot; &#39;text&#39;") and
     not dgn_has_sub(html, "<script>alert(1)</script>")
+
+fn dgn_tmp_dir() =
+    let t = os_getenv("TEMP") in
+    if t != "" then t else let t2 = os_getenv("TMPDIR") in if t2 != "" then t2 else "/tmp"
+
+fn dgn_lume_bin() =
+    let b = os_getenv("LUME_DRIVER") in
+    if b != "" then b else let b2 = os_getenv("LUME_BIN") in if b2 != "" then b2 else "build/bin/lume_driver.exe"
+
+fn dgn_nth_item(xs, i) = match xs
+    Nil        => {kind: "", name: "", sig: "", effects: "", contracts: Nil, doc: ""}
+    Cons(h, t) => if i <= 0 then h else dgn_nth_item(t, i - 1)
+
+fn test_dgn_no_indented_comment_leak_and_indented_examples() =
+    let leak_src = "pub fn a() -> int\n    ## leak inside a\n    1\npub fn b() -> int = 2\n" in
+    let doc = docgen_parse("m", leak_src) in
+    let b_item = dgn_nth_item(doc.items, 1) in
+    let md = docgen_markdown(doc) in
+    let html = docgen_html(doc) in
+    let ok_src = "pub fn two() -> int\n    ## >>> two()\n    ## 2\n    2\npub fn multi() -> str\n    ## >>> multi()\n    ## a\n    ## b\n    \"a\\nb\"\n" in
+    let bad_src = "pub fn two() -> int\n    ## >>> two()\n    ## 99\n    2\n" in
+    let exr = docgen_extract_examples(ok_src) in
+    let td = dgn_tmp_dir() in
+    let f_ok = td + "/dgn_ok_" + str(os_getpid()) + ".src" in
+    let f_bad = td + "/dgn_bad_" + str(os_getpid()) + ".src" in
+    let _w1 = fs_write_sync(f_ok, ok_src) in
+    let _w2 = fs_write_sync(f_bad, bad_src) in
+    let bin = dgn_lume_bin() in
+    let r_ok = docgen_run_examples(f_ok, bin) in
+    let r_bad = docgen_run_examples(f_bad, bin) in
+    let _rm1 = fs_remove(f_ok) in
+    let _rm2 = fs_remove(f_bad) in
+    b_item.name == "b" and b_item.doc == "" and
+    not dgn_has_sub(md, "leak inside a") and
+    not dgn_has_sub(html, "leak inside a") and
+    dgn_len(exr.examples) == 2 and
+    r_ok.ok and r_ok.passed == 2 and r_ok.failed == 0 and
+    not r_bad.ok and r_bad.failed == 1

@@ -1,12 +1,13 @@
 #!/bin/sh
 # lume_legacy — legacy POSIX dispatcher, retained for what has no native equivalent.
 #
-# P0 final kept this file on purpose: the native driver (build/bin/lume_driver) only
-# runs on x86_64-linux, and a few command surfaces have no native implementation
-# (surface .lume check/run/test, the .lume formatting fallback, the POSIX installer
-# emit). The thin ./lume shim routes exactly those cases here; on the native target
-# nothing else reaches this file. This is reported migration liability — do not grow
-# it; migrate pieces to Lume and delete them from here.
+# Legacy fallback dispatcher, retained only for compatibility surfaces not yet moved
+# into build/bin/lume_driver. Linux x86_64, macOS x86_64, and Windows x64 all run the
+# native driver directly; the ./lume shim routes here only for: non-x86_64 hosts,
+# LUME0_RUNNER, seed-only prefixes, .lbe/.a/.o, legacy .lume/.intent/precompiled
+# artifacts, `pkg audit`, `pkg publish --store DIR`, non-.src `fmt`, and `self` with
+# LUME_HOME set. This is reported migration liability — do not grow it; migrate pieces
+# to Lume and delete them from here.
 #
 # Subcommands:
 #   lume build <file.src> [-o <out>]          compile Lume source to a native ELF binary (no C, no as/ld)
