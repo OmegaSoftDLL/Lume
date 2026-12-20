@@ -1,0 +1,1141 @@
+## qtable.src -- Columnar typed table with SQL 3-valued NULL semantics,
+## strict RFC 4180 CSV parser with line:col errors, persistent hash indexes,
+## hash joins, multi-key stable sort, group-by aggregations and crash-safe
+## atomic directory persistence.
+##
+## Import with `use qtable`. All public symbols use the `qt_` prefix.
+use decimal
+use pcoll
+
+## --- Small helpers -----------------------------------------------------------
+
+fn qt_len(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + qt_len(t)
+
+fn qt_rev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => qt_rev_go(t, Cons(h, acc))
+
+fn qt_rev(xs) = qt_rev_go(xs, Nil)
+
+fn qt_app(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, qt_app(t, b))
+
+fn qt_nth(xs, i, dflt) = match xs
+    Nil        => dflt
+    Cons(h, t) => if i <= 0 then h else qt_nth(t, i - 1, dflt)
+
+fn qt_any(x: any) -> any = x
+
+fn qt_col_def(name, dtype) = {name: name, dtype: dtype}
+
+fn qt_valid_dtype(dt) =
+    dt == "int" or dt == "f64" or dt == "decimal" or dt == "str" or dt == "bool" or dt == "date"
+
+fn qt_schema_valid_seen(schema, seen) = match schema
+    Nil        => true
+    Cons(c, r) =>
+        if c.name == "" or not qt_valid_dtype(c.dtype) or pc_map_has(seen, c.name) then false
+        else qt_schema_valid_seen(r, pc_map_set(seen, c.name, 1))
+
+fn qt_schema_valid(schema) = qt_schema_valid_seen(schema, pc_map_new())
+
+fn qt_col_idx_lp(schema, name, i) = match schema
+    Nil        => 0 - 1
+    Cons(c, r) => if c.name == name then i else qt_col_idx_lp(r, name, i + 1)
+
+fn qt_col_idx(tbl, name) = qt_col_idx_lp(tbl.schema, name, 0)
+
+fn qt_col_at(tbl, name) =
+    let i = qt_col_idx(tbl, name) in
+    if i < 0 then None else qt_nth(tbl.cols, i, None)
+
+fn qt_make_empty_cols(schema) = match schema
+    Nil        => Nil
+    Cons(c, r) => Cons({name: c.name, dtype: c.dtype, vals: pc_vec_new(), nulls: pc_vec_new()}, qt_make_empty_cols(r))
+
+## Create an empty columnar table for `schema` (list of `{name, dtype}`).
+fn qt_new(schema) =
+    if not qt_schema_valid(schema) then ctfail("qtable: invalid schema\n")
+    else {schema: schema, nrows: 0, cols: qt_make_empty_cols(schema), indexes: pc_map_new()}
+
+fn qt_nrows(tbl) = tbl.nrows
+fn qt_ncols(tbl) = qt_len(tbl.cols)
+
+fn qt_cell_is_null(tbl, col_idx, row_idx) =
+    let c = qt_nth(tbl.cols, col_idx, None) in
+    pc_vec_get(c.nulls, row_idx) == 1
+
+fn qt_cell_val(tbl, col_idx, row_idx) =
+    let c = qt_nth(tbl.cols, col_idx, None) in
+    if pc_vec_get(c.nulls, row_idx) == 1 then qt_any(None)
+    else qt_any(pc_vec_get(c.vals, row_idx))
+
+fn qt_get(tbl, col_name, row_idx) =
+    let i = qt_col_idx(tbl, col_name) in
+    if i < 0 then ctfail("qtable: unknown column '" + col_name + "'\n")
+    else qt_cell_val(tbl, i, row_idx)
+
+## --- Date validation (ISO YYYY-MM-DD, Gregorian leap years) ------------------
+
+fn qt_is_leap(y) = (y % 4 == 0 and y % 100 != 0) or (y % 400 == 0)
+
+fn qt_days_in_month(y, m) =
+    if m == 1 or m == 3 or m == 5 or m == 7 or m == 8 or m == 10 or m == 12 then 31
+    else if m == 4 or m == 6 or m == 9 or m == 11 then 30
+    else if m == 2 then (if qt_is_leap(y) then 29 else 28)
+    else 0
+
+fn qt_is_digits_range(s, i, end) =
+    if i >= end then true
+    else
+        let c = ord_at(s, i) in
+        c >= 48 and c <= 57 and qt_is_digits_range(s, i + 1, end)
+
+fn qt_parse_date(s) =
+    if count(s) != 10 then {ok: false, val: ""}
+    else if ord_at(s, 4) != 45 or ord_at(s, 7) != 45 then {ok: false, val: ""}
+    else if not qt_is_digits_range(s, 0, 4) or not qt_is_digits_range(s, 5, 7) or not qt_is_digits_range(s, 8, 10) then {ok: false, val: ""}
+    else
+        let y = toint(slice(s, 0, 4)) in
+        let m = toint(slice(s, 5, 7)) in
+        let d = toint(slice(s, 8, 10)) in
+        let dm = qt_days_in_month(y, m) in
+        if y < 1 or dm == 0 or d < 1 or d > dm then {ok: false, val: ""}
+        else {ok: true, val: s}
+
+## --- Value parsing & canonical encoding --------------------------------------
+
+fn qt_parse_int(s) =
+    let n = count(s) in
+    if n == 0 then {ok: false, val: 0}
+    else
+        let st = if ord_at(s, 0) == 45 or ord_at(s, 0) == 43 then 1 else 0 in
+        if st >= n or (n - st) > 18 or not qt_is_digits_range(s, st, n) then {ok: false, val: 0}
+        else
+            let mag = toint(slice(s, st, n)) in
+            {ok: true, val: if ord_at(s, 0) == 45 then 0 - mag else mag}
+
+fn qt_parse_f64_ok(s, i, n, seen_dot, seen_e, seen_dig) =
+    if i >= n then seen_dig
+    else
+        let c = ord_at(s, i) in
+        if c >= 48 and c <= 57 then qt_parse_f64_ok(s, i + 1, n, seen_dot, seen_e, true)
+        else if (c == 45 or c == 43) and (i == 0 or ord_at(s, i - 1) == 101 or ord_at(s, i - 1) == 69) then
+            qt_parse_f64_ok(s, i + 1, n, seen_dot, seen_e, seen_dig)
+        else if c == 46 and not seen_dot and not seen_e then
+            qt_parse_f64_ok(s, i + 1, n, true, seen_e, seen_dig)
+        else if (c == 101 or c == 69) and seen_dig and not seen_e and i + 1 < n then
+            qt_parse_f64_ok(s, i + 1, n, seen_dot, true, false)
+        else false
+
+fn qt_parse_f64(s) =
+    if not qt_parse_f64_ok(s, 0, count(s), false, false, false) then {ok: false, val: 0.0}
+    else
+        let v = f64(s) in
+        if f64_is_nan(v) then {ok: false, val: 0.0}
+        else {ok: true, val: v}
+
+fn qt_parse_bool(s) =
+    if s == "true" or s == "TRUE" or s == "1" then {ok: true, val: true}
+    else if s == "false" or s == "FALSE" or s == "0" then {ok: true, val: false}
+    else {ok: false, val: false}
+
+fn qt_parse_decimal(s) =
+    if decimal_valid(s, 0, 0, 0) == 0 then {ok: false, val: decimal_make(0, 0)}
+    else {ok: true, val: decimal_parse(s)}
+
+fn qt_zero_for(dt) =
+    if dt == "int" then qt_any(0)
+    else if dt == "f64" then qt_any(0.0)
+    else if dt == "decimal" then qt_any(decimal_make(0, 0))
+    else if dt == "bool" then qt_any(false)
+    else qt_any("")
+
+fn qt_parse_cell(raw, quoted, dt) =
+    if (not quoted and raw == "NULL") or (not quoted and raw == "" and dt != "str") then
+        {ok: true, is_null: 1, val: qt_any(qt_zero_for(dt)), err: ""}
+    else if dt == "str" then {ok: true, is_null: 0, val: qt_any(raw), err: ""}
+    else if dt == "int" then
+        let r = qt_parse_int(raw) in
+        if r.ok then {ok: true, is_null: 0, val: qt_any(r.val), err: ""} else {ok: false, is_null: 0, val: qt_any(0), err: "invalid int '" + raw + "'"}
+    else if dt == "f64" then
+        let r = qt_parse_f64(raw) in
+        if r.ok then {ok: true, is_null: 0, val: qt_any(r.val), err: ""} else {ok: false, is_null: 0, val: qt_any(0.0), err: "invalid f64 '" + raw + "'"}
+    else if dt == "decimal" then
+        let r = qt_parse_decimal(raw) in
+        if r.ok then {ok: true, is_null: 0, val: qt_any(r.val), err: ""} else {ok: false, is_null: 0, val: qt_any(decimal_make(0, 0)), err: "invalid decimal '" + raw + "'"}
+    else if dt == "bool" then
+        let r = qt_parse_bool(raw) in
+        if r.ok then {ok: true, is_null: 0, val: qt_any(r.val), err: ""} else {ok: false, is_null: 0, val: qt_any(false), err: "invalid bool '" + raw + "'"}
+    else if dt == "date" then
+        let r = qt_parse_date(raw) in
+        if r.ok then {ok: true, is_null: 0, val: qt_any(r.val), err: ""} else {ok: false, is_null: 0, val: qt_any(""), err: "invalid date '" + raw + "' (expected YYYY-MM-DD)"}
+    else {ok: false, is_null: 0, val: qt_any(0), err: "unsupported type '" + dt + "'"}
+
+## Canonical string key for hash index, hash join, distinct and group-by.
+fn qt_key_enc(dt, is_null, val) =
+    if is_null == 1 then "N:"
+    else if dt == "int" then "I:" + str(val)
+    else if dt == "f64" then
+        let v = if val == 0.0 then 0.0 else val in
+        "F:" + str(f64_bits(v))
+    else if dt == "decimal" then
+        let t = decimal_trim(val) in
+        "D:" + decimal_format(t)
+    else if dt == "bool" then (if val then "B:1" else "B:0")
+    else "S:" + val
+
+fn qt_cmp_vals(dt, a, b) =
+    if dt == "int" then (if a < b then 0 - 1 else if a > b then 1 else 0)
+    else if dt == "f64" then (if f64_is_nan(a) or f64_is_nan(b) then 0 - 2 else if a < b then 0 - 1 else if a > b then 1 else 0)
+    else if dt == "decimal" then decimal_compare(a, b)
+    else if dt == "bool" then
+        let ia = if a then 1 else 0 in
+        let ib = if b then 1 else 0 in
+        if ia < ib then 0 - 1 else if ia > ib then 1 else 0
+    else (if a < b then 0 - 1 else if a > b then 1 else 0)
+
+## Append one row (Cons-list of values or `None` for NULL) into `tbl`.
+fn qt_push_cols(cols, row, schema) = match cols
+    Nil        => Nil
+    Cons(c, cr) => match row
+        Nil         => ctfail("qtable: row width mismatch\n")
+        Cons(v, vr) =>
+            let is_n = if v == None then 1 else 0 in
+            let store_v = if is_n == 1 then qt_zero_for(c.dtype) else v in
+            Cons({c with vals: pc_vec_push(c.vals, store_v), nulls: pc_vec_push(c.nulls, is_n)}, qt_push_cols(cr, vr, schema))
+
+fn qt_push_row(tbl, row) =
+    if qt_len(row) != qt_ncols(tbl) then ctfail("qtable: row width mismatch\n")
+    else {tbl with nrows: tbl.nrows + 1, cols: qt_push_cols(tbl.cols, row, tbl.schema), indexes: pc_map_new()}
+
+fn qt_from_rows_lp(tbl, rows) = match rows
+    Nil        => tbl
+    Cons(r, t) => qt_from_rows_lp(qt_push_row(tbl, r), t)
+
+## Build a table from `schema` and a list of row lists (`None` = SQL NULL).
+fn qt_from_rows(schema, rows) = qt_from_rows_lp(qt_new(schema), rows)
+
+## --- Strict RFC 4180 CSV parser with 1-based line & col errors ---------------
+
+fn qt_csv_err(line, col, msg) =
+    {ok: false, table: None, line: line, col: col, err: "line " + str(line) + ", col " + str(col) + ": " + msg}
+
+fn qt_csv_cell(s, pos, line, col) =
+    let n = count(s) in
+    if pos < n and ord_at(s, pos) == 34 then
+        qt_csv_quoted(s, pos + 1, line, col + 1, {sl: line, sc: col, parts: Nil, st: pos + 1})
+    else
+        qt_csv_plain(s, pos, line, col, {sl: line, sc: col, st: pos})
+
+fn qt_csv_plain(s, pos, line, col, meta) =
+    let n = count(s) in
+    if pos >= n then
+        {ok: true, val: slice(s, meta.st, pos), quoted: false, sep: 2, pos: pos, line: line, col: col, sl: meta.sl, sc: meta.sc, err: ""}
+    else
+        let c = ord_at(s, pos) in
+        if c == 44 then
+            {ok: true, val: slice(s, meta.st, pos), quoted: false, sep: 0, pos: pos + 1, line: line, col: col + 1, sl: meta.sl, sc: meta.sc, err: ""}
+        else if c == 13 then
+            let nx = if pos + 1 < n and ord_at(s, pos + 1) == 10 then pos + 2 else pos + 1 in
+            {ok: true, val: slice(s, meta.st, pos), quoted: false, sep: 1, pos: nx, line: line + 1, col: 1, sl: meta.sl, sc: meta.sc, err: ""}
+        else if c == 10 then
+            {ok: true, val: slice(s, meta.st, pos), quoted: false, sep: 1, pos: pos + 1, line: line + 1, col: 1, sl: meta.sl, sc: meta.sc, err: ""}
+        else if c == 34 then
+            {ok: false, val: "", quoted: false, sep: 3, pos: pos, line: line, col: col, sl: line, sc: col, err: "unexpected quote in unquoted field"}
+        else
+            qt_csv_plain(s, pos + 1, line, col + 1, meta)
+
+fn qt_csv_join(parts) = match parts
+    Nil        => ""
+    Cons(h, t) => qt_csv_join_acc(t, h)
+
+fn qt_csv_join_acc(parts, acc) = match parts
+    Nil        => acc
+    Cons(h, t) => qt_csv_join_acc(t, acc + h)
+
+fn qt_csv_quoted(s, pos, line, col, meta) =
+    let n = count(s) in
+    if pos >= n then
+        {ok: false, val: "", quoted: true, sep: 3, pos: pos, line: meta.sl, col: meta.sc, sl: meta.sl, sc: meta.sc, err: "unterminated quoted field"}
+    else
+        let c = ord_at(s, pos) in
+        if c == 34 then
+            if pos + 1 < n and ord_at(s, pos + 1) == 34 then
+                let p2 = Cons(slice(s, meta.st, pos + 1), meta.parts) in
+                qt_csv_quoted(s, pos + 2, line, col + 2, {meta with parts: p2, st: pos + 2})
+            else
+                let txt = qt_csv_join(qt_rev(Cons(slice(s, meta.st, pos), meta.parts))) in
+                qt_csv_after_q(s, pos + 1, line, col + 1, {val: txt, sl: meta.sl, sc: meta.sc})
+        else if c == 10 then
+            qt_csv_quoted(s, pos + 1, line + 1, 1, meta)
+        else
+            qt_csv_quoted(s, pos + 1, line, col + 1, meta)
+
+fn qt_csv_after_q(s, pos, line, col, info) =
+    let n = count(s) in
+    if pos >= n then
+        {ok: true, val: info.val, quoted: true, sep: 2, pos: pos, line: line, col: col, sl: info.sl, sc: info.sc, err: ""}
+    else
+        let c = ord_at(s, pos) in
+        if c == 44 then
+            {ok: true, val: info.val, quoted: true, sep: 0, pos: pos + 1, line: line, col: col + 1, sl: info.sl, sc: info.sc, err: ""}
+        else if c == 13 then
+            let nx = if pos + 1 < n and ord_at(s, pos + 1) == 10 then pos + 2 else pos + 1 in
+            {ok: true, val: info.val, quoted: true, sep: 1, pos: nx, line: line + 1, col: 1, sl: info.sl, sc: info.sc, err: ""}
+        else if c == 10 then
+            {ok: true, val: info.val, quoted: true, sep: 1, pos: pos + 1, line: line + 1, col: 1, sl: info.sl, sc: info.sc, err: ""}
+        else
+            {ok: false, val: "", quoted: true, sep: 3, pos: pos, line: line, col: col, sl: line, sc: col, err: "unexpected character after closing quote"}
+
+fn qt_csv_row(s, pos, line, col, acc) =
+    let c = qt_csv_cell(s, pos, line, col) in
+    if not c.ok then
+        {ok: false, cells: Nil, pos: c.pos, line: c.line, col: c.col, err: c.err}
+    else
+        let cell = {val: c.val, quoted: c.quoted, line: line, col: col} in
+        let acc2 = Cons(cell, acc) in
+        if c.sep == 0 then qt_csv_row(s, c.pos, c.line, c.col, acc2)
+        else {ok: true, cells: qt_rev(acc2), pos: c.pos, line: c.line, col: c.col, err: ""}
+
+fn qt_csv_check_hdr(cells, schema) = match cells
+    Nil        => match schema
+        Nil => {ok: true, line: 1, col: 1, err: ""}
+        Cons(sc, _) => {ok: false, line: 1, col: 1, err: "missing header column '" + sc.name + "'"}
+    Cons(c, cr) => match schema
+        Nil => {ok: false, line: c.line, col: c.col, err: "unexpected header column '" + c.val + "'"}
+        Cons(sc, sr) =>
+            if c.val != sc.name then
+                {ok: false, line: c.line, col: c.col, err: "header mismatch: got '" + c.val + "', expected '" + sc.name + "'"}
+            else qt_csv_check_hdr(cr, sr)
+
+fn qt_csv_push_typed(cols, cells, line, col) = match cols
+    Nil        => match cells
+        Nil => {ok: true, cols: Nil, line: line, col: col, err: ""}
+        Cons(extra, _) => {ok: false, cols: Nil, line: extra.line, col: extra.col, err: "too many columns in CSV row"}
+    Cons(c, cr) => match cells
+        Nil => {ok: false, cols: Nil, line: line, col: col, err: "too few columns in CSV row (missing '" + c.name + "')"}
+        Cons(cell, tr) =>
+            let p = qt_parse_cell(cell.val, cell.quoted, c.dtype) in
+            if not p.ok then
+                {ok: false, cols: Nil, line: cell.line, col: cell.col, err: "column '" + c.name + "': " + p.err}
+            else
+                let rest = qt_csv_push_typed(cr, tr, line, col) in
+                if not rest.ok then rest
+                else
+                    let nc = {c with vals: pc_vec_push(c.vals, p.val), nulls: pc_vec_push(c.nulls, p.is_null)} in
+                    {ok: true, cols: Cons(nc, rest.cols), line: line, col: col, err: ""}
+
+fn qt_csv_body(s, pos, line, col, tbl) =
+    if pos >= count(s) then {ok: true, table: tbl, line: 0, col: 0, err: ""}
+    else
+        let r = qt_csv_row(s, pos, line, col, Nil) in
+        if not r.ok then qt_csv_err(r.line, r.col, r.err)
+        else
+            let t = qt_csv_push_typed(tbl.cols, r.cells, line, col) in
+            if not t.ok then qt_csv_err(t.line, t.col, t.err)
+            else qt_csv_body(s, r.pos, r.line, r.col, {tbl with nrows: tbl.nrows + 1, cols: t.cols})
+
+## Strictly parse RFC 4180 CSV text into a typed columnar table.
+## Returns `{ok, table, line, col, err}` with 1-based `line` and `col` on error.
+fn qt_read_csv(text, schema) =
+    if not qt_schema_valid(schema) then qt_csv_err(1, 1, "invalid schema")
+    else
+        let n = count(text) in
+        let st = if n >= 3 and ord_at(text, 0) == 239 and ord_at(text, 1) == 187 and ord_at(text, 2) == 191 then 3 else 0 in
+        if st >= n then qt_csv_err(1, 1, "empty CSV input")
+        else
+            let hdr = qt_csv_row(text, st, 1, 1, Nil) in
+            if not hdr.ok then qt_csv_err(hdr.line, hdr.col, hdr.err)
+            else
+                let chk = qt_csv_check_hdr(hdr.cells, schema) in
+                if not chk.ok then qt_csv_err(chk.line, chk.col, chk.err)
+                else qt_csv_body(text, hdr.pos, hdr.line, hdr.col, qt_new(schema))
+
+## --- Hash index (persistent 32-way HAMT) -------------------------------------
+
+fn qt_idx_build_lp(col, i, n, mp) =
+    if i >= n then mp
+    else if pc_vec_get(col.nulls, i) == 1 then qt_idx_build_lp(col, i + 1, n, mp)
+    else
+        let k = qt_key_enc(col.dtype, 0, pc_vec_get(col.vals, i)) in
+        let cur = pc_map_get_or(mp, k, Nil) in
+        qt_idx_build_lp(col, i + 1, n, pc_map_set(mp, k, Cons(i, cur)))
+
+## Build a hash index on `col_name` (used automatically by `qt_filter` for `qt_eq`).
+fn qt_create_index(tbl, col_name) =
+    let col = qt_col_at(tbl, col_name) in
+    if col == None then ctfail("qtable: cannot index unknown column '" + col_name + "'\n")
+    else
+        let mp = qt_idx_build_lp(col, 0, tbl.nrows, pc_map_new()) in
+        {tbl with indexes: pc_map_set(tbl.indexes, col_name, mp)}
+
+## --- SQL 3-valued NULL predicates (`TRUE=1`, `FALSE=0`, `UNKNOWN=-1`) --------
+
+fn qt_eq(col, val) = {op: "eq", col: col, val: val, a: None, b: None}
+fn qt_ne(col, val) = {op: "ne", col: col, val: val, a: None, b: None}
+fn qt_lt(col, val) = {op: "lt", col: col, val: val, a: None, b: None}
+fn qt_le(col, val) = {op: "le", col: col, val: val, a: None, b: None}
+fn qt_gt(col, val) = {op: "gt", col: col, val: val, a: None, b: None}
+fn qt_ge(col, val) = {op: "ge", col: col, val: val, a: None, b: None}
+fn qt_is_null(col) = {op: "is_null", col: col, val: None, a: None, b: None}
+fn qt_is_not_null(col) = {op: "is_not_null", col: col, val: None, a: None, b: None}
+fn qt_p_and(a, b) = {op: "and", col: "", val: None, a: a, b: b}
+fn qt_p_or(a, b) = {op: "or", col: "", val: None, a: a, b: b}
+fn qt_p_not(a) = {op: "not", col: "", val: None, a: a, b: None}
+
+fn qt_3vl_and(a, b) =
+    if a == 0 or b == 0 then 0
+    else if a == 1 and b == 1 then 1
+    else 0 - 1
+
+fn qt_3vl_or(a, b) =
+    if a == 1 or b == 1 then 1
+    else if a == 0 and b == 0 then 0
+    else 0 - 1
+
+fn qt_3vl_not(a) =
+    if a == 1 then 0
+    else if a == 0 then 1
+    else 0 - 1
+
+fn qt_eval_pred(tbl, pred, row) =
+    let op = pred.op in
+    if op == "and" then qt_3vl_and(qt_eval_pred(tbl, pred.a, row), qt_eval_pred(tbl, pred.b, row))
+    else if op == "or" then qt_3vl_or(qt_eval_pred(tbl, pred.a, row), qt_eval_pred(tbl, pred.b, row))
+    else if op == "not" then qt_3vl_not(qt_eval_pred(tbl, pred.a, row))
+    else
+        let ci = qt_col_idx(tbl, pred.col) in
+        if ci < 0 then ctfail("qtable: unknown column '" + pred.col + "' in filter\n")
+        else
+            let col = qt_nth(tbl.cols, ci, None) in
+            let is_n = pc_vec_get(col.nulls, row) == 1 in
+            if op == "is_null" then (if is_n then 1 else 0)
+            else if op == "is_not_null" then (if is_n then 0 else 1)
+            else if is_n or pred.val == None then 0 - 1
+            else
+                let cmp = qt_cmp_vals(col.dtype, pc_vec_get(col.vals, row), pred.val) in
+                if cmp == (0 - 2) then 0 - 1
+                else if op == "eq" then (if cmp == 0 then 1 else 0)
+                else if op == "ne" then (if cmp != 0 then 1 else 0)
+                else if op == "lt" then (if cmp < 0 then 1 else 0)
+                else if op == "le" then (if cmp <= 0 then 1 else 0)
+                else if op == "gt" then (if cmp > 0 then 1 else 0)
+                else if op == "ge" then (if cmp >= 0 then 1 else 0)
+                else ctfail("qtable: unsupported predicate op '" + op + "'\n")
+
+fn qt_gather_col(col, idxs, vals, nulls) = match idxs
+    Nil        => {col with vals: vals, nulls: nulls}
+    Cons(r, t) => qt_gather_col(col, t, pc_vec_push(vals, pc_vec_get(col.vals, r)), pc_vec_push(nulls, pc_vec_get(col.nulls, r)))
+
+fn qt_gather_cols(cols, idxs) = match cols
+    Nil        => Nil
+    Cons(c, r) => Cons(qt_gather_col(c, idxs, pc_vec_new(), pc_vec_new()), qt_gather_cols(r, idxs))
+
+fn qt_take_rows(tbl, idxs) =
+    {schema: tbl.schema, nrows: qt_len(idxs), cols: qt_gather_cols(tbl.cols, idxs), indexes: pc_map_new()}
+
+fn qt_scan_rows(tbl, pred, i, n, acc) =
+    if i >= n then qt_rev(acc)
+    else
+        let hit = qt_eval_pred(tbl, pred, i) == 1 in
+        qt_scan_rows(tbl, pred, i + 1, n, if hit then Cons(i, acc) else acc)
+
+## Filter rows keeping only Kleene 3VL TRUE; automatically uses hash index for `qt_eq`.
+## Returns `{table, used_index}`.
+fn qt_filter_info(tbl, pred) =
+    if pred.op == "eq" and pc_map_has(tbl.indexes, pred.col) then
+        if pred.val == None then {table: qt_new(tbl.schema), used_index: true}
+        else
+            let col = qt_col_at(tbl, pred.col) in
+            let mp = pc_map_get(tbl.indexes, pred.col) in
+            let k = qt_key_enc(col.dtype, 0, pred.val) in
+            let rev_ids = pc_map_get_or(mp, k, Nil) in
+            {table: qt_take_rows(tbl, qt_rev(rev_ids)), used_index: true}
+    else
+        let ids = qt_scan_rows(tbl, pred, 0, tbl.nrows, Nil) in
+        {table: qt_take_rows(tbl, ids), used_index: false}
+
+## Filter rows keeping only rows where `pred` evaluates to SQL TRUE.
+fn qt_filter(tbl, pred) = (qt_filter_info(tbl, pred)).table
+
+## --- Projection, limit, stable multi-key sort & distinct ---------------------
+
+fn qt_pick_cols(tbl, names) = match names
+    Nil        => {schema: Nil, cols: Nil}
+    Cons(nm, r) =>
+        let i = qt_col_idx(tbl, nm) in
+        if i < 0 then ctfail("qtable: unknown column '" + nm + "' in select\n")
+        else
+            let rest = qt_pick_cols(tbl, r) in
+            {schema: Cons(qt_nth(tbl.schema, i, None), rest.schema), cols: Cons(qt_nth(tbl.cols, i, None), rest.cols)}
+
+## Project table onto `col_names`.
+fn qt_select(tbl, col_names) =
+    let p = qt_pick_cols(tbl, col_names) in
+    {schema: p.schema, nrows: tbl.nrows, cols: p.cols, indexes: pc_map_new()}
+
+fn qt_range_list(i, n, acc) =
+    if i >= n then qt_rev(acc) else qt_range_list(i + 1, n, Cons(i, acc))
+
+fn qt_take_list(xs, n) =
+    if n <= 0 then Nil
+    else match xs
+        Nil        => Nil
+        Cons(h, t) => Cons(h, qt_take_list(t, n - 1))
+
+## Return at most the first `n` rows.
+fn qt_limit(tbl, n) =
+    if n <= 0 then qt_new(tbl.schema)
+    else if n >= tbl.nrows then tbl
+    else qt_take_rows(tbl, qt_take_list(qt_range_list(0, tbl.nrows, Nil), n))
+
+## Sort key helper: `qt_sort_key(col, dir, nulls_last)` (`dir`: "asc" | "desc").
+fn qt_sort_key(col, dir, nulls_last) = {col: col, dir: dir, nulls_last: nulls_last}
+
+fn qt_cmp_rows_keys(tbl, keys, ra, rb) = match keys
+    Nil        => 0
+    Cons(k, r) =>
+        let col = qt_col_at(tbl, k.col) in
+        if col == None then ctfail("qtable: unknown sort column '" + k.col + "'\n")
+        else
+            let na = pc_vec_get(col.nulls, ra) == 1 in
+            let nb = pc_vec_get(col.nulls, rb) == 1 in
+            let c =
+                if na and nb then 0
+                else if na then (if k.nulls_last then 1 else 0 - 1)
+                else if nb then (if k.nulls_last then 0 - 1 else 1)
+                else
+                    let raw = qt_cmp_vals(col.dtype, pc_vec_get(col.vals, ra), pc_vec_get(col.vals, rb)) in
+                    if k.dir == "desc" then 0 - raw else raw in
+            if c != 0 then c else qt_cmp_rows_keys(tbl, r, ra, rb)
+
+fn qt_msort_halves(xs, k, acc) =
+    if k <= 0 then {a: qt_rev(acc), b: xs}
+    else match xs
+        Nil        => {a: qt_rev(acc), b: Nil}
+        Cons(h, t) => qt_msort_halves(t, k - 1, Cons(h, acc))
+
+fn qt_msort_merge(tbl, keys, a, b, acc) = match a
+    Nil        => qt_app(qt_rev(acc), b)
+    Cons(x, xr) => match b
+        Nil         => qt_app(qt_rev(acc), a)
+        Cons(y, yr) =>
+            if qt_cmp_rows_keys(tbl, keys, x, y) <= 0 then
+                qt_msort_merge(tbl, keys, xr, b, Cons(x, acc))
+            else
+                qt_msort_merge(tbl, keys, a, yr, Cons(y, acc))
+
+fn qt_msort(tbl, keys, xs) =
+    let n = qt_len(xs) in
+    if n <= 1 then xs
+    else
+        let sp = qt_msort_halves(xs, n / 2, Nil) in
+        qt_msort_merge(tbl, keys, qt_msort(tbl, keys, sp.a), qt_msort(tbl, keys, sp.b), Nil)
+
+## Stable O(n log n) multi-key sort (`keys`: list of `qt_sort_key`).
+fn qt_order_by(tbl, keys) =
+    let ids = qt_msort(tbl, keys, qt_range_list(0, tbl.nrows, Nil)) in
+    qt_take_rows(tbl, ids)
+
+fn qt_row_sig_cols(cols, row, acc) = match cols
+    Nil        => acc
+    Cons(c, r) =>
+        let part = qt_key_enc(c.dtype, pc_vec_get(c.nulls, row), pc_vec_get(c.vals, row)) in
+        let sep = if acc == "" then "" else "\x1f" in
+        qt_row_sig_cols(r, row, acc + sep + str(count(part)) + ":" + part)
+
+fn qt_distinct_lp(tbl, i, n, seen, acc) =
+    if i >= n then qt_rev(acc)
+    else
+        let sig = qt_row_sig_cols(tbl.cols, i, "") in
+        if pc_map_has(seen, sig) then qt_distinct_lp(tbl, i + 1, n, seen, acc)
+        else qt_distinct_lp(tbl, i + 1, n, pc_map_set(seen, sig, 1), Cons(i, acc))
+
+## Deduplicate rows using SQL null equality (two NULLs are treated as equal in DISTINCT).
+fn qt_distinct(tbl) = qt_take_rows(tbl, qt_distinct_lp(tbl, 0, tbl.nrows, pc_map_new(), Nil))
+
+## --- GROUP BY with SQL NULL semantics ----------------------------------------
+
+## Aggregate spec constructor: `op` in `"count_all" | "count" | "sum" | "avg" | "min" | "max"`.
+fn qt_agg(op, col, out_name) = {op: op, col: col, out_name: out_name}
+
+fn qt_pick_col_recs(tbl, names) = match names
+    Nil        => Nil
+    Cons(nm, r) =>
+        let c = qt_col_at(tbl, nm) in
+        if c == None then ctfail("qtable: unknown group column '" + nm + "'\n")
+        else Cons(c, qt_pick_col_recs(tbl, r))
+
+fn qt_group_buckets_lp(tbl, gcols, i, n, mp, order) =
+    if i >= n then {mp: mp, order: qt_rev(order)}
+    else
+        let k = qt_row_sig_cols(gcols, i, "") in
+        let had = pc_map_has(mp, k) in
+        let cur = pc_map_get_or(mp, k, Nil) in
+        qt_group_buckets_lp(tbl, gcols, i + 1, n, pc_map_set(mp, k, Cons(i, cur)), if had then order else Cons(k, order))
+
+fn qt_agg_out_dtype(tbl, agg) =
+    if agg.op == "count_all" or agg.op == "count" then "int"
+    else if agg.op == "avg" then "f64"
+    else
+        let c = qt_col_at(tbl, agg.col) in
+        if c == None then ctfail("qtable: unknown aggregate column '" + agg.col + "'\n")
+        else c.dtype
+
+fn qt_agg_schema_g(gcols) = match gcols
+    Nil        => Nil
+    Cons(c, r) => Cons(qt_col_def(c.name, c.dtype), qt_agg_schema_g(r))
+
+fn qt_agg_schema_a(tbl, aggs) = match aggs
+    Nil        => Nil
+    Cons(a, r) => Cons(qt_col_def(a.out_name, qt_agg_out_dtype(tbl, a)), qt_agg_schema_a(tbl, r))
+
+fn qt_val_to_f64(dt, v) =
+    if dt == "int" then f64(v)
+    else if dt == "f64" then v
+    else if dt == "decimal" then f64(decimal_format(v))
+    else 0.0
+
+fn qt_eval_agg_lp(col, op, rows, cnt, acc) = match rows
+    Nil        => {cnt: cnt, acc: qt_any(acc)}
+    Cons(r, t) =>
+        if op == "count_all" then qt_eval_agg_lp(col, op, t, cnt + 1, acc)
+        else if pc_vec_get(col.nulls, r) == 1 then qt_eval_agg_lp(col, op, t, cnt, acc)
+        else
+            let v = pc_vec_get(col.vals, r) in
+            if op == "count" then qt_eval_agg_lp(col, op, t, cnt + 1, acc)
+            else if op == "sum" then
+                let nacc =
+                    if cnt == 0 then qt_any(v)
+                    else if col.dtype == "int" then qt_any(acc + v)
+                    else if col.dtype == "f64" then qt_any(acc + v)
+                    else qt_any(decimal_add(acc, v)) in
+                qt_eval_agg_lp(col, op, t, cnt + 1, nacc)
+            else if op == "avg" then
+                let fv = qt_val_to_f64(col.dtype, v) in
+                qt_eval_agg_lp(col, op, t, cnt + 1, if cnt == 0 then qt_any(fv) else qt_any(acc + fv))
+            else if op == "min" then
+                let pick = cnt == 0 or qt_cmp_vals(col.dtype, v, acc) < 0 in
+                qt_eval_agg_lp(col, op, t, cnt + 1, if pick then qt_any(v) else qt_any(acc))
+            else
+                let pick = cnt == 0 or qt_cmp_vals(col.dtype, v, acc) > 0 in
+                qt_eval_agg_lp(col, op, t, cnt + 1, if pick then qt_any(v) else qt_any(acc))
+
+fn qt_eval_agg(tbl, agg, rows) =
+    if agg.op == "count_all" then qt_any(qt_len(rows))
+    else
+        let col = qt_col_at(tbl, agg.col) in
+        let r = qt_eval_agg_lp(col, agg.op, rows, 0, qt_any(0)) in
+        if agg.op == "count" then qt_any(r.cnt)
+        else if r.cnt == 0 then qt_any(None)
+        else if agg.op == "avg" then qt_any(r.acc / f64(r.cnt))
+        else qt_any(r.acc)
+
+fn qt_group_row_g(gcols, first_row) = match gcols
+    Nil        => Nil
+    Cons(c, r) =>
+        let v = if pc_vec_get(c.nulls, first_row) == 1 then qt_any(None) else qt_any(pc_vec_get(c.vals, first_row)) in
+        Cons(v, qt_group_row_g(r, first_row))
+
+fn qt_group_row_a(tbl, aggs, rows) = match aggs
+    Nil        => Nil
+    Cons(a, r) => Cons(qt_eval_agg(tbl, a, rows), qt_group_row_a(tbl, r, rows))
+
+fn qt_group_emit(tbl, gcols, aggs, keys, mp, acc) = match keys
+    Nil        => acc
+    Cons(k, r) =>
+        let rows = qt_rev(pc_map_get(mp, k)) in
+        let first_r = qt_nth(rows, 0, 0) in
+        let out_row = qt_app(qt_group_row_g(gcols, first_r), qt_group_row_a(tbl, aggs, rows)) in
+        qt_group_emit(tbl, gcols, aggs, r, mp, qt_push_row(acc, out_row))
+
+## Group rows by `group_cols` (list of column names) and compute `aggs` (list of `qt_agg`).
+fn qt_group_by(tbl, group_cols, aggs) =
+    let gcols = qt_pick_col_recs(tbl, group_cols) in
+    let schema = qt_app(qt_agg_schema_g(gcols), qt_agg_schema_a(tbl, aggs)) in
+    let out = qt_new(schema) in
+    if tbl.nrows == 0 and qt_len(gcols) > 0 then out
+    else
+        let bk = qt_group_buckets_lp(tbl, gcols, 0, tbl.nrows, pc_map_new(), Nil) in
+        qt_group_emit(tbl, gcols, aggs, bk.order, bk.mp, out)
+
+## --- Hash INNER JOIN & LEFT JOIN (`NULL == NULL` never matches) --------------
+
+fn qt_prefix_schema(schema, pfx) = match schema
+    Nil        => Nil
+    Cons(c, r) => Cons(qt_col_def(pfx + c.name, c.dtype), qt_prefix_schema(r, pfx))
+
+fn qt_row_values(cols, row) = match cols
+    Nil        => Nil
+    Cons(c, r) =>
+        let v = if row < 0 or pc_vec_get(c.nulls, row) == 1 then qt_any(None) else qt_any(pc_vec_get(c.vals, row)) in
+        Cons(v, qt_row_values(r, row))
+
+fn qt_null_row(cols) = match cols
+    Nil        => Nil
+    Cons(c, r) => Cons(None, qt_null_row(r))
+
+fn qt_join_emit_matches(lrow, rcols, rids, acc) = match rids
+    Nil        => acc
+    Cons(ri, t) => qt_join_emit_matches(lrow, rcols, t, qt_push_row(acc, qt_app(lrow, qt_row_values(rcols, ri))))
+
+fn qt_hash_join_lp(st, i, n, out) =
+    if i >= n then out
+    else
+        let lrow = qt_row_values(st.left.cols, i) in
+        if pc_vec_get(st.lcol.nulls, i) == 1 then
+            let o2 = if st.is_left then qt_push_row(out, qt_app(lrow, qt_null_row(st.right.cols))) else out in
+            qt_hash_join_lp(st, i + 1, n, o2)
+        else
+            let k = qt_key_enc(st.lcol.dtype, 0, pc_vec_get(st.lcol.vals, i)) in
+            let rids = qt_rev(pc_map_get_or(st.hmap, k, Nil)) in
+            let o2 =
+                if qt_len(rids) == 0 then
+                    (if st.is_left then qt_push_row(out, qt_app(lrow, qt_null_row(st.right.cols))) else out)
+                else
+                    qt_join_emit_matches(lrow, st.right.cols, rids, out) in
+            qt_hash_join_lp(st, i + 1, n, o2)
+
+fn qt_hash_join(left, right, lkey, rkey, spec) =
+    let lcol = qt_col_at(left, lkey) in
+    let rcol = qt_col_at(right, rkey) in
+    if lcol == None or rcol == None then ctfail("qtable: unknown join key column\n")
+    else if lcol.dtype != rcol.dtype then ctfail("qtable: join key type mismatch\n")
+    else
+        let schema = qt_app(qt_prefix_schema(left.schema, spec.lp), qt_prefix_schema(right.schema, spec.rp)) in
+        let out = qt_new(schema) in
+        let hmap = qt_idx_build_lp(rcol, 0, right.nrows, pc_map_new()) in
+        let st = {left: left, right: right, lcol: lcol, hmap: hmap, is_left: spec.is_left} in
+        qt_hash_join_lp(st, 0, left.nrows, out)
+
+## Hash INNER JOIN on `left[lkey] == right[rkey]` (SQL NULL never matches NULL).
+fn qt_inner_join(left, right, lkey, rkey, lp, rp) =
+    qt_hash_join(left, right, lkey, rkey, {lp: lp, rp: rp, is_left: false})
+
+## Hash LEFT OUTER JOIN on `left[lkey] == right[rkey]` (unmatched left rows get NULLs).
+fn qt_left_join(left, right, lkey, rkey, lp, rp) =
+    qt_hash_join(left, right, lkey, rkey, {lp: lp, rp: rp, is_left: true})
+
+## --- Compact SHA-256 (FIPS 180-4) for MANIFEST.sha256 ------------------------
+
+fn qt_u32(x) = bit_and(x, 4294967295)
+fn qt_rotr32(x, n) = qt_u32(bit_or(bit_shr(x, n), bit_shl(x, 32 - n)))
+fn qt_sha_k(t) =
+    if t < 16 then
+        if t < 8 then (if t == 0 then 1116352408 else if t == 1 then 1899447441 else if t == 2 then 3049323471 else if t == 3 then 3921009573 else if t == 4 then 961987163 else if t == 5 then 1508970993 else if t == 6 then 2453635748 else 2870763221)
+        else (if t == 8 then 3624381080 else if t == 9 then 310598401 else if t == 10 then 607225278 else if t == 11 then 1426881987 else if t == 12 then 1925078388 else if t == 13 then 2162078206 else if t == 14 then 2614888103 else 3248222580)
+    else if t < 32 then
+        if t < 24 then (if t == 16 then 3835390401 else if t == 17 then 4022224774 else if t == 18 then 264347078 else if t == 19 then 604807628 else if t == 20 then 770255983 else if t == 21 then 1249150122 else if t == 22 then 1555081692 else 1996064986)
+        else (if t == 24 then 2554220882 else if t == 25 then 2821834349 else if t == 26 then 2952996808 else if t == 27 then 3210313671 else if t == 28 then 3336571891 else if t == 29 then 3584528711 else if t == 30 then 113926993 else 338241895)
+    else if t < 48 then
+        if t < 40 then (if t == 32 then 666307205 else if t == 33 then 773529912 else if t == 34 then 1294757372 else if t == 35 then 1396182291 else if t == 36 then 1695183700 else if t == 37 then 1986661051 else if t == 38 then 2177026350 else 2456956037)
+        else (if t == 40 then 2730485921 else if t == 41 then 2820302411 else if t == 42 then 3259730800 else if t == 43 then 3345764771 else if t == 44 then 3516065817 else if t == 45 then 3600352804 else if t == 46 then 4094571909 else 275423344)
+    else if t < 56 then (if t == 48 then 430227734 else if t == 49 then 506948616 else if t == 50 then 659060556 else if t == 51 then 883997877 else if t == 52 then 958139571 else if t == 53 then 1322822218 else if t == 54 then 1537002063 else 1747873779)
+    else (if t == 56 then 1955562222 else if t == 57 then 2024104815 else if t == 58 then 2227730452 else if t == 59 then 2361852424 else if t == 60 then 2428436474 else if t == 61 then 2756734187 else if t == 62 then 3204031479 else 3329325298)
+
+fn qt_sha_w32be(b, off) =
+    bit_shl(buf_get(b, off), 24) + bit_shl(buf_get(b, off + 1), 16) + bit_shl(buf_get(b, off + 2), 8) + buf_get(b, off + 3)
+
+fn qt_sha_w_fill(w, padded, boff, t) =
+    if t >= 64 then w
+    else
+        let wt =
+            if t < 16 then qt_sha_w32be(padded, boff + t * 4)
+            else
+                let w15 = buf_get_u64le(w, (t - 15) * 8) in
+                let w2 = buf_get_u64le(w, (t - 2) * 8) in
+                let s0 = bit_xor(bit_xor(qt_rotr32(w15, 7), qt_rotr32(w15, 18)), bit_shr(w15, 3)) in
+                let s1 = bit_xor(bit_xor(qt_rotr32(w2, 17), qt_rotr32(w2, 19)), bit_shr(w2, 10)) in
+                qt_u32(buf_get_u64le(w, (t - 16) * 8) + s0 + buf_get_u64le(w, (t - 7) * 8) + s1) in
+        let _s = buf_set_u64le(w, t * 8, wt) in
+        qt_sha_w_fill(w, padded, boff, t + 1)
+
+fn qt_sha_rounds(st, w, t) =
+    if t >= 64 then st
+    else
+        let s1 = bit_xor(bit_xor(qt_rotr32(st.e, 6), qt_rotr32(st.e, 11)), qt_rotr32(st.e, 25)) in
+        let ch = bit_xor(bit_and(st.e, st.f), bit_and(qt_u32(4294967295 - st.e), st.g)) in
+        let t1 = qt_u32(st.h + s1 + ch + qt_sha_k(t) + buf_get_u64le(w, t * 8)) in
+        let s0 = bit_xor(bit_xor(qt_rotr32(st.a, 2), qt_rotr32(st.a, 13)), qt_rotr32(st.a, 22)) in
+        let maj = bit_xor(bit_xor(bit_and(st.a, st.b), bit_and(st.a, st.c)), bit_and(st.b, st.c)) in
+        let t2 = qt_u32(s0 + maj) in
+        qt_sha_rounds({a: qt_u32(t1 + t2), b: st.a, c: st.b, d: st.c, e: qt_u32(st.d + t1), f: st.e, g: st.f, h: st.g}, w, t + 1)
+
+fn qt_sha_blocks(padded, total, boff, w, st) =
+    if boff >= total then st
+    else
+        let _f = qt_sha_w_fill(w, padded, boff, 0) in
+        let r = qt_sha_rounds(st, w, 0) in
+        let st2 = {a: qt_u32(st.a + r.a), b: qt_u32(st.b + r.b), c: qt_u32(st.c + r.c), d: qt_u32(st.d + r.d), e: qt_u32(st.e + r.e), f: qt_u32(st.f + r.f), g: qt_u32(st.g + r.g), h: qt_u32(st.h + r.h)} in
+        qt_sha_blocks(padded, total, boff + 64, w, st2)
+
+fn qt_hex32(w) =
+    let hx = "0123456789abcdef" in
+    at(hx, bit_and(bit_shr(w, 28), 15)) + at(hx, bit_and(bit_shr(w, 24), 15)) +
+    at(hx, bit_and(bit_shr(w, 20), 15)) + at(hx, bit_and(bit_shr(w, 16), 15)) +
+    at(hx, bit_and(bit_shr(w, 12), 15)) + at(hx, bit_and(bit_shr(w, 8), 15)) +
+    at(hx, bit_and(bit_shr(w, 4), 15)) + at(hx, bit_and(w, 15))
+
+fn qt_sha256_str(s) =
+    let src = buf_from_str(s) in
+    let n = buf_len(src) in
+    let total = (n + 9 + 63) / 64 * 64 in
+    let pad = buf_new(total) in
+    let _c = buf_copy(pad, 0, src, 0, n) in
+    let _m = buf_set(pad, n, 128) in
+    let bits = n * 8 in
+    let _b0 = buf_set(pad, total - 1, bit_and(bits, 255)) in
+    let _b1 = buf_set(pad, total - 2, bit_and(bit_shr(bits, 8), 255)) in
+    let _b2 = buf_set(pad, total - 3, bit_and(bit_shr(bits, 16), 255)) in
+    let _b3 = buf_set(pad, total - 4, bit_and(bit_shr(bits, 24), 255)) in
+    let _b4 = buf_set(pad, total - 5, bit_and(bit_shr(bits, 32), 255)) in
+    let _b5 = buf_set(pad, total - 6, bit_and(bit_shr(bits, 40), 255)) in
+    let init = {a: 1779033703, b: 3144134277, c: 1013904242, d: 2773480762, e: 1359893119, f: 2600822924, g: 528734635, h: 1541459225} in
+    let fin = qt_sha_blocks(pad, total, 0, buf_new(512), init) in
+    qt_hex32(fin.a) + qt_hex32(fin.b) + qt_hex32(fin.c) + qt_hex32(fin.d) + qt_hex32(fin.e) + qt_hex32(fin.f) + qt_hex32(fin.g) + qt_hex32(fin.h)
+
+## --- Crash-safe atomic directory persistence ---------------------------------
+
+fn qt_cstr(s) =
+    let n = count(s) in
+    let b = buf_new(n + 1) in
+    let _c = buf_copy(b, 0, buf_from_str(s), 0, n) in
+    b
+
+fn qt_o_wtrunc() = if os_platform() == "macos" then 1537 else 577
+
+fn qt_write_fsync(path, text) =
+    let p = qt_cstr(path) in
+    let fd = sys_call(2, buf_addr(p), qt_o_wtrunc(), 384, 0, 0) in
+    if fd < 0 then false
+    else
+        let b = buf_from_str(text) in
+        let ok = qt_write_all_fd(fd, b, 0, buf_len(b)) in
+        let _s = sys_call(74, fd, 0, 0, 0, 0) in
+        let _c = sys_call(3, fd, 0, 0, 0, 0) in
+        ok
+
+fn qt_write_all_fd(fd, b, off, n) =
+    if off >= n then true
+    else
+        let chunk = if n - off > 65536 then 65536 else n - off in
+        let r = sys_call(1, fd, buf_addr(b) + off, chunk, 0, 0) in
+        if r <= 0 then false else qt_write_all_fd(fd, b, off + r, n)
+
+fn qt_esc_str_lp(s, i, n, st, acc) =
+    if i >= n then acc + slice(s, st, n)
+    else
+        let c = ord_at(s, i) in
+        if c == 10 or c == 13 or c == 92 then
+            let rep = if c == 10 then "\\n" else if c == 13 then "\\r" else "\\\\" in
+            qt_esc_str_lp(s, i + 1, n, i + 1, acc + slice(s, st, i) + rep)
+        else qt_esc_str_lp(s, i + 1, n, st, acc)
+
+fn qt_esc_str(s) = qt_esc_str_lp(s, 0, count(s), 0, "")
+
+fn qt_unesc_str_lp(s, i, n, st, acc) =
+    if i >= n then acc + slice(s, st, n)
+    else if ord_at(s, i) == 92 and i + 1 < n then
+        let nx = ord_at(s, i + 1) in
+        let rep = if nx == 110 then "\n" else if nx == 114 then "\r" else "\\" in
+        qt_unesc_str_lp(s, i + 2, n, i + 2, acc + slice(s, st, i) + rep)
+    else qt_unesc_str_lp(s, i + 1, n, st, acc)
+
+fn qt_unesc_str(s) = qt_unesc_str_lp(s, 0, count(s), 0, "")
+
+fn qt_ser_schema(schema, acc) = match schema
+    Nil        => acc
+    Cons(c, r) => qt_ser_schema(r, acc + c.dtype + "\t" + qt_esc_str(c.name) + "\n")
+
+fn qt_ser_col_lp(col, i, n, acc) =
+    if i >= n then acc
+    else
+        let line =
+            if pc_vec_get(col.nulls, i) == 1 then "N\n"
+            else
+                let v = pc_vec_get(col.vals, i) in
+                let txt =
+                    if col.dtype == "int" then str(v)
+                    else if col.dtype == "f64" then str(f64_bits(v))
+                    else if col.dtype == "decimal" then decimal_format(v)
+                    else if col.dtype == "bool" then (if v then "1" else "0")
+                    else qt_esc_str(v) in
+                "V" + txt + "\n" in
+        qt_ser_col_lp(col, i + 1, n, acc + line)
+
+fn qt_save_cols(tdir, cols, idx, manifest) = match cols
+    Nil        => {ok: true, manifest: manifest}
+    Cons(c, r) =>
+        let fname = "col_" + str(idx) + ".dat" in
+        let data = qt_ser_col_lp(c, 0, pc_vec_len(c.vals), "") in
+        if not qt_write_fsync(tdir + "/" + fname, data) then {ok: false, manifest: ""}
+        else
+            let h = qt_sha256_str(data) in
+            qt_save_cols(tdir, r, idx + 1, manifest + fname + " " + h + "\n")
+
+fn qt_next_ver(dir) =
+    let cur = dir + "/CURRENT" in
+    if fs_path_exists(cur) == 0 then 1
+    else
+        let txt = fs_read_file(cur) in
+        if count(txt) < 3 or slice(txt, 0, 2) != "v_" then 1
+        else
+            let p = qt_parse_int(slice(txt, 2, count(txt))) in
+            if p.ok then p.val + 1 else 1
+
+## Atomically persist `tbl` into directory `dir` (survives kill -9 mid-write).
+## Writes to `tmp_<pid>_<ver>`, fsyncs every file + MANIFEST.sha256, renames to
+## `v_<ver>`, fsyncs `CURRENT.tmp.<pid>`, and atomically renames over `CURRENT`.
+fn qt_save_dir(dir, tbl) =
+    let _md = if fs_path_exists(dir) == 0 then fs_mkdir(dir) else 1 in
+    let ver = qt_next_ver(dir) in
+    let vname = "v_" + str(ver) in
+    let tdir = dir + "/tmp_" + str(os_getpid()) + "_" + str(ver) in
+    let vdir = dir + "/" + vname in
+    if fs_mkdir(tdir) != 1 then {ok: false, version: 0, err: "cannot create staging dir " + tdir}
+    else
+        let stxt = str(tbl.nrows) + "\n" + qt_ser_schema(tbl.schema, "") in
+        if not qt_write_fsync(tdir + "/schema.txt", stxt) then {ok: false, version: 0, err: "failed writing schema.txt"}
+        else
+            let m0 = "schema.txt " + qt_sha256_str(stxt) + "\n" in
+            let cs = qt_save_cols(tdir, tbl.cols, 0, m0) in
+            if not cs.ok then {ok: false, version: 0, err: "failed writing column data"}
+            else if not qt_write_fsync(tdir + "/MANIFEST.sha256", cs.manifest) then {ok: false, version: 0, err: "failed writing MANIFEST.sha256"}
+            else if fs_rename(tdir, vdir) != 1 then {ok: false, version: 0, err: "failed renaming staging dir"}
+            else
+                let ctmp = dir + "/CURRENT.tmp." + str(os_getpid()) in
+                if not qt_write_fsync(ctmp, vname) then {ok: false, version: 0, err: "failed writing CURRENT.tmp"}
+                else if fs_rename(ctmp, dir + "/CURRENT") != 1 then {ok: false, version: 0, err: "failed committing CURRENT"}
+                else {ok: true, version: ver, err: ""}
+
+fn qt_split_lines_lp(s, i, n, st, acc) =
+    if i >= n then
+        qt_rev(if i > st then Cons(slice(s, st, i), acc) else acc)
+    else if ord_at(s, i) == 10 then
+        qt_split_lines_lp(s, i + 1, n, i + 1, Cons(slice(s, st, i), acc))
+    else qt_split_lines_lp(s, i + 1, n, st, acc)
+
+fn qt_find_ch(s, ch, i, n) =
+    if i >= n then n else if ord_at(s, i) == ch then i else qt_find_ch(s, ch, i + 1, n)
+
+fn qt_verify_manifest(vdir, lines) = match lines
+    Nil        => true
+    Cons(l, r) =>
+        let sp = qt_find_ch(l, 32, 0, count(l)) in
+        if sp >= count(l) then false
+        else
+            let fname = slice(l, 0, sp) in
+            let want = slice(l, sp + 1, count(l)) in
+            let fpath = vdir + "/" + fname in
+            if fs_path_exists(fpath) == 0 then false
+            else qt_sha256_str(fs_read_file(fpath)) == want and qt_verify_manifest(vdir, r)
+
+fn qt_parse_schema_lines(lines, acc) = match lines
+    Nil        => {ok: true, schema: qt_rev(acc)}
+    Cons(l, r) =>
+        let tb = qt_find_ch(l, 9, 0, count(l)) in
+        if tb >= count(l) then {ok: false, schema: Nil}
+        else
+            let dt = slice(l, 0, tb) in
+            let nm = qt_unesc_str(slice(l, tb + 1, count(l))) in
+            if not qt_valid_dtype(dt) then {ok: false, schema: Nil}
+            else qt_parse_schema_lines(r, Cons(qt_col_def(nm, dt), acc))
+
+fn qt_load_col_lines(dt, lines, vals, nulls) = match lines
+    Nil        => {ok: true, vals: vals, nulls: nulls}
+    Cons(l, r) =>
+        if l == "N" then qt_load_col_lines(dt, r, pc_vec_push(vals, qt_zero_for(dt)), pc_vec_push(nulls, 1))
+        else if count(l) >= 1 and ord_at(l, 0) == 86 then
+            let raw = slice(l, 1, count(l)) in
+            let v =
+                if dt == "int" then qt_any(toint(raw))
+                else if dt == "f64" then qt_any(f64_from_bits(toint(raw)))
+                else if dt == "decimal" then qt_any(decimal_parse(raw))
+                else if dt == "bool" then qt_any(raw == "1")
+                else qt_any(qt_unesc_str(raw)) in
+            qt_load_col_lines(dt, r, pc_vec_push(vals, v), pc_vec_push(nulls, 0))
+        else {ok: false, vals: vals, nulls: nulls}
+
+fn qt_load_cols(vdir, schema, idx, acc) = match schema
+    Nil        => {ok: true, cols: qt_rev(acc)}
+    Cons(sc, r) =>
+        let raw = fs_read_file(vdir + "/col_" + str(idx) + ".dat") in
+        let parsed = qt_load_col_lines(sc.dtype, qt_split_lines_lp(raw, 0, count(raw), 0, Nil), pc_vec_new(), pc_vec_new()) in
+        if not parsed.ok then {ok: false, cols: Nil}
+        else qt_load_cols(vdir, r, idx + 1, Cons({name: sc.name, dtype: sc.dtype, vals: parsed.vals, nulls: parsed.nulls}, acc))
+
+## Load and integrity-verify the currently committed table snapshot from `dir`.
+fn qt_load_dir(dir) =
+    let cur = dir + "/CURRENT" in
+    if fs_path_exists(cur) == 0 then {ok: false, table: None, version: 0, err: "missing CURRENT"}
+    else
+        let vname = fs_read_file(cur) in
+        let vdir = dir + "/" + vname in
+        let mpath = vdir + "/MANIFEST.sha256" in
+        if fs_path_exists(mpath) == 0 then {ok: false, table: None, version: 0, err: "missing MANIFEST.sha256"}
+        else
+            let mtxt = fs_read_file(mpath) in
+            let mlines = qt_split_lines_lp(mtxt, 0, count(mtxt), 0, Nil) in
+            if qt_len(mlines) == 0 or not qt_verify_manifest(vdir, mlines) then
+                {ok: false, table: None, version: 0, err: "manifest checksum verification failed"}
+            else
+                let stxt = fs_read_file(vdir + "/schema.txt") in
+                let slines = qt_split_lines_lp(stxt, 0, count(stxt), 0, Nil) in
+                let nrows = (qt_parse_int(qt_nth(slines, 0, "0"))).val in
+                let srest = match slines
+                    Nil        => Nil
+                    Cons(_, t) => t in
+                let ps = qt_parse_schema_lines(srest, Nil) in
+                if not ps.ok then {ok: false, table: None, version: 0, err: "corrupt schema.txt"}
+                else
+                    let lc = qt_load_cols(vdir, ps.schema, 0, Nil) in
+                    if not lc.ok then {ok: false, table: None, version: 0, err: "corrupt column file"}
+                    else
+                        let ver = (qt_parse_int(slice(vname, 2, count(vname)))).val in
+                        {ok: true, table: {schema: ps.schema, nrows: nrows, cols: lc.cols, indexes: pc_map_new()}, version: ver, err: ""}
+
+## --- Unit tests (`lume test --own compiler/stage1/qtable.src`) --------------
+
+fn qt_test_schema() = [
+    qt_col_def("id", "int"),
+    qt_col_def("score", "f64"),
+    qt_col_def("bal", "decimal"),
+    qt_col_def("name", "str"),
+    qt_col_def("active", "bool"),
+    qt_col_def("dt", "date")
+]
+
+fn test_qt_csv_types_nulls_and_errors() =
+    let csv = "id,score,bal,name,active,dt\n" +
+              "1,9.5,123.45,Alice,true,2026-01-15\n" +
+              "2,NULL,,\"NULL\",false,2024-02-29\n" +
+              "3,1.25,0.00,NULL,true,NULL\n" in
+    let r = qt_read_csv(csv, qt_test_schema()) in
+    let bad_q = qt_read_csv("id,name\n1,\"oops", [qt_col_def("id", "int"), qt_col_def("name", "str")]) in
+    let bad_int = qt_read_csv("id,name\n1,a\nabc,b\n", [qt_col_def("id", "int"), qt_col_def("name", "str")]) in
+    let bad_dt = qt_read_csv("id,dt\n1,2025-02-29\n", [qt_col_def("id", "int"), qt_col_def("dt", "date")]) in
+    let bad_w = qt_read_csv("id,name\n1\n", [qt_col_def("id", "int"), qt_col_def("name", "str")]) in
+    let bad_b = qt_read_csv("id,ok\n1,maybe\n", [qt_col_def("id", "int"), qt_col_def("ok", "bool")]) in
+    let t = r.table in
+    r.ok and qt_nrows(t) == 3 and
+    qt_get(t, "id", 0) == 1 and qt_get(t, "score", 0) == 9.5 and
+    decimal_format(qt_get(t, "bal", 0)) == "123.45" and qt_get(t, "active", 0) == true and
+    qt_get(t, "score", 1) == None and qt_get(t, "bal", 1) == None and
+    qt_get(t, "name", 1) == "NULL" and qt_get(t, "dt", 1) == "2024-02-29" and
+    qt_get(t, "name", 2) == None and qt_get(t, "dt", 2) == None and
+    not bad_q.ok and bad_q.line == 2 and bad_q.col == 3 and
+    not bad_int.ok and bad_int.line == 3 and bad_int.col == 1 and
+    not bad_dt.ok and bad_dt.line == 2 and bad_dt.col == 3 and
+    not bad_w.ok and bad_w.line == 2 and
+    not bad_b.ok and bad_b.line == 2 and bad_b.col == 3
+
+fn test_qt_sql_nulls_group_join_and_stable_sort() =
+    let s1 = [qt_col_def("id", "int"), qt_col_def("grp", "str"), qt_col_def("val", "int")] in
+    let t = qt_from_rows(s1, [
+        [1, "A", 10],
+        [2, "A", None],
+        [3, "A", 20],
+        [4, "B", None],
+        [5, None, 5],
+        [6, None, 15],
+        [7, "A", 10]
+    ]) in
+    let f_eq = qt_filter(t, qt_eq("val", 10)) in
+    let f_ne = qt_filter(t, qt_ne("val", 10)) in
+    let f_or = qt_filter(t, qt_p_or(qt_eq("val", 10), qt_is_null("grp"))) in
+    let f_not = qt_filter(t, qt_p_not(qt_eq("val", 10))) in
+    let f_nl = qt_filter(t, qt_is_null("val")) in
+    let d_grp = qt_distinct(qt_select(t, ["grp"])) in
+    let g = qt_group_by(t, ["grp"], [
+        qt_agg("count_all", "", "ca"),
+        qt_agg("count", "val", "cv"),
+        qt_agg("sum", "val", "sv"),
+        qt_agg("avg", "val", "av"),
+        qt_agg("min", "val", "mn"),
+        qt_agg("max", "val", "mx")
+    ]) in
+    let ord = qt_order_by(t, [qt_sort_key("grp", "asc", true), qt_sort_key("val", "asc", true)]) in
+    let lim = qt_limit(ord, 2) in
+    let s2 = [qt_col_def("k", "int"), qt_col_def("tag", "str")] in
+    let left_t = qt_from_rows(s2, [[1, "L1"], [None, "LN"], [2, "L2"]]) in
+    let right_t = qt_from_rows(s2, [[1, "R1"], [None, "RN"], [3, "R3"]]) in
+    let ij = qt_inner_join(left_t, right_t, "k", "k", "l_", "r_") in
+    let lj = qt_left_join(left_t, right_t, "k", "k", "l_", "r_") in
+    qt_nrows(f_eq) == 2 and qt_nrows(f_ne) == 3 and qt_nrows(f_or) == 4 and
+    qt_nrows(f_not) == 3 and qt_nrows(f_nl) == 2 and
+    qt_nrows(d_grp) == 3 and
+    qt_nrows(g) == 3 and
+    qt_get(g, "ca", 0) == 4 and qt_get(g, "cv", 0) == 3 and qt_get(g, "sv", 0) == 40 and
+    qt_get(g, "av", 0) == (f64("40.0") / f64("3.0")) and qt_get(g, "mn", 0) == 10 and qt_get(g, "mx", 0) == 20 and
+    qt_get(g, "ca", 1) == 1 and qt_get(g, "cv", 1) == 0 and qt_get(g, "sv", 1) == None and qt_get(g, "av", 1) == None and
+    qt_get(g, "grp", 2) == None and qt_get(g, "sv", 2) == 20 and
+    qt_get(ord, "id", 0) == 1 and qt_get(ord, "id", 1) == 7 and
+    qt_nrows(lim) == 2 and
+    qt_nrows(ij) == 1 and qt_get(ij, "l_tag", 0) == "L1" and qt_get(ij, "r_tag", 0) == "R1" and
+    qt_nrows(lj) == 3 and qt_get(lj, "l_tag", 1) == "LN" and qt_get(lj, "r_tag", 1) == None and qt_get(lj, "r_tag", 2) == None
+
+fn qt_build_many(tbl, i, n) =
+    if i >= n then tbl else qt_build_many(qt_push_row(tbl, [i, i % 17]), i + 1, n)
+
+fn test_qt_hash_index_used() =
+    let s = [qt_col_def("id", "int"), qt_col_def("bucket", "int")] in
+    let t0 = qt_build_many(qt_new(s), 0, 2500) in
+    let t = qt_create_index(t0, "id") in
+    let t_start = os_monotonic_ns() / 1000000 in
+    let fi = qt_filter_info(t, qt_eq("id", 1999)) in
+    let dt_idx = os_monotonic_ns() / 1000000 - t_start in
+    let fs = qt_filter_info(t0, qt_eq("id", 1999)) in
+    let _l = fs_append_sync("/dev/stdout", "qt index: 2500 rows idx_ms=" + str(dt_idx) + " used_index=" + str(fi.used_index) + "\n") in
+    fi.used_index and not fs.used_index and qt_nrows(fi.table) == 1 and qt_get(fi.table, "id", 0) == 1999 and qt_nrows(fs.table) == 1
+
+fn qt_rm_dir_safe(dir) =
+    let _r1 = fs_remove(dir + "/CURRENT") in
+    let _r2 = fs_remove(dir + "/v_1/schema.txt") in
+    let _r3 = fs_remove(dir + "/v_1/col_0.dat") in
+    let _r4 = fs_remove(dir + "/v_1/col_1.dat") in
+    let _r5 = fs_remove(dir + "/v_1/MANIFEST.sha256") in
+    let pv1 = qt_cstr(dir + "/v_1") in
+    let _r6 = sys_call(84, buf_addr(pv1), 0, 0, 0, 0) in
+    let _r7 = fs_remove(dir + "/v_2/schema.txt") in
+    let _r8 = fs_remove(dir + "/v_2/col_0.dat") in
+    let _r9 = fs_remove(dir + "/v_2/col_1.dat") in
+    let _r10 = fs_remove(dir + "/v_2/MANIFEST.sha256") in
+    let pv2 = qt_cstr(dir + "/v_2") in
+    let _r11 = sys_call(84, buf_addr(pv2), 0, 0, 0, 0) in
+    let pd = qt_cstr(dir) in
+    sys_call(84, buf_addr(pd), 0, 0, 0, 0)
+
+fn test_qt_atomic_dir_survives_killed_writer() =
+    let dir = "build/qt_crash_" + str(os_getpid()) in
+    let s = [qt_col_def("id", "int"), qt_col_def("name", "str")] in
+    let t1 = qt_from_rows(s, [[1, "alpha"], [2, "beta"]]) in
+    let sv1 = qt_save_dir(dir, t1) in
+    let p = os_pipe_new() in
+    let rfd = p / 10000 in
+    let wfd = p % 10000 in
+    let pid = os_fork() in
+    let killed =
+        if pid == 0 then
+            let tdir = dir + "/tmp_" + str(os_getpid()) + "_2" in
+            let _mk = fs_mkdir(tdir) in
+            let _w1 = fs_write_sync(tdir + "/schema.txt", "CORRUPT_PARTIAL") in
+            let _w2 = fs_write_sync(dir + "/CURRENT.tmp." + str(os_getpid()), "v_2") in
+            let _sig = os_pipe_write_int(wfd, 42) in
+            let _sl = os_sleep_ms(30000) in
+            os_exit(0)
+        else
+            let sig = os_pipe_read_int(rfd) in
+            let _k = os_kill(pid, 9) in
+            let _w = os_waitpid_status(pid) in
+            sig == 42 in
+    let ld1 = qt_load_dir(dir) in
+    let t2 = qt_from_rows(s, [[1, "alpha"], [2, "beta"], [3, "gamma"]]) in
+    let sv2 = qt_save_dir(dir, t2) in
+    let ld2 = qt_load_dir(dir) in
+    let _cl = qt_rm_dir_safe(dir) in
+    sv1.ok and killed and ld1.ok and ld1.version == 1 and qt_nrows(ld1.table) == 2 and qt_get(ld1.table, "name", 1) == "beta" and
+    sv2.ok and ld2.ok and ld2.version == 2 and qt_nrows(ld2.table) == 3 and qt_get(ld2.table, "name", 2) == "gamma"
