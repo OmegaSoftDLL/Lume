@@ -1,5 +1,6 @@
 ## tensor.src -- Stage 4 Track N1: `std.tensor` 1D/2D Tensor Kernels, Broadcasting, MatMul (`@`), Activations & `einsum`
 ## All functions obey the 6-arg limit and top-level `match` invariant for `lumec` native x86-64 compilation.
+use std/ndarray
 
 fn t_len(xs) = match xs
     Nil        => 0
@@ -138,7 +139,7 @@ fn t_mm_cols(a, b, r, c, cmax) = if c >= cmax then Nil else Cons(t_dot_step(a, b
 fn t_mm_rows(a, b, r, rmax) = if r >= rmax then Nil else t_app(t_mm_cols(a, b, r, 0, b.cols), t_mm_rows(a, b, r + 1, rmax))
 
 ## 2D matrix multiplication `a @ b` (`[m, k] @ [k, n] -> [m, n]`)
-fn matmul(a, b) = {rows: a.rows, cols: b.cols, data: t_mm_rows(a, b, 0, a.rows)}
+fn matmul(a, b) = if tensor_is(a) or tensor_is(b) or tz_islist(a) or tz_islist(b) then tensor_matmul_(a, b) else {rows: a.rows, cols: b.cols, data: t_mm_rows(a, b, 0, a.rows)}
 
 fn tensor_matmul(a, b) = matmul(a, b)
 
@@ -162,6 +163,746 @@ fn einsum_trace(t) = let n = if t.rows < t.cols then t.rows else t.cols in t_tra
 fn t_bdot_rows(a, b, r, rmax) = if r >= rmax then Nil else Cons(t_dot_step(a, tensor_transpose(b), r, r, 0, a.cols), t_bdot_rows(a, b, r + 1, rmax))
 
 fn einsum_batch_dot(a, b) = {rows: a.rows, cols: 1, data: t_bdot_rows(a, b, 0, a.rows)}
+
+## --- `tensor[T, d1, d2, ..]`: an array of numbers of one kind, of any number of dimensions -------------------------------------------
+## A Tensor is a value: an operation gives a new one, and a slice, a transpose or a reshape shares the numbers of the one it is made
+## from, which nothing writes to again. `node` is 0, or what `grad` keeps of how the value was made. The loops are in the runtime
+## (rt_tensor.src); the shape of what each operation gives follows the rules of NumPy.
+type Tensor = record
+    dtype:   str
+    shape:   any
+    strides: any
+    offset:  int
+    buf:     any
+    node:    any
+
+## xs: the tensors the value was made from. back(i, g, xs, y): the gradient of xs[i], from the gradient g of the value y
+type TapeNode = record
+    xs:   any
+    back: any
+    g:    any
+    left: any
+    mine: any
+
+fn tz_t(r) -> Tensor = Tensor(dtype: r.dtype, shape: r.shape, strides: r.strides, offset: r.offset, buf: r.buf, node: 0)
+fn tz_tn(r, node) -> Tensor = Tensor(dtype: r.dtype, shape: r.shape, strides: r.strides, offset: r.offset, buf: r.buf, node: node)
+fn tz_is(x: any) -> bool = __lume_isty(x, ",dtype,shape,strides,offset,buf,node,") == 1
+fn tz_on(x: any) -> bool = __lume_kind(x.node) == 3
+fn tz_anyon(xs: any) -> bool = match xs
+    Nil        => false
+    Cons(h, t) => tz_on(h) or tz_anyon(t)
+fn tz_node(xs: any, back: any, mine: int) = TapeNode(xs: xs, back: back, g: __lume_cell_new(0), left: __lume_cell_new(0), mine: __lume_cell_new(mine))
+fn tz_op(r, xs: any, back: any) -> Tensor = if tz_anyon(xs) then tz_tn(r, tz_node(xs, back, 0)) else tz_t(r)
+fn tz_off(x) -> Tensor = if tz_on(x) then tz_t(x) else x
+fn tz_none(xs: any) -> bool = match xs
+    Nil => true
+    _   => false
+## a value without dimensions is a number, unless a gradient goes through it
+fn tz_out(t: any) -> any = if tz_none(t.shape) and tz_on(t) == false then nda_buf_read_val(t.buf, t.dtype, t.offset) else t
+fn tz_text(sh: any) -> str = "[" + tz_textl(sh) + "]"
+fn tz_textl(sh: any) -> str = match sh
+    Nil        => ""
+    Cons(h, t) => str(h) + (if tz_none(t) then "" else ", " + tz_textl(t))
+fn tz_shape(why: str) = ctfail("lume: tensor shape error [T0300]: " + why + "\n")
+fn tz_rec(dt, sh, st, off, b) = {dtype: dt, shape: sh, strides: st, offset: off, buf: b}
+
+## --- made from numbers, lists and rules ---
+## dt "": f64 when one of the numbers has a point, else int
+fn tensor_of(dt: str, x: any) -> Tensor = if tz_is(x) then (if dt == "" or x.dtype == dt then x else tz_cast(x, dt)) else tz_list(if dt == "" then tz_dtof(x) else dt, x)
+fn tz_dtof(x: any) -> str = match x
+    Nil        => "int"
+    Cons(h, t) => if tz_dtof(h) == "f64" then "f64" else tz_dtof(t)
+    _          => if __lume_kind(x) == 4 or __lume_kind(x) == 5 then "f64" else "int"
+fn tz_list(dt: str, x: any) -> Tensor =
+    let sh = tz_shof(x) in
+    let r = nda_new(sh, dt) in
+    let n = tz_fill(r.buf, dt, x, sh, 0) in
+    tz_t(r)
+fn tz_shof(x: any) -> any = match x
+    Nil        => Cons(0, Nil)
+    Cons(h, t) => Cons(count(x), tz_shof(h))
+    _          => Nil
+fn tz_fill(b, dt: str, x: any, sh: any, at0: int) -> int = match sh
+    Nil        => let k = __lume_kind(x) in if k != 0 and k != 4 and k != 5 then tz_shape("a number is wanted where the tensor has " + str(x)) else let w = nda_buf_write_val(b, dt, at0, x) in at0 + 1
+    Cons(n, r) => if tz_islist(x) == false or count(x) != n then tz_shape("the rows of a tensor do not have the same length") else tz_fillr(b, dt, x, r, at0)
+fn tz_fillr(b, dt: str, xs: any, sh: any, at0: int) -> int = match xs
+    Nil        => at0
+    Cons(h, t) => tz_fillr(b, dt, t, sh, tz_fill(b, dt, h, sh, at0))
+fn tz_islist(x: any) -> bool = match x
+    Nil        => true
+    Cons(h, t) => true
+    _          => false
+## the tensor of a list of numbers: f64 when one of them has a point, else int. `tensor[f32](data)` names the kind
+fn tensor(data: any) -> Tensor = tensor_of("", data)
+## x where `tensor[dt, dims ..]` is asked. dims: 0 any shape, else the sizes: -1 any size, -2 the size of dimension 0, -3 of dimension 1 ..
+fn tensor_in(dt: str, dims: any, place: str, x: any) -> Tensor =
+    if tz_is(x) then tz_inck(dt, dims, place, x, x.shape)
+    else if tz_islist(x) or __lume_kind(x) != 3 then (let t = tensor_of(dt, x) in tz_inck(dt, dims, place, t, t.shape))
+    else if __lume_isty(x, ",rows,cols,data,") == 1 then tz_insz(dims, place, x, [x.rows, x.cols])
+    else tz_shape("a tensor is wanted" + tz_for(place) + ", not " + str(x))
+fn tz_for(place: str) -> str = if place == "" then "" else " for " + place
+fn tz_inck(dt: str, dims: any, place: str, x: any, sh: any) -> any = if x.dtype != dt then ctfail("lume: type error [T0604]: a tensor of " + dt + " is wanted" + tz_for(place) + ", not one of " + x.dtype + " (fix-it: .cast(\"" + dt + "\"))\n") else tz_insz(dims, place, x, sh)
+fn tz_insz(dims: any, place: str, x: any, sh: any) -> any = if tz_islist(dims) == false then x else if tz_fitd(dims, sh, sh) then x else tz_shape("a tensor of shape " + tz_wanted_text(dims) + " is wanted" + tz_for(place) + ", not one of shape " + tz_text(sh))
+fn tz_fitd(dims: any, sh: any, all: any) -> bool = match dims
+    Nil        => tz_none(sh)
+    Cons(d, r) => match sh
+        Nil        => false
+        Cons(n, t) => (d == n or d == 0 - 1 or d < 0 - 1 and n == nda_nth(all, 0 - 2 - d)) and tz_fitd(r, t, all)
+fn tz_wanted_text(dims: any) -> str = "[" + tz_wantl(dims) + "]"
+fn tz_wantl(ds: any) -> str = match ds
+    Nil        => ""
+    Cons(h, t) => (if h < 0 then "_" else str(h)) + (if tz_none(t) then "" else ", " + tz_wantl(t))
+fn tensor_dim(x: any, i: int) -> int = if tz_is(x) then nda_nth(x.shape, i) else if i == 0 then x.rows else x.cols
+fn tz_dt(dt: str) -> str = if dt == "" then "f64" else dt
+fn tensor_new_zeros(dt: str, shape: any) -> Tensor = tz_t(nda_full(shape, 0, tz_dt(dt)))
+fn tensor_new_ones(dt: str, shape: any) -> Tensor = tz_t(nda_full(shape, 1, tz_dt(dt)))
+fn tensor_new_full(dt: str, shape: any, v: any) -> Tensor = tz_t(nda_full(shape, v, tz_dt(dt)))
+## from, from + step, .. below to; with one number, from 0 to it
+fn tensor_new_arange(dt: str, from: any, to: any = None, step: any = 1) -> Tensor = if to == None then tz_arange(dt, 0, from, step) else tz_arange(dt, from, to, step)
+fn tz_arange(dt: str, from: any, to: any, step: any) -> Tensor =
+    let d = (if dt == "" then tz_dtof([from, to, step]) else dt) in
+    let n = tz_count(from, to, step) in
+    let r = nda_new([n], d) in
+    let w = tz_ramp(r.buf, d, from, step, 0, n) in
+    tz_t(r)
+fn tz_whole(x: any) -> bool = __lume_kind(x) == 0
+fn tz_count(a: any, b: any, s: any) -> int =
+    if f64(s) == 0.0 then tz_shape("arange with a step of 0")
+    else
+        let n = (if tz_whole(a) and tz_whole(b) and tz_whole(s) then tz_span(a, b, s) else f64_int(f64_ceil((f64(b) - f64(a)) / f64(s)))) in
+        if n < 0 then 0 else n
+fn tz_span(a: int, b: int, s: int) -> int = if s > 0 then (b - a + s - 1) / s else (a - b - s - 1) / (0 - s)
+fn tz_ramp(b, dt: str, a: any, s: any, i: int, n: int) -> int = if i >= n then 0 else let w = nda_buf_write_val(b, dt, i, if tz_whole(a) and tz_whole(s) then a + i * s else f64(a) + f64(i) * f64(s)) in tz_ramp(b, dt, a, s, i + 1, n)
+## n numbers from `from` to `to`, both among them
+fn tensor_new_linspace(dt: str, from: any, to: any, n: int) -> Tensor =
+    let r = nda_new([n], tz_dt(dt)) in
+    let w = tz_ramp(r.buf, r.dtype, f64(from), if n < 2 then 0.0 else (f64(to) - f64(from)) / f64(n - 1), 0, n) in
+    let z = (if n > 1 then nda_buf_write_val(r.buf, r.dtype, n - 1, to) else 0) in
+    tz_t(r)
+fn tensor_new_eye(dt: str, n: int) -> Tensor =
+    let z = nda_new([n, n], tz_dt(dt)) in
+    let o = nda_single(1, z.dtype) in
+    let w = nda_loop(16, o, [0], o, [0], tz_rec(z.dtype, [n], [n + 1], 0, z.buf), [n]) in
+    tz_t(z)
+## f([i, j, ..]) for each place
+fn tensor_new_build(dt: str, shape: any, f: any) -> Tensor =
+    let r = nda_new(shape, tz_dt(dt)) in
+    let w = tz_build(r.buf, r.dtype, f, shape, Nil, 0) in
+    tz_t(r)
+fn tz_build(b, dt: str, f: any, sh: any, ix: any, at0: int) -> int = match sh
+    Nil        => let w = nda_buf_write_val(b, dt, at0, f(nda_rev(ix))) in at0 + 1
+    Cons(n, r) => tz_buildn(b, dt, f, {sh: r, ix: ix, n: n, i: 0}, at0)
+fn tz_buildn(b, dt: str, f: any, c: any, at0: int) -> int = if c.i >= c.n then at0 else tz_buildn(b, dt, f, {sh: c.sh, ix: c.ix, n: c.n, i: c.i + 1}, tz_build(b, dt, f, c.sh, Cons(c.i, c.ix), at0))
+
+## --- random numbers: SplitMix64 over a counter, the same numbers for the same seed on every system ---
+fn tz_shr(x: int, n: int) -> int = bit_and(bit_shr(x, n), bit_shl(1, 64 - n) - 1)
+fn tz_mix(z0: int) -> int =
+    let a = bit_xor(z0, tz_shr(z0, 30)) *% (-4658895280553007687) in
+    let b = bit_xor(a, tz_shr(a, 27)) *% (-7723592293110705685) in
+    bit_xor(b, tz_shr(b, 31))
+fn tz_u01(seed: int, i: int) = f64(tz_shr(tz_mix(seed +% (i + 1) *% (-7046029254386353131)), 11)) / 9007199254740992.0
+## a seed that is another one in each run
+fn tensor_seed() -> int / {io, sys, time} = os_monotonic_ns() +% os_getpid() *% 2654435761
+## numbers from 0 to 1, 1 not among them
+fn tensor_new_rand(dt: str, shape: any, seed: int = 0) -> Tensor =
+    let r = nda_new(shape, tz_dt(dt)) in
+    let w = tz_randu(r.buf, r.dtype, seed, 0, nda_prod(shape)) in
+    tz_t(r)
+fn tz_randu(b, dt: str, seed: int, i: int, n: int) -> int = if i >= n then 0 else let w = nda_buf_write_val(b, dt, i, tz_u01(seed, i)) in tz_randu(b, dt, seed, i + 1, n)
+## the normal distribution of mean 0 and deviation 1
+fn tensor_new_randn(dt: str, shape: any, seed: int = 0) -> Tensor =
+    let r = nda_new(shape, tz_dt(dt)) in
+    let w = tz_randg(r.buf, r.dtype, seed, 0, nda_prod(shape)) in
+    tz_t(r)
+fn tz_randg(b, dt: str, seed: int, i: int, n: int) -> int =
+    if i >= n then 0
+    else
+        let u = f64_sqrt((0.0 - 2.0) * f64_log(1.0 - tz_u01(seed, i))) in
+        let v = 6.283185307179586 * tz_u01(seed, i + 1) in
+        let a = nda_buf_write_val(b, dt, i, u * f64_cos(v)) in
+        let c = (if i + 1 < n then nda_buf_write_val(b, dt, i + 1, u * f64_sin(v)) else 0) in
+        tz_randg(b, dt, seed, i + 2, n)
+
+## --- operations of one value and of two ---
+fn tz_cast(x, dt: str) -> Tensor = if x.dtype == dt then x else tz_op(nda_cast(x, dt), [x], |i, g, xs, y| tz_cast(g, (xs[0]).dtype))
+fn tz_un(op: int, x) -> Tensor =
+    let a = (if nda_isf(x.dtype) then x else if op == 17 or op == 18 or op == 20 or op == 28 then (if x.dtype == "bool" then tz_cast(x, "int") else x) else tz_cast(x, "f64")) in
+    tz_op(nda_un(op, a, a.dtype), [a], |i, g, xs, y| tz_unb(op, g, xs[0], y))
+fn tz_unb(op: int, g: Tensor, x: Tensor, y: Tensor) -> any =
+    if op == 17 then -g
+    else if op == 18 then g * tz_un(28, x)
+    else if op == 19 then g / (y * 2.0)
+    else if op == 20 then g * tz_cmp(12, x, 0)
+    else if op == 21 then g * y
+    else if op == 22 then g / x
+    else if op == 23 then g * tz_un(24, x)
+    else if op == 24 then -(g * tz_un(23, x))
+    else if op == 25 then g * (1.0 - y * y)
+    else if op == 26 then g * y * (1.0 - y)
+    else tz_t(nda_full(x.shape, 0, g.dtype))
+## a number beside a tensor takes the kind of the tensor; a number with a point makes whole numbers f64
+fn tz_with(x: any, o) -> Tensor =
+    if tz_is(x) then x
+    else if tz_islist(x) then tensor_of("", x)
+    else
+        let k = __lume_kind(x) in
+        if k != 0 and k != 4 and k != 5 then ctfail("lume: type error [T0604]: a tensor and " + str(x) + " have no operation\n")
+        else tz_t(nda_single(x, if nda_isf(o.dtype) then o.dtype else if k == 0 then "int" else "f64"))
+## the kind of the result: the one of the tensor beside a whole number, else the wider of the two
+fn tz_kind(a0: any, b0: any, a: Tensor, b: Tensor) -> str =
+    let d = (if nda_isf(a.dtype) or nda_isf(b.dtype) or tz_is(a0) and tz_is(b0) then nda_promote_dt(a.dtype, b.dtype) else if tz_is(a0) then a.dtype else b.dtype) in
+    if d == "bool" then "int" else d
+fn tz_bin(op: int, a0: any, b0: any) -> any =
+    let a1 = (if tz_is(a0) then a0 else tz_with(a0, if tz_is(b0) then b0 else tensor_of("", b0))) in
+    let b1 = tz_with(b0, a1) in
+    let d = tz_kind(a0, b0, a1, b1) in
+    let a = tz_cast(a1, d) in
+    let b = tz_cast(b1, d) in
+    let z = tz_fits(a.shape, b.shape) in
+    tz_out(tz_op(nda_bin(op, a, b, d), [a, b], |i, g, xs, y| tz_to(tz_binb(op, i, g, xs[0], xs[1], y), (xs[i]).shape)))
+fn tz_binb(op: int, i: int, g: Tensor, a: Tensor, b: Tensor, y: Tensor) -> any =
+    if op == 0 then g
+    else if op == 1 then (if i == 0 then g else -g)
+    else if op == 2 then (if i == 0 then g * b else g * a)
+    else if op == 3 then (if i == 0 then g / b else (-(g * a)) / (b * b))
+    else if op == 4 then g * tz_cmp(if i == 0 then 9 else 12, a, b)
+    else if op == 5 then g * tz_cmp(if i == 0 then 13 else 8, a, b)
+    else if op == 6 then (if i == 0 then g * b * tz_bin(6, a, b - 1.0) else g * y * tensor_where(tz_cmp(12, a, 0), tz_un(22, tz_asT(tensor_where(tz_cmp(12, a, 0), a, 1.0), a)), 0.0))
+    else if i == 0 then g
+    else -(g * tz_un(27, tz_asT(a / b, a)))
+fn tz_asT(v: any, x: Tensor) -> Tensor = if tz_is(v) then v else tz_t(nda_single(v, if nda_isf(x.dtype) then x.dtype else if tz_whole(v) then "int" else "f64"))
+fn tz_fits(a: any, b: any) -> int = if tz_fitr(nda_rev(a), nda_rev(b)) then 0 else tz_shape("shapes " + tz_text(a) + " and " + tz_text(b) + " do not go together")
+fn tz_fitr(a: any, b: any) -> bool = match a
+    Nil        => true
+    Cons(x, r) => match b
+        Nil        => true
+        Cons(y, s) => (x == y or x == 1 or y == 1) and tz_fitr(r, s)
+## 8 <, 9 <=, 10 ==, 11 !=, 12 >, 13 >=: a tensor of bool
+fn tz_cmp(op: int, a0: any, b0: any) -> Tensor =
+    let a = (if tz_is(a0) then a0 else tz_with(a0, if tz_is(b0) then b0 else tensor_of("", b0))) in
+    let b = tz_with(b0, a) in
+    let d = nda_promote_dt(a.dtype, b.dtype) in
+    let z = tz_fits(a.shape, b.shape) in
+    tz_t(nda_bin(op, nda_as(a, d), nda_as(b, d), "bool"))
+## `a .+ b`, `a .< b`: the operation of each pair of elements
+fn tensor_dot(op: str, a: any, b: any) -> any = if tz_is(a) or tz_is(b) then tz_dot(op, a, b) else __lume_dotl(op, a, b)
+fn tz_dot(op: str, a: any, b: any) -> any =
+    let k = (if op == "+" then 0 else if op == "-" then 1 else if op == "*" then 2 else if op == "/" then 3 else if op == "**" then 6 else if op == "%" then 7 else if op == "<" then 8 else if op == "<=" then 9 else if op == "==" then 10 else if op == "!=" then 11 else if op == ">" then 12 else 13) in
+    if k < 8 then tz_bin(k, a, b) else tz_cmp(k, a, b)
+fn tensor_is(x: any) -> bool = tz_is(x)
+## a where c is not 0, else b
+fn tensor_where(c: any, a0: any, b0: any) -> any =
+    let a1 = (if tz_is(a0) then a0 else tz_with(a0, if tz_is(b0) then b0 else tensor_of("", b0))) in
+    let b1 = tz_with(b0, a1) in
+    let d = nda_promote_dt(a1.dtype, b1.dtype) in
+    let a = tz_cast(a1, d) in
+    let b = tz_cast(b1, d) in
+    let m = tz_off(tensor_of("", c)) in
+    let z = tz_fits(a.shape, b.shape) in
+    let s1 = nda_broadcast_shape(a.shape, b.shape) in
+    let y = tz_fits(s1, m.shape) in
+    let sh = nda_broadcast_shape(s1, m.shape) in
+    let o = nda_contiguous(tz_rec(d, sh, nda_bcast_strides(b, sh), b.offset, b.buf)) in
+    let w = nda_loop(14, m, nda_bcast_strides(m, sh), a, nda_bcast_strides(a, sh), o, sh) in
+    tz_out(tz_op(o, [a, b], |i, g, xs, v| tz_to(if i == 0 then tensor_where(m, g, 0.0) else tensor_where(m, 0.0, g), (xs[i]).shape)))
+
+## --- shapes ---
+## the sum of g over the dimensions that a shape was spread over: the gradient of the one that was spread
+fn tz_to(g: any, sh: any) -> Tensor = tz_tot(if tz_is(g) then g else tensor_of("f64", g), sh)
+fn tz_tot(t: Tensor, sh: any) -> Tensor = if nda_eq_int_list(t.shape, sh) then t else tz_reshape(tz_foldto(t, tz_onesfor(t.shape, sh, count(t.shape) - count(sh))), sh)
+fn tz_onesfor(from: any, to: any, n: int) -> any = match from
+    Nil        => Nil
+    Cons(h, t) => if n > 0 then Cons(1, tz_onesfor(t, to, n - 1)) else Cons(nda_hd(to), tz_onesfor(t, nda_tl(to), 0))
+## sums over every dimension where sh has 1
+fn tz_foldto(x: Tensor, sh: any) -> Tensor = tz_op(nda_fold(x, sh, 0), [x], |i, g, xs, y| tz_spread(g, (xs[0]).shape))
+fn tz_spread(x: Tensor, sh: any) -> Tensor = if nda_eq_int_list(x.shape, sh) then x else tz_op(tz_rec(x.dtype, sh, nda_bcast_strides(x, sh), x.offset, x.buf), [x], |i, g, xs, y| tz_to(g, (xs[0]).shape))
+fn tz_reshape(x: Tensor, sh: any) -> Tensor = if nda_eq_int_list(x.shape, sh) then x else tz_op(nda_reshape(x, sh), [x], |i, g, xs, y| tz_reshape(g, (xs[0]).shape))
+fn tz_perm(x: Tensor, axes: any) -> Tensor = tz_op(nda_transpose(x, axes), [x], |i, g, xs, y| tz_perm(g, nda_inv_perm(tz_axes(axes, count(axes)))))
+fn tz_axes(axes: any, n: int) -> any = match axes
+    Nil        => Nil
+    Cons(h, t) => Cons(nda_norm_axis(h, n), tz_axes(t, n))
+## a part of x: `see` gives the part of any tensor of the shape of x. Its gradient goes back to its places, the others have 0
+fn tz_take(x: Tensor, see: any) -> Tensor = tz_op(see(x), [x], |i, g, xs, y| tz_put(g, (xs[0]).shape, see))
+fn tz_put(g: Tensor, sh: any, see: any) -> Tensor =
+    let z = nda_new(sh, g.dtype) in
+    let v = see(z) in
+    let w = nda_loop(16, g, g.strides, g, g.strides, v, v.shape) in
+    tz_op(z, [g], |i, h, xs, y| tz_take(h, see))
+
+## --- indexes: t[i], t[i, j], t[a..b, ..], t[-1], t[.., 0..10 step 2], t[..., 0], t[[0, 2, 5]], t[mask] ---
+## A bound or an index written `-k` comes as {from, to, ends, step}: ends has 1 when `from` counts from the end, 2 when `to` does, 4 when
+## there is no `to`, 8 for the single index -k, 16 for `...`
+fn tz_parts(k: any) -> any = if __lume_kind(k) != 3 or tz_is(k) or tz_isend(k) then Cons(k, Nil) else tz_partl(k, 0, __lume_part(k, 0 - 1))
+fn tz_partl(k: any, i: int, n: int) -> any = if i >= n then Nil else Cons(__lume_part(k, i), tz_partl(k, i + 1, n))
+fn tz_isend(k: any) -> bool = __lume_isty(k, ",from,to,ends,step,") == 1
+fn tz_isall(k: any) -> bool = if tz_isend(k) then k.ends == 16 else false
+## `...` stands for as many whole dimensions as are left
+fn tz_dots(ks: any, n: int) -> any = match ks
+    Nil        => Nil
+    Cons(h, t) => if tz_isall(h) then tz_wholes(n, t) else Cons(h, tz_dots(t, n))
+fn tz_wholes(n: int, t: any) -> any = if n <= 0 then t else Cons({from: 0, to: 0, ends: 4, step: 1}, tz_wholes(n - 1, t))
+fn tz_nall(ks: any) -> int = match ks
+    Nil        => 0
+    Cons(h, t) => (if tz_isall(h) then 1 else 0) + tz_nall(t)
+fn tz_keys(key: any, sh: any) -> any =
+    let k0 = tz_parts(key) in
+    let k1 = tz_dots(k0, count(sh) - count(k0) + 1) in
+    if count(k1) > count(sh) or tz_nall(k0) > 1 then tz_shape(str(count(k0)) + " indexes for a tensor of shape " + tz_text(sh)) else tz_spec(k1, sh, 0)
+fn tz_index(x: Tensor, key: any) -> any = tz_out(tz_pick(x, tz_keys(key, x.shape)))
+## each index as {a, step, n, one} over its dimension; one: 1 the dimension goes away, 2 places picked one by one (list)
+fn tz_spec(ks: any, sh: any, d: int) -> any = match ks
+    Nil        => Nil
+    Cons(k, t) => Cons(tz_spec1(k, nda_hd(sh), d), tz_spec(t, nda_tl(sh), d + 1))
+fn tz_spec1(k: any, n: int, d: int) -> any =
+    if tz_isend(k) then
+        (if k.ends == 8 then tz_one(n - k.from, n, d)
+        else tz_rng(if k.ends % 2 == 1 then n - k.from else k.from, if k.ends / 4 % 2 == 1 then (if k.step < 0 then 0 - 1 else n) else if k.ends / 2 % 2 == 1 then n - k.to else k.to, k.step, n, d))
+    else if __lume_kind(k) == 0 then tz_one(k, n, d)
+    else if tz_is(k) then {a: 0, step: 1, n: 1, one: 2, list: tz_places(if k.dtype == "bool" then tz_mask(k, n) else k.to_list(), n, d)}
+    else if tz_islist(k) then {a: 0, step: 1, n: 1, one: 2, list: tz_places(k, n, d)}
+    else if __lume_isty(k, ",LumeRange,") == 1 then tz_rngv(__lume_part(k, 0), __lume_part(k, 1), __lume_part(k, 2), n, d)
+    else tz_shape(str(k) + " is not an index of a tensor")
+fn tz_rngv(a: int, b: int, s: int, n: int, d: int) -> any = tz_rng(a, if b == 9223372036854775807 then n else if b == 0 - 9223372036854775807 then 0 - 1 else b, s, n, d)
+fn tz_mask(k: Tensor, n: int) -> any = if nda_eq_int_list(k.shape, [n]) then tz_maskl(k.to_list(), 0) else tz_shape("a mask of shape " + tz_text(k.shape) + " over a dimension of " + str(n))
+fn tz_maskl(xs: any, i: int) -> any = match xs
+    Nil        => Nil
+    Cons(h, t) => if h == 0 then tz_maskl(t, i + 1) else Cons(i, tz_maskl(t, i + 1))
+fn tz_places(xs: any, n: int, d: int) -> any = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons((tz_one(h, n, d)).a, tz_places(t, n, d))
+fn tz_bad(i: any, n: int, d: int) -> any = tz_shape("index " + str(i) + " is outside dimension " + str(d) + ", which has " + str(n))
+fn tz_one(i: int, n: int, d: int) -> any = if i < 0 or i >= n then tz_bad(i, n, d) else {a: i, step: 1, n: 1, one: 1, list: Nil}
+fn tz_rng(a: int, b: int, s: int, n: int, d: int) -> any =
+    let m = tz_span(a, b, s) in
+    if m <= 0 then (if a < 0 or a > n then tz_bad(a, n, d) else {a: 0, step: 1, n: 0, one: 0, list: Nil})
+    else if a < 0 or a >= n then tz_bad(a, n, d)
+    else if b > n or b < 0 - 1 then tz_bad(b, n, d)
+    else {a: a, step: s, n: m, one: 0, list: Nil}
+fn tz_haslist(sp: any) -> bool = match sp
+    Nil        => false
+    Cons(h, t) => h.one == 2 or tz_haslist(t)
+fn tz_pick(x: Tensor, sp: any) -> Tensor = if tz_haslist(sp) then tz_picks(x, sp, 0) else tz_take(x, |t| tz_see(t, sp))
+## the dimensions one after another, where some have their places named one by one
+fn tz_picks(x: Tensor, sp: any, d: int) -> Tensor = match sp
+    Nil        => x
+    Cons(h, t) => if h.one == 2 then tz_picks(tensor_gather(x, h.list, d), t, d + 1) else tz_picks(tz_take(x, |v| tz_see(v, tz_before(d, h))), t, if h.one == 1 then d else d + 1)
+fn tz_before(d: int, h: any) -> any = if d <= 0 then Cons(h, Nil) else Cons({a: 0, step: 1, n: 0 - 1, one: 0, list: Nil}, tz_before(d - 1, h))
+## the part i of the dimension d, and the n places from i on
+fn tz_at(x: any, d: int, i: int) -> any = tz_see(x, tz_before(d, {a: i, step: 1, n: 1, one: 1, list: Nil}))
+fn tz_run(x: any, d: int, i: int, n: int) -> any = tz_see(x, tz_before(d, {a: i, step: 1, n: n, one: 0, list: Nil}))
+fn tz_see(t: any, sp: any) -> any = tz_seel(t, sp, t.shape, t.strides, {sh: Nil, st: Nil, off: t.offset})
+fn tz_seel(t: any, sp: any, sh: any, st: any, o: any) -> any = match sh
+    Nil        => tz_rec(t.dtype, nda_rev(o.sh), nda_rev(o.st), o.off, t.buf)
+    Cons(n, r) => match sp
+        Nil        => tz_seel(t, Nil, r, nda_tl(st), {sh: Cons(n, o.sh), st: Cons(nda_hd(st), o.st), off: o.off})
+        Cons(h, q) => tz_seel(t, q, r, nda_tl(st), if h.n < 0 then {sh: Cons(n, o.sh), st: Cons(nda_hd(st), o.st), off: o.off} else if h.one == 1 then {sh: o.sh, st: o.st, off: o.off + h.a * nda_hd(st)} else {sh: Cons(h.n, o.sh), st: Cons(h.step * nda_hd(st), o.st), off: o.off + h.a * nda_hd(st)})
+## the places `ix` of the dimension d, in that order
+fn tensor_gather(x: Tensor, ix: any, d: int) -> Tensor =
+    let o = nda_new(nda_set_at_int(x.shape, d, count(ix)), x.dtype) in
+    let w = tz_gath(x, o, ix, d, 0) in
+    tz_op(o, [x], |i, g, xs, y| tz_scat(g, (xs[0]).shape, ix, d))
+fn tz_copy(a: any, o: any) -> any = nda_loop(16, a, a.strides, a, a.strides, o, o.shape)
+fn tz_gath(x: any, o: any, ix: any, d: int, j: int) -> int = match ix
+    Nil        => 0
+    Cons(i, t) => let w = tz_copy(tz_at(x, d, i), tz_at(o, d, j)) in tz_gath(x, o, t, d, j + 1)
+fn tz_scat(g: Tensor, sh: any, ix: any, d: int) -> Tensor =
+    let o = nda_new(sh, g.dtype) in
+    let w = tz_scatl(g, o, ix, d, 0) in
+    tz_op(o, [g], |i, h, xs, y| tensor_gather(h, ix, d))
+fn tz_addto(o: any, a: any) -> any = nda_loop(0, o, o.strides, a, a.strides, o, o.shape)
+fn tz_scatl(g: any, o: any, ix: any, d: int, j: int) -> int = match ix
+    Nil        => 0
+    Cons(i, t) => let w = tz_addto(tz_at(o, d, i), tz_at(g, d, j)) in tz_scatl(g, o, t, d, j + 1)
+## x with v in the place or the part that the index names
+fn tensor_with(x: Tensor, key: any, v: any) -> Tensor =
+    let sp = tz_keys(key, x.shape) in
+    if tz_haslist(sp) then tz_shape("a list of places cannot be written to (fix-it: use tensor_where)")
+    else
+        let t = tz_with(v, x) in
+        let part = tz_see(x, sp) in
+        let z = (if nda_isf(t.dtype) and nda_isf(x.dtype) == false then ctfail("lume: type error [T0604]: a number with a point goes into a tensor of " + x.dtype + "\n") else if tz_goes(t.shape, part.shape) then 0 else tz_shape("a value of shape " + tz_text(t.shape) + " does not go into a part of shape " + tz_text(part.shape))) in
+        tz_withp(x, tz_cast(t, x.dtype), key, sp)
+fn tz_goes(a: any, b: any) -> bool = tz_fitr(nda_rev(a), nda_rev(b)) and nda_eq_int_list(nda_broadcast_shape(a, b), b)
+fn tz_withp(x: Tensor, t: Tensor, key: any, sp: any) -> Tensor =
+    let o = nda_un(16, x, x.dtype) in
+    let p = tz_see(o, sp) in
+    let w = tz_copy(tz_rec(t.dtype, p.shape, nda_bcast_strides(t, p.shape), t.offset, t.buf), p) in
+    tz_op(o, [x, t], |i, g, xs, y| if i == 0 then tensor_with(g, key, 0) else tz_to(tz_take(g, |u| tz_see(u, sp)), (xs[1]).shape))
+
+## --- sums, means and the largest along dimensions: axis is a number, a list of them, or left out for all ---
+fn tz_axl(axis: any, n: int) -> any = if tz_islist(axis) then tz_axes(axis, n) else if axis == None then nda_rev(nda_range_rev(0, n, Nil)) else Cons(nda_norm_axis(axis, n), Nil)
+fn tz_keep(sh: any, ax: any, d: int) -> any = match sh
+    Nil        => Nil
+    Cons(h, t) => Cons(if nda_has_int(ax, d) then 1 else h, tz_keep(t, ax, d + 1))
+fn tz_drop(sh: any, ax: any, d: int) -> any = match sh
+    Nil        => Nil
+    Cons(h, t) => if nda_has_int(ax, d) then tz_drop(t, ax, d + 1) else Cons(h, tz_drop(t, ax, d + 1))
+fn tz_red(x: Tensor, axis: any, keep: bool, op: int) -> any =
+    let ax = tz_axl(axis, count(x.shape)) in
+    let ks = tz_keep(x.shape, ax, 0) in
+    let c = (if op != 0 and nda_prod(x.shape) == 0 then tz_shape("the largest or the smallest of no numbers") else 0) in
+    let y = (if op == 0 then tz_foldto(x, ks) else tz_op(nda_fold(x, ks, op), [x], |i, g, xs, v| tz_most(g, xs[0], v))) in
+    tz_out(if keep then y else tz_reshape(y, tz_drop(x.shape, ax, 0)))
+## the gradient of the largest goes to the places that have it, in equal parts
+fn tz_most(g: Tensor, x: Tensor, y: Tensor) -> any = let m = tz_cast(tz_cmp(10, tz_off(x), tz_off(y)), g.dtype) in g * (m / tz_foldto(m, y.shape))
+fn tz_nof(sh: any, ax: any, d: int) -> int = match sh
+    Nil        => 1
+    Cons(h, t) => (if nda_has_int(ax, d) then h else 1) * tz_nof(t, ax, d + 1)
+fn tz_mean(x0: Tensor, axis: any, keep: bool) -> any = let x = (if nda_isf(x0.dtype) then x0 else tz_cast(x0, "f64")) in tz_bin(3, tz_asT(tz_red(x, axis, keep, 0), x), tz_nof(x.shape, tz_axl(axis, count(x.shape)), 0))
+fn tz_arg(x: Tensor, axis: any, op: int) -> any = if axis == None then tz_arga(tz_reshape(tz_off(x), [nda_prod(x.shape)]), 0, op) else tz_arga(tz_off(x), nda_norm_axis(axis, count(x.shape)), op)
+fn tz_arga(x: Tensor, d: int, op: int) -> any =
+    let n = nda_nth(x.shape, d) in
+    let m = tz_cast(tz_cmp(10, x, tz_red(x, d, true, op)), "int") in
+    let r = tz_reshape(tz_arange("int", n, 0, 0 - 1), nda_set_at_int(tz_keep(x.shape, tz_axl(None, count(x.shape)), 0), d, n)) in
+    tz_bin(1, n, tz_asT(tz_red(tz_asT(m * r, m), d, false, 5), m))
+fn tensor_softmax_log(x: Tensor, axis: int) -> Tensor =
+    let z = x - tz_off(tz_asT(tz_red(x, axis, true, 5), x)) in
+    z - tz_un(22, tz_asT(tz_red(tz_un(21, z), axis, true, 0), x))
+## for whole numbers below n: 1 in the place of each, 0 in the others
+fn tensor_one_hot(x: Tensor, n: int, dt: str = "f32") -> Tensor = tz_cast(tz_cmp(10, tz_reshape(x, nda_app(x.shape, [1])), tz_arange("int", 0, n, 1)), dt)
+
+## --- products of matrices ---
+fn tensor_matmul_(a0: any, b0: any) -> any =
+    let a1 = tensor_of("", a0) in
+    let b1 = tensor_of("", b0) in
+    let d0 = nda_promote_dt(a1.dtype, b1.dtype) in
+    let d = (if nda_isf(d0) then d0 else "int") in
+    let na = count(a1.shape) in
+    let nb = count(b1.shape) in
+    let z = tz_mmfit(a1.shape, b1.shape, na, nb) in
+    let a = tz_cast(if na == 1 then tz_reshape(a1, Cons(1, a1.shape)) else a1, d) in
+    let b = tz_cast(if nb == 1 then tz_reshape(b1, nda_app(b1.shape, [1])) else b1, d) in
+    let y = tz_op(if nda_isf(d) then nda_matmul(a, b) else tz_mmi(a, b), [a, b], |i, g, xs, v| tz_to(if i == 0 then tensor_matmul_(g, tz_swap(xs[1])) else tensor_matmul_(tz_swap(xs[0]), g), (xs[i]).shape)) in
+    let n = count(y.shape) in
+    tz_out(if na > 1 and nb > 1 then y else tz_reshape(y, tz_drop(y.shape, if na == 1 and nb == 1 then [n - 2, n - 1] else if na == 1 then [n - 2] else [n - 1], 0)))
+fn tz_mmfit(a: any, b: any, na: int, nb: int) -> int = if tz_mmgo(a, b, na, nb) then 0 else tz_shape("cannot multiply a tensor of shape " + tz_text(a) + " by one of shape " + tz_text(b))
+fn tz_mmgo(a: any, b: any, na: int, nb: int) -> bool =
+    if na == 0 or nb == 0 then false
+    else if nda_nth(a, na - 1) != nda_nth(b, if nb == 1 then 0 else nb - 2) then false
+    else na < 3 or nb < 3 or tz_fitr(nda_tl(nda_tl(nda_rev(a))), nda_tl(nda_tl(nda_rev(b))))
+fn tz_swap(x: Tensor) -> Tensor = tz_perm(x, nda_swap_last2_axes(count(x.shape)))
+## whole numbers: the column k of a by the row k of b, added one after another; a result that does not fit stops
+fn tz_mmi(a: Tensor, b: Tensor) -> any =
+    let n = count(a.shape) in
+    let m = count(b.shape) in
+    let sh = nda_app(nda_broadcast_shape(nda_take(a.shape, n - 2), nda_take(b.shape, m - 2)), [nda_nth(a.shape, n - 2), nda_nth(b.shape, m - 1)]) in
+    tz_mmil(a, b, nda_new(sh, "int"), 0, nda_nth(a.shape, n - 1))
+fn tz_mmil(a: Tensor, b: Tensor, o: any, k: int, n: int) -> any =
+    if k >= n then o
+    else let w = tz_addto(o, nda_bin(2, tz_run(a, count(a.shape) - 1, k, 1), tz_run(b, count(b.shape) - 2, k, 1), "int")) in tz_mmil(a, b, o, k + 1, n)
+
+## --- "ij,jk->ik": each letter is a dimension; a letter that the result does not have is summed ---
+fn tensor_einsum(spec: str, xs: any) -> any =
+    let p = (spec.replace(" ", "")).split("->") in
+    let left = p[0] in
+    let ins = left.split(",") in
+    let out = (if count(p) > 1 then p[1] else tz_eonce(tz_sorted("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", left, 0), left)) in
+    if count(ins) != count(xs) then tz_shape("einsum '" + spec + "' names " + str(count(ins)) + " tensors and got " + str(count(xs)))
+    else tz_eins(spec, tz_eterms(spec, ins, xs), out)
+fn tz_eterms(spec: str, ins: any, xs: any) -> any = match ins
+    Nil        => Nil
+    Cons(h, t) => Cons(tz_ediag(spec, h, tensor_of("", xs[0])), tz_eterms(spec, t, nda_tl(xs)))
+fn tz_has(s: str, c: str) -> bool = tz_eplace(s, c) >= 0
+fn tz_rest(s: str) -> str = slice(s, 1, count(s))
+## the letters of s in order, each once; those that s has once
+fn tz_sorted(all: str, s: str, i: int) -> str = if i >= count(all) then "" else (if tz_has(s, at(all, i)) then at(all, i) else "") + tz_sorted(all, s, i + 1)
+fn tz_ecount(s: str, c: str, i: int) -> int = if i >= count(s) then 0 else (if at(s, i) == c then 1 else 0) + tz_ecount(s, c, i + 1)
+fn tz_eonce(ls: str, s: str) -> str = if ls == "" then "" else (if tz_ecount(s, at(ls, 0), 0) == 1 then at(ls, 0) else "") + tz_eonce(tz_rest(ls), s)
+## a letter twice in one tensor is its diagonal
+fn tz_ediag(spec: str, ls: str, x: Tensor) -> any =
+    if count(ls) != count(x.shape) then tz_shape("einsum '" + spec + "' names " + str(count(ls)) + " dimensions of a tensor of shape " + tz_text(x.shape))
+    else let u = tz_euniq(ls, 0, "") in if u == ls then {ls: ls, x: x} else {ls: u, x: tz_take(x, |t| tz_rec(t.dtype, tz_edim(spec, u, ls, t.shape), tz_estr(u, ls, t.strides), t.offset, t.buf))}
+fn tz_euniq(ls: str, i: int, acc: str) -> str = if i >= count(ls) then acc else tz_euniq(ls, i + 1, if tz_has(acc, at(ls, i)) then acc else acc + at(ls, i))
+fn tz_edim(spec: str, u: str, ls: str, sh: any) -> any = if u == "" then Nil else Cons(tz_edim1(spec, at(u, 0), ls, sh, 0 - 1), tz_edim(spec, tz_rest(u), ls, sh))
+fn tz_edim1(spec: str, c: str, ls: str, sh: any, n: int) -> int = match sh
+    Nil        => n
+    Cons(h, t) => if at(ls, 0) != c then tz_edim1(spec, c, tz_rest(ls), t, n) else if n >= 0 and n != h then tz_ediff(spec, c, n, h) else tz_edim1(spec, c, tz_rest(ls), t, h)
+fn tz_ediff(spec: str, c: str, n: int, m: int) -> int = tz_shape("'" + c + "' of einsum '" + spec + "' is " + str(n) + " and " + str(m))
+fn tz_estr(u: str, ls: str, st: any) -> any = if u == "" then Nil else Cons(tz_estr1(at(u, 0), ls, st), tz_estr(tz_rest(u), ls, st))
+fn tz_estr1(c: str, ls: str, st: any) -> int = match st
+    Nil        => 0
+    Cons(h, t) => (if at(ls, 0) == c then h else 0) + tz_estr1(c, tz_rest(ls), t)
+fn tz_eins(spec: str, ts: any, out: str) -> any = match ts
+    Nil        => tz_shape("einsum of no tensor")
+    Cons(a, t) => match t
+        Nil        => tz_eout(spec, tz_esum(a, out), out)
+        Cons(b, r) => tz_eins(spec, Cons(tz_epair(spec, a, b, out + tz_eletters(r)), r), out)
+fn tz_eletters(ts: any) -> str = match ts
+    Nil        => ""
+    Cons(h, t) => h.ls + tz_eletters(t)
+fn tz_eplace(ls: str, c: str) -> int = tz_eplacei(ls, c, 0)
+fn tz_eplacei(ls: str, c: str, i: int) -> int = if i >= count(ls) then 0 - 1 else if at(ls, i) == c then i else tz_eplacei(ls, c, i + 1)
+## sums over the letters that nothing else wants
+fn tz_esum(a: any, want: str) -> any =
+    let gone = tz_ewithout(a.ls, want) in
+    if gone == "" then a else {ls: tz_ewithout(a.ls, gone), x: tz_asT(tz_red(a.x, tz_eplaces(gone, a.ls), false, 0), a.x)}
+fn tz_ewithout(ls: str, gone: str) -> str = if ls == "" then "" else (if tz_has(gone, at(ls, 0)) then "" else at(ls, 0)) + tz_ewithout(tz_rest(ls), gone)
+fn tz_eboth(ls: str, inn: str) -> str = if ls == "" then "" else (if tz_has(inn, at(ls, 0)) then at(ls, 0) else "") + tz_eboth(tz_rest(ls), inn)
+fn tz_eplaces(want: str, ls: str) -> any = if want == "" then Nil else Cons(tz_eplace(ls, at(want, 0)), tz_eplaces(tz_rest(want), ls))
+fn tz_esize(a: any, c: str) -> int = nda_nth(a.x.shape, tz_eplace(a.ls, c))
+fn tz_esizes(ls: str, a: any) -> any = if ls == "" then Nil else Cons(tz_esize(a, at(ls, 0)), tz_esizes(tz_rest(ls), a))
+## two tensors as one product of matrices: the letters both have and the result wants (bt), those of one only (l, m), those that are summed (c)
+fn tz_epair(spec: str, a0: any, b0: any, want: str) -> any =
+    let a = tz_esum(a0, want + b0.ls) in
+    let b = tz_esum(b0, want + a0.ls) in
+    let both = tz_eboth(a.ls, b.ls) in
+    let z = tz_esame(spec, both, a, b) in
+    let bt = tz_eboth(both, want) in
+    let c = tz_ewithout(both, want) in
+    let l = tz_ewithout(a.ls, both) in
+    let m = tz_ewithout(b.ls, both) in
+    let sb = tz_esizes(bt, a) in
+    let sc = nda_prod(tz_esizes(c, a)) in
+    let sl = tz_esizes(l, a) in
+    let sm = tz_esizes(m, b) in
+    let pa = tz_reshape(tz_perm(a.x, tz_eplaces(bt + l + c, a.ls)), nda_app(sb, [nda_prod(sl), sc])) in
+    let pb = tz_reshape(tz_perm(b.x, tz_eplaces(bt + c + m, b.ls)), nda_app(sb, [sc, nda_prod(sm)])) in
+    {ls: bt + l + m, x: tz_reshape(tensor_matmul_(pa, pb), nda_app(sb, nda_app(sl, sm)))}
+fn tz_esame(spec: str, ls: str, a: any, b: any) -> int =
+    if ls == "" then 0
+    else
+        let n = tz_esize(a, at(ls, 0)) in
+        let m = tz_esize(b, at(ls, 0)) in
+        if n != m then tz_ediff(spec, at(ls, 0), n, m) else tz_esame(spec, tz_rest(ls), a, b)
+fn tz_eout(spec: str, a: any, out: str) -> any = if count(out) != count(a.ls) or tz_ewithout(out, a.ls) != "" then tz_shape("the result of einsum '" + spec + "' names a dimension that no tensor has, or one twice") else tz_out(if out == a.ls then a.x else tz_perm(a.x, tz_eplaces(out, a.ls)))
+
+## --- tensors one after another along a dimension they have, and along a new one ---
+fn tensor_concat(xs: any, axis: int = 0) -> Tensor = tz_concat(tz_allt(xs), axis)
+fn tz_concat(ts: any, axis: int) -> Tensor =
+    let h = (if tz_none(ts) then tz_shape("concat of no tensor") else nda_hd(ts)) in
+    let d = nda_norm_axis(axis, count(h.shape)) in
+    let dt = tz_cdt(ts, h.dtype) in
+    let o = nda_new(nda_set_at_int(h.shape, d, tz_csize(ts, h.shape, d)), dt) in
+    let w = tz_ccopy(ts, o, d, 0) in
+    tz_op(o, ts, |i, g, vs, y| tz_take(g, |t| tz_run(t, d, tz_cstart(vs, d, i), nda_nth((vs[i]).shape, d))))
+fn tz_allt(xs: any) -> any = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(tensor_of("", h), tz_allt(t))
+fn tz_cdt(ts: any, d: str) -> str = match ts
+    Nil        => d
+    Cons(h, t) => tz_cdt(t, nda_promote_dt(d, h.dtype))
+fn tz_csize(ts: any, sh: any, d: int) -> int = match ts
+    Nil        => 0
+    Cons(h, t) => if count(h.shape) == count(sh) and nda_eq_int_list(nda_set_at_int(h.shape, d, 0), nda_set_at_int(sh, d, 0)) then nda_nth(h.shape, d) + tz_csize(t, sh, d) else tz_shape("tensors of shapes " + tz_text(sh) + " and " + tz_text(h.shape) + " do not go one after another along dimension " + str(d))
+fn tz_cstart(ts: any, d: int, i: int) -> int = match ts
+    Nil        => 0
+    Cons(h, t) => if i <= 0 then 0 else nda_nth(h.shape, d) + tz_cstart(t, d, i - 1)
+fn tz_ccopy(ts: any, o: any, d: int, at0: int) -> int = match ts
+    Nil        => 0
+    Cons(h, t) =>
+        let n = nda_nth(h.shape, d) in
+        let w = tz_copy(h, tz_run(o, d, at0, n)) in
+        tz_ccopy(t, o, d, at0 + n)
+fn tensor_stack(xs: any, axis: int = 0) -> Tensor = tz_concat(tz_newax(tz_allt(xs), axis), axis)
+fn tz_newax(ts: any, axis: int) -> any = match ts
+    Nil        => Nil
+    Cons(h, t) => Cons(tz_reshape(h, tz_ins(h.shape, nda_norm_axis(axis, count(h.shape) + 1), 1)), tz_newax(t, axis))
+fn tz_ins(sh: any, d: int, v: int) -> any = if d <= 0 then Cons(v, sh) else Cons(nda_hd(sh), tz_ins(nda_tl(sh), d - 1, v))
+
+## --- as text and as lists ---
+fn tz_tolist(b, dt: str, sh: any, st: any, off: int) -> any = match sh
+    Nil        => nda_buf_read_val(b, dt, off)
+    Cons(n, r) => tz_tolistn(b, dt, {r: r, t: nda_tl(st), s: nda_hd(st), off: off}, n - 1, Nil)
+fn tz_tolistn(b, dt: str, c: any, i: int, acc: any) -> any = if i < 0 then acc else tz_tolistn(b, dt, c, i - 1, Cons(tz_tolist(b, dt, c.r, c.t, c.off + i * c.s), acc))
+## the shortest text that is this f32 again
+fn tz_f32(v) -> str = if f64_is_nan(v) == 1 or f64_is_nan(v - v) == 1 then str(v) else tz_f32n(v, nda_f64_bits_to_f32(f64_bits(v)), 1)
+fn tz_f32n(v, w: int, p: int) -> str = let r = tz_sig(v, p) in if p > 8 or nda_f64_bits_to_f32(f64_bits(r)) == w then str(r) else tz_f32n(v, w, p + 1)
+## v with p digits
+fn tz_sig(v, p: int) =
+    if v == 0.0 then v
+    else
+        let k = p - 1 - f64_int(f64_floor(f64_log10(f64_abs(v)))) in
+        if k >= 0 then f64_round(v * f64_pow(10.0, f64(k))) / f64_pow(10.0, f64(k)) else f64_round(v / f64_pow(10.0, f64(0 - k))) * f64_pow(10.0, f64(0 - k))
+fn tz_num(dt: str, v: any) -> str = if dt == "f32" then tz_f32(v) else if dt == "bool" then (if v == 0 then "false" else "true") else str(v)
+fn tz_show(b, dt: str, sh: any, st: any, off: int, few: bool) -> str = match sh
+    Nil        => tz_num(dt, nda_buf_read_val(b, dt, off))
+    Cons(n, r) => "[" + tz_shown(b, dt, {r: r, t: nda_tl(st), s: nda_hd(st), off: off, n: n, few: few}, 0) + "]"
+fn tz_shown(b, dt: str, c: any, i: int) -> str =
+    if i >= c.n then ""
+    else if c.few and i == 3 and c.n > 6 then ", .." + tz_shown(b, dt, c, c.n - 3)
+    else (if i == 0 then "" else ", ") + tz_show(b, dt, c.r, c.t, c.off + i * c.s, c.few) + tz_shown(b, dt, c, i + 1)
+
+impl Tensor
+    fn rank(self) -> int = count(self.shape)
+    fn numel(self) -> int = nda_prod(self.shape)
+    fn item(self) -> any = if nda_prod(self.shape) == 1 then nda_buf_read_val(self.buf, self.dtype, self.offset) else tz_shape("item() of a tensor of shape " + tz_text(self.shape))
+    fn to_list(self) -> any = tz_tolist(self.buf, self.dtype, self.shape, self.strides, self.offset)
+    fn cast(self, dt: str) -> Tensor = tz_cast(self, dt)
+    fn detach(self) -> Tensor = tz_off(self)
+    fn reshape(self, shape: any) -> Tensor = tz_reshape(self, tz_neg1(shape, self.shape))
+    fn flatten(self) -> Tensor = tz_reshape(self, [nda_prod(self.shape)])
+    fn transpose(self, axes: any = None) -> Tensor = tz_perm(self, if tz_islist(axes) then axes else nda_range_rev(0, count(self.shape), Nil))
+    fn t(self) -> Tensor = tz_perm(self, nda_range_rev(0, count(self.shape), Nil))
+    fn unsqueeze(self, axis: int) -> Tensor = tz_reshape(self, tz_ins(self.shape, nda_norm_axis(axis, count(self.shape) + 1), 1))
+    fn squeeze(self, axis: int) -> Tensor = tz_squeeze(self, nda_norm_axis(axis, count(self.shape)))
+    fn broadcast_to(self, shape: any) -> Tensor = if tz_goes(self.shape, shape) then tz_spread(self, shape) else tz_shape("shape " + tz_text(self.shape) + " does not spread to " + tz_text(shape))
+    fn gather(self, places: any, axis: int = 0) -> Tensor = tz_gatherd(self, places, nda_norm_axis(axis, count(self.shape)))
+    fn sum(self, axis: any = None, keep: bool = false) -> any = tz_red(self, axis, keep, 0)
+    fn mean(self, axis: any = None, keep: bool = false) -> any = tz_mean(self, axis, keep)
+    fn max(self, axis: any = None, keep: bool = false) -> any = tz_red(self, axis, keep, 5)
+    fn min(self, axis: any = None, keep: bool = false) -> any = tz_red(self, axis, keep, 4)
+    fn argmax(self, axis: any = None) -> any = tz_arg(self, axis, 5)
+    fn argmin(self, axis: any = None) -> any = tz_arg(self, axis, 4)
+    fn variance(self, axis: any = None, keep: bool = false) -> any = let d = tz_asT(tz_bin(1, self, tz_mean(self, axis, true)), self) in tz_mean(tz_asT(tz_bin(2, d, d), d), axis, keep)
+    fn relu(self) -> Tensor = tz_un(20, self)
+    fn exp(self) -> Tensor = tz_un(21, self)
+    fn log(self) -> Tensor = tz_un(22, self)
+    fn sqrt(self) -> Tensor = tz_un(19, self)
+    fn sin(self) -> Tensor = tz_un(23, self)
+    fn cos(self) -> Tensor = tz_un(24, self)
+    fn tanh(self) -> Tensor = tz_un(25, self)
+    fn sigmoid(self) -> Tensor = tz_un(26, self)
+    fn floor(self) -> Tensor = tz_un(27, self)
+    fn ceil(self) -> Tensor = tz_un(30, self)
+    fn round(self) -> Tensor = tz_un(31, self)
+    fn sign(self) -> Tensor = tz_un(28, self)
+    fn abs(self) -> Tensor = tz_un(18, self)
+    fn pow(self, o: any) -> any = tz_bin(6, self, o)
+    fn maximum(self, o: any) -> any = tz_bin(5, self, o)
+    fn minimum(self, o: any) -> any = tz_bin(4, self, o)
+    fn clip(self, lo: any, hi: any) -> any = tz_bin(4, tz_bin(5, self, lo), hi)
+    fn dot(self, o: any) -> any = tensor_matmul_(self, o)
+    fn softmax(self, axis: int = -1) -> Tensor = tz_un(21, tensor_softmax_log(self, axis))
+    fn log_softmax(self, axis: int = -1) -> Tensor = tensor_softmax_log(self, axis)
+    ## the mean over the rows of -log of the chance that each gives to its class: y has the number of the class of each row, or a chance for each class
+    fn cross_entropy(self, y: any) -> any = tz_cross(self, tensor_of("", y))
+fn tz_squeeze(x: Tensor, d: int) -> Tensor = if nda_nth(x.shape, d) == 1 then tz_reshape(x, nda_drop_at(x.shape, d)) else tz_shape("squeeze of dimension " + str(d) + " of shape " + tz_text(x.shape))
+fn tz_gatherd(x: Tensor, places: any, d: int) -> Tensor = tensor_gather(x, tz_places(if tz_is(places) then places.to_list() else places, nda_nth(x.shape, d), d), d)
+fn tz_cross(x: Tensor, y: Tensor) -> any =
+    let n = count(x.shape) in
+    let c = nda_nth(x.shape, n - 1) in
+    let rows = nda_take(x.shape, n - 1) in
+    let same = nda_eq_int_list(x.shape, y.shape) and nda_isf(y.dtype) in
+    let z = (if same or nda_eq_int_list(rows, y.shape) and nda_isf(y.dtype) == false then 0 else tz_shape("cross_entropy of shape " + tz_text(x.shape) + " and classes of shape " + tz_text(y.shape) + " of " + y.dtype)) in
+    let w = (if same or nda_prod(y.shape) == 0 then 0 else if tz_red(y, None, false, 4) < 0 or tz_red(y, None, false, 5) >= c then tz_shape("cross_entropy: a class outside 0.." + str(c)) else 0) in
+    let lp = tensor_softmax_log(x, n - 1) in
+    let p = tz_asT(tz_bin(2, lp, if same then y else tensor_one_hot(y, c, x.dtype)), x) in
+    tz_bin(3, tz_un(17, tz_asT(tz_red(p, None, false, 0), p)), nda_prod(rows))
+## one of the dimensions may be -1: what the others leave
+fn tz_neg1(sh: any, from: any) -> any =
+    let k = tz_known(sh, 1) in
+    let n = nda_prod(from) in
+    if nda_has_int(sh, 0 - 1) and k > 0 and n % (if k > 0 then k else 1) == 0 then nda_replace_neg1(sh, n / k)
+    else if nda_has_int(sh, 0 - 1) == false and k == n then sh
+    else tz_shape(tz_text(from) + " cannot have the shape " + tz_text(sh))
+fn tz_known(sh: any, k: int) -> int = match sh
+    Nil        => k
+    Cons(h, t) => tz_known(t, if h == 0 - 1 then k else if h < 0 then tz_shape("a dimension of " + str(h)) else k * h)
+
+impl Add for Tensor
+    fn add(self, o: any) -> any = tz_bin(0, self, o)
+impl Sub for Tensor
+    fn sub(self, o: any) -> any = tz_bin(1, self, o)
+impl Mul for Tensor
+    fn mul(self, o: any) -> any = tz_bin(2, self, o)
+impl Div for Tensor
+    fn div(self, o: any) -> any = tz_bin(3, self, o)
+impl Rem for Tensor
+    fn rem(self, o: any) -> any = tz_bin(7, self, o)
+impl RAdd for Tensor
+    fn radd(self, o: any) -> any = tz_bin(0, o, self)
+impl RSub for Tensor
+    fn rsub(self, o: any) -> any = tz_bin(1, o, self)
+impl RMul for Tensor
+    fn rmul(self, o: any) -> any = tz_bin(2, o, self)
+impl RDiv for Tensor
+    fn rdiv(self, o: any) -> any = tz_bin(3, o, self)
+impl Neg for Tensor
+    fn neg(self) -> Tensor = tz_un(17, self)
+impl MatMul for Tensor
+    fn matmul(self, o: any) -> any = tensor_matmul_(self, o)
+impl Index for Tensor
+    fn index(self, key: any) -> any = tz_index(self, key)
+## `t[i, j] = v`: the tensor with v there
+impl IndexSet for Tensor
+    fn with_at(self, key: any, v: any) -> Tensor = tensor_with(self, key, v)
+## `a == b`: the same shape and the same numbers. `a .== b` compares each pair
+impl Eq for Tensor
+    fn eq(self, o: any) -> bool = tz_is(o) and tz_same(self, o)
+fn tz_same(a: Tensor, b: any) -> bool = nda_eq_int_list(a.shape, b.shape) and (nda_prod(a.shape) == 0 or nda_total(tz_cmp(10, tz_off(a), tz_off(b)), 4) == 1)
+impl Show for Tensor
+    fn show(self) -> str = tz_show(self.buf, self.dtype, self.shape, self.strides, self.offset, nda_prod(self.shape) > 1000)
+
+## --- gradients: the value is worked out once, then each step of it is gone through from the last to the first -------------------------
+fn tz_leaf(x: Tensor) -> Tensor = tz_tn(x, tz_node(if tz_on(x) then [x] else Nil, |i, g, xs, y| g, 1))
+## the tensors of numbers with a point, and those numbers alone, that x is made of are followed; x may be a record or a list of them
+fn tz_follow(x: any) -> any =
+    let k = __lume_kind(x) in
+    if tz_is(x) then (if nda_isf(x.dtype) then tz_leaf(x) else x)
+    else if k == 5 or k == 4 then tz_leaf(tensor_of("f64", x))
+    else if k == 2 or k == 3 then tz_followp(x, __lume_part(x, 0 - 1) - 1)
+    else x
+fn tz_followp(x: any, i: int) -> any = if i < 0 then x else tz_followp(__lume_setpart(x, i, tz_follow(__lume_part(x, i))), i - 1)
+## the gradients in the form of what was followed: w the followed one, x the one given
+fn tz_gave(w: any, x: any) -> any =
+    let k = __lume_kind(x) in
+    if tz_is(w) then (if tz_on(w) then tz_gavet(w, x) else tz_t(nda_full(w.shape, 0, if nda_isf(w.dtype) then w.dtype else "f64")))
+    else if k == 2 or k == 3 then tz_gavep(w, x, x, __lume_part(x, 0 - 1) - 1)
+    else if k == 0 then 0
+    else x
+fn tz_gavep(w: any, x: any, o: any, i: int) -> any = if i < 0 then o else tz_gavep(w, x, __lume_setpart(o, i, tz_gave(__lume_part(w, i), __lume_part(x, i))), i - 1)
+fn tz_gavet(w: any, x: any) -> any =
+    let n = w.node in
+    let g = __lume_cell_get(n.g) in
+    let a = __lume_cell_set(n.g, 0) in
+    let b = __lume_cell_set(n.mine, 0) in
+    let r = (if tz_is(g) then g else tz_t(nda_full(w.shape, 0, w.dtype))) in
+    if tz_is(x) then r else tz_out(r)
+## how many steps want each step; true when a value outside of this gradient is followed too (a gradient of a gradient)
+fn tz_wanted(todo: any, outer: bool) -> bool = match todo
+    Nil        => outer
+    Cons(n, t) => if __lume_cell_get(n.mine) == 1 then tz_wanted(t, outer or tz_none(n.xs) == false) else if tz_none(n.xs) then tz_wanted(t, true) else tz_wanted(tz_wants(n.xs, t), outer)
+fn tz_wants(xs: any, t: any) -> any = match xs
+    Nil        => t
+    Cons(x, r) => if tz_on(x) == false then tz_wants(r, t) else
+        let p = x.node in
+        let l = __lume_cell_get(p.left) in
+        let w = __lume_cell_set(p.left, l + 1) in
+        tz_wants(r, if l == 0 then Cons(p, t) else t)
+fn tz_offs(xs: any) -> any = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(tz_off(h), tz_offs(t))
+fn tz_back(todo: any, outer: bool) -> int = match todo
+    Nil        => 0
+    Cons(y, t) =>
+        let n = y.node in
+        if __lume_cell_get(n.mine) == 1 then tz_back(t, outer)
+        else
+            let g = __lume_cell_get(n.g) in
+            let a = __lume_cell_set(n.g, 0) in
+            tz_back(tz_backx(n, g, {xs: if outer then n.xs else tz_offs(n.xs), y: if outer then y else tz_off(y)}, n.xs, 0, t), outer)
+fn tz_backx(n: any, g: any, c: any, xs: any, i: int, t: any) -> any = match xs
+    Nil        => t
+    Cons(x, r) => if tz_on(x) == false then tz_backx(n, g, c, r, i + 1, t) else
+        let f = n.back in
+        let d = f(i, g, c.xs, c.y) in
+        let p = x.node in
+        let s = __lume_cell_get(p.g) in
+        let w = __lume_cell_set(p.g, tz_cast(tz_asT(if tz_is(s) then tz_bin(0, s, d) else d, x), x.dtype)) in
+        let l = __lume_cell_get(p.left) - 1 in
+        let v = __lume_cell_set(p.left, l) in
+        tz_backx(n, g, c, r, i + 1, if l == 0 then Cons(x, t) else t)
+## the gradient of y, with the weight `seed` of each of its numbers, back to what it was made from
+## true when the steps go on outside of this gradient
+fn tz_run_back(y: any, seed: Tensor) -> bool =
+    if tz_is(y) == false then false
+    else if tz_on(y) == false then false
+    else
+        let n = y.node in
+        let s = __lume_cell_set(n.g, tz_cast(seed, y.dtype)) in
+        let outer = tz_wanted([n], false) in
+        let b = tz_back([y], outer) in
+        outer
+fn tz_plain(y: any) -> any = if tz_is(y) then tz_out(tz_off(y)) else y
+## {value, grad}: f of x, a function that gives one number, and how that number changes with each number that x is made of
+fn tensor_value_and_grad(f: any, x: any) -> any =
+    let w = tz_follow(x) in
+    let y = f(w) in
+    let c = (if tz_is(y) == false then 0 else if nda_prod(y.shape) == 1 then 0 else tz_shape("grad of a function that gives a tensor of shape " + tz_text(y.shape) + ", not one number")) in
+    let b = tz_run_back(y, if tz_is(y) then tz_t(nda_full(y.shape, 1, y.dtype)) else tensor_of("f64", 1.0)) in
+    let g = tz_gave(w, x) in
+    {value: if b then y else tz_plain(y), grad: g}
+fn tensor_grad(f: any, x: any) -> any = (tensor_value_and_grad(f, x)).grad
 
 ## --- unit tests (`lume test compiler/stage1/tensor.src`) ---
 fn test_tensor_matmul_and_shapes() = let a = tensor_mat(2, 3, Cons(1, Cons(2, Cons(3, Cons(4, Cons(5, Cons(6, Nil))))))) in let b = tensor_mat(3, 2, Cons(1, Cons(2, Cons(3, Cons(4, Cons(5, Cons(6, Nil))))))) in let c = matmul(a, b) in c.rows == 2 and c.cols == 2 and tensor_get(c, 0, 0) == 22 and tensor_get(c, 1, 1) == 64
