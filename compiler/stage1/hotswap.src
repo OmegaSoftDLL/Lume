@@ -1,0 +1,686 @@
+## hotswap.src -- Native hot-swapping for Lume modules compiled as shared libraries (item 248).
+## Prefix: hsw_.
+##
+## Uses `lchameleon` (chameleon_build / chameleon_build_pinned) to compile a Lume source file
+## into a versioned native shared library (.dll on Windows, .so on Linux/macOS), validates that
+## every watched `pub extern "c" fn` signature is unchanged via `apidiff.src`, loads the new
+## binary pinned by SHA-256 through a chameleon door (`chameleon_door()` on Windows, or
+## `cabi_door()` registered via `hsw_set_door` / passed via `hsw_open_with` on Linux/macOS),
+## and atomically switches future calls to the new generation while in-flight calls finish on
+## the generation they started on.
+##
+## Handles are plain `int` IDs stored in a module-level table (`hsw_slots`), keeping caller
+## state flat and avoiding nested record-of-closure duplication across call sites.
+## Does NOT `use std/cabi` directly because `cabi.src` carries `## @platform linux macos`.
+## On Linux/macOS, call `hsw_set_door(cabi_door())` once or use `hsw_open_with(cabi_door(), ...)`.
+
+use lchameleon
+use std/apidiff
+
+## --- Module-level handle & door table ---------------------------------------
+
+const hsw_door_cell = __lume_cell_new(None)
+const hsw_tab = __lume_cell_new({next_id: 1, slots: Nil})
+
+fn hsw_set_door(door) =
+    let _s = __lume_cell_set(hsw_door_cell, door) in
+    door
+
+fn hsw_resolve_door() =
+    let cur = __lume_cell_get(hsw_door_cell) in
+    if cur != None then cur
+    else if os_platform() == "windows" then chameleon_door()
+    else {ok: 0, os: os_platform(), err: "on Linux/macOS call hsw_set_door(cabi_door()) or hsw_open_with(cabi_door(), file, names)"}
+
+fn hsw_kv_find(kvs, key) = match kvs
+    Nil        => None
+    Cons(p, r) => if p.k == key then Some(p.v) else hsw_kv_find(r, key)
+
+fn hsw_kv_set_go(kvs, key, val, acc, replaced) = match kvs
+    Nil        => hsw_rev(if replaced then acc else Cons({k: key, v: val}, acc))
+    Cons(p, r) =>
+        if p.k == key then hsw_kv_set_go(r, key, val, Cons({k: key, v: val}, acc), true)
+        else hsw_kv_set_go(r, key, val, Cons(p, acc), replaced)
+
+fn hsw_kv_set(kvs, key, val) = hsw_kv_set_go(kvs, key, val, Nil, false)
+
+fn hsw_get_slot(h) =
+    if h <= 0 then None
+    else
+        let tab = __lume_cell_get(hsw_tab) in
+        match hsw_kv_find(tab.slots, str(h))
+            Some(s) => s
+            None    => None
+
+fn hsw_put_slot(h, slot) =
+    let tab = __lume_cell_get(hsw_tab) in
+    let _s = __lume_cell_set(hsw_tab, {tab with slots: hsw_kv_set(tab.slots, str(h), slot)}) in
+    1
+
+fn hsw_alloc_id() =
+    let tab = __lume_cell_get(hsw_tab) in
+    let id = tab.next_id in
+    let _s = __lume_cell_set(hsw_tab, {tab with next_id: id + 1}) in
+    id
+
+## --- Small list/string/path helpers ------------------------------------------
+
+fn hsw_rev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => hsw_rev_go(t, Cons(h, acc))
+
+fn hsw_rev(xs) = hsw_rev_go(xs, Nil)
+
+fn hsw_len(xs) = match xs
+    Nil         => 0
+    Cons(_h, t) => 1 + hsw_len(t)
+
+fn hsw_str_has_at(s, sub, ns, np, i) =
+    if i + np > ns then false
+    else if slice(s, i, i + np) == sub then true
+    else hsw_str_has_at(s, sub, ns, np, i + 1)
+
+fn hsw_str_has(s, sub) =
+    let ns = count(s) in
+    let np = count(sub) in
+    if np == 0 then true
+    else hsw_str_has_at(s, sub, ns, np, 0)
+
+fn hsw_sep() = if os_platform() == "windows" then chr(92) else "/"
+
+fn hsw_lib_ext() =
+    if os_platform() == "windows" then ".dll"
+    else if os_platform() == "macos" or os_platform() == "darwin" then ".dylib"
+    else ".so"
+
+fn hsw_norm_path(p) =
+    if os_platform() == "windows" then cham_win_path(p) else p
+
+fn hsw_tmp_base() =
+    let t = if os_platform() == "windows" then os_getenv("TEMP") else os_getenv("TMPDIR") in
+    let t2 = if t == "" and os_platform() == "windows" then os_getenv("TMP") else t in
+    let t3 = if t2 == "" then "/tmp" else t2 in
+    hsw_norm_path(t3)
+
+fn hsw_trim_trail_sep(p) =
+    let n = count(p) in
+    if n > 3 and (at(p, n - 1) == "/" or at(p, n - 1) == chr(92)) then
+        hsw_trim_trail_sep(slice(p, 0, n - 1))
+    else p
+
+fn hsw_join_path(dir, name) =
+    hsw_trim_trail_sep(dir) + hsw_sep() + name
+
+fn hsw_read_file(path) =
+    if fs_path_exists(path) != 1 then {ok: false, text: "", err: "file not found: " + path}
+    else {ok: true, text: fs_read_file(path), err: ""}
+
+fn hsw_remove_if_exists(path) =
+    if fs_path_exists(path) == 1 then
+        if fs_remove(path) == 1 then 1 else 0
+    else 0
+
+## --- C-ABI signature mapping from apidiff items ------------------------------
+
+fn hsw_type_code(ty_raw) =
+    let ty = apd_norm_ws(ty_raw) in
+    if ty == "" or ty == "unit" or ty == "()" or ty == "void" then "v"
+    else if ty == "int" or ty == "i64" or ty == "u64" or ty == "isize" or ty == "usize" or ty == "rawptr" or ty == "bool" then "i"
+    else if ty == "i32" then "w"
+    else if ty == "u32" then "u"
+    else if ty == "f64" then "d"
+    else if ty == "f32" then "f"
+    else if count(ty) >= 4 and slice(ty, 0, 4) == "ptr[" then "i"
+    else ""
+
+fn hsw_params_sig(ps, acc) = match ps
+    Nil        => {ok: true, sig: acc, err: ""}
+    Cons(p, r) =>
+        let c = hsw_type_code(p.ty) in
+        if c == "" or c == "v" then
+            {ok: false, sig: "", err: "unsupported parameter type '" + p.ty + "' for '" + p.name + "'"}
+        else
+            hsw_params_sig(r, acc + c)
+
+fn hsw_item_sig(it) =
+    let rc = hsw_type_code(it.ret) in
+    if rc == "" then
+        {ok: false, sig: "", err: "unsupported return type '" + it.ret + "' for '" + it.name + "'"}
+    else
+        let ps = hsw_params_sig(it.params, "") in
+        if not ps.ok then ps
+        else {ok: true, sig: rc + ps.sig, err: ""}
+
+fn hsw_extract_sigs(items, names, acc_items, acc_sigs) = match names
+    Nil        => {ok: true, items: hsw_rev(acc_items), sigs: hsw_rev(acc_sigs), err: ""}
+    Cons(nm, r) =>
+        let it = apd_find_item(items, nm) in
+        if it == None then
+            {ok: false, items: Nil, sigs: Nil, err: "exported function '" + nm + "' not found (must be pub extern \"c\" fn)"}
+        else if it.kind != "extern_fn" then
+            {ok: false, items: Nil, sigs: Nil, err: "'" + nm + "' must be pub extern \"c\" fn, found " + it.kind}
+        else
+            let sg = hsw_item_sig(it) in
+            if not sg.ok then
+                {ok: false, items: Nil, sigs: Nil, err: sg.err}
+            else
+                hsw_extract_sigs(items, r, Cons(it, acc_items), Cons({name: nm, sig: sg.sig, ret: slice(sg.sig, 0, 1)}, acc_sigs))
+
+fn hsw_first_breaking(chgs) = match chgs
+    Nil        => ""
+    Cons(c, r) =>
+        if c.severity == "major" then c.detail
+        else hsw_first_breaking(r)
+
+## Verify every watched function signature matches between old and new items using apidiff.
+fn hsw_check_sig_compat(old_items, new_items, names) = match names
+    Nil        => {ok: true, err: ""}
+    Cons(nm, r) =>
+        let oi = apd_find_item(old_items, nm) in
+        let ni = apd_find_item(new_items, nm) in
+        if oi == None then
+            {ok: false, err: "missing previous signature for '" + nm + "'"}
+        else if ni == None then
+            {ok: false, err: "signature changed for '" + nm + "': removed"}
+        else if ni.kind != "extern_fn" then
+            {ok: false, err: "signature changed for '" + nm + "': kind changed from extern_fn to " + ni.kind}
+        else
+            let chgs = apd_diff_item(oi, ni, Nil) in
+            let bad = hsw_first_breaking(chgs) in
+            if bad != "" then
+                {ok: false, err: "signature changed for '" + nm + "': " + bad}
+            else
+                hsw_check_sig_compat(old_items, new_items, r)
+
+## --- Build, load & unload helpers --------------------------------------------
+
+fn hsw_sidecars(out_path) =
+    let base = if count(out_path) > 4 and slice(out_path, count(out_path) - 4, count(out_path)) == ".dll" then
+                   slice(out_path, 0, count(out_path) - 4)
+               else if count(out_path) > 3 and slice(out_path, count(out_path) - 3, count(out_path)) == ".so" then
+                   slice(out_path, 0, count(out_path) - 3)
+               else if count(out_path) > 6 and slice(out_path, count(out_path) - 6, count(out_path)) == ".dylib" then
+                   slice(out_path, 0, count(out_path) - 6)
+               else out_path in
+    [
+        out_path,
+        base + ".h",
+        base + ".modulemap",
+        base + ".swift",
+        out_path + ".s",
+        out_path + ".bundled.src",
+        out_path + ".bundled.map",
+        out_path + ".compile.err",
+        out_path + ".assemble.err"
+    ]
+
+fn hsw_clean_paths(paths, acc) = match paths
+    Nil        => acc
+    Cons(p, r) => hsw_clean_paths(r, acc + hsw_remove_if_exists(p))
+
+fn hsw_build_lib(src_path, out_path, timeout_ms) =
+    let c = chameleon_compiler("lume") in
+    if c == "" then
+        {ok: 0, out: "", sha256: "", log: "", err: "lume compiler not found (set LUME_DRIVER or add lume to PATH)"}
+    else if chameleon_runtime_trusted(c) then
+        chameleon_build("lume", src_path, out_path, timeout_ms)
+    else
+        let sha = fs_sha256_file(c) in
+        if count(sha) != 64 then
+            {ok: 0, out: "", sha256: "", log: "", err: "cannot hash lume compiler: " + c}
+        else
+            chameleon_build_pinned("lume", chameleon_pin(c, sha), src_path, out_path, timeout_ms)
+
+fn hsw_unload_raw(lib_h) =
+    if lib_h == 0 then 0
+    else if os_platform() == "windows" then
+        ws_call("kernel32.dll", "FreeLibrary", ws_l1(lib_h))
+    else
+        let d = hsw_resolve_door() in
+        if d.ok != 1 then 0
+        else
+            let libc_nm = if os_platform() == "macos" or os_platform() == "darwin" then "libSystem.B.dylib" else "libc.so.6" in
+            let lc = (d.open)(libc_nm) in
+            if lc.ok != 1 then 0
+            else
+                let fp = (d.sym)(lc, "dlclose") in
+                if fp == 0 then 0
+                else (d.call)(fp, "wi", [lib_h])
+
+fn hsw_resolve_syms(door, lib, sigs, acc) = match sigs
+    Nil        => {ok: true, syms: hsw_rev(acc), err: ""}
+    Cons(sg, r) =>
+        let fp = (door.sym)(lib, sg.name) in
+        if fp == 0 then
+            {ok: false, syms: Nil, err: "symbol '" + sg.name + "' not exported by compiled library"}
+        else
+            hsw_resolve_syms(door, lib, r, Cons({name: sg.name, fp: fp, sig: sg.sig, ret: sg.ret}, acc))
+
+fn hsw_find_sym(syms, name) = match syms
+    Nil        => None
+    Cons(s, r) => if s.name == name then s else hsw_find_sym(r, name)
+
+fn hsw_compile_gen(door, src_path, work_dir, gen_id, src_text, items, sigs, timeout_ms) =
+    let out_path = hsw_join_path(work_dir, "mod_g" + str(gen_id) + hsw_lib_ext()) in
+    let built = hsw_build_lib(src_path, out_path, timeout_ms) in
+    if built.ok != 1 then
+        let _rm = hsw_clean_paths(hsw_sidecars(out_path), 0) in
+        {ok: false, gen: None, err: "compile failed: " + built.err + (if built.log != "" then " | " + built.log else "")}
+    else
+        let lib = (door.open_pinned)(out_path, built.sha256) in
+        if lib.ok != 1 then
+            let _rm = hsw_clean_paths(hsw_sidecars(out_path), 0) in
+            {ok: false, gen: None, err: "load failed: " + lib.err}
+        else
+            let rs = hsw_resolve_syms(door, lib, sigs, Nil) in
+            if not rs.ok then
+                let _u = hsw_unload_raw(lib.h) in
+                let _rm = hsw_clean_paths(hsw_sidecars(out_path), 0) in
+                {ok: false, gen: None, err: rs.err}
+            else
+                {ok: true, gen: {
+                    id: gen_id,
+                    path: out_path,
+                    sha256: built.sha256,
+                    src: src_text,
+                    items: items,
+                    syms: rs.syms,
+                    lib_h: lib.h,
+                    in_flight: 0,
+                    unloaded: false
+                }, err: ""}
+
+## --- Generation list helpers (pure immutable updates inside hsw_tab) ---------
+
+fn hsw_find_gen(gs, gen_id) = match gs
+    Nil        => None
+    Cons(g, r) => if g.id == gen_id then g else hsw_find_gen(r, gen_id)
+
+fn hsw_bump_gen_inflight_go(gs, gen_id, delta, acc) = match gs
+    Nil        => hsw_rev(acc)
+    Cons(g, r) =>
+        let ng = if g.id == gen_id then
+                     let nv = g.in_flight + delta in
+                     {g with in_flight: if nv < 0 then 0 else nv}
+                 else g in
+        hsw_bump_gen_inflight_go(r, gen_id, delta, Cons(ng, acc))
+
+fn hsw_sum_inflight(gs, acc) = match gs
+    Nil        => acc
+    Cons(g, r) => hsw_sum_inflight(r, acc + g.in_flight)
+
+fn hsw_collect_paths(gs, acc) = match gs
+    Nil        => hsw_rev(acc)
+    Cons(g, r) => hsw_collect_paths(r, Cons(g.path, acc))
+
+fn hsw_close_gens(gs, removed) = match gs
+    Nil        => removed
+    Cons(g, r) =>
+        let _u = if not g.unloaded then hsw_unload_raw(g.lib_h) else 0 in
+        let n = hsw_clean_paths(hsw_sidecars(g.path), 0) in
+        hsw_close_gens(r, removed + n)
+
+## --- Public API (flat int handle) --------------------------------------------
+
+fn hsw_open_with(door, source_file, names) =
+    if door == None or door.ok != 1 then
+        {ok: false, handle: 0, gen: 0, error: (if door != None then door.err else "no chameleon door")}
+    else if hsw_len(names) == 0 then
+        {ok: false, handle: 0, gen: 0, error: "hsw_open requires at least one exported function name"}
+    else
+        let _sd = hsw_set_door(door) in
+        let src_path = hsw_norm_path(source_file) in
+        let rf = hsw_read_file(src_path) in
+        if not rf.ok then
+            {ok: false, handle: 0, gen: 0, error: rf.err}
+        else
+            let items = apidiff_extract(rf.text) in
+            let ex = hsw_extract_sigs(items, names, Nil, Nil) in
+            if not ex.ok then
+                {ok: false, handle: 0, gen: 0, error: ex.err}
+            else
+                let hid = hsw_alloc_id() in
+                let work_dir = hsw_join_path(hsw_tmp_base(), "lume_hsw_" + str(os_getpid()) + "_" + str(hid)) in
+                let _mk = fs_mkdir(work_dir) in
+                if fs_path_exists(work_dir) != 1 then
+                    {ok: false, handle: 0, gen: 0, error: "cannot create working directory: " + work_dir}
+                else
+                    let cg = hsw_compile_gen(door, src_path, work_dir, 1, rf.text, ex.items, ex.sigs, 60000) in
+                    if not cg.ok then
+                        let _rd = fs_rmdir(work_dir) in
+                        {ok: false, handle: 0, gen: 0, error: cg.err}
+                    else
+                        let slot = {
+                            source_file: src_path,
+                            names: names,
+                            work_dir: work_dir,
+                            cur_id: 1,
+                            history: Nil,
+                            gens: Cons(cg.gen, Nil),
+                            next_id: 2,
+                            closed: false
+                        } in
+                        let _ps = hsw_put_slot(hid, slot) in
+                        {ok: true, handle: hid, gen: 1, error: ""}
+
+fn hsw_open(source_file, names) =
+    hsw_open_with(hsw_resolve_door(), source_file, names)
+
+fn hsw_gen(h) =
+    let s = hsw_get_slot(h) in
+    if s == None then 0 else s.cur_id
+
+fn hsw_work_dir(h) =
+    let s = hsw_get_slot(h) in
+    if s == None then "" else s.work_dir
+
+fn hsw_all_paths(h) =
+    let s = hsw_get_slot(h) in
+    if s == None then Nil else hsw_collect_paths(s.gens, Nil)
+
+fn hsw_in_flight(h) =
+    let s = hsw_get_slot(h) in
+    if s == None then 0 else hsw_sum_inflight(s.gens, 0)
+
+fn hsw_pack_args(sig, idx, args, acc) = match args
+    Nil        => hsw_rev(acc)
+    Cons(a, r) =>
+        let ch = if idx < count(sig) then at(sig, idx) else "i" in
+        let v = if ch == "d" or ch == "f" then f64_bits(f64(a)) else a in
+        hsw_pack_args(sig, idx + 1, r, Cons(v, acc))
+
+## Pin the current generation for the duration of a call so swaps/rollbacks never affect it.
+fn hsw_begin_call(h, name) =
+    let s = hsw_get_slot(h) in
+    if s == None then
+        {ok: false, h: h, gen_id: 0, fp: 0, sig: "", ret: "", error: "invalid hot-swap handle"}
+    else if s.closed then
+        {ok: false, h: h, gen_id: 0, fp: 0, sig: "", ret: "", error: "hot-swap handle is closed"}
+    else
+        let g = hsw_find_gen(s.gens, s.cur_id) in
+        if g == None then
+            {ok: false, h: h, gen_id: 0, fp: 0, sig: "", ret: "", error: "missing active generation"}
+        else
+            let sym = hsw_find_sym(g.syms, name) in
+            if sym == None then
+                {ok: false, h: h, gen_id: 0, fp: 0, sig: "", ret: "", error: "unknown hot-swap function: " + name}
+            else
+                let _ps = hsw_put_slot(h, {s with gens: hsw_bump_gen_inflight_go(s.gens, g.id, 1, Nil)}) in
+                {ok: true, h: h, gen_id: g.id, fp: sym.fp, sig: sym.sig, ret: sym.ret, error: ""}
+
+fn hsw_exec_call(tok, args) =
+    if not tok.ok then
+        {ok: false, value: 0, gen: 0, error: tok.error}
+    else
+        let d = hsw_resolve_door() in
+        if d.ok != 1 then
+            {ok: false, value: 0, gen: tok.gen_id, error: d.err}
+        else
+            let packed = hsw_pack_args(tok.sig, 1, args, Nil) in
+            let raw = (d.call)(tok.fp, tok.sig, packed) in
+            let val = if tok.ret == "d" or tok.ret == "f" then f64_from_bits(raw) else raw in
+            {ok: true, value: val, gen: tok.gen_id, error: ""}
+
+fn hsw_end_call(tok) =
+    if not tok.ok then 0
+    else
+        let s = hsw_get_slot(tok.h) in
+        if s == None then 0
+        else
+            let _ps = hsw_put_slot(tok.h, {s with gens: hsw_bump_gen_inflight_go(s.gens, tok.gen_id, 0 - 1, Nil)}) in
+            1
+
+fn hsw_call_checked(h, name, args) =
+    let tok = hsw_begin_call(h, name) in
+    if not tok.ok then
+        {ok: false, value: 0, gen: 0, error: tok.error}
+    else
+        let res = hsw_exec_call(tok, args) in
+        let _e = hsw_end_call(tok) in
+        res
+
+fn hsw_call(h, name, args) =
+    let res = hsw_call_checked(h, name, args) in
+    if not res.ok then ctfail("hotswap: " + res.error + "\n")
+    else res.value
+
+## Check if source changed; validate signatures via apidiff; compile side-by-side; swap atomically.
+fn hsw_check(h) =
+    let s = hsw_get_slot(h) in
+    if s == None then
+        {ok: false, changed: false, swapped: false, gen: 0, error: "invalid hot-swap handle"}
+    else if s.closed then
+        {ok: false, changed: false, swapped: false, gen: 0, error: "hot-swap handle is closed"}
+    else
+        let cur = hsw_find_gen(s.gens, s.cur_id) in
+        let rf = hsw_read_file(s.source_file) in
+        if not rf.ok then
+            {ok: false, changed: false, swapped: false, gen: cur.id, error: rf.err}
+        else if rf.text == cur.src then
+            {ok: true, changed: false, swapped: false, gen: cur.id, error: ""}
+        else
+            let new_items = apidiff_extract(rf.text) in
+            let compat = hsw_check_sig_compat(cur.items, new_items, s.names) in
+            if not compat.ok then
+                {ok: false, changed: true, swapped: false, gen: cur.id, error: compat.err}
+            else
+                let ex = hsw_extract_sigs(new_items, s.names, Nil, Nil) in
+                if not ex.ok then
+                    {ok: false, changed: true, swapped: false, gen: cur.id, error: ex.err}
+                else
+                    let d = hsw_resolve_door() in
+                    let gid = s.next_id in
+                    let cg = hsw_compile_gen(d, s.source_file, s.work_dir, gid, rf.text, ex.items, ex.sigs, 60000) in
+                    if not cg.ok then
+                        {ok: false, changed: true, swapped: false, gen: cur.id, error: cg.err}
+                    else
+                        let _ps = hsw_put_slot(h, {
+                            s with
+                            cur_id: gid,
+                            history: Cons(cur.id, s.history),
+                            gens: Cons(cg.gen, s.gens),
+                            next_id: gid + 1
+                        }) in
+                        {ok: true, changed: true, swapped: true, gen: gid, error: ""}
+
+## Roll back to the previous loaded generation.
+fn hsw_back(h) =
+    let s = hsw_get_slot(h) in
+    if s == None then
+        {ok: false, gen: 0, error: "invalid hot-swap handle"}
+    else if s.closed then
+        {ok: false, gen: 0, error: "hot-swap handle is closed"}
+    else match s.history
+        Nil => {ok: false, gen: s.cur_id, error: "no previous generation to roll back to"}
+        Cons(prev_id, rest) =>
+            let _ps = hsw_put_slot(h, {s with cur_id: prev_id, history: rest}) in
+            {ok: true, gen: prev_id, error: ""}
+
+## Unload every generation and delete all compiled artifacts and temp working directory.
+fn hsw_close(h) =
+    let s = hsw_get_slot(h) in
+    if s == None then
+        {ok: false, removed: 0, error: "invalid hot-swap handle"}
+    else if s.closed then
+        {ok: true, removed: 0, error: ""}
+    else if hsw_sum_inflight(s.gens, 0) > 0 then
+        {ok: false, removed: 0, error: "cannot close while " + str(hsw_sum_inflight(s.gens, 0)) + " call(s) are in flight"}
+    else
+        let _ps = hsw_put_slot(h, {s with closed: true}) in
+        let removed = hsw_close_gens(s.gens, 0) in
+        let _rd = fs_rmdir(s.work_dir) in
+        {ok: true, removed: removed, error: ""}
+
+## --- Shared live test suite (Windows directly; Linux/macOS via hotswap_unix_ok.src) ---
+
+fn hsw_test_src_dir(tag) =
+    let d = hsw_join_path(hsw_tmp_base(), "lume_hsw_src_" + str(os_getpid()) + "_" + tag) in
+    let _m = fs_mkdir(d) in
+    d
+
+fn hsw_loop_100k(h, i, acc, swapped, src_path, v2_src) =
+    if i >= 100000 then {acc: acc, swapped: swapped}
+    else if i == 50000 and not swapped then
+        let _w = fs_write_sync(src_path, v2_src) in
+        let chk = hsw_check(h) in
+        let v = hsw_call(h, "step", [acc, 1]) in
+        hsw_loop_100k(h, i + 1, v, chk.ok and chk.swapped, src_path, v2_src)
+    else
+        let v = hsw_call(h, "step", [acc, 1]) in
+        hsw_loop_100k(h, i + 1, v, swapped, src_path, v2_src)
+
+fn hsw_suite_swap_100k(door) =
+    let t0 = os_monotonic_ns() / 1000000 in
+    let sd = hsw_test_src_dir("100k") in
+    let src_path = hsw_join_path(sd, "plugin.src") in
+    let v1 = "pub extern \"c\" fn step(acc: int, x: int) -> int = acc + x\n" in
+    let v2 = "pub extern \"c\" fn step(acc: int, x: int) -> int = acc + x * 2\n" in
+    let _w1 = fs_write_sync(src_path, v1) in
+    let op = hsw_open_with(door, src_path, ["step"]) in
+    if not op.ok then
+        let _c = fs_remove(src_path) + fs_rmdir(sd) in
+        false
+    else
+        let res = hsw_loop_100k(op.handle, 0, 10, false, src_path, v2) in
+        let g = hsw_gen(op.handle) in
+        let cl = hsw_close(op.handle) in
+        let _c = fs_remove(src_path) + fs_rmdir(sd) in
+        let dt = os_monotonic_ns() / 1000000 - t0 in
+        let _l = fs_append_sync("/dev/stdout", "hsw 100k: acc=" + str(res.acc) + " gen=" + str(g) + " ms=" + str(dt) + "\n") in
+        ## 10 + 50000*1 + 50000*2 = 150010
+        res.swapped and g == 2 and res.acc == 150010 and cl.ok
+
+fn hsw_suite_compile_err(door) =
+    let sd = hsw_test_src_dir("cerr") in
+    let src_path = hsw_join_path(sd, "plugin.src") in
+    let v1 = "pub extern \"c\" fn calc(x: int) -> int = x + 10\n" in
+    let bad = "pub extern \"c\" fn calc(x: int) -> int = x + (\n" in
+    let _w1 = fs_write_sync(src_path, v1) in
+    let op = hsw_open_with(door, src_path, ["calc"]) in
+    if not op.ok then
+        let _c = fs_remove(src_path) + fs_rmdir(sd) in
+        false
+    else
+        let _wb = fs_write_sync(src_path, bad) in
+        let chk = hsw_check(op.handle) in
+        let val = hsw_call(op.handle, "calc", [5]) in
+        let cl = hsw_close(op.handle) in
+        let _c = fs_remove(src_path) + fs_rmdir(sd) in
+        not chk.ok and chk.changed and not chk.swapped and chk.gen == 1 and
+        hsw_str_has(chk.error, "compile failed") and val == 15 and cl.ok
+
+fn hsw_suite_sig_refused(door) =
+    let sd = hsw_test_src_dir("sig") in
+    let src_path = hsw_join_path(sd, "plugin.src") in
+    let v1 = "pub extern \"c\" fn calc(x: int) -> int = x * 3\n" in
+    let v_arity = "pub extern \"c\" fn calc(x: int, y: int) -> int = x + y\n" in
+    let v_type = "pub extern \"c\" fn calc(x: f64) -> int = 1\n" in
+    let v_ret = "pub extern \"c\" fn calc(x: int) -> f64 = 1.0\n" in
+    let _w1 = fs_write_sync(src_path, v1) in
+    let op = hsw_open_with(door, src_path, ["calc"]) in
+    if not op.ok then
+        let _c = fs_remove(src_path) + fs_rmdir(sd) in
+        false
+    else
+        let _wa = fs_write_sync(src_path, v_arity) in
+        let c1 = hsw_check(op.handle) in
+        let _wt = fs_write_sync(src_path, v_type) in
+        let c2 = hsw_check(op.handle) in
+        let _wr = fs_write_sync(src_path, v_ret) in
+        let c3 = hsw_check(op.handle) in
+        let val = hsw_call(op.handle, "calc", [7]) in
+        let cl = hsw_close(op.handle) in
+        let _c = fs_remove(src_path) + fs_rmdir(sd) in
+        not c1.ok and not c1.swapped and hsw_str_has(c1.error, "signature changed") and
+        not c2.ok and not c2.swapped and hsw_str_has(c2.error, "signature changed") and
+        not c3.ok and not c3.swapped and hsw_str_has(c3.error, "signature changed") and
+        val == 21 and cl.ok
+
+fn hsw_suite_back_and_inflight(door) =
+    let sd = hsw_test_src_dir("back") in
+    let src_path = hsw_join_path(sd, "plugin.src") in
+    let v1 = "pub extern \"c\" fn tag(x: int) -> int = x + 100\n" in
+    let v2 = "pub extern \"c\" fn tag(x: int) -> int = x + 200\n" in
+    let _w1 = fs_write_sync(src_path, v1) in
+    let op = hsw_open_with(door, src_path, ["tag"]) in
+    if not op.ok then
+        let _c = fs_remove(src_path) + fs_rmdir(sd) in
+        false
+    else
+        let _w2 = fs_write_sync(src_path, v2) in
+        let chk = hsw_check(op.handle) in
+        let tok = hsw_begin_call(op.handle, "tag") in
+        let inf_before = hsw_in_flight(op.handle) in
+        let close_busy = hsw_close(op.handle) in
+        let rb = hsw_back(op.handle) in
+        let r_old_inflight = hsw_exec_call(tok, [5]) in
+        let _end = hsw_end_call(tok) in
+        let inf_after = hsw_in_flight(op.handle) in
+        let r_after_rb = hsw_call(op.handle, "tag", [5]) in
+        let cl = hsw_close(op.handle) in
+        let _c = fs_remove(src_path) + fs_rmdir(sd) in
+        chk.ok and chk.swapped and tok.ok and inf_before == 1 and
+        not close_busy.ok and rb.ok and rb.gen == 1 and
+        r_old_inflight.ok and r_old_inflight.gen == 2 and r_old_inflight.value == 205 and
+        inf_after == 0 and r_after_rb == 105 and cl.ok
+
+fn hsw_all_gone(paths) = match paths
+    Nil        => true
+    Cons(p, r) => fs_path_exists(p) == 0 and hsw_all_gone(r)
+
+fn hsw_suite_cleanup(door) =
+    let sd = hsw_test_src_dir("clean") in
+    let src_path = hsw_join_path(sd, "plugin.src") in
+    let v1 = "pub extern \"c\" fn id(x: int) -> int = x\n" in
+    let v2 = "pub extern \"c\" fn id(x: int) -> int = x + 1\n" in
+    let _w1 = fs_write_sync(src_path, v1) in
+    let op = hsw_open_with(door, src_path, ["id"]) in
+    if not op.ok then
+        let _c = fs_remove(src_path) + fs_rmdir(sd) in
+        false
+    else
+        let _w2 = fs_write_sync(src_path, v2) in
+        let chk = hsw_check(op.handle) in
+        let wdir = hsw_work_dir(op.handle) in
+        let paths = hsw_all_paths(op.handle) in
+        let existed_before = hsw_len(paths) == 2 and fs_path_exists(wdir) == 1 in
+        let cl = hsw_close(op.handle) in
+        let gone_after = hsw_all_gone(paths) and fs_path_exists(wdir) == 0 in
+        let _c = fs_remove(src_path) + fs_rmdir(sd) in
+        chk.ok and chk.swapped and existed_before and cl.ok and cl.removed >= 2 and gone_after
+
+## --- Unit tests (live DLL suite on Windows; pure checks on all OSes) ---------
+
+fn test_hsw_swap_mid_100k_loop_and_state_survival() =
+    if os_platform() == "windows" then hsw_suite_swap_100k(chameleon_door())
+    else
+        let d = hsw_resolve_door() in
+        if d.ok == 1 then hsw_suite_swap_100k(d) else true
+
+fn test_hsw_compile_error_keeps_old_version() =
+    if os_platform() == "windows" then hsw_suite_compile_err(chameleon_door())
+    else
+        let d = hsw_resolve_door() in
+        if d.ok == 1 then hsw_suite_compile_err(d) else true
+
+fn test_hsw_signature_change_refused() =
+    let oi = apidiff_extract("pub extern \"c\" fn f(x: int) -> int = x\n") in
+    let ni = apidiff_extract("pub extern \"c\" fn f(x: f64) -> int = 1\n") in
+    let c = hsw_check_sig_compat(oi, ni, ["f"]) in
+    let pure_ok = not c.ok and hsw_str_has(c.err, "signature changed") in
+    if os_platform() == "windows" then pure_ok and hsw_suite_sig_refused(chameleon_door())
+    else
+        let d = hsw_resolve_door() in
+        if d.ok == 1 then pure_ok and hsw_suite_sig_refused(d) else pure_ok
+
+fn test_hsw_back_and_inflight_completion() =
+    if os_platform() == "windows" then hsw_suite_back_and_inflight(chameleon_door())
+    else
+        let d = hsw_resolve_door() in
+        if d.ok == 1 then hsw_suite_back_and_inflight(d) else true
+
+fn test_hsw_cleanup_removes_old_files() =
+    if os_platform() == "windows" then hsw_suite_cleanup(chameleon_door())
+    else
+        let d = hsw_resolve_door() in
+        if d.ok == 1 then hsw_suite_cleanup(d) else true
