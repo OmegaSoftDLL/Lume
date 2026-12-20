@@ -463,6 +463,7 @@ fn fetch(url: str) -> str ! NetError / {net, async}
 - `interrupt` forbids `alloc`, blocking and `panic`; `realtime` forbids `alloc`, unbounded loops
   (the compiler requires `for` over finite ranges or `@bound(n)` on `while`) and makes `lume
   prove` attempt a WCET bound **[Stage 5]**.
+  Both are checked: a call whose effects the row forbids is `[E0200]`, also through functions without a declared row.
 
 ### 8.3 Panics
 `panic` is for bugs. It unwinds the current **task**, running `defer`s and `Drop`s, and is reported
@@ -653,6 +654,12 @@ pub fn _start() -> never / {interrupt} …
   `@schedule(…)` / `@autotune`.
 - Capability types for kernel resources (`cap[Page]`, `cap[Port]`): linear (must be used exactly
   once, cannot be copied), from `std.os.cap`.
+- `@soa type P = record {..}`: `P.soa(xs)` keeps each field in an array of its own; `ps[i]`, `ps[i] = p`, `ps.x`, `ps.x.sum()`
+  and `for p in ps` work as with a list.
+- `var x: T = undefined`: no first value; reading it before `x = ..` is `[T0614]`, or stops with the line where the compiler cannot tell.
+- A chain of `map`, `filter`, `sum` and `fold` with simple functions walks the list once.
+- `mem.settle(v)` keeps only v in a kernel with a loop that never ends. Images up to 416 KiB, and a stack of 64 KiB.
+- A library (`-o x.dll`, `.so`, `.dylib`) runs its top level once, at the first call of one of its functions.
 
 ---
 

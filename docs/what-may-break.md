@@ -10,6 +10,14 @@ Since 2026.51.19.
   declares its effects and calls them needs `alloc` in its row ([E0200] tells the row to write).
 - Reading the environment is the effect `env`; a row with `io` allows it, so only a row with neither is told another word.
 - A function imported from C may have more than 6 parameters; [I0004] is left for the functions exported to C.
+- `lume check` refuses what is wrong in the forms of the language ([T....] told while the program is read); it said OK and `lume build` refused it.
+- A library (`.dll`, `.so`, `.dylib`) runs the top level of its modules at the first call of one of its functions, prints too. Before, the top level never ran, and
+  a constant that is worked out stopped with "top-level value read before its definition ran".
+- `impl X` with `fn index` works on values of unknown type too. Own methods with an `own` parameter work on them ([O0012] before).
+- `count(b)` and `b[i]` of a buffer answer its length and its byte.
+- `lume pkg publish` refuses a version number that does not tell the change: something gone or changed asks for a new major version, something new for a minor one.
+- An image of a kernel over 416 KiB, and an ISO over 60 KiB, is refused; a part of it was left out without a word.
+- A module that the program names wins over one of the same name that only a library uses.
 
 ## 2026.51.19
 

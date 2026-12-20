@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lume debug --replay`: a program that goes back in time (`step`, `back`, `goto`, `change NAME`), and `std/replay`.
+- `std/hotswap`: functions of a running program changed for new ones, and back. `std/embed` and `embed_c`: Lume as the language of scripts of another program, from Lume or from C.
+- `lume build FILE --fn=NAME -o NAME.v` (`std/hdl`): a function as a circuit. `lume doc FOLDER` makes the pages of a package and runs the examples in its comments. `lume pkg publish`
+  refuses a version number that does not tell the change.
+- Bare metal: `@target(freestanding)`, `@port`, `@interrupt(irq: n)`, `std.os.cap`, `std.mem`; images up to 416 KiB. `@soa`, `undefined`, chains of `map` and `filter` in one pass, `nda_rank`.
+- `std/task`, `std/actor`, `std/time`, `std/logical`, `std/io`, `std/onnx`, `std/mnist`, `lume audit unsafe`.
 - Pointers and the machine: `ptr[T]`, `p[i]`, `p.read()`, `p.write(v)`, fields of a record through a pointer, `@repr(c)`, `@packed`, `@bits`, `@mmio(address) var`, `asm` with operands, all
   inside `unsafe`. Functions of C with any number of parameters, numbers with a point, structs by value and `...`.
 - `import c "zlib.h" as z link "z"`: what the program uses of a header of C is declared by reading the header (`std/cimport`, `std/chdr`).
@@ -57,6 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A library for C ran none of its top level: a constant worked out was not there. `pub extern "c" fn` with its body on lines of its own, without `=`, was refused.
+- Windows: a library written in Lume left its handlers behind when it was unloaded, and the next error of the program ended it. A process that ended with an open socket cut the connection.
 - On macOS, making private a folder that exists (`fs_mkdir_private`) always failed, and the C door refused libraries for two processors.
 - A function named `loop` called at the start of a line was read as the statement `loop` (2026.51.18 and 2026.51.19).
 - `let p: int = e` inside an arm of a `match` was refused in a program with no other annotation.
