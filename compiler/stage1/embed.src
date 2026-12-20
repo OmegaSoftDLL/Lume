@@ -1,0 +1,1636 @@
+## embed.src -- Sandboxed in-process Lume script interpreter over lumec AST (item 247).
+## Prefix: lsi_. Uses lumec_expand + nf_late so scripts get full Lume parsing,
+## typechecking, ownership checking, sugar expansion, decimal stdlib, and closures.
+##
+## Pure Lume API (immutable state record):
+##   lsi_new() -> state
+##   lsi_limit(st, max_steps, max_bytes) -> state
+##   lsi_fn(st, name, handler) -> state         # handler: fn(args_list) -> val
+##   lsi_set(st, name, val) -> state
+##   lsi_get(st, name) -> {ok, found, value, error}
+##   lsi_load(st, src) -> {ok, state, value, output, error, steps, bytes}
+##   lsi_load_named(st, filename, src) -> {ok, state, value, output, error, steps, bytes}
+##   lsi_call(st, name, args) -> {ok, state, value, output, error, steps, bytes}
+##
+## C-ready flat text/int wrappers (one function per operation):
+##   lsi_c_new(), lsi_c_limit(h, steps, bytes), lsi_c_set(h, name, val_s),
+##   lsi_c_get(h, name), lsi_c_load(h, src), lsi_c_call(h, name, args_s),
+##   lsi_c_ok(h), lsi_c_value(h), lsi_c_error(h).
+
+use lumec
+
+## --- Small list/string/map helpers ------------------------------------------
+
+fn lsi_rev_go(xs, acc) = match xs
+    Nil => acc
+    Cons(h, t) => lsi_rev_go(t, Cons(h, acc))
+
+fn lsi_rev(xs) = lsi_rev_go(xs, Nil)
+
+fn lsi_len(xs) = match xs
+    Nil => 0
+    Cons(h, t) => 1 + lsi_len(t)
+
+fn lsi_app(a, b) = lsi_rev_go(lsi_rev(a), b)
+
+fn lsi_nth(xs, i) = match xs
+    Nil => None
+    Cons(h, t) => if i == 0 then Some(h) else lsi_nth(t, i - 1)
+
+fn lsi_has_sub_go(s, sub, ns, np, i) =
+    if i + np > ns then false
+    else if slice(s, i, i + np) == sub then true
+    else lsi_has_sub_go(s, sub, ns, np, i + 1)
+
+fn lsi_has_sub(s, sub) =
+    let ns = count(s) in
+    let np = count(sub) in
+    if np == 0 then true else lsi_has_sub_go(s, sub, ns, np, 0)
+
+fn lsi_starts(s, pfx) =
+    let np = count(pfx) in
+    count(s) >= np and slice(s, 0, np) == pfx
+
+fn lsi_trim_l(s, i, n) =
+    if i < n and (ord_at(s, i) == 32 or ord_at(s, i) == 9 or ord_at(s, i) == 13 or ord_at(s, i) == 10) then
+        lsi_trim_l(s, i + 1, n)
+    else i
+
+fn lsi_trim_r(s, j) =
+    if j > 0 and (ord_at(s, j - 1) == 32 or ord_at(s, j - 1) == 9 or ord_at(s, j - 1) == 13 or ord_at(s, j - 1) == 10) then
+        lsi_trim_r(s, j - 1)
+    else j
+
+fn lsi_trim(s) =
+    let n = count(s) in
+    let a = lsi_trim_l(s, 0, n) in
+    let b = lsi_trim_r(s, n) in
+    if b <= a then "" else slice(s, a, b)
+
+fn lsi_find_ch(s, ch, i, n) =
+    if i >= n then 0 - 1
+    else if ord_at(s, i) == ch then i
+    else lsi_find_ch(s, ch, i + 1, n)
+
+fn lsi_split_ch_go(s, ch, i, n, acc) =
+    if i > n then lsi_rev(acc)
+    else
+        let p = lsi_find_ch(s, ch, i, n) in
+        if p < 0 then lsi_rev(Cons(slice(s, i, n), acc))
+        else lsi_split_ch_go(s, ch, p + 1, n, Cons(slice(s, i, p), acc))
+
+fn lsi_split_ch(s, ch) =
+    if count(s) == 0 then Nil
+    else lsi_split_ch_go(s, ch, 0, count(s), Nil)
+
+fn lsi_join_ch(xs, sep) = match xs
+    Nil => ""
+    Cons(h, Nil) => h
+    Cons(h, t) => h + sep + lsi_join_ch(t, sep)
+
+fn lsi_kv_find(xs, k) = match xs
+    Nil => None
+    Cons(p, t) => if p.k == k then Some(p.v) else lsi_kv_find(t, k)
+
+fn lsi_kv_has(xs, k) = match lsi_kv_find(xs, k)
+    Some(v) => true
+    None => false
+
+fn lsi_kv_set(xs, k, v) = Cons({k: k, v: v}, lsi_kv_del(xs, k, Nil))
+
+fn lsi_kv_del(xs, k, acc) = match xs
+    Nil => lsi_rev(acc)
+    Cons(p, t) =>
+        if p.k == k then lsi_kv_del(t, k, acc)
+        else lsi_kv_del(t, k, Cons(p, acc))
+
+fn lsi_is_digits_go(s, i, n) =
+    if i >= n then n > 0
+    else
+        let c = ord_at(s, i) in
+        if c >= 48 and c <= 57 then lsi_is_digits_go(s, i + 1, n) else false
+
+fn lsi_is_int_str(s) =
+    let n = count(s) in
+    if n == 0 then false
+    else if ord_at(s, 0) == 45 and n > 1 then lsi_is_digits_go(s, 1, n)
+    else lsi_is_digits_go(s, 0, n)
+
+fn lsi_count_nl(s, i, n, acc) =
+    if i >= n then acc
+    else lsi_count_nl(s, i + 1, n, if ord_at(s, i) == 10 then acc + 1 else acc)
+
+fn lsi_is_limit_err(msg) = lsi_starts(msg, "__LSI_LIMIT__:")
+
+fn lsi_strip_limit(msg) =
+    if lsi_is_limit_err(msg) then slice(msg, 14, count(msg)) else msg
+
+## --- Tagged guest values ----------------------------------------------------
+
+fn lsi_int(n) = LsiInt(n)
+fn lsi_bool(b) = LsiBool(if b then 1 else 0)
+fn lsi_char(c) = LsiChar(c)
+fn lsi_str(s) = LsiStr(s)
+fn lsi_f64(x) = LsiF64(f64_bits(f64(x)))
+fn lsi_unit() = LsiUnit
+
+fn lsi_list(xs) = match xs
+    Nil => LsiCtor("Nil", Nil)
+    Cons(h, t) => LsiCtor("Cons", Cons(lsi_box(h), Cons(lsi_list(t), Nil)))
+
+fn lsi_is_list_val(v) = match v
+    LsiCtor(tag, args) =>
+        if tag == "Nil" and lsi_len(args) == 0 then true
+        else if tag == "Cons" and lsi_len(args) == 2 then
+            match lsi_nth(args, 1)
+                Some(t) => lsi_is_list_val(t)
+                None => false
+        else false
+    _ => false
+
+fn lsi_val_list_elems(v, acc) = match v
+    LsiCtor(tag, args) =>
+        if tag == "Nil" then lsi_rev(acc)
+        else match args
+            Cons(h, Cons(t, Nil)) => lsi_val_list_elems(t, Cons(h, acc))
+            _ => lsi_rev(acc)
+    _ => lsi_rev(acc)
+
+fn lsi_box(x) =
+    let k = __lume_kind(x) in
+    if k == 0 then LsiInt(x)
+    else if k == 1 then LsiStr(x)
+    else if k == 5 then LsiF64(f64_bits(x))
+    else if k == 4 then
+        LsiRec("decimal", [
+            {k: "coefficient", v: LsiInt(x.coefficient)},
+            {k: "scale", v: LsiInt(x.scale)},
+            {k: "precision", v: LsiInt(x.precision)}
+        ])
+    else if k == 2 then
+        match x
+            Nil => LsiCtor("Nil", Nil)
+            Cons(h, t) => LsiCtor("Cons", [lsi_box(h), lsi_box(t)])
+            None => LsiCtor("None", Nil)
+            Some(v) => LsiCtor("Some", [lsi_box(v)])
+            Ok(v) => LsiCtor("Ok", [lsi_box(v)])
+            Err(v) => LsiCtor("Err", [lsi_box(v)])
+            LumeV(v) => LsiCtor("LumeV", [lsi_box(v)])
+            LumeFail(m) => LsiCtor("LumeFail", [lsi_box(m)])
+            LsiInt(n) => x
+            LsiBool(b) => x
+            LsiChar(c) => x
+            LsiStr(s) => x
+            LsiF64(bits) => x
+            LsiCell(id) => x
+            LsiRec(tn, items) => x
+            LsiCtor(tag, args) => x
+            LsiUnit => x
+            _ => LsiStr(str(x))
+    else LsiStr(str(x))
+
+fn lsi_unbox(v) = match v
+    LsiInt(n) => n
+    LsiBool(b) => if b != 0 then true else false
+    LsiChar(c) => chr(c)
+    LsiStr(s) => s
+    LsiF64(bits) => f64_from_bits(bits)
+    LsiUnit => 0
+    LsiCell(id) => id
+    LsiRec(tn, items) =>
+        if tn == "decimal" or (lsi_kv_has(items, "coefficient") and lsi_kv_has(items, "scale") and lsi_kv_has(items, "precision")) then
+            let c = lsi_unbox(lsi_rec_get_d(items, "coefficient", LsiInt(0))) in
+            let s = lsi_unbox(lsi_rec_get_d(items, "scale", LsiInt(0))) in
+            let p = lsi_unbox(lsi_rec_get_d(items, "precision", LsiInt(18))) in
+            {coefficient: c, scale: s, precision: p}
+        else items
+    LsiCtor(tag, args) =>
+        if tag == "Nil" and lsi_len(args) == 0 then Nil
+        else if tag == "Cons" and lsi_len(args) == 2 then
+            match args
+                Cons(h, Cons(t, Nil)) => Cons(lsi_unbox(h), lsi_unbox(t))
+                _ => Nil
+        else if tag == "None" and lsi_len(args) == 0 then None
+        else if tag == "Some" and lsi_len(args) == 1 then
+            match args
+                Cons(a, Nil) => Some(lsi_unbox(a))
+                _ => None
+        else if tag == "Ok" and lsi_len(args) == 1 then
+            match args
+                Cons(a, Nil) => Ok(lsi_unbox(a))
+                _ => None
+        else if tag == "Err" and lsi_len(args) == 1 then
+            match args
+                Cons(a, Nil) => Err(lsi_unbox(a))
+                _ => None
+        else if tag == "LumeV" and lsi_len(args) == 1 then
+            match args
+                Cons(a, Nil) => LumeV(lsi_unbox(a))
+                _ => None
+        else if tag == "LumeFail" and lsi_len(args) == 1 then
+            match args
+                Cons(a, Nil) => LumeFail(lsi_unbox(a))
+                _ => None
+        else {tag: tag, args: lsi_unbox_list(args)}
+
+fn lsi_unbox_list(xs) = match xs
+    Nil => Nil
+    Cons(h, t) => Cons(lsi_unbox(h), lsi_unbox_list(t))
+
+fn lsi_box_list(xs) = match xs
+    Nil => Nil
+    Cons(h, t) => Cons(lsi_box(h), lsi_box_list(t))
+
+fn lsi_rec_get_d(items, k, dflt) = match items
+    Nil => dflt
+    Cons(it, t) => if it.k == k then it.v else lsi_rec_get_d(t, k, dflt)
+
+fn lsi_rec_find(items, k) = match items
+    Nil => None
+    Cons(it, t) => if it.k == k then Some(it.v) else lsi_rec_find(t, k)
+
+fn lsi_rec_update_one(items, k, v, found, acc) = match items
+    Nil => if found then lsi_rev(acc) else lsi_rev(Cons({k: k, v: v}, acc))
+    Cons(it, t) =>
+        if it.k == k then lsi_rec_update_one(t, k, v, true, Cons({k: k, v: v}, acc))
+        else lsi_rec_update_one(t, k, v, found, Cons(it, acc))
+
+fn lsi_rec_update(items, upd) = match upd
+    Nil => items
+    Cons(it, t) => lsi_rec_update(lsi_rec_update_one(items, it.k, it.v, false, Nil), t)
+
+fn lsi_is_tuple_items(items, i) = match items
+    Nil => i > 0
+    Cons(it, t) => if it.k == "_" + str(i) then lsi_is_tuple_items(t, i + 1) else false
+
+fn lsi_dec_zeros(n) = if n <= 0 then "" else "0" + lsi_dec_zeros(n - 1)
+
+fn lsi_dec_str(items) =
+    let c = match lsi_rec_find(items, "coefficient")
+        Some(LsiInt(n)) => n
+        _ => 0 in
+    let s = match lsi_rec_find(items, "scale")
+        Some(LsiInt(n)) => n
+        _ => 0 in
+    if s <= 0 then str(c)
+    else
+        let neg = c < 0 in
+        let abs_s = if neg then slice(str(c), 1, count(str(c))) else str(c) in
+        let pad = if count(abs_s) <= s then lsi_dec_zeros(s + 1 - count(abs_s)) + abs_s else abs_s in
+        let split_at = count(pad) - s in
+        (if neg then "-" else "") + slice(pad, 0, split_at) + "." + slice(pad, split_at, count(pad))
+
+fn lsi_val_items_str(items) = match items
+    Nil => ""
+    Cons(it, Nil) => it.k + ": " + lsi_val_repr(it.v)
+    Cons(it, t) => it.k + ": " + lsi_val_repr(it.v) + ", " + lsi_val_items_str(t)
+
+fn lsi_val_tup_str(items) = match items
+    Nil => ""
+    Cons(it, Nil) => lsi_val_repr(it.v)
+    Cons(it, t) => lsi_val_repr(it.v) + ", " + lsi_val_tup_str(t)
+
+fn lsi_val_args_str(args) = match args
+    Nil => ""
+    Cons(h, Nil) => lsi_val_repr(h)
+    Cons(h, t) => lsi_val_repr(h) + ", " + lsi_val_args_str(t)
+
+fn lsi_val_repr(v) = match v
+    LsiStr(s) => "\"" + s + "\""
+    _ => lsi_val_str(v)
+
+fn lsi_val_str(v) = match v
+    LsiInt(n) => str(n)
+    LsiBool(b) => if b != 0 then "true" else "false"
+    LsiChar(c) => chr(c)
+    LsiStr(s) => s
+    LsiF64(bits) =>
+        let x = f64_from_bits(bits) in
+        str(x)
+    LsiUnit => "()"
+    LsiCell(id) => "<cell:" + str(id) + ">"
+    LsiRec(tn, items) =>
+        if tn == "decimal" or (lsi_kv_has(items, "coefficient") and lsi_kv_has(items, "scale") and lsi_kv_has(items, "precision")) then
+            lsi_dec_str(items)
+        else if lsi_is_tuple_items(items, 0) then
+            "(" + lsi_val_tup_str(items) + ")"
+        else
+            "{" + lsi_val_items_str(items) + "}"
+    LsiCtor(tag, args) =>
+        if lsi_is_list_val(v) then
+            "[" + lsi_val_args_str(lsi_val_list_elems(v, Nil)) + "]"
+        else if lsi_len(args) == 0 then tag
+        else tag + "(" + lsi_val_args_str(args) + ")"
+
+fn lsi_val_bytes(v) = match v
+    LsiInt(n) => 8
+    LsiBool(b) => 8
+    LsiChar(c) => 8
+    LsiStr(s) => 16 + count(s)
+    LsiF64(bits) => 8
+    LsiUnit => 8
+    LsiCell(id) => 16
+    LsiRec(tn, items) => 16 + lsi_items_bytes(items)
+    LsiCtor(tag, args) => 16 + count(tag) + lsi_args_bytes(args)
+
+fn lsi_items_bytes(items) = match items
+    Nil => 0
+    Cons(it, t) => 16 + count(it.k) + lsi_val_bytes(it.v) + lsi_items_bytes(t)
+
+fn lsi_args_bytes(args) = match args
+    Nil => 0
+    Cons(h, t) => 8 + lsi_val_bytes(h) + lsi_args_bytes(t)
+
+fn lsi_val_truthy(v) = match v
+    LsiBool(b) => b != 0
+    LsiInt(n) => n != 0
+    LsiChar(c) => c != 0
+    LsiStr(s) => count(s) != 0
+    LsiUnit => false
+    _ => true
+
+fn lsi_val_eq(a, b) = match a
+    LsiInt(x) => match b
+        LsiInt(y) => x == y
+        LsiBool(y) => x == y
+        LsiChar(y) => x == y
+        LsiF64(yb) => f64(x) == f64_from_bits(yb)
+        _ => false
+    LsiBool(x) => match b
+        LsiBool(y) => x == y
+        LsiInt(y) => x == y
+        _ => false
+    LsiChar(x) => match b
+        LsiChar(y) => x == y
+        LsiInt(y) => x == y
+        _ => false
+    LsiStr(x) => match b
+        LsiStr(y) => x == y
+        _ => false
+    LsiF64(xb) => match b
+        LsiF64(yb) => f64_from_bits(xb) == f64_from_bits(yb)
+        LsiInt(y) => f64_from_bits(xb) == f64(y)
+        _ => false
+    LsiUnit => match b
+        LsiUnit => true
+        _ => false
+    LsiCell(x) => match b
+        LsiCell(y) => x == y
+        _ => false
+    LsiRec(tn1, i1) => match b
+        LsiRec(tn2, i2) => lsi_items_eq(i1, i2)
+        _ => false
+    LsiCtor(t1, a1) => match b
+        LsiCtor(t2, a2) => t1 == t2 and lsi_args_eq(a1, a2)
+        _ => false
+
+fn lsi_items_eq(a, b) =
+    if lsi_len(a) != lsi_len(b) then false
+    else lsi_items_eq_go(a, b)
+
+fn lsi_items_eq_go(a, b) = match a
+    Nil => true
+    Cons(it, t) =>
+        match lsi_rec_find(b, it.k)
+            Some(vb) => lsi_val_eq(it.v, vb) and lsi_items_eq_go(t, b)
+            None => false
+
+fn lsi_args_eq(a, b) = match a
+    Nil => match b
+        Nil => true
+        _ => false
+    Cons(ha, ta) => match b
+        Cons(hb, tb) => lsi_val_eq(ha, hb) and lsi_args_eq(ta, tb)
+        Nil => false
+
+fn lsi_val_cmp(a, b) = match a
+    LsiInt(x) => match b
+        LsiInt(y) => if x < y then 0 - 1 else if x > y then 1 else 0
+        LsiF64(yb) =>
+            let fx = f64(x) in
+            let fy = f64_from_bits(yb) in
+            if fx < fy then 0 - 1 else if fx > fy then 1 else 0
+        _ => if lsi_val_eq(a, b) then 0 else 0 - 1
+    LsiChar(x) => match b
+        LsiChar(y) => if x < y then 0 - 1 else if x > y then 1 else 0
+        LsiInt(y) => if x < y then 0 - 1 else if x > y then 1 else 0
+        _ => 0 - 1
+    LsiStr(x) => match b
+        LsiStr(y) => if x < y then 0 - 1 else if x > y then 1 else 0
+        _ => 0 - 1
+    LsiF64(xb) => match b
+        LsiF64(yb) =>
+            let fx = f64_from_bits(xb) in
+            let fy = f64_from_bits(yb) in
+            if fx < fy then 0 - 1 else if fx > fy then 1 else 0
+        LsiInt(y) =>
+            let fx = f64_from_bits(xb) in
+            let fy = f64(y) in
+            if fx < fy then 0 - 1 else if fx > fy then 1 else 0
+        _ => 0 - 1
+    _ => if lsi_val_eq(a, b) then 0 else 0 - 1
+
+## --- Runtime state & limits -------------------------------------------------
+
+fn lsi_new() = {
+    fns: Nil,
+    globals: Nil,
+    global_slots: Nil,
+    host_fns: Nil,
+    cells: Nil,
+    next_cell: 0,
+    max_steps: 200000,
+    max_bytes: 4194304,
+    steps: 0,
+    bytes: 0,
+    prints: Nil,
+    last_try_msg: "",
+    source_name: "<script>",
+    source_text: "",
+    line_offset: 0,
+    ok: true,
+    error: ""
+}
+
+fn lsi_limit(st, max_steps, max_bytes) =
+    {st with max_steps: max_steps, max_bytes: max_bytes}
+
+fn lsi_fn(st, name, handler) =
+    {st with host_fns: lsi_kv_set(st.host_fns, name, handler)}
+
+fn lsi_set(st, name, v) =
+    {st with globals: lsi_kv_set(st.globals, name, lsi_box(v))}
+
+fn lsi_get(st, name) =
+    match lsi_kv_find(st.globals, name)
+        Some(v) => {ok: true, found: true, value: lsi_unbox(v), error: ""}
+        None => {ok: true, found: false, value: 0, error: ""}
+
+fn lsi_err_fmt(st, msg) =
+    let m = lsi_strip_limit(msg) in
+    if lsi_has_sub(m, st.source_name + ":") then m
+    else st.source_name + ":1:1: " + m
+
+fn lsi_tick(rt) =
+    let s2 = rt.steps + 1 in
+    if rt.max_steps > 0 and s2 > rt.max_steps then
+        {ok: false, rt: {rt with steps: s2}, err: "__LSI_LIMIT__:" + rt.source_name + ":1:1: step limit exceeded (" + str(rt.max_steps) + ")"}
+    else
+        {ok: true, rt: {rt with steps: s2}, err: ""}
+
+fn lsi_charge(rt, nbytes) =
+    let b2 = rt.bytes + nbytes in
+    if rt.max_bytes > 0 and b2 > rt.max_bytes then
+        {ok: false, rt: {rt with bytes: b2}, err: "__LSI_LIMIT__:" + rt.source_name + ":1:1: memory limit exceeded (" + str(rt.max_bytes) + " bytes)"}
+    else
+        {ok: true, rt: {rt with bytes: b2}, err: ""}
+
+fn lsi_res_ok(v, rt) = {ok: true, val: v, rt: rt, err: ""}
+fn lsi_res_err(msg, rt) = {ok: false, val: LsiUnit, rt: rt, err: msg}
+
+## --- Stub generation & error line adjustment --------------------------------
+
+fn lsi_tok_scan_arities(ts, host_fns, acc) = match ts
+    Nil => acc
+    Cons(t, r) =>
+        if t.kind == "id" and lsi_kv_has(host_fns, t.text) then
+            match r
+                Cons(op, r2) =>
+                    if op.text == "(" then
+                        let ar = lsi_tok_call_arity(r2, 0, 0, false) in
+                        let prev = lsi_kv_find(acc, t.text) in
+                        let acc2 = match prev
+                            Some(x) => acc
+                            None => lsi_kv_set(acc, t.text, ar) in
+                        lsi_tok_scan_arities(r, host_fns, acc2)
+                    else lsi_tok_scan_arities(r, host_fns, acc)
+                Nil => acc
+        else lsi_tok_scan_arities(r, host_fns, acc)
+
+fn lsi_tok_call_arity(ts, depth, commas, seen_any) = match ts
+    Nil => 0
+    Cons(t, r) =>
+        if t.text == ")" and depth == 0 then
+            if seen_any then commas + 1 else 0
+        else if t.text == "(" or t.text == "[" or t.text == "{" then
+            lsi_tok_call_arity(r, depth + 1, commas, true)
+        else if t.text == ")" or t.text == "]" or t.text == "}" then
+            lsi_tok_call_arity(r, depth - 1, commas, true)
+        else if t.text == "," and depth == 0 then
+            lsi_tok_call_arity(r, depth, commas + 1, true)
+        else
+            lsi_tok_call_arity(r, depth, commas, true)
+
+fn lsi_tok_declared_names(ts, acc) = match ts
+    Nil => acc
+    Cons(t, r) =>
+        if t.text == "fn" or t.text == "let" then
+            match r
+                Cons(nm, r2) =>
+                    if nm.kind == "id" then lsi_tok_declared_names(r2, lsi_kv_set(acc, nm.text, 1))
+                    else lsi_tok_declared_names(r2, acc)
+                Nil => acc
+        else lsi_tok_declared_names(r, acc)
+
+fn lsi_stub_params(n, i) =
+    if i >= n then ""
+    else
+        let p = "_a" + str(i) + ": any" in
+        if i + 1 >= n then p else p + ", " + lsi_stub_params(n, i + 1)
+
+fn lsi_build_fn_stubs(arities, declared, acc) = match arities
+    Nil => acc
+    Cons(p, t) =>
+        if lsi_kv_has(declared, p.k) or lsi_is_blocked_prefix(p.k) then lsi_build_fn_stubs(t, declared, acc)
+        else
+            let line = "fn " + p.k + "(" + lsi_stub_params(p.v, 0) + ") -> any = ctfail(\"__lsi_stub__\")\n" in
+            lsi_build_fn_stubs(t, declared, acc + line)
+
+fn lsi_tok_mentions(ts, name) = match ts
+    Nil => false
+    Cons(t, r) =>
+        if t.kind == "id" and t.text == name then true
+        else lsi_tok_mentions(r, name)
+
+fn lsi_build_var_stubs(globals, declared, ts, acc) = match globals
+    Nil => acc
+    Cons(p, t) =>
+        if lsi_kv_has(declared, p.k) or not lsi_tok_mentions(ts, p.k) then
+            lsi_build_var_stubs(t, declared, ts, acc)
+        else
+            lsi_build_var_stubs(t, declared, ts, acc + "let " + p.k + ": any = __lsi_host_var(\"" + p.k + "\")\n")
+
+fn lsi_prep_source(st, src) =
+    let tr = if __lume_try_begin() == 0 then
+        let ts = lumec_lex(src) in
+        let _e = __lume_try_end() in
+        {ok: true, ts: ts}
+    else
+        let _m = __lume_try_msg() in
+        {ok: false, ts: Nil} in
+    if not tr.ok then {src: src, offset: 0}
+    else
+        let decls = lsi_tok_declared_names(tr.ts, Nil) in
+        let arities = lsi_tok_scan_arities(tr.ts, st.host_fns, Nil) in
+        let s1 = lsi_build_fn_stubs(arities, decls, "") in
+        let sv = lsi_build_var_stubs(st.globals, decls, tr.ts, "") in
+        let s2 = if sv == "" then s1 else s1 + "fn __lsi_host_var(nm: str) -> any = ctfail(\"__lsi_stub__\")\n" + sv in
+        {src: s2 + src, offset: lsi_count_nl(s2, 0, count(s2), 0)}
+
+fn lsi_parse_leading_int(s, i, n, acc) =
+    if i >= n then {val: acc, rest_i: i}
+    else
+        let c = ord_at(s, i) in
+        if c >= 48 and c <= 57 then lsi_parse_leading_int(s, i + 1, n, acc * 10 + (c - 48))
+        else {val: acc, rest_i: i}
+
+fn lsi_adjust_err(filename, msg, offset) =
+    let m0 = lsi_trim(msg) in
+    let n = count(m0) in
+    if lsi_starts(m0, "lume: ") then
+        let rest = slice(m0, 6, n) in
+        filename + ":1:1: " + rest
+    else
+        let c1 = lsi_find_ch(m0, 58, 0, n) in
+        if c1 >= 0 and c1 + 1 < n then
+            let p1 = lsi_parse_leading_int(m0, c1 + 1, n, 0) in
+            if p1.rest_i > c1 + 1 and p1.rest_i < n and ord_at(m0, p1.rest_i) == 58 then
+                let p2 = lsi_parse_leading_int(m0, p1.rest_i + 1, n, 0) in
+                let ln = if p1.val > offset then p1.val - offset else 1 in
+                let col = if p2.rest_i > p1.rest_i + 1 then p2.val else 1 in
+                let after = slice(m0, p2.rest_i, n) in
+                filename + ":" + str(ln) + ":" + str(col) + after
+            else filename + ":1:1: " + m0
+        else filename + ":1:1: " + m0
+
+## --- Sandbox policy ---------------------------------------------------------
+
+fn lsi_is_blocked_prefix(nm) =
+    lsi_starts(nm, "fs_") or lsi_starts(nm, "os_") or lsi_starts(nm, "net_") or
+    lsi_starts(nm, "tcp_") or lsi_starts(nm, "http_") or lsi_starts(nm, "tls_") or
+    lsi_starts(nm, "sys_") or lsi_starts(nm, "proc_") or lsi_starts(nm, "env_") or
+    lsi_starts(nm, "dl_") or lsi_starts(nm, "cabi_") or lsi_starts(nm, "ffi_") or
+    lsi_starts(nm, "udp_") or lsi_starts(nm, "dns_") or lsi_starts(nm, "ws_") or
+    lsi_starts(nm, "win_") or lsi_starts(nm, "io_") or lsi_starts(nm, "load") or
+    lsi_starts(nm, "store") or nm == "sym_addr"
+
+fn lsi_is_ctor(nm) =
+    count(nm) > 0 and ord_at(nm, 0) >= 65 and ord_at(nm, 0) <= 90
+
+fn lsi_is_tyann_marker(e) = match e
+    Call(nm, args) => nm == "_tyann_"
+    _ => false
+
+## --- Pattern matching -------------------------------------------------------
+
+fn lsi_match_pat(pat, val, env) = match pat
+    PWild => {ok: true, env: env}
+    PBind(nm) => {ok: true, env: lsi_kv_set(env, nm, val)}
+    PInt(n) =>
+        match val
+            LsiInt(x) => if x == n then {ok: true, env: env} else {ok: false, env: env}
+            LsiBool(b) => if b == n then {ok: true, env: env} else {ok: false, env: env}
+            LsiChar(c) => if c == n then {ok: true, env: env} else {ok: false, env: env}
+            _ => {ok: false, env: env}
+    PStr(s) =>
+        match val
+            LsiStr(x) => if x == s then {ok: true, env: env} else {ok: false, env: env}
+            _ => {ok: false, env: env}
+    PCons(tag, subs) =>
+        if tag == "__pint" then
+            match subs
+                Cons(PInt(n), Nil) =>
+                    match val
+                        LsiInt(x) => if x == n then {ok: true, env: env} else {ok: false, env: env}
+                        _ => {ok: false, env: env}
+                _ => {ok: false, env: env}
+        else
+            match val
+                LsiCtor(vtag, vargs) =>
+                    if vtag == tag and lsi_len(subs) == lsi_len(vargs) then
+                        lsi_match_pats(subs, vargs, env)
+                    else {ok: false, env: env}
+                _ => {ok: false, env: env}
+    _ => {ok: false, env: env}
+
+fn lsi_match_pats(ps, vs, env) = match ps
+    Nil => {ok: true, env: env}
+    Cons(p, pr) => match vs
+        Cons(v, vr) =>
+            let m = lsi_match_pat(p, v, env) in
+            if not m.ok then m else lsi_match_pats(pr, vr, m.env)
+        Nil => {ok: false, env: env}
+
+## --- Binary operations (matching native Lume semantics) ---------------------
+
+fn lsi_eval_bin_f64(op, a, b, rt) =
+    if op == "+" then lsi_res_ok(LsiF64(f64_bits(a + b)), rt)
+    else if op == "-" then lsi_res_ok(LsiF64(f64_bits(a - b)), rt)
+    else if op == "*" then lsi_res_ok(LsiF64(f64_bits(a * b)), rt)
+    else if op == "/" then lsi_res_ok(LsiF64(f64_bits(a / b)), rt)
+    else if op == "==" then lsi_res_ok(LsiBool(if a == b then 1 else 0), rt)
+    else if op == "!=" then lsi_res_ok(LsiBool(if a != b then 1 else 0), rt)
+    else if op == "<" then lsi_res_ok(LsiBool(if a < b then 1 else 0), rt)
+    else if op == ">" then lsi_res_ok(LsiBool(if a > b then 1 else 0), rt)
+    else if op == "<=" then lsi_res_ok(LsiBool(if a <= b then 1 else 0), rt)
+    else if op == ">=" then lsi_res_ok(LsiBool(if a >= b then 1 else 0), rt)
+    else lsi_res_err(rt.source_name + ":1:1: unsupported float op '" + op + "'", rt)
+
+fn lsi_eval_bin_int(op, a, b, rt) =
+    if op == "+%" then lsi_res_ok(LsiInt(a +% b), rt)
+    else if op == "-%" then lsi_res_ok(LsiInt(a -% b), rt)
+    else if op == "*%" then lsi_res_ok(LsiInt(a *% b), rt)
+    else if op == "==" then lsi_res_ok(LsiBool(if a == b then 1 else 0), rt)
+    else if op == "!=" then lsi_res_ok(LsiBool(if a != b then 1 else 0), rt)
+    else if op == "<" then lsi_res_ok(LsiBool(if a < b then 1 else 0), rt)
+    else if op == ">" then lsi_res_ok(LsiBool(if a > b then 1 else 0), rt)
+    else if op == "<=" then lsi_res_ok(LsiBool(if a <= b then 1 else 0), rt)
+    else if op == ">=" then lsi_res_ok(LsiBool(if a >= b then 1 else 0), rt)
+    else
+        let tr = if __lume_try_begin() == 0 then
+            let v = if op == "+" then a + b
+                    else if op == "-" then a - b
+                    else if op == "*" then a * b
+                    else if op == "/" then a / b
+                    else if op == "%" then a % b
+                    else ctfail("unsupported integer op '" + op + "'") in
+            let _e = __lume_try_end() in
+            {ok: true, val: v, msg: ""}
+        else
+            {ok: false, val: 0, msg: __lume_try_msg()} in
+        if tr.ok then lsi_res_ok(LsiInt(tr.val), rt)
+        else lsi_res_err(lsi_err_fmt(rt, tr.msg), rt)
+
+fn lsi_is_dec_val(v) = match v
+    LsiRec(tn, items) =>
+        tn == "decimal" or (lsi_kv_has(items, "coefficient") and lsi_kv_has(items, "scale") and lsi_kv_has(items, "precision"))
+    _ => false
+
+fn lsi_eval_bin_dec(op, lv, rv, rt) =
+    if op == "+" then lsi_call_by_name("decimal_add", [lv, rv], rt)
+    else if op == "-" then lsi_call_by_name("decimal_sub", [lv, rv], rt)
+    else if op == "*" then lsi_call_by_name("decimal_mul", [lv, rv], rt)
+    else if op == "/" then lsi_call_by_name("decimal_div", [lv, rv], rt)
+    else if op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" then
+        let cr = lsi_call_by_name("decimal_compare", [lv, rv], rt) in
+        if not cr.ok then cr
+        else
+            let c = lsi_as_int(cr.val) in
+            let b = if op == "==" then c == 0
+                    else if op == "!=" then c != 0
+                    else if op == "<" then c < 0
+                    else if op == "<=" then c <= 0
+                    else if op == ">" then c > 0
+                    else c >= 0 in
+            lsi_res_ok(LsiBool(if b then 1 else 0), cr.rt)
+    else lsi_res_err(rt.source_name + ":1:1: unsupported decimal op '" + op + "'", rt)
+
+fn lsi_eval_bin(op, lv, rv, rt) =
+    if lsi_is_dec_val(lv) and lsi_is_dec_val(rv) then
+        lsi_eval_bin_dec(op, lv, rv, rt)
+    else if op == "==" then lsi_res_ok(LsiBool(if lsi_val_eq(lv, rv) then 1 else 0), rt)
+    else if op == "!=" then lsi_res_ok(LsiBool(if lsi_val_eq(lv, rv) then 0 else 1), rt)
+    else match lv
+        LsiStr(ls) => match rv
+            LsiStr(rs) =>
+                if op == "+" then
+                    let c = lsi_charge(rt, count(ls) + count(rs)) in
+                    if not c.ok then lsi_res_err(c.err, c.rt)
+                    else lsi_res_ok(LsiStr(ls + rs), c.rt)
+                else if op == "<" then lsi_res_ok(LsiBool(if ls < rs then 1 else 0), rt)
+                else if op == ">" then lsi_res_ok(LsiBool(if ls > rs then 1 else 0), rt)
+                else if op == "<=" then lsi_res_ok(LsiBool(if ls <= rs then 1 else 0), rt)
+                else if op == ">=" then lsi_res_ok(LsiBool(if ls >= rs then 1 else 0), rt)
+                else lsi_res_err(rt.source_name + ":1:1: unsupported string op '" + op + "'", rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: type error in string op '" + op + "'", rt)
+        LsiF64(lb) => match rv
+            LsiF64(rb) => lsi_eval_bin_f64(op, f64_from_bits(lb), f64_from_bits(rb), rt)
+            LsiInt(ri) => lsi_eval_bin_f64(op, f64_from_bits(lb), f64(ri), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: type error in float op '" + op + "'", rt)
+        LsiInt(li) => match rv
+            LsiInt(ri) => lsi_eval_bin_int(op, li, ri, rt)
+            LsiF64(rb) => lsi_eval_bin_f64(op, f64(li), f64_from_bits(rb), rt)
+            LsiChar(rc) => lsi_eval_bin_int(op, li, rc, rt)
+            LsiBool(rb) => lsi_eval_bin_int(op, li, rb, rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: type error in integer op '" + op + "'", rt)
+        LsiChar(lc) => match rv
+            LsiChar(rc) => lsi_eval_bin_int(op, lc, rc, rt)
+            LsiInt(ri) => lsi_eval_bin_int(op, lc, ri, rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: type error in char op '" + op + "'", rt)
+        LsiBool(lb) => match rv
+            LsiBool(rb) => lsi_eval_bin_int(op, lb, rb, rt)
+            LsiInt(ri) => lsi_eval_bin_int(op, lb, ri, rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: type error in bool op '" + op + "'", rt)
+        _ =>
+            if op == "<" then lsi_res_ok(LsiBool(if lsi_val_cmp(lv, rv) < 0 then 1 else 0), rt)
+            else if op == ">" then lsi_res_ok(LsiBool(if lsi_val_cmp(lv, rv) > 0 then 1 else 0), rt)
+            else if op == "<=" then lsi_res_ok(LsiBool(if lsi_val_cmp(lv, rv) <= 0 then 1 else 0), rt)
+            else if op == ">=" then lsi_res_ok(LsiBool(if lsi_val_cmp(lv, rv) >= 0 then 1 else 0), rt)
+            else lsi_res_err(rt.source_name + ":1:1: unsupported operand for op '" + op + "'", rt)
+
+## --- Builtin dispatch (strict sandbox allowlist) ----------------------------
+
+fn lsi_as_int(v) = match v
+    LsiInt(n) => n
+    LsiBool(b) => b
+    LsiChar(c) => c
+    LsiF64(b) => f64_int(f64_from_bits(b))
+    _ => 0
+
+fn lsi_as_f64(v) = match v
+    LsiF64(b) => f64_from_bits(b)
+    LsiInt(n) => f64(n)
+    LsiStr(s) => f64(s)
+    LsiRec(tn, items) => if lsi_is_dec_val(v) then f64(lsi_dec_str(items)) else f64(0)
+    _ => f64(0)
+
+fn lsi_as_str(v) = match v
+    LsiStr(s) => s
+    _ => lsi_val_str(v)
+
+fn lsi_eval_builtin(nm, args, rt) =
+    if nm == "_tylist_" or nm == "_constlist_" then
+        let c = lsi_charge(rt, lsi_len(args) * 16) in
+        if not c.ok then lsi_res_err(c.err, c.rt)
+        else lsi_res_ok(lsi_build_list_val(args), c.rt)
+    else if nm == "__lume_global_set" and lsi_len(args) == 2 then
+        match args
+            Cons(LsiInt(slot), Cons(val, Nil)) =>
+                let rt2 = {rt with global_slots: lsi_kv_set(rt.global_slots, str(slot), val)} in
+                lsi_res_ok(val, rt2)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad __lume_global_set", rt)
+    else if nm == "__lume_global_get" and lsi_len(args) == 1 then
+        match args
+            Cons(LsiInt(slot), Nil) =>
+                match lsi_kv_find(rt.global_slots, str(slot))
+                    Some(v) => lsi_res_ok(v, rt)
+                    None => lsi_res_ok(LsiUnit, rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad __lume_global_get", rt)
+    else if nm == "__lume_rec_update" and lsi_len(args) == 2 then
+        match args
+            Cons(LsiRec(tn, base), Cons(LsiRec(tu, upd), Nil)) =>
+                lsi_res_ok(LsiRec(tn, lsi_rec_update(base, upd)), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad __lume_rec_update", rt)
+    else if nm == "__perceus_reuse_1" and lsi_len(args) == 2 then
+        match args
+            Cons(LsiCtor(tag, _), Cons(a0, Nil)) => lsi_res_ok(LsiCtor(tag, [a0]), rt)
+            Cons(_, Cons(a0, Nil)) => lsi_res_ok(a0, rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad __perceus_reuse_1", rt)
+    else if nm == "__perceus_reuse_2" and lsi_len(args) == 3 then
+        match args
+            Cons(LsiCtor(tag, _), Cons(a0, Cons(a1, Nil))) => lsi_res_ok(LsiCtor(tag, [a0, a1]), rt)
+            Cons(_, Cons(a0, Cons(a1, Nil))) => lsi_res_ok(LsiCtor("Cons", [a0, a1]), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad __perceus_reuse_2", rt)
+    else if nm == "__lume_cell_new" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) =>
+                let id = rt.next_cell in
+                let rt2 = {rt with next_cell: id + 1, cells: lsi_kv_set(rt.cells, str(id), v)} in
+                lsi_res_ok(LsiCell(id), rt2)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad __lume_cell_new", rt)
+    else if nm == "__lume_cell_get" and lsi_len(args) == 1 then
+        match args
+            Cons(LsiCell(id), Nil) =>
+                match lsi_kv_find(rt.cells, str(id))
+                    Some(v) => lsi_res_ok(v, rt)
+                    None => lsi_res_ok(LsiUnit, rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad __lume_cell_get", rt)
+    else if nm == "__lume_cell_set" and lsi_len(args) == 2 then
+        match args
+            Cons(LsiCell(id), Cons(v, Nil)) =>
+                let rt2 = {rt with cells: lsi_kv_set(rt.cells, str(id), v)} in
+                lsi_res_ok(v, rt2)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad __lume_cell_set", rt)
+    else if nm == "__lume_p_tbody" and lsi_len(args) == 1 then
+        match args
+            Cons(fval, Nil) =>
+                let r = lsi_call_val(fval, [LsiInt(0)], rt) in
+                if r.ok then lsi_res_ok(LsiCtor("LumeV", [r.val]), r.rt)
+                else if lsi_is_limit_err(r.err) then r
+                else lsi_res_ok(LsiCtor("LumeFail", [LsiStr(r.err)]), r.rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad __lume_p_tbody", rt)
+    else if nm == "emit" and lsi_len(args) == 1 then
+        let s = lsi_as_str(match lsi_nth(args, 0)
+            Some(v) => v
+            None => LsiStr("")) in
+        let c = lsi_charge(rt, count(s)) in
+        if not c.ok then lsi_res_err(c.err, c.rt)
+        else lsi_res_ok(LsiInt(count(s)), {c.rt with prints: Cons(s, c.rt.prints)})
+    else if nm == "ctfail" or nm == "__lume_fail" then
+        let m = match lsi_nth(args, 0)
+            Some(v) => lsi_as_str(v)
+            None => "runtime failure" in
+        lsi_res_err(lsi_err_fmt(rt, m), rt)
+    else if nm == "str" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) =>
+                let s = lsi_val_str(v) in
+                let c = lsi_charge(rt, count(s)) in
+                if not c.ok then lsi_res_err(c.err, c.rt) else lsi_res_ok(LsiStr(s), c.rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad str", rt)
+    else if nm == "toint" and lsi_len(args) == 1 then
+        match args
+            Cons(LsiStr(s), Nil) =>
+                let tr = if __lume_try_begin() == 0 then
+                    let v = toint(s) in
+                    let _e = __lume_try_end() in
+                    {ok: true, val: v, msg: ""}
+                else {ok: false, val: 0, msg: __lume_try_msg()} in
+                if tr.ok then lsi_res_ok(LsiInt(tr.val), rt) else lsi_res_err(lsi_err_fmt(rt, tr.msg), rt)
+            Cons(v, Nil) => lsi_res_ok(LsiInt(lsi_as_int(v)), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad toint", rt)
+    else if (nm == "count" or nm == "len") and lsi_len(args) == 1 then
+        match args
+            Cons(LsiStr(s), Nil) => lsi_res_ok(LsiInt(count(s)), rt)
+            Cons(v, Nil) =>
+                if lsi_is_list_val(v) then lsi_res_ok(LsiInt(lsi_len(lsi_val_list_elems(v, Nil))), rt)
+                else lsi_res_ok(LsiInt(0), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad count", rt)
+    else if nm == "slice" and lsi_len(args) == 3 then
+        match args
+            Cons(LsiStr(s), Cons(a, Cons(b, Nil))) =>
+                let r = slice(s, lsi_as_int(a), lsi_as_int(b)) in
+                let c = lsi_charge(rt, count(r)) in
+                if not c.ok then lsi_res_err(c.err, c.rt) else lsi_res_ok(LsiStr(r), c.rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad slice", rt)
+    else if nm == "at" and lsi_len(args) == 2 then
+        match args
+            Cons(LsiStr(s), Cons(i, Nil)) => lsi_res_ok(LsiStr(at(s, lsi_as_int(i))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad at", rt)
+    else if nm == "ord_at" and lsi_len(args) == 2 then
+        match args
+            Cons(LsiStr(s), Cons(i, Nil)) => lsi_res_ok(LsiInt(ord_at(s, lsi_as_int(i))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad ord_at", rt)
+    else if nm == "ord" and lsi_len(args) == 1 then
+        match args
+            Cons(LsiStr(s), Nil) => lsi_res_ok(LsiInt(ord(s)), rt)
+            Cons(LsiChar(c), Nil) => lsi_res_ok(LsiInt(c), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad ord", rt)
+    else if nm == "chr" and lsi_len(args) == 1 then
+        match args
+            Cons(a, Nil) => lsi_res_ok(LsiStr(chr(lsi_as_int(a))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad chr", rt)
+    else if nm == "isdigit" and lsi_len(args) == 1 then
+        match args
+            Cons(LsiStr(s), Nil) => lsi_res_ok(LsiBool(if isdigit(s) then 1 else 0), rt)
+            Cons(LsiChar(c), Nil) => lsi_res_ok(LsiBool(if c >= 48 and c <= 57 then 1 else 0), rt)
+            _ => lsi_res_ok(LsiBool(0), rt)
+    else if nm == "isnil" and lsi_len(args) == 1 then
+        match args
+            Cons(LsiCtor(tag, _), Nil) => lsi_res_ok(LsiInt(if tag == "Nil" then 1 else 0), rt)
+            _ => lsi_res_ok(LsiInt(0), rt)
+    else if nm == "joinall" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) =>
+                let elems = lsi_val_list_elems(v, Nil) in
+                let s = lsi_join_vals(elems, "") in
+                let c = lsi_charge(rt, count(s)) in
+                if not c.ok then lsi_res_err(c.err, c.rt) else lsi_res_ok(LsiStr(s), c.rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad joinall", rt)
+    else if nm == "__lume_bool" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(v, rt)
+            _ => lsi_res_ok(LsiBool(0), rt)
+    else if nm == "__lume_char" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiChar(lsi_as_int(v)), rt)
+            _ => lsi_res_ok(LsiChar(0), rt)
+    else if nm == "__lume_ischar" and lsi_len(args) == 1 then
+        match args
+            Cons(LsiChar(_), Nil) => lsi_res_ok(LsiInt(1), rt)
+            _ => lsi_res_ok(LsiInt(0), rt)
+    else if nm == "__lume_isdec" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiBool(if lsi_is_dec_val(v) then 1 else 0), rt)
+            _ => lsi_res_ok(LsiBool(0), rt)
+    else if nm == "__lume_try_end" and lsi_len(args) == 0 then
+        lsi_res_ok(LsiInt(0), rt)
+    else if nm == "__lume_try_msg" and lsi_len(args) == 0 then
+        lsi_res_ok(LsiStr(rt.last_try_msg), rt)
+    else if nm == "__lume_kind" and lsi_len(args) == 1 then
+        match args
+            Cons(LsiInt(_), Nil) => lsi_res_ok(LsiInt(0), rt)
+            Cons(LsiBool(_), Nil) => lsi_res_ok(LsiInt(0), rt)
+            Cons(LsiChar(_), Nil) => lsi_res_ok(LsiInt(0), rt)
+            Cons(LsiStr(_), Nil) => lsi_res_ok(LsiInt(1), rt)
+            Cons(LsiCtor(_, _), Nil) => lsi_res_ok(LsiInt(2), rt)
+            Cons(LsiRec(tn, items), Nil) =>
+                if tn == "decimal" or (lsi_kv_has(items, "coefficient") and lsi_kv_has(items, "scale") and lsi_kv_has(items, "precision")) then
+                    lsi_res_ok(LsiInt(4), rt)
+                else lsi_res_ok(LsiInt(3), rt)
+            Cons(LsiF64(_), Nil) => lsi_res_ok(LsiInt(5), rt)
+            _ => lsi_res_ok(LsiInt(0), rt)
+    else if nm == "__lume_isty" and lsi_len(args) == 2 then
+        match args
+            Cons(v, Cons(LsiStr(spec), Nil)) =>
+                lsi_res_ok(LsiBool(if lsi_check_isty(v, spec) then 1 else 0), rt)
+            _ => lsi_res_ok(LsiBool(0), rt)
+    else if nm == "__lume_cmp" and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiInt(lsi_val_cmp(a, b)), rt)
+            _ => lsi_res_ok(LsiInt(0), rt)
+    else if nm == "__lume_rev" and lsi_len(args) == 2 then
+        match args
+            Cons(xs, Cons(acc, Nil)) =>
+                lsi_res_ok(lsi_rev_into_val(xs, acc), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad __lume_rev", rt)
+    else if nm == "f64_from_bits" and lsi_len(args) == 1 then
+        match args
+            Cons(a, Nil) => lsi_res_ok(LsiF64(lsi_as_int(a)), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_from_bits", rt)
+    else if nm == "f64_bits" and lsi_len(args) == 1 then
+        match args
+            Cons(LsiF64(b), Nil) => lsi_res_ok(LsiInt(b), rt)
+            Cons(v, Nil) => lsi_res_ok(LsiInt(f64_bits(lsi_as_f64(v))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_bits", rt)
+    else if nm == "f64" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(lsi_as_f64(v))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64", rt)
+    else if nm == "f64_int" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiInt(f64_int(lsi_as_f64(v))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_int", rt)
+    else if nm == "f64_str" and lsi_len(args) == 2 then
+        match args
+            Cons(v, Cons(p, Nil)) => lsi_res_ok(LsiStr(f64_str(lsi_as_f64(v), lsi_as_int(p))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_str", rt)
+    else if nm == "f64_abs" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(f64_abs(lsi_as_f64(v)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_abs", rt)
+    else if nm == "f64_sqrt" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(f64_sqrt(lsi_as_f64(v)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_sqrt", rt)
+    else if nm == "f64_floor" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(f64_floor(lsi_as_f64(v)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_floor", rt)
+    else if nm == "f64_ceil" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(f64_ceil(lsi_as_f64(v)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_ceil", rt)
+    else if nm == "f64_round" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(f64_round(lsi_as_f64(v)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_round", rt)
+    else if nm == "f64_sin" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(f64_sin(lsi_as_f64(v)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_sin", rt)
+    else if nm == "f64_cos" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(f64_cos(lsi_as_f64(v)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_cos", rt)
+    else if nm == "f64_tan" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(f64_tan(lsi_as_f64(v)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_tan", rt)
+    else if nm == "f64_exp" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(f64_exp(lsi_as_f64(v)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_exp", rt)
+    else if nm == "f64_log" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(f64_log(lsi_as_f64(v)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_log", rt)
+    else if nm == "f64_log10" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiF64(f64_bits(f64_log10(lsi_as_f64(v)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_log10", rt)
+    else if nm == "f64_pow" and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiF64(f64_bits(f64_pow(lsi_as_f64(a), lsi_as_f64(b)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_pow", rt)
+    else if nm == "f64_atan2" and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiF64(f64_bits(f64_atan2(lsi_as_f64(a), lsi_as_f64(b)))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_atan2", rt)
+    else if nm == "f64_is_nan" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(LsiBool(if f64_is_nan(lsi_as_f64(v)) then 1 else 0), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad f64_is_nan", rt)
+    else if (nm == "bit_and" or nm == "bv_and") and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiInt(bit_and(lsi_as_int(a), lsi_as_int(b))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad bit_and", rt)
+    else if (nm == "bit_or" or nm == "bv_or") and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiInt(bit_or(lsi_as_int(a), lsi_as_int(b))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad bit_or", rt)
+    else if (nm == "bit_xor" or nm == "bv_xor") and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiInt(bit_xor(lsi_as_int(a), lsi_as_int(b))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad bit_xor", rt)
+    else if (nm == "bit_shl" or nm == "bv_shl") and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiInt(bit_shl(lsi_as_int(a), lsi_as_int(b))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad bit_shl", rt)
+    else if (nm == "bit_shr" or nm == "bv_shr") and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiInt(bit_shr(lsi_as_int(a), lsi_as_int(b))), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad bit_shr", rt)
+    else if nm == "bit_not" and lsi_len(args) == 1 then
+        match args
+            Cons(a, Nil) => lsi_res_ok(LsiInt(0 - 1 - lsi_as_int(a)), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad bit_not", rt)
+    else if nm == "bv_u8" and lsi_len(args) == 1 then
+        match args
+            Cons(a, Nil) => lsi_res_ok(LsiInt(bit_and(lsi_as_int(a), 255)), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad bv_u8", rt)
+    else if nm == "bv_not" and lsi_len(args) == 1 then
+        match args
+            Cons(a, Nil) => lsi_res_ok(LsiInt(bit_and(0 - 1 - lsi_as_int(a), 255)), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad bv_not", rt)
+    else if nm == "bv_add_u8" and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiInt(bit_and(lsi_as_int(a) +% lsi_as_int(b), 255)), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad bv_add_u8", rt)
+    else if nm == "bv_sub_u8" and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiInt(bit_and(lsi_as_int(a) -% lsi_as_int(b), 255)), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad bv_sub_u8", rt)
+    else if nm == "bv_mul_u8" and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiInt(bit_and(lsi_as_int(a) *% lsi_as_int(b), 255)), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad bv_mul_u8", rt)
+    else if nm == "ct_eq" and lsi_len(args) == 2 then
+        match args
+            Cons(a, Cons(b, Nil)) => lsi_res_ok(LsiInt(if lsi_val_eq(a, b) then 1 else 0), rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad ct_eq", rt)
+    else if nm == "ct_select" and lsi_len(args) == 3 then
+        match args
+            Cons(c, Cons(a, Cons(b, Nil))) => lsi_res_ok(if lsi_val_truthy(c) then a else b, rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad ct_select", rt)
+    else if nm == "__lume_p_mainend" and lsi_len(args) == 1 then
+        match args
+            Cons(v, Nil) => lsi_res_ok(v, rt)
+            _ => lsi_res_ok(LsiUnit, rt)
+    else if nm == "forall_range" and lsi_len(args) == 3 then
+        match args
+            Cons(lo, Cons(hi, Cons(f, Nil))) => lsi_eval_range_pred(lsi_as_int(lo), lsi_as_int(hi), f, true, rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad forall_range", rt)
+    else if nm == "exists_range" and lsi_len(args) == 3 then
+        match args
+            Cons(lo, Cons(hi, Cons(f, Nil))) => lsi_eval_range_pred(lsi_as_int(lo), lsi_as_int(hi), f, false, rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad exists_range", rt)
+    else if lsi_is_blocked_prefix(nm) then
+        lsi_res_err(rt.source_name + ":1:1: sandbox error: '" + nm + "' is blocked unless provided by host", rt)
+    else
+        lsi_res_err(rt.source_name + ":1:1: sandbox error: unknown or disallowed function '" + nm + "'", rt)
+
+fn lsi_build_list_val(args) = match args
+    Nil => LsiCtor("Nil", Nil)
+    Cons(h, t) => LsiCtor("Cons", [h, lsi_build_list_val(t)])
+
+fn lsi_rev_into_val(xs, acc) = match xs
+    LsiCtor(tag, args) =>
+        if tag == "Cons" then
+            match args
+                Cons(h, Cons(t, Nil)) => lsi_rev_into_val(t, LsiCtor("Cons", [h, acc]))
+                _ => acc
+        else acc
+    _ => acc
+
+fn lsi_join_vals(xs, acc) = match xs
+    Nil => acc
+    Cons(h, t) => lsi_join_vals(t, acc + lsi_as_str(h))
+
+fn lsi_check_isty(v, spec) = match v
+    LsiCtor(tag, _) => lsi_has_sub(spec, "," + tag + ",")
+    LsiRec(tn, items) =>
+        let fields_ok = lsi_isty_fields(items, spec) in
+        if lsi_starts(spec, "#") then
+            let c = lsi_find_ch(spec, 44, 1, count(spec)) in
+            let req_tn = if c > 1 then slice(spec, 1, c) else "" in
+            fields_ok and tn == req_tn and lsi_len(items) == lsi_count_commas(slice(spec, c, count(spec)), 0, count(spec) - c, 0) - 1
+        else fields_ok and lsi_len(items) == lsi_count_commas(spec, 0, count(spec), 0) - 1
+    _ => false
+
+fn lsi_isty_fields(items, spec) = match items
+    Nil => true
+    Cons(it, t) => lsi_has_sub(spec, "," + it.k + ",") and lsi_isty_fields(t, spec)
+
+fn lsi_count_commas(s, i, n, acc) =
+    if i >= n then acc
+    else lsi_count_commas(s, i + 1, n, if ord_at(s, i) == 44 then acc + 1 else acc)
+
+fn lsi_eval_range_pred(i, hi, fval, is_all, rt) =
+    if i >= hi then lsi_res_ok(LsiBool(if is_all then 1 else 0), rt)
+    else
+        let r = lsi_call_val(fval, [LsiInt(i)], rt) in
+        if not r.ok then r
+        else if is_all and not lsi_val_truthy(r.val) then lsi_res_ok(LsiBool(0), r.rt)
+        else if not is_all and lsi_val_truthy(r.val) then lsi_res_ok(LsiBool(1), r.rt)
+        else lsi_eval_range_pred(i + 1, hi, fval, is_all, r.rt)
+
+## --- AST Evaluator ----------------------------------------------------------
+
+fn lsi_bind_params(ps, args, env) = match ps
+    Nil => env
+    Cons(p, pr) => match args
+        Cons(a, ar) => lsi_bind_params(pr, ar, lsi_kv_set(env, p, a))
+        Nil => env
+
+fn lsi_call_fn_def(fn_def, args, rt) =
+    let t = lsi_tick(rt) in
+    if not t.ok then lsi_res_err(t.err, t.rt)
+    else
+        let env = lsi_bind_params(fn_def.params, args, Nil) in
+        lsi_eval_expr(fn_def.body, env, t.rt)
+
+fn lsi_call_val(fval, args, rt) =
+    let arity = lsi_len(args) in
+    let disp = "__closure_call_" + str(arity) in
+    match lsi_kv_find(rt.fns, disp)
+        Some(fdef) => lsi_call_fn_def(fdef, Cons(fval, args), rt)
+        None => lsi_res_err(rt.source_name + ":1:1: closure dispatcher '" + disp + "' not found", rt)
+
+fn lsi_call_by_name(nm, args, rt) =
+    if nm == "__lsi_host_var" and lsi_len(args) == 1 then
+        match args
+            Cons(LsiStr(k), Nil) =>
+                match lsi_kv_find(rt.globals, k)
+                    Some(v) => lsi_res_ok(v, rt)
+                    None => lsi_res_ok(LsiUnit, rt)
+            _ => lsi_res_err(rt.source_name + ":1:1: bad __lsi_host_var", rt)
+    else match lsi_kv_find(rt.host_fns, nm)
+        Some(handler) =>
+            let t = lsi_tick(rt) in
+            if not t.ok then lsi_res_err(t.err, t.rt)
+            else
+                let tr = if __lume_try_begin() == 0 then
+                    let v = handler(lsi_unbox_list(args)) in
+                    let _e = __lume_try_end() in
+                    {ok: true, val: v, msg: ""}
+                else {ok: false, val: 0, msg: __lume_try_msg()} in
+                if tr.ok then lsi_res_ok(lsi_box(tr.val), t.rt)
+                else lsi_res_err(lsi_err_fmt(t.rt, tr.msg), t.rt)
+        None =>
+            if lsi_is_ctor(nm) then
+                let c = lsi_charge(rt, 16 + lsi_len(args) * 8) in
+                if not c.ok then lsi_res_err(c.err, c.rt)
+                else lsi_res_ok(LsiCtor(nm, args), c.rt)
+            else
+                match lsi_kv_find(rt.fns, nm)
+                    Some(fdef) => lsi_call_fn_def(fdef, args, rt)
+                    None => lsi_eval_builtin(nm, args, rt)
+
+fn lsi_eval_args(es, env, rt, acc) = match es
+    Nil => {ok: true, vals: lsi_rev(acc), rt: rt, err: ""}
+    Cons(e, rest) =>
+        let r = lsi_eval_expr(e, env, rt) in
+        if not r.ok then {ok: false, vals: Nil, rt: r.rt, err: r.err}
+        else lsi_eval_args(rest, env, r.rt, Cons(r.val, acc))
+
+fn lsi_eval_rec_items(items, env, rt, acc) = match items
+    Nil => {ok: true, items: lsi_rev(acc), rt: rt, err: ""}
+    Cons(it, rest) =>
+        let r = lsi_eval_expr(it.val, env, rt) in
+        if not r.ok then {ok: false, items: Nil, rt: r.rt, err: r.err}
+        else lsi_eval_rec_items(rest, env, r.rt, Cons({k: it.key, v: r.val}, acc))
+
+fn lsi_eval_arms(arms, sc_val, env, rt) = match arms
+    Nil => lsi_res_err(rt.source_name + ":1:1: non-exhaustive match at runtime", rt)
+    Cons(arm, rest) =>
+        let m = lsi_match_pat(arm.pat, sc_val, env) in
+        if m.ok then lsi_eval_expr(arm.body, m.env, rt)
+        else lsi_eval_arms(rest, sc_val, env, rt)
+
+fn lsi_is_try_begin_cond(c) = match c
+    Bin(op, Call(nm, Nil), Num(n)) => op == "==" and nm == "__lume_try_begin" and n == 0
+    _ => false
+
+fn lsi_eval_expr(e, env, rt) =
+    let t = lsi_tick(rt) in
+    if not t.ok then lsi_res_err(t.err, t.rt)
+    else
+        let rt1 = t.rt in
+        match e
+            Num(n) => lsi_res_ok(LsiInt(n), rt1)
+            Str(s) => lsi_res_ok(LsiStr(s), rt1)
+            Var(nm) =>
+                if nm == "true" then lsi_res_ok(LsiBool(1), rt1)
+                else if nm == "false" then lsi_res_ok(LsiBool(0), rt1)
+                else
+                    match lsi_kv_find(env, nm)
+                        Some(v) => lsi_res_ok(v, rt1)
+                        None =>
+                            match lsi_kv_find(rt1.globals, nm)
+                                Some(v) => lsi_res_ok(v, rt1)
+                                None =>
+                                    if lsi_is_ctor(nm) then lsi_res_ok(LsiCtor(nm, Nil), rt1)
+                                    else
+                                        match lsi_kv_find(rt1.fns, nm)
+                                            Some(fdef) =>
+                                                if lsi_len(fdef.params) == 0 then lsi_call_fn_def(fdef, Nil, rt1)
+                                                else lsi_res_err(rt1.source_name + ":1:1: function '" + nm + "' requires arguments", rt1)
+                                            None => lsi_res_err(rt1.source_name + ":1:1: undefined variable '" + nm + "'", rt1)
+            Bin(op, l, r) =>
+                if op == "and" then
+                    let lr = lsi_eval_expr(l, env, rt1) in
+                    if not lr.ok then lr
+                    else if not lsi_val_truthy(lr.val) then lsi_res_ok(LsiBool(0), lr.rt)
+                    else
+                        let rr = lsi_eval_expr(r, env, lr.rt) in
+                        if not rr.ok then rr
+                        else lsi_res_ok(LsiBool(if lsi_val_truthy(rr.val) then 1 else 0), rr.rt)
+                else if op == "or" then
+                    let lr = lsi_eval_expr(l, env, rt1) in
+                    if not lr.ok then lr
+                    else if lsi_val_truthy(lr.val) then lsi_res_ok(LsiBool(1), lr.rt)
+                    else
+                        let rr = lsi_eval_expr(r, env, lr.rt) in
+                        if not rr.ok then rr
+                        else lsi_res_ok(LsiBool(if lsi_val_truthy(rr.val) then 1 else 0), rr.rt)
+                else
+                    let lr = lsi_eval_expr(l, env, rt1) in
+                    if not lr.ok then lr
+                    else
+                        let rr = lsi_eval_expr(r, env, lr.rt) in
+                        if not rr.ok then rr
+                        else lsi_eval_bin(op, lr.val, rr.val, rr.rt)
+            If(c, th, el) =>
+                if lsi_is_tyann_marker(el) then
+                    lsi_eval_expr(th, env, rt1)
+                else if lsi_is_try_begin_cond(c) then
+                    let thr = lsi_eval_expr(th, env, rt1) in
+                    if thr.ok then thr
+                    else if lsi_is_limit_err(thr.err) then thr
+                    else lsi_eval_expr(el, env, {thr.rt with last_try_msg: thr.err})
+                else
+                    let cr = lsi_eval_expr(c, env, rt1) in
+                    if not cr.ok then cr
+                    else if lsi_val_truthy(cr.val) then lsi_eval_expr(th, env, cr.rt)
+                    else lsi_eval_expr(el, env, cr.rt)
+            LetIn(nm, v, b) =>
+                let vr = lsi_eval_expr(v, env, rt1) in
+                if not vr.ok then vr
+                else lsi_eval_expr(b, lsi_kv_set(env, nm, vr.val), vr.rt)
+            Call(nm, args) =>
+                let ar = lsi_eval_args(args, env, rt1, Nil) in
+                if not ar.ok then lsi_res_err(ar.err, ar.rt)
+                else lsi_call_by_name(nm, ar.vals, ar.rt)
+            Rec(items) =>
+                let c = lsi_charge(rt1, 16 + lsi_len(items) * 16) in
+                if not c.ok then lsi_res_err(c.err, c.rt)
+                else
+                    let ir = lsi_eval_rec_items(items, env, c.rt, Nil) in
+                    if not ir.ok then lsi_res_err(ir.err, ir.rt)
+                    else lsi_res_ok(LsiRec("", ir.items), ir.rt)
+            RecT(tn, items) =>
+                let c = lsi_charge(rt1, 16 + lsi_len(items) * 16) in
+                if not c.ok then lsi_res_err(c.err, c.rt)
+                else
+                    let ir = lsi_eval_rec_items(items, env, c.rt, Nil) in
+                    if not ir.ok then lsi_res_err(ir.err, ir.rt)
+                    else lsi_res_ok(LsiRec(tn, ir.items), ir.rt)
+            Field(obj, fnm) =>
+                let orr = lsi_eval_expr(obj, env, rt1) in
+                if not orr.ok then orr
+                else match orr.val
+                    LsiRec(_, items) =>
+                        match lsi_rec_find(items, fnm)
+                            Some(v) => lsi_res_ok(v, orr.rt)
+                            None => lsi_res_err(orr.rt.source_name + ":1:1: record has no field '" + fnm + "'", orr.rt)
+                    _ => lsi_res_err(orr.rt.source_name + ":1:1: cannot read field '" + fnm + "' of non-record", orr.rt)
+            Match(sc, arms) =>
+                let sr = lsi_eval_expr(sc, env, rt1) in
+                if not sr.ok then sr
+                else lsi_eval_arms(arms, sr.val, env, sr.rt)
+            _ => lsi_res_err(rt1.source_name + ":1:1: unsupported AST expression node", rt1)
+
+## --- Program loading & execution --------------------------------------------
+
+fn lsi_collect_fns(prog, fns) = match prog
+    Nil => fns
+    Cons(st, rest) => match st
+        Fn(nm, ps, body) =>
+            lsi_collect_fns(rest, lsi_kv_set(fns, nm, {params: ps, body: body}))
+        _ => lsi_collect_fns(rest, fns)
+
+fn lsi_exec_stmts(prog, rt, last_val) = match prog
+    Nil => lsi_res_ok(last_val, rt)
+    Cons(st, rest) => match st
+        Print(e) =>
+            let r = lsi_eval_expr(e, Nil, rt) in
+            if not r.ok then r
+            else
+                let line = lsi_val_str(r.val) + "\n" in
+                let c = lsi_charge(r.rt, count(line)) in
+                if not c.ok then lsi_res_err(c.err, c.rt)
+                else lsi_exec_stmts(rest, {c.rt with prints: Cons(line, c.rt.prints)}, r.val)
+        ExprS(e) =>
+            let r = lsi_eval_expr(e, Nil, rt) in
+            if not r.ok then r
+            else lsi_exec_stmts(rest, r.rt, r.val)
+        _ => lsi_exec_stmts(rest, rt, last_val)
+
+fn lsi_sync_host_globals(st, host_globals, fns) = match host_globals
+    Nil => fns
+    Cons(p, rest) =>
+        match lsi_kv_find(fns, p.k)
+            Some(fdef) =>
+                if lsi_len(fdef.params) == 0 then
+                    lsi_sync_host_globals(st, rest, lsi_kv_del(fns, p.k, Nil))
+                else lsi_sync_host_globals(st, rest, fns)
+            None => lsi_sync_host_globals(st, rest, fns)
+
+fn lsi_load_named(st, filename, src) =
+    let prep = lsi_prep_source(st, src) in
+    let tr = if __lume_try_begin() == 0 then
+        let p = nf_late(lumec_expand(prep.src)) in
+        let _e = __lume_try_end() in
+        {ok: true, prog: p, msg: ""}
+    else
+        {ok: false, prog: Nil, msg: __lume_try_msg()} in
+    if not tr.ok then
+        let em = lsi_adjust_err(filename, tr.msg, prep.offset) in
+        {ok: false, state: {st with ok: false, error: em, source_name: filename}, value: 0, output: "", error: em, steps: 0, bytes: 0}
+    else
+        let fns0 = lsi_collect_fns(tr.prog, st.fns) in
+        let fns1 = lsi_sync_host_globals(st, st.globals, fns0) in
+        let rt0 = {st with fns: fns1, prints: Nil, steps: 0, bytes: 0, source_name: filename, source_text: src, line_offset: prep.offset, ok: true, error: ""} in
+        let er = lsi_exec_stmts(tr.prog, rt0, LsiUnit) in
+        if not er.ok then
+            let em = lsi_strip_limit(er.err) in
+            let out = joinall(own lsi_rev(er.rt.prints)) in
+            {ok: false, state: {er.rt with ok: false, error: em}, value: 0, output: out, error: em, steps: er.rt.steps, bytes: er.rt.bytes}
+        else
+            let out = joinall(own lsi_rev(er.rt.prints)) in
+            {ok: true, state: {er.rt with ok: true, error: ""}, value: lsi_unbox(er.val), output: out, error: "", steps: er.rt.steps, bytes: er.rt.bytes}
+
+fn lsi_load(st, src) = lsi_load_named(st, st.source_name, src)
+
+fn lsi_call(st, name, args) =
+    let rt0 = {st with prints: Nil, steps: 0, bytes: 0, ok: true, error: ""} in
+    let boxed = lsi_box_list(args) in
+    let r = lsi_call_by_name(name, boxed, rt0) in
+    if not r.ok then
+        let em = lsi_strip_limit(r.err) in
+        let out = joinall(own lsi_rev(r.rt.prints)) in
+        {ok: false, state: {r.rt with ok: false, error: em}, value: 0, output: out, error: em, steps: r.rt.steps, bytes: r.rt.bytes}
+    else
+        let out = joinall(own lsi_rev(r.rt.prints)) in
+        {ok: true, state: {r.rt with ok: true, error: ""}, value: lsi_unbox(r.val), output: out, error: "", steps: r.rt.steps, bytes: r.rt.bytes}
+
+## --- C-ready flat text/int handle wrappers (one function per operation) -----
+## Handle format (plain text, zero mutable host globals):
+##   line 0: "ok=<0|1>\tmax_steps=<n>\tmax_bytes=<n>"
+##   line 1: value (escaped)
+##   line 2: error (escaped)
+##   line 3: globals k=v separated by '\t' (escaped)
+##   line 4+: source text
+
+fn lsi_esc(s) = lsi_esc_go(s, 0, count(s), "")
+
+fn lsi_esc_go(s, i, n, acc) =
+    if i >= n then acc
+    else
+        let c = ord_at(s, i) in
+        let ch = if c == 92 then "\\\\"
+                 else if c == 10 then "\\n"
+                 else if c == 9 then "\\t"
+                 else if c == 13 then "\\r"
+                 else slice(s, i, i + 1) in
+        lsi_esc_go(s, i + 1, n, acc + ch)
+
+fn lsi_unesc(s) = lsi_unesc_go(s, 0, count(s), "")
+
+fn lsi_unesc_go(s, i, n, acc) =
+    if i >= n then acc
+    else if ord_at(s, i) == 92 and i + 1 < n then
+        let d = ord_at(s, i + 1) in
+        let ch = if d == 110 then "\n"
+                 else if d == 116 then "\t"
+                 else if d == 114 then "\r"
+                 else slice(s, i + 1, i + 2) in
+        lsi_unesc_go(s, i + 2, n, acc + ch)
+    else lsi_unesc_go(s, i + 1, n, acc + slice(s, i, i + 1))
+
+fn lsi_c_pack(ok, max_steps, max_bytes, val_s, err_s, globals_s, src) =
+    (if ok then "1" else "0") + "\t" + str(max_steps) + "\t" + str(max_bytes) + "\n" +
+    lsi_esc(val_s) + "\n" +
+    lsi_esc(err_s) + "\n" +
+    globals_s + "\n" +
+    src
+
+fn lsi_c_unpack(h) =
+    let p0 = lsi_find_ch(h, 10, 0, count(h)) in
+    if p0 < 0 then {ok: false, max_steps: 200000, max_bytes: 4194304, val_s: "", err_s: "invalid handle", globals_s: "", src: ""}
+    else
+        let l0 = slice(h, 0, p0) in
+        let parts = lsi_split_ch(l0, 9) in
+        let ok = match lsi_nth(parts, 0)
+            Some(s) => s == "1"
+            None => false in
+        let ms = match lsi_nth(parts, 1)
+            Some(s) => if lsi_is_int_str(s) then toint(s) else 200000
+            None => 200000 in
+        let mb = match lsi_nth(parts, 2)
+            Some(s) => if lsi_is_int_str(s) then toint(s) else 4194304
+            None => 4194304 in
+        let p1 = lsi_find_ch(h, 10, p0 + 1, count(h)) in
+        let val_s = if p1 >= 0 then lsi_unesc(slice(h, p0 + 1, p1)) else "" in
+        let p2 = if p1 >= 0 then lsi_find_ch(h, 10, p1 + 1, count(h)) else 0 - 1 in
+        let err_s = if p2 >= 0 then lsi_unesc(slice(h, p1 + 1, p2)) else "" in
+        let p3 = if p2 >= 0 then lsi_find_ch(h, 10, p2 + 1, count(h)) else 0 - 1 in
+        let globals_s = if p3 >= 0 then slice(h, p2 + 1, p3) else "" in
+        let src = if p3 >= 0 then slice(h, p3 + 1, count(h)) else "" in
+        {ok: ok, max_steps: ms, max_bytes: mb, val_s: val_s, err_s: err_s, globals_s: globals_s, src: src}
+
+fn lsi_c_parse_scalar(s) =
+    if lsi_is_int_str(s) then toint(s)
+    else if s == "true" then true
+    else if s == "false" then false
+    else s
+
+fn lsi_c_apply_globals(st, gs) =
+    let items = lsi_split_ch(gs, 9) in
+    lsi_c_apply_globals_go(st, items)
+
+fn lsi_c_apply_globals_go(st, items) = match items
+    Nil => st
+    Cons(kv, rest) =>
+        let eq = lsi_find_ch(kv, 61, 0, count(kv)) in
+        if eq > 0 then
+            let k = lsi_unesc(slice(kv, 0, eq)) in
+            let v = lsi_unesc(slice(kv, eq + 1, count(kv))) in
+            lsi_c_apply_globals_go(lsi_set(st, k, lsi_c_parse_scalar(v)), rest)
+        else lsi_c_apply_globals_go(st, rest)
+
+fn lsi_c_new() = lsi_c_pack(true, 200000, 4194304, "", "", "", "")
+
+fn lsi_c_limit(h, steps, bytes) =
+    let u = lsi_c_unpack(h) in
+    lsi_c_pack(u.ok, steps, bytes, u.val_s, u.err_s, u.globals_s, u.src)
+
+fn lsi_c_set(h, name, val_s) =
+    let u = lsi_c_unpack(h) in
+    let entry = lsi_esc(name) + "=" + lsi_esc(val_s) in
+    let g2 = if u.globals_s == "" then entry else u.globals_s + "\t" + entry in
+    lsi_c_pack(true, u.max_steps, u.max_bytes, val_s, "", g2, u.src)
+
+fn lsi_c_get(h, name) =
+    let u = lsi_c_unpack(h) in
+    let st = lsi_c_apply_globals(lsi_limit(lsi_new(), u.max_steps, u.max_bytes), u.globals_s) in
+    let g = lsi_get(st, name) in
+    if g.found then lsi_val_str(lsi_box(g.value)) else ""
+
+fn lsi_c_load(h, src) =
+    let u = lsi_c_unpack(h) in
+    let st = lsi_c_apply_globals(lsi_limit(lsi_new(), u.max_steps, u.max_bytes), u.globals_s) in
+    let r = lsi_load(st, src) in
+    lsi_c_pack(r.ok, u.max_steps, u.max_bytes, lsi_val_str(lsi_box(r.value)), r.error, u.globals_s, src)
+
+fn lsi_c_call(h, name, args_s) =
+    let u = lsi_c_unpack(h) in
+    let st0 = lsi_c_apply_globals(lsi_limit(lsi_new(), u.max_steps, u.max_bytes), u.globals_s) in
+    let lr = lsi_load(st0, u.src) in
+    if not lr.ok then lsi_c_pack(false, u.max_steps, u.max_bytes, "", lr.error, u.globals_s, u.src)
+    else
+        let raw_args = if args_s == "" then Nil else lsi_split_ch(args_s, 9) in
+        let parsed = lsi_c_parse_args(raw_args) in
+        let cr = lsi_call(lr.state, name, parsed) in
+        lsi_c_pack(cr.ok, u.max_steps, u.max_bytes, lsi_val_str(lsi_box(cr.value)), cr.error, u.globals_s, u.src)
+
+fn lsi_c_parse_args(xs) = match xs
+    Nil => Nil
+    Cons(s, t) => Cons(lsi_c_parse_scalar(lsi_unesc(s)), lsi_c_parse_args(t))
+
+fn lsi_c_ok(h) = if (lsi_c_unpack(h)).ok then 1 else 0
+fn lsi_c_value(h) = (lsi_c_unpack(h)).val_s
+fn lsi_c_error(h) = (lsi_c_unpack(h)).err_s
+
+## --- Self-tests (differential vs compiled lume_driver run + negatives) -----
+
+fn lsi_test_run_compiled(tag, src) =
+    let base = "build/_lsi_t_" + tag + "_" + str(os_getpid()) in
+    let p = base + ".src" in
+    let po = base + ".out" in
+    let pe = base + ".err" in
+    let _w = fs_write_sync(p, src) in
+    let rc = os_run_capture("build/bin/lume_driver.exe", ["run", p], po, pe) in
+    let out = fs_read_file(po) in
+    let err = fs_read_file(pe) in
+    let _r1 = fs_remove(p) in
+    let _r2 = fs_remove(po) in
+    let _r3 = fs_remove(pe) in
+    {rc: rc, out: out, err: err}
+
+fn lsi_test_diff(tag, src) =
+    let comp = lsi_test_run_compiled(tag, src) in
+    let interp = lsi_load_named(lsi_new(), tag + ".src", src) in
+    comp.rc == 0 and interp.ok and comp.out == interp.output
+
+fn test_lsi_diff_ints_and_strings() =
+    let s1 = "fn fact(n: int) -> int = if n <= 1 then 1 else n * fact(n - 1)\nprint fact(6)\nprint 7 * 6 + 3 - 5\n" in
+    let s2 = "fn greet(who: str) -> str = \"hello, \" + who + \"!\"\nlet g = greet(\"lume\")\nprint g\nprint count(g)\nprint slice(g, 7, 11)\n" in
+    lsi_test_diff("ints", s1) and lsi_test_diff("strs", s2)
+
+fn test_lsi_diff_lists_and_records() =
+    let s1 = "fn sum(xs: list[int]) -> int = match xs\n    Nil => 0\n    Cons(h, t) => h + sum(t)\nlet xs = [10, 20, 30, 40]\nprint sum(xs)\nprint count(xs)\n" in
+    let s2 = "type Pt = {x: int, y: int}\nlet p = Pt{x: 3, y: 4}\nlet q = {p with x: 10}\nprint p.x + p.y\nprint q.x + q.y\n" in
+    lsi_test_diff("lists", s1) and lsi_test_diff("recs", s2)
+
+fn test_lsi_diff_enums_match_and_closures() =
+    let s1 = "type Expr = Lit(int) | Add(Expr, Expr) | Neg(Expr)\nfn eval(e: Expr) -> int = match e\n    Lit(n) => n\n    Add(a, b) => eval(a) + eval(b)\n    Neg(a) => 0 - eval(a)\nprint eval(Add(Lit(10), Neg(Lit(3))))\n" in
+    let s2 = "fn apply(f: fn(int) -> int, x: int) -> int = f(f(x))\nlet k = 5\nprint apply(|v| v + k, 2)\n" in
+    lsi_test_diff("enums", s1) and lsi_test_diff("clos", s2)
+
+fn test_lsi_diff_f64_and_decimal() =
+    let s1 = "let a = f64(1.5)\nlet b = f64(2.25)\nprint a + b\nprint f64_sqrt(f64(9.0))\n" in
+    let s2 = "let p = 19.99\nlet q = 0.01\nprint p + q\n" in
+    lsi_test_diff("f64", s1) and lsi_test_diff("dec", s2)
+
+fn test_lsi_diff_loops_try_and_overflow() =
+    let s1 = "fn sum_to(n: int) -> int =\n    let mut i = 1\n    let mut acc = 0\n    while i <= n\n        acc = acc + i\n        i = i + 1\n    acc\nprint sum_to(10)\n" in
+    let s2 = "let r1 = Err(\"boom\") catch |e| -1\nlet r2 = Ok(42) catch |e| -1\nlet t1 = if __lume_try_begin() == 0 then let v = 10 / 0 in let _e = __lume_try_end() in v else -1\nprint r1\nprint r2\nprint t1\n" in
+    let ov_src = "let big = 9223372036854775807\nprint big + 1\n" in
+    let ov_c = lsi_test_run_compiled("ov", ov_src) in
+    let ov_i = lsi_load_named(lsi_new(), "ov.src", ov_src) in
+    lsi_test_diff("loops", s1) and lsi_test_diff("try", s2) and
+    ov_c.rc != 0 and not ov_i.ok and lsi_has_sub(ov_i.error, "overflow")
+
+fn test_lsi_host_fn_vars_and_call() =
+    let st0 = lsi_new() in
+    let st1 = lsi_set(st0, "bonus", 7) in
+    let st2 = lsi_fn(st1, "host_mul", |xs|
+        match xs
+            Cons(a, Cons(b, Nil)) => a * b
+            _ => 0) in
+    let lr = lsi_load_named(st2, "host.src", "fn compute(x: int) -> int = host_mul(x, 3) + bonus\n") in
+    let cr = if lr.ok then lsi_call(lr.state, "compute", [5]) else lr in
+    let g = lsi_get(cr.state, "bonus") in
+    lr.ok and cr.ok and cr.value == 22 and g.found and g.value == 7
+
+fn test_lsi_c_wrappers() =
+    let h0 = lsi_c_new() in
+    let h1 = lsi_c_limit(h0, 50000, 1048576) in
+    let h2 = lsi_c_set(h1, "base", "100") in
+    let h3 = lsi_c_load(h2, "fn add_base(x: int) -> int = x + base\n") in
+    let h4 = lsi_c_call(h3, "add_base", "23") in
+    let gv = lsi_c_get(h4, "base") in
+    lsi_c_ok(h4) == 1 and lsi_c_value(h4) == "123" and gv == "100"
+
+fn test_lsi_negatives_errors_limits_and_sandbox() =
+    let bad_syn = lsi_load_named(lsi_new(), "bad.src", "fn f(x: int) -> int = x +\n") in
+    let div0 = lsi_load_named(lsi_new(), "div0.src", "print 10 / 0\n") in
+    let st_loop = lsi_limit(lsi_new(), 200, 1048576) in
+    let inf = lsi_load_named(st_loop, "inf.src", "fn loop(n: int) -> int = loop(n + 1)\nprint loop(0)\n") in
+    let try_inf = lsi_load_named(st_loop, "tinf.src", "fn loop(n: int) -> int = loop(n + 1)\nprint (if __lume_try_begin() == 0 then let v = loop(0) in let _e = __lume_try_end() in v else 42)\n") in
+    let st_mem = lsi_limit(lsi_new(), 200000, 128) in
+    let oom = lsi_load_named(st_mem, "oom.src", "fn grow(s: str, n: int) -> str = if n <= 0 then s else grow(s + s, n - 1)\nprint grow(\"abcdef\", 10)\n") in
+    let sb_fs = lsi_load_named(lsi_new(), "sb1.src", "print fs_read_file(\"AGENTS.md\")\n") in
+    let sb_os = lsi_load_named(lsi_new(), "sb2.src", "print os_getpid()\n") in
+    let st_allow = lsi_fn(lsi_new(), "os_getpid", |xs| 777) in
+    let sb_ok = lsi_load_named(st_allow, "sb3.src", "print os_getpid()\n") in
+    not bad_syn.ok and lsi_has_sub(bad_syn.error, "bad.src:") and
+    not div0.ok and lsi_has_sub(div0.error, "div0.src:") and
+    not inf.ok and lsi_has_sub(inf.error, "step limit") and
+    not try_inf.ok and lsi_has_sub(try_inf.error, "step limit") and
+    not oom.ok and lsi_has_sub(oom.error, "memory limit") and
+    not sb_fs.ok and lsi_has_sub(sb_fs.error, "sandbox") and
+    not sb_os.ok and lsi_has_sub(sb_os.error, "sandbox") and
+    sb_ok.ok and sb_ok.output == "777\n"
