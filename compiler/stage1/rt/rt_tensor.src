@@ -1,0 +1,326 @@
+## compiler/stage1/rt/rt_tensor.src -- the loops of std/tensor over the bytes of its arrays. Part of the f64 runtime (rt_lume_f64).
+##
+## __lume_vec(d, a, b, o) -> 0 done, 1 something does not fit, 2 an integer past 64 bits, 3 a division of integers by zero
+##     o[..] = a[..] op b[..] for every index of a shape of at most 8 dimensions. d is a buffer of 64-bit words:
+##       0 the operation; 1, 2, 3 the kinds of a, b and o (0 f32, 1 f64, 2 int, 3 i32, 4 u8); 4 how many dimensions;
+##       5, 6, 7 the element where a, b and o begin; 8.. the dimensions; 16.., 24.., 32.. the steps of a, b and o in elements
+##     A step of 0 repeats an element: that is how a row is added to every row, and, in o, how an axis is summed.
+## __lume_vmm(d, a, b, o) -> the same answers: o[i, j] += the sum over l of a[i, l] * b[l, j], f32 or f64. d:
+##       0 the kind of the three; 1, 2, 3 how many i, l and j; 4, 5, 6 where a goes from: first element, step of i, step of l;
+##       7, 8 b: first element, step of l; 9, 10 o: first element, step of i (b and o go one by one in j)
+## Every element that will be touched is inside its buffer before the first one is. One element at a time here; four f32 or two f64 at a time in
+## rt_xtensor.src, with the same operations in the same order, so the same bits.
+
+fn rtn_w(d, k) = load64(d + 8 + k * 8)
+fn rtn_buf(b) = if b == 0 or bit_and(b, 7) != 0 then 0 else if load8(b) != 15 then 0 else 1
+fn rtn_len(b) = bit_shr(load64(b), 8)
+fn rtn_size(k) = if k == 0 or k == 3 then 4 else if k == 4 then 1 else 8
+
+## the bits of a double from an element; for op classes of integers the integer itself
+fn rtn_ld(p, k, f) =
+    if k == 0 then
+        (if f == 1 then fp_of32(load32(p)) else fp_trunc(fp_of32(load32(p))))
+    else if k == 1 then
+        (if f == 1 then load64(p) else fp_trunc(load64(p)))
+    else if k == 2 then
+        (if f == 1 then fp_of_int(load64(p)) else load64(p))
+    else if k == 3 then
+        let v = load32(p) in
+        let s = if v >= 2147483648 then v - 4294967296 else v in
+        (if f == 1 then fp_of_int(s) else s)
+    else
+        (if f == 1 then fp_of_int(load8(p)) else load8(p))
+## 0 stored, 1 the integer does not fit the element
+fn rtn_st(p, k, f, v) =
+    if k == 0 then
+        let z = store32(p, fp_to32(if f == 1 then v else fp_of_int(v))) in
+        0
+    else if k == 1 then
+        let z = store64(p, if f == 1 then v else fp_of_int(v)) in
+        0
+    else
+        rtn_sti(p, k, if f == 1 then fp_trunc(v) else v, f)
+## (a double past 64 bits, or no number, is the smallest integer after fp_trunc)
+fn rtn_sti(p, k, v, f) =
+    if f == 1 and v == 0 - 9223372036854775807 - 1 then
+        1
+    else if k == 2 then
+        let z = store64(p, v) in
+        0
+    else if k == 3 then
+        if v < 0 - 2147483648 or v > 2147483647 then
+            1
+        else
+            let z = store32(p, v) in
+            0
+    else if v < 0 or v > 255 then
+        1
+    else
+        let z = store8(p, v) in
+        0
+
+## --- two numbers -------------------------------------------------------------------------------------------------------------------
+## the state of a run (s, 64-bit words): 0 the answer, 1 operation, 2 3 4 kinds, 5 class (1 floats), 6 7 8 sizes, 9 control word, 10 11 12
+## steps of the last dimension in bytes; a working area of the x87 at 128
+fn rtn_fop(op, x, y, s) =
+    if op == 0 then fp_add(x, y)
+    else if op == 1 then fp_sub(x, y)
+    else if op == 2 then fp_mul(x, y)
+    else if op == 3 then fp_div(x, y)
+    else if op == 4 then rtn_fmin(x, y, fp_cmp(x, y))
+    else if op == 5 then rtn_fmax(x, y, fp_cmp(x, y))
+    else if op == 6 then rtn_fpow(x, y)
+    else if op == 7 then rtn_frem(x, y)
+    else if op < 16 then fp_of_int(rtn_cmp(op, fp_cmp(x, y)))
+    else rtn_fun(op, x, s)
+fn rtn_fmin(x, y, c) = if c == 2 then fp_add(x, y) else if c < 0 then x else y
+fn rtn_fmax(x, y, c) = if c == 2 then fp_add(x, y) else if c > 0 then x else y
+fn rtn_fpow(x, y) = load64(rtf_pow(x, y) + 8)
+## the remainder has the sign of x, as the % of two numbers
+fn rtn_frem(x, y) = fp_sub(x, fp_mul(rtf_round(fp_div(x, y), 3967), y))
+## 8 < 9 <= 10 == 11 != 12 > 13 >=; c is 2 when one of them is not a number
+fn rtn_cmp(op, c) =
+    if c == 2 then (if op == 11 then 1 else 0)
+    else if op == 8 then (if c < 0 then 1 else 0)
+    else if op == 9 then (if c <= 0 then 1 else 0)
+    else if op == 10 then (if c == 0 then 1 else 0)
+    else if op == 11 then (if c != 0 then 1 else 0)
+    else if op == 12 then (if c > 0 then 1 else 0)
+    else (if c >= 0 then 1 else 0)
+fn rtn_iop(op, x, y, s) =
+    if op == 0 then rtn_iadd(x, y, x + y, s)
+    else if op == 1 then rtn_isub(x, y, x - y, s)
+    else if op == 2 then rtn_imul(x, y, x * y, s)
+    else if op == 3 or op == 7 then rtn_idiv(op, x, y, s)
+    else if op == 4 then (if x < y then x else y)
+    else if op == 5 then (if x > y then x else y)
+    else if op < 16 then rtn_cmp(op, if x < y then 0 - 1 else if x == y then 0 else 1)
+    else if op == 17 then rtn_isub(0, x, 0 - x, s)
+    else if op == 18 then (if x < 0 then rtn_isub(0, x, 0 - x, s) else x)
+    else if op == 20 then (if x > 0 then x else 0)
+    else if op == 28 then (if x > 0 then 1 else if x < 0 then 0 - 1 else 0)
+    else if op == 29 then (if x == 0 then 1 else 0)
+    else x
+fn rtn_bad(s, why) = let z = store64(s, why) in 0
+fn rtn_iadd(x, y, r, s) = if bit_and(bit_xor(x, r), bit_xor(y, r)) < 0 then rtn_bad(s, 2) else r
+fn rtn_isub(x, y, r, s) = if bit_and(bit_xor(x, y), bit_xor(x, r)) < 0 then rtn_bad(s, 2) else r
+fn rtn_imul(x, y, r, s) =
+    if x == 0 or y == 0 then 0
+    else if x == 0 - 1 then rtn_isub(0, y, 0 - y, s)
+    else if y == 0 - 1 then rtn_isub(0, x, 0 - x, s)
+    else if r / y != x then rtn_bad(s, 2)
+    else r
+fn rtn_idiv(op, x, y, s) =
+    if y == 0 then rtn_bad(s, 3)
+    else if y == 0 - 1 then (if op == 7 then 0 else rtn_isub(0, x, 0 - x, s))
+    else if op == 3 then x / y
+    else x % y
+
+## --- one number: 16 as it is, 17 -x, 18 |x|, 19 the square root, 20 max(x, 0), 21 e^x, 22 ln, 23 sin, 24 cos, 25 tanh, 26 1 / (1 + e^-x), 27 down to an integer,
+## 28 the sign, 29 is it zero, 30 up to an integer, 31 to the nearest integer
+fn rtn_fun(op, x, s) =
+    if op == 16 then x
+    else if op == 17 then bit_xor(x, 0 - 9223372036854775807 - 1)
+    else if op == 18 then bit_and(x, 9223372036854775807)
+    else if op == 19 then fp_sqrt(x)
+    else if op == 20 then rtn_relu(x, fp_cmp(x, 0))
+    else if op == 21 then rtn_exp(x, s + 128)
+    else if op == 22 then rtn_x87(x, 3, s + 128)
+    else if op == 23 then rtn_x87(x, 0, s + 128)
+    else if op == 24 then rtn_x87(x, 1, s + 128)
+    else if op == 25 then rtn_tanh(x, s + 128)
+    else if op == 26 then rtn_sigm(x, s + 128)
+    else if op == 27 then rtf_round(x, 1919)
+    else if op == 30 then rtf_round(x, 2943)
+    else if op == 31 then load64(rtf_fround(x) + 8)
+    else rtn_fun2(op, x, fp_cmp(x, 0))
+fn rtn_fun2(op, x, c) = if op == 29 then (if c == 0 then 4607182418800017408 else 0) else if c == 2 then x else if c == 0 then 0 else fp_of_int(c)
+fn rtn_relu(x, c) = if c < 0 then 0 else x
+## (the working area m: 160 bytes; the control word is the one of 64-bit mantissas for the whole run)
+fn rtn_exp(x, m) =
+    let a = x87_ldd(m, x) in
+    let c = x87_const(m + 16, 2) in
+    let p = x87_mul(m + 80, m + 16, m) in
+    rtf_pow2(m + 80)
+fn rtn_x87(x, k, m) = let a = x87_ldd(m, x) in rtf_unop(m, k)
+## 1 - 2 / (e^2x + 1); the numbers near zero by x - x^3 / 3 + 2 x^5 / 15 - 17 x^7 / 315
+fn rtn_tanh(x, m) =
+    let a = bit_and(x, 9223372036854775807) in
+    if a < 4576918229304087675 then
+        let q = fp_mul(x, x) in
+        fp_sub(x, fp_mul(fp_mul(x, q), fp_sub(4599676419421066581, fp_mul(q, fp_sub(4593971859893063953, fp_mul(q, 4587938466106554908))))))
+    else if a > 4626322717216342016 then
+        (if a > 9218868437227405312 then x else if x < 0 then 0 - 4616189618054758400 else 4607182418800017408)
+    else
+        fp_sub(4607182418800017408, fp_div(4611686018427387904, fp_add(rtn_exp(fp_add(x, x), m), 4607182418800017408)))
+fn rtn_sigm(x, m) = fp_div(4607182418800017408, fp_add(4607182418800017408, rtn_exp(bit_xor(x, 0 - 9223372036854775807 - 1), m)))
+
+## --- a row, and the rows ----------------------------------------------------------------------------------------------------
+fn rtn_row(s, pa, pb, po, n) =
+    if n <= 0 then
+        0
+    else
+        let f = load64(s + 40) in
+        let x = rtn_ld(pa, load64(s + 16), f) in
+        let y = rtn_ld(pb, load64(s + 24), f) in
+        let op = load64(s + 8) in
+        let r = if f == 1 then rtn_fop(op, x, y, s) else rtn_iop(op, x, y, s) in
+        let w = rtn_st(po, load64(s + 32), f, r) in
+        let z = if w != 0 then rtn_bad(s, 2) else 0 in
+        rtn_row(s, pa + load64(s + 80), pb + load64(s + 88), po + load64(s + 96), n - 1)
+## 14: o = b where a is not zero
+fn rtn_put(s, pa, pb, po, n) =
+    if n <= 0 then
+        0
+    else
+        let c = rtn_ld(pa, load64(s + 16), 0) in
+        let f = load64(s + 40) in
+        let w = if c != 0 then rtn_st(po, load64(s + 32), f, rtn_ld(pb, load64(s + 24), f)) else 0 in
+        let z = if w != 0 then rtn_bad(s, 2) else 0 in
+        rtn_put(s, pa + load64(s + 80), pb + load64(s + 88), po + load64(s + 96), n - 1)
+## a sum along the row: the numbers are added as doubles and the total goes into the element
+fn rtn_sum(s, pb, n, acc) = if n <= 0 then acc else rtn_sum(s, pb + load64(s + 88), n - 1, fp_add(acc, rtn_ld(pb, load64(s + 24), 1)))
+fn rtn_one(s, pa, pb, po, n) =
+    if load64(s + 8) == 14 then
+        rtn_put(s, pa, pb, po, n)
+    else if load64(s + 8) == 0 and load64(s + 40) == 1 and load64(s + 96) == 0 and load64(s + 80) == 0 and pa == po then
+        rtn_st(po, load64(s + 32), 1, rtn_sum(s, pb, n, rtn_ld(pa, load64(s + 16), 1)))
+    else
+        let k = __rt_xt_row(s, pa, pb, po, n) in
+        rtn_row(s, pa + k * load64(s + 80), pb + k * load64(s + 88), po + k * load64(s + 96), n - k)
+## dimension k of the shape, the places of the three in bytes
+fn rtn_go(d, s, k, pa, pb, po) =
+    let n = rtn_w(d, 8 + k) in
+    if k + 1 >= rtn_w(d, 4) then
+        rtn_one(s, pa, pb, po, n)
+    else
+        rtn_dim(d, s, k * 1099511627776 + n, pa, pb, po)
+fn rtn_dim(d, s, kn, pa, pb, po) =
+    if bit_and(kn, 1099511627775) == 0 then
+        0
+    else
+        let k = bit_shr(kn, 40) in
+        let z = rtn_go(d, s, k + 1, pa, pb, po) in
+        rtn_dim(d, s, kn - 1, pa + rtn_w(d, 16 + k) * load64(s + 48), pb + rtn_w(d, 24 + k) * load64(s + 56), po + rtn_w(d, 32 + k) * load64(s + 64))
+
+## --- does it fit ------------------------------------------------------------------------------------------------------------
+fn rtn_lim(x) = if x > 0 - 2147483648 and x < 2147483648 then 1 else 0
+## 1 when every element from `at`, along the dimensions k.. with the steps at word w, is inside a buffer of m elements
+fn rtn_in(d, w, k, lo, hi, m) =
+    if k >= rtn_w(d, 4) then
+        (if lo >= 0 and hi < m then 1 else 0)
+    else
+        let n = rtn_w(d, 8 + k) in
+        let t = rtn_w(d, w + k) in
+        if n < 1 or n > 2147483648 or rtn_lim(t) == 0 or n * (if t < 0 then 0 - t else t) > 1099511627776 then
+            0
+        else if t < 0 then
+            rtn_in(d, w, k + 1, lo + (n - 1) * t, hi, m)
+        else
+            rtn_in(d, w, k + 1, lo, hi + (n - 1) * t, m)
+fn rtn_empty(d, k) = if k >= rtn_w(d, 4) then 0 else if rtn_w(d, 8 + k) == 0 then 1 else rtn_empty(d, k + 1)
+fn rtn_fit(d, j, b) =
+    let k = rtn_w(d, 1 + j) in
+    let o = rtn_w(d, 5 + j) in
+    if k < 0 or k > 4 or rtn_lim(o) == 0 or rtn_buf(b) == 0 then 0 else rtn_in(d, 16 + 8 * j, 0, o, o, rtn_len(b) / rtn_size(k))
+
+fn __lume_vec(d, a, b, o) =
+    if rtn_buf(d) == 0 then
+        mkint(1)
+    else if rtn_len(d) < 320 or rtn_w(d, 0) < 0 or rtn_w(d, 0) > 31 or rtn_w(d, 4) < 1 or rtn_w(d, 4) > 8 then
+        mkint(1)
+    else if rtn_empty(d, 0) == 1 then
+        mkint(0)
+    else if rtn_fit(d, 0, a) == 0 or rtn_fit(d, 1, b) == 0 or rtn_fit(d, 2, o) == 0 then
+        mkint(1)
+    else
+        rtn_run(d, a, b, o, __lume_alloc_a(320), x87_getcw())
+fn rtn_run(d, a, b, o, s, cw) =
+    let op = rtn_w(d, 0) in
+    let ka = rtn_w(d, 1) in
+    let kb = rtn_w(d, 2) in
+    let ko = rtn_w(d, 3) in
+    let l = rtn_w(d, 4) - 1 in
+    let z0 = store64(s, 0) in
+    let z1 = store64(s + 8, op) in
+    let z2 = store64(s + 16, ka) in
+    let z3 = store64(s + 24, kb) in
+    let z4 = store64(s + 32, ko) in
+    let z5 = store64(s + 40, if kb < 2 or ko < 2 or (ka < 2 and op != 14) then 1 else 0) in
+    let z6 = store64(s + 48, rtn_size(ka)) in
+    let z7 = store64(s + 56, rtn_size(kb)) in
+    let z8 = store64(s + 64, rtn_size(ko)) in
+    let za = store64(s + 80, rtn_w(d, 16 + l) * rtn_size(ka)) in
+    let zb = store64(s + 88, rtn_w(d, 24 + l) * rtn_size(kb)) in
+    let zc = store64(s + 96, rtn_w(d, 32 + l) * rtn_size(ko)) in
+    let w = if op >= 21 and op <= 26 then x87_setcw(895) else 0 in
+    let g = rtn_go(d, s, 0, a + 8 + rtn_w(d, 5) * rtn_size(ka), b + 8 + rtn_w(d, 6) * rtn_size(kb), o + 8 + rtn_w(d, 7) * rtn_size(ko)) in
+    let q = x87_setcw(cw) in
+    mkint(load64(s))
+
+## --- the product of two matrices ---------------------------------------------------------------------------------------------------
+## o[j] += c * b[j], n of them from the place where the four at a time stopped
+fn rtn_axpy(k, c, pb, po, n) =
+    if n <= 0 then
+        0
+    else if k == 0 then
+        let z = store32(po, fp_to32(fp_add(fp_of32(load32(po)), fp_of32(fp_to32(fp_mul(c, fp_of32(load32(pb)))))))) in
+        rtn_axpy(k, c, pb + 4, po + 4, n - 1)
+    else
+        let z = store64(po, fp_add(load64(po), fp_mul(c, load64(pb)))) in
+        rtn_axpy(k, c, pb + 8, po + 8, n - 1)
+fn rtn_mml(s, pa, pb, po, l) =
+    if l <= 0 then
+        0
+    else
+        let k = load64(s) in
+        let n = load64(s + 8) in
+        let q = if l >= 4 then __rt_xt_four(s, pa, pb, po, n) else 0 in
+        if q > 0 then
+            let r = rtn_rest4(s, pa, pb, po, q) in
+            rtn_mml(s, pa + 4 * load64(s + 16), pb + 4 * load64(s + 24), po, l - 4)
+        else
+            let z = rtn_axpy(k, rtn_ld(pa, k, 1), pb, po, n) in
+            rtn_mml(s, pa + load64(s + 16), pb + load64(s + 24), po, l - 1)
+## the columns left after the q that four rows at a time did
+fn rtn_rest4(s, pa, pb, po, q) = if q >= load64(s + 8) then 0 else rtn_rest1(s, pa, pb + q * load64(s + 32), po + q * load64(s + 32), load64(s + 8) - q, 4)
+fn rtn_rest1(s, pa, pb, po, n, l) =
+    if l <= 0 then
+        0
+    else
+        let z = rtn_axpy(load64(s), rtn_ld(pa, load64(s), 1), pb, po, n) in
+        rtn_rest1(s, pa + load64(s + 16), pb + load64(s + 24), po, n, l - 1)
+fn rtn_mmi(s, pa, pb, po, i) =
+    if i <= 0 then
+        0
+    else
+        let z = rtn_mml(s, pa, pb, po, load64(s + 56)) in
+        rtn_mmi(s, pa + load64(s + 40), pb, po + load64(s + 48), i - 1)
+## the largest element of a side: from o, n1 steps of t1 and n2 steps of t2, none of them backwards
+fn rtn_far(o, n1, t1, n2, t2) = if o < 0 or rtn_lim(o) == 0 or t1 < 0 or t2 < 0 or rtn_lim(t1) == 0 or rtn_lim(t2) == 0 or n1 > 1073741824 or n2 > 1073741824 then 4611686018427387904 else o + (n1 - 1) * t1 + (n2 - 1) * t2
+fn __lume_vmm(d, a, b, o) =
+    if rtn_buf(d) == 0 or rtn_buf(a) == 0 or rtn_buf(b) == 0 or rtn_buf(o) == 0 then
+        mkint(1)
+    else if rtn_len(d) < 88 then
+        mkint(1)
+    else if rtn_w(d, 0) < 0 or rtn_w(d, 0) > 1 or rtn_w(d, 1) < 0 or rtn_w(d, 2) < 0 or rtn_w(d, 3) < 0 then
+        mkint(1)
+    else if rtn_w(d, 1) == 0 or rtn_w(d, 2) == 0 or rtn_w(d, 3) == 0 then
+        mkint(0)
+    else
+        rtn_mmc(d, a, b, o, rtn_size(rtn_w(d, 0)))
+fn rtn_mmc(d, a, b, o, z) =
+    if rtn_far(rtn_w(d, 4), rtn_w(d, 1), rtn_w(d, 5), rtn_w(d, 2), rtn_w(d, 6)) >= rtn_len(a) / z or rtn_far(rtn_w(d, 7), rtn_w(d, 2), rtn_w(d, 8), rtn_w(d, 3), 1) >= rtn_len(b) / z or rtn_far(rtn_w(d, 9), rtn_w(d, 1), rtn_w(d, 10), rtn_w(d, 3), 1) >= rtn_len(o) / z then
+        mkint(1)
+    else
+        let s = __lume_alloc_a(64) in
+        let z0 = store64(s, rtn_w(d, 0)) in
+        let z1 = store64(s + 8, rtn_w(d, 3)) in
+        let z2 = store64(s + 16, rtn_w(d, 6) * z) in
+        let z3 = store64(s + 24, rtn_w(d, 8) * z) in
+        let z4 = store64(s + 32, z) in
+        let z5 = store64(s + 40, rtn_w(d, 5) * z) in
+        let z6 = store64(s + 48, rtn_w(d, 10) * z) in
+        let z7 = store64(s + 56, rtn_w(d, 2)) in
+        let g = rtn_mmi(s, a + 8 + rtn_w(d, 4) * z, b + 8 + rtn_w(d, 7) * z, o + 8 + rtn_w(d, 9) * z, rtn_w(d, 1)) in
+        mkint(0)

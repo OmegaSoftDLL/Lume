@@ -64,10 +64,10 @@ fn nda_to_f64(x) = f64(x)
 
 ## --- IEEE-754 binary32 <-> binary64 exact bit conversion ---------------------
 
-fn nda_dtype_size(dt) =
-    if dt == "f32" then 4
-    else if dt == "f64" then 8
-    else ctfail("ndarray: unsupported dtype '" + str(dt) + "' (expected \"f32\" or \"f64\")\n")
+## the kind of an element for the loops of the runtime: f32 0, f64 1, int 2, i32 3, u8 and bool 4
+fn nda_kind(dt) = if dt == "f32" then 0 else if dt == "f64" then 1 else if dt == "int" then 2 else if dt == "i32" then 3 else if dt == "u8" or dt == "bool" then 4 else ctfail("ndarray: unsupported dtype '" + str(dt) + "' (f32, f64, int, i32, u8 or bool)\n")
+fn nda_dtype_size(dt) = let k = nda_kind(dt) in if k == 0 or k == 3 then 4 else if k == 4 then 1 else 8
+fn nda_isf(dt) = dt == "f32" or dt == "f64"
 
 fn nda_read_u32le(b, off) =
     buf_get(b, off) +
@@ -160,12 +160,22 @@ fn nda_f64_bits_to_f32(b64) =
 
 fn nda_buf_read_val(buf, dt, elem_idx) =
     if dt == "f64" then f64_from_bits(buf_get_u64le(buf, elem_idx * 8))
-    else f64_from_bits(nda_f32_to_f64_bits(nda_read_u32le(buf, elem_idx * 4)))
+    else if dt == "f32" then f64_from_bits(nda_f32_to_f64_bits(nda_read_u32le(buf, elem_idx * 4)))
+    else if dt == "int" then buf_get_u64le(buf, elem_idx * 8)
+    else if dt == "i32" then nda_sign_i32(nda_read_u32le(buf, elem_idx * 4))
+    else buf_get(buf, elem_idx)
 
 fn nda_buf_write_val(buf, dt, elem_idx, v) =
-    let vf = nda_to_f64(v) in
-    if dt == "f64" then buf_set_u64le(buf, elem_idx * 8, f64_bits(vf))
-    else nda_write_u32le(buf, elem_idx * 4, nda_f64_bits_to_f32(f64_bits(vf)))
+    if dt == "f64" then buf_set_u64le(buf, elem_idx * 8, f64_bits(nda_to_f64(v)))
+    else if dt == "f32" then nda_write_u32le(buf, elem_idx * 4, nda_f64_bits_to_f32(f64_bits(nda_to_f64(v))))
+    else nda_write_int(buf, dt, elem_idx, nda_to_int(v))
+fn nda_to_int(v) = if __lume_kind(v) == 5 then f64_int(v) else if __lume_kind(v) == 4 then f64_int(f64(v)) else v + 0
+fn nda_write_int(buf, dt, i, v) =
+    if dt == "int" then buf_set_u64le(buf, i * 8, v)
+    else if dt == "i32" then
+        if v < 0 - 2147483648 or v > 2147483647 then ctfail("ndarray: " + str(v) + " does not fit i32\n") else nda_write_u32le(buf, i * 4, v)
+    else if v < 0 or v > (if dt == "bool" then 1 else 255) then ctfail("ndarray: " + str(v) + " does not fit " + dt + "\n")
+    else buf_set(buf, i, v)
 
 ## --- Shape, strides & dense N-D array construction ---------------------------
 
@@ -180,21 +190,67 @@ fn nda_contig_strides_rev(rev_shape, mult, acc) = match rev_shape
 ## Compute row-major (C-contiguous) element strides for `shape`.
 fn nda_contig_strides(shape) = nda_contig_strides_rev(nda_rev(shape), 1, Nil)
 
-fn nda_fill_loop(buf, dt, i, n, v) =
-    if i >= n then buf
-    else
-        let _w = nda_buf_write_val(buf, dt, i, v) in
-        nda_fill_loop(buf, dt, i + 1, n, v)
-
 ## Return a new dense array filled with `val` (`"f32"` or `"f64"`).
 fn nda_full(shape, val, dtype) =
     let _c = nda_check_shape(shape) in
-    let esz = nda_dtype_size(dtype) in
-    let n = nda_prod(shape) in
-    let b = buf_new(n * esz) in
-    let vf = nda_to_f64(val) in
-    let _f = if f64_bits(vf) == 0 then b else nda_fill_loop(b, dtype, 0, n, vf) in
-    {dtype: dtype, shape: shape, strides: nda_contig_strides(shape), offset: 0, buf: b}
+    let z = {dtype: dtype, shape: shape, strides: nda_contig_strides(shape), offset: 0, buf: buf_new(nda_prod(shape) * nda_dtype_size(dtype))} in
+    if __lume_kind(val) == 0 and val == 0 or __lume_kind(val) == 5 and f64_bits(val) == 0 then z
+    else let one = nda_single(val, dtype) in nda_loop(16, one, nda_zeros_like(shape), one, nda_zeros_like(shape), z, shape)
+## an array of one element, which a step of 0 repeats
+fn nda_single(v, dtype) = let b = buf_new(nda_dtype_size(dtype)) in let w = nda_buf_write_val(b, dtype, 0, v) in {dtype: dtype, shape: Nil, strides: Nil, offset: 0, buf: b}
+fn nda_zeros_like(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(0, nda_zeros_like(t))
+
+## --- the loops of the runtime --------------------------------------------------------------------------------------------------
+## The dimensions with the steps of the three arrays, the last one first, where those that run on from one another are one.
+fn nda_dims(sh, sa, sb, so, acc) = match sh
+    Nil        => acc
+    Cons(n, t) => nda_dims(t, nda_tl(sa), nda_tl(sb), nda_tl(so), Cons({n: n, a: nda_hd(sa), b: nda_hd(sb), o: nda_hd(so)}, acc))
+fn nda_hd(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => h
+fn nda_tl(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => t
+fn nda_join(ds, acc) = match ds
+    Nil        => acc
+    Cons(d, t) => if d.n == 1 then nda_join(t, acc) else match acc
+        Nil        => nda_join(t, Cons(d, Nil))
+        Cons(i, r) => nda_join(t, if d.a == i.a * i.n and d.b == i.b * i.n and d.o == i.o * i.n then Cons({n: d.n * i.n, a: i.a, b: i.b, o: i.o}, r) else Cons(d, acc))
+fn nda_desc(d, ds, k) = match ds
+    Nil        => k
+    Cons(h, t) =>
+        if k > 7 then ctfail("ndarray: more than 8 dimensions that do not run on from one another\n")
+        else
+            let a = nda_word(d, 8 + k, h.n) in
+            let b = nda_word(d, 16 + k, h.a) in
+            let c = nda_word(d, 24 + k, h.b) in
+            let e = nda_word(d, 32 + k, h.o) in
+            nda_desc(d, t, k + 1)
+fn nda_word(d, k, v) = let z = buf_set_u64le(d, k * 8, v) in 0
+## o = a op b over `shape`; sa, sb: the steps of a and b there. The operations are the numbers of rt_tensor.src. Answers o.
+fn nda_loop(op, a, sa, b, sb, o, shape) =
+    let d = buf_new(320) in
+    let ds = nda_join(nda_dims(shape, sa, sb, o.strides, Nil), Nil) in
+    let n = nda_desc(d, if ds == Nil then Cons({n: 1, a: 0, b: 0, o: 0}, Nil) else ds, 0) in
+    let w0 = nda_word(d, 0, op) in
+    let w1 = nda_word(d, 1, nda_kind(a.dtype)) in
+    let w2 = nda_word(d, 2, nda_kind(b.dtype)) in
+    let w3 = nda_word(d, 3, nda_kind(o.dtype)) in
+    let w4 = nda_word(d, 4, n) in
+    let w5 = nda_word(d, 5, a.offset) in
+    let w6 = nda_word(d, 6, b.offset) in
+    let w7 = nda_word(d, 7, o.offset) in
+    let r = __lume_vec(d, a.buf, b.buf, o.buf) in
+    if r == 0 then o
+    else if r == 2 then ctfail("ndarray: a number does not fit " + o.dtype + "\n")
+    else if r == 3 then ctfail("ndarray: division by zero\n")
+    else ctfail("ndarray: an array does not fit its buffer\n")
+fn nda_new(shape, dtype) = {dtype: dtype, shape: shape, strides: nda_contig_strides(shape), offset: 0, buf: buf_new(nda_prod(shape) * nda_dtype_size(dtype))}
+## a op b with the shapes spread over one another, as elements of `dt`
+fn nda_bin(op, a, b, dt) = let sh = nda_broadcast_shape(a.shape, b.shape) in nda_loop(op, a, nda_bcast_strides(a, sh), b, nda_bcast_strides(b, sh), nda_new(sh, dt), sh)
+fn nda_un(op, a, dt) = nda_loop(op, a, a.strides, a, a.strides, nda_new(a.shape, dt), a.shape)
 
 ## Return a new dense array filled with 0.0.
 fn nda_zeros(shape, dtype) = nda_full(shape, 0.0, dtype)
@@ -290,7 +346,7 @@ fn nda_set(a, idxs, val) =
     let _w = nda_buf_write_val(a.buf, a.dtype, off, val) in
     a
 
-fn nda_promote_dt(a, b) = if a == "f64" or b == "f64" then "f64" else "f32"
+fn nda_promote_dt(a, b) = if a == b then a else if a == "f64" or b == "f64" then "f64" else if a == "f32" or b == "f32" then "f32" else "int"
 
 fn nda_lin_to_off(shape, strides, lin, rev_acc) = match shape
     Nil        => rev_acc
@@ -306,25 +362,10 @@ fn nda_elem_off(a, lin) =
 
 fn nda_is_contig(a) = a.offset == 0 and nda_eq_int_list(a.strides, nda_contig_strides(a.shape)) and buf_len(a.buf) == nda_numel(a) * nda_dtype_size(a.dtype)
 
-fn nda_copy_lp(src, dst_buf, dst_dt, i, n) =
-    if i >= n then dst_buf
-    else
-        let v = nda_buf_read_val(src.buf, src.dtype, nda_elem_off(src, i)) in
-        let _w = nda_buf_write_val(dst_buf, dst_dt, i, v) in
-        nda_copy_lp(src, dst_buf, dst_dt, i + 1, n)
-
 ## Return a contiguous copy of `a` (always allocates a fresh buffer).
-fn nda_contiguous(a) =
-    let n = nda_numel(a) in
-    let b = buf_new(n * nda_dtype_size(a.dtype)) in
-    let _c = nda_copy_lp(a, b, a.dtype, 0, n) in
-    {dtype: a.dtype, shape: a.shape, strides: nda_contig_strides(a.shape), offset: 0, buf: b}
+fn nda_contiguous(a) = nda_un(16, a, a.dtype)
 
-fn nda_cast(a, dtype) =
-    let n = nda_numel(a) in
-    let b = buf_new(n * nda_dtype_size(dtype)) in
-    let _c = nda_copy_lp(a, b, dtype, 0, n) in
-    {dtype: dtype, shape: a.shape, strides: nda_contig_strides(a.shape), offset: 0, buf: b}
+fn nda_cast(a, dtype) = if dtype == "bool" and a.dtype != "bool" then nda_bin(11, a, nda_single(0, a.dtype), "bool") else nda_un(16, a, dtype)
 
 fn nda_to_flat_lp(a, i, n, acc) =
     if i >= n then nda_rev(acc)
@@ -361,30 +402,11 @@ fn nda_bcast_strides_rev(rsrc, rsts, rdst, acc) = match rdst
 fn nda_bcast_strides(src, dst_shape) =
     nda_bcast_strides_rev(nda_rev(src.shape), nda_rev(src.strides), nda_rev(dst_shape), Nil)
 
-fn nda_bin_op(op, x, y) =
-    if op == "add" then x + y
-    else if op == "sub" then x - y
-    else if op == "mul" then x * y
-    else x / y
-
-fn nda_bin_lp(st, i, n) =
-    if i >= n then st.out
-    else
-        let oa = nda_lin_to_off(st.rshape, st.ras, i, st.a.offset) in
-        let ob = nda_lin_to_off(st.rshape, st.rbs, i, st.b.offset) in
-        let va = nda_buf_read_val(st.a.buf, st.a.dtype, oa) in
-        let vb = nda_buf_read_val(st.b.buf, st.b.dtype, ob) in
-        let _w = nda_buf_write_val(st.out, st.dt, i, nda_bin_op(st.op, va, vb)) in
-        nda_bin_lp(st, i + 1, n)
-
 fn nda_binary(a, b, op) =
-    let out_shape = nda_broadcast_shape(a.shape, b.shape) in
     let dt = nda_promote_dt(a.dtype, b.dtype) in
-    let n = nda_prod(out_shape) in
-    let out_buf = buf_new(n * nda_dtype_size(dt)) in
-    let st = {a: a, b: b, op: op, dt: dt, out: out_buf, rshape: nda_rev(out_shape), ras: nda_rev(nda_bcast_strides(a, out_shape)), rbs: nda_rev(nda_bcast_strides(b, out_shape))} in
-    let _r = nda_bin_lp(st, 0, n) in
-    {dtype: dt, shape: out_shape, strides: nda_contig_strides(out_shape), offset: 0, buf: out_buf}
+    let k = if op == "add" then 0 else if op == "sub" then 1 else if op == "mul" then 2 else 3 in
+    nda_bin(k, nda_as(a, dt), nda_as(b, dt), if k == 3 and nda_isf(dt) == false then "f64" else if dt == "u8" or dt == "bool" or dt == "i32" then "int" else dt)
+fn nda_as(a, dt) = if a.dtype == dt then a else nda_cast(a, dt)
 
 ## Elementwise addition with NumPy broadcasting.
 fn nda_add(a, b) = nda_binary(a, b, "add")
@@ -395,26 +417,9 @@ fn nda_mul(a, b) = nda_binary(a, b, "mul")
 ## Elementwise division with NumPy broadcasting.
 fn nda_div(a, b) = nda_binary(a, b, "div")
 
-fn nda_un_op(op, x, k) =
-    if op == "neg" then 0.0 - x
-    else if op == "scale" then x * k
-    else if op == "relu" then (if x > 0.0 then x else 0.0)
-    else if op == "exp" then f64_exp(x)
-    else if op == "log" then f64_log(x)
-    else x
-
-fn nda_un_lp(a, out, op, k, i, n) =
-    if i >= n then out
-    else
-        let v = nda_buf_read_val(a.buf, a.dtype, nda_elem_off(a, i)) in
-        let _w = nda_buf_write_val(out, a.dtype, i, nda_un_op(op, v, k)) in
-        nda_un_lp(a, out, op, k, i + 1, n)
-
 fn nda_unary(a, op, k) =
-    let n = nda_numel(a) in
-    let out = buf_new(n * nda_dtype_size(a.dtype)) in
-    let _r = nda_un_lp(a, out, op, nda_to_f64(k), 0, n) in
-    {dtype: a.dtype, shape: a.shape, strides: nda_contig_strides(a.shape), offset: 0, buf: out}
+    if op == "scale" then nda_bin(2, a, nda_single(k, a.dtype), a.dtype)
+    else nda_un(if op == "neg" then 17 else if op == "relu" then 20 else if op == "exp" then 21 else 22, a, a.dtype)
 
 fn nda_neg(a) = nda_unary(a, "neg", 0.0)
 fn nda_scale(a, k) = nda_unary(a, "scale", k)
@@ -526,37 +531,38 @@ fn nda_slice(a, specs) =
 
 ## --- 2D & batched N-D matmul -------------------------------------------------
 
-fn nda_mm_k_lp(st, off_a, off_b, k, acc) =
-    if k >= st.kmax then acc
-    else
-        let va = nda_buf_read_val(st.a.buf, st.a.dtype, off_a + k * st.sa_k) in
-        let vb = nda_buf_read_val(st.b.buf, st.b.dtype, off_b + k * st.sb_k) in
-        nda_mm_k_lp(st, off_a, off_b, k + 1, acc + va * vb)
-
-fn nda_mm_n_lp(st, ba, bb, m, n) =
-    if n >= st.nmax then 0
-    else
-        let s = nda_mm_k_lp(st, ba + m * st.sa_m, bb + n * st.sb_n, 0, 0.0) in
-        let _w = nda_buf_write_val(st.out, st.dt, st.out_base + m * st.nmax + n, s) in
-        nda_mm_n_lp(st, ba, bb, m, n + 1)
-
-fn nda_mm_m_lp(st, ba, bb, m) =
-    if m >= st.mmax then 0
-    else
-        let _r = nda_mm_n_lp(st, ba, bb, m, 0) in
-        nda_mm_m_lp(st, ba, bb, m + 1)
-
 fn nda_mm_batch_lp(st, bi, btotal) =
     if bi >= btotal then st.out
     else
-        let ba = nda_lin_to_off(st.rbatch, st.rab, bi, st.a.offset) in
-        let bb = nda_lin_to_off(st.rbatch, st.rbb, bi, st.b.offset) in
-        let st2 = {st with out_base: bi * st.mmax * st.nmax} in
-        let _r = nda_mm_m_lp(st2, ba, bb, 0) in
-        nda_mm_batch_lp(st, bi + 1, btotal)
+        let d = buf_new(88) in
+        let w0 = nda_word(d, 0, nda_kind(st.dt)) in
+        let w1 = nda_word(d, 1, st.mmax) in
+        let w2 = nda_word(d, 2, st.kmax) in
+        let w3 = nda_word(d, 3, st.nmax) in
+        let w4 = nda_word(d, 4, nda_lin_to_off(st.rbatch, st.rab, bi, st.a.offset)) in
+        let w5 = nda_word(d, 5, st.sa_m) in
+        let w6 = nda_word(d, 6, st.sa_k) in
+        let w7 = nda_word(d, 7, nda_lin_to_off(st.rbatch, st.rbb, bi, st.b.offset)) in
+        let w8 = nda_word(d, 8, st.sb_k) in
+        let w9 = nda_word(d, 9, bi * st.mmax * st.nmax) in
+        let wa = nda_word(d, 10, st.nmax) in
+        let r = __lume_vmm(d, st.a.buf, st.b.buf, st.out) in
+        if r != 0 then ctfail("ndarray: a matrix does not fit its buffer\n") else nda_mm_batch_lp(st, bi + 1, btotal)
+## a matrix whose steps go forward, and whose rows are together when `row`
+fn nda_mm_side(a, dt, row) =
+    let n = nda_ndim(a) in
+    let c = nda_as(a, dt) in
+    if nda_steps_ok(c.strides) and (row == false or nda_nth(c.strides, n - 1) == 1) then c else nda_contiguous(c)
+fn nda_steps_ok(xs) = match xs
+    Nil        => true
+    Cons(h, t) => h >= 0 and nda_steps_ok(t)
 
 ## 2D and batched N-D matrix multiplication (`[..., M, K] @ [..., K, N] -> [..., M, N]`).
-fn nda_matmul(a, b) =
+fn nda_matmul(a0, b0) =
+    let dt0 = nda_promote_dt(a0.dtype, b0.dtype) in
+    let dt1 = if nda_isf(dt0) then dt0 else ctfail("ndarray: matmul is for f32 and f64\n") in
+    let a = if nda_ndim(a0) < 2 then a0 else nda_mm_side(a0, dt1, false) in
+    let b = if nda_ndim(b0) < 2 then b0 else nda_mm_side(b0, dt1, true) in
     let na = nda_ndim(a) in
     let nb = nda_ndim(b) in
     if na < 2 or nb < 2 then ctfail("ndarray: matmul requires arrays with ndim >= 2\n")
@@ -595,36 +601,25 @@ fn nda_set_at_int(xs, idx, v) = match xs
     Nil        => Nil
     Cons(h, t) => if idx == 0 then Cons(v, t) else Cons(h, nda_set_at_int(t, idx - 1, v))
 
-fn nda_red_inner_lp(st, base_off, k, acc) =
-    if k >= st.adim then acc
-    else
-        let v = nda_buf_read_val(st.a.buf, st.a.dtype, base_off + k * st.ast) in
-        let next = if st.op == "max" then (if k == 0 or v > acc then v else acc) else acc + v in
-        nda_red_inner_lp(st, base_off, k + 1, next)
-
-fn nda_red_lp(st, i, n) =
-    if i >= n then st.out
-    else
-        let base_off = nda_lin_to_off(st.rkeep_sh, st.rkeep_st, i, st.a.offset) in
-        let acc = nda_red_inner_lp(st, base_off, 0, 0.0) in
-        let val = if st.op == "mean" then acc / f64(st.adim) else acc in
-        let _w = nda_buf_write_val(st.out, st.a.dtype, i, val) in
-        nda_red_lp(st, i + 1, n)
-
 fn nda_reduce_axis(a, axis, keepdims, op) =
     let nd = nda_ndim(a) in
     let ax = nda_norm_axis(axis, nd) in
     let adim = nda_nth(a.shape, ax) in
     if adim <= 0 then ctfail("ndarray: cannot reduce empty axis\n")
     else
-        let keep_sh = nda_drop_at(a.shape, ax) in
-        let keep_st = nda_drop_at(a.strides, ax) in
-        let out_shape = if keepdims == 1 then nda_set_at_int(a.shape, ax, 1) else keep_sh in
-        let n = nda_prod(keep_sh) in
-        let out_buf = buf_new(n * nda_dtype_size(a.dtype)) in
-        let st = {a: a, op: op, out: out_buf, adim: adim, ast: nda_nth(a.strides, ax), rkeep_sh: nda_rev(keep_sh), rkeep_st: nda_rev(keep_st)} in
-        let _r = nda_red_lp(st, 0, n) in
-        {dtype: a.dtype, shape: out_shape, strides: nda_contig_strides(out_shape), offset: 0, buf: out_buf}
+        let keep_sh = nda_set_at_int(a.shape, ax, 1) in
+        let r = nda_fold(a, keep_sh, if op == "max" then 5 else if op == "min" then 4 else 0) in
+        let v = if op == "mean" then nda_bin(3, r, nda_single(adim, "f64"), if nda_isf(a.dtype) then a.dtype else "f64") else r in
+        nda_reshape(v, if keepdims == 1 then keep_sh else nda_drop_at(a.shape, ax))
+## the elements of a joined by the operation k into the shape `sh`, which has 1 where a dimension goes away. Sums of f32 are made in f64.
+fn nda_fold(a, sh, k) =
+    let wide = if k != 0 then a.dtype else if nda_isf(a.dtype) then "f64" else "int" in
+    let o = nda_new(sh, wide) in
+    let st = nda_bcast_strides(o, a.shape) in
+    let z = if k == 0 then o else nda_loop(16, nda_first(a, sh), a.strides, a, a.strides, o, sh) in
+    let g = nda_loop(k, o, st, a, a.strides, {dtype: wide, shape: a.shape, strides: st, offset: 0, buf: o.buf}, a.shape) in
+    nda_as(o, if k == 0 and nda_isf(a.dtype) then a.dtype else wide)
+fn nda_first(a, sh) = {dtype: a.dtype, shape: sh, strides: a.strides, offset: a.offset, buf: a.buf}
 
 ## Sum along `axis` (`keepdims`: 0 or 1).
 fn nda_sum_axis(a, axis, keepdims) = nda_reduce_axis(a, axis, keepdims, "sum")
@@ -633,18 +628,23 @@ fn nda_mean_axis(a, axis, keepdims) = nda_reduce_axis(a, axis, keepdims, "mean")
 ## Max along `axis` (`keepdims`: 0 or 1).
 fn nda_max_axis(a, axis, keepdims) = nda_reduce_axis(a, axis, keepdims, "max")
 
-fn nda_sum_all_lp(a, i, n, acc) =
-    if i >= n then acc else nda_sum_all_lp(a, i + 1, n, acc + nda_buf_read_val(a.buf, a.dtype, nda_elem_off(a, i)))
-
-fn nda_max_all_lp(a, i, n, acc) =
-    if i >= n then acc
+fn nda_sum(a) = let r = nda_total(a, 0) in if nda_isf(a.dtype) then r else nda_to_f64(r)
+## every element joined by the operation k: an f64 for f32 and f64, else an int
+fn nda_total(a, k) =
+    if k == 0 then
+        let w = nda_new(Nil, if nda_isf(a.dtype) then "f64" else "int") in
+        let z = nda_zeros_like(a.shape) in
+        let g = nda_loop(0, w, z, a, a.strides, {dtype: w.dtype, shape: a.shape, strides: z, offset: 0, buf: w.buf}, a.shape) in
+        nda_buf_read_val(w.buf, w.dtype, 0)
     else
-        let v = nda_buf_read_val(a.buf, a.dtype, nda_elem_off(a, i)) in
-        nda_max_all_lp(a, i + 1, n, if i == 0 or v > acc then v else acc)
+        let w = nda_new(Nil, a.dtype) in
+        let z = nda_zeros_like(a.shape) in
+        let i = nda_buf_write_val(w.buf, a.dtype, 0, nda_buf_read_val(a.buf, a.dtype, a.offset)) in
+        let g = nda_loop(k, w, z, a, a.strides, {dtype: a.dtype, shape: a.shape, strides: z, offset: 0, buf: w.buf}, a.shape) in
+        nda_buf_read_val(w.buf, a.dtype, 0)
 
-fn nda_sum(a) = nda_sum_all_lp(a, 0, nda_numel(a), 0.0)
 fn nda_mean(a) = let n = nda_numel(a) in if n == 0 then 0.0 else nda_sum(a) / f64(n)
-fn nda_max(a) = if nda_numel(a) == 0 then ctfail("ndarray: max of empty array\n") else nda_max_all_lp(a, 0, nda_numel(a), 0.0)
+fn nda_max(a) = if nda_numel(a) == 0 then ctfail("ndarray: max of empty array\n") else nda_total(a, 5)
 
 ## --- Numerically stable softmax & cross-entropy ------------------------------
 
