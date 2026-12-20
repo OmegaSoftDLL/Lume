@@ -50,8 +50,8 @@ Notation: `code` for syntax; *italics* for metavariables; "MUST/SHOULD" as in RF
 - **Strings**: `"text"` with escapes `\n \t \r \b \f \\ \" \' \$ \{ \}` and **interpolation** `{expr}` and
   `{expr:fmt}`; raw `r"…"` (no escapes, no interpolation); multi-line `"""…"""` (indentation of the
   closing quotes is stripped); bytes `b"…"` (type `[u8]`). Type `str` (owned, UTF-8).
-- **Regex**: `re"pattern"` — validated at compile time; named groups become record fields
-  **[Stage 3]**.
+- **Regex**: `re"pattern"` — validated at compile time; named groups become record fields (`T?` when the group may be
+  missing). An expression that cannot be read is `P0005`. Also a pattern of `match`; matching takes time that grows with the text.
 
 ### 1.5 Layout: indentation
 - Blocks are delimited by indentation. The lexer emits `NEWLINE`, `INDENT`, `DEDENT` as in Python:
@@ -99,7 +99,7 @@ pub use self.types.*        # re-export
 | `bool` | `true`/`false` |
 | `i8 i16 i32 i64 i128 isize`, `u8 u16 u32 u64 u128 usize` | fixed-width integers; `int` = `i64`, `uint` = `u64` |
 | `f16 f32 f64` | IEEE 754 floats; `float` = `f64` |
-| `decimal(p, s)` | exact decimal, *p* digits, *s* after the point; `decimal` = `decimal(34, 6)` |
+| `decimal(p, s)` | exact decimal, *p* digits, *s* after the point. A quotient is exact when it ends within 18 digits; when it does not, it has 6 places more than the finer operand, the last one rounded half to even (`1.0 / 3.0` is `0.3333333`) |
 | `char` | Unicode scalar value, written as the character; its number next to an operator or where an `int` is asked |
 | `str` | owned UTF-8 string; `&str`-like views are `str` borrows (see §6) |
 | `()` | unit |
@@ -173,7 +173,8 @@ type Pair[T] = record                               # generic
 ### 3.4 Generics
 `fn max[T: Ord](a: T, b: T) -> T`. Type parameters in square brackets; bounds with `:`; multiple
 bounds `T: Ord + Show`; `where` clauses for complex bounds. Generics are **monomorphised**.
-Comptime values are parameters too: `fn zeros[T, n: usize]() -> [T; n]`.
+Comptime values are parameters too: `fn zeros[T, n: usize]() -> [T; n]`, called as `zeros[int, 3]()`; a length is told by the
+argument (`fn dot[n: usize](a: [int; n], b: [int; n])`). `f[int]` is the function of one type, as a value.
 
 ### 3.5 Type inference
 Local inference everywhere (`let x = 3` ⇒ `int`); bidirectional checking lets literals adopt
@@ -336,12 +337,21 @@ fn consume(file: own File)                   # ownership moves in
   expression creates an exclusive borrow explicitly where inference needs help.
 
 ### 6.3 Shared ownership tiers
-- `rc[T]` single-threaded reference count; `arc[T]` atomic (`lock incq` / `lock xaddq` with `mfence`); `weak[T]` non-owning; `cell[T]`
-  interior mutability (single-threaded); `mutex[T]`, `rwlock[T]`, `atomic[T]` in `std.sync`.
-  Literal syntax: `rc(value)`, `arc(value)`. Deref is automatic for field access (`r.field`) and UFCS (`r.method()`), and built-in tier methods `.clone()`, `.drop()`, `.strong_count()`, `.downgrade()`, `.upgrade(fallback)`, and `.get()` operate on native heap control blocks with compile-time `[O0001]` use-after-drop and `[S0001]` non-`Send` `rc[T]` capture enforcement.
+- `rc[T]` is a value with several owners in one task, `arc[T]` the same for tasks and threads (its count is atomic), `weak[T]` sees a value and does not hold it, `cell[T]` is a place whose value changes.
+  They are made with `rc(value)`, `arc(value)`, `r.downgrade()` and `cell(value)`.
+- The count goes up where a name is given to another name, a list or a record (or with `.clone()`), and goes down where the name ends; with the last one the value inside is dropped, by its
+  `impl Drop` too. `r.drop()` does it before the end, and the name may not be used after it (`O0001`). `r.strong_count()` tells the count. `w.upgrade(other)` gives the value, or `other` when it is gone.
+- A field, a method, an index, a loop, a comparison and a text take the value inside (`r.field`, `r.area()`, `r[0]`); `.get()` gives it. An `rc` may not go into a task: `S0001`.
+- With `use std/sync`: `mutex[T]` (one task at a time: `m.with(f)`, `m.update(f)`, `using g = m.lock()` with `g.get()` and `g.set(v)`), `rwlock[T]` (many that read, `l.read()`, or one that
+  writes, `l.write()`) and `atomic[int]` (`add`, `sub`, `swap`, `cas`, `load`, `store`), which the processes of `par for` change too.
 - `@gc` on a type declaration places *that type's* values under a tracing collector for the
   region they are allocated in: `@gc type Node = record …`. GC'd values may form cycles freely;
   they cannot be moved across a `pub` API without the type's `@gc` being visible **[Stage 3]**.
+
+### 6.3.1 Collections that are never changed
+With `use std/persistent`: `pvec[1, 2]`, `pmap{"a": 1}` and `pset{1, 2}`. `v.push(x)`, `v.set(i, x)`, `m.set(k, x)`, `m.remove(k)` give a new collection that shares almost everything with
+the old one, which stays as it was. `atom(value)` is a place for one of them: `get`, `set`, `swap(f)` (asks `f` again when another task changed the place meanwhile), `cas(old, new)` and
+`watch(f)`.
 
 ### 6.4 Allocators
 Heap-allocating types and functions take an allocator implicitly from the current **context**
@@ -400,7 +410,9 @@ fn biggest[S: Shape](shapes: [S]) -> S     # static, monomorphised
 - Traits are nominal (`impl … for …`). **`shape` types** are structural: `shape HasName = { name: str }`
   is satisfied by any record with a `name: str` field, for interop and duck typing **[Stage 2]**.
 - Operator overloading only via `std.ops` traits (`Add`, `Mul`, `Index`, …). Comparison via
-  `Eq`/`Ord`. Formatting via `Show`/`Format`. Destruction via `Drop`. Iteration via `Iter`.
+  `Eq`/`Ord`. Formatting via `Show`/`Format`. Destruction via `Drop`. Iteration via `Iter` (`fn next(mut self) -> T?`) and
+  `IntoIter` (`fn iter(self)`, which gives a list or another such value): `for`, `[.. for ..]` and the operations of lists take a value of these types, also when its type is seen only
+  while the program runs.
 - Multiple dispatch: `impl Mul[Matrix, Vector] for Matrix` — trait parameters select on more than
   `Self` **[Stage 2]**.
 - Coherence: an `impl` lives in the module of the trait or of the type (orphan rule), except
@@ -551,7 +563,11 @@ customers.update(where: |c| c.id == 1, set: |c| c.balance += 10)?
   Result type is derived from `select`. Compiles to vectorised in-memory plans, or to the backend's
   native query for external sources (PostgreSQL, SQLite, DuckDB adapters) — same syntax.
 - `relation` declares a typed foreign-key relation usable in `join` by name (Clipper `SET RELATION`).
-- `rule` blocks (Datalog) over tables **[Stage 4]**: `rule ancestor(x, z) when parent(x, y), ancestor(y, z)`.
+- `rule` (Datalog), with `use std/rules`: `rule ancestor(x, z) when PARENT(x, y), ancestor(y, z)`. The rules of one name are one function; `ancestor()` gives the list of what they find, each
+  answer once, and goes on until nothing is new. After `when`: a condition over another rule, a list of the program or a function without parameters that gives a list (a record by name:
+  `people(name: n, age: a)`), `_` for what does not matter, `not p(x, _)`, any condition (`a > 50`) and `let d = a + b`. A name that is nowhere in the program is a parameter of the function:
+  `reach(start: [1], road: [(1, 2, 5)])`. Refused with `P0007`: a name in the head, in a `not` or in a condition that nothing binds, rules of one name with different sizes, and a
+  `not` that goes through the rule itself.
 - Types: `decimal(p,s)`, `date`, `time`, `datetime`, `duration`, `money[CUR]` (decimal with
   currency unit), `uuid`. Literals: `2026-10-24d`, `14:30t`, `1.5h`, `250ms`, `R$ 10.50`.
 - `report` blocks (declarative headers/groups/footers) and `form` descriptions live in `std.report`
@@ -587,7 +603,10 @@ type Row = schema "orders.sql"                       # type provider: types from
 - `type T = schema "file"` (or `"file#name"`) takes the fields from a table of SQL, a message of Protocol Buffers, a JSON
   Schema, an example in JSON or a CSV with a header. What may be missing is `T?`; a type inside another is `T_field`;
   an attribute before the declaration holds for both. A file that does not fit is `R0211`.
-- `embed "file"` includes bytes at compile time.
+- `embed "file"` is the bytes of a file of the folder of the source (a `[u8]` buffer), and a build input.
+- `type Ids = [u64]`, `type Table[T] = map[str, T]`, `const Word: type = u32` and `fn Pair(comptime T: type) -> type = ..` are names of types.
+- A macro call takes a block in place of its last argument. `lume expand <file>` prints the program after macros, `when` and `comptime`;
+  what is wrong in them is `P0006`.
 
 ---
 
@@ -672,6 +691,27 @@ extern llm fn extract(text: str) -> Invoice ! LlmError / {llm}
 `std.regex`, `std.alloc`, `std.mem`, `std.os`, `std.os.cap`, `std.ffi`, `std.simd`, `std.tensor`,
 `std.nn`, `std.prob`, `std.llm`, `std.rules`, `std.neuro`, `std.test`, `std.bench`, `std.prove`,
 `std.build`.
+
+### 15.1 Pipelines of programs (`use std/sh`)
+
+```lume
+use std/sh
+for f in run "git ls-files {folder}" | lines | filter it.ends_with(".src") | take 10
+    println(f)
+let n = run "cat access.log" | run "grep {word}" | lines | count
+run "sort -u" < "names.txt" > "sorted.txt" catch |e| println("{e}")
+let branch = run "git rev-parse --abbrev-ref HEAD" | text | trim
+```
+- The text after `run` is cut into a program and its arguments at the blanks, with `'..'` and `".."` around an argument that has some. It is cut **before** its holes are filled: a hole is one
+  argument (or a part of one) whatever it holds. No shell reads it. `~` at the beginning of an argument is the home folder.
+- `| run ".."` joins two programs with a pipe of the system; all run at the same time. `< path` and `<<< text` are what the first reads, `> path` and `>> path` where the last writes.
+- With no stage after it, the value is that of `run(..)`: `Ok({stdout, stderr, code})` or `Err(e)`, `e` a `ShError` (`NotFound`, `Failed(prog, code, stderr)`, `TimedOut`).
+- Stages on values: `lines` (what it is without saying so), `text`, `words`, `ok` (a bool), `code` (an int), `save path`, `append path`, and every function and method on lists, with its arguments after
+  its name. An argument with `it` is a function of it: `filter it != ""`; `map |x| x.len()` is the same thing in full. While the stages are `filter`, `map`, `take`, `drop`, `take_while`, `drop_while`,
+  `flat_map` and `enumerate`, the value is lazy: each line comes when the program writes it, and the programs are ended when the loop stops.
+- A program that ends with a status that is not 0 stops this one with its message. With `catch` or `?` after the stages the value is `Ok(value)` or `Err(e)`. A program cut because the next one had
+  enough (`yes | head`) did not fail.
+- A stage may begin the next line. Refused with `P0008`: a text with no program, a program after a stage on values, a stage with no name, `<` with no path, and `run ".."` without `use std/sh`.
 
 ---
 

@@ -21,9 +21,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `type Order = schema "shop.sql"`: a type from a table of SQL, a message of Protocol Buffers, a JSON Schema, an example in JSON or a CSV ([R0211] when the file does not fit).
 - `decimal` and `decimal(p, s)` are types of fields, parameters and results; `T ! E` is a type wherever a type goes.
 - `text.find(part)` gives the place of a text in a text, `Some(i)` or `None`.
+- `re"(?<year>\d{4})"`: a regular expression checked when the program is compiled, with its groups as fields, also as a pattern of `match` ([P0005]).
+- `macro name(a, body)` with `quote` and `$a`, `when` and `comptime` blocks, `lume expand` ([P0006]); values and types in brackets (`vec[int, 3]()`), `comptime` parameters, names of types,
+  `embed "file"`, `t.0`, defaults that use the parameters before, `where T: Ord`.
+- `rule path(x, z) when EDGE(x, y), path(y, z)` (`std/rules`, [P0007]); `pvec[..]`, `pmap{..}`, `pset{..}` and `atom` (`std/persistent`); `for` over `impl Iter` and `impl IntoIter`.
+- `run "git ls-files" | lines | filter it.ends_with(".src")` (`std/sh`, [P0008]): pipelines of programs as expressions, with `<`, `<<<`, `>`, `>>`, `catch` and `?`; the programs run at the same
+  time and the lines come while they work.
+- `rc(v)` and `arc(v)` count by themselves: up where a name is given to another, a list or a record, down where it ends; the last one drops the value. `cell(v)`, and `mutex`, `rwlock`, `atomic` (`std/sync`).
+- Libraries `pcoll` (persistent vectors and maps), `rules` (Datalog), `xbase` (indexes, relations and reports over .dbf), `ndarray`, `qtable`, `pln` and `chdr`.
 
 ### Fixed
 
+- Windows: an argument with a new line, `'`, `*`, `?`, `[`, `{` or a `~` at its beginning reached a program built on MSYS or Cygwin cut, expanded or without its quotes.
+- `len`, `count` and `is_empty` of a generator and of a lazy sequence answered 0.
+- `1.0 / 3.0` was `0.3`: a quotient of decimals was cut at the places of its operands. It is exact when it ends within 18 digits, and rounded with 6 places more when it does not.
+- A method that several types have: the type of its result was taken from the first of them, and another type's method could be called on it. Its arguments no longer take the type that the first one wants.
+- The result `Box[T]` of a generic function is accepted where `Box[int]` is declared. A method, an index or a loop of an `rc` works on the value inside.
+- A value declared `any` is written by its `impl Show` in a text. `x.concat(y)` of lists works when a type of the program has a method of that name. `.get()` of such a type keeps its own result.
+- `lume check` found `io, sys, time` in a `pub fn` with a `for` over a parameter, in a program with generators. `x["name"]` of a type with `impl Index` is its index.
+- `lume fmt` of a file that uses a macro, a rule or a literal of another module; `lume build --incremental` builds the whole program when a module does not compile alone.
 - A bool is written `true` or `false` wherever it is, also inside a list or a record and through a function without types; it was `1` or `0` there.
 - `g[i].push(v)` and `g[i].append(v)` on a variable changed nothing; `pop()` in the subject of a `match`, in a condition or on the right of `x = ..` left the item in the list; a `let` in a loop that changed its argument (`let r = bump(x)`) lost the change after the loop.
 - `TAB[i]` with TAB a constant in capitals was [R0200].

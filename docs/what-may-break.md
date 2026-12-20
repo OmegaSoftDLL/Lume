@@ -13,11 +13,20 @@ Since 2026.51.18.
 - `_` as the body of a function without `ensures` is refused ([A0001]); it answered 0.
 - `f64("3.0") == 3.0` and `f64("3.0") == 3` are true; they were false. The other comparisons do not change.
 - `count(m)` of a map or a set is how many it holds; it was 0.
+- The count of an `rc` or `arc` goes up where the name is given to another name, a list or a record, and down where a name ends; before only `.clone()` and `.drop()` changed it. `a == b` of
+  two of them compares the values inside. `cell(v)` is a word of the language when the program has no function `cell`.
+- A quotient of decimals is no longer cut at the places of its operands: `1.0 / 3.0` is `0.3333333` (it was `0.3`), `1.0 / 8.0` is `0.125` (it was `0.1`). With `use decimal` a quotient that does not
+  end is rounded in the same way; it stopped the program. `decimal_div_exact` still refuses. For a fixed number of places: `decimal(p, s, v)`.
+- `pvec[`, `pmap{` and `pset{` are literals in a program with `use std/persistent`.
 - `using` and `unit` at the start of a statement are words of the language when a name follows; a variable may still have these names.
 - A type with a trait `Drop` of the program's own is dropped by the compiler now.
 - A value of type T where a `T?` is asked becomes `Some(value)`; before it went in as it was, and a `match` on it stopped the program.
 - A record written without its type, `{a: 1}`, where a declared type is asked, is looked at field by field: a missing field, one too many or a value of another type is refused.
 - `decimal` is a type: an `f64` or a text is not accepted where one is asked.
+- `macro` at the start of a line, `when` with a condition, `comptime` with a block and `embed "file"` are forms of the language; `$name` inside `quote` is an argument of the macro.
+- `re".."` is a regular expression; a name `re` next to a text was an error before.
+- `f[int](x)` on a function with type parameters chooses the type; `t.0` is the first part of a tuple.
+- `type A = [B]` is another name of the list; it declared a type that nothing could have.
 
 ## 2026.51.18
 

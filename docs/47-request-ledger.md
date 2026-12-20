@@ -322,7 +322,7 @@ checks a proof covers 85, inlining 86, vectors 37 and 87, collector pauses 88, b
 | 201 | A profiler with little interference that can be turned on in a program in use | open: `--profile` is chosen at build time (98) |
 | 202 | `lume help` separates the commands of every day from the experimental ones | done, 2026-12-19: `ld_help_short`; `lume help --all` has every command |
 | 203 | Owner: every debt to the languages Lume was made from goes into this list (docs/01, "Lume takes"; docs/03). Items 205 to 248; this one closes when they do | open |
-| 204 | `lume test` on Windows of a module that is for Linux and macOS (`cabi`, `clr_ok`, `cpython_ok`, `duckdb_ok`, `httpd3_ok`) ends with 127 and `undefined symbol: dlopen`; it should say that the module is not for this system | open |
+| 204 | `lume test` on Windows of a module that is for Linux and macOS (`cabi`, `clr_ok`, `cpython_ok`, `duckdb_ok`, `httpd3_ok`) ends with 127 and `undefined symbol: dlopen`; it should say that the module is not for this system | done 2026-12-20 |
 
 ## V. What the other languages have and Lume said it would take
 
@@ -365,19 +365,19 @@ languages and the line of docs/01 that promised it.
 | | | **Resources, memory and concurrency** | |
 | 232 | Python, C++, Rust | `using h = open(..)` and `Drop`: what is closed at the end of the block by itself | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 233 | Python, Icon, CLU, Lua | Generators (`yield`), coroutines and lazy values (`lazy`) | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
-| 234 | Rust, Swift, Nim | `rc`, `arc`, `weak`: `rc(1)` is accepted; that it shares and counts was not shown, and `weak` does not exist | open |
+| 234 | Rust, Swift, Nim | `rc`, `arc`, `weak`: `rc(1)` is accepted; that it shares and counts was not shown, and `weak` does not exist | done 2026-12-20 |
 | 235 | Erlang, Go, Occam, Java | `select` over channels, typed `chan[T]` in the language, `par for`, millions of light tasks in one process, a race detector (`scope` / `spawn`, `async` / `.await` and `shard` work) | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual. No race to detect: tasks take turns, `par for` and processes share no memory; the three systems run it in the final test |
 | 236 | Koka, Eff | `handle expr with {..}` as the manual writes it is refused; handlers that resume | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
-| 237 | Clojure | Persistent vectors and maps with a literal of their own; atomic references | open |
+| 237 | Clojure | Persistent vectors and maps with a literal of their own; atomic references | done 2026-12-20 |
 | | | **Data** | |
 | 238 | SQL, C#, dBase, Progress | `query rows where .. order by .. group by .. join ..` in the native compiler, over lists, `table` and PostgreSQL with the same words | open |
 | 239 | dBase, 4GL | `report`, forms, `index`, `seek` and relations as declared things | open |
-| 240 | Prolog, CLIPS, Datalog | `rule .. when ..` and fixed points over tables | open |
-| 241 | Perl, awk | `re"(?<year>\d{4})"` checked when it is compiled, with typed captures (the library `regex` exists) | open |
-| 242 | Bash, Nushell | `run "ls" \| lines \| filter ..`: pipelines of processes as expressions | open |
+| 240 | Prolog, CLIPS, Datalog | `rule .. when ..` and fixed points over tables | done 2026-12-20 |
+| 241 | Perl, awk | `re"(?<year>\d{4})"` checked when it is compiled, with typed captures (the library `regex` exists) | done 2026-12-20 |
+| 242 | Bash, Nushell | `run "ls" \| lines \| filter ..`: pipelines of processes as expressions | done 2026-12-20 |
 | 243 | FORTRAN, APL, NumPy, Julia | Arrays: `a + b`, `.+`, `@`, axes and slices over `tensor`; a tensor can be named as a type and not made from a list (`[1.0, 2.0]` is refused where a `tensor` is asked) | open |
 | | | **Below and around** | |
-| 244 | Lisp, Nim, Rust | `macro name(x) = quote ..` by the user, `lume expand`, `comptime` blocks with constants, `when` (`quote` / `splice` and `comptime (expr)` work) | open |
+| 244 | Lisp, Nim, Rust | `macro name(x) = quote ..` by the user, `lume expand`, `comptime` blocks with constants, `when` (`quote` / `splice` and `comptime (expr)` work) | done 2026-12-20 |
 | 245 | C, Zig | `import c "header.h"`; `unsafe` blocks, `ptr[T]` and `asm` inside a program (`extern "c"` needs `-l`) | open |
 | 246 | Jax, Zygote, Stan, Pyro, DSPy | `grad(f)` as a function, `vmap`, `sample` / `observe` / `infer`, `extern llm fn` with a checked answer (`grad(f, x)`, `model` and `llm fn` exist) | open |
 | 247 | Lua | Lume as the scripting language of another program: a library with a C interface that runs source | open |
@@ -404,7 +404,7 @@ Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 t
 | Item | Finding | Batch | What | Status |
 |---|---|---|---|---|
 | 253 | SEC-C1 | 1 | `[LIVE-CONFIRMED]` Signed 64-bit Integer Overflow in `rtb_rng` -> Arbitrary Relative Memory Read/Write | done on Windows (5136cd2f); Linux and macOS wait for the battery |
-| 254 | SEC-C2 | 1 | Unbounded BSS Buffer Overflow in Windows `.Lws_execve` Command-Line Quoting | open |
+| 254 | SEC-C2 | 1 | Unbounded BSS Buffer Overflow in Windows `.Lws_execve` Command-Line Quoting | done 2026-12-20 |
 | 255 | SEC-C3 | 1 | Integer Overflow in `crypto_argon2id` Memory-Size Allocation (`mp2 * 1024`) | done on Windows (da16e594); Linux and macOS wait for the battery |
 | 256 | SEC-C4 | 1 | Windows Symlink/Junction TOCTOU Defeats SHA-256 Pinning in `lchameleon.src` | done on Windows (f3a9765d); Linux and macOS wait for the battery |
 | 257 | SEC-C5 | 1 | Windows Sandbox Permanently Weakens Global Session Window Station & Desktop DACL/SACL (`6b9ac318`) | done on Windows (cefa4da8); Linux and macOS wait for the battery |
@@ -417,29 +417,29 @@ Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 t
 | 264 | SEC-H5 | 1 | HTTP Response Header Injection, Duplicate `Content-Length` & Unverified Hot-Reload `os_exec` in `httpd.src` | done on Windows (66e62c24); Linux and macOS wait for the battery |
 | 265 | SEC-H6 | 1 | Constant-Time Violations, Unwiped `.bss` Secrets & `SIGILL` on Pre-SSSE3 CPUs in Crypto Runtime | done on Windows (5686c947); Linux and macOS wait for the battery |
 | 266 | SEC-H7 | 1 | Conservative GC Stack-Bound Corruption (`gc_library()` / Foreign Threads) & Unchecked Mark-Stack Overflow | open |
-| 267 | SEC-H8 | 1 | Windows `lume test` Cross-OS Failure: Unconditional `extern "c" fn dlopen` in `cabi.src` (Ledger #204) | open |
-| 268 | SEC-M1 | 1 | `win64_layer.s` Ignores `O_NOFOLLOW`, Leaks Inherited Pipe Handles, Leaks >8 `vfork` FDs & Dangling FDT Slots | open |
+| 267 | SEC-H8 | 1 | Windows `lume test` Cross-OS Failure: Unconditional `extern "c" fn dlopen` in `cabi.src` (Ledger #204) | done 2026-12-20 |
+| 268 | SEC-M1 | 1 | `win64_layer.s` Ignores `O_NOFOLLOW`, Leaks Inherited Pipe Handles, Leaks >8 `vfork` FDs & Dangling FDT Slots | done 2026-12-20 |
 | 269 | SEC-M2 | 1 | Sandbox Resource Limits & Process-Tree Escape Gaps (`confine.src`, `process.src`) | done on Windows (558521c0, 11d03700); Linux and macOS wait for the battery |
 | 270 | SEC-M3 | 1 | `[LIVE-CONFIRMED]` `rt_text.src`: Unvalidated `LumeMap`/`LumeSet` Constructor Spoofing -> `SIGSEGV` | done on Windows (cf246c9c, 8d287440); Linux and macOS wait for the battery |
 | 271 | SEC-M4 | 1 | `fs_mkdir_private` Symlink/Owner Check Missing on `EEXIST`; `fs_read_dir` Double-Open TOCTOU | done on Windows (36e4424c); Linux and macOS wait for the battery |
 | 272 | SEC-M5 | 1 | WASM Runtime Drift (`rt_wasm.src` / `lwebjs.src` vs Native) | done on Windows (1bf3ad44); Linux and macOS wait for the battery |
-| 273 | SEC-M6 | 1 | `__rt_show_str` Permanently Locks Stdout Capture (`__rt_cap_on = 1`) on `try`-Caught Error | open |
+| 273 | SEC-M6 | 1 | `__rt_show_str` Permanently Locks Stdout Capture (`__rt_cap_on = 1`) on `try`-Caught Error | done 2026-12-20 |
 | 274 | SEC-L1 | 1 | (`compiler/stage1/lasm.src:1182-1208`): `blk_next` reads only one line past the 2000-line block boundary, and `bpd_next` does not skip `Skip` (blank/comment) items, omitting 32-byte branch-boundary NOP padding when a comment/blank line sits between `cmpq`/`testq` and `je`. | done on Windows (e0e62e3b); Linux and macOS wait for the battery |
 | 275 | SEC-L2 | 1 | (`compiler/stage1/rt/rt_debug.src:740-750`): `rtd_output` opens the user path without `O_NOFOLLOW / O_CLOEXEC` (mode `0644`) and leaks the previous output fd. | done on Windows (d11c6e97); Linux and macOS wait for the battery |
 | 276 | SEC-L3 | 1 | (`compiler/stage1/lcrypto_tls.src:1080-1120`, `rt_text.src:410-420`): `lct_tls13_client_config_x509` delegates hostname/SAN checks to callers (documented); `rt_dstr` checks `k > 70` but not `k < 0`. | done on Windows (1ffd1766); Linux and macOS wait for the battery |
 | 277 | PRV-C1 | 2 | `lcert --check-source` Forgery Bypass via Unchecked `obligations[].obligation` / `proof_terms[].params` & Non-Terminating Circularity | done on Windows (111e3806); Linux and macOS wait for the battery |
 | 278 | PRV-C2 | 2 | `[REFINED & LIVE-CONFIRMED]` IEEE-754 `f64` `NaN == NaN` Break (Runtime Identity Shortcut + Static `vlin_sub`/`lk_ia_ok_l`) | done on Windows (e3681202); Linux and macOS wait for the battery |
-| 279 | PRV-C3 | 2 | `[LIVE-CONFIRMED]` Integer-Evidence Bypass via `vty_realp`/`luses_f64_prog` Phase-Order Mismatch + `LUME_PROOF_CACHE` Poisoning | open |
-| 280 | PRV-C4 | 2 | `[NOT REPRODUCED LIVE — Defense-in-Depth]` `pu_env_ps` Marks Scalar-Annotated Params as Uniquely Owned | open |
-| 281 | PRV-C5 | 2 | `[LIVE-CONFIRMED]` Ownership (`[O0002]`) & Perceus Bypass Inside Contract Clauses (`VContractSig`) | open |
-| 282 | PRV-H6 | 2 | (`06b_phase3.src:2513, 2551, 2562`; `rt_text.src:670-674`): `vdf_arith` uses `vdf_isstr(a) == 1 or vdf_isstr(b) == 1` instead of `and` for `+`, allowing trapping `ensures ("a" + x) != "" or true` (for `x = 1`) to be elided. | open |
+| 279 | PRV-C3 | 2 | `[LIVE-CONFIRMED]` Integer-Evidence Bypass via `vty_realp`/`luses_f64_prog` Phase-Order Mismatch + `LUME_PROOF_CACHE` Poisoning | done 2026-12-20 |
+| 280 | PRV-C4 | 2 | `[NOT REPRODUCED LIVE — Defense-in-Depth]` `pu_env_ps` Marks Scalar-Annotated Params as Uniquely Owned | done 2026-12-20 |
+| 281 | PRV-C5 | 2 | `[LIVE-CONFIRMED]` Ownership (`[O0002]`) & Perceus Bypass Inside Contract Clauses (`VContractSig`) | done 2026-12-20 |
+| 282 | PRV-H6 | 2 | (`06b_phase3.src:2513, 2551, 2562`; `rt_text.src:670-674`): `vdf_arith` uses `vdf_isstr(a) == 1 or vdf_isstr(b) == 1` instead of `and` for `+`, allowing trapping `ensures ("a" + x) != "" or true` (for `x = 1`) to be elided. | done 2026-12-20 |
 | 283 | PRV-H7 | 2 | `[LIVE-CONFIRMED]` (`lcaas.src:2963-2967, 3310, 3805-3807`): `cs_cert_clean_e1` still inlines top-level functions shadowed by params or `let`, and `cs_kp_one` omits `cs_w14_unclean`. Confirmed live (`p13_shadow_prove`): `fn g(x: int) -> int = 1; law bogus(g, x: int) = g(x) == 1` returned `"status":"proven"`. | done on Windows (89e35760); Linux and macOS wait for the battery |
 | 284 | PRV-H8 | 2 | (`own_flow.src:477-495, 504, 532, 546, 570`): Linear `resource type` leaks & duplications: (1) closures capturing `h` satisfy `omust` without `of_res_value` tracking `LambdaE` (leak and double-close); (2) `omust_fld` omits `of_ctor(nm) == 1` (`ignore(r.h)` leaks `r.h`); (3) `OwnE(i) => omentions_var(x, i)` accepts partial .. | done on Windows (5cfd1f8d); Linux and macOS wait for the battery |
 | 285 | PRV-H9 | 2 | (`own_flow.src:319-330, 350-370`): `[O0013]` live-borrow bypasses: `ols_carries` omits `LambdaE` and `from`-calls; `ols_scan` omits `LambdaE`, `ShardE`, and `WithHandlerE`. | done on Windows (646bae5b); Linux and macOS wait for the battery |
 | 286 | PRV-H10 | 2 | (`lstack.src:209`; `rt_text.src:578, 846`; `05_codegen.src:1177-1200`): `lstack.src` dead-edge rules R5 (`mkint`) and R6 (`eqv`) still match removed asm labels (`.Lrt_mkint_box`, `eqv0`); R2/R3 miss `ifp_fn`'s `.Lgen_`/`.Lo` labels. Any `@no_alloc` function reaching `mkint` or `eqv` is falsely rejected as `unbounded`. | done on Windows (656b626c); Linux and macOS wait for the battery |
 | 287 | PRV-H11 | 2 | (`lcaas.src:3805-3807`; `lcert.src:1483`; `06b_phase3.src:2814`): Commit `67e8541f` promotes `requires`-only contracts (no `ensures`) to `"status":"proven"` in `lcaas`/`lcert`, diverging from `lumec` and bypassing caller-obligation/integer checks. | done on Windows (473ae84c); Linux and macOS wait for the battery |
 | 288 | PRV-M12 | 2 | (`lcert.src:1314-1334`): `lcert`'s `@bound` cost model (`sb_w_l`) still diverges from `vwcet_e1` (missing `match`, `vwcet_loop`, `Field`, `Rec`, `RecT`, `DeferE`, `WithAllocE`). | done on Windows (8c8e80d2); Linux and macOS wait for the battery |
-| 289 | PRV-M13 | 2 | (`02_parser.src:827-887`; `04_parser_decls.src:1656-1665`; `own_flow.src:534, 538`): `nfn_go` lifts loop helpers with `TyAny` non-`own` params, causing false-positive `[O0004]` for any valid `resource type` threaded through `while`/`for`. | open |
+| 289 | PRV-M13 | 2 | (`02_parser.src:827-887`; `04_parser_decls.src:1656-1665`; `own_flow.src:534, 538`): `nfn_go` lifts loop helpers with `TyAny` non-`own` params, causing false-positive `[O0004]` for any valid `resource type` threaded through `while`/`for`. | done 2026-12-20 |
 | 290 | PRV-M14 | 2 | (`ltv_rt.src:738`; `ltv.src:628`): `tvr_line` does not ignore indented `    #...` comments (only works by coincidence because `#p2align` follows `ret`); `tv_scan` stops at the first `    ret` line (fragile for multi-`ret` functions). | done on Windows (50c780ae); Linux and macOS wait for the battery |
 | 291 | PRV-L15 | 2 | (`04_parser_decls.src:1876-1970`; `02_parser.src:942`; `06b_phase3.src:2063, 2102`): `_vty_ok` checks integer tagness only (not `u8..u64` refinement range when called from untyped code); `T ! E` `ensures` wrappers remain opaque to `vlin_expr` (`runtime_checked`). | open |
 | 292 | LNG-C1 | 3 | `[LIVE-CONFIRMED]` `s_asgd` Skips `s_asg1` on `SLet`, Dropping `xs.pop()` and `mut`-Arg Mutations in Loops/Branches | done: s_asgd takes what a `let` changes (tests/language/language_ok.src, test_a_let_that_changes_its_argument_in_a_loop, test_pop_where_it_is_written) |
@@ -473,20 +473,20 @@ Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 t
 | 320 | LNG-L1 | 3 | (`02_parser.src:859`): Dead variable `m2` in `s_joined`. | done: the dead variable is gone |
 | 321 | LNG-L2 | 3 | (`02_parser.src:408`): `guard let x: T = e` fails parse; `guard let x = 5` silently succeeds. | done (286b9566; tests/language/language_ok.src, scripts/refused_selftest.src) |
 | 322 | LNG-L3 | 3 | (`04_parser_decls.src:2170, 950`): `type Bad = mod 0` compiles and traps at runtime; `[7; -3]` silently returns `[]`. | done (286b9566; tests/language/language_ok.src, scripts/refused_selftest.src) |
-| 323 | DOC-C1 | 4 | Fabricated / Stub Target Backends & Store/Boot Packagers Marked `"status":"shipped"` | open |
+| 323 | DOC-C1 | 4 | Fabricated / Stub Target Backends & Store/Boot Packagers Marked `"status":"shipped"` | done 2026-12-20 |
 | 324 | DOC-C2 | 4 | Qualification Dossier (`PASS`) & `MANIFEST.sha256` Invalidated Against `v1.2.0` | open |
-| 325 | DOC-C3 | 4 | `[research]` / Model-Only Domains Marketed Without Maturity Caveats + Hardcoded Narrative JSON in `lsentience.src` | open |
-| 326 | DOC-H1 | 4 | (`docs/PROJECT_STATE.md`): Frozen around Nov 2026 — contradicts itself (`:208-212` vs `:305-308`), denies native Windows/macOS toolchains (`:70-73, 296`), denies `.so` output (`:220`), denies Dec 2026 stdlib (`:379-380`). | open |
-| 327 | DOC-H2 | 4 | (`README.md`): Mixes `v1.1.0` (`:29, 151-152, 485`) and `v1.2.0` (`:13, 39, 47`); stale counts (`114`/`226` vs actual `130`/`395` CLI rows/names; `27` vs `38` targets; `24` vs `31` harness gates; `16` vs `18` `examples/apps/`); overstates Windows parity (`:146` vs open ledger `#177`/`#204`). | open |
+| 325 | DOC-C3 | 4 | `[research]` / Model-Only Domains Marketed Without Maturity Caveats + Hardcoded Narrative JSON in `lsentience.src` | done 2026-12-20 |
+| 326 | DOC-H1 | 4 | (`docs/PROJECT_STATE.md`): Frozen around Nov 2026 — contradicts itself (`:208-212` vs `:305-308`), denies native Windows/macOS toolchains (`:70-73, 296`), denies `.so` output (`:220`), denies Dec 2026 stdlib (`:379-380`). | done 2026-12-20 |
+| 327 | DOC-H2 | 4 | (`README.md`): Mixes `v1.1.0` (`:29, 151-152, 485`) and `v1.2.0` (`:13, 39, 47`); stale counts (`114`/`226` vs actual `130`/`395` CLI rows/names; `27` vs `38` targets; `24` vs `31` harness gates; `16` vs `18` `examples/apps/`); overstates Windows parity (`:146` vs open ledger `#177`/`#204`). | done 2026-12-20 |
 | 328 | DOC-H3 | 4 | (`docs/LUME_MANUAL_PT_BR.md` vs `LUME_REFERENCE_PT_BR.md`): Still says `(v1.2.0 / Onda 10)` (`:2`), `bool` printed as `1`/`0` (`:195, 965`), stale Wave 10 OmniProof counts (`700`/`162`/`99`/`112`), and completely omits Section `2a` (`2026.51.18` language). | open |
-| 329 | DOC-H4 | 4 | (`tests/docs/claims_gate.src:13-17, 51, 61, 87-102`): Omits `PROJECT_STATE.md`, `LUME_MANUAL_*`, `QUALIFICATION_DOSSIER.md`, `47-request-ledger.md`, `AGENTS.md`, `CLAUDE.md`; self-pollutes haystack with `/tests/docs`; substring/existence checks only. | open |
+| 329 | DOC-H4 | 4 | (`tests/docs/claims_gate.src:13-17, 51, 61, 87-102`): Omits `PROJECT_STATE.md`, `LUME_MANUAL_*`, `QUALIFICATION_DOSSIER.md`, `47-request-ledger.md`, `AGENTS.md`, `CLAUDE.md`; self-pollutes haystack with `/tests/docs`; substring/existence checks only. | done 2026-12-20 |
 | 330 | DOC-H5 | 4 | (`docs/47-request-ledger.md` & `docs/42-windows-native-toolchain.md`): Ledger `#207` claims 9 examples run natively (`tests/conformance/native/` has 8, missing `08_shell_script.lume`); `#96` and `#45` marked `done` despite untested core criteria; `docs/42` contradicts itself on Part 5 (`:33`), `epoll`/`io_uring`/`shmem` .. | open |
 | 331 | DOC-M1 | 4 | (`scripts/lume_legacy.sh`, `lume:12-13, 62-117`): `lume_legacy.sh` is still 3,192 lines handling non-x86_64 hosts, `.lume`/`.lbe`/`.intent`/`.a`/`.o`, `pkg audit`, non-`.src` `fmt`, and `LUME_HOME` `self`; `lume` is 240 lines (comment claims 136). | open |
 | 332 | DOC-M2 | 4 | (`examples/0*.lume`, `examples/future/*.lume`): `08_shell_script.lume` has no conformance test; all 6 `examples/future/*.lume` run on nothing (ledger `#208`). | open |
 | 333 | DOC-L1 | 4 | License mismatch (`PROJECT_STATE.md:17` `MIT OR Apache-2.0` vs `README.md:23, 628` `Apache-2.0`). | done: `MIT OR Apache-2.0`, as the owner decided (2026-12-19); every text that named one license names both |
 | 334 | DOC-L2 | 4 | Ledger `#149` (`docs/47:256`) says `"Left: HTTP/3. HTTP/3 (2026-12-18...): httpd3_ok.src 10 tests..."`. | open |
 | 335 | DOC-L3 | 4 | `lume:12-13` line-count comment drift (136 vs 240). | open |
-| 336 | DOC-L4 | 4 | Off-by-one default engine filenames in `compiler/stage1/lsentience.src:546-558` (fixed in `lume_driver.src:3013`, still shifted inside `lsentience.src`). | open |
+| 336 | DOC-L4 | 4 | Off-by-one default engine filenames in `compiler/stage1/lsentience.src:546-558` (fixed in `lume_driver.src:3013`, still shifted inside `lsentience.src`). | done 2026-12-20 |
 | 337 | gate | all | `tests/harness/audit_2026_12_19_gate.src`, part of the battery: the probes p1 to p13 and a test that must fail for each critical finding | open |
 | 338 | found while doing 235 | - | `xs[i]`, `xs[i] = v`, `xs.push(v)` and `xs.pop()` in a loop walked or copied the list at every turn (20000 changes took 6 to 14 s) | done for a variable: an array while the loop runs (`tu_*` in 02_parser.src, rt_cell.src). Left: a list that is a field of a record (`r.items.push(x)`), a top-level loop of a program with a `drop` |
 | 339 | found while doing 338 | - | generators, tasks and effects with a handler in a WebAssembly module: refused with [T0902], a module cannot set its stack aside | open |

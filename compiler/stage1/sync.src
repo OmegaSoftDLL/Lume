@@ -1,0 +1,130 @@
+# sync: values that several tasks change.
+# @agent: `use std/sync`. `mutex(v)`: one task at a time (`m.with(f)`, `m.update(f)`, `using g = m.lock()` with `g.get()` and `g.set(v)`). `rwlock(v)`: many that read or one that writes
+#   (`l.read()`, `l.write()`). `atomic(n)`: a whole number that the processes of `par for` change too (`add`, `sub`, `swap`, `cas`, `load`, `store`). Types: `mutex[T]`, `rwlock[T]`, `atomic[int]`.
+## A task that waits for a lock lets the others run. The tasks of a `scope` are in one process; the bodies of `par for` are processes: they share an `atomic`, not a `mutex`.
+
+pub type Mutex[T] = {token: any, place: any}
+pub type Guard[T] = {place: any, back: any}
+pub type ReadGuard[T] = {place: any, owner: any, open: any}
+pub type Rwlock[T] = {token: any, door: any, readers: any, place: any}
+pub type Atomic[T] = {words: any}
+
+fn sy_token() -> any
+    let c = chan[int](capacity: 1)
+    c.send(1)
+    c
+
+## a value that one task at a time has
+pub fn mutex[T](value: T) -> Mutex[T] = Mutex(token: sy_token(), place: cell(value))
+
+impl Mutex
+    fn lock(self) -> Guard
+        let t = self.token.recv()
+        Guard(place: self.place, back: cell(Some(self.token)))
+    fn with(self, f: any) -> any
+        let t = self.token.recv()
+        defer self.token.send(1)
+        f(self.place.get())
+    fn update(self, f: any) -> any
+        let t = self.token.recv()
+        defer self.token.send(1)
+        let v = f(self.place.get())
+        self.place.set(v)
+        v
+    fn load(self) -> any = self.with(|v| v)
+    fn store(self, value: any) -> any = self.update(|old| value)
+
+impl Guard
+    fn get(self) -> any = self.place.get()
+    fn set(self, value: any) -> any
+        self.place.set(value)
+        value
+    ## gives the lock back; a second time does nothing
+    fn close(self) -> int
+        match self.back.get()
+            Some(c) =>
+                self.back.set(None)
+                c.send(1)
+                1
+            None => 0
+
+## a value that many tasks read at a time, or one changes
+pub fn rwlock[T](value: T) -> Rwlock[T] = Rwlock(token: sy_token(), door: sy_token(), readers: cell(0), place: cell(value))
+
+impl Rwlock
+    ## the first that reads takes the value away from who writes, the last gives it back
+    fn read(self) -> ReadGuard
+        let d = self.door.recv()
+        defer self.door.send(1)
+        if self.readers.get() == 0
+            let t = self.token.recv()
+        self.readers.set(self.readers.get() + 1)
+        ReadGuard(place: self.place, owner: self, open: cell(true))
+    fn write(self) -> Guard
+        let d = self.door.recv()
+        defer self.door.send(1)
+        let t = self.token.recv()
+        Guard(place: self.place, back: cell(Some(self.token)))
+    fn load(self) -> any
+        using g = self.read()
+        g.get()
+    fn update(self, f: any) -> any
+        using g = self.write()
+        g.set(f(g.get()))
+
+impl ReadGuard
+    fn get(self) -> any = self.place.get()
+    fn close(self) -> int
+        if not self.open.get()
+            return 0
+        self.open.set(false)
+        let n = self.owner.readers.get() - 1
+        self.owner.readers.set(n)
+        if n == 0
+            self.owner.token.send(1)
+        1
+
+## a whole number in memory that the processes of the program share: the value at 0, who changes it at 8
+pub fn atomic(n: int) -> Atomic[int] / {io}
+    let b = buf_shared(16)
+    buf_set_u64le(b, 0, n)
+    Atomic(words: b)
+
+fn sy_take(b: any) -> int
+    let at = buf_addr(b) + 8
+    var turns = 0
+    while atomic_xadd64(at, 1) != 0
+        atomic_xadd64(at, -1)
+        turns = turns + 1
+        if turns % 64 == 0
+            os_sleep_ms(1)
+    turns
+fn sy_give(b: any) -> int = atomic_xadd64(buf_addr(b) + 8, -1)
+
+impl Atomic
+    fn load(self) -> int = buf_get_u64le(self.words, 0)
+    ## the value after n is added
+    fn add(self, n: int) -> int = self.update(|v| v + n)
+    fn sub(self, n: int) -> int = self.update(|v| v - n)
+    fn store(self, n: int) -> int = self.update(|v| n)
+    ## puts n and gives what was there
+    fn swap(self, n: int) -> int
+        let z = sy_take(self.words)
+        defer sy_give(self.words)
+        let old = buf_get_u64le(self.words, 0)
+        buf_set_u64le(self.words, 0, n)
+        old
+    ## puts n if the value is still `old`
+    fn cas(self, old: int, n: int) -> bool
+        let z = sy_take(self.words)
+        defer sy_give(self.words)
+        if buf_get_u64le(self.words, 0) != old
+            return false
+        buf_set_u64le(self.words, 0, n)
+        true
+    fn update(self, f: any) -> int
+        let z = sy_take(self.words)
+        defer sy_give(self.words)
+        let v = f(buf_get_u64le(self.words, 0))
+        buf_set_u64le(self.words, 0, v)
+        v

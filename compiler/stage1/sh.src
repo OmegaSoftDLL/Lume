@@ -3,8 +3,15 @@
 ##   let branch = run("git", "rev-parse", "--abbrev-ref", "HEAD")?.stdout.trim()
 ##   for line in run("du", "-sh", "~/src")? |> lines()
 ## `~` and `~/..` at the beginning of an argument are the home folder of the user. Nothing else is expanded.
+##   for f in run "git ls-files {folder}" | lines | filter it.ends_with(".src") | take 10
+##       println(f)
+##   let n = run "cat access.log" | run "grep {word}" | lines | count
+## A hole is one argument whatever it holds. `< path`, `<<< text`, `> path`, `>> path`; `| text`, `| ok`, `| code`, `| save path`. The programs run at the same time and the lines come
+## while they work; `run ".."` with no stage after it gives what `run(..)` gives.
+## A program that fails stops this one, unless `catch` or `?` comes after the stages: `run "ls {d}" | lines | to_list catch []`.
 use process
 use hostio
+use pln
 pub type ShError = enum NotFound(prog: str) | Failed(prog: str, code: int, stderr: str) | TimedOut(prog: str)
 pub type ShResult = record { stdout: str, stderr: str, code: int }
 ## the longest a program of run may take, one hour, and the most that is kept of what it writes, 256 MiB
@@ -48,6 +55,117 @@ fn sh_rev(xs, acc) = match xs
     Nil        => acc
     Cons(h, t) => sh_rev(t, Cons(h, acc))
 fn sh_cr(s) = let n = count(s) in if n > 0 and ord_at(s, n - 1) == 13 then slice(s, 0, n - 1) else s
+## --- `run "a" | run "b" | lines | ..`: what the compiler calls -----------------------------------------------------------------------------
+fn sh_stages(xs) = match xs
+    Nil        => Nil
+    Cons(c, t) => match sh_args(c)
+        Cons(p, a) => Cons(pln_stage(hio_resolve(p), a), sh_stages(t))
+        Nil        => sh_stages(t)
+fn sh_opts(os, o) = match os
+    Nil        => o
+    Cons(d, t) => sh_opts(t, if d.0 == "<" then pln_with_stdin_file(o, sh_arg(d.1)) else if d.0 == "<<<" then pln_with_stdin_text(o, d.1) else if d.0 == ">" then pln_with_stdout_file(o, sh_arg(d.1)) else pln_with_stdout_append(o, sh_arg(d.1)))
+## the first program that is not there
+fn sh_lost(sts) = match sts
+    Nil        => ""
+    Cons(s, t) => if fs_path_exists(s.prog) == 1 or fs_path_exists(s.prog + ".exe") == 1 then sh_lost(t) else s.prog
+## the first that failed: {prog, code}. One that was cut because the next one had enough did not fail (SIGPIPE)
+fn sh_bad(sts, codes, last) = match sts
+    Nil        => None
+    Cons(s, t) => match codes
+        Cons(c, r) => if c == 0 or (c == 141 or c == 0 - 13) and pln_len(t) > 0 then sh_bad(t, r, last) else Some({prog: s.prog, code: c})
+        Nil        => None
+fn sh_run(cmds, os) =
+    let sts = sh_stages(cmds) in
+    let lost = sh_lost(sts) in
+    if lost != "" then Err(NotFound(lost))
+    else
+        let r = pln_run(sts, pln_with_timeout(sh_opts(os, pln_opts_default()), SH_MS)) in
+        if not r.ok then Err(Failed((asthead0(sts)).prog, 0 - 1, r.error))
+        else if r.timed_out == 1 then Err(TimedOut((asthead0(sts)).prog))
+        else Ok({r: r, sts: sts})
+fn asthead0(xs) = match xs
+    Cons(h, t) => h
+    Nil        => {prog: "", args: Nil}
+pub fn sh_pipe(cmds: any, os: any) / {panic, time, sys, io, fs} = match sh_run(cmds, os)
+    Err(e) => Err(e)
+    Ok(x)  => match sh_bad(x.sts, x.r.exit_codes, 0)
+        Some(b) => Err(Failed(b.prog, b.code, x.r.stderr))
+        None    => Ok({stdout: x.r.stdout, stderr: x.r.stderr, code: 0})
+pub fn sh_ok(cmds: any, os: any) -> bool / {panic, time, sys, io, fs} = match sh_pipe(cmds, os)
+    Ok(r)  => true
+    Err(e) => false
+## the status of the last program, or of the first that failed
+pub fn sh_code(cmds: any, os: any) -> int / {panic, time, sys, io, fs} = match sh_pipe(cmds, os)
+    Ok(r)                 => 0
+    Err(Failed(p, c, s))  => c
+    Err(NotFound(p))      => 127
+    Err(TimedOut(p))      => 124
+fn sh_stop(e) = match e
+    NotFound(p)     => panic("run: the program {p} was not found")
+    Failed(p, c, s) => panic("run: {p} ended with status {c}: {s.trim()}")
+    TimedOut(p)     => panic("run: {p} took more than an hour")
+pub fn sh_text(cmds: any, os: any, f: any) -> any / {panic, time, sys, io, fs} = match sh_pipe(cmds, os)
+    Ok(r)  => f(r.stdout)
+    Err(e) => sh_stop(e)
+pub fn sh_texttry(cmds: any, os: any, f: any) -> any / {panic, time, sys, io, fs} = match sh_pipe(cmds, os)
+    Ok(r)  => Ok(f(r.stdout))
+    Err(e) => Err(e)
+## soft: an error is kept in .err and the lines end there, instead of stopping the program
+fn sh_open(cmds, os, soft) =
+    let sts = sh_stages(cmds) in
+    let lost = sh_lost(sts) in
+    if lost != "" then sh_none(NotFound(lost), soft)
+    else
+        let h = pln_start(sts, sh_opts(os, pln_opts_default())) in
+        if not h.ok then sh_none(Failed((asthead0(sts)).prog, 0 - 1, h.error), soft) else {h: cell(h), sts: sts, live: cell(1), soft: soft, err: cell(None)}
+fn sh_none(e, soft) = if soft then {h: cell(pln_fail_handle("")), sts: Nil, live: cell(0), soft: soft, err: cell(Some(e))} else sh_stop(e)
+## the lines while the programs write them; at the end their status is looked at
+fn sh_gen(c: any)
+    if c.live.get() == 0
+        return
+    var more = true
+    while more
+        let r = pln_read_line(c.h.get())
+        c.h.set(r.handle)
+        if r.ok
+            yield r.line
+        else
+            more = false
+    let h = c.h.get()
+    c.live.set(0)
+    let codes = pln_decode_codes(pln_wait_all(h.pids, Nil))
+    let z = pln_close_fds([h.in_fd, h.err_fd])
+    match sh_bad(c.sts, codes, 0)
+        Some(b) => if c.soft then c.err.set(Some(Failed(b.prog, b.code, h.err_acc))) else sh_stop(Failed(b.prog, b.code, h.err_acc))
+        None    => 0
+fn sh_end(c: any) -> int
+    if c.live.get() == 0
+        return 0
+    c.live.set(0)
+    let z = pln_close(c.h.get())
+    1
+pub fn sh_lazy(cmds: any, os: any, f: any) / {panic, time, sys, io, fs}
+    let c = sh_open(cmds, os, false)
+    for x in f(sh_gen(c))
+        yield x
+    sh_end(c)
+pub fn sh_eager(cmds: any, os: any, f: any) -> any / {panic, time, sys, io, fs}
+    let c = sh_open(cmds, os, false)
+    defer sh_end(c)
+    f(sh_gen(c))
+pub fn sh_try(cmds: any, os: any, f: any) -> any / {panic, time, sys, io, fs}
+    let c = sh_open(cmds, os, true)
+    defer sh_end(c)
+    let v = f(sh_gen(c)).sh_all()
+    match c.err.get()
+        Some(e) => Err(e)
+        None    => Ok(v)
+## all the lines of a value that is still being worked out
+fn sh_all(v: any) -> any = if __lume_kind(v) == 2 then v.to_list() else v
+fn sh_textof(x: any) -> str = if __lume_kind(x) == 1 then x else x.map(|l| "{l}\n").join("")
+pub fn sh_save(x: any, path: str) -> int / {panic, time, sys, io, fs} = fs_write_sync(sh_arg(path), sh_textof(x))
+pub fn sh_append(x: any, path: str) -> int / {panic, time, sys, io, fs} = fs_append_sync(sh_arg(path), sh_textof(x))
+
 fn test_sh_lines() = lines("a\r\nb\n\nc") == ["a", "b", "", "c"] and lines("") == [] and lines({stdout: "x\n", stderr: "", code: 0}) == ["x"]
 fn test_sh_not_there() = match run("lume-no-such-program", "x")
     Err(NotFound(p)) => p == "lume-no-such-program"

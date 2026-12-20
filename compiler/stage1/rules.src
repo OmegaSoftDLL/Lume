@@ -11,6 +11,8 @@ use pcoll
 type RlTerm =
     RlVar(name: str)
     | RlVal(v: any)
+    | RlAny
+    | RlFn(f: any)
 
 ## --- Public constructors ---
 
@@ -25,6 +27,12 @@ fn rl_pos(pred: str, args) = {neg: 0, pred: pred, args: args}
 
 ## Creates a negated body literal `not pred(args...)`.
 fn rl_neg(pred: str, args) = {neg: 1, pred: pred, args: args}
+
+## Creates a condition: `f` gets the bindings (read one with `rl_bind_get`) and answers a bool.
+fn rl_test(f) = {neg: 2, pred: "", args: Nil, name: "", f: f}
+
+## Creates `let name = f(bindings)`.
+fn rl_let(name: str, f) = {neg: 3, pred: "", args: Nil, name: name, f: f}
 
 ## Creates a named rule `name: head_pred(head_args...) :- body...`.
 fn rl_rule(name: str, head_pred: str, head_args, body) =
@@ -123,6 +131,8 @@ fn rl_db_insert(db, pred: str, args) =
 fn rl_collect_term_vars(t, acc) = match t
     RlVar(nm) => rl_add_uniq_str(nm, acc)
     RlVal(_)  => acc
+    RlAny     => acc
+    RlFn(_)   => acc
 
 fn rl_collect_args_vars(args, acc) = match args
     Nil        => acc
@@ -130,7 +140,7 @@ fn rl_collect_args_vars(args, acc) = match args
 
 fn rl_body_pos_vars(body, acc) = match body
     Nil        => acc
-    Cons(l, r) => rl_body_pos_vars(r, if l.neg == 0 then rl_collect_args_vars(l.args, acc) else acc)
+    Cons(l, r) => rl_body_pos_vars(r, if l.neg == 0 then rl_collect_args_vars(l.args, acc) else if l.neg == 3 then rl_add_uniq_str(l.name, acc) else acc)
 
 fn rl_all_in(xs, allowed) = match xs
     Nil        => ""
@@ -157,7 +167,7 @@ fn rl_check_rules_safe(rules) = match rules
 
 fn rl_edges_of_body(head_pred: str, rname: str, body, acc) = match body
     Nil        => acc
-    Cons(l, t) => rl_edges_of_body(head_pred, rname, t, Cons({from: l.pred, to: head_pred, neg: l.neg, rule: rname}, acc))
+    Cons(l, t) => rl_edges_of_body(head_pred, rname, t, if l.neg > 1 then acc else Cons({from: l.pred, to: head_pred, neg: l.neg, rule: rname}, acc))
 
 fn rl_build_edges(rules, acc) = match rules
     Nil         => acc
@@ -260,6 +270,8 @@ fn rl_unify_args(pat, row, env) = match pat
         Nil => {ok: 0, env: env}
         Cons(v, rr) => match t
             RlVal(c) => if c == v then rl_unify_args(pr, rr, env) else {ok: 0, env: env}
+            RlAny    => rl_unify_args(pr, rr, env)
+            RlFn(f)  => if f(env) == v then rl_unify_args(pr, rr, env) else {ok: 0, env: env}
             RlVar(nm) =>
                 if pc_map_has(env, nm) then
                     if pc_map_get(env, nm) == v then rl_unify_args(pr, rr, env) else {ok: 0, env: env}
@@ -272,6 +284,8 @@ fn rl_subst_args(args, env, acc) = match args
         let v = match t
             RlVal(c)  => c
             RlVar(nm) => pc_map_get(env, nm)
+            RlFn(f)   => f(env)
+            RlAny     => ctfail("rules: `_` has no value here\n")
         in
         rl_subst_args(r, env, Cons(v, acc))
 
@@ -280,14 +294,45 @@ fn rl_pick_bound(args, env, i: int) = match args
     Nil        => {col: 0 - 1, val: 0}
     Cons(t, r) => match t
         RlVal(c)  => {col: i, val: c}
+        RlAny     => rl_pick_bound(r, env, i + 1)
+        RlFn(f)   => {col: i, val: f(env)}
         RlVar(nm) => if pc_map_has(env, nm) then {col: i, val: pc_map_get(env, nm)} else rl_pick_bound(r, env, i + 1)
 
+## What is left of a body after its positive literals, in the order written: {ok, env}.
 fn rl_check_negs(negs, db, env) = match negs
-    Nil        => true
+    Nil        => {ok: true, env: env}
     Cons(l, t) =>
-        let rel = rl_db_get(db, l.pred) in
-        let tup = rl_subst_args(l.args, env, Nil) in
-        if rl_rel_contains(rel, tup) then false else rl_check_negs(t, db, env)
+        if l.neg == 3 then
+            let f = l.f in
+            rl_check_negs(t, db, pc_map_set(env, l.name, f(env)))
+        else if l.neg == 2 then
+            let f = l.f in
+            if f(env) then rl_check_negs(t, db, env) else {ok: false, env: env}
+        else if rl_exists(rl_db_get(db, l.pred), l.args, env) then {ok: false, env: env}
+        else rl_check_negs(t, db, env)
+
+fn rl_has_any(args) = match args
+    Nil        => false
+    Cons(a, t) => match a
+        RlAny => true
+        _     => rl_has_any(t)
+
+fn rl_exists(rel, args, env) =
+    if rl_has_any(args) == false then rl_rel_contains(rel, rl_subst_args(args, env, Nil))
+    else
+        let pick = rl_pick_bound(args, env, 0) in
+        if pick.col >= 0 and pick.col < pc_vec_len(rel.by_col) then
+            rl_exists_idx(rel, pc_map_get_or(pc_vec_get(rel.by_col, pick.col), pick.val, Nil), args, env)
+        else rl_exists_scan(rel, 0, pc_vec_len(rel.rows), args, env)
+
+fn rl_exists_idx(rel, idxs, args, env) = match idxs
+    Nil        => false
+    Cons(i, t) => if (rl_unify_args(args, pc_vec_get(rel.rows, i), env)).ok == 1 then true else rl_exists_idx(rel, t, args, env)
+
+fn rl_exists_scan(rel, i: int, n: int, args, env) =
+    if i >= n then false
+    else if (rl_unify_args(args, pc_vec_get(rel.rows, i), env)).ok == 1 then true
+    else rl_exists_scan(rel, i + 1, n, args, env)
 
 fn rl_split_body(body, pos_acc, neg_acc) = match body
     Nil        => {pos: rl_rev(pos_acc, Nil), neg: rl_rev(neg_acc, Nil)}
@@ -323,7 +368,8 @@ fn rl_join_rest_scan(rel, i: int, n: int, lit, rest, negs, head_pred: str, head_
 
 fn rl_join_pos(pos, negs, head_pred: str, head_args, db, env, next_delta) = match pos
     Nil =>
-        if rl_check_negs(negs, db, env) then rl_emit_head(head_pred, head_args, env, db, next_delta)
+        let c = rl_check_negs(negs, db, env) in
+        if c.ok then rl_emit_head(head_pred, head_args, c.env, db, next_delta)
         else next_delta
     Cons(lit, rest) =>
         let rel = rl_db_get(db, lit.pred) in
@@ -460,6 +506,22 @@ fn rl_bind_get(env, name: str) = pc_map_get(env, name)
 
 ## Returns all ground tuples derived for predicate `pred`.
 fn rl_facts(res, pred: str) = pc_vec_to_list((rl_db_get(res.db, pred)).rows)
+
+## --- What the declaration `rule` of the language uses ---
+
+## The rows of a list, each as the list of its parts.
+fn rl_rows(xs, f) = rl_rows_lp(xs, f, Nil)
+fn rl_rows_lp(xs, f, acc) = match xs
+    Nil        => rl_rev(acc, Nil)
+    Cons(h, t) => rl_rows_lp(t, f, Cons(f(h), acc))
+
+## The rows of `pred`, each through `f`, in the order they were found; `facts` is a list of (name, rows).
+fn rl_answer(facts, rules, pred: str, f) =
+    let res = rl_eval({facts: rl_answer_facts(facts, Nil), rules: rules}) in
+    if res.ok == 0 then ctfail("rules: " + res.err + "\n") else rl_rows_lp(rl_facts(res, pred), f, Nil)
+fn rl_answer_facts(fs, acc) = match fs
+    Nil        => acc
+    Cons(h, t) => let (p, rows) = h in rl_answer_facts(t, rl_add_facts_lp(p, rows, acc))
 
 ## Returns the number of ground tuples derived for predicate `pred`.
 fn rl_count(res, pred: str) = pc_vec_len((rl_db_get(res.db, pred)).rows)
