@@ -113,9 +113,9 @@ Integer arithmetic is **checked** (panics on overflow) in debug and test builds 
 `@overflow(wrap)` or uses the explicit operators `+%` (wrapping), `+|` (saturating),
 `+?` (checked, returns `T?`). Division by zero is an error value for `checked_div` and a panic for `/`.
 
-Implemented today in native code: `+`, `-` and `*` stop the program on overflow in every build, and `+%`, `-%`, `*%`
-wrap. `@overflow(wrap)` is rejected with `[P0002]` rather than ignored, and `+|` and `+?` do not exist yet. The Stage-0
-seed wraps: it only runs the bootstrap.
+Native code: `+`, `-` and `*` stop the program on overflow in every build, also when the result does not fit the declared
+size of the numbers; the other operators and `@overflow(wrap)` are as above. The Stage-0 seed wraps: it only runs the
+bootstrap.
 
 ### 3.2 Compound types
 | Syntax | Type |
@@ -437,7 +437,7 @@ fn fetch(url: str) -> str ! NetError / {net, async}
 - The effect row `/ {…}` lists what a function may do. Built-in effects: `alloc`, `io`, `fs`,
   `net`, `env`, `time`, `rand`, `async`, `panic`, `unsafe`, `ffi`, `gpu`, `prob`, `llm`,
   `interrupt`, `realtime`, `comptime`. User effects can be declared (`effect Logger …`) with
-  handlers **[Stage 3]**.
+  handlers: `handle e with`, where an arm goes on with `resume(v)`, once, several times or never.
 - Effects are **inferred** for private functions and **required** on `pub` signatures (the
   compiler suggests the row). A caller's effects must include its callees' effects unless it
   *handles* them (`with handler … `).
@@ -501,10 +501,12 @@ par for i in 0..n                             # data parallel
 ```
 - **Structured concurrency**: tasks are spawned inside a `scope`; the scope waits for all of
   them; cancellation and errors propagate to the scope; no task outlives its scope (no leaks).
-- `chan[T]` channels (bounded/unbounded), `select` over channels and timers.
-- Data-race freedom from ownership: a value sent to another task must be `Send`; shared values
-  must be `Sync` (`arc[mutex[T]]`). The compiler proves it; no runtime race detector needed for
-  safe code.
+- `chan[T]` channels (bounded/unbounded), `select` over channels and timers. `let (tx, rx) = chan[T]()` names the two
+  ends; a channel is also one value that sends and receives.
+- No data race: the tasks of a process take turns and change only at `await`, `send`, `recv`, `select` and `sleep`, so
+  nothing between two of them is seen half done. The turns of a `par for` and other processes share no memory: what a
+  turn changes comes back in order, and reading what another turn changes is refused when the program is compiled.
+  A value that is not `Send` does not go to another shard or process (`S0001`). Safe code needs no race detector.
 - `std.actor`: `actor` types with typed mailboxes, `supervisor` with restart strategies (Erlang).
 - `par for`, `par map`, `reduce` for data parallelism (work-stealing runtime); `kernel fn` for
   accelerators (§13).
@@ -704,7 +706,8 @@ streams them.
 
 - `edition = "2026"` in `lume.toml`. The conformance suite `tests/conformance/` is normative: an
   implementation conforms to v0.1 if it passes the Stage-tagged subset for its stage.
-- Reserved for future editions: `yield` semantics, `shape` types, `effect` declarations,
+- `yield e` makes a function a generator (`gen[T]`); `lazy e` is a value worked out when it is first asked for (`force`).
+- Reserved for future editions: `shape` types, `effect` declarations,
   `@gc` regions, `realtime` WCET, hardware generation (`std.hw`).
 
 ---

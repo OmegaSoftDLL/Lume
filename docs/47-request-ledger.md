@@ -364,10 +364,10 @@ languages and the line of docs/01 that promised it.
 | 231 | F#, Zig | Types from a schema (`type Row = schema "orders.sql"`: SQL, JSON, Protobuf, CSV) | done 2026-12-19: `schema.src`, the driver; tests (`schema.src`, `scripts/schema_selftest.src`), manual; the three systems run it in the final test |
 | | | **Resources, memory and concurrency** | |
 | 232 | Python, C++, Rust | `using h = open(..)` and `Drop`: what is closed at the end of the block by itself | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
-| 233 | Python, Icon, CLU, Lua | Generators (`yield`), coroutines and lazy values (`lazy`) | open |
+| 233 | Python, Icon, CLU, Lua | Generators (`yield`), coroutines and lazy values (`lazy`) | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 234 | Rust, Swift, Nim | `rc`, `arc`, `weak`: `rc(1)` is accepted; that it shares and counts was not shown, and `weak` does not exist | open |
-| 235 | Erlang, Go, Occam, Java | `select` over channels, typed `chan[T]` in the language, `par for`, millions of light tasks in one process, a race detector (`scope` / `spawn`, `async` / `.await` and `shard` work) | open |
-| 236 | Koka, Eff | `handle expr with {..}` as the manual writes it is refused; handlers that resume | open |
+| 235 | Erlang, Go, Occam, Java | `select` over channels, typed `chan[T]` in the language, `par for`, millions of light tasks in one process, a race detector (`scope` / `spawn`, `async` / `.await` and `shard` work) | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual. No race to detect: tasks take turns, `par for` and processes share no memory; the three systems run it in the final test |
+| 236 | Koka, Eff | `handle expr with {..}` as the manual writes it is refused; handlers that resume | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 237 | Clojure | Persistent vectors and maps with a literal of their own; atomic references | open |
 | | | **Data** | |
 | 238 | SQL, C#, dBase, Progress | `query rows where .. order by .. group by .. join ..` in the native compiler, over lists, `table` and PostgreSQL with the same words | open |
