@@ -432,7 +432,7 @@ type Account = record
 ## 8. Errors, effects and panics
 
 ### 8.1 Error unions
-- `T ! E` where `E` is an error set. `fn f() -> int !` infers `E` from the `fail`s and `?`s in the
+- `T ! E` where `E` is an error set. `T ! str` carries a text, `T ! int` a number, `T ! Error` any error. `fn f() -> int !` infers `E` from the `fail`s and `?`s in the
   body (private functions only; `pub` must write it).
 - `fail E.Variant(…)` returns the error. `expr?` propagates. `expr catch |e| fallback` handles
   inline; `expr catch default` for a value; `match expr` with `ok(v)`/`err(e)` arms.
@@ -529,16 +529,16 @@ par for i in 0..n                             # data parallel
 ## 11. Data: records, tables, queries, persistence **[Stage 2]**
 
 ```lume
-use std.data (table, query, index)
+use std/data
 
 let customers = table[Customer].read_csv("customers.csv")?
-index customers by id                       # unique index
-index customers by (city, name)
+unique index customers by id                # two rows with one id are refused
+index customers by city, name
 
 let vip = query customers
     where balance > 10_000 and city == "Curitiba"
     order by balance desc
-    select (name, balance)                  # projection → table[(str, decimal)]
+    select (name, balance)                  # a list of (str, decimal)
     limit 50
 
 let by_city = query customers
@@ -552,16 +552,22 @@ let orders_with_names = query orders
 for c in vip
     io.println("{c.name}: {c.balance}")
 
-persist table[Customer] customers at "data/customers"     # ACID, crash-safe, concurrent
-customers.insert(Customer(id: 1, name: "Ana", …))?
-customers.update(where: |c| c.id == 1, set: |c| c.balance += 10)?
+persist table[Customer] store at "data/customers" key id     # ACID, crash-safe, concurrent
+store.insert(Customer(id: 1, name: "Ana", …))?
+store.update(where: |c| c.id == 1, set: |c| c.balance += 10)?
 ```
-- `table[T]` — typed, columnar in memory (`@soa` default), with indexes; implements `Iter[T]`.
-- `query` is an expression with clauses in **logical order**: `from`-source first (`query src`),
-  then `join`, `where`, `group by`, `having`, `order by`, `select`, `limit`/`offset`. Clause
-  expressions are type-checked against the record type; field names resolve to the current row.
-  Result type is derived from `select`. Compiles to vectorised in-memory plans, or to the backend's
-  native query for external sources (PostgreSQL, SQLite, DuckDB adapters) — same syntax.
+- `table[T]`: typed, kept by columns, with indexes; `for row in t`. Made empty (`table[T]()`), of a list (`.of(rows)`), of a CSV (`.read_csv(path)?`) or of a table of a
+  database (below). `insert`, `insert_all`, `update(where:, set:)` and `delete(where:)` answer `T ! str`; a change that breaks a unique index changes nothing.
+- `index t by a, b` and `unique index t by a`: an index answers `a == value` in a `where` and the rows of a `join`.
+- `query` is an expression with clauses in **logical order**: the source first (`query src`, a table or a list), then `join`, `where`, `group by`, `having`, `order by`, `select`, `limit` / `offset`.
+  The names of the clauses are the columns of the row; they are checked against its type, and a name that is a column and also a name of the program is refused ([T0612]), as is one that two
+  tables have: `customers.id` says which. Aggregates: `count()`, `count(x)`, `count_distinct(x)`, `sum`, `avg`, `min`, `max`. What is wrong in the words is [P0009].
+- The result is a list: of the rows, or of records with the names of `select` (`sum(balance) as total`); with one column without a name, of its values.
+- `table[T].in_db(source, "name")` is a table of a database, with `pgsql_source(db)`, `sqlite_source(db)` or `duckdb_source(db)`. A `query` over it is one command of that database, with every
+  value of the program as a parameter; what the database cannot say (a function of the program, for example) is worked out here, over the rows that the rest of the `where` lets through.
+  Both give the same answer, with one difference that is of databases: without `order by` the rows have no order. `index` makes the index there; `update` and `delete` find each row by all the
+  values it had, and either every row changes or none does.
+- `persist table[T] name at "path" key a`: the table in a file; each change is whole or is not there, also when the machine stops in the middle. `key` is the column that tells rows apart.
 - `relation` declares a typed foreign-key relation usable in `join` by name (Clipper `SET RELATION`).
 - `rule` (Datalog), with `use std/rules`: `rule ancestor(x, z) when PARENT(x, y), ancestor(y, z)`. The rules of one name are one function; `ancestor()` gives the list of what they find, each
   answer once, and goes on until nothing is new. After `when`: a condition over another rule, a list of the program or a function without parameters that gives a list (a record by name:

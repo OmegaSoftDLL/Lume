@@ -28,10 +28,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `run "git ls-files" | lines | filter it.ends_with(".src")` (`std/sh`, [P0008]): pipelines of programs as expressions, with `<`, `<<<`, `>`, `>>`, `catch` and `?`; the programs run at the same
   time and the lines come while they work.
 - `rc(v)` and `arc(v)` count by themselves: up where a name is given to another, a list or a record, down where it ends; the last one drops the value. `cell(v)`, and `mutex`, `rwlock`, `atomic` (`std/sync`).
+- `query rows where .. join .. group by .. having .. order by .. select .. limit` over a list, a `table[T]`, and a table of PostgreSQL, SQLite or DuckDB with the same words; `index`, `unique index`,
+  `read_csv`, and `persist table[T] name at "path"`, a table in a file that a stop in the middle does not break (`std/data`, [P0009], [T0612]).
+- `2026-12-20d`, `14:30t` and the other literals of time, with `std/date`.
+- A pair inside a pair in a pattern: `let (a, (b, c)) = ..`, `for (k, (v, w)) in ..`, `fn((x, y), z) => ..`.
 - Libraries `pcoll` (persistent vectors and maps), `rules` (Datalog), `xbase` (indexes, relations and reports over .dbf), `ndarray`, `qtable`, `pln` and `chdr`.
 
 ### Fixed
 
+- A program with `impl Add` for a type (the dates, for example) did not compile when it also used the constant-time code of TLS: [C0009] or [C0011] in `__tr_add`.
+- A function of the program with the name of a method of a library, and a method and a function of one name, are told apart. `|c| c.x += 1` changes what it is given.
+- A value inside a list, a record or a variant is written by its `impl Show`. `lume fmt` keeps a `type` that is written over several lines.
 - Windows: an argument with a new line, `'`, `*`, `?`, `[`, `{` or a `~` at its beginning reached a program built on MSYS or Cygwin cut, expanded or without its quotes.
 - `len`, `count` and `is_empty` of a generator and of a lazy sequence answered 0.
 - `1.0 / 3.0` was `0.3`: a quotient of decimals was cut at the places of its operands. It is exact when it ends within 18 digits, and rounded with 6 places more when it does not.

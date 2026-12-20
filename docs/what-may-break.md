@@ -27,6 +27,9 @@ Since 2026.51.18.
 - `re".."` is a regular expression; a name `re` next to a text was an error before.
 - `f[int](x)` on a function with type parameters chooses the type; `t.0` is the first part of a tuple.
 - `type A = [B]` is another name of the list; it declared a type that nothing could have.
+- A value inside a list, a record or a variant is written by its `impl Show`, as it is alone; it was written field by field there.
+- `query`, `table[T]`, `index t by ..`, `unique index` and `persist table` are forms of the language in a program with `use std/data`.
+- `(a, (b, c))` is a pattern; it was a parse error.
 
 ## 2026.51.18
 

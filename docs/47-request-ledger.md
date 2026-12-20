@@ -370,7 +370,7 @@ languages and the line of docs/01 that promised it.
 | 236 | Koka, Eff | `handle expr with {..}` as the manual writes it is refused; handlers that resume | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 237 | Clojure | Persistent vectors and maps with a literal of their own; atomic references | done 2026-12-20 |
 | | | **Data** | |
-| 238 | SQL, C#, dBase, Progress | `query rows where .. order by .. group by .. join ..` in the native compiler, over lists, `table` and PostgreSQL with the same words | open |
+| 238 | SQL, C#, dBase, Progress | `query rows where .. order by .. group by .. join ..` in the native compiler, over lists, `table` and PostgreSQL with the same words | done 2026-12-20: `std/data`, the same query in memory, PostgreSQL 18, SQLite and DuckDB (`tests/language/data_query_ok.src`, `data_database_ok.src`) |
 | 239 | dBase, 4GL | `report`, forms, `index`, `seek` and relations as declared things | open |
 | 240 | Prolog, CLIPS, Datalog | `rule .. when ..` and fixed points over tables | done 2026-12-20 |
 | 241 | Perl, awk | `re"(?<year>\d{4})"` checked when it is compiled, with typed captures (the library `regex` exists) | done 2026-12-20 |
