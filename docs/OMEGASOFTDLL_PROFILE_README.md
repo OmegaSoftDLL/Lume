@@ -141,6 +141,6 @@ lume --version && lume self verify && lume self-prove && lume chameleon
 
 <div align="center">
   <sub>
-    <b>Ricardo Bueno (<code>@OmegaSoftDLL</code>)</b> · <b>Omega DeepTech Systems Inc. (ODSI)</b> · Lume <code>v1.1.0</code> (2026 Edition) · 100% Self-Hosted Zero-C Steady State (<code>stage2 == stage3</code>) · Licensed under <a href="https://github.com/OmegaSoftDLL/Lume/blob/main/LICENSE">Apache-2.0</a>
+    <b>Ricardo Bueno (<code>@OmegaSoftDLL</code>)</b> · <b>Omega DeepTech Systems Inc. (ODSI)</b> · Lume <code>v1.1.0</code> (2026 Edition) · 100% Self-Hosted Zero-C Steady State (<code>stage2 == stage3</code>) · Licensed under <a href="https://github.com/OmegaSoftDLL/Lume/blob/main/COPYRIGHT">MIT OR Apache-2.0</a>
   </sub>
 </div>

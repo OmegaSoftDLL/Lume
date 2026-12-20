@@ -334,8 +334,8 @@ languages and the line of docs/01 that promised it.
 |---|---|---|---|
 | | | **Silent: accepted or answered wrongly** | |
 | 205 | Python, Rust | The precision of a hole, `{x:.2}`, cuts the TEXT: `1.5` gives `1.` and `f64("3.14159")` gives `3.`; it must round to two decimals (`1.50`, `3.14`) | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
-| 206 | Hazel | A function whose body is the hole `_` compiles and answers 0; `?` (a typed hole, told with the type it needs) does not exist | part: a hole `?` tells the type it needs; left: `_` as a whole body |
-| 207 | all | Two dialects: `lume0`, the first interpreter, runs 8 of the 9 beginner examples (`examples/0*.lume`); the native compiler runs none of the 9 (`use std.io`, blocks, `impl`, named arguments). One language: the native compiler reads all that docs/03 specifies, and the examples run on it | part: the nine examples run on the native compiler (2026-12-19; `tests/conformance/native`); left: the test of them on the three systems, the other forms of docs/03 (the items below) |
+| 206 | Hazel | A function whose body is the hole `_` compiles and answers 0; `?` (a typed hole, told with the type it needs) does not exist | done: `?`, `_` and `_name` as a value or a whole body are [A0001] with the type that is wanted; `todo` compiles with [W0100] |
+| 207 | all | Two dialects: `lume0`, the first interpreter, runs 8 of the 9 beginner examples (`examples/0*.lume`); the native compiler runs none of the 9 (`use std.io`, blocks, `impl`, named arguments). One language: the native compiler reads all that docs/03 specifies, and the examples run on it | done: the nine examples run natively (`scripts/native_examples_selftest.src`), and ranges as values, parts of a pattern by name, open ranges, `for own`, `list[T]`, labels at the top level, `1.5` as an `f64` where one is asked; what else docs/03 has is in the items below |
 | 208 | all | The six programs of `examples/future/` (query, concurrency, training, LLM agent, kernel, many agents) run on nothing | open |
 | 209 | all | After most parse errors the hint `a match must be the whole body of a function` is printed; it is false (a `match` may be anywhere) and has nothing to do with the error | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | | | **Every day: what a person expects on the first day** | |
@@ -343,9 +343,9 @@ languages and the line of docs/01 that promised it.
 | 211 | Python, FORTRAN, Go, Rust | Slices of lists, texts and buffers, `s[a..b]` (docs/03), and a negative index (`xs[-1]` stops the program) | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 212 | Python, Kotlin, Swift, Ada | Default arguments, `fn f(x, y = 2)`, and named arguments, `f(b: 1, a: 5)`, `P(x: 1, y: 2)` | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 213 | Python, Go, C | A variable number of arguments, `fn f(xs: ...int)` | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
-| 214 | Python, Haskell | `print` and holes write a value as it is written: `[1, 2]` (now `Cons(1, Cons(2, Nil))`), `(1, 2)` (now `{_0: 1, _1: 2}`) | part: lists, tuples, maps and sets as in the source; left: a bool inside a structure or from a function without a declared type |
+| 214 | Python, Haskell | `print` and holes write a value as it is written: `[1, 2]` (now `Cons(1, Cons(2, Nil))`), `(1, 2)` (now `{_0: 1, _1: 2}`) | done: also a bool inside a structure, out of a closure and through what has no type (a cell of its own, `__lume_bool`) |
 | 215 | Python, FORTRAN | `x in xs`, the power `**`, chained comparisons `0 < x < 10` | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
-| 216 | Python, C, Rust | Raw texts `r".."`, characters `'a'` and the type `char` | part: `r".."` and `'a'`; left: `char` as a type of its own |
+| 216 | Python, C, Rust | Raw texts `r".."`, characters `'a'` and the type `char` | done: `char` is a type: printed as the character, ranges, patterns, `as`, traits |
 | 217 | C, Rust, Go, Swift | Numbers of a declared size that can be MADE and computed with: `u8` .. `i32`, `f32`; the names are accepted as types and nothing has them. With them Ada's modular types | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 218 | Clojure, Rust, C | `var n = 0`, `n += 1`, `while`, `break` / `continue`, `step` in a range, in the native compiler | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
 | 219 | Rust, Ruby, Smalltalk, dBase | The short closure `\|x\| x * 2` and the trailing closure `xs.each \|x\| ..` | done 2026-12-19: compiler, tests (`tests/language/language_ok.src`), manual; the three systems run it in the final test |
@@ -392,7 +392,7 @@ languages and the line of docs/01 that promised it.
 | 249 | Typed and true, not proven: `fn pad(l: int) -> int requires l >= 0 ensures result <= l + 3 = if l % 4 == 0 then l else l + 4 - l % 4` | done (compiler/stage1/prover_kernel_ok.src) |
 | 250 | The `-> int` of a function is not used by the prover when the value comes from `seq_fold`: `bit_and(raw(a), 32767)` does not prove `result < 32768` | done (compiler/stage1/prover_kernel_ok.src) |
 | 251 | `fn sub_two(a, b) requires a >= 0 and a <= b ensures result >= 0 and result <= b = b - a` is proven alone and not with `use std/opus` | done (compiler/stage1/prover_kernel_ok.src) |
-| 252 | The same bool is written `true` or `1` as its type is known or not: `fn via(x) = "x={x}"`, `via(1 == 1)` writes `x=1` (the part left of 214) | open |
+| 252 | The same bool is written `true` or `1` as its type is known or not: `fn via(x) = "x={x}"`, `via(1 == 1)` writes `x=1` (the part left of 214) | done: `via(1 == 1)` writes `x=true`; `str(b)` stays `1` / `0` |
 
 ## X. The audit of 2026-12-19 (registered 2026-12-19)
 
@@ -469,8 +469,8 @@ Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 t
 | 316 | LNG-M7 | 3 | (`04_parser_decls.src:1410-1413`): `LUME_TELL_BOOLS=on` ignores top-level `print`, `ExprS`, `ConstDecl`. | done (286b9566; tests/language/language_ok.src, scripts/refused_selftest.src) |
 | 317 | LNG-M8 | 3 | (`04_parser_decls.src:771-792`; `02_parser.src:17`): `INT64_MIN:x` overflows; `:8`/`:0>8` rejected; `"abc":x` prints `"0"`. | done (286b9566; tests/language/language_ok.src, scripts/refused_selftest.src) |
 | 318 | LNG-M9 | 3 | (`02_parser.src:811-817`): `t_stay` strips `__lume_tryq` only from first call arg and skips `Bin`. | done (286b9566; tests/language/language_ok.src, scripts/refused_selftest.src) |
-| 319 | LNG-M10 | 3 | (`02_parser.src:96`; `06b_phase3.src:47`): Note: `?` is postfix-only (`fn f() -> int = ?` is `[P0002]`); only `_`/`_hole*` act as typed holes. | open |
-| 320 | LNG-L1 | 3 | (`02_parser.src:859`): Dead variable `m2` in `s_joined`. | open |
+| 319 | LNG-M10 | 3 | (`02_parser.src:96`; `06b_phase3.src:47`): Note: `?` is postfix-only (`fn f() -> int = ?` is `[P0002]`); only `_`/`_hole*` act as typed holes. | done: `?` is a hole anywhere a value goes |
+| 320 | LNG-L1 | 3 | (`02_parser.src:859`): Dead variable `m2` in `s_joined`. | done: the dead variable is gone |
 | 321 | LNG-L2 | 3 | (`02_parser.src:408`): `guard let x: T = e` fails parse; `guard let x = 5` silently succeeds. | done (286b9566; tests/language/language_ok.src, scripts/refused_selftest.src) |
 | 322 | LNG-L3 | 3 | (`04_parser_decls.src:2170, 950`): `type Bad = mod 0` compiles and traps at runtime; `[7; -3]` silently returns `[]`. | done (286b9566; tests/language/language_ok.src, scripts/refused_selftest.src) |
 | 323 | DOC-C1 | 4 | Fabricated / Stub Target Backends & Store/Boot Packagers Marked `"status":"shipped"` | open |
@@ -483,7 +483,7 @@ Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 t
 | 330 | DOC-H5 | 4 | (`docs/47-request-ledger.md` & `docs/42-windows-native-toolchain.md`): Ledger `#207` claims 9 examples run natively (`tests/conformance/native/` has 8, missing `08_shell_script.lume`); `#96` and `#45` marked `done` despite untested core criteria; `docs/42` contradicts itself on Part 5 (`:33`), `epoll`/`io_uring`/`shmem` .. | open |
 | 331 | DOC-M1 | 4 | (`scripts/lume_legacy.sh`, `lume:12-13, 62-117`): `lume_legacy.sh` is still 3,192 lines handling non-x86_64 hosts, `.lume`/`.lbe`/`.intent`/`.a`/`.o`, `pkg audit`, non-`.src` `fmt`, and `LUME_HOME` `self`; `lume` is 240 lines (comment claims 136). | open |
 | 332 | DOC-M2 | 4 | (`examples/0*.lume`, `examples/future/*.lume`): `08_shell_script.lume` has no conformance test; all 6 `examples/future/*.lume` run on nothing (ledger `#208`). | open |
-| 333 | DOC-L1 | 4 | License mismatch (`PROJECT_STATE.md:17` `MIT OR Apache-2.0` vs `README.md:23, 628` `Apache-2.0`). | open |
+| 333 | DOC-L1 | 4 | License mismatch (`PROJECT_STATE.md:17` `MIT OR Apache-2.0` vs `README.md:23, 628` `Apache-2.0`). | done: `MIT OR Apache-2.0`, as the owner decided (2026-12-19); every text that named one license names both |
 | 334 | DOC-L2 | 4 | Ledger `#149` (`docs/47:256`) says `"Left: HTTP/3. HTTP/3 (2026-12-18...): httpd3_ok.src 10 tests..."`. | open |
 | 335 | DOC-L3 | 4 | `lume:12-13` line-count comment drift (136 vs 240). | open |
 | 336 | DOC-L4 | 4 | Off-by-one default engine filenames in `compiler/stage1/lsentience.src:546-558` (fixed in `lume_driver.src:3013`, still shifted inside `lsentience.src`). | open |

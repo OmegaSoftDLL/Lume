@@ -100,7 +100,7 @@ pub use self.types.*        # re-export
 | `i8 i16 i32 i64 i128 isize`, `u8 u16 u32 u64 u128 usize` | fixed-width integers; `int` = `i64`, `uint` = `u64` |
 | `f16 f32 f64` | IEEE 754 floats; `float` = `f64` |
 | `decimal(p, s)` | exact decimal, *p* digits, *s* after the point; `decimal` = `decimal(34, 6)` |
-| `char` | Unicode scalar value |
+| `char` | Unicode scalar value, written as the character; its number next to an operator or where an `int` is asked |
 | `str` | owned UTF-8 string; `&str`-like views are `str` borrows (see §6) |
 | `()` | unit |
 | `never` | the type of expressions that do not return (`fail`, `panic`, `return`, infinite `loop`) |

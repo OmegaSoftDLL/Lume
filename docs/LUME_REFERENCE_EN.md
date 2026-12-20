@@ -137,7 +137,7 @@ Since 2026.51.18. These forms work on every system that the native compiler reac
 | `x in xs`, `a ** b`, `0 < x < 10` | membership, power, comparisons in a chain (each value is worked out once) |
 | `\|x\| x * 2`, `xs.each \|x\| ..`, a `fn` inside a `fn` | closures and inner functions |
 | `fn f(x, by = 2)`, `f(by: 5, x: 1)`, `fn g(xs: ...int)`, `g(...list)` | defaults, arguments by name, any number of arguments |
-| `Some(n) if n > 5`, `1 \| 2`, `[a, b, ..]`, `{x, y}`, `all @ [a, ..]`, `1..9` | patterns of `match` |
+| `Some(n) if n > 5`, `1 \| 2`, `[a, b, ..]`, `{x, y}`, `all @ [a, ..]`, `1..9`, `'a'..='z'` | patterns of `match` |
 | `T ! E`, `type E = error ..`, `fail E1`, `f()?`, `f() catch v` | errors as values: `Ok(v)` or `Err(e)` |
 | `T?`, `a?.b`, `a ?? b`, `guard let x = e else ..` | a value that may be missing: `Some(v)` or `None` |
 | `u8` `u16` `u32` `u64` `usize` `i8` `i16` `i32` `i64` `f32` | numbers of a declared size: an `int` (or an `f64` rounded to 32 bits) that is looked at where it arrives: `let`, fields, arguments, results. Any other value is [T0608]. Arithmetic between them is that of `int`; `u64` goes to 2^63 - 1. The elements of a list are looked at in a `let` |
@@ -156,10 +156,18 @@ Since 2026.51.18. These forms work on every system that the native compiler reac
 | `trait T`, `impl T for X`, `impl X`, `trait B: A`, `const N: T`, `type U`, `Self.U` | methods, with a body of their own when the `impl` gives none; constants and types of a trait; a trait that asks for another |
 | `impl Add for X` (`Sub` `Mul` `Div` `Rem` `Neg` `RAdd` `RSub` `RMul` `RDiv` `Eq` `Ord` `Index` `Show`) | the operators, `x[i]`, and how `print` and `str` write the value |
 | `fn f[T: Ord + Show](a: T)` | a generic function; the bounds are looked at where it is called |
-| `r"a\n"`, `'a'`, `{x:.2}` | raw text, the number of a character, a value written with two decimals |
-| `?` | a hole: the program does not compile, and the message tells the type that is wanted |
+| `r"a\n"`, `'a'`, `{x:.2}` | raw text, a character, a value written with two decimals |
+| `let r = 1..5`, `1..=5`, `1..10 step 3`, `5..` | a range is a value: `r.len()`, `3 in r`, `r.to_list()`, `r.map(..)`; it is written with the end outside, `1..=5` as `1..6`. One without an end goes into `for`, `take`, `zip` and the like |
+| `Point(x, y: 0)`, `Rect(h: 2, ..)`, `6.. => e` | parts of a record or a variant by name, and a range without an end, in a pattern |
+| `for own x in xs` | each item is owned by its turn |
+| `list[T]` | the same type as `[T]` |
+| `?`, `_` | a hole: the program does not compile, and the message tells the type that is wanted ([A0001]) |
+| `todo`, `todo "why"` | a part to be written: the program compiles with a warning that tells the type ([W0100]), and stops where it gets there |
 
-`bool` values inside a list or a record are written `1` and `0`. `char` is a name for `int`.
+`bool` values are written `true` and `false`, also inside a list or a record and where no type is declared; `str(b)` of one is still `1` or `0`.
+`char` is a type of its own: `'a'` is written `a`, `'a'..='e'` is a range of characters, `97 as char` and `c as int` go between the two (a number that is
+no character stops). Next to an operator, or where an `int` is asked, a character is its number: `ord_at(s, 0) == 'a'`, `c - '0'`, `let n: int = 'a'`.
+A number with a point, `1.5`, is an `f64` where an `f64` is asked and a decimal elsewhere.
 
 ```lume
 type Age = int in 0..=150
@@ -260,7 +268,8 @@ both checked by the examples gate on every release.
 
 | Code | Means | Reported by | Example |
 |---|---|---|---|
-| `A0001` | unfilled typed hole `_` in a `pub fn`; the fix-it proposes a candidate | analyser | `A0001_typed_hole` |
+| `A0001` | a hole, `?` or `_`: the message tells the type that is wanted and may propose a candidate | analyser | `A0001_typed_hole` |
+| `W0100` | warning: a `todo` still to be written, with the type that is wanted | analyser | `W0100_todo` |
 | `A0002` | `total fn` whose recursion is not proven to decrease | analyser | `A0002_not_terminating` |
 | `A0003` | value of an `extern "c"` function or an `llm fn` reaches a `pub fn` result or a trusted sink unverified (`let n = f(x) in verify(n, n >= 0)`, or an `if` on it) | analyser | `A0003_unverified_ai_value` |
 | `A0004` | semantic AST patch names a missing function or a malformed expression | lume agent patch | - |

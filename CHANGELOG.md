@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `char` is a type of its own: written as the character, also in a list or a record; `'a'..='e'`, `97 as char`, `c as int`, patterns, `impl T for char`.
+- A range is a value (`let r = 1..5`, `1..10 step 3`, `5..`), parts of a record or a variant by name in a pattern (`Rect(h: 2, ..)`), `for own x in xs`, `list[T]`, labels at the top level,
+  and a number with a point is an `f64` where one is asked.
+- `?` is a hole anywhere a value goes ([A0001] tells the type that is wanted), and `todo` a part still to be written ([W0100], the program compiles).
 - Tasks in one process: `scope s`, `s.spawn ..`, `.await`, `chan[T]()`, `select`; `par for` over the processors, and `par_map`, `par_filter`, `par_reduce`.
 - Units of measure: `f64[m/s]`, `int[px]`, `unit px`, `unit knot = km/h`, `fn sq[u: unit](x: f64[u]) -> f64[u^2]`; two different units in a sum, a comparison or a call are [T0610].
 - `using h = e` and `using h = e with f` close h at the end of the block; `impl Drop for T` drops each value once where it ends. A `using` that nothing closes is [T0611].
@@ -16,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A bool is written `true` or `false` wherever it is, also inside a list or a record and through a function without types; it was `1` or `0` there.
 - `g[i].push(v)` and `g[i].append(v)` on a variable changed nothing; `pop()` in the subject of a `match`, in a condition or on the right of `x = ..` left the item in the list; a `let` in a loop that changed its argument (`let r = bump(x)`) lost the change after the loop.
 - `TAB[i]` with TAB a constant in capitals was [R0200].
 - A loop that reads or changes a list by place no longer walks or copies the list at every turn: a sieve of 200000 numbers takes 0.3 s.

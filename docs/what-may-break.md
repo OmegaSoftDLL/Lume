@@ -6,6 +6,11 @@ What a program that compiled and ran with the version before may have to change.
 
 Since 2026.51.18.
 
+- A bool inside a list, a record or a map, or from a function without a declared type, is written `true` / `false`; it was `1` / `0`. It is still equal to 1 or 0 and `str(b)` still
+  gives `1` / `0`. The same for a bool given to a closure.
+- `'a'` is written `a`; it was written `97`. Next to an operator, or where an `int` is asked, it is the number, as before. `'a' as int` is the number anywhere else.
+- A hole `{c == 'a'}` in a text is worked out; with a quote inside it was left as it is written.
+- `_` as the body of a function without `ensures` is refused ([A0001]); it answered 0.
 - `f64("3.0") == 3.0` and `f64("3.0") == 3` are true; they were false. The other comparisons do not change.
 - `count(m)` of a map or a set is how many it holds; it was 0.
 - `using` and `unit` at the start of a statement are words of the language when a name follows; a variable may still have these names.

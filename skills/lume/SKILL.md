@@ -1,7 +1,7 @@
 ---
 name: lume
 description: Complete guide to programming in the Lume programming language (v1.1.0) — syntax, Hindley-Milner type system, ownership and Perceus memory management, formal QF_LIA verification (requires/ensures/law, lume prove, lume certify, lume self-prove), financial decimals and persistent tables, shape-checked tensors and GPU kernels (PTX/SPIR-V), bare-metal Ring-0 kernels (@freestanding), Clean Generic Win64 Native GUI (--target x86_64-windows-gui), Universal Chameleon 9-ecosystem polyglot interop (lchameleon.src, lume chameleon, lume adapt, lume morph), and Sovereign Sentience CLI commands. Always use this skill whenever the user asks to write, read, debug, prove, compile, or evolve code in Lume (.src or .lume files) or use the lume CLI.
-license: Apache-2.0
+license: MIT OR Apache-2.0
 allowed-tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 

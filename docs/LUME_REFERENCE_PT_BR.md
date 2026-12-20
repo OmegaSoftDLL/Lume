@@ -137,7 +137,7 @@ Desde a 2026.51.18. Estas formas valem em todo sistema que o compilador nativo a
 | `x in xs`, `a ** b`, `0 < x < 10` | pertence, potencia, comparacoes em cadeia (cada valor e calculado uma vez) |
 | `\|x\| x * 2`, `xs.each \|x\| ..`, uma `fn` dentro de outra | closures e funcoes internas |
 | `fn f(x, by = 2)`, `f(by: 5, x: 1)`, `fn g(xs: ...int)`, `g(...list)` | valores padrao, argumentos por nome, qualquer numero de argumentos |
-| `Some(n) if n > 5`, `1 \| 2`, `[a, b, ..]`, `{x, y}`, `all @ [a, ..]`, `1..9` | padroes do `match` |
+| `Some(n) if n > 5`, `1 \| 2`, `[a, b, ..]`, `{x, y}`, `all @ [a, ..]`, `1..9`, `'a'..='z'` | padroes do `match` |
 | `T ! E`, `type E = error ..`, `fail E1`, `f()?`, `f() catch v` | erros como valores: `Ok(v)` ou `Err(e)` |
 | `T?`, `a?.b`, `a ?? b`, `guard let x = e else ..` | um valor que pode faltar: `Some(v)` ou `None` |
 | `u8` `u16` `u32` `u64` `usize` `i8` `i16` `i32` `i64` `f32` | numeros de tamanho declarado: um `int` (ou um `f64` arredondado para 32 bits) conferido onde chega: `let`, campos, argumentos, resultados. Outro valor e [T0608]. A conta entre eles e a de `int`; `u64` vai ate 2^63 - 1. Os elementos de uma lista sao conferidos no `let` |
@@ -156,10 +156,18 @@ Desde a 2026.51.18. Estas formas valem em todo sistema que o compilador nativo a
 | `trait T`, `impl T for X`, `impl X`, `trait B: A`, `const N: T`, `type U`, `Self.U` | metodos, com corpo proprio quando o `impl` nao da um; constantes e tipos de um trait; um trait que pede outro |
 | `impl Add for X` (`Sub` `Mul` `Div` `Rem` `Neg` `RAdd` `RSub` `RMul` `RDiv` `Eq` `Ord` `Index` `Show`) | os operadores, `x[i]`, e como `print` e `str` escrevem o valor |
 | `fn f[T: Ord + Show](a: T)` | funcao generica; os limites sao conferidos onde ela e chamada |
-| `r"a\n"`, `'a'`, `{x:.2}` | texto cru, o numero de um caractere, um valor escrito com duas casas |
-| `?` | um buraco: o programa nao compila, e a mensagem diz o tipo esperado |
+| `r"a\n"`, `'a'`, `{x:.2}` | texto cru, um caractere, um valor escrito com duas casas |
+| `let r = 1..5`, `1..=5`, `1..10 step 3`, `5..` | uma faixa e um valor: `r.len()`, `3 in r`, `r.to_list()`, `r.map(..)`; e escrita com o fim de fora, `1..=5` como `1..6`. A sem fim vai em `for`, `take`, `zip` e parecidos |
+| `Point(x, y: 0)`, `Rect(h: 2, ..)`, `6.. => e` | partes de um registro ou variante pelo nome, e uma faixa sem fim, em um padrao |
+| `for own x in xs` | cada item pertence a sua volta |
+| `list[T]` | o mesmo tipo que `[T]` |
+| `?`, `_` | um buraco: o programa nao compila, e a mensagem diz o tipo esperado ([A0001]) |
+| `todo`, `todo "por que"` | uma parte por escrever: o programa compila com um aviso que diz o tipo ([W0100]), e para quando chega ali |
 
-Valores `bool` dentro de uma lista ou registro sao escritos `1` e `0`. `char` e um nome para `int`.
+Valores `bool` sao escritos `true` e `false`, tambem dentro de uma lista ou registro e onde nenhum tipo e declarado; `str(b)` continua `1` ou `0`.
+`char` e um tipo proprio: `'a'` e escrito `a`, `'a'..='e'` e uma faixa de caracteres, `97 as char` e `c as int` vao de um ao outro (um numero que nao
+e caractere para o programa). Ao lado de um operador, ou onde se pede um `int`, um caractere e o seu numero: `ord_at(s, 0) == 'a'`, `c - '0'`, `let n: int = 'a'`.
+Um numero com ponto, `1.5`, e um `f64` onde se pede `f64` e um decimal nos outros lugares.
 
 ```lume
 type Age = int in 0..=150
@@ -260,7 +268,8 @@ pelo gate dos exemplos a cada versao.
 
 | Codigo | Significado | Quem informa | Exemplo |
 |---|---|---|---|
-| `A0001` | buraco tipado `_` nao preenchido em `pub fn`; a correcao propoe um candidato | analisador | `A0001_typed_hole` |
+| `A0001` | um buraco, `?` ou `_`: a mensagem diz o tipo esperado e pode propor um candidato | analisador | `A0001_typed_hole` |
+| `W0100` | aviso: um `todo` ainda por escrever, com o tipo esperado | analisador | `W0100_todo` |
 | `A0002` | `total fn` cuja recursao nao se prova decrescente | analisador | `A0002_not_terminating` |
 | `A0003` | valor de uma funcao `extern "c"` ou de `llm fn` chega sem verificacao ao resultado de `pub fn` ou a um destino confiavel (`let n = f(x) in verify(n, n >= 0)`, ou um `if` sobre ele) | analisador | `A0003_unverified_ai_value` |
 | `A0004` | patch semantico de AST com funcao inexistente ou expressao malformada | lume agent patch | - |
