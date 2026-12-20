@@ -1,0 +1,343 @@
+## dataset.src -- Training dataset loader for IDX (raw & gzip), deterministic
+## shuffling, train/test splitting, mini-batching, and normalization into
+## `tensor[f32, ...]` values (zero downloads).
+##
+## Import with `use dataset` / `use std/dataset`. All public symbols use the
+## `ds_` prefix.
+use std/deflate
+use std/ndarray
+use std/tensor
+
+## --- Small list/buffer helpers -----------------------------------------------
+
+fn ds_len(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => 1 + ds_len(t)
+
+fn ds_rev_go(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => ds_rev_go(t, Cons(h, acc))
+
+fn ds_rev(xs) = ds_rev_go(xs, Nil)
+
+fn ds_nth(xs, i, dflt) = match xs
+    Nil        => dflt
+    Cons(h, t) => if i <= 0 then h else ds_nth(t, i - 1, dflt)
+
+fn ds_prod(xs) = match xs
+    Nil        => 1
+    Cons(h, t) => h * ds_prod(t)
+
+fn ds_drop(xs, n) =
+    if n <= 0 then xs
+    else match xs
+        Nil        => Nil
+        Cons(h, t) => ds_drop(t, n - 1)
+
+fn ds_write_u32be(b, off, v) =
+    let _0 = buf_set(b, off, bit_and(bit_shr(v, 24), 255)) in
+    let _1 = buf_set(b, off + 1, bit_and(bit_shr(v, 16), 255)) in
+    let _2 = buf_set(b, off + 2, bit_and(bit_shr(v, 8), 255)) in
+    buf_set(b, off + 3, bit_and(v, 255))
+
+fn ds_is_gzip(buf) =
+    buf_len(buf) >= 2 and buf_get(buf, 0) == 31 and buf_get(buf, 1) == 139
+
+fn ds_dims_positive(dims) = match dims
+    Nil        => true
+    Cons(d, r) => d > 0 and ds_dims_positive(r)
+
+## --- IDX Reader (raw or gzip-compressed) -------------------------------------
+
+## Read an IDX binary buffer, automatically decompressing RFC 1952 gzip input
+## (bounded to 256 MiB) and validating magic, type code, dims, and payload size.
+## Returns `{ok, arr, dims, raw_type, err}`.
+fn ds_read_idx_buf(buf) =
+    let raw =
+        if ds_is_gzip(buf) then
+            let gz = gunzip_max(buf, buf_len(buf), 268435456) in
+            if gz.ok == 0 then {ok: false, buf: buf_new(0), err: "gzip decompress failed: " + gz.err}
+            else
+                let trimmed = buf_new(gz.n) in
+                let _c = buf_copy(trimmed, 0, gz.buf, 0, gz.n) in
+                {ok: true, buf: trimmed, err: ""}
+        else
+            {ok: true, buf: buf, err: ""} in
+    if not raw.ok then {ok: false, arr: None, dims: Nil, raw_type: 0, err: raw.err}
+    else
+        let r = nda_idx_read(raw.buf) in
+        if not r.ok then {ok: false, arr: None, dims: Nil, raw_type: r.raw_type, err: r.err}
+        else if not ds_dims_positive(r.arr.shape) then
+            {ok: false, arr: None, dims: Nil, raw_type: r.raw_type, err: "IDX dimensions must be positive"}
+        else
+            {ok: true, arr: r.arr, dims: r.arr.shape, raw_type: r.raw_type, err: ""}
+
+## Read an IDX or IDX.gz file from disk.
+fn ds_read_idx_file(path) =
+    let rd = nda_read_buf_file(path) in
+    if not rd.ok then {ok: false, arr: None, dims: Nil, raw_type: 0, err: rd.err}
+    else ds_read_idx_buf(rd.buf)
+
+## --- IDX u8 Writer Helpers (for self-contained tests & export) ---------------
+
+fn ds_fill_u8_lp(b, off, xs) = match xs
+    Nil        => b
+    Cons(v, r) =>
+        let _w = buf_set(b, off, bit_and(v, 255)) in
+        ds_fill_u8_lp(b, off + 1, r)
+
+fn ds_write_dims_lp(b, off, dims) = match dims
+    Nil        => off
+    Cons(d, r) =>
+        let _w = ds_write_u32be(b, off, d) in
+        ds_write_dims_lp(b, off + 4, r)
+
+## Build a raw unsigned-byte (type code 0x08) IDX buffer for `dims` and `vals`.
+fn ds_write_idx_u8(dims, vals) =
+    let nd = ds_len(dims) in
+    let n = ds_prod(dims) in
+    if nd <= 0 or not ds_dims_positive(dims) or ds_len(vals) != n then
+        ctfail("dataset: invalid dims or value count for IDX u8\n")
+    else
+        let hdr = 4 + nd * 4 in
+        let b = buf_new(hdr + n) in
+        let _m0 = buf_set(b, 0, 0) in
+        let _m1 = buf_set(b, 1, 0) in
+        let _m2 = buf_set(b, 2, 8) in
+        let _m3 = buf_set(b, 3, nd) in
+        let _d = ds_write_dims_lp(b, 4, dims) in
+        ds_fill_u8_lp(b, hdr, vals)
+
+## Build a gzip-compressed unsigned-byte IDX buffer.
+fn ds_write_idx_u8_gz(dims, vals) =
+    let raw = ds_write_idx_u8(dims, vals) in
+    let gz = gzip(raw, buf_len(raw)) in
+    let out = buf_new(gz.n) in
+    let _c = buf_copy(out, 0, gz.buf, 0, gz.n) in
+    out
+
+## --- Dataset Construction ----------------------------------------------------
+
+fn ds_mk_range(n, b, i) =
+    if i >= n then b
+    else
+        let _w = buf_set_u64le(b, i * 8, i) in
+        ds_mk_range(n, b, i + 1)
+
+## Load a paired (images, labels) dataset from raw or gzipped IDX buffers.
+fn ds_load_idx_bufs(img_buf, lbl_buf) =
+    let ri = ds_read_idx_buf(img_buf) in
+    if not ri.ok then {ok: false, dataset: None, err: "images: " + ri.err}
+    else
+        let rl = ds_read_idx_buf(lbl_buf) in
+        if not rl.ok then {ok: false, dataset: None, err: "labels: " + rl.err}
+        else
+            let ni = ds_nth(ri.dims, 0, 0) in
+            let nl = ds_nth(rl.dims, 0, 0) in
+            if ni != nl then
+                {ok: false, dataset: None, err: "sample count mismatch: images=" + str(ni) + " labels=" + str(nl)}
+            else
+                let idx_buf = ds_mk_range(ni, buf_new(ni * 8), 0) in
+                let ds = {
+                    n: ni,
+                    sample_shape: ds_drop(ri.dims, 1),
+                    label_shape: ds_drop(rl.dims, 1),
+                    images: ri.arr,
+                    labels: rl.arr,
+                    indices: idx_buf
+                } in
+                {ok: true, dataset: ds, err: ""}
+
+## Load a paired (images, labels) dataset from IDX or IDX.gz files on disk.
+fn ds_load_idx(img_path, lbl_path) =
+    let bi = nda_read_buf_file(img_path) in
+    if not bi.ok then {ok: false, dataset: None, err: "images: " + bi.err}
+    else
+        let bl = nda_read_buf_file(lbl_path) in
+        if not bl.ok then {ok: false, dataset: None, err: "labels: " + bl.err}
+        else ds_load_idx_bufs(bi.buf, bl.buf)
+
+## Number of samples in `ds`.
+fn ds_size(ds) = ds.n
+
+## --- Deterministic Shuffle & Train/Test Split --------------------------------
+
+fn ds_mix64(x) =
+    let z0 = x +% (0 - 7046029254386353131) in
+    let z1 = (bit_xor(z0, bit_shr(z0, 30))) *% (0 - 4658895280553007687) in
+    let z2 = (bit_xor(z1, bit_shr(z1, 27))) *% (0 - 7723592293110705685) in
+    bit_xor(z2, bit_shr(z2, 31))
+
+fn ds_fy_lp(b, i, seed) =
+    if i <= 0 then b
+    else
+        let r = bit_and(ds_mix64(seed +% i), 4611686018427387903) in
+        let j = r % (i + 1) in
+        let a = buf_get_u64le(b, i * 8) in
+        let c = buf_get_u64le(b, j * 8) in
+        let _w1 = buf_set_u64le(b, i * 8, c) in
+        let _w2 = buf_set_u64le(b, j * 8, a) in
+        ds_fy_lp(b, i - 1, seed +% 17)
+
+## Return a new dataset with deterministically shuffled sample indices.
+fn ds_shuffle(ds, seed) =
+    let b = buf_new(ds.n * 8) in
+    let _c = buf_copy(b, 0, ds.indices, 0, ds.n * 8) in
+    let _s = ds_fy_lp(b, ds.n - 1, seed) in
+    {ds with indices: b}
+
+## Split `ds` into disjoint `{ok, train, test, err}` subsets using `train_ratio` in (0, 1).
+fn ds_split(ds, train_ratio, seed) =
+    let tr = f64(train_ratio) in
+    if tr <= 0.0 or tr >= 1.0 then
+        {ok: false, train: None, test: None, err: "train_ratio must be strictly between 0 and 1"}
+    else if ds.n < 2 then
+        {ok: false, train: None, test: None, err: "need at least 2 samples to split"}
+    else
+        let sh = ds_shuffle(ds, seed) in
+        let raw_tr = f64_int(f64(ds.n) * tr) in
+        let n_tr = if raw_tr < 1 then 1 else if raw_tr >= ds.n then ds.n - 1 else raw_tr in
+        let n_te = ds.n - n_tr in
+        let tr_buf = buf_new(n_tr * 8) in
+        let te_buf = buf_new(n_te * 8) in
+        let _c1 = buf_copy(tr_buf, 0, sh.indices, 0, n_tr * 8) in
+        let _c2 = buf_copy(te_buf, 0, sh.indices, n_tr * 8, n_te * 8) in
+        {ok: true, train: {ds with n: n_tr, indices: tr_buf}, test: {ds with n: n_te, indices: te_buf}, err: ""}
+
+## --- Gathering, Normalization & Mini-Batching (`tensor[f32, ...]`) -----------
+
+fn ds_gather_sample(src, dst, src_row, dst_row, st) =
+    ds_gather_elems(src, dst, src_row * st.stride, dst_row * st.stride, 0, st)
+
+fn ds_gather_elems(src, dst, sbase, dbase, k, st) =
+    if k >= st.stride then 0
+    else
+        let v = nda_buf_read_val(src.buf, src.dtype, sbase + k) in
+        let nv = if st.do_norm then (v / st.scale - st.mean) / st.std else v in
+        let _w = nda_buf_write_val(dst, "f32", dbase + k, nv) in
+        ds_gather_elems(src, dst, sbase, dbase, k + 1, st)
+
+fn ds_gather_range(arr, idxs, start, cnt, st) =
+    let out = buf_new(cnt * st.stride * 4) in
+    let _g = ds_gather_rows(arr, idxs, start, 0, cnt, {st with out: out}) in
+    out
+
+fn ds_gather_rows(arr, idxs, start, i, cnt, st) =
+    if i >= cnt then 0
+    else
+        let srow = buf_get_u64le(idxs, (start + i) * 8) in
+        let _r = ds_gather_sample(arr, st.out, srow, i, st) in
+        ds_gather_rows(arr, idxs, start, i + 1, cnt, st)
+
+fn ds_mk_tensor_f32(buf, shape) =
+    let rec = {dtype: "f32", shape: shape, strides: nda_contig_strides(shape), offset: 0, buf: buf} in
+    tz_t(rec)
+
+## Materialize all dataset images as a normalized `tensor[f32, n, ...]` using `(v / scale - mean) / std`.
+fn ds_to_f32_tensor(ds, scale, mean, std) =
+    let sc = f64(scale) in
+    let sd = f64(std) in
+    if sc == 0.0 or sd == 0.0 then ctfail("dataset: scale and std must be non-zero\n")
+    else
+        let st = {stride: ds_prod(ds.sample_shape), do_norm: true, scale: sc, mean: f64(mean), std: sd, out: None} in
+        let b = ds_gather_range(ds.images, ds.indices, 0, ds.n, st) in
+        ds_mk_tensor_f32(b, Cons(ds.n, ds.sample_shape))
+
+fn ds_batches_lp(ds, bsz, start, st_img, st_lbl, acc) =
+    if start >= ds.n then ds_rev(acc)
+    else
+        let cnt = if start + bsz > ds.n then ds.n - start else bsz in
+        let ib = ds_gather_range(ds.images, ds.indices, start, cnt, st_img) in
+        let lb = ds_gather_range(ds.labels, ds.indices, start, cnt, st_lbl) in
+        let it = ds_mk_tensor_f32(ib, Cons(cnt, ds.sample_shape)) in
+        let lt = ds_mk_tensor_f32(lb, Cons(cnt, ds.label_shape)) in
+        ds_batches_lp(ds, bsz, start + cnt, st_img, st_lbl, Cons({images: it, labels: lt, size: cnt}, acc))
+
+## Slice `ds` into mini-batches of up to `batch_size` normalized `tensor[f32, b, ...]` pairs.
+fn ds_batches_norm(ds, batch_size, scale, mean, std) =
+    let sc = f64(scale) in
+    let sd = f64(std) in
+    if batch_size <= 0 then ctfail("dataset: batch_size must be > 0\n")
+    else if sc == 0.0 or sd == 0.0 then ctfail("dataset: scale and std must be non-zero\n")
+    else
+        let st_i = {stride: ds_prod(ds.sample_shape), do_norm: true, scale: sc, mean: f64(mean), std: sd, out: None} in
+        let st_l = {stride: ds_prod(ds.label_shape), do_norm: false, scale: 1.0, mean: 0.0, std: 1.0, out: None} in
+        ds_batches_lp(ds, batch_size, 0, st_i, st_l, Nil)
+
+## Slice `ds` into mini-batches of unnormalized `tensor[f32, b, ...]` pairs.
+fn ds_batches(ds, batch_size) =
+    ds_batches_norm(ds, batch_size, 1.0, 0.0, 1.0)
+
+## --- Unit tests (`lume test --own compiler/stage1/dataset.src`) --------------
+
+fn ds_seq_vals(i, n, acc) =
+    if i >= n then ds_rev(acc)
+    else ds_seq_vals(i + 1, n, Cons((i * 17) % 256, acc))
+
+fn test_ds_idx_raw_and_gzip_files_and_validation() =
+    let img_vals = ds_seq_vals(0, 6 * 4, Nil) in
+    let lbl_vals = [0, 1, 2, 3, 4, 5] in
+    let raw_i = ds_write_idx_u8([6, 2, 2], img_vals) in
+    let raw_l = ds_write_idx_u8([6], lbl_vals) in
+    let gz_i = ds_write_idx_u8_gz([6, 2, 2], img_vals) in
+    let gz_l = ds_write_idx_u8_gz([6], lbl_vals) in
+    let p_ri = "build/ds_test_" + str(os_getpid()) + ".idx" in
+    let p_rl = "build/ds_test_l_" + str(os_getpid()) + ".idx" in
+    let p_gi = p_ri + ".gz" in
+    let p_gl = p_rl + ".gz" in
+    let _w1 = nda_write_buf_file(p_ri, raw_i) in
+    let _w2 = nda_write_buf_file(p_rl, raw_l) in
+    let _w3 = nda_write_buf_file(p_gi, gz_i) in
+    let _w4 = nda_write_buf_file(p_gl, gz_l) in
+    let r_raw = ds_load_idx(p_ri, p_rl) in
+    let r_gz = ds_load_idx(p_gi, p_gl) in
+    let bad_magic = ds_read_idx_buf(buf_from_str("BAD!")) in
+    let bad_gz = ds_read_idx_buf(buf_from_str(chr(31) + chr(139) + "corrupt")) in
+    let bad_cnt = ds_load_idx_bufs(raw_i, ds_write_idx_u8([5], [0, 1, 2, 3, 4])) in
+    let _rm1 = fs_remove(p_ri) in
+    let _rm2 = fs_remove(p_rl) in
+    let _rm3 = fs_remove(p_gi) in
+    let _rm4 = fs_remove(p_gl) in
+    r_raw.ok and r_gz.ok and
+    ds_size(r_raw.dataset) == 6 and ds_size(r_gz.dataset) == 6 and
+    nda_eq_int_list(r_gz.dataset.sample_shape, [2, 2]) and
+    not bad_magic.ok and not bad_gz.ok and not bad_cnt.ok
+
+fn ds_collect_label_sum(batches, acc) = match batches
+    Nil        => acc
+    Cons(b, r) =>
+        let s = ds_sum_f32_buf(b.labels.buf, 0, b.size, 0.0) in
+        ds_collect_label_sum(r, acc + s)
+
+fn ds_sum_f32_buf(buf, i, n, acc) =
+    if i >= n then acc
+    else ds_sum_f32_buf(buf, i + 1, n, acc + nda_buf_read_val(buf, "f32", i))
+
+fn test_ds_shuffle_split_batches_and_f32_tensor_norm() =
+    let imgs = ds_write_idx_u8_gz([10, 2, 2], ds_seq_vals(0, 40, Nil)) in
+    let lbls = ds_write_idx_u8_gz([10], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) in
+    let ld = ds_load_idx_bufs(imgs, lbls) in
+    let ds = ld.dataset in
+    let sh1 = ds_shuffle(ds, 42) in
+    let sh2 = ds_shuffle(ds, 42) in
+    let same_seed = buf_get_u64le(sh1.indices, 0) == buf_get_u64le(sh2.indices, 0) and
+                    buf_get_u64le(sh1.indices, 24) == buf_get_u64le(sh2.indices, 24) in
+    let sp = ds_split(ds, 0.7, 99) in
+    let bs = ds_batches(ds, 4) in
+    let b0 = ds_nth(bs, 0, None) in
+    let b2 = ds_nth(bs, 2, None) in
+    let tr_sum = ds_collect_label_sum(ds_batches(sp.train, 10), 0.0) in
+    let te_sum = ds_collect_label_sum(ds_batches(sp.test, 10), 0.0) in
+    let norm = ds_to_f32_tensor(ds, 255.0, 0.5, 0.5) in
+    let v0 = nda_buf_read_val(norm.buf, "f32", 0) in
+    let v1 = nda_buf_read_val(norm.buf, "f32", 1) in
+    let exp1 = (f64("17.0") / f64("255.0") - f64("0.5")) / f64("0.5") in
+    let bad_sp = ds_split(ds, 1.5, 1) in
+    ld.ok and same_seed and
+    sp.ok and ds_size(sp.train) == 7 and ds_size(sp.test) == 3 and
+    f64_abs(tr_sum + te_sum - f64("45.0")) < f64("0.001") and
+    ds_len(bs) == 3 and b0.size == 4 and b2.size == 2 and
+    norm.dtype == "f32" and nda_eq_int_list(norm.shape, [10, 2, 2]) and
+    f64_abs(v0 - f64("-1.0")) < f64("0.0001") and
+    f64_abs(v1 - exp1) < f64("0.0001") and
+    not bad_sp.ok
