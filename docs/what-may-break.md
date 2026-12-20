@@ -2,6 +2,15 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.23
+
+Since 2026.51.22.
+
+- `lume build --profile release` (and `ship`) of a program with `pub extern "C" fn` keeps the names of those functions; it failed to link before ([L0001]).
+- `lume certify`: a law on `count` of a written text is proven, and so is one that needs `count(p) >= 0` of a parameter; certificates of such programs change from `runtime_checked` to `proven`.
+- A Linux or macOS program with exported functions no longer ends at its start (2026.51.22 read the thread register there).
+- `gc_library()` answers 0 and leaves the collector off when it is called from a stack the library does not know.
+
 ## 2026.51.22
 
 Since 2026.51.21.

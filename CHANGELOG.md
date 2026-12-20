@@ -63,6 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Release builds (LumeDesk): `lume build --profile release` of a program with `pub extern "C" fn` or `use std/webauthn_plugin` failed with [L0001] undefined symbol; the protection pass renamed the function and left its `.globl`.
+- `lume certify` (LumeDesk): the kernel counts the bytes of a written text and knows that `count` of a parameter is never below 0, so laws on fixed prefixes and labels are proven.
+- A Linux or macOS program with exported functions read the thread register at its start (2026.51.22) and ended there.
 - `dyn Trait` (audit LNG-C3): `distinct` and `mod N` values find their `impl`, `true` is not taken for `1`, and two types that are the same value at run time are refused with [T0404] instead of calling the wrong `impl`.
 - Exported functions (audit SEC-H7): the collector's stack top of the caller is kept, a callback in a program's main thread scans up to the top of that thread, and a call from another thread holds the collector; a callback that collected corrupted the caller's data in 2026.51.21.
 - A kernel no longer needs `buf_slice`; the C header and Swift files of a macOS `.dylib` are named after the library.
