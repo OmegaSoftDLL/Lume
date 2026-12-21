@@ -1,0 +1,252 @@
+## sse.src -- a stream of events read as it comes (`use std/sse`): Server-Sent Events, which is what the providers of language models send, and
+## JSON in lines (NDJSON), which is what MCP servers and other programs say on their standard output.
+##
+##   let s = sse_open("POST", url, headers, body, sse_options()) in      headers: a list of {k, v}
+##   sse_next(s, ms) -> {k, event, data, id, err, why}     the next event, waiting at most ms (0: not at all, -1: as long as it takes)
+##                                      k: "event" (event is "message" when the server names none) | "none" (nothing came in that time) |
+##                                      "end" (the server said all it had to say) | "error" (err says it in words, why in one word: those
+##                                      of http_open, and "status" (s.status and s.body have the answer), "type" (it is not a stream of
+##                                      events), "limit" (an event longer than max))
+##   sse_close(s)                       at any moment, also in the middle of an event
+##   sse_options()                      {ms: 30000 (for the connection and the head of the answer), max: 1048576 (bytes of one event), again: 0, wait:
+##                                      3000, max_wait: 30000, transport: "any", roots: ""}. again: how many times in a row the
+##                                      connection is made again when it breaks or ends, with the header Last-Event-ID; wait: ms before it, doubled each
+##                                      time without an event up to max_wait; the server changes it with `retry:`. A request that costs
+##                                      something or changes something must not be sent again: leave again at 0 for a language model
+##
+## The same without a connection, for bytes that come from anywhere, cut anywhere:
+##   sse_new(max) -> p                  sse_in(p, bytes) -> {p, events, err}     events: a list of {event, data, id}; err "" or why nothing more is read
+##                                      p.last: the last id seen, p.retry: the ms the server asked for, or -1
+##   lines_new(max) -> q                lines_in(q, bytes) -> {q, lines, err}     lines_end(q) -> [what is left without a line end]
+##                                      the end of a line is LF, or CR and LF
+##   json_lines_in(q, bytes) -> {q, values, err}     each line that is not blank, parsed: {ok, value, err, text}
+##
+## What the format says (HTML standard, 9.2) and is kept: a line ends with CR, LF or both; ":" begins a comment; one blank after the colon does not count; the lines
+## `data` are joined with LF; an event without data is not told; an id holds for the events after it, one with a NUL byte is not taken; what comes after the
+## last blank line is no event; a byte order mark at the start is not text. Bytes that are not UTF-8 become U+FFFD.
+use http
+use tls
+use utf8
+use json
+use text
+
+fn sl_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => sl_rev(t, Cons(h, acc))
+
+## --- lines ---------------------------------------------------------------------------------------------------------------------------
+## held: the pieces of a line whose end did not come, the newest first, n bytes in all. cr: the last byte was a CR, so an LF that comes now is of the
+## same end. one: a CR alone ends a line too, as in SSE; in the other form a CR before the LF is taken away. over: a line longer than max came
+fn sl_new(max, one) = {held: Nil, n: 0, cr: false, one: one, max: if max < 1 then 1048576 else max, over: false}
+fn sl_eol(s, i, n, one) = if i >= n then n else let c = ord_at(s, i) in if c == 10 or c == 13 and one then i else sl_eol(s, i + 1, n, one)
+fn sl_text(q) = match q.held
+    Nil        => ""
+    Cons(h, t) => if t == Nil then h else str_join(sl_rev(q.held, Nil), "")
+## {q, lines}, the oldest line first
+fn sl_in(q, s) =
+    if count(s) == 0 or q.over then
+        {q: q, lines: Nil}
+    else
+        sl_go(q, s, if q.cr and ord_at(s, 0) == 10 then 1 else 0, count(s), Nil)
+fn sl_go(q, s, i, n, acc) =
+    let e = sl_eol(s, i, n, q.one) in
+    if q.n + e - i > q.max then
+        {q: {q with over: true, held: Nil, n: 0}, lines: sl_rev(acc, Nil)}
+    else if e >= n then
+        {q: {q with held: (if e == i then q.held else Cons(slice(s, i, n), q.held)), n: q.n + n - i, cr: q.one and ord_at(s, n - 1) == 13}, lines: sl_rev(acc, Nil)}
+    else
+        let w = (if q.n == 0 then slice(s, i, e) else sl_text({q with held: Cons(slice(s, i, e), q.held)})) in
+        let cr = ord_at(s, e) == 13 in
+        let m = (if cr and e + 1 < n and ord_at(s, e + 1) == 10 then e + 2 else e + 1) in
+        sl_go({q with held: Nil, n: 0}, s, m, n, Cons(sl_bare(q, w), acc))
+fn sl_bare(q, w) = if not q.one and count(w) > 0 and ord_at(w, count(w) - 1) == 13 then slice(w, 0, count(w) - 1) else w
+fn sl_over(q) = if q.over then "a line longer than " + str(q.max) + " bytes" else ""
+fn lines_new(max) = sl_new(max, false)
+fn lines_in(q, bytes) = let r = sl_in(q, bytes) in {q: r.q, lines: r.lines, err: sl_over(r.q)}
+fn lines_end(q) = if q.n == 0 then Nil else [sl_bare(q, sl_text(q))]
+fn json_lines_in(q, bytes) = let r = lines_in(q, bytes) in {q: r.q, values: sl_values(r.lines, Nil), err: r.err}
+fn sl_blank(s, i) = i >= count(s) or ord_at(s, i) <= 32 and sl_blank(s, i + 1)
+fn sl_values(ls, acc) = match ls
+    Nil        => sl_rev(acc, Nil)
+    Cons(h, t) => if sl_blank(h, 0) then sl_values(t, acc) else let r = json_parse(h) in sl_values(t, Cons({ok: r.ok, value: r.value, err: r.err, text: h}, acc))
+
+## --- events --------------------------------------------------------------------------------------------------------------------------
+## data: the lines of the event that is being read, the newest first, size bytes; none 1: there was no line of data yet; bom: 1 until the first line
+fn sse_new(max) = {q: sl_new(max, true), data: Nil, size: 0, event: "", id: "", last: "", retry: 0 - 1, bom: true, max: if max < 1 then 1048576 else max, err: ""}
+fn sse_in(p, bytes) =
+    if p.err != "" then
+        {p: p, events: Nil, err: p.err}
+    else
+        let r = sl_in(p.q, bytes) in
+        let g = ss_lines({p with q: r.q}, r.lines, Nil) in
+        let e = (if g.p.err != "" then g.p.err else sl_over(r.q)) in
+        {p: {g.p with err: e}, events: g.events, err: e}
+fn ss_lines(p, ls, acc) = match ls
+    Nil        => {p: p, events: sl_rev(acc, Nil)}
+    Cons(h, t) =>
+        if p.err != "" then
+            {p: p, events: sl_rev(acc, Nil)}
+        else if p.bom and count(h) >= 3 and ord_at(h, 0) == 239 and ord_at(h, 1) == 187 and ord_at(h, 2) == 191 then
+            ss_lines({p with bom: false}, Cons(slice(h, 3, count(h)), t), acc)
+        else if h == "" then
+            ss_lines({p with bom: false, data: Nil, size: 0, event: "", last: p.id}, t, if p.data == Nil then acc else Cons(ss_event(p), acc))
+        else
+            ss_lines(ss_line({p with bom: false}, h), t, acc)
+fn ss_event(p) = {event: if p.event == "" then "message" else p.event, data: str_join(sl_rev(p.data, Nil), "\n"), id: p.id}
+fn ss_colon(s, i) = if i >= count(s) then i else if ord_at(s, i) == 58 then i else ss_colon(s, i + 1)
+fn ss_nul(s, i) = i < count(s) and (ord_at(s, i) == 0 or ss_nul(s, i + 1))
+fn ss_ms(s, i, acc) = if i >= count(s) then (if i == 0 then 0 - 1 else acc) else let c = ord_at(s, i) in if c < 48 or c > 57 then 0 - 1 else ss_ms(s, i + 1, if acc > 100000000 then acc else acc * 10 + c - 48)
+fn ss_line(p, s) =
+    let k = ss_colon(s, 0) in
+    let name = slice(s, 0, k) in
+    let from = (if k + 1 < count(s) and ord_at(s, k + 1) == 32 then k + 2 else k + 1) in
+    let v = (if from >= count(s) then "" else slice(s, from, count(s))) in
+    if name == "data" then
+        if p.size + count(v) + 1 > p.max then {p with err: "an event longer than " + str(p.max) + " bytes"} else {p with data: Cons(utf8_sanitize(v), p.data), size: p.size + count(v) + 1}
+    else if name == "event" then
+        {p with event: utf8_sanitize(v)}
+    else if name == "id" then
+        if ss_nul(v, 0) then p else {p with id: utf8_sanitize(v)}
+    else if name == "retry" then
+        let ms = ss_ms(v, 0, 0) in if ms < 0 then p else {p with retry: ms}
+    else
+        p
+
+## --- over a connection -----------------------------------------------------------------------------------------------------------------
+fn sse_options() = {ms: 30000, max: 1048576, again: 0, wait: 3000, max_wait: 30000, transport: "any", roots: ""}
+fn sse_open(method, url, headers, body, o) = sse_open_certs(method, url, headers, body, o, if o.roots == "" then Nil else tls_certs(o.roots))
+## a: {ask (fn(last) => an open answer), o, h (a cell: the answer), p (a cell: the machine), q (a cell: events not handed out), n (a cell: how many times in
+## a row it was opened again), at (a cell: when it may be opened again, ms; 0: it is open), st (a cell: "" or the last answer of sse_next)}
+fn sse_open_certs(method, url, headers, body, o, certs) =
+    let ho = {ms: o.ms, transport: o.transport, roots: ""} in
+    let hs = ss_plus(headers, "Accept", "text/event-stream") in
+    let ask = fn(last) => http_open_certs(method, url, (if last == "" then hs else Cons({k: "Last-Event-ID", v: last}, ss_less(hs, "last-event-id"))), body, ho, certs) in
+    let h = ask("") in
+    let a = {ask: ask, o: o, h: cell(h), p: cell(sse_new(o.max)), q: cell(Nil), n: cell(0), at: cell(0), st: cell(Nil), body: cell("")} in
+    let z = ss_look(a, h) in
+    {ok: if ss_bad(a) then 0 else 1, status: h.status, headers: h.headers, why: ss_why(a), err: ss_err(a), body: a.body.get(), a: a}
+fn ss_low(s) = utf8_lower(s)
+fn ss_less(hs, k) = match hs
+    Nil        => Nil
+    Cons(h, t) => if ss_low(h.k) == k then ss_less(t, k) else Cons(h, ss_less(t, k))
+fn ss_plus(hs, k, v) = if ss_less(hs, ss_low(k)) == hs then Cons({k: k, v: v}, hs) else hs
+fn ss_tell(k, e, why, err) = {k: k, event: e.event, data: e.data, id: e.id, why: why, err: err}
+fn ss_none() = {event: "", data: "", id: ""}
+fn ss_bad(a) = match a.st.get()
+    Nil        => false
+    Cons(h, t) => h.k == "error"
+fn ss_why(a) = match a.st.get()
+    Nil        => ""
+    Cons(h, t) => h.why
+fn ss_err(a) = match a.st.get()
+    Nil        => ""
+    Cons(h, t) => h.err
+fn ss_stop(a, k, why, err) = let c = http_close(a.h.get()) in let z = a.st.set([ss_tell(k, ss_none(), why, err)]) in 0
+## the answer that was opened: is it a stream of events?
+fn ss_look(a, h) =
+    if h.ok == 0 then
+        ss_over(a, "error", h.why, h.err)
+    else if h.status == 204 then
+        ss_stop(a, "end", "", "")
+    else if h.status != 200 then
+        let z = a.body.set(http_rest(h, 65536, if a.o.ms < 5000 then a.o.ms else 5000)) in
+        ss_stop(a, "error", "status", "the server answered " + str(h.status))
+    else if slice(ss_low(http_header(h, "content-type")) + "                 ", 0, 17) != "text/event-stream" then
+        ss_stop(a, "error", "type", "the server did not send a stream of events but " + slice(http_header(h, "content-type"), 0, 80))
+    else
+        a.at.set(0)
+## the connection is over (k "end" or "error"): it is opened again later, or that is what the program is told
+fn ss_over(a, k, why, err) =
+    if a.n.get() >= a.o.again or why == "address" then
+        ss_stop(a, k, why, err)
+    else
+        let c = http_close(a.h.get()) in
+        let p = a.p.get() in
+        let first = (if p.retry >= 0 then p.retry else a.o.wait) in
+        let ms = ss_twice(first, a.n.get(), a.o.max_wait) in
+        let n = a.n.set(a.n.get() + 1) in
+        let q = a.p.set({sse_new(a.o.max) with id: p.last, last: p.last, retry: p.retry}) in
+        a.at.set(ht_ms() + ms + 1)
+fn ss_twice(ms, n, max) = if ms >= max then max else if n == 0 then ms else ss_twice(if ms == 0 then 1 else ms * 2, n - 1, max)
+fn sse_next(s, ms) = ss_next(s.a, ms, if ms > 0 then ht_ms() else 0)
+fn ss_next(a, ms, t0) = match a.q.get()
+    Cons(h, t) => let z = a.q.set(t) in ss_tell("event", h, "", "")
+    Nil        => match a.st.get()
+        Cons(h, t) => h
+        Nil        =>
+            let left = (if ms == 0 then 0 else ht_left(ms, t0)) in
+            if a.at.get() > 0 then
+                let w = a.at.get() - ht_ms() in
+                if w <= 0 then
+                    let z = a.h.set((a.ask)(a.p.get().last)) in
+                    let y = ss_look(a, a.h.get()) in
+                    ss_next(a, ms, t0)
+                else if left == 0 then
+                    ss_tell("none", ss_none(), "", "")
+                else
+                    let z = os_sleep_ms(if left > 0 and left < w then left else w) in
+                    ss_next(a, ms, t0)
+            else
+                let r = http_read(a.h.get(), left) in
+                if r.k == "none" then
+                    ss_tell("none", ss_none(), "", "")
+                else if r.k == "data" then
+                    let g = sse_in(a.p.get(), r.data) in
+                    let z = a.p.set(g.p) in
+                    let y = a.q.set(g.events) in
+                    let n = (if g.events == Nil then 0 else a.n.set(0)) in
+                    let e = (if g.err == "" then 0 else ss_stop(a, "error", "limit", g.err)) in
+                    ss_next(a, ms, t0)
+                else
+                    let z = ss_over(a, r.k, r.why, r.err) in
+                    ss_next(a, ms, t0)
+fn sse_close(s) = let c = http_close(s.a.h.get()) in let z = s.a.q.set(Nil) in let y = (if s.a.st.get() == Nil then ss_stop(s.a, "error", "closed", "the stream was closed by this program") else 0) in c
+fn sse_fd(s) = http_fd(s.a.h.get())
+
+## --- tests ---------------------------------------------------------------------------------------------------------------------------
+fn ss_t_all(p, s, cut, i, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let e = (if i + cut > count(s) then count(s) else i + cut) in
+        let r = sse_in(p, slice(s, i, e)) in
+        ss_t_all(r.p, s, cut, e, acc + ss_t_show(r.events))
+fn ss_t_show(es) = match es
+    Nil        => ""
+    Cons(h, t) => "<" + h.event + "|" + h.data + "|" + h.id + ">" + ss_t_show(t)
+fn ss_t_text() = chr(239) + chr(187) + chr(191) + "data: ol" + chr(195) + chr(161) + "\ndata:  two\r\n: a comment\r\ndata\r\n\r\nevent: delta\rid: 7\rdata:{{\"a\":1}}\r\rdata: x\r\n\r\nid\nevent: nothing\n\nretry: 250\nretry: 2x\ndata:\n\nother: 1\ndata: cut"
+fn ss_t_want() = "<message|ol" + chr(195) + chr(161) + "\n two\n|><delta|{{\"a\":1}}|7><message|x|7><message||>"
+fn test_sse_the_format() = ss_t_all(sse_new(0), ss_t_text(), 10000, 0, "") == ss_t_want()
+fn ss_t_cuts(n) = n == 0 or ss_t_all(sse_new(0), ss_t_text(), n, 0, "") == ss_t_want() and ss_t_cuts(n - 1)
+fn test_sse_cut_in_pieces_of_every_size() = ss_t_cuts(count(ss_t_text()))
+## cut in two at every byte, inside a character and between CR and LF too
+fn ss_t_two(i) =
+    let s = ss_t_text() in
+    if i > count(s) then
+        true
+    else
+        let a = sse_in(sse_new(0), slice(s, 0, i)) in
+        let b = sse_in(a.p, slice(s, i, count(s))) in
+        ss_t_show(a.events) + ss_t_show(b.events) == ss_t_want() and b.p.retry == 250 and b.p.last == "" and ss_t_two(i + 1)
+fn test_sse_cut_at_every_byte() = ss_t_two(0)
+fn test_sse_an_id_holds() = let r = sse_in(sse_new(0), "id: 5\ndata: a\n\ndata: b\n\nid: x" + chr(0) + "\ndata: c\n\nid: 9\ndata: d\n") in ss_t_show(r.events) == "<message|a|5><message|b|5><message|c|5>" and r.p.last == "5"
+fn test_sse_limits() =
+    let a = sse_in(sse_new(10), "data: 12345678901") in
+    let b = sse_in(sse_new(12), "data: 1\n\ndata: 1234\ndata: 1234\ndata: 1234\n\n") in
+    let c = sse_in(b.p, "data: 1\n\n") in
+    a.err != "" and b.err != "" and count(b.events) == 1 and c.err != "" and c.events == Nil
+fn test_sse_text_that_is_not_utf8() = ss_t_show((sse_in(sse_new(0), "data: a" + chr(255) + "b\n\n")).events) == "<message|a" + chr(239) + chr(191) + chr(189) + "b|>"
+fn ss_t_lines(q, s, cut, i, acc) =
+    if i >= count(s) then
+        acc + "/" + str_join(lines_end(q), "")
+    else
+        let e = (if i + cut > count(s) then count(s) else i + cut) in
+        let r = lines_in(q, slice(s, i, e)) in
+        ss_t_lines(r.q, s, cut, e, acc + str_join(r.lines, ";") + (if r.lines == Nil then "" else ";"))
+fn ss_t_lcuts(n) = n == 0 or ss_t_lines(lines_new(0), "a\r\nb\rc\n\nlast", n, 0, "") == "a;b\rc;;/last" and ss_t_lcuts(n - 1)
+fn test_lines_cut_everywhere() = ss_t_lcuts(13)
+fn test_json_lines() =
+    let r = json_lines_in(lines_new(0), "{{\"id\":1}}\n \r\n[2]\nno\n{{\"id\"") in
+    let s = json_lines_in(r.q, ":3}}\n") in
+    count(r.values) == 3 and json_int(json_get(r.values[0].value, "id")) == 1 and not r.values[2].ok and r.values[2].text == "no" and json_int(json_get(s.values[0].value, "id")) == 3
+fn test_lines_limit() = let r = lines_in(lines_new(5), "123456") in r.err != "" and (lines_in(r.q, "a\n")).lines == Nil

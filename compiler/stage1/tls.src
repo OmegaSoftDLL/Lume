@@ -15,6 +15,8 @@
 ##                                      the same trusting only the certificates of `pem` (the text of a PEM file): a server
 ##                                      whose certificate a private authority signed
 ##                                      (alpn "none", here and above: no protocol is named, as mail servers expect)
+##   tls_drop(conn)                     as tls_close without ever waiting: for a loop, and to give up a connection
+##   tls_certs(pem) / tls_system_certs(), tls_upgrade_certs(fd, host, ms, alpn, certs)     the roots read once for many connections
 ##   tls_server_binding(conn)           the hash of the server's certificate (RFC 5929, tls-server-end-point), for a
 ##                                      login that is tied to this connection (SCRAM-SHA-256-PLUS)
 ##   tls_identity(cert, key) / tls_open_id(host, port, ms, alpn, roots, id) / tls_upgrade_id(fd, host, ms, alpn, roots, id)
@@ -39,8 +41,8 @@ fn tl_fill(c, need) =
     if count(c.buf) >= need then
         {ok: 1, c: c, over: 0}
     else
-        let e = epoll_wait_ev(c.ep, c.ms) in
-        if e.tag < 0 then
+        let e = net_wait(c.fd, 1, c.ms) in
+        if e == 0 then
             {ok: 0, c: c, over: 0}
         else
             let r = net_recv_some(c.fd, 65536) in
@@ -75,6 +77,8 @@ fn tl_sendgo(fd, data, tries) =
         let n = net_send_some(fd, data) in
         if n < 0 then
             0
+        else if n == 0 then
+            (if net_wait(fd, 4, 30000) == 0 then 0 else tl_sendgo(fd, data, tries + 1))
         else
             tl_sendgo(fd, slice(data, n, count(data)), tries + 1)
 
@@ -519,6 +523,18 @@ fn tls_upgrade_alpn(fd, host, ms, alpn) =
         (let z = net_close(fd) in tl_no_conn("no trusted roots found (set SSL_CERT_FILE to a PEM bundle)"))
     else
         tl_live(fd, host, ms, roots, (if alpn == "" then "http/1.1" else alpn))
+## the roots read once, for who opens many connections: those of the system, or of a PEM text, which are then the only ones
+fn tls_system_certs() = tls_system_roots()
+fn tls_certs(pem) = let rs = pki_pem_certs(pem) in if lcs_isempty(rs) then Cons("", Nil) else Cons("", rs)
+## certs: Nil for those of the system
+fn tls_upgrade_certs(fd, host, ms, alpn, certs) =
+    let rs = (if lcs_isempty(certs) then tls_system_roots() else certs) in
+    if fd < 0 then
+        tl_no_conn("not a connection")
+    else if lcs_isempty(rs) or rs == Cons("", Nil) then
+        (let z = net_close(fd) in tl_no_conn("no trusted roots found (set SSL_CERT_FILE to a PEM bundle)"))
+    else
+        tl_live(fd, host, ms, rs, (if alpn == "" then "http/1.1" else alpn))
 fn tls_upgrade_roots(fd, host, ms, alpn, pem) =
     let roots = pki_pem_certs(pem) in
     if fd < 0 then
@@ -602,7 +618,7 @@ fn tl_h_recv_go(h, n, ms, skips) =
         else
             let keep = tl_h_put_raw(h, r.c.buf) in
             if r.ok == 0 then
-                (if r.over == 0 then tl_none("nothing came within " + str(ms) + " ms", 0, 1) else let z = tl_h_end(h) in tl_none((if r.over == 2 then "a record larger than TLS allows" else "the server ended the connection"), 1, 0))
+                (if r.over == 0 then tl_none("nothing came within " + str(ms) + " ms", 0, 1) else let z = tl_h_end(h) in tl_none((if r.over == 2 then "a record larger than TLS allows" else tls_gone()), 1, 0))
             else
                 let t = ord_at(r.rec, 0) in
                 if t != 23 then
@@ -620,7 +636,7 @@ fn tl_h_recv_go(h, n, ms, skips) =
                     else
                         let a = tl_h_set(h, 32, tl_h_get(h, 32) + 1) in
                         if o.ctype == 21 then
-                            (let z = tl_h_end(h) in tl_none((if count(o.data) >= 2 and ord_at(o.data, 1) == 0 then "the server closed the connection" else "the server sent the alert " + str(if count(o.data) >= 2 then ord_at(o.data, 1) else 0) + tl_alert(if count(o.data) >= 2 then ord_at(o.data, 1) else 0)), 1, 0))
+                            (let z = tl_h_end(h) in tl_none((if count(o.data) >= 2 and ord_at(o.data, 1) == 0 then tls_bye() else "the server sent the alert " + str(if count(o.data) >= 2 then ord_at(o.data, 1) else 0) + tl_alert(if count(o.data) >= 2 then ord_at(o.data, 1) else 0)), 1, 0))
                         else if o.ctype == 22 then
                             (if tl_h_post(h, o.data) != 1 then (let z = tl_h_end(h) in tl_none("post-handshake message rejected", 1, 0)) else tl_h_recv_go(h, n, ms, skips + 1))
                         else if o.ctype != 23 or count(o.data) == 0 then
@@ -628,6 +644,9 @@ fn tl_h_recv_go(h, n, ms, skips) =
                         else
                             let z = tl_h_put_plain(h, o.data) in
                             tl_h_take(h, n)
+## the two ends of a connection in the err of tls_recv: the server said that nothing more comes, or it is gone without a word (what came may be cut)
+fn tls_bye() = "the server closed the connection"
+fn tls_gone() = "the server ended the connection"
 ## up to n bytes: what is already decrypted, else the next record that brings data (waiting at most ms for each read)
 fn tls_recv(conn, n, ms) =
     if buf_len(conn) != tl_h_size() then tl_none("not a connection", 1, 0)
@@ -638,6 +657,16 @@ fn tls_recv(conn, n, ms) =
 ## close_notify, then the socket is closed; 1 when the connection was open. The secrets of the connection and what it received are zeroed
 fn tls_close(conn) = if not tl_h_ok(conn) then 0 else let s = tl_h_seal(conn, 21, tl_byte(1) + tl_byte(0)) in let z = tl_h_end(conn) in let w = tl_h_forget(conn) in 1
 fn tl_h_forget(h) = let n = 110136 - 56 in let a = buf_copy(h, 56, buf_new(n), 0, n) in 0
+## the same without ever waiting: the goodbye is sent if there is room for it now
+fn tls_drop(conn) =
+    if not tl_h_ok(conn) then
+        0
+    else
+        let k = (if tl_h_get(conn, 24) >= 16777216 then "" else (tl_seal(tl_h_get(conn, 16), tl_h_keys(conn, 72, tl_h_get(conn, 24)), 21, tl_byte(1) + tl_byte(0))).rec) in
+        let s = net_send_some(tl_h_get(conn, 0), k) in
+        let z = tl_h_end(conn) in
+        let w = tl_h_forget(conn) in
+        1
 
 ## --- tests: the state of a conversation without a network; a real SMTP conversation with LUME_TEST_NET=1 ---------------
 fn tl_t_lines(conn, acc, tries) = if tries <= 0 then acc else let r = tls_recv(conn, 4096, 15000) in if r.ok != 1 then acc else let all = acc + r.data in if tl_t_last_line(all) then all else tl_t_lines(conn, all, tries - 1)

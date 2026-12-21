@@ -1,0 +1,219 @@
+## http_stream_ok.src -- http_open, http_read and sse_open against servers made here, one task for each connection: what comes cut at every byte,
+## answers that break off, limits, time, TLS 1.3, and many streams at once in the tasks of one process
+use http
+use sse
+use tlsd
+use tls
+use netctl
+use text
+
+fn hs_ca() = """-----BEGIN CERTIFICATE-----
+MIIBhjCCAS2gAwIBAgIUJI3j/rV/J0/8fZvVCll3SHEBCMYwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAZMRcwFQYDVQQDDA5MdW1lIHRlc3Qgcm9vdDBZMBMGByqGSM49
+AgEGCCqGSM49AwEHA0IABJVUYjlj+MIYJHHUSa05BK6rXrmWumtcYjCI4QLaFmk9
+CvTbVxiBfbr/TavFMy3zJmv+FyAR4uhpHXZHCK8t3SijUzBRMB0GA1UdDgQWBBQI
+Talro7xsfK9fEs23tBOYnpUQ7zAfBgNVHSMEGDAWgBQITalro7xsfK9fEs23tBOY
+npUQ7zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIB60wC8MeUbe
+HXCMZC04U24t8WPrnM4G/L+hN/Bw/TMOAiA9EIRMEqMgxVJBBnIvD0xSL83yEZu1
+LirDzxTSGfxoXA==
+-----END CERTIFICATE-----
+"""
+fn hs_leaf() = """-----BEGIN CERTIFICATE-----
+MIIBjjCCATOgAwIBAgIUJ5ym6yWqNLUoCSF+Ag2jsg5QwFkwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOTHVtZSB0ZXN0IHJvb3QwHhcNMjYxMjE3MTMzNjM0WhcNMzYx
+MjE0MTMzNjM0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAATebILKBYlJ3uLu2POtohHfpOduMDv4O7Zg1HdZvIAHgUK9IMu4
+r/pMIfk9gwstIgv4xZqYZ81jlIQyYtZkEYteo14wXDAaBgNVHREEEzARgglsb2Nh
+bGhvc3SHBH8AAAEwHQYDVR0OBBYEFAB+mfGYxjt3I0D4pc5ThcCMReyeMB8GA1Ud
+IwQYMBaAFAhNqWujvGx8r18Szbe0E5ielRDvMAoGCCqGSM49BAMCA0kAMEYCIQC/
+FSCmDImdN2mrL+QgE5QQpRnHi64oF2DThRXCD9e/TQIhAKbwipKtyx25zF8bjb66
+waHzbF8rke1EmjsAqZ7icZkt
+-----END CERTIFICATE-----
+"""
+fn hs_sec1() = """-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIDgA8P+mJF2VGtiVX0QxhimNerD7F0l76+jOGdm/mxGAoAoGCCqGSM49
+AwEHoUQDQgAE3myCygWJSd7i7tjzraIR36TnbjA7+Du2YNR3WbyAB4FCvSDLuK/6
+TCH5PYMLLSIL+MWamGfNY5SEMmLWZBGLXg==
+-----END EC PRIVATE KEY-----
+"""
+
+## --- the server: a list of steps for each path; a number is ms of silence, a text goes out as it is --------------------------------------
+type Step = enum Say(s: str) | Rest(ms: int) | Bytes(s: str) | Reset
+fn hs_ok(more) = "HTTP/1.1 200 OK\r\n" + more + "\r\n"
+fn hs_event(n) = "event: tick\nid: " + str(n) + "\ndata: \{\"n\":" + str(n) + ",\"t\":\"ol" + chr(195) + chr(161) + "\"\}\n\n"
+fn hs_chunk(s) = hs_hex(count(s)) + "\r\n" + s + "\r\n"
+fn hs_hex(n) = if n < 16 then at("0123456789abcdef", n) else hs_hex(n / 16) + at("0123456789abcdef", n % 16)
+fn hs_ticks(i, n, ms) = if i > n then [Say("0\r\n\r\n")] else Cons(Say(hs_chunk(hs_event(i))), Cons(Rest(ms), hs_ticks(i + 1, n, ms)))
+fn hs_all(i, n) = if i > n then "" else hs_event(i) + hs_all(i + 1, n)
+fn hs_rep(s, n) = if n == 0 then "" else if n % 2 == 1 then s + hs_rep(s, n - 1) else let h = hs_rep(s, n / 2) in h + h
+fn hs_sse() = "Content-Type: text/event-stream; charset=utf-8\r\n"
+fn hs_script(path, head) =
+    if path == "/chunked" then [Say(hs_ok("Transfer-Encoding: chunked\r\n")), Say("5;a=b\r\nhel"), Rest(40), Say("lo\r\n6\r\n world\r\n0\r\n\r\n")]
+    else if path == "/bytes" then [Bytes(hs_ok(hs_sse() + "Transfer-Encoding: chunked\r\n") + hs_chunk(hs_event(1)) + hs_chunk(hs_event(2)) + "0\r\n\r\n")]
+    else if path == "/sized" then [Say(hs_ok("Content-Length: 10\r\n") + "01234"), Rest(40), Say("56789more that is not of it")]
+    else if path == "/until" then [Say(hs_ok("") + "abc"), Rest(40), Say("def")]
+    else if path == "/cut" then [Say(hs_ok("Content-Length: 10\r\n") + "0123")]
+    else if path == "/cutchunk" then [Say(hs_ok("Transfer-Encoding: chunked\r\n") + "a\r\n0123")]
+    else if path == "/badchunk" then [Say(hs_ok("Transfer-Encoding: chunked\r\n") + "3\r\nabcX\r\n0\r\n\r\n"), Rest(200)]
+    else if path == "/gzip" then [Say(hs_ok("Content-Encoding: gzip\r\nContent-Length: 3\r\n") + "abc"), Rest(200)]
+    else if path == "/early" then [Say("HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n"), Rest(20), Say(hs_ok("Content-Length: 2\r\n") + "ok")]
+    else if path == "/silent" then [Rest(3000)]
+    else if path == "/reset" then [Say(hs_ok("Content-Length: 100\r\n") + "abc"), Rest(100), Reset]
+    else if path == "/there" then [Say("HTTP/1.1 307 Go\r\nLocation: /sized\r\nContent-Length: 0\r\n\r\n")]
+    else if path == "/busy" then [Say("HTTP/1.1 429 Slow down\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n\{\"wait\":true\}")]
+    else if path == "/ticks" then Cons(Say(hs_ok(hs_sse() + "Transfer-Encoding: chunked\r\n")), hs_ticks(1, 20, 15))
+    else if path == "/long" then [Say(hs_ok(hs_sse()) + "data: " + hs_rep("0123456789", 200)), Rest(300)]
+    else if path == "/again" then
+        (if str_contains(head, "Last-Event-ID: 2") == 1 then [Say(hs_ok(hs_sse()) + hs_event(3))]
+         else if str_contains(head, "Last-Event-ID: 3") == 1 then [Say("HTTP/1.1 204 No\r\n\r\n")]
+         else [Say(hs_ok(hs_sse()) + "retry: 20\n" + hs_event(1) + hs_event(2) + "data: half of")])
+    else if path == "/echo" then [Say(hs_ok("Connection: close\r\n") + head)]
+    else if path == "/big" then [Say(hs_ok("Content-Length: 4000000\r\n")), Say(hs_rep("0123456789abcdef", 250000))]
+    else [Say("HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n")]
+fn hs_path(h) = let a = str_find(h, " ", 0) in slice(h, a + 1, str_find(h, " ", a + 1))
+fn hs_out(c, s) = ht_sendall(c, s, 5000, 0)
+fn hs_send(c, t, s) = match t
+    Nil        => let z = ht_sendall(c, s, 5000, 0) in t
+    Cons(x, r) => let o = tlsd_out(x, s) in let z = hs_out(c, o.out) in [o.t]
+fn hs_bytes(c, t, s, i) = if i >= count(s) then t else hs_bytes(c, hs_send(c, t, at(s, i)), s, i + 1)
+fn hs_play(c, t, steps) = match steps
+    Nil        => let z = (match t
+        Nil        => 0
+        Cons(x, r) => hs_out(c, (tlsd_end(x)).out)) in net_close(c)
+    Cons(h, r) => match h
+        Say(s)   => hs_play(c, hs_send(c, t, s), r)
+        Rest(ms) => let z = os_sleep_ms(ms) in hs_play(c, t, r)
+        Bytes(s) => hs_play(c, hs_bytes(c, t, s, 0), r)
+        Reset    => net_tcp_abort(c)
+fn hs_head(c, t, acc) =
+    if str_find(acc, "\r\n\r\n", 0) >= 0 then
+        {t: t, h: acc}
+    else
+        let d = net_recv_str(c, 4096) in
+        if d == "" then
+            {t: t, h: ""}
+        else
+            match t
+                Nil        => hs_head(c, t, acc + d)
+                Cons(x, r) => let i = tlsd_in(x, d) in let z = (if i.out == "" then 0 else hs_out(c, i.out)) in hs_head(c, [i.t], acc + i.data)
+fn hs_one(c, key) =
+    let r = hs_head(c, (if key == Nil then Nil else [tlsd_new(key, ["http/1.1"])]), "") in
+    if r.h == "" then net_close(c) else hs_play(c, r.t, hs_script(hs_path(r.h), r.h))
+fn hs_serve(l, key) =
+    scope s
+        while true
+            let c = net_tcp_accept(l)
+            if c >= 0
+                s.spawn hs_one(c, key)
+fn hs_with(key, test) =
+    let l = net_tcp_listen_addr("127.0.0.1", 0) in
+    let port = net_local_port(l) in
+    let pid = os_fork() in
+    if pid == 0 then
+        (let z = hs_serve(l, key) in os_exit(0))
+    else
+        let z = net_close(l) in
+        let ok = test("127.0.0.1:" + str(port)) in
+        let k = os_kill(pid, 9) + os_waitpid(pid) in
+        ok
+fn hs_plain(test) = hs_with(Nil, |a| test("http://" + a))
+fn hs_o() = {http_options() with roots: hs_ca()}
+fn hs_tls(test) = hs_with([tlsd_key(hs_leaf(), hs_sec1())], |a| test("https://" + a))
+fn hs_is(name, got, want) = if got == want then true else let z = os_fd_write(2, name + "\n  got:  " + slice(got, 0, 600) + "\n  want: " + slice(want, 0, 600) + "\n") in false
+
+## every piece of an answer: its bytes, then "." for the end or "!why"
+fn hs_read(s, acc) =
+    let r = http_read(s, 3000) in
+    if r.k == "data" then hs_read(s, acc + r.data) else acc + (if r.k == "end" then "." else "!" + (if r.k == "none" then "none" else r.why))
+fn hs_get(url) = let s = http_open_with("GET", url, Nil, "", hs_o()) in if s.ok == 0 then "x" + s.why else let r = hs_read(s, "") in let z = http_close(s) in str(s.status) + " " + r
+fn hs_bodies(b) =
+    hs_is("chunked", hs_get(b + "/chunked"), "200 hello world.") and
+    hs_is("sized", hs_get(b + "/sized"), "200 0123456789.") and
+    hs_is("until", hs_get(b + "/until"), "200 abcdef.") and
+    hs_is("cut", hs_get(b + "/cut"), "200 0123!cut") and
+    hs_is("cutchunk", hs_get(b + "/cutchunk"), "200 0123!cut") and
+    hs_is("badchunk", hs_get(b + "/badchunk"), "200 abc!protocol") and
+    hs_is("gzip", hs_get(b + "/gzip"), "xencoding") and
+    hs_is("early", hs_get(b + "/early"), "200 ok.") and
+    hs_is("there", hs_get(b + "/there"), "200 0123456789.") and
+    hs_is("none", hs_get(b + "/none"), "404 .") and
+    hs_is("big", str(count(hs_get(b + "/big"))), "4000005")
+fn test_open_reads_every_kind_of_body() = hs_plain(hs_bodies)
+fn test_open_over_tls() = hs_tls(|b| hs_bodies(b) and hs_is("untrusted", (http_open("GET", b + "/sized", Nil, "", 3000)).why, "tls"))
+fn test_open_errors_and_time() = hs_plain(|b|
+    let t = os_monotonic_ns() in
+    let a = http_open("GET", b + "/silent", Nil, "", 200) in
+    let ms = (os_monotonic_ns() - t) / 1000000 in
+    let r = hs_get(b + "/reset") in
+    hs_is("silent", a.why, "time") and ms < 2500 and hs_is("reset", r, "200 abc!cut") and
+    hs_is("refused", (http_open("GET", "http://127.0.0.1:1/", Nil, "", 2000)).why, "connect") and
+    hs_is("address", (http_open("GET", "nothing", Nil, "", 2000)).why, "address") and
+    hs_is("line end", (http_open("GET", b, [{k: "A", v: "x\r\nB: y"}], "", 2000)).why, "address") and
+    hs_is("https only", (http_open_with("GET", b, Nil, "", {http_options() with transport: "https"})).why, "address"))
+## without waiting: what is not there is "none", at once; a stream is given up in the middle, and is closed only once
+fn test_read_without_waiting_and_cancel() = hs_plain(|b|
+    let s = http_open("GET", b + "/ticks", Nil, "", 3000) in
+    let first = http_read(s, 1000) in
+    let t = os_monotonic_ns() in
+    let now = hs_nows(s, 100, 0) in
+    let took = os_monotonic_ns() - t in
+    let fd = http_fd(s) in
+    let c = http_close(s) in
+    let after = http_read(s, 0) in
+    first.k == "data" and now > 50 and took < 1000000000 and fd >= 0 and c == 1 and http_close(s) == 0 and http_fd(s) == 0 - 1 and after.k == "error" and after.why == "closed")
+fn hs_nows(s, n, acc) = if n == 0 then acc else hs_nows(s, n - 1, if (http_read(s, 0)).k == "none" then acc + 1 else acc)
+fn test_rest_and_headers() = hs_plain(|b|
+    let s = http_open("POST", b + "/busy", [{k: "Content-Type", v: "application/json"}], "\{\}", 3000) in
+    let body = http_rest(s, 1000, 3000) in
+    let z = http_close(s) in
+    let e = http_open("GET", b + "/echo", Nil, "", 3000) in
+    let q = http_rest(e, 100000, 3000) in
+    s.status == 429 and http_header(s, "Content-Type") == "application/json" and body == "\{\"wait\":true\}" and str_contains(q, "Accept-Encoding: identity") == 1 and str_contains(q, "gzip") == 0)
+
+## --- events ---------------------------------------------------------------------------------------------------------------------------
+fn hs_events(s, acc) =
+    let r = sse_next(s, 3000) in
+    if r.k == "event" then hs_events(s, acc + r.event + ":" + r.data + "#" + r.id + ";") else acc + (if r.k == "end" then "." else "!" + (if r.k == "none" then "none" else r.why))
+fn hs_want(i, n) = if i > n then "" else "tick:\{\"n\":" + str(i) + ",\"t\":\"ol" + chr(195) + chr(161) + "\"\}#" + str(i) + ";" + hs_want(i + 1, n)
+fn hs_sse_get(url, o) = let s = sse_open("GET", url, Nil, "", {o with roots: hs_ca()}) in let r = hs_events(s, "") in let z = sse_close(s) in r
+fn hs_sse_all(b) =
+    let o = sse_options() in
+    hs_is("ticks", hs_sse_get(b + "/ticks", o), hs_want(1, 20) + ".") and
+    hs_is("bytes", hs_sse_get(b + "/bytes", o), hs_want(1, 2) + ".") and
+    hs_is("once", hs_sse_get(b + "/again", o), hs_want(1, 2) + ".") and
+    hs_is("again", hs_sse_get(b + "/again", {o with again: 2}), hs_want(1, 3) + ".") and
+    hs_is("limit", hs_sse_get(b + "/long", {o with max: 1000}), "!limit") and
+    hs_is("type", hs_sse_get(b + "/sized", o), "!type") and
+    hs_is("status", hs_sse_get(b + "/busy", o), "!status")
+fn test_events() = hs_plain(hs_sse_all)
+fn test_events_over_tls() = hs_tls(hs_sse_all)
+
+## --- many streams in the tasks of one process, and a task that wakes every 16 ms: a connection, a handshake or a silent server holds nobody ---
+fn hs_ticker(on, worst, n) =
+    var last = os_monotonic_ns()
+    while on.get()
+        sleep(16)
+        let now = os_monotonic_ns()
+        if now - last > worst.get()
+            worst.set(now - last)
+        last = now
+        n.set(n.get() + 1)
+fn hs_crowd(b) =
+    let on = cell(true)
+    let worst = cell(0)
+    let turns = cell(0)
+    let t0 = os_monotonic_ns()
+    var got = []
+    scope s
+        let tick = s.spawn hs_ticker(on, worst, turns)
+        let slow = s.spawn hs_get(b + "/silent")
+        let hs = [s.spawn hs_sse_get(b + "/ticks", sse_options()) for i in 1..=8]
+        got = [h.await for h in hs]
+        let z = slow.cancel()
+        on.set(false)
+    let ms = (os_monotonic_ns() - t0) / 1000000
+    let z = os_fd_write(2, "  9 streams in tasks: " + str(ms) + " ms, the 16 ms task woke " + str(turns.get()) + " times, latest " + str(worst.get() / 1000) + " us\n")
+    got.all(|g| g == hs_want(1, 20) + ".") and ms < 2500
+fn test_many_streams_in_tasks() = hs_plain(hs_crowd)
+fn test_many_streams_in_tasks_over_tls() = hs_tls(hs_crowd)
