@@ -1,0 +1,70 @@
+# 61. Memory safety: what Lume guarantees, how, and the test of each
+
+This answers the LumeDesk's request of 2026-12-21 (ledger 352): a program that runs as SYSTEM and holds keys and
+passwords wants its memory safety to come from the compiler and the runtime, and wants a test for each guarantee,
+run on Linux, Windows and macOS before each delivery (`lume run scripts/memory_battery.src`).
+
+## 1. Values: no dangling pointer, no use after free, no out-of-bounds access
+
+- Every value of an ordinary program lives in the collector's heap or in an arena. No Lume expression frees memory and no
+  pointer arithmetic exists outside `unsafe`: a value is reachable or it is not, and the collector frees only what is
+  not. Lists, records, texts and closures are immutable, so an alias can never see a change it did not make.
+- Buffers are the one mutable value. Every `buf_get`, `buf_set`, `buf_copy` and `buf_slice` tests its bounds and its
+  byte range; a failure stops the program with a message ([tests/runtime/builtin_edges_ok.src]).
+- The collector is checked three ways:
+  - `tests/harness/gc_gate.src`: the compiler compiles itself with collections forced and freed objects poisoned, and the
+    assembly must be the same byte for byte as without;
+  - `scripts/gc_fuzz_selftest.src`: random heaps of every kind of value (numbers past 63 bits, lists, records, buffers,
+    texts, closures, lists of records) changed at random from a seed; every seed gives the same checksum without the
+    collector (`LUME_GC=off`) and with collections at every allocation, every third and every seventeenth
+    (`LUME_GC_STRESS`);
+  - `tests/memory/gc_stress_ok.src` under `LUME_GC_STRESS=3`.
+- The three defects named in the request each have their test in the battery: a C callback that allocates while C holds
+  the program's frames (`tests/runtime/callback_gc_ok.src`, `compiler/stage1/cabi.src`), a copy of an `@soa` value
+  (`tests/language/layout_ok.src`, `test_audit_cases`), a Lume library loaded and unloaded 200 times that must give back
+  its 1 TiB reservation each time (`tests/runtime/dll_unload_ok.src` on Windows, `tests/runtime/so_unload_ok.src` with
+  `cabi_unload` on Linux and macOS: with the old defect the process ran out of addresses after about 120 loads).
+
+## 2. Moves and exclusive borrows
+
+`own`, `mut` and `ref` are checked by the compiler (lumec) and by the checker (lcaas), and the two must agree
+(`tests/harness/ownership_gate.src`). A value used after it was moved is [O0001], a value borrowed `mut` while it is
+borrowed again in the same call is [O0011], a move while borrowed is [O0013], a borrow that escapes is [O0020]. The
+rules hold for values of the collector too: `tests/conformance/stage1/ownership/gc_*.src` are a buffer, a list and a
+record used after a move and a buffer borrowed `mut` twice or `mut` and read, all refused. Code that writes no `own` /
+`mut` needs no such rule: what it shares is immutable, and a buffer is changed only through its bound-checked calls.
+
+## 3. Data races
+
+Lume code never runs on two threads at once:
+
+- the language has no threads; work runs in parallel in processes (`os_fork`, the workers of `httpd`, `jobs`,
+  `supervise`), each with its own heap;
+- a C thread that calls an exported Lume function takes the program's entry lock first (re-entrant for the thread that
+  holds it), and holds the collector while it runs (`tests/chameleon/langs`: four C threads at once);
+- the only memory two processes share is a buffer made by `buf_shared(n)`, and its words are changed atomically with
+  `atomic_xadd64`. `lume audit unsafe` lists every `buf_shared` as "memory shared with other processes", the one place where an order between processes has to be thought about.
+
+## 4. Secrets
+
+- A slot the collector finds dead is zeroed at the collection that finds it (`__gc_wipe_dead`, rt_gc.src); chunks that
+  die whole are zeroed or given back to the system (Linux and macOS zero pages, Windows decommits them). The heap never
+  moves a value: a copy of a key exists only where an operation made one (`+`, `slice`, `buf_to_str`), and each copy is
+  zeroed once it is dead and a collection ran.
+- A secret arena (`arena_mark_secret`) is never compressed ([C0009]) and is zeroed by `arena_reset`; `arena_destroy` gives
+  its pages back.
+- `heap_copies(b)` (`use std/arena`) counts the places of the heap and of the arenas that hold the bytes of the buffer b
+  besides b itself. `tests/runtime/secret_wipe_ok.src` shows four copies while the key is in use and none after its
+  last use and a collection, and none in a secret arena after a reset.
+- Not counted: registers and the stack. A key passed through many calls may leave a word on the stack until a later call
+  writes over it; code that must clear those calls deep functions before it ends, as the test does.
+- Names of parameters (`secret`, `secret_*`) and functions (`ct_*`) make the compiler refuse branches, divisions and
+  table indices on the secret ([C0009]), so the time of a computation does not depend on it.
+
+## 5. The unsafe code of a program
+
+`lume audit unsafe <file> [--all] [--json] [--deny]` lists every line of the program, and with `--all` of the library
+modules it uses, that is unsafe: `unsafe`, `asm`, `extern "c"` (functions of C and the callbacks C calls), `import c`,
+system calls, `buf_addr`, the chameleon (`chameleon_*`, `cabi_*`), memory shared with other processes (`buf_shared`),
+memory at an address (`cmem_*`, `mmio_*`, `load*` / `store*`) and `sym_addr`. `--json` gives the rows, `--deny` ends
+with status 1 when the program itself has one: a CI step that keeps unsafe code inside the modules meant for it.

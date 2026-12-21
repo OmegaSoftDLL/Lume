@@ -366,7 +366,7 @@ fn twice(a: int) -> int
   declara e nao tem forma na Lume e recusado so onde for usado.
 - Structs vao e voltam de C por valor. Uma funcao de C recebe qualquer numero de parametros, `f32` / `f64` e `...` tambem. `extern "c" fn` com corpo e uma funcao que C chama: o nome e o endereco (`cmp_i32 as rawptr`).
 - `asm` usa a forma da Intel, ou a da AT&T quando tem um `%`; `{nome}` e um operando, `nome = valor` entra, `nome = own v: T` sai, `clobber rcx` se perde.
-- `lume audit unsafe <arquivo> [--all] [--json] [--deny]` lista cada linha dessas em um programa: `unsafe`, `asm`, `extern "c"` (funcoes de C e os callbacks que C chama), `import c`, chamadas do sistema, `buf_addr`, o camaleao (`chameleon_*`, `cabi_*`), memoria num endereco (`cmem_*`, `mmio_*`, `load*` / `store*`) e `sym_addr`; `--json` as da em linhas, `--deny` termina com status 1 quando o proprio programa tem uma (para CI). `buf_get` / `buf_set` e o resto de `buf_*` testam os limites e sao seguros.
+- `lume audit unsafe <arquivo> [--all] [--json] [--deny]` lista cada linha dessas em um programa: `unsafe`, `asm`, `extern "c"` (funcoes de C e os callbacks que C chama), `import c`, chamadas do sistema, `buf_addr`, o camaleao (`chameleon_*`, `cabi_*`), memoria dividida com outros processos (`buf_shared`), memoria num endereco (`cmem_*`, `mmio_*`, `load*` / `store*`) e `sym_addr`; `--json` as da em linhas, `--deny` termina com status 1 quando o proprio programa tem uma (para CI). `buf_get` / `buf_set` e o resto de `buf_*` testam os limites e sao seguros.
 
 # CAPITULO 4: CONTRATOS, LEIS MATEMATICAS E VERIFICACAO FORMAL
 

@@ -378,7 +378,7 @@ fn twice(a: int) -> int
   declares and Lume has no form for is refused only where it is used.
 - Structs go to C and come back by value. A function of C takes any number of parameters, `f32` / `f64` and `...` too. `extern "c" fn` with a body is a function C calls: its name is its address (`cmp_i32 as rawptr`).
 - `asm` takes the form of Intel, or of AT&T when it has a `%`; `{name}` is an operand, `name = value` goes in, `name = own v: T` comes out, `clobber rcx` is lost.
-- `lume audit unsafe <file> [--all] [--json] [--deny]` lists every such line of a program: `unsafe`, `asm`, `extern "c"` (functions of C and the callbacks C calls), `import c`, calls of the system, `buf_addr`, the chameleon (`chameleon_*`, `cabi_*`), memory at an address (`cmem_*`, `mmio_*`, `load*` / `store*`) and `sym_addr`; `--json` gives them as rows, `--deny` ends with status 1 when the program itself has one (for CI). `buf_get` / `buf_set` and the rest of `buf_*` test their bounds and are safe.
+- `lume audit unsafe <file> [--all] [--json] [--deny]` lists every such line of a program: `unsafe`, `asm`, `extern "c"` (functions of C and the callbacks C calls), `import c`, calls of the system, `buf_addr`, the chameleon (`chameleon_*`, `cabi_*`), memory shared with other processes (`buf_shared`), memory at an address (`cmem_*`, `mmio_*`, `load*` / `store*`) and `sym_addr`; `--json` gives them as rows, `--deny` ends with status 1 when the program itself has one (for CI). `buf_get` / `buf_set` and the rest of `buf_*` test their bounds and are safe.
 
 # CHAPTER 4: CONTRACTS, LAWS & FORMAL VERIFICATION
 
