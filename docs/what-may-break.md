@@ -4,6 +4,13 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes only. When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.51.25
+
+Since 2026.51.24.
+
+- `--profile release` and `ship`: the key of the protection is the standard SHA-256 of the assembly (it was an arithmetic digest that agreed with SHA-256 on printable ASCII, tabs and line ends only, and took 6 minutes for a 90 MB assembly; now seconds). A program whose texts hold other bytes (UTF-8, accents) gets other bytes in its protected binary than with 2026.51.24; it behaves the same. A program of ASCII texts gets the same bytes.
+- The prover proves more: the range of a sized parameter (`x: u8`) and the clauses of a `T ! E` function. A contract that was `runtime_checked` may be `proven` now; one that was proven stays proven.
+
 ## 2026.51.24
 
 Since 2026.51.23.
