@@ -191,7 +191,7 @@ Lume supports `match` everywhere (top-level bodies, `let ... in`, `if`, call arg
 
 ## 3.1 Core Primitive & Composite Types
 - `int`               64-bit signed integer (`-9223372036854775808` .. `9223372036854775807`)
-- `bool`              Boolean (`true` / `false`, or `1` / `0` in untyped Lume-Core)
+- `bool`              Boolean (`true` / `false`, and written so by `print` and a hole; `str(b)` is `1` or `0`)
 - `str`               Immutable UTF-8 byte-length-cached string (`O(1)` `count(s)`)
 - `bytes`             Safe bounds-checked byte buffer (`std.bytes`)
 - `List[T]`           Linked list (`Nil` | `Cons(h, t)`)

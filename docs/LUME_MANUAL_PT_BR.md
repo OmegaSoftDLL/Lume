@@ -193,7 +193,7 @@ REGRA DE OURO:
 
 ## 3.1 Tipos Fundamentais
 - `int`               Inteiro de 64 bits com sinal
-- `bool`              Booleano (`true` / `false`, ou `1` / `0` em Lume-Core)
+- `bool`              Booleano (`true` / `false`, e escrito assim por `print` e dentro de um texto com chaves; `str(b)` e `1` ou `0`)
 - `str`               String UTF-8 imutavel com tamanho em cache `O(1)` (`count(s)`)
 - `bytes`             Buffer de bytes seguro com verificacao de limites (`std.bytes`)
 - `List[T]`           Lista imutavel (`Nil` | `Cons(h, t)`)
