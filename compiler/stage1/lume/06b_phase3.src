@@ -4660,13 +4660,14 @@ fn olower_shard(lo, hi, lctx, d) = match hi
     Call(nm, args) => if nm == "__lume_shard_of" then Call("__lume_p_shard", Cons(olowere(lo, lctx, d), Cons(olowere(ohd_e(args), lctx, d), Cons(olowere(ohd_e(ptl(args)), lctx, d), Nil)))) else ctfail("lume: internal error: a shard without its function\n")
     _              => ctfail("lume: internal error: a shard without its function\n")
 ## --- the cleanups of a block when a failure leaves it (rt_cell.src has the list) ---
-## In a program that opens a try and has something to clean, each `defer`, `errdefer` and value with an end puts its work in the list first, as a function of no
-## arguments, and takes it out where the block ends. The code after a try that failed runs what is left above the try, the last one first, each
-## in a try of its own: a cleanup that fails does not stop the others, does not run again, and the first failure is the one that is told.
+## Each `defer`, `errdefer` and value with an end writes its work in the frame first, as the number of a function and the values it needs (rt/rt_cell.src), and takes it out
+## where the block ends: nothing is allocated or called. The code after a try that failed runs what is left above the try, the last one first, each in a try
+## of its own: a cleanup that fails does not stop the others, does not run again, and the first failure is the one that is told. A failure nobody
+## takes tells its message and then runs them the same way (__lume_p_cu_end). A kernel (@freestanding) has none of it: it stops where it is.
 fn ois_free_fn(nm, osigs) = match osiglookup(nm, osigs)
     Nil          => 0
     Cons(osg, r) => ois_free(osg.freef)
-fn cu_on(prog) = if ps_uses_call_prog(prog, "__lume_try_begin") == 1 and (ps_uses_call_prog(prog, "__lume_cu_push") == 1 or cu_defers(prog)) then 1 else 0
+fn cu_on(prog) = if (ps_uses_call_prog(prog, "__lume_cu_push") == 1 or cu_defers(prog)) and lhas_free_osig(prog) == 0 then 1 else 0
 fn cu_defers(prog) = match prog
     Nil        => false
     Cons(h, t) => if cu_defer_s(h) then true else cu_defers(t)
@@ -4691,8 +4692,66 @@ fn olower_cu(nm, v, b, lctx, d) = let b2 = olowere(b, lctx, d + 17) in if lctx.c
     _             => LetIn(nm, v, b2)
 ## err = 1: when the block ends by itself the cleanup runs for an answer below zero only
 fn olower_defer(c, b, err, lctx, d) = let k = "_d_cu_" + str(d) in let vn = "_d_val_" + str(d) in let c2 = olowere(c, lctx, d + 2) in let run = LetIn("_d_run_" + str(d), c2, Var(vn)) in LetIn(k, cu_push(c2), LetIn(vn, olowere(b, lctx, d + 1), LetIn("_d_off_" + str(d), Call("__lume_cu_off", Cons(Var(k), Nil)), if err == 1 then If(Bin("<", Var(vn), Num(0)), run, Var(vn)) else run)))
-## the functions made above get their numbers, a dispatcher of their own, and the three that run them
-fn cu_prog(prog) = if ps_uses_call_prog(prog, "__lume_cu_push") == 0 then cu_plain(prog) else let r = cu_stmts(prog, 1000000) in app(cl_lifted_stmts(r.lifted), app(cu_fns(r.lifted), r.stmts))
+## the functions made above get their numbers (cl_conv_e does it), a dispatcher of their own, and the ones that run them
+fn cu_prog(prog) = if ps_uses_call_prog(prog, "__lume_cu_push") == 0 then cu_plain(prog) else let r = cu_stmts(cu_sp_prog(prog), 1000000) in app(cl_lifted_stmts(r.lifted), app(cu_fns(r.lifted), r.stmts))
+## A small record that a cleanup needs is given to it by its fields and made again there, so that waiting does not make it live in memory: the
+## record itself can then stay in registers (rsr_). `let r = R(a: e, b: c)` with a push that names r becomes `let r~0 = e in let r = R(a: r~0, b: c)`,
+## and the work of the push begins with `let r = R(a: r~0, b: c)`. A name bound again on the way ends it: that push keeps the record.
+fn cu_sp_prog(prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => Cons(if ps_uses_call_prog(Cons(h, Nil), "__lume_cu_push") == 0 then h else match h
+        Fn(nm, ps, b) => Fn(nm, ps, cu_sp(b))
+        Print(v)      => Print(cu_sp(v))
+        ExprS(v)      => ExprS(cu_sp(v))
+        _             => h, cu_sp_prog(t))
+fn cu_sp(e) = match e
+    LetIn(nm, v, b) => cu_sp_let(nm, cu_sp(v), cu_sp(b))
+    Bin(op, l, r)   => Bin(op, cu_sp(l), cu_sp(r))
+    If(c, t, x)     => If(cu_sp(c), cu_sp(t), cu_sp(x))
+    Match(sc, arms) => Match(cu_sp(sc), cu_sp_a(arms))
+    _               => e
+fn cu_sp_a(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({pat: h.pat, body: cu_sp(h.body)}, cu_sp_a(t))
+fn cu_sp_let(nm, v, b) = match v
+    RecT(tn, items) => cu_sp_rec(nm, tn, items, b)
+    Rec(items)      => cu_sp_rec(nm, "", items, b)
+    _               => LetIn(nm, v, b)
+fn cu_sp_rec(nm, tn, items, b) = if len(items) == 0 or len(items) > 4 then LetIn(nm, cu_sp_mk(tn, items), b) else let at = cu_sp_at(nm, items, 0) in let rec1 = cu_sp_mk(tn, at) in let r = cu_sp_in(b, {n: nm, r: rec1, ns: Cons(nm, cu_sp_ns(at))}) in if r.k == 0 then LetIn(nm, cu_sp_mk(tn, items), b) else cu_sp_bind(nm, items, 0, LetIn(nm, rec1, r.e))
+fn cu_sp_mk(tn, items) = if tn == "" then Rec(items) else RecT(tn, items)
+fn cu_sp_atom(e) = match e
+    Var(x) => true
+    Num(n) => true
+    Str(s) => true
+    _      => false
+fn cu_sp_at(nm, items, i) = match items
+    Nil        => Nil
+    Cons(h, t) => Cons(if cu_sp_atom(h.val) then h else {key: h.key, val: Var(nm + "~" + str(i))}, cu_sp_at(nm, t, i + 1))
+fn cu_sp_ns(items) = match items
+    Nil        => Nil
+    Cons(h, t) => match h.val
+        Var(x) => Cons(x, cu_sp_ns(t))
+        _      => cu_sp_ns(t)
+fn cu_sp_bind(nm, items, i, b) = match items
+    Nil        => b
+    Cons(h, t) => let r = cu_sp_bind(nm, t, i + 1, b) in if cu_sp_atom(h.val) then r else LetIn(nm + "~" + str(i), h.val, r)
+fn cu_sp_any(xs, ns) = match xs
+    Nil        => false
+    Cons(h, t) => if omem(h, ns) == 1 then true else cu_sp_any(t, ns)
+## the pushes of e that name the record: {e, k: how many}
+fn cu_sp_in(e, s) = match e
+    LetIn(nm, v, b) => let rv = cu_sp_in(v, s) in if omem(nm, s.ns) == 1 then {e: LetIn(nm, rv.e, b), k: rv.k} else let rb = cu_sp_in(b, s) in {e: LetIn(nm, rv.e, rb.e), k: rv.k + rb.k}
+    Bin(op, l, r)   => let rl = cu_sp_in(l, s) in let rr = cu_sp_in(r, s) in {e: Bin(op, rl.e, rr.e), k: rl.k + rr.k}
+    If(c, t, x)     => let rc = cu_sp_in(c, s) in let rt = cu_sp_in(t, s) in let rx = cu_sp_in(x, s) in {e: If(rc.e, rt.e, rx.e), k: rc.k + rt.k + rx.k}
+    Match(sc, arms) => let rs = cu_sp_in(sc, s) in let ra = cu_sp_ina(arms, s) in {e: Match(rs.e, ra.a), k: rs.k + ra.k}
+    Call(f, args)   => if f == "__lume_cu_push" and cu_lam(args) then cu_sp_push(args, s, e) else {e: e, k: 0}
+    _               => {e: e, k: 0}
+fn cu_sp_ina(xs, s) = match xs
+    Nil        => {a: Nil, k: 0}
+    Cons(h, t) => let r = (if cu_sp_any(apat_binds(h.pat), s.ns) then {e: h.body, k: 0} else cu_sp_in(h.body, s)) in let rt = cu_sp_ina(t, s) in {a: Cons({pat: h.pat, body: r.e}, rt.a), k: r.k + rt.k}
+fn cu_sp_push(args, s, e) = match args
+    Cons(LambdaE(ps, tys, rt, body), t) => if omentions_var(s.n, body) == 0 then {e: e, k: 0} else {e: Call("__lume_cu_push", Cons(LambdaE(ps, tys, rt, LetIn(s.n, s.r, body)), t)), k: 1}
+    _                                   => {e: e, k: 0}
 fn cu_plain(prog) = if ps_uses_call_prog(prog, "__lume_p_cu_try") == 0 then prog else app(cu_fns(Nil), prog)
 fn cu_stmts(prog, lid) = match prog
     Nil        => {stmts: Nil, lifted: Nil, lid: lid}
@@ -4702,10 +4761,51 @@ fn cu_c1(nm, x) = Call(nm, Cons(Var(x), Nil))
 fn cu_is0(e) = Bin("==", e, Num(0))
 fn cu_again() = Call("__lume_p_cu_run", Cons(cu_c0("__lume_cu_take"), Nil))
 fn cu_fns(lifted) =
-    Cons(Fn("__closure_call_cu", Cons("__cl", Nil), cl_dispatch(cl_real(lifted), 0, Nil)),
-    Cons(Fn("__lume_p_cu_one", Cons("c", Nil), If(cu_is0(cu_c0("__lume_try_begin")), LetIn("z", cu_c1("__closure_call_cu", "c"), LetIn("y", cu_c0("__lume_try_end"), Num(0))), cu_again())),
-    Cons(Fn("__lume_p_cu_run", Cons("t", Nil), If(cu_is0(cu_c1("__lume_cu_next", "t")), Num(0), LetIn("z", Call("__lume_p_cu_one", Cons(cu_c1("__lume_cu_fn", "t"), Nil)), cu_c1("__lume_p_cu_run", "t")))),
-    Cons(Fn("__lume_p_cu_try", Cons("r", Nil), If(cu_is0(Var("r")), Num(0), LetIn("m", cu_c0("__lume_try_msg"), LetIn("z", cu_again(), LetIn("y", cu_c1("__lume_cu_msg", "m"), Num(1)))))), Nil))))
+    Cons(Fn("__closure_call_cu", Cons("i", Cons("t", Nil)), cu_disp(cl_real(lifted))),
+    Cons(Fn("__lume_p_cu_one", Cons("t", Nil), If(cu_is0(cu_c0("__lume_try_begin")), LetIn("z", Call("__closure_call_cu", Cons(cu_c1("__lume_cu_fn", "t"), Cons(Var("t"), Nil))), LetIn("y", cu_c0("__lume_try_end"), Num(0))), cu_again())),
+    Cons(Fn("__lume_p_cu_run", Cons("t", Nil), If(cu_is0(cu_c1("__lume_cu_fn", "t")), Num(0), LetIn("z", cu_c1("__lume_p_cu_one", "t"), Call("__lume_p_cu_run", Cons(cu_c1("__lume_cu_next", "t"), Nil))))),
+    Cons(Fn("__lume_p_cu_end", Nil, LetIn("z", cu_again(), cu_c0("__lume_cu_quit"))),
+    Cons(Fn("__lume_p_cu_try", Cons("r", Nil), If(cu_is0(Var("r")), Num(0), LetIn("m", cu_c0("__lume_try_msg"), LetIn("z", cu_again(), LetIn("y", cu_c1("__lume_cu_msg", "m"), Num(1)))))), Nil)))))
+fn cu_disp(lifted) = match lifted
+    Nil        => Num(0)
+    Cons(h, t) => If(Bin("==", Var("i"), Num(h.id)), Call(h.nm, cu_vals(h.fstmt)), cu_disp(t))
+fn cu_vals(st) = match st
+    Fn(nm, ps, b) => cu_vals1(ps, 0)
+    _             => Nil
+fn cu_vals1(ps, k) = match ps
+    Nil        => Nil
+    Cons(h, t) => Cons(Call("__lume_cu_val", Cons(Var("t"), Cons(Num(k), Nil))), cu_vals1(t, k + 1))
+## the program without them, for the tools that read the lowered program and have no failure to take (lmcdc, lrv32_lowered, lneural_cartridge)
+fn cu_strip(prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => match h
+        Fn(nm, ps, b) => if ostarts(nm, "__cleanup_") == 1 or ostarts(nm, "__lume_p_cu_") == 1 or nm == "__closure_call_cu" then cu_strip(t) else Cons(Fn(nm, ps, cu_st_e(b)), cu_strip(t))
+        Print(v)      => Cons(Print(cu_st_e(v)), cu_strip(t))
+        ExprS(v)      => Cons(ExprS(cu_st_e(v)), cu_strip(t))
+        _             => Cons(h, cu_strip(t))
+fn cu_st_e(e) = match e
+    LetIn(nm, v, b) => if cu_is(v) == 1 then cu_st_e(b) else LetIn(nm, cu_st_e(v), cu_st_e(b))
+    Bin(op, l, r)   => Bin(op, cu_st_e(l), cu_st_e(r))
+    If(c, t, x)     => If(cu_st_e(c), cu_st_e(t), cu_st_e(x))
+    Call(nm, args)  => if nm == "__lume_p_cu_try" then ohd_e(cu_st_l(args)) else Call(nm, cu_st_l(args))
+    Field(o, k)     => Field(cu_st_e(o), k)
+    Rec(items)      => Rec(cu_st_r(items))
+    RecT(tn, items) => RecT(tn, cu_st_r(items))
+    Match(sc, arms) => Match(cu_st_e(sc), cu_st_a(arms))
+    _               => e
+fn cu_st_l(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons(cu_st_e(h), cu_st_l(t))
+fn cu_st_r(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({key: h.key, val: cu_st_e(h.val)}, cu_st_r(t))
+fn cu_st_a(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({pat: h.pat, body: cu_st_e(h.body)}, cu_st_a(t))
+## the work of one push, now a function whose parameters are the values it needs; the push names it and gives them
+fn cu_conv(args, env_vars, top_fns, lid) = match args
+    Cons(LambdaE(ps, tys, rt, body), t) => let rb = cl_conv_e(body, env_vars, top_fns, lid) in let nm = "__cleanup_" + str(rb.lid) in let caps = cl_free_vars(rb.e, Nil, env_vars, Nil) in {e: Call("__lume_cu_push", Cons(Num(rb.lid), cl_arg_vars(caps))), lifted: app(rb.lifted, Cons({id: rb.lid, ar: 0, nm: nm, fstmt: Fn(nm, caps, rb.e)}, Nil)), lid: rb.lid + 1}
+    _                                   => ctfail("lume: codegen error [C0001]: a cleanup without its work\n")
 fn olowere(e, lctx, d) = match e
     Var(nm)                 => if ais_hole_name(nm) == 1 then Num(hole_open(nm, TyAny, Nil, "this program")) else Var(nm)
     VarIn(nm, v, b)         => LetIn(nm, olowere(v, lctx, d + 1), olowere(b, lctx, d + 17))
@@ -5631,6 +5731,9 @@ fn cl_task_fn(st) = match st
     _             => st
 ## the work of a task runs once: what it takes with `own` is its own from the start, and gone for who starts it
 fn cl_task(cnm, es, body, ra) = if cl_task_owns(es, body) == false then {e: Call(cnm, es), lifted: ra.lifted, lid: ra.lid} else {e: Call(cnm, cl_task_args(es, body)), lifted: cl_task_fns(ra.lifted, cl_task_id(es)), lid: ra.lid}
+fn cu_lam(args) = match args
+    Cons(LambdaE(ps, tys, rt, body), t) => true
+    _                                   => false
 fn cl_conv_e(e, env_vars, top_fns, lid) = match e
     LambdaE(ps, tys, rt, body) => let rb = cl_conv_e(body, app(ps, env_vars), top_fns, lid) in let my_id = rb.lid in let caps = cl_free_vars(rb.e, ps, env_vars, Nil) in let lbody = cl_subst_caps(rb.e, caps) in let lfn = {id: my_id, ar: len(ps), nm: "__lambda_" + str(my_id), fstmt: Fn("__lambda_" + str(my_id), Cons("__env", ps), lbody)} in let crec = Rec(Cons({key: "__fn_id", val: Num(my_id)}, Cons({key: "__env", val: Rec(cl_env_rec_items(caps))}, Nil))) in {e: crec, lifted: app(rb.lifted, Cons(lfn, Nil)), lid: my_id + 1}
     Bin(op, l, r)              => let rl = cl_conv_e(l, env_vars, top_fns, lid) in let rr = cl_conv_e(r, env_vars, top_fns, rl.lid) in {e: Bin(op, rl.e, rr.e), lifted: app(rl.lifted, rr.lifted), lid: rr.lid}
@@ -5646,7 +5749,7 @@ fn cl_conv_e(e, env_vars, top_fns, lid) = match e
     AwaitE(inner)              => let r = cl_conv_e(inner, env_vars, top_fns, lid) in {e: AwaitE(r.e), lifted: r.lifted, lid: r.lid}
     ShardE(vnm, lo, hi, b)     => let rlo = cl_conv_e(lo, env_vars, top_fns, lid) in let rhi = cl_conv_e(hi, env_vars, top_fns, rlo.lid) in let rb = cl_conv_e(b, Cons(vnm, env_vars), top_fns, rhi.lid) in let k = cl_shard_fn(vnm, rb.e, env_vars, rb.lid) in {e: ShardE(vnm, rlo.e, Call("__lume_shard_of", Cons(rhi.e, Cons(k.e, Nil))), rb.e), lifted: app(rlo.lifted, app(rhi.lifted, app(rb.lifted, Cons(k.lifted, Nil)))), lid: rb.lid + 1}
     Var(x)                     => if omem(x, env_vars) == 1 or nf_isctor(x) == 1 then {e: e, lifted: Nil, lid: lid} else cl_fn_value(x, nf_arity_m(x, top_fns.dm), top_fns, e, lid)
-    Call(cnm, args)            => let ra = if cl_by_name(cnm) == 1 then cl_conv_keep_vars(args, env_vars, top_fns, lid) else cl_conv_args(args, env_vars, top_fns, lid) in if cnm == "_call" and len(ra.es) >= 1 then cl_closure_call(ohd_e(ra.es), ptl(ra.es), ra) else if omem(cnm, env_vars) == 1 and nf_rt(cnm) == 0 and nf_special(cnm) == 0 then cl_closure_call(Var(cnm), ra.es, ra) else if cnm == "__lume_p_spawn" then cl_task(cnm, ra.es, cl_task_body(args), ra) else {e: Call(cnm, ra.es), lifted: if cnm == "shard" then Cons(cl_mark(1), ra.lifted) else ra.lifted, lid: ra.lid}
+    Call(cnm, args)            => if cnm == "__lume_cu_push" and cu_lam(args) then cu_conv(args, env_vars, top_fns, lid) else let ra = if cl_by_name(cnm) == 1 then cl_conv_keep_vars(args, env_vars, top_fns, lid) else cl_conv_args(args, env_vars, top_fns, lid) in if cnm == "_call" and len(ra.es) >= 1 then cl_closure_call(ohd_e(ra.es), ptl(ra.es), ra) else if omem(cnm, env_vars) == 1 and nf_rt(cnm) == 0 and nf_special(cnm) == 0 then cl_closure_call(Var(cnm), ra.es, ra) else if cnm == "__lume_p_spawn" then cl_task(cnm, ra.es, cl_task_body(args), ra) else {e: Call(cnm, ra.es), lifted: if cnm == "shard" then Cons(cl_mark(1), ra.lifted) else ra.lifted, lid: ra.lid}
     WithAllocE(a, b)           => let ra = cl_conv_e(a, env_vars, top_fns, lid) in let rb = cl_conv_e(b, env_vars, top_fns, ra.lid) in {e: WithAllocE(ra.e, rb.e), lifted: app(ra.lifted, rb.lifted), lid: rb.lid}
     WithHandlerE(en, hs, b)    => let rh = cl_conv_hops(hs, env_vars, top_fns, lid) in let rb = cl_conv_e(b, env_vars, top_fns, rh.lid) in {e: WithHandlerE(en, rh.hs, rb.e), lifted: app(rh.lifted, rb.lifted), lid: rb.lid}
     Field(o, fld)              => let ro = cl_conv_e(o, env_vars, top_fns, lid) in {e: Field(ro.e, fld), lifted: ro.lifted, lid: ro.lid}

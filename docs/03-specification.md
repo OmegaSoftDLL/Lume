@@ -477,6 +477,17 @@ fn fetch(url: str) -> str ! NetError / {net, async}
 `panic` is for bugs. It unwinds the current **task**, running `defer`s and `Drop`s, and is reported
 to the task's `scope` as a failure. Processes with one task exit non-zero. `@panic(abort)` builds
 abort immediately (kernels).
+- A failure (a `panic`, `ctfail`, a contract that does not hold, a place outside a list, a division by zero, a number out of range) runs
+  every `defer`, `errdefer` and `Drop` of the blocks it leaves, the last one written first, each one once.
+- A failure that a `try` takes: they run before the code after the `try`. Its message is the message of the first failure.
+- A failure nobody takes: the message (and the stack trace) is written first, then they run, and the process ends with
+  status 3. A cleanup that fails does not stop the others, does not run again, and changes neither the message nor the status; one that
+  never ends keeps the process alive, but the message is already out.
+- Not run, because the program cannot go on safely: when a failure nobody takes is out of memory (`LUME_HEAP_CAP` too) or a stack
+  overflow (both status 12), at a fault of the processor (an address that is not there, status 139), and at `os_exit`, which
+  ends the process where it is called. A stack overflow that a `try` takes does run them.
+- A kernel (`@freestanding`) has no unwinding: it stops where it is.
+- What waits costs a few writes in the frame of the function: no memory is allocated and nothing is called.
 
 ---
 
