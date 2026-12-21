@@ -7,11 +7,17 @@
 ## (16 bytes a page: the offset in the store, then the code: 0 a zero page, 4096 * 4 + 1 stored raw, n * 4 + 2 n
 ## compressed bytes, 3 back in place), 24 pages, 32 frozen, 40 secret (never compressed), 48 idle collections,
 ## 56 stored bytes. __rt_az_cold: after this many collections without a touch an arena is frozen (0: never).
+## __rt_az_tag, 32 bytes for each slot: 0 the generation (how many arenas the slot has had, raised by arena_new; a handle is
+## generation * 4 + slot), 8 the epoch (raised by arena_new, arena_reset and arena_destroy: a reference holds epoch * 4 + slot
+## and is dead when the epoch is another), 16 the top of what earlier epochs of this arena used (0 when none did),
+## 24 is 1 when arena_alloc gave an address in this epoch: such memory may hold heap addresses, and a frozen arena is no
+## root of the collector, so only the program freezes it, never the idle count.
 ## A frozen arena's pages are PROT_NONE; the first touch faults and __rt_on_segv (runtime_core) calls __rt_az_in for
 ## that page, so the program never sees the difference.
 
 fn rta_tab(k) = sym_addr(".Lrt_ar_table") + 24 * k
 fn rta_az(k) = sym_addr("__rt_az") + 64 * k
+fn rta_tag(k) = sym_addr("__rt_az_tag") + 32 * k
 ## the counters every collection and allocation keeps: the highest used + arena bytes so far
 fn __rt_peak() =
     let u = load64(sym_addr(".Lrt_heap_used")) + load64(sym_addr(".Lrt_heap_arena_used")) in
@@ -107,7 +113,7 @@ fn rta_tick(k) =
         0
     else
         let z = rta_az(k) in
-        let a = (if load64(rta_tab(k) + 16) != 0 and load64(z + 32) == 0 and load64(z + 40) == 0 then rta_idle(k, z) else 0) in
+        let a = (if load64(rta_tab(k) + 16) != 0 and load64(z + 32) == 0 and load64(z + 40) == 0 and load64(rta_tag(k) + 24) == 0 then rta_idle(k, z) else 0) in
         rta_tick(k + 1)
 fn rta_idle(k, z) =
     let a = store64(z + 48, load64(z + 48) + 1) in
@@ -116,15 +122,19 @@ fn rta_idle(k, z) =
 ## --- the builtins ---------------------------------------------------------------------------------------------------
 ## an arena error: the message on stderr, exit 12 (as an out-of-memory stop)
 fn rta_die(msg) = let w = sys_call(1, 2, msg, strlen(msg), 0, 0) in sys_call(231, 12, 0, 0, 0, 0)
-## the arena index of a handle (1..4), stopping on a bad or dead one
+## the slot (0..3) of a handle, stopping on a number that never was one and on the handle of an arena that is gone, also
+## when another arena has the slot now
 fn rta_k(h) =
-    let k = rt_int(h) - 1 in
-    if k < 0 or k > 3 then
+    let v = rt_int(h) in
+    let k = bit_and(v, 3) in
+    if v < 4 or bit_shr(v, 2) > load64(rta_tag(k)) then
         rta_die("lume: arena error: invalid arena handle\n")
-    else if load64(rta_tab(k) + 16) == 0 then
-        rta_die("lume: arena error: no live arena at this handle (arena_new first)\n")
+    else if load64(rta_tab(k) + 16) == 0 or bit_shr(v, 2) != load64(rta_tag(k)) then
+        rta_die("lume: arena error: no live arena at this handle (it was destroyed)\n")
     else
         k
+## every reference taken from the slot so far is dead from here on
+fn rta_epoch(k) = store64(rta_tag(k) + 8, load64(rta_tag(k) + 8) + 1)
 
 ## --- the table of global values (__lume_global_set / __lume_global_get, the slots of top-level lets) ----------------
 ## __rt_gtab holds __rt_gcap words (a heap cell the collector reaches through .bss); a slot past the end grows it to

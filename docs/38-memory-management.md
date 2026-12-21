@@ -63,11 +63,18 @@ size.
 
 ## Arenas
 
-`arena_new(cap_hint)`, `arena_alloc(arena, n)`, `arena_reset(arena)` and `arena_destroy(arena)` remain: up to
+`arena_new(cap_hint)`, `arena_take(arena, n)`, `arena_reset(arena)` and `arena_destroy(arena)` remain: up to
 4 concurrent regions, O(1) bump allocation, `cap_hint` a hard budget. Each arena is now its own `mmap` region,
 so a live arena no longer limits how far the heap can grow, and `arena_destroy` returns the memory to the OS.
-Arena contents are roots, so a heap object referenced only from an arena stays alive. `arena_alloc` returns a
-raw address that dangles after reset or destroy.
+Arena contents are roots, so a heap object referenced only from an arena stays alive.
+
+`arena_take` gives a reference to `n` zero bytes. `arena_u8` .. `arena_i64`, `arena_put_*`, `arena_put_buf`, `arena_get_buf`,
+`arena_text`, `arena_put_text`, `arena_fill` and `arena_sub` check it at every use, in the runtime routine that also reads or
+writes: the arena is alive, it was not reset since, and the bytes lie inside the reference and inside the used part of
+the arena. Anything else stops with exit 12. A handle holds the generation of its slot, so the handle of a destroyed
+arena never reaches the arena that took the slot. A reference holds the epoch, which `arena_new`, `arena_reset` and
+`arena_destroy` raise. `arena_alloc(arena, n)` answers a raw address, which dangles after a reset or a destroy; it is
+called inside `unsafe` ([E0201]). Test: `tests/runtime/arena_ref_ok.src`.
 
 ## Value words
 
@@ -110,9 +117,10 @@ ordinary allocation.
   `lume: packed data is corrupt`, exit 3. The checksum catches accidents, it is not a signature.
 - `arena_freeze(a)` compresses an arena page by page, returns the memory to the OS and gives back the stored bytes. All-zero
   pages cost nothing. Addresses stay valid: the pages are mapped `PROT_NONE`, and the first touch of one brings that page
-  back through the fault handler. `arena_thaw(a)` brings all of them. `arena_alloc` thaws first, `arena_reset` and
+  back through the fault handler. `arena_thaw(a)` brings all of them. `arena_take` and `arena_alloc` thaw first, `arena_reset` and
   `arena_destroy` drop the data without unpacking it. A frozen arena is not a collector root.
-- `LUME_ARENA_COLD=<n>` freezes an arena after `n` collections without an `arena_alloc`. It is off by default.
+- `LUME_ARENA_COLD=<n>` freezes an arena after `n` collections without a use of the arena through a reference, `arena_take` or `arena_alloc`. It is off by default,
+  and it never touches an arena that gave an address with `arena_alloc`: that memory may hold heap addresses.
 - `.lcaps` and `.lumb` are stored packed when that is smaller and every reader accepts both forms.
   `lume pack <in> -o <out>` and `lume unpack <in> -o <out>` work on any file.
 
