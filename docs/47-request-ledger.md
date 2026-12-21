@@ -584,3 +584,31 @@ No `.src` file in the repository, in an installation, or written by a tool. It i
 3. The bootstrap from the frozen seed and the fixpoint give the same compiler bytes as before, except for the names of files.
 4. `lume fix --extension` renames the files of a project and the paths in its sources and lume.toml.
 5. The tools stop on a `.src` with an error that names that command, and nothing in the repository can add one again (a gate).
+
+## Z. What puts Lume before Rust, Go, C++ and TypeScript (2026-12-21)
+
+Sent through the owner by the developer who starts a program made only of Lume on the Dell G3 (they looked at 36922f4e). Every point of that analysis is
+here; the last column says what exists today, because part of it exists already. Order: after the memory work (Y) and the `.lume` extension (57). None of
+these is started. A comparison with another language is written in a public document only with a measurement beside it.
+
+| N | Priority | Request | What exists, and what is left |
+|---|---|---|---|
+| 396 | 1 | Threads of the operating system inside one process, checked for data races ([E0305], [E0306]), so that work on several processors needs no `os_fork` on Windows | open: a program has one thread; `std/lane` and `std/par` use processes. Design to write first: each thread has its own heap and its own collector, a value is moved or copied from one to another, and only `shared_words`, `shared_box`, `atomic` and buffers with one owner are seen by two. The collector, the arenas, `try`, the coroutines and the Windows layer keep their state in global words today: each one becomes a word of the thread |
+| 397 | 1 | One way to write concurrent work: `scope`, `s.spawn` and `chan` on every processor, with a scheduler that takes work from the busy ones | open: `s.spawn` takes turns on one processor. After 396; the same program must give the same answers with 1 thread and with 16 |
+| 398 | 1 | Short pauses with a large heap: a collector that works in pieces or beside the program, or one heap for each task | open, joined with 88 and 387. The heap of each thread of 396 is the first half: a pause stops one thread only |
+| 399 | 1 | An optimizer that uses what is proven: a check of overflow or of an index that is proven unnecessary is not made | part: a proven `ensures` has no check at run time, and the loops of 168 test an index once for a group. Left: the facts of the prover for each addition, multiplication and index, with the independent kernel checking each one before the check is removed |
+| 400 | 1 | `--profile release` as a real optimizer: registers for the whole function, inlining between modules, loops, vectors made by the compiler | part: 85, 86, 87, 91 to 93, 168, 195, 196 have the pieces and their measurements. Left: one middle form of the program (SSA) on which the passes work |
+| 401 | 1 | The central modules of the library are stable, with a promise of what does not change | part: each command, builtin and module has a label. Named: winsys, httpd, sqlite, persist, pty, audio, keychain, web, confine, embed. A module becomes stable when its tests pass on the systems it is for and its public names are in the list that `lume channel add` compares (122) |
+| 402 | 2 | A public registry of packages, each one verified and signed (Ed25519) | part: `lume pkg` and the signed registry exist. Left: the public service (an address and a machine: the owner decides) and the check that a package is what it proves before it is accepted. With 389 (`unsafe` of a dependency only with permission) |
+| 403 | 1 | Every target complete: Linux and macOS on ARM64 and Windows x64, from one command on any system | part: Windows x64 and macOS on Intel have native toolchains; what `lume targets` says of them must agree. ARM64 has the verified subset only: 51 and 53. Needs a machine or an emulator with ARM64 to test on |
+| 404 | 1 | Records on the stack and lists of one type of number without a box for each element (`[f32]`, `[u8]`) in generic code | part: whole numbers and texts up to 7 bytes have no box, `@soa` and buffers keep plain numbers, small records in loops need no memory (168). Left: lists and records of `f32` / `f64` anywhere |
+| 405 | 2 | Real kernels on the GPU (CUDA, Vulkan) | open: with 53; the generated text has to be run on a card: no result is accepted from the text alone |
+| 406 | 1 | `import c "header.h"` and the C door of the chameleon stable on the three systems | part: both exist, with SHA-256 for the library; the label waits for their tests in the battery of the three systems |
+| 407 | 1 | One kit for windows on Windows, macOS and Linux: sharp text (DirectWrite, CoreText), text that can be edited and selected, input methods and accents, lists and tables of any length, charts, Markdown, layout with flexbox and grid, a canvas, screen readers | open. Today: `winsys` (Windows), `cocoa` (macOS), `gui` and `web` (the browser). The new application on the Dell G3 is the first user: its screens decide the order of the components |
+| 408 | 1 | The same `view(state)` makes the program for the desktop and the page for the browser | open: with 407; the tree and its events are those of `std/web`, and 407 is the second place where it is drawn |
+| 409 | 2 | Editor: completion, contracts on hover, rename, and the screen that changes while the program runs, all stable | part: `lume lsp --stdio` exists (116) and `lume run --watch` starts the program again. Left: the label, and a change of the screen that keeps the state |
+| 410 | 1 | `MANIFEST.sha256` in what is installed | open, a defect: a whole installation has it; the package made by hand for the Dell G3 has not. It goes there with 2026.51.26, and the installer of 394 writes it |
+| 411 | 1 | The chameleon stable: Python, JVM, .NET, Node, C | part: they run (docs/59 has the catalogue); the label waits for the battery of the three systems |
+
+Order proposed: 410 with 2026.51.26; then 401, 406 and 411 (tests and labels); 407 and 408 beside the new application; 396, 397 and 398 as one piece of
+work; 399 and 400; 404; 403; 402, 405 and 409.
