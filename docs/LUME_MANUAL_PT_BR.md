@@ -94,7 +94,8 @@ Em um arquivo `.src`, tudo no nivel de topo deve ser uma das seguintes declaraco
 - `fn f(x: any) -> any = x`    `any` desliga a checagem estatica: qualquer valor serve, o runtime confere o uso.
 - `const NOME: T = expr`       Define uma constante de modulo (disponivel em funcoes e contratos).
 - `law nome(a: int) = expr`    Define uma lei matematica universal provada pelo compilador.
-- `print <expr>`               Ponto de entrada executavel do programa.
+- `print <expr>`               Ponto de entrada executavel do programa. Dentro de uma funcao (e num teste) escreva com
+                               `emit(texto)` (nenhum fim de linha e posto: `emit("em f: {n}\n")`), `flush()` envia o que espera.
 
 ## 2.1.1 Palavras Reservadas e Nomes com Significado Especial
 - Palavras reservadas, a lista completa; nenhuma pode nomear variavel, parametro ou funcao ([P0002]):
@@ -757,7 +758,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                        `fn(x) => ...` capturam variaveis. Lacos: `seq_loop(0, n, acc0, fn(i, acc) => ...)` e o `for i in 0..n`
                        sobre um acumulador, sem montar lista: `fn soma_buf(b) = seq_loop(0, buf_len(b), 0, fn(i, acc) => acc +
                        buf_get(b, i))`; `seq_loop_down(a, b, acc, f)` conta para baixo, `seq_while(s, cond, passo)` repete enquanto cond(s)
-- `use text`           Achar por conteudo, nao por coluna: `str_find(s, sub, desde)` (indice ou -1),
+- `use text` (ou nenhum: um programa que chama uma destas e nao a define recebe o modulo sozinho)
+                       Achar por conteudo, nao por coluna: `str_find(s, sub, desde)` (indice ou -1),
                        `str_find_last`, `str_contains`, `str_after(s, rotulo)`, `str_before`, `str_between`,
                        `str_trim`, `str_lines` / `str_line(s, n)` (so "\n" quebra linha, como sed e awk),
                        `str_line_with`, `str_hex_tokens(s)` (palavras hex, sem 0x, `00 10` / `00:10` unidos),

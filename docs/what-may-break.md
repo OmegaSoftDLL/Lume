@@ -8,6 +8,8 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 Since 2026.51.24.
 
+- The functions of `std/text` (`str_find`, `str_join`, `str_split` ...) need no `use`: a program that calls one and does not define it gets the module by itself (`lume run`, `build`, `check`). A program that defines a function of that name keeps its own. `lumec` alone still asks for the `use`.
+- The collector zeroes every slot it finds dead, and `arena_reset` zeroes a secret arena; `lume audit unsafe` lists more kinds (the chameleon, `cabi_*`, `cmem_*`, `buf_shared`, `load*` / `store*`, `sym_addr`), so a program has more lines in its report than with 2026.51.24.
 - `--profile release` and `ship`: the key of the protection is the standard SHA-256 of the assembly (it was an arithmetic digest that agreed with SHA-256 on printable ASCII, tabs and line ends only, and took 6 minutes for a 90 MB assembly; now seconds). A program whose texts hold other bytes (UTF-8, accents) gets other bytes in its protected binary than with 2026.51.24; it behaves the same. A program of ASCII texts gets the same bytes.
 - The prover proves more: the range of a sized parameter (`x: u8`) and the clauses of a `T ! E` function. A contract that was `runtime_checked` may be `proven` now; one that was proven stays proven.
 

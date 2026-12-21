@@ -96,7 +96,8 @@ In `.src` files compiled by `lumec`, every top-level item must be one of:
 - `fn f(x: any) -> any = x`    `any` opts out of static typing: any value fits, the runtime checks its use.
 - `const NAME: T = expr`       Module-level constant (inlined into functions & contracts).
 - `law name(a: int) = expr`    Universal mathematical law proven across all inputs.
-- `print <expr>`               Top-level program entrypoint expression.
+- `print <expr>`               Top-level program entrypoint expression. Inside a function (and in a test) write with
+                               `emit(text)` (no line end is added: `emit("in f: {n}\n")`), `flush()` sends what is waiting.
 
 ## 2.1.1 Reserved Words and Names With a Special Meaning
 - Reserved words, the complete list; none can name a variable, a parameter or a function ([P0002]):
@@ -787,7 +788,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                        Loops: `seq_loop(0, n, acc0, fn(i, acc) => ...)` is `for i in 0..n` over an accumulator,
                        with no list built: `fn buf_sum(b) = seq_loop(0, buf_len(b), 0, fn(i, acc) => acc + buf_get(b, i))`;
                        `seq_loop_down(a, b, acc, f)` counts down, `seq_while(s, cond, step)` repeats while cond(s)
-- `use text`           Find by content, not by column: `str_find(s, sub, from)` (index or -1), `str_find_last`,
+- `use text` (or none: a program that calls one of these and does not define it gets the module by itself)
+                       Find by content, not by column: `str_find(s, sub, from)` (index or -1), `str_find_last`,
                        `str_contains`, `str_after(s, label)`, `str_before`, `str_between`, `str_trim`,
                        `str_lines` / `str_line(s, n)` (only "\n" breaks a line, as sed and awk count),
                        `str_line_with`, `str_hex_tokens(s)` (hex words, 0x dropped, `00 10` / `00:10` joined),
