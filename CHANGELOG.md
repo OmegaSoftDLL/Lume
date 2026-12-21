@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A use of 1 or 8 bytes through an arena reference is checked in place; a loop over an arena that only computes costs the same as one over a buffer.
+- `lume build --incremental`: two modules with a function of one name no longer make a program that prints nothing; a new tree builds with modules of std. Secret arenas are locked in memory on Windows and macOS too.
+- The collector's decisions are proven and certified (gc_proof.src, 110 obligations) from the same source the runtime is compiled from; LUME_GC_VERIFY checks every collection by a second algorithm; a gate changes the collector in 38 ways and each is refused. Fixed: bytes in use after a collection started by an allocation; mark stack mapped at every collection; repeated reading after a full mark stack; wasm32-web-dom programs refused with [E0201]. The prover and the kernel do induction over constructors with numbers in them and over steps with nested conditions.
 - Arenas: references checked at every use, handles that die with their arena, zeroed bytes after a reset. Fixed: a heap value named only from an unaligned arena block could be freed; the capacity check of `arena_new` overflowed on huge sizes; an arena marked secret while frozen stayed compressed.
 - std/sync: `shared_words` and `shared_box`, memory that processes change together without a data race and that survives a killed holder; `atomic` without a lock, its memory given back; a closed guard refuses use; `with` and `update` give the lock back on an error. observe: a series made by two processes at once is one.
 - `with alloc = arena in body` is real: the body's memory is budgeted, freed and zeroed when it ends; secret arenas use locked chunks on Linux.
