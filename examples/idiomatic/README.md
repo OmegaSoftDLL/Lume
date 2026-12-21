@@ -13,6 +13,7 @@ Larger programs written the way Lume is meant to be written. Each one passes `lu
 | `settings_vault.src` | Settings with types (`std/config`) whose secrets come from a vault (`std/vault`); what is told at the start shows no secret. |
 | `backpressure.src` | A source faster than the work (`std/lane`): wait, or leave out and count; a place that is forgotten does not compile. |
 | `fuzzed_parser.src` | A reader of outside data held by contracts, tests and `lume fuzz`: an answer or the place and the reason, and a writer that is its inverse. |
+| `streaming_chat.src` | A chat in the terminal whose answers are written while they come (`std/evloop`, `std/sse`): the state goes from event to event, a timer shows that it still thinks; a server made by the example answers in the form of the providers. |
 
 Run one: `lume run examples/idiomatic/supervised_workers.src`. Read them with `lume explain <name>` and
 `lume exports <file>` at hand.
