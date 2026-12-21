@@ -493,7 +493,11 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   - `let a = arena_new(65536)`   Create a scoped region arena
   - `mem_pack(s)` / `mem_unpack(b)`   Compress cold data (LZ4 block format, corrupt input stops)
   - `arena_freeze(a)` / `arena_thaw(a)`   Compress an arena; a frozen page returns on first touch
-  - `arena_mark_secret(a)`, `@secret fn`   Secrets never reach the compactor ([C0009])
+  - `arena_mark_secret(a)`, `@secret fn`   Secrets never reach the compactor ([C0009]); a secret arena is zeroed by `arena_reset`
+  - Every slot the collector finds dead is zeroed at that collection (the heap never moves a value; a copy is made only by an
+    operation such as `+`, `slice` or `buf_to_str`), so after the last use of a key and a collection no copy of it stays.
+    `heap_copies(b)` (use std/arena) counts the places of the heap and arenas that hold the bytes of the buffer b besides b:
+    a test asserts it is 0 (tests/runtime/secret_wipe_ok.src). Registers and the stack are not counted.
   - `arena_reset(a)` / `arena_destroy(a)`
   - `heap_stats()`               Query live heap allocations and bytes
   - `lume run --memory <file.src>` Measure peak RSS memory in KB

@@ -469,7 +469,11 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - `let a = arena_new(65536)`   Cria uma arena de 64 KB
 - `mem_pack(s)` / `mem_unpack(b)`   Comprime dados frios (formato de bloco LZ4; dado corrompido para)
 - `arena_freeze(a)` / `arena_thaw(a)`   Comprime uma arena; a pagina volta no primeiro toque
-- `arena_mark_secret(a)`, `@secret fn`   Segredos nunca chegam ao compactador ([C0009])
+- `arena_mark_secret(a)`, `@secret fn`   Segredos nunca chegam ao compactador ([C0009]); uma arena secreta e zerada por `arena_reset`
+- Cada espaco que o coletor acha morto e zerado nessa coleta (o heap nunca move um valor; uma copia so nasce de uma operacao como
+  `+`, `slice` ou `buf_to_str`), entao depois do ultimo uso de uma chave e de uma coleta nao fica copia dela.
+  `heap_copies(b)` (use std/arena) conta os lugares do heap e das arenas com os bytes do buffer b alem do proprio b: um teste
+  afirma que e 0 (tests/runtime/secret_wipe_ok.src). Registradores e a pilha nao sao contados.
 - `arena_reset(a)` / `arena_destroy(a)`
 - `heap_stats()`               Retorna estatisticas do heap em tempo real
 - `gc_collect()` / `gc_count()` Forca uma coleta / conta as coletas
