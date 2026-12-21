@@ -1,0 +1,405 @@
+## uidraw_mac.src -- the windows of std/uidraw on macOS, through AppKit by std/cocoa (the Objective-C runtime of the system, Intel x86-64). The pictures are
+## painted by std/uiraster and given to the layer of the window as a CGImage; the events are taken from the queue of NSApplication, so no class is written.
+##
+## NOT RUN: this module was written from the AppKit and Core Graphics interfaces and the calls std/cocoa makes, and passes `lume check`; it has not run on
+## a Mac yet. What it does not have: dead keys and input methods (the text of a key is what AppKit gives without composition), the close button closes the
+## window before the program is asked ("close" comes after), drag_start, a11y and ime_at answer 0, pictures on the clipboard, and only the first file of a
+## clipboard. Without the dyld form of a program (`--link objc`) open answers 0 and err says what to do.
+use cocoa
+use netctl
+use uiraster
+
+fn um_ev(k, px, py, a, b, mods, t) = {k: k, x: px, y: py, a: a, b: b, mods: mods, t: t}
+## m: numbers: 0 NSApp, 1 the last window number, 2 colour space, 3 the mode of the run loop (an NSString), 4 the pipe to wake: reading end + 1, 5 writing end + 1,
+## 6 the cursor is hidden
+fn um_state() = {c: cell(co_absent("")), m: buf_new(128), er: cell(""), wins: cell([]), out: cell([]), r: ur_state(), imgs: cell([])}
+fn um_g(u, i) = buf_get_u64le(u.m, 8 * i)
+fn um_s(u, i, v) = let z = buf_set_u64le(u.m, 8 * i, v) in v
+fn um_fail(u, why) = let z = u.er.set(why) in 0
+unsafe fn um_msg(u, o, s, xs) = cocoa_msg(u.c.get(), o, s, xs)
+unsafe fn um_cls(u, n, s, xs) = let c = u.c.get() in cocoa_msg(c, cocoa_class(c, n), s, xs)
+fn um_ns(u, s) = cocoa_nsstring(u.c.get(), s)
+## f() inside an NSAutoreleasePool of its own: the strings, dates and events AppKit gives back for a while are let go at the end
+fn um_pool(u, f) = if (u.c.get()).ok != 1 then f() else let p = (unsafe um_cls(u, "NSAutoreleasePool", "new", Nil)) in let r = f() in let d = (unsafe um_msg(u, p, "drain", Nil)) in r
+fn um_cg() = "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+## the application, once: a program with a window of its own in the Dock
+fn um_ready(u) =
+    if um_g(u, 0) != 0 then 1
+    else
+        let c = cocoa_open() in
+        if c.ok != 1 then um_fail(u, c.err)
+        else if cocoa_appkit(c) != 1 then um_fail(u, "AppKit did not load")
+        else
+            let z = u.c.set(c) in
+            um_pool(u, fn() => um_ready2(u))
+fn um_ready2(u) =
+            let app = (unsafe um_cls(u, "NSApplication", "sharedApplication", Nil)) in
+            let p = (unsafe um_msg(u, app, "setActivationPolicy:", [0])) in
+            let f = (unsafe um_msg(u, app, "finishLaunching", Nil)) in
+            let sp = (unsafe cocoa_ccall(cocoa_symbol(um_cg(), "CGColorSpaceCreateDeviceRGB"), Nil, Nil, Nil)) in
+            let mode = (unsafe um_msg(u, um_ns(u, "kCFRunLoopDefaultMode"), "retain", Nil)) in
+            let w = um_wakes(u) in
+            if app == 0 then um_fail(u, "NSApplication did not start") else let a = um_s(u, 2, cocoa_word(sp, 0)) in let b = um_s(u, 3, mode) in um_s(u, 0, app)
+fn um_wakes(u) =
+    if um_g(u, 4) != 0 then 1
+    else let b = buf_new(8) in let ba = buf_addr(b) in let r = (unsafe sys_call(22, ba, 0, 0, 0, 0)) in if r != 0 or buf_len(b) != 8 then 0 else let v = buf_get_u64le(b, 0) in let a = um_s(u, 4, bit_and(v, 4294967295) + 1) in um_s(u, 5, bit_and(bit_shr(v, 32), 4294967295) + 1)
+
+## a window: id, w (NSWindow), v (its content view), cv: the picture, s: numbers: 0 dpi, 1 the next picture has to be whole, 2 shown, 3 quiet, 4 state said,
+## 5 key window, 6 hidden on purpose, 7 closed by the system; t: the timers
+fn um_none() = {id: 0, w: 0, v: 0, cv: cell({b: buf_new(0), w: 0, h: 0}), s: buf_new(64), t: cell([])}
+fn um_of(ws, id) = match ws
+    Nil        => um_none()
+    Cons(h, t) => if h.id == id then h else um_of(t, id)
+fn um_win(u, id) = um_of(u.wins.get(), id)
+fn um_by_ns(ws, w) = match ws
+    Nil        => um_none()
+    Cons(h, t) => if h.w == w and w != 0 then h else um_by_ns(t, w)
+fn um_wg(w, i) = buf_get_u64le(w.s, 8 * i)
+fn um_ws(w, i, v) = let z = buf_set_u64le(w.s, 8 * i, v) in v
+fn um_to(v, dpi) = ur_fdiv(v * dpi + 3072, 6144)
+fn um_from(p, dpi) = p * 6144 / dpi
+fn um_fits(w, h) = w >= 1 and h >= 1 and w <= 16384 and h <= 16384
+## points of the content view and the pixels behind them
+fn um_frame(u, w) = let b = (unsafe cocoa_send_stret(u.c.get(), w.v, "frame", Nil, Nil, Nil, 32)) in cocoa_rect(b)
+fn um_scale(u, w) = let s = (unsafe cocoa_send_f64(u.c.get(), w.w, "backingScaleFactor", Nil, Nil)) in if s < f64(1) then 96 else f64_int(s * f64(96))
+fn um_add(u, nw, v, pw, ph, dpi) =
+    let id = um_s(u, 1, um_g(u, 1) + 1) in
+    let n = {id: id, w: nw, v: v, cv: cell({b: buf_new(4 * pw * ph), w: pw, h: ph}), s: buf_new(64), t: cell([])} in
+    let z = [um_ws(n, 0, dpi), um_ws(n, 1, 1)] in
+    let a = u.wins.set(Cons(n, u.wins.get())) in
+    id
+fn um_open(u, title, w, h) =
+    if um_ready(u) == 0 then 0
+    else
+        let pw0 = um_to(w, 96) in
+        let ph0 = um_to(h, 96) in
+        if not um_fits(pw0, ph0) then um_fail(u, "a window of this size cannot be made")
+        else
+            let c = u.c.get() in
+            let a = (unsafe um_cls(u, "NSWindow", "alloc", Nil)) in
+            ## initWithContentRect:styleMask:backing:defer: titled, closable, can be made small, resizable; buffered; the rectangle goes on the stack
+            let nw = (unsafe cocoa_word(cocoa_fsend(c, a, cocoa_sel(c, "initWithContentRect:styleMask:backing:defer:"), [15, 2, 0], Nil, cocoa_rect_words(200, 200, pw0, ph0)), 0)) in
+            if nw == 0 then um_fail(u, "NSWindow was not made")
+            else
+                let r = (unsafe um_msg(u, nw, "setReleasedWhenClosed:", [0])) in
+                let t = (unsafe um_msg(u, nw, "setTitle:", [um_ns(u, title)])) in
+                let mm = (unsafe um_msg(u, nw, "setAcceptsMouseMovedEvents:", [1])) in
+                let v = (unsafe um_msg(u, nw, "contentView", Nil)) in
+                let l = (unsafe um_msg(u, v, "setWantsLayer:", [1])) in
+                let id = um_add(u, nw, v, pw0, ph0, 96) in
+                let win = um_win(u, id) in
+                let d = um_ws(win, 0, um_scale(u, win)) in
+                let f = um_resized(u, win, 0) in
+                id
+fn um_without(ws, id, acc) = match ws
+    Nil        => ur_rev(acc, Nil)
+    Cons(h, t) => if h.id == id then um_without(t, id, acc) else um_without(t, id, Cons(h, acc))
+fn um_close(u, id) =
+    let w = um_win(u, id) in
+    if w.id == 0 then 0
+    else
+        let z = (if w.w == 0 then 0 else let o = (unsafe um_msg(u, w.w, "orderOut:", [0])) in (unsafe um_msg(u, w.w, "release", Nil))) in
+        let a = u.wins.set(um_without(u.wins.get(), id, Nil)) in
+        let b = u.out.set(um_not(u.out.get(), id, Nil)) in
+        1
+fn um_offscreen(u, w, h, dpi) = let d = (if dpi < 24 or dpi > 960 then 96 else dpi) in let pw = um_to(w, d) in let ph = um_to(h, d) in if um_fits(pw, ph) then um_add(u, 0, 0, pw, ph, d) else um_fail(u, "a window of this size cannot be made")
+fn um_size(u, id) = let w = um_win(u, id) in if w.id == 0 then {w: 0, h: 0, dpi: 0} else let c = w.cv.get() in {w: um_from(c.w, um_wg(w, 0)), h: um_from(c.h, um_wg(w, 0)), dpi: um_wg(w, 0)}
+
+## --- pictures --------------------------------------------------------------------------------------------------------------------------------------------------------------------
+## the picture as a CGImage: a bitmap context of Core Graphics that owns its memory (kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst: B, G, R, x
+## in memory, the bytes of the canvas), the canvas copied into it, an image that is a copy of the context, given to the layer, which keeps it; then the image
+## and the context are let go. Nothing of the program's memory is read after the call
+fn um_cgsym(n) = cocoa_symbol(um_cg(), n)
+fn um_present(u, w) =
+    let c = w.cv.get() in
+    let n = 4 * c.w * c.h in
+    let ctx = (unsafe cocoa_word(cocoa_ccall(um_cgsym("CGBitmapContextCreate"), [0, c.w, c.h, 8, 4 * c.w, um_g(u, 2)], Nil, [8198]), 0)) in
+    if ctx == 0 then um_fail(u, "CGBitmapContextCreate failed")
+    else
+        let dst = (unsafe cocoa_word(cocoa_ccall(um_cgsym("CGBitmapContextGetData"), [ctx], Nil, Nil), 0)) in
+        let rows = (unsafe cocoa_word(cocoa_ccall(um_cgsym("CGBitmapContextGetBytesPerRow"), [ctx], Nil, Nil), 0)) in
+        let cp = (if dst == 0 or rows != 4 * c.w or buf_len(c.b) < n then 0 else let ba = buf_addr(c.b) in let m = (unsafe cocoa_ccall(cocoa_symbol("/usr/lib/libSystem.B.dylib", "memcpy"), [dst, ba, n], Nil, Nil)) in 1) in
+        let im = (if cp == 0 then 0 else (unsafe cocoa_word(cocoa_ccall(um_cgsym("CGBitmapContextCreateImage"), [ctx], Nil, Nil), 0))) in
+        let l = (unsafe um_msg(u, w.v, "layer", Nil)) in
+        let s = (if im == 0 or l == 0 then 0 else let a = (unsafe um_msg(u, l, "setContents:", [im])) in let k = (unsafe cocoa_fsend(u.c.get(), l, cocoa_sel(u.c.get(), "setContentsScale:"), Nil, [f64(um_wg(w, 0)) / f64(96)], Nil)) in 1) in
+        let r1 = (if im == 0 then 0 else (unsafe cocoa_word(cocoa_ccall(um_cgsym("CGImageRelease"), [im], Nil, Nil), 0))) in
+        let r2 = (unsafe cocoa_word(cocoa_ccall(um_cgsym("CGContextRelease"), [ctx], Nil, Nil), 0)) in
+        if s == 1 then 1 else um_fail(u, if cp == 0 then "the bitmap of Core Graphics has another layout" else "the layer did not take the picture")
+fn um_image_of(xs, h) = match xs
+    Nil        => {id: 0, b: buf_new(0), w: 0, h: 0}
+    Cons(i, t) => if i.id == h then i else um_image_of(t, h)
+fn um_draw(u, id, list, dirty) =
+    let w = um_win(u, id) in
+    if w.id == 0 then 0
+    else if dirty.w > 0 and um_wg(w, 1) == 1 then 0 - 1
+    else if um_wg(w, 6) == 1 or um_wg(w, 4) == 1 then 0
+    else
+        let c = w.cv.get() in
+        let d = um_wg(w, 0) in
+        let k = (if dirty.w <= 0 then {l: 0, t: 0, r: c.w, b: c.h} else {l: ur_fdiv(dirty.x * d, 6144), t: ur_fdiv(dirty.y * d, 6144), r: 0 - ur_fdiv(0 - (dirty.x + dirty.w) * d, 6144), b: 0 - ur_fdiv(0 - (dirty.y + dirty.h) * d, 6144)}) in
+        let r = ur_draw(u.r, c, list, d, k, fn(h) => um_image_of(u.imgs.get(), h)) in
+        let f = um_ws(w, 1, 0) in
+        if w.w == 0 then 1
+        else
+            let p = um_present(u, w) in
+            let s = (if um_wg(w, 2) == 1 then 0 else um_show(u, w)) in
+            p
+fn um_show(u, w) =
+    let o = (if um_wg(w, 3) == 1 then (unsafe um_msg(u, w.w, "orderFront:", [0])) else let a = (unsafe um_msg(u, um_g(u, 0), "activateIgnoringOtherApps:", [1])) in (unsafe um_msg(u, w.w, "makeKeyAndOrderFront:", [0]))) in
+    um_ws(w, 2, 1)
+fn um_pixels(u, id) = let w = um_win(u, id) in let c = w.cv.get() in {w: c.w, h: c.h, bgra: um_opaque(buf_copy(buf_new(4 * c.w * c.h), 0, c.b, 0, 4 * c.w * c.h), 3, 4 * c.w * c.h)}
+fn um_opaque(b, i, n) = if i >= n then b else um_opaque(buf_set(b, i, 255), i + 4, n)
+fn um_image(u, b, w, h) = if not um_fits(w, h) or buf_len(b) < 4 * w * h then um_fail(u, "an image needs 4 bytes a pixel and at most 16384 pixels a side") else let id = um_s(u, 1, um_g(u, 1) + 1) in let z = u.imgs.set(Cons({id: id, b: buf_copy(buf_new(4 * w * h), 0, b, 0, 4 * w * h), w: w, h: h}, u.imgs.get())) in id
+fn um_image_set(u, h, b) = let i = um_image_of(u.imgs.get(), h) in if i.id == 0 or buf_len(b) < 4 * i.w * i.h then 0 else let z = buf_copy(i.b, 0, b, 0, 4 * i.w * i.h) in 1
+fn um_image_free(u, h) = let i = um_image_of(u.imgs.get(), h) in if i.id == 0 then 0 else let z = u.imgs.set(um_without(u.imgs.get(), h, Nil)) in 1
+
+## --- events -----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+fn um_tell(u, id, e) = let z = u.out.set(Cons({id: id, e: e}, u.out.get())) in 1
+fn um_not(xs, id, acc) = match xs
+    Nil        => ur_rev(acc, Nil)
+    Cons(h, t) => um_not(t, id, if h.id == id then acc else Cons(h, acc))
+fn um_of_win(xs, id, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => um_of_win(t, id, if h.id == id then Cons(h.e, acc) else acc)
+## NSEventModifierFlags: shift 1 << 17, control 18, option 19, command 20
+fn um_mods(f) = (if bit_and(f, 131072) != 0 then 1 else 0) + (if bit_and(f, 262144) != 0 then 2 else 0) + (if bit_and(f, 524288) != 0 then 4 else 0) + (if bit_and(f, 1048576) != 0 then 8 else 0)
+fn um_keyname(code, s) =
+    if code == 36 or code == 76 then "enter" else if code == 48 then "tab" else if code == 53 then "esc" else if code == 51 then "backspace" else if code == 117 then "delete"
+    else if code == 115 then "home" else if code == 119 then "end" else if code == 116 then "pageup" else if code == 121 then "pagedown" else if code == 123 then "left"
+    else if code == 124 then "right" else if code == 125 then "down" else if code == 126 then "up" else if code == 49 then "space" else if code == 114 then "insert"
+    else if code == 122 then "f1" else if code == 120 then "f2" else if code == 99 then "f3" else if code == 118 then "f4" else if code == 96 then "f5" else if code == 97 then "f6"
+    else if code == 98 then "f7" else if code == 100 then "f8" else if code == 101 then "f9" else if code == 109 then "f10" else if code == 103 then "f11" else if code == 111 then "f12"
+    else if code == 56 or code == 60 then "shift" else if code == 59 or code == 62 then "ctrl" else if code == 58 or code == 61 then "alt" else if code == 55 or code == 54 then "win"
+    else if code == 57 then "capslock"
+    else if count(s) == 0 then "" else let c = ur_cp(s, 0) in if c.n != count(s) or c.cp < 33 or c.cp >= 63232 and c.cp < 63744 then "" else utf8_chr(um_lower(c.cp))
+fn um_lower(c) = if c >= 65 and c <= 90 or c >= 192 and c <= 222 and c != 215 then c + 32 else c
+## a text that a key writes: no control characters, nor the private letters AppKit gives to the arrows and the function keys
+fn um_printable(s, i) = if i >= count(s) then count(s) > 0 else let c = ur_cp(s, i) in if c.cp < 32 or c.cp == 127 or c.cp >= 63232 and c.cp < 63744 then false else um_printable(s, i + c.n)
+fn um_event(u, ev) =
+    let c = u.c.get() in
+    let ty = (unsafe cocoa_msg(c, ev, "type", Nil)) in
+    let w = um_by_ns(u.wins.get(), (unsafe cocoa_msg(c, ev, "window", Nil))) in
+    let m = um_mods((unsafe cocoa_msg(c, ev, "modifierFlags", Nil))) in
+    if w.id == 0 then 0
+    else if ty == 10 or ty == 11 then
+        let code = (unsafe cocoa_msg(c, ev, "keyCode", Nil)) in
+        let plain = (unsafe cocoa_str(c, cocoa_msg(c, ev, "charactersIgnoringModifiers", Nil))) in
+        let text = (unsafe cocoa_str(c, cocoa_msg(c, ev, "characters", Nil))) in
+        let again = (if ty == 10 and (unsafe cocoa_msg(c, ev, "isARepeat", Nil)) != 0 then 1 else 0) in
+        let name = um_keyname(code, plain) in
+        let cp = (if count(name) > 0 and (ur_cp(name, 0)).n == count(name) then (ur_cp(name, 0)).cp else 0) in
+        let k = (if name == "" then 0 else um_tell(u, w.id, um_ev(if ty == 10 then "key" else "keyup", 0, 0, cp, again, m, name))) in
+        if ty == 10 and bit_and(m, 10) == 0 and um_printable(text, 0) then um_tell(u, w.id, um_ev("char", 0, 0, 0, again, m, text)) else 0
+    else if ty == 1 or ty == 2 or ty == 3 or ty == 4 or ty == 25 or ty == 26 or ty == 5 or ty == 6 or ty == 7 or ty == 27 or ty == 22 then
+        let p = (unsafe cocoa_send_pair(c, ev, "locationInWindow", Nil, Nil)) in
+        let f = um_frame(u, w) in
+        let lx = f64_int(p.a * f64(64)) in
+        let ly = f64_int((f.h - p.b) * f64(64)) in
+        if ty == 22 then
+            let precise = (unsafe cocoa_msg(c, ev, "hasPreciseScrollingDeltas", Nil)) != 0 in
+            let dx = (unsafe cocoa_send_f64(c, ev, "scrollingDeltaX", Nil, Nil)) in
+            let dy = (unsafe cocoa_send_f64(c, ev, "scrollingDeltaY", Nil, Nil)) in
+            let k = (if precise then f64(-64) else f64(-3840)) in
+            um_tell(u, w.id, um_ev("wheel", lx, ly, f64_int(dx * k), f64_int(dy * k), m, ""))
+        else if ty == 5 or ty == 6 or ty == 7 or ty == 27 then um_tell(u, w.id, um_ev("move", lx, ly, 0, 0, m, ""))
+        else
+            let b = (if ty == 1 or ty == 2 then 1 else if ty == 3 or ty == 4 then 2 else let n = (unsafe cocoa_msg(c, ev, "buttonNumber", Nil)) in if n == 2 then 3 else if n == 3 then 4 else if n == 4 then 5 else 0) in
+            let clicks = (unsafe cocoa_msg(c, ev, "clickCount", Nil)) in
+            if b == 0 then 0 else um_tell(u, w.id, um_ev(if ty == 1 or ty == 3 or ty == 25 then "down" else "up", lx, ly, b, if clicks < 1 then 1 else if clicks > 3 then 3 else clicks, m, ""))
+    else if ty == 9 then um_tell(u, w.id, um_ev("leave", 0, 0, 0, 0, 0, ""))
+    else 0
+## what changed in a window that AppKit did by itself: its size, its scale, closed, made small or large, the keyboard
+fn um_resized(u, w, tell) =
+    let f = um_frame(u, w) in
+    let d = um_scale(u, w) in
+    let pw = f64_int(f.w * f64(d) / f64(96) + f64("0.5")) in
+    let ph = f64_int(f.h * f64(d) / f64(96) + f64("0.5")) in
+    let c = w.cv.get() in
+    let dd = (if d != um_wg(w, 0) then let a = um_ws(w, 0, d) in (if tell == 1 then um_tell(u, w.id, um_ev("dpi", 0, 0, d, 0, 0, "")) else 0) else 0) in
+    if (pw == c.w and ph == c.h) or not um_fits(pw, ph) then 0
+    else let z = w.cv.set({b: buf_new(4 * pw * ph), w: pw, h: ph}) in let o = um_ws(w, 1, 1) in if tell == 1 then um_tell(u, w.id, um_ev("resize", um_from(pw, d), um_from(ph, d), 0, 0, 0, "")) else 0
+fn um_watch(u, ws) = match ws
+    Nil        => 0
+    Cons(w, t) =>
+        let c = u.c.get() in
+        let z = (if w.w == 0 or um_wg(w, 2) == 0 then 0
+            else
+                let seen = (unsafe cocoa_msg(c, w.w, "isVisible", Nil)) != 0 in
+                let small = (unsafe cocoa_msg(c, w.w, "isMiniaturized", Nil)) != 0 in
+                let big = (unsafe cocoa_msg(c, w.w, "isZoomed", Nil)) != 0 in
+                let key = (unsafe cocoa_msg(c, w.w, "isKeyWindow", Nil)) != 0 in
+                let st = (if small then 1 else if big then 2 else 0) in
+                let a = (if st != um_wg(w, 4) then let s = um_ws(w, 4, st) in um_tell(u, w.id, um_ev("state", 0, 0, st, 0, 0, "")) else 0) in
+                let k = (if (if key then 1 else 0) != um_wg(w, 5) then let s = um_ws(w, 5, if key then 1 else 0) in um_tell(u, w.id, um_ev(if key then "focus" else "blur", 0, 0, 0, 0, 0, "")) else 0) in
+                let r = um_resized(u, w, 1) in
+                ## the close button took it away: it is said once, and shown again with the next picture if the program keeps it
+                if not seen and not small and um_wg(w, 6) == 0 and um_wg(w, 7) == 0 then (let q = um_ws(w, 7, 1) in let s = um_ws(w, 2, 0) in um_tell(u, w.id, um_ev("close", 0, 0, 0, 0, 0, "")))
+                else if seen then um_ws(w, 7, 0) else 0) in
+        um_watch(u, t)
+fn um_pump(u, n) =
+    let c = u.c.get() in
+    let past = (unsafe cocoa_msg(c, cocoa_class(c, "NSDate"), "distantPast", Nil)) in
+    let ev = (unsafe cocoa_msg(c, um_g(u, 0), "nextEventMatchingMask:untilDate:inMode:dequeue:", [0 - 1, past, um_g(u, 3), 1])) in
+    if ev == 0 or n > 4096 then n
+    else let e = um_event(u, ev) in let s = (unsafe cocoa_msg(c, um_g(u, 0), "sendEvent:", [ev])) in um_pump(u, n + 1)
+fn um_events(u, id) =
+    let w = um_win(u, id) in
+    if w.id == 0 then Nil
+    else
+        let d = (if um_g(u, 0) == 0 then 0 else
+            let pool = (unsafe um_cls(u, "NSAutoreleasePool", "new", Nil)) in
+            let n = um_pump(u, 0) in
+            let up = (unsafe um_msg(u, um_g(u, 0), "updateWindows", Nil)) in
+            let a = um_watch(u, u.wins.get()) in
+            (unsafe um_msg(u, pool, "drain", Nil))) in
+        let k = um_woken(u) in
+        let t = um_ticks(u, w) in
+        let r = um_of_win(u.out.get(), id, Nil) in
+        let z = u.out.set(um_not(u.out.get(), id, Nil)) in
+        r
+fn um_wake(u, id) = let w = um_win(u, id) in if w.id == 0 or um_g(u, 5) == 0 then 0 else let b = buf_set_u64le(buf_new(8), 0, id) in let ba = buf_addr(b) in if (unsafe sys_call(1, um_g(u, 5) - 1, ba, 8, 0, 0)) == 8 and buf_len(b) == 8 then 1 else 0
+fn um_woken(u) =
+    if um_g(u, 4) == 0 or um_ready_fd(um_g(u, 4) - 1) == 0 then 0
+    else let b = buf_new(8) in let ba = buf_addr(b) in if (unsafe sys_call(0, um_g(u, 4) - 1, ba, 8, 0, 0)) != 8 then 0 else let z = um_tell(u, buf_get_u64le(b, 0), um_ev("wake", 0, 0, 0, 0, 0, "")) in um_woken(u)
+## poll of one descriptor, without waiting
+fn um_ready_fd(fd) = um_poll([fd], 0)
+fn um_poll(fds, ms) = let n = ur_len(fds, 0) in let b = um_pollset(buf_new(8 * n + 8), fds, 0) in let ba = buf_addr(b) in let r = (unsafe sys_call(7, ba, n, ms, 0, 0)) in if r > 0 and buf_len(b) > 0 then 1 else 0
+fn um_pollset(b, fds, i) = match fds
+    Nil        => b
+    Cons(h, t) => um_pollset(buf_set(buf_set(buf_set_u64le(b, 8 * i, h), 8 * i + 4, 1), 8 * i + 5, 0), t, i + 1)
+fn um_timer(u, id, n, ms) =
+    let w = um_win(u, id) in
+    if w.id == 0 or n <= 0 then 0
+    else let r = um_no_timer(w.t.get(), n, Nil) in let z = w.t.set(if ms <= 0 then r else Cons({n: n, ms: ms, at_: os_monotonic_ns() / 1000000 + ms}, r)) in 1
+fn um_no_timer(xs, n, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => um_no_timer(t, n, if h.n == n then acc else Cons(h, acc))
+fn um_ticks(u, w) = let z = w.t.set(um_ticks_go(u, w, w.t.get(), os_monotonic_ns() / 1000000, Nil)) in 0
+fn um_ticks_go(u, w, xs, now, acc) = match xs
+    Nil        => ur_rev(acc, Nil)
+    Cons(h, t) => if h.at_ > now then um_ticks_go(u, w, t, now, Cons(h, acc)) else let z = um_tell(u, w.id, um_ev("timer", 0, 0, h.n, 0, 0, "")) in um_ticks_go(u, w, t, now, Cons({n: h.n, ms: h.ms, at_: now + h.ms}, acc))
+fn um_soon(ws, now, best) = match ws
+    Nil        => best
+    Cons(w, t) => um_soon(t, now, um_soon_t(w.t.get(), now, best))
+fn um_soon_t(xs, now, best) = match xs
+    Nil        => best
+    Cons(h, t) => let l = ur_max(0, h.at_ - now) in um_soon_t(t, now, if best < 0 or l < best then l else best)
+## an event of AppKit, a handle, the pipe that wakes, a timer, or ms. AppKit is asked in slices of 10 ms when there are handles to look at
+fn um_wait(u, id, handles, ms) =
+    if ur_len(u.out.get(), 0) > 0 then 1
+    else
+        let t = um_soon(u.wins.get(), os_monotonic_ns() / 1000000, 0 - 1) in
+        let m = (if t < 0 then ms else if ms < 0 then t else ur_min(t, ms)) in
+        ## without AppKit (only windows nobody sees): the handles and the timers
+        if um_g(u, 0) == 0 then (if ur_len(handles, 0) == 0 and m < 0 then 0 else if ur_len(handles, 0) == 0 then (let z = os_sleep_ms(m) in if t >= 0 and m == t then 1 else 0) else if um_poll(handles, ur_max(0, m)) == 1 or t >= 0 and m == t then 1 else 0)
+        else
+        let fds = (if um_g(u, 4) == 0 then handles else Cons(um_g(u, 4) - 1, handles)) in
+        um_wait_go(u, fds, if m < 0 then 0 - 1 else os_monotonic_ns() / 1000000 + m, t >= 0 and m == t)
+## AppKit is asked whether an event is there (not taken: events() takes it), waiting at most slice ms
+fn um_peek(u, slice) =
+    let c = u.c.get() in
+    let date = (unsafe cocoa_word(cocoa_fsend(c, cocoa_class(c, "NSDate"), cocoa_sel(c, "dateWithTimeIntervalSinceNow:"), Nil, [f64(slice) / f64(1000)], Nil), 0)) in
+    (unsafe cocoa_msg(c, um_g(u, 0), "nextEventMatchingMask:untilDate:inMode:dequeue:", [0 - 1, date, um_g(u, 3), 0]))
+fn um_wait_go(u, fds, end_, timer) =
+    let now = os_monotonic_ns() / 1000000 in
+    let slice = (if end_ < 0 then 10 else ur_max(0, ur_min(10, end_ - now))) in
+    let ev = um_pool(u, fn() => um_peek(u, slice)) in
+    if ev != 0 then 1
+    else if ur_len(fds, 0) > 0 and um_poll(fds, 0) == 1 then 1
+    else if end_ >= 0 and os_monotonic_ns() / 1000000 >= end_ then (if timer then 1 else 0)
+    else um_wait_go(u, fds, end_, timer)
+
+## --- the rest ------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+fn um_pb(u) = (unsafe um_cls(u, "NSPasteboard", "generalPasteboard", Nil))
+fn um_clip_get(u, ty) = if um_ready(u) == 0 then "" else (unsafe cocoa_str(u.c.get(), um_msg(u, um_pb(u), "stringForType:", [um_ns(u, ty)])))
+fn um_clip_set(u, text, html) =
+    if um_ready(u) == 0 then 0
+    else
+        let pb = um_pb(u) in
+        let c = (unsafe um_msg(u, pb, "clearContents", Nil)) in
+        let a = (unsafe um_msg(u, pb, "setString:forType:", [um_ns(u, text), um_ns(u, "public.utf8-plain-text")])) in
+        let b = (if html == "" then 1 else (unsafe um_msg(u, pb, "setString:forType:", [um_ns(u, html), um_ns(u, "public.html")]))) in
+        if a != 0 and b != 0 then 1 else 0
+fn um_file(s) = if count(s) > 7 and slice(s, 0, 7) == "file://" then um_unquote(s, um_slash(s, 7), Nil) else ""
+fn um_slash(s, i) = if i >= count(s) or ord_at(s, i) == 47 then i else um_slash(s, i + 1)
+fn um_hex(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 65 and c <= 70 then c - 55 else if c >= 97 and c <= 102 then c - 87 else 0 - 1
+fn um_unquote(s, i, acc) =
+    if i >= count(s) then str_join(ur_rev(acc, Nil), "")
+    else if ord_at(s, i) == 37 and i + 2 < count(s) and um_hex(ord_at(s, i + 1)) >= 0 and um_hex(ord_at(s, i + 2)) >= 0 then um_unquote(s, i + 3, Cons(chr(16 * um_hex(ord_at(s, i + 1)) + um_hex(ord_at(s, i + 2))), acc))
+    else um_unquote(s, i + 1, Cons(at(s, i), acc))
+fn um_cursor(u, id, k) =
+    let w = um_win(u, id) in
+    if w.w == 0 then 0
+    else if k == "none" then (if um_g(u, 6) == 1 then 1 else let h = (unsafe um_cls(u, "NSCursor", "hide", Nil)) in um_s(u, 6, 1))
+    else
+        let s = (if um_g(u, 6) == 1 then let h = (unsafe um_cls(u, "NSCursor", "unhide", Nil)) in um_s(u, 6, 0) else 0) in
+        let n = (if k == "text" then "IBeamCursor" else if k == "hand" then "pointingHandCursor" else if k == "cross" then "crosshairCursor" else if k == "ew" then "resizeLeftRightCursor" else if k == "ns" then "resizeUpDownCursor" else if k == "no" then "operationNotAllowedCursor" else if k == "move" then "openHandCursor" else "arrowCursor") in
+        let c = (unsafe um_cls(u, "NSCursor", n, Nil)) in
+        if c == 0 then 0 else let z = (unsafe um_msg(u, c, "set", Nil)) in 1
+fn um_title(u, id, t) = let w = um_win(u, id) in if w.w == 0 then 0 else let z = (unsafe um_msg(u, w.w, "setTitle:", [um_ns(u, t)])) in 1
+fn um_state_set(u, id, what) =
+    let w = um_win(u, id) in
+    if w.w == 0 then 0
+    else if what == "quiet" then um_ws(w, 3, 1)
+    else if what == "dark" or what == "light" then (let a = (unsafe um_cls(u, "NSAppearance", "appearanceNamed:", [um_ns(u, if what == "dark" then "NSAppearanceNameDarkAqua" else "NSAppearanceNameAqua")])) in let s = (unsafe um_msg(u, w.w, "setAppearance:", [a])) in 1)
+    else if what == "min" then (let s = (unsafe um_msg(u, w.w, "miniaturize:", [0])) in 1)
+    else if what == "max" then (if (unsafe um_msg(u, w.w, "isZoomed", Nil)) != 0 then 1 else let s = (unsafe um_msg(u, w.w, "zoom:", [0])) in 1)
+    else if what == "normal" then (let a = (unsafe um_msg(u, w.w, "deminiaturize:", [0])) in let b = (if (unsafe um_msg(u, w.w, "isZoomed", Nil)) != 0 then (unsafe um_msg(u, w.w, "zoom:", [0])) else 0) in 1)
+    else if what == "hide" then (let h = um_ws(w, 6, 1) in let s = (unsafe um_msg(u, w.w, "orderOut:", [0])) in um_ws(w, 2, 0) + 1)
+    else if what == "show" then (let h = um_ws(w, 6, 0) in if um_wg(w, 1) == 1 then 1 else um_show(u, w))
+    else 0
+fn um_least(u, id, w, h) = let v = um_win(u, id) in if v.w == 0 then 0 else let c = u.c.get() in let b = (unsafe cocoa_fsend(c, v.w, cocoa_sel(c, "setContentMinSize:"), Nil, [f64(w) / f64(64), f64(h) / f64(64)], Nil)) in 1
+## the look of the system: AppleInterfaceStyle is "Dark" when the user chose it
+fn um_theme(u) =
+    if um_ready(u) == 0 then {dark: 0, accent: 4278221012}
+    else let d = (unsafe um_cls(u, "NSUserDefaults", "standardUserDefaults", Nil)) in let s = (unsafe cocoa_str(u.c.get(), um_msg(u, d, "stringForKey:", [um_ns(u, "AppleInterfaceStyle")]))) in {dark: if s == "Dark" then 1 else 0, accent: 4278221012}
+fn um_reduced(u) = if um_ready(u) == 0 then 0 else let w = (unsafe um_cls(u, "NSWorkspace", "sharedWorkspace", Nil)) in if (unsafe um_msg(u, w, "accessibilityDisplayShouldReduceMotion", Nil)) != 0 then 1 else 0
+fn um_end(u) = let z = um_close_all(u, u.wins.get()) in let i = u.imgs.set([]) in 1
+fn um_close_all(u, ws) = match ws
+    Nil        => 0
+    Cons(h, t) => let z = um_close(u, h.id) in um_close_all(u, t)
+
+fn uidraw_mac_record(u) =
+    {name: "macos",
+     open: fn(title, w, h) => um_pool(u, fn() => um_open(u, title, w, h)),
+     close: fn(win) => um_pool(u, fn() => um_close(u, win)),
+     size: fn(win) => um_size(u, win),
+     measure: fn(font, text) => ur_measure(u.r, font, text),
+     hit: fn(font, text, px) => ur_hit(u.r, font, text, 0, px, 0),
+     caret: fn(font, text, off) => (ur_caret(u.r, font, text, 0, off)).x,
+     wrap: fn(font, text, w) => ur_wrap(u.r, font, text, w),
+     text_size: fn(font, text, w) => ur_text_size(u.r, font, text, w),
+     hit2: fn(font, text, w, px, py) => ur_hit(u.r, font, text, w, px, py),
+     caret2: fn(font, text, w, off) => ur_caret(u.r, font, text, w, off),
+     draw: fn(win, list, dirty) => um_pool(u, fn() => um_draw(u, win, list, dirty)),
+     wait_handles: fn(win) => Nil,
+     events: fn(win) => um_events(u, win),
+     wait: fn(win, handles, ms) => um_wait(u, win, handles, ms),
+     now: fn() => os_monotonic_ns() / 1000000,
+     reduced: fn() => um_pool(u, fn() => um_reduced(u)),
+     clip_get: fn() => um_pool(u, fn() => um_clip_get(u, "public.utf8-plain-text")),
+     clip_set: fn(text) => um_pool(u, fn() => um_clip_set(u, text, "")),
+     clip_get_html: fn() => um_pool(u, fn() => um_clip_get(u, "public.html")),
+     clip_set_html: fn(html, text) => um_pool(u, fn() => um_clip_set(u, text, html)),
+     clip_get_image: fn() => {w: 0, h: 0, bgra: buf_new(0)},
+     clip_set_image: fn(bgra, w, h) => um_fail(u, "std/uidraw puts no pictures on the clipboard of macOS"),
+     clip_files: fn() => um_pool(u, fn() => let f = um_file(um_clip_get(u, "public.file-url")) in if f == "" then Nil else [f]),
+     cursor: fn(win, kind) => um_pool(u, fn() => um_cursor(u, win, kind)),
+     ime_at: fn(win, px, py, h) => 0,
+     title: fn(win, t) => um_pool(u, fn() => um_title(u, win, t)),
+     state: fn(win, what) => um_pool(u, fn() => um_state_set(u, win, what)),
+     least: fn(win, w, h) => um_pool(u, fn() => um_least(u, win, w, h)),
+     image: fn(bgra, w, h) => um_image(u, bgra, w, h),
+     image_set: fn(h, bgra) => um_image_set(u, h, bgra),
+     image_free: fn(h) => um_image_free(u, h),
+     drag_start: fn(win, data) => um_fail(u, "std/uidraw does not drag out of a window on macOS"),
+     a11y: fn(win, tree) => 0,
+     theme: fn() => um_pool(u, fn() => um_theme(u)),
+     wake: fn(win) => um_wake(u, win),
+     timer: fn(win, id, ms) => um_timer(u, win, id, ms),
+     offscreen: fn(w, h, dpi) => um_offscreen(u, w, h, dpi),
+     pixels: fn(win) => um_pixels(u, win),
+     native: fn(win) => (um_win(u, win)).w,
+     way: fn() => "soft",
+     end: fn() => um_pool(u, fn() => um_end(u)),
+     err: fn() => u.er.get()}
