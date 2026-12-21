@@ -15,7 +15,7 @@
 ##   a 64 KiB chunk header, at the chunk's aligned base:
 ##     +0  element size (small) / total size (large)      +32 class pointer (small)
 ##     +8  slot count (large: 1)                           +40 leaf flag (no pointers inside -> never enqueued)
-##     +16 reciprocal of the element size (small)          +48 live-slot mark count
+##     +16 kind: 0 common, 1 of a secret arena (rt_region)  +48 live-slot mark count
 ##     +24 data offset (first slot; large: 72 to 2056)            +56 next chunk in the class live list / run length (large)
 ##     +64 one mark byte per slot
 ##   a size class, __gc_cls + 48 * k (86 classes):
@@ -107,6 +107,8 @@ fn __gc_push(top, obj) =
         let w = store64(top, obj) in
         top + 8
 
+## a heap of at most 32 chunks in use (2 MiB) is marked with the static stack of 64 KiB: a mapping made and given back for each small
+## collection was most of its time. What does not fit is found again by __gc_again, as after any overflow of the mark stack.
 ## ---- the collection, called from the assembly shim with sp = %rsp after the six callee-saved pushes.
 fn __gc_collect_lume(sp) =
     if __gc_stack_ok(sp) == 0 then
@@ -117,7 +119,7 @@ fn __gc_collect_lume(sp) =
         let um = __gc_unmark() in
         let raw = load64(sym_addr("__gc_nchunks")) * 32768 + 4096 in
         let msz = if raw > 4194304 then 4194304 else raw in
-        let mbase = sys_call(9, 0, msz, 3, 16418, 0 - 1) in
+        let mbase = if load64(sym_addr("__gc_nchunks")) - load64(sym_addr("__gc_nfree")) <= 32 then 0 - 1 else sys_call(9, 0, msz, 3, 16418, 0 - 1) in
         let mapped = if mbase < 0 then 0 else 1 in
         let base = if mapped == 1 then mbase else sym_addr("__gc_ms_fb") in
         let actual = if mapped == 1 then msz else 65536 in
@@ -197,7 +199,7 @@ fn __gc_ms_oom() =
     sys_call(231, 12, 0, 0, 0, 0)
 
 ## ---- unmark: clear every live chunk's mark bytes and mark count, walking each class's live-chunk list.
-fn __gc_unmark() = __gc_unmark_cls(sym_addr("__gc_cls"), 86)
+fn __gc_unmark() = let a = __gc_unmark_cls(sym_addr("__gc_cls"), 86) in __gc_unmark_cls(sym_addr("__gc_cls2"), 86)
 
 fn __gc_unmark_cls(cls, n) =
     if n == 0 then
@@ -229,9 +231,11 @@ fn __gc_unmark_bytes(p, k) =
 fn __gc_sweep() =
     let sm = __gc_shared(sym_addr(".Lrt_shmem"), sym_addr(".Lrt_shmem"), 0) in
     let r = __gc_sweep_reset(sym_addr("__gc_cls"), 86) in
+    let r2 = __gc_sweep_reset(sym_addr("__gc_cls2"), 86) in
     let run = store64(sym_addr("__gc_run"), 0 - 1) in
     let used = __gc_sweep_loop(0, 0) in
     let fl = __gc_flush(load64(sym_addr("__gc_nchunks"))) in
+    let ac = store64(sym_addr("__gc_acc"), load64(sym_addr("__gc_acc")) + load64(sym_addr(".Lrt_heap_used")) - used) in
     let hu = store64(sym_addr(".Lrt_heap_used"), used) in
     let ha = used * 2 in
     let hb = 805306368 + bit_shr(used, 1) in
@@ -287,15 +291,19 @@ fn __gc_sweep_loop(i, used) =
 
 fn __gc_sweep_small(i, base, used) =
     if load64(base + 48) == 0 then
+        let s = (if load64(base + 16) != 0 then __gc_untake(base, 1) else 0) in
         __gc_sweep_dead(i, used)
     else
         let f = __gc_flush(i) in
         let w = if load64(base + 48) < load64(base + 8) then __gc_wipe_dead(base + 64, base + load64(base + 24), base + 64 + load64(base + 8), load64(base)) else 0 in
         let u2 = used + load64(base + 48) * load64(base) in
-        let cls = load64(base + 32) in
+        let cls = __gc_home(load64(base + 32), load64(base + 16)) in
         let nx = store64(base + 56, load64(cls + 40)) in
         let lv = store64(cls + 40, base) in
         __gc_sweep_loop(i + 1, u2)
+
+## the class record a chunk of a kind belongs to: the active kind is in __gc_cls, the other one in __gc_cls2 (rt_region.src)
+fn __gc_home(cls, k) = if k == load64(sym_addr("__gc_kind")) then cls else cls - sym_addr("__gc_cls") + sym_addr("__gc_cls2")
 
 ## every slot of a live chunk that no mark reached is zeroed when the chunk is swept: a dead value (a key, a password, a copy of one
 ## made by a text operation) does not stay in the heap after the collection that found it dead (ledger 352). The free lists of the
@@ -335,6 +343,7 @@ fn __gc_sweep_large(i, base, used) =
 
 fn __gc_sweep_large_dead(i, base, used) =
     let rc = load64(base + 56) in
+    let s = (if load64(base + 16) != 0 then __gc_untake(base, rc) else 0) in
     let nf = store64(sym_addr("__gc_nfree"), load64(sym_addr("__gc_nfree")) + rc) in
     let r = if load64(sym_addr("__gc_run")) < 0 then store64(sym_addr("__gc_run"), i) else 0 in
     let z = __gc_sweep_zero_tab(load64(sym_addr("__gc_tab")), i, rc) in

@@ -1,0 +1,152 @@
+## compiler/stage1/rt/rt_region.src - `with alloc = arena in body`, compiled by `lumec --raw` into rt_lume_os (every hosted program;
+## a kernel has no collector and keeps the older form).
+##
+## The compiler writes (06b_phase3 rgn_):
+##     let d = __lume_rgn_begin(arena) in let r = __rgn_F_N(what the body uses) in let q = __lume_rgn_mark() in let z = __lume_rgn_end(d, r) in r
+## The body is a function of its own, so when it answers its frame is gone: no slot of the caller ever held a value of the body, only r.
+##
+## What a body creates belongs to it until it ends. At the end the collector looks for everything that is still reached, from the stack of
+## the caller (nothing below it), its registers, the static roots and r. What is reached stays where it is, so there is no pointer to correct
+## and none that can dangle: a value of the body that was stored in a cell, a global, a buffer, a closure or a task lives on as any other
+## value. All the rest is freed at once and its bytes are zeroed (__gc_wipe_dead for the slots of a chunk in use, __gc_flush for the chunks
+## that become free). A failure caught by a try outside the body ends the body in the same way (__rt_try_fail calls __gr_unwind).
+##
+## BUDGET: the bytes the body asked for, all together, with what the arena already holds, are at most the capacity of the arena
+## (arena_new); past it the program stops as arena_alloc does. It is looked at each time the allocator needs a new piece of memory (4 KiB of
+## a chunk, a chunk, a large object) and, to the byte, at the end. A body gives its bytes back when it ends; an inner body on another arena
+## counts there and not in the outer one, on the same arena in both.
+##
+## SECRET ARENA (arena_mark_secret): the chunks a body takes are its own kind (__gc_kind 1, noted in the chunk at +16), never shared with
+## values from outside: the class records of the two kinds change places (__gc_cls, __gc_cls2), so the fast path of the allocator is the same.
+## These chunks are locked in memory (mlock) and left out of core dumps (MADV_DONTDUMP) where the system has the calls (Linux); a refusal is
+## not an error. Both are taken back when the chunk becomes free. A body inside a secret one is secret too.
+##
+## A record (heap cell, hung from __gc_rgn): 0 the one before, 8 its number, 16 arena, 24 bytes asked for by the whole program when it
+## began, 32 those of the bodies inside it, 40 bytes the bodies around it asked of the same arena, 48 its own when an inner one began,
+## 56 the open tries, 64 the kind before, 72 the open place of the coroutine it began in.
+
+fn __gr_top() = load64(sym_addr("__gc_rgn"))
+## every byte asked of the heap so far: __gc_acc keeps what a collection takes off the counter
+fn __gr_total() = load64(sym_addr("__gc_acc")) + load64(sym_addr(".Lrt_heap_used"))
+fn __gr_own(r) = __gr_total() - load64(r + 24) - load64(r + 32)
+
+fn __gr_check() = let r = __gr_top() in if r == 0 then 0 else __gr_check2(rta_tab(load64(r + 16)), __gr_own(r) + load64(r + 40))
+fn __gr_check2(e, n) =
+    if load64(e + 16) == 0 then
+        0
+    else if n + load64(e + 8) > load64(e + 16) then
+        rta_die("lume: arena error: arena capacity exceeded (arena_new cap_hint is a hard budget)\n")
+    else
+        0
+
+## the two kinds of chunks: the free list, the carve cursor, its end and the list of swept chunks of each class change places
+fn __gr_kind(k) = if load64(sym_addr("__gc_kind")) == k then 0 else let a = store64(sym_addr("__gc_kind"), k) in __gr_swap(sym_addr("__gc_cls"), sym_addr("__gc_cls2"), 86)
+fn __gr_swap(a, b, n) =
+    if n == 0 then
+        0
+    else
+        let w = __gr_swap1(a, b) in
+        let x = __gr_swap1(a + 8, b + 8) in
+        let y = __gr_swap1(a + 16, b + 16) in
+        let z = __gr_swap1(a + 40, b + 40) in
+        __gr_swap(a + 48, b + 48, n - 1)
+fn __gr_swap1(a, b) = let x = load64(a) in let c = store64(a, load64(b)) in store64(b, x)
+
+## the allocator took n chunks from i on
+fn __gc_took(i, n) =
+    if load64(sym_addr("__gc_kind")) == 0 then
+        0
+    else
+        let p = i * 65536 + load64(sym_addr("__gc_lo")) in
+        let a = sys_call(149, p, n * 65536, 0, 0, 0) in
+        sys_call(28, p, n * 65536, 16, 0, 0)
+## n chunks of the secret kind become free: zeroed, then unlocked (the pages of a locked range cannot be given back) and dumped as any other
+fn __gc_untake(p, n) =
+    let z = __gc_flush_zero(p, n * 8192) in
+    let a = sys_call(150, p, n * 65536, 0, 0, 0) in
+    sys_call(28, p, n * 65536, 17, 0, 0)
+
+fn __lume_rgn_begin(h) = __gr_begin2(rta_k(h), __gr_top())
+fn __gr_begin2(k, p) =
+    let r = alloc(80) in
+    let w = (if p == 0 then 0 else store64(p + 48, __gr_own(p))) in
+    let a = store64(r, p) in
+    let i = store64(sym_addr("__gr_ids"), load64(sym_addr("__gr_ids")) + 1) in
+    let b = store64(r + 8, load64(sym_addr("__gr_ids"))) in
+    let c = store64(r + 16, k) in
+    let d = store64(r + 24, __gr_total()) in
+    let e = store64(r + 32, 0) in
+    let f = store64(r + 40, __gr_prior(p, k)) in
+    let g = store64(r + 48, 0) in
+    let l = store64(r + 56, load64(sym_addr("__rt_try_n"))) in
+    let m = store64(r + 64, load64(sym_addr("__gc_kind"))) in
+    let n = store64(r + 72, load64(sym_addr("__rt_co_base"))) in
+    let o = store64(sym_addr("__gc_rgn"), r) in
+    let s = (if load64(rta_az(k) + 40) != 0 then __gr_kind(1) else 0) in
+    mkint(load64(r + 8))
+## what the bodies around this one asked of arena k: the nearest one that uses it knows
+fn __gr_prior(q, k) = if q == 0 then 0 else if load64(q + 16) == k then load64(q + 48) + load64(q + 40) else __gr_prior(load64(q), k)
+
+## the innermost body is over: its bytes are not the outer one's, the kind of chunks is again what it was
+fn __gr_pop(r) =
+    let p = load64(r) in
+    let a = (if p == 0 then 0 else store64(p + 32, load64(p + 32) + __gr_total() - load64(r + 24))) in
+    let b = store64(sym_addr("__gc_rgn"), p) in
+    __gr_kind(load64(r + 64))
+fn __gr_find(q, id) = if q == 0 then 0 else if load64(q + 8) == id then q else __gr_find(load64(q), id)
+fn __gr_popto(r, t) = let z = __gr_pop(t) in if t == r then 0 else __gr_popto(r, load64(t))
+
+## the registers of the caller, for the collection at the end (a routine with parameters has them no more)
+fn __lume_rgn_mark() = let a = regs_save(sym_addr("__gr_regs")) in 1
+fn __lume_rgn_end(t, v) =
+    let a = store64(sym_addr("__gr_keep"), v) in
+    let b = __gr_end2(rt_int(t), frame_ptr() + 16) in
+    let c = store64(sym_addr("__gr_keep"), 0) in
+    let d = __gc_flush_zero(sym_addr("__gr_regs"), 5) in
+    1
+## a body whose record is not there any more was stopped in the middle by its coroutine and went on: it only ends
+fn __gr_end2(id, sp) =
+    let r = __gr_find(__gr_top(), id) in
+    let c = (if r != 0 and r == __gr_top() then __gr_check() else 0) in
+    let p = (if r == 0 then 0 else __gr_popto(r, __gr_top())) in
+    let m = store64(sym_addr("__rt_try_msg"), 0) in
+    __gr_leave(sp, load64(sym_addr("__rt_try_n")))
+## a library whose host may keep pointers (__gc_off 2) frees nothing, here neither; nor does a stack the collector does not know
+fn __gr_leave(sp, n) =
+    let s = __gr_scrub(n) in
+    if load64(sym_addr("__gc_off")) == 2 or __gc_stack_ok(sp) == 0 then 0 else __gc_collect_lume(sp)
+## the static words the collector reads as roots and nobody will read again: the short texts in passing, the value of the last stop
+## of a coroutine, the registers kept for the tries from number n on, which are closed
+fn __gr_scrub(n) =
+    let a = __gc_flush_zero(sym_addr("__rt_sb0"), 1) in
+    let b = __gc_flush_zero(sym_addr("__rt_sb1"), 1) in
+    let c = __gc_flush_zero(sym_addr("__rt_sb2"), 1) in
+    let d = __gc_flush_zero(sym_addr(".Lrt_pbuf"), 4) in
+    let e = store64(sym_addr("__rt_co_val"), 1) in
+    let f = store64(sym_addr("__rt_co_k"), 1) in
+    if n >= 17 then 0 else __gc_flush_zero(sym_addr("__rt_try_regs") + n * 40, (17 - n) * 5)
+
+## a failure goes to the try of number n, whose frame begins at sp: the bodies begun inside it are over
+fn __gr_unwind(n, sp) =
+    let r = __gr_top() in
+    if r == 0 or load64(r + 56) <= n then
+        0
+    else
+        let z = __gr_unwind2(n) in
+        __gr_leave(sp, n + 1)
+fn __gr_unwind2(n) =
+    let r = __gr_top() in
+    if r == 0 or load64(r + 56) <= n then
+        0
+    else
+        let z = __gr_pop(r) in
+        __gr_unwind2(n)
+## a coroutine stops (or ends) at its open place b: the bodies begun in it do not count what others allocate meanwhile. When it goes on, such
+## a body has no budget any more and takes ordinary chunks; its end still frees and zeroes what is not reached
+fn __gr_coleave(b) =
+    let r = __gr_top() in
+    if r == 0 or load64(r + 72) != b then
+        0
+    else
+        let z = __gr_pop(r) in
+        __gr_coleave(b)

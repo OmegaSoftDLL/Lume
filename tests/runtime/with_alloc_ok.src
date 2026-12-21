@@ -1,0 +1,217 @@
+## tests/runtime/with_alloc_ok.src -- `with alloc = arena in body` (rt_region.src): the memory of the body belongs to the arena. What is
+## returned or stored outside lives on; the rest is freed and zeroed when the body ends, by its value or by an error. The capacity of the
+## arena is the budget of the body. A text the test looks for is always made at run time, letter by letter, so that the program itself
+## does not hold it.
+use std/arena
+use std/process
+use std/winsys
+use std/text
+use std/ownership (cell_new, cell_get, cell_set)
+
+fn wa_buf(k, n) = let b = buf_new(n) in let z = wa_fill(b, k, 0, n) in b
+fn wa_fill(b, k, i, n) = if i >= n then 0 else let z = buf_set(b, i, 65 + (i * 7 + k * 13 + i * i * k) % 26) in wa_fill(b, k, i + 1, n)
+fn wa_text(k) = let b = wa_buf(k, 40) in buf_to_str(b, 0, 40)
+fn wa_list(k, n) = if n <= 0 then Nil else Cons(wa_text(k) + str(n), wa_list(k, n - 1))
+fn wa_sum(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => count(h) + wa_sum(t)
+fn wa_zero(b, i) = if i >= buf_len(b) then 0 else let z = buf_set(b, i, 0) in wa_zero(b, i + 1)
+## how many copies of the text k the memory holds, the buffer that is asked with not counted; it is wiped after it
+fn wa_seen(k) = let b = wa_buf(k, 40) in let n = heap_copies(b) in let z = wa_zero(b, 0) in n
+fn wa_churn(n) = if n <= 0 then 0 else let xs = wa_list(9, 20) in let g = gc_collect() in wa_churn(n - 1)
+fn wa_used() = (heap_stats()).used
+
+fn wa_secret_work(k) =
+    let t = wa_text(k) in
+    let xs = wa_list(k, 50) in
+    let r = {key: t, all: xs, big: wa_buf(k, 200000)} in
+    let f = fn(x) => x + r.key in
+    count(r.key) + wa_sum(r.all) + buf_len(r.big) + count(f("a"))
+fn wa_secret(a, k) = with alloc = a in wa_secret_work(k)
+
+## the search does find a text that is alive, and one a function without an arena left behind
+fn test_the_search_finds() =
+    let t = wa_text(20) in
+    let n = wa_seen(20) in
+    let k = wa_secret_work(21) in
+    n >= 1 and count(t) == 40 and k > 0 and wa_seen(21) >= 1
+
+fn test_secret_leaves_no_copy() =
+    let a = arena_mark_secret(arena_new(8000000)) in
+    let n = wa_secret(a, 1) in
+    let c = wa_seen(1) in
+    let d = arena_destroy(a) in
+    n > 200000 and c == 0
+
+fn test_common_arena_leaves_no_copy_either() =
+    let a = arena_new(8000000) in
+    let n = wa_secret(a, 2) in
+    let c = wa_seen(2) in
+    let d = arena_destroy(a) in
+    n > 200000 and c == 0
+
+## a chunk with a value that lives on is not given back: what else was in it is zeroed there
+fn wa_mixed(a, k) = with alloc = a in
+    let xs = wa_list(k, 30) in
+    let keep = wa_text(3) + "-kept" in
+    if wa_sum(xs) > 0 then keep else ""
+fn test_result_lives_and_its_neighbours_do_not() =
+    let a = arena_mark_secret(arena_new(4000000)) in
+    let r = wa_mixed(a, 4) in
+    let c = wa_seen(4) in
+    let z = wa_churn(5) in
+    let d = arena_destroy(a) in
+    let z2 = wa_churn(5) in
+    r == wa_text(3) + "-kept" and c == 0
+
+fn wa_tree(n) = if n <= 0 then {l: Nil, v: wa_text(5), b: wa_buf(5, 64)} else {l: Cons(wa_tree(n - 1), Nil), v: wa_text(n), b: wa_buf(n, 100)}
+fn wa_tree_same(x, n) = if n <= 0 then x.v == wa_text(5) else match x.l
+    Nil        => false
+    Cons(h, t) => x.v == wa_text(n) and buf_get(x.b, 5) == buf_get(wa_buf(n, 100), 5) and wa_tree_same(h, n - 1)
+fn test_structure_returned_is_whole() =
+    let a = arena_new(4000000) in
+    let t = (with alloc = a in wa_tree(30)) in
+    let z = wa_churn(20) in
+    let d = arena_destroy(a) in
+    wa_tree_same(t, 30)
+
+fn wa_store(c, a) = with alloc = a in let z = cell_set(c, wa_list(6, 40)) in 7
+fn test_value_in_an_outer_cell_lives_on() =
+    let c = cell_new(Nil) in
+    let a = arena_mark_secret(arena_new(4000000)) in
+    let n = wa_store(c, a) in
+    let z = wa_churn(20) in
+    let d = arena_destroy(a) in
+    let z2 = wa_churn(20) in
+    n == 7 and wa_sum(cell_get(c)) == wa_sum(wa_list(6, 40)) and match cell_get(c)
+        Nil        => false
+        Cons(h, t) => h == wa_text(6) + "40"
+
+fn wa_closure(a, k) = with alloc = a in let t = wa_text(k) in fn(x) => x + t
+fn test_closure_keeps_what_it_holds() =
+    let a = arena_new(4000000) in
+    let f = wa_closure(a, 7) in
+    let z = wa_churn(10) in
+    let d = arena_destroy(a) in
+    f("<") == "<" + wa_text(7)
+
+fn wa_inner(a, b, k) = with alloc = a in
+    let x = wa_text(k) in
+    let y = (with alloc = b in let w = wa_list(k + 1, 20) in str(wa_sum(w)) + x) in
+    y + str(count(x))
+fn test_nested() =
+    let a = arena_new(4000000) in
+    let b = arena_mark_secret(arena_new(4000000)) in
+    let r = wa_inner(a, b, 10) in
+    let s = wa_inner(b, a, 10) in
+    let q = wa_inner(a, a, 10) in
+    let c = wa_seen(11) in
+    let d = arena_destroy(a) in
+    let e = arena_destroy(b) in
+    let want = str(wa_sum(wa_list(11, 20))) + wa_text(10) + "40" in
+    r == want and s == want and q == want and c == 0
+
+fn wa_deep(a, n) = if n <= 0 then 0 else with alloc = a in let t = wa_text(n % 20) in count(t) + wa_deep(a, n - 1)
+fn test_recursion() =
+    let a = arena_new(16000000) in
+    let n = wa_deep(a, 300) in
+    let d = arena_destroy(a) in
+    n == 12000
+
+fn wa_fails(a, k) = with alloc = a in
+    let xs = wa_list(k, 30) in
+    if wa_sum(xs) > 0 then ctfail("stopped " + str(wa_sum(xs))) else 0
+fn test_error_ends_the_body() =
+    let a = arena_mark_secret(arena_new(4000000)) in
+    let m = (if __lume_try_begin() == 0 then let z = wa_fails(a, 12) in let y = __lume_try_end() in "no" else __lume_try_msg()) in
+    let c = wa_seen(12) in
+    let r = wa_secret(a, 13) in
+    let c2 = wa_seen(13) in
+    let d = arena_destroy(a) in
+    m == "stopped " + str(wa_sum(wa_list(12, 30))) and c == 0 and r > 200000 and c2 == 0
+## a try inside the body does not end it
+fn wa_catches(a, k) = with alloc = a in
+    let t = wa_text(k) in
+    let m = (if __lume_try_begin() == 0 then let z = ctfail("inner " + t) in let y = __lume_try_end() in "no" else __lume_try_msg()) in
+    count(m) + count(t)
+fn test_try_inside_the_body() =
+    let a = arena_mark_secret(arena_new(4000000)) in
+    let n = wa_catches(a, 14) in
+    let c = wa_seen(14) in
+    let d = arena_destroy(a) in
+    n == 86 and c == 0
+
+fn wa_many(a, n, acc) = if n <= 0 then acc else let k = (with alloc = a in wa_sum(wa_list(n % 50, 5))) in wa_many(a, n - 1, acc + k)
+fn test_ten_thousand_bodies_do_not_grow() =
+    let a = arena_new(100000) in
+    let z = wa_many(a, 100, 0) in
+    let u = wa_used() in
+    let r = os_self_maxrss_kb() in
+    let n = wa_many(a, 10000, 0) in
+    let v = wa_used() in
+    let s = os_self_maxrss_kb() in
+    let d = arena_destroy(a) in
+    n == 10000 * 205 and v - u < 200000 and s - r < 16384
+fn wa_keepers(a, n, acc) = if n <= 0 then acc else wa_keepers(a, n - 1, Cons((with alloc = a in wa_text(n % 50) + str(n)), acc))
+fn wa_kept_ok(xs, n) = match xs
+    Nil        => true
+    Cons(h, t) => h == wa_text(n % 50) + str(n) and wa_kept_ok(t, n + 1)
+## what thousands of bodies return is packed together, not one chunk each
+fn test_results_of_many_bodies() =
+    let a = arena_mark_secret(arena_new(100000)) in
+    let r = os_self_maxrss_kb() in
+    let xs = wa_keepers(a, 3000, Nil) in
+    let s = os_self_maxrss_kb() in
+    let d = arena_destroy(a) in
+    wa_kept_ok(xs, 1) and s - r < 16384
+
+## the budget: a program of its own that goes past it stops with status 12, one just under it does not
+fn wa_child(mode) =
+    let f0 = os_getenv("LUME_TEST_FILTER") in
+    let e0 = os_setenv("LUME_WITH_ALLOC_CHILD", mode) in
+    let e1 = os_setenv("LUME_TEST_FILTER", "test_budget_child") in
+    let r = os_run_capture_limit(os_self_exe(), Nil, 65536, 60000) in
+    let e2 = os_setenv("LUME_WITH_ALLOC_CHILD", "") in
+    let e3 = os_setenv("LUME_TEST_FILTER", f0) in
+    r
+## in the process test_budget starts; in any other one there is nothing to do
+fn test_budget_child() =
+    let mode = os_getenv("LUME_WITH_ALLOC_CHILD") in
+    if mode == "" then
+        true
+    else
+        let a = arena_new(200000) in
+        let n = (if mode == "over" then 300000 else if mode == "small" then 100000 else 10000) in
+        let r = (with alloc = a in wa_ask(n, mode)) in
+        let r2 = (with alloc = a in wa_ask(100000, "")) in
+        let z = emit("child " + str(r) + " " + str(r2) + "\n") in
+        let f = flush() in
+        true
+fn wa_ask(n, mode) = if mode == "many" then wa_sum(wa_list(1, 5000)) else buf_len(buf_new(n))
+fn test_budget() =
+    let o = wa_child("over") in
+    let m = wa_child("many") in
+    let u = wa_child("small") in
+    o.exit_code == 12 and str_contains(o.err, "arena capacity exceeded") == 1 and m.exit_code == 12 and str_contains(m.err, "arena capacity exceeded") == 1 and str_contains(u.out, "child 100000 100000") == 1
+
+fn wa_bools(a, n) = with alloc = a in count(wa_text(n)) == 40
+fn test_a_bool_is_a_bool() =
+    let a = arena_new(100000) in
+    let s = "{wa_bools(a, 3)}" in
+    let d = arena_destroy(a) in
+    s == "true"
+fn wa_par(a: int, x: u8, y: str) -> int = with alloc = a in x + 1 + count(y + wa_text(1))
+fn test_typed_parameters() =
+    let a = arena_new(100000) in
+    let n = wa_par(a, 7, "abc") in
+    let d = arena_destroy(a) in
+    n == 51
+## a generator that stops inside a body: what it holds is whole when it goes on, and nothing is left at the end
+fn wa_items(a, k) -> gen[str] =
+    with alloc = a in let t = wa_text(k) in let u = (yield t + "0") in let v = (yield t + "1") in 0
+fn wa_gsum(a, k) = let xs = [x + "." for x in wa_items(a, k)] in wa_churn(3) + wa_sum(xs)
+fn test_generator_that_stops_inside() =
+    let a = arena_new(4000000) in
+    let n = wa_gsum(a, 15) in
+    let d = arena_destroy(a) in
+    n == 2 * 42
