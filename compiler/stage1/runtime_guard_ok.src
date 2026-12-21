@@ -1,0 +1,107 @@
+## runtime_guard_ok.src -- a routine of the runtime looks at what it is given before it takes it for an address, a size or a cell of a kind (the memory
+## audit, M1, M3, M4, M5, M6, M12): a wrong argument stops the program with a message and the status 3, or is answered with -1, and never reads
+## or writes a place that is not its own. The programs of the audit are here one by one; the ones that end the process run in a child.
+use std/arena
+
+## what `f` stopped with, "" when it came back
+fn rg_msg(f) -> str = if __lume_try_begin() == 0 then (let r = f() in let e = __lume_try_end() in "") else __lume_try_msg()
+## how a process that calls f ends: 3 after an error of the program, 139 after a wrong address, 0 when f came back
+fn rg_end(f) -> int = let p = os_fork() in if p == 0 then (let r = f() in let x = os_exit(0) in 1) else os_waitpid_status(p) / 256
+fn rg_has(s: str, w: str) -> bool = rg_at(s, w, 0)
+fn rg_at(s: str, w: str, i: int) -> bool = if i + count(w) > count(s) then false else if slice(s, i, i + count(w)) == w then true else rg_at(s, w, i + 1)
+fn rg_stops(f, w: str) -> bool = rg_has(rg_msg(f), w)
+## the same without a try: the process itself ends with the status 3 (the runner of the tests says so of each: that line is no failure)
+fn test_the_process_ends() = rg_end(fn() => signal_set(0, 42)) == 3 and rg_end(fn() => weak_downgrade(0)) == 3 and rg_end(fn() => __lume_arr_new(2305843009213693952)) == 3 and rg_end(fn() => unsafe __lume_co_done(0)) == 3 and rg_end(fn() => rg_forged()) == 3
+fn rg_pack(v: any) -> any = unsafe __lume_pack(v)
+fn rg_unpack(b: any) -> any = unsafe __lume_unpack(b)
+fn rg_trip(v: any) -> any = rg_unpack(rg_pack(v))
+fn rg_any(v: any) -> any = v
+
+## --- M3: promise, signal, weak, rc and arc with a value of another kind ----------------------------------------------------------------------------------
+fn rg_others() -> [any] = [0, 1, 0 - 7, 4611686018427387904, "", "abc", "a text of more than seven bytes", true, 'x', f64(3), 1.5, [1, 2], {a: 1}, None, Some(3), buf_new(0), buf_new(64), (fn(q) => q)]
+fn rg_each(l, f) -> bool = match l
+    Cons(h, t) => if f(h) then rg_each(t, f) else false
+    _ => true
+fn test_signal_set_of_no_signal() = rg_stops(fn() => signal_set(0, 42), "only a signal can be given") and rg_each(rg_others(), fn(v) => rg_has(rg_msg(fn() => __lume_signal_set(v, 1)), "only a signal can be given"))
+fn test_promise_resolve_of_no_promise() = rg_stops(fn() => promise_resolve(0, 42), "only a promise can be resolved") and rg_each(rg_others(), fn(v) => rg_has(rg_msg(fn() => __lume_promise_resolve(v, 1)), "only a promise can be resolved"))
+fn test_weak_of_no_counted_value() = rg_stops(fn() => weak_downgrade(0), "a weak reference is made of an rc or an arc") and rg_each(rg_others(), fn(v) => rg_has(rg_msg(fn() => __lume_weak_downgrade(v)), "a weak reference is made of")) and rg_has(rg_msg(fn() => __lume_weak_downgrade(__lume_signal_new(1))), "a weak reference is made of")
+fn rg_same(a: any, b: any) -> bool = str(a) == str(b)
+fn test_the_others_leave_a_plain_value_alone() = rg_each(rg_others(), fn(v) => rg_same(__lume_rc_clone(v), v) and rg_same(__lume_rc_get(v), v) and __lume_rc_drop(v) == 0 and __lume_rc_strong_count(v) == 0 and __lume_signal_version(v) == 0 and __lume_weak_upgrade(v, 77) == 77)
+fn test_signal_and_promise_still_work() = let s = signal(5) in let a = s.set(6) in let b = s.set(7) in let p = __lume_promise_new(1) in let c = __lume_promise_resolve(p, 9) in s.get() == 7 and s.version() == 2 and __lume_rc_get(p) == 9
+
+## --- M12: what an arc counts, and what a weak reference keeps -----------------------------------------------------------------------------------------------
+fn test_counts() = let r = arc(41) in let c = r.clone() in let n = r.strong_count() in let d = c.drop() in n == 2 and d == 1 and r.strong_count() == 1 and r.get() == 41
+fn test_dropped_value_is_refused() = rg_stops(fn() => let r: any = __lume_arc_new(1) in let d = __lume_rc_drop(r) in __lume_rc_get(r), "[O0001]") and rg_stops(fn() => let r: any = __lume_rc_new(1) in let d = __lume_rc_drop(r) in __lume_rc_drop(r), "[O0001]") and rg_stops(fn() => let r: any = __lume_arc_new(1) in let d = __lume_rc_drop(r) in __lume_rc_clone(r), "[O0001]") and rg_stops(fn() => let r: any = __lume_rc_new(1) in let d = __lume_rc_drop(r) in __lume_weak_downgrade(r), "[O0001]")
+fn test_no_owner_comes_back() = let r: any = __lume_arc_new(1) in let w = __lume_weak_downgrade(r) in let d = __lume_rc_drop(r) in let m = rg_msg(fn() => __lume_rc_clone(r)) in rg_has(m, "[O0001]") and __lume_rc_strong_count(r) == 0 and __lume_weak_upgrade(w, 0 - 1) == 0 - 1
+fn rg_big(n: int, arc_it: bool) -> any = let b = buf_new(n) in let r: any = (if arc_it then __lume_arc_new(b) else __lume_rc_new(b)) in let w = __lume_weak_downgrade(r) in let d = __lume_rc_drop(r) in w
+fn rg_kept(arc_it: bool) -> int = let u0 = gc_collect() in let w = rg_big(16777216, arc_it) in let u1 = gc_collect() in let u2 = gc_collect() in if __lume_weak_upgrade(w, 0) == 0 then u2 - u0 else 0 - 1
+fn test_weak_keeps_nothing() = let a = rg_kept(false) in let b = rg_kept(true) in a >= 0 - 65536 and a < 1048576 and b >= 0 - 65536 and b < 1048576
+fn test_weak_drop() = let r: any = __lume_rc_new(3) in let w = __lume_weak_downgrade(r) in let a = __lume_weak_upgrade(w, 0) in let d = __lume_rc_drop(w) in a == 3 and d == 0 and __lume_weak_upgrade(w, 8) == 8 and __lume_rc_get(r) == 3
+
+## --- M4: the size of an array --------------------------------------------------------------------------------------------------------------------------------
+fn rg_arrnew(n: any) -> str = rg_msg(fn() => __lume_arr_new(n))
+fn test_array_size() = rg_stops(fn() => __lume_arr_new(2305843009213693952), "an array needs a size") and rg_has(rg_arrnew(0 - 1), "an array needs a size") and rg_has(rg_arrnew(9223372036854775807), "an array needs a size") and rg_has(rg_arrnew(0 - 9223372036854775807 - 1), "an array needs a size") and rg_has(rg_arrnew(1152921504606846976), "an array needs a size")
+fn test_array_places() = let v = __lume_arr_new(3) in let a = __lume_arr_set(v, 0, 5) in rg_msg(fn() => __lume_arr_set(v, 3, 1)) != "" and rg_msg(fn() => __lume_arr_set(v, 0 - 1, 1)) != "" and rg_msg(fn() => __lume_arr_set(v, 4611686018427387904, 1)) != "" and rg_msg(fn() => __lume_arr_set(0, 0, 1)) != "" and v[0] == 5
+
+## --- M5: a stride whose product comes back small --------------------------------------------------------------------------------------------------------------
+fn rg_strides() -> [int] = [614891469123651721, 2305843009213693952, 4611686018427387904, 9223372036854775807, 6148914691236517205, 1229782938247303442, 0 - 1, 0 - 4611686018427387904, 1099511627777]
+fn rg_m1(r: any) -> bool = r == 0 - 1
+fn test_sad_strides() = let a = buf_new(1024) in rg_each(rg_strides(), fn(s) => rg_m1(buf_sad16x16(a, 0, s, a, 0, 16)) and rg_m1(buf_sad16x16(a, 0, 16, a, 0, s)) and rg_m1(buf_sad8x8(a, 0, s, a, 0, 16)) and rg_m1(buf_sad4x4(a, 0, s, a, 0, 16)) and rg_m1(buf_satd16x16(a, 0, 16, a, 0, s)) and rg_m1(buf_satd4x4(a, 0, s, a, 0, 16)) and rg_m1(buf_sad4x4(a, s, 4, a, 0, 4)))
+fn test_colour_strides() = let a = buf_new(4096) in let d = buf_new(4096) in rg_each(rg_strides(), fn(s) => rg_m1(buf_bgra_to_i420(a, 16, 16, s, d)) and rg_m1(buf_i420_to_bgra(a, 16, 16, d, s)) and rg_m1(buf_bgra_to_i420_rows(a, 16, 16, s, d, 0, 16)))
+fn test_h264_strides() = let a = buf_new(4096) in let d = buf_new(4096) in let c = buf_new(4096) in rg_each(rg_strides(), fn(s) => rg_m1(buf_h264_sub4x4(a, 0, s, a, 0, d)) and rg_m1(buf_h264_intra4x4(a, 0, s, 2, 0, d)) and rg_m1(buf_h264_intra16x16(a, 0, s, 2, 0, d)) and rg_m1(buf_h264_add4x4(a, 0, 10, d, 0, s)) and rg_m1(buf_h264_fdct4x4(a, s, d, 0)) and rg_m1(buf_h264_dbk5(a, s, 16777216 + 1 + (16777216 + 16) * 33554432, 16, 0)) and rg_m1(buf_h264_mb_p(a, 0, s, a, d, c)) and rg_m1(buf_h264_mb_i16(a, 0, s, d, 0, c)) and rg_m1(buf_h264_mb_i4(a, 0, s, d, 0, c)) and rg_m1(buf_h264_mb_pc(a, 0, s, a, d, c)) and rg_m1(buf_h264_me16(a, 0, s, a, c)))
+## the buffer that says where the levels go is not the one they are written to
+fn test_h264_own_block() = let b = buf_new(4096) in let s = buf_new(256) in rg_m1(buf_h264_cavlc_luma_read(s, b, b, 0)) and rg_m1(buf_h264_cavlc_chroma_read(s, b, b, 0)) and rg_m1(buf_h264_add_luma(s, b, b, 0, 16)) and rg_m1(buf_h264_rec_i4(s, b, b, 0, 16)) and rg_m1(buf_h264_add_chroma(s, b, b, b, 0, 16)) and rg_m1(buf_h264_deblock_mb(b, b, b, b))
+
+## --- M6: a computation that nobody opened ---------------------------------------------------------------------------------------------------------------------
+fn test_computation_words() = rg_stops(fn() => unsafe __lume_co_done(0), "no computation is open") and unsafe __lume_co_suspend() == 0 and rg_each(rg_others(), fn(v) => rg_has(rg_msg(fn() => unsafe __lume_co_back(v, 1)), "no computation is open"))
+fn test_computation_state() = let a = __lume_co_val() in let b = __lume_co_k() in let c = __lume_co_st() in count("{a} {b} {c}") > 0
+fn rg_gen(n: int) -> gen[int] =
+    for i in 0..n
+        yield i * i
+fn test_generators_still_work() = rg_sum(rg_gen(5), 0) == 30
+fn rg_sum(g, acc: int) -> int =
+    var s = acc
+    for x in g
+        s = s + x
+    s
+
+## --- a try whose function came back ---------------------------------------------------------------------------------------------------------------------------
+fn rg_left_open(k: int) -> any = let a = __lume_try_begin() in let b = [k, k + 1, k + 2] in if a == 0 then b else [0 - 1]
+fn rg_after(k: int) -> int = let l = rg_left_open(k) in let d = rg_deep(40, k) in let z = signal_set(0, d) in count(l)
+fn rg_deep(n: int, k: int) -> int = if n == 0 then k else 1 + rg_deep(n - 1, k)
+fn test_a_try_left_open() = rg_end(fn() => rg_after(3)) == 3 and rg_has(rg_msg(fn() => rg_after(3)), "only a signal can be given")
+fn rg_nest(n: int) -> str = if n == 0 then rg_msg(fn() => signal_set(0, 1)) else (let m = rg_msg(fn() => ctfail("level")) in if m != "level" then "wrong" else rg_nest(n - 1))
+fn test_try_still_works() = rg_has(rg_nest(30), "only a signal can be given")
+
+## --- M1: a value as bytes ----------------------------------------------------------------------------------------------------------------------------------------
+type rg_tree = enum RgLeaf | RgNode(int, rg_tree, rg_tree)
+fn rg_eq(v: any) -> bool = let w = rg_trip(v) in __lume_cmp(v, w) == 0 and str(v) == str(w) and __lume_kind(v) == __lume_kind(w)
+fn test_pack_numbers() = rg_eq(0) and rg_eq(0 - 1) and rg_eq(4611686018427387903) and rg_eq(4611686018427387904) and rg_eq(0 - 9223372036854775807 - 1) and rg_eq(f64(3)) and rg_eq(f64_sqrt(f64(2))) and rg_eq(1.25) and rg_eq(0 - 0.001)
+fn rg_u64(x: u64) -> any = x
+fn rg_i128(x: i128) -> any = x
+fn test_pack_wide_numbers() = rg_eq(rg_u64(18446744073709551615)) and rg_eq(rg_i128(0 - 170141183460469231731687303715884105727)) and rg_eq([rg_u64(9223372036854775808), rg_i128(18446744073709551616)])
+fn test_pack_texts() = rg_eq("") and rg_eq("abcdefg") and rg_eq("abcdefgh") and rg_eq("a text of more than seven bytes, with an accent: \xc3\xa9")
+fn test_pack_truth_and_characters() = let l = rg_trip([true, false, 'x', 'é']) in __lume_isbool(rg_any(l[0])) == 1 and str(l) == str([true, false, 'x', 'é']) and __lume_ischar(rg_any(l[2])) == 1 and (if rg_any(l[1]) then false else true)
+fn test_pack_data() = rg_eq(Nil) and rg_eq([1, 2, 3]) and rg_eq({name: "a", n: [1, 2], deep: {x: 1.5}}) and rg_eq(Some([None, Some(4)])) and rg_eq(RgNode(1, RgLeaf, RgNode(2, RgLeaf, RgLeaf))) and rg_eq({"k": 1, "z": [2]}) and rg_eq([[1], [], ["x"]])
+fn rg_long(n: int, acc) = if n == 0 then acc else rg_long(n - 1, Cons(n, acc))
+fn test_pack_a_long_list() = let l = rg_long(200000, Nil) in let w = rg_trip(l) in count(w) == 200000 and str(l) == str(w)
+fn test_pack_a_buffer_and_what_is_shared() = let b = buf_from_str("0123456789") in let r = rg_trip([b, b, buf_new(0)]) in let s = buf_set(r[0], 0, 65) in buf_to_str(r[1], 0, 10) == "A123456789" and buf_get(b, 0) == 48 and buf_len(r[2]) == 0
+fn test_pack_a_value_in_itself() = let c = __lume_cell_new(0) in let a = __lume_cell_set(c, [c, 5]) in let d = rg_trip(c) in let l = __lume_cell_get(d) in let e = __lume_cell_set(rg_any(l[0]), 77) in __lume_cell_get(d) == 77
+fn test_pack_shared_memory() = let s = unsafe buf_shared(32) in let r = rg_trip([s, 1]) in let a = buf_set(r[0], 3, 9) in buf_get(s, 3) == 9
+fn test_pack_from_a_child() = let s = unsafe buf_shared(4096) in let p = os_fork() in if p == 0 then (let b = rg_pack([s, {a: true, b: "from the child, a long text"}, 7]) in let n = buf_set_u64le(s, 0, buf_len(b)) in let c = buf_copy(s, 8, b, 0, buf_len(b)) in os_exit(0)) else (let st = os_waitpid_status(p) in let r = rg_unpack(buf_slice(s, 8, buf_get_u64le(s, 0))) in st == 0 and str(r[1]) == str({a: true, b: "from the child, a long text"}) and rg_any(r[2]) == 7)
+fn test_pack_refuses_what_belongs_to_one_process() = rg_msg(fn() => rg_pack(__lume_rc_new(1))) != "" and rg_msg(fn() => rg_pack([1, __lume_arc_new(1)])) != "" and rg_msg(fn() => rg_pack(__lume_signal_new(1))) != "" and rg_msg(fn() => rg_pack({w: __lume_weak_downgrade(__lume_rc_new(1))})) != ""
+
+## the program of the audit: a buffer made of an address
+fn rg_forged() -> int = let f = buf_new(16) in let a = buf_set_u64le(f, 0, 1048576 * 256 + 15) in let p = buf_new(8) in let b = buf_set_u64le(p, 0, buf_addr(f)) in buf_len(rg_unpack(p))
+fn test_unpack_of_an_address() = rg_stops(fn() => rg_forged(), "not a value that another process") and rg_each(rg_others(), fn(v) => rg_msg(fn() => rg_unpack(v)) != "")
+## every word of a good message replaced with one that is not: it is a value that can be read from end to end, or a message
+fn rg_words() -> [int] = [0, 1, 2, 4, 5, 8, 12, 15, 256, 4611686018427387904, 9223372036854775807, 0 - 8, 0 - 1, 1099511627776, 268435471, 2065, 6161, 1026, 514, 292, 12884901892, 1125899906842588]
+## (a message may say that a value contains itself, so the reading stops at a depth)
+fn rg_say(b: any) -> int = rg_walk(rg_unpack(b), 7)
+fn rg_walk(v: any, d: int) -> int = if d == 0 then 0 else let k = __lume_kind(v) in if k == 2 or k == 3 then rg_parts(v, 0, __lume_part(v, 0 - 1), d) else if __lume_isbuf(v) == 1 then (if buf_len(v) > 0 then buf_get(v, buf_len(v) - 1) else 0) else count(str(v))
+fn rg_parts(v: any, i: int, n: int, d: int) -> int = if i >= n then count(__lume_partname(v, 0)) else rg_walk(__lume_part(v, i), d - 1) + rg_parts(v, i + 1, n, d)
+fn rg_hurt(p: any, i: int, w: int) -> bool = let c = buf_slice(p, 0, buf_len(p)) in let s = buf_set_u64le(c, i * 8, w) in let m = rg_msg(fn() => rg_say(c)) in m == "" or rg_has(m, "not a value that another process")
+fn rg_hurts(p: any, i: int) -> bool = if i * 8 >= buf_len(p) then true else if rg_each(rg_words(), fn(w) => rg_hurt(p, i, w)) and rg_hurt(p, i, buf_addr(p)) and rg_hurt(p, i, bit_xor(buf_get_u64le(p, i * 8), 256)) and rg_hurt(p, i, bit_xor(buf_get_u64le(p, i * 8), 8)) and rg_hurt(p, i, bit_xor(buf_get_u64le(p, i * 8), 768)) then rg_hurts(p, i + 1) else false
+fn test_unpack_of_damaged_bytes() = rg_hurts(rg_pack([Some("a long text, more than seven"), {a: 1, b: f64(2), c: rg_u64(18446744073709551615)}, buf_new(20), true, 'x', 9223372036854775807, unsafe buf_shared(16)]), 0)
+fn rg_short(p: any, n: int) -> bool = if n < 0 then true else if rg_has(rg_msg(fn() => rg_unpack(buf_slice(p, 0, n))), "not a value that another process") then rg_short(p, n - 1) else false
+fn test_unpack_of_a_part() = let p = rg_pack([1, "a long text, more than seven", {a: 2}]) in rg_short(p, buf_len(p) - 1)
