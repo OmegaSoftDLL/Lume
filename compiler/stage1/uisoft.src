@@ -1,0 +1,430 @@
+## uisoft.src -- a back end of `std/uikit` without a window (`use std/uisoft`): the display list is drawn by Lume into a buffer of BGRA pixels, with letters of a
+## small bitmap font. It is what the tests of a screen run on, on any system, and it shows a screen where there is none (a picture in a report, a server).
+##
+##   ui_soft(w, h)                 the back end of a surface of w x h logical pixels: the record of functions the kit asks for (docs of std/uikit)
+##   ui_soft_dpi(be, dpi)          96 is 100 %: the picture has dpi / 96 pixels for each logical one
+##   ui_soft_send(be, event)       an event that events(win) will answer; ui_ev(kind) makes one, with everything else 0
+##   ui_soft_clock(be, ms)         what now() answers from here on (0 until then)
+##   ui_soft_pixels(be)            {bgra, w, h}: the picture; ui_soft_pixel(be, x, y) one of its pixels as 0xAARRGGBB
+##   ui_soft_bmp(be, path)         writes it as a .bmp; 1, or 0
+##   ui_soft_clip(be), ui_soft_set_clip(be, s), ui_soft_title(be), ui_soft_cursor(be), ui_soft_a11y(be), ui_soft_ime(be), ui_soft_dirty(be): the last each was told
+use std/uibase
+
+fn ui_ev(k: str) -> any = {k: k, x: 0, y: 0, a: 0, b: 0, mods: 0, t: ""}
+
+## --- the letters: 5 columns of 7 bits for each of the characters 32 to 126 --------------------------------------------------------
+fn us_font() -> str = "00000000000000005f00000007000700147f147f14242a7f2a12231308646236495522500005030000001c2241000041221c0014083e081408083e080800503000000808080808006060000020100804023e5149453e00427f400042615149462141454b311814127f1027454545393c4a49493001710905033649494936064949291e00363600000056360000081422410014141414140041221408020151090632497941" + "3e7e1111117e7f494949363e414141227f4141221c7f494949417f090909013e4149497a7f0808087f00417f41002040413f017f081422417f404040407f020c027f7f0408107f3e4141413e7f090909063e4151215e7f09192946464949493101017f01013f4040403f1f2040201f3f4038403f63140814630708700807615149454300007f4141" + "020408102041417f000004020102044040404040000102040020545454787f484444383844444420384444487f3854545418087e09010208145454543c7f0804047800447d40002040443d007f1028440000417f40007c041804787c0804047838444444387c14141408081414187c7c080404084854545420043f4440203c4040207c1c2040201c3c4030403c44281028440c5050503c4464544c44" + "0008364100000077000000413608000201020402"
+fn us_hexv(c: int) -> int = if c >= 97 then c - 87 else c - 48
+fn us_col(g: int, k: int) -> int = let f = us_font() in let i = (g * 5 + k) * 2 in us_hexv(ord_at(f, i)) * 16 + us_hexv(ord_at(f, i + 1))
+## accents of Latin letters as the letter and what is over it: {g, m}, m 0 none, 1 grave, 2 acute, 3 circumflex, 4 tilde, 5 diaeresis, 6 cedilla
+fn us_base(c: int) -> any
+    let t = "AAAAAA?CEEEEIIIIDNOOOOOx?UUUUY??aaaaaa?ceeeeiiii?nooooo??uuuuy?y"
+    let m = "1234506123512350041234500123520001234506123512350041234500123525"
+    if c < 192 or c > 255
+        return {g: 0 - 1, m: 0}
+    let g = ord_at(t, c - 192)
+    {g: if g == 63 then 0 - 1 else g - 32, m: ord_at(m, c - 192) - 48}
+
+## --- how wide a text is: 6/10 of the size for a column ------------------------------------------------------------------------------
+fn us_adv(f: any) -> int = f.size * 6 / 10
+fn us_asc(f: any) -> int = f.size
+fn us_desc(f: any) -> int = f.size * 3 / 10
+fn us_ascii(s: str, i: int, n: int) -> bool = i >= n or ord_at(s, i) < 128 and us_ascii(s, i + 1, n)
+fn us_gcells(s: str, i: int) -> int = let c = ui_cells((utf8_next(s, i)).cp) in if c == 0 then (if ord_at(s, i) < 32 then 0 else 1) else c
+fn us_cols(s: str, i: int, n: int, k: int) -> int = if i >= n then k else us_cols(s, ui_gnext(s, i), n, k + us_gcells(s, i))
+fn us_width(f: any, s: str) -> int = let n = count(s) in us_adv(f) * (if us_ascii(s, 0, n) then n else us_cols(s, 0, n, 0))
+fn us_measure(f: any, s: str) -> any = {w: us_width(f, s), asc: us_asc(f), desc: us_desc(f)}
+fn us_hit(f: any, s: str, x: int) -> int = us_hitgo(s, 0, count(s), us_adv(f), x, 0)
+fn us_hitgo(s: str, i: int, n: int, adv: int, x: int, at0: int) -> int
+    if i >= n
+        return n
+    let w = us_gcells(s, i) * adv
+    if x < at0 + w / 2 then i else us_hitgo(s, ui_gnext(s, i), n, adv, x, at0 + w)
+fn us_caret(f: any, s: str, off: int) -> int = us_width(f, slice(s, 0, off))
+## places where a new line begins: after "\n", else after the last blank that fits, else in the word
+fn us_wrap(f: any, s: str, w: int) -> any = us_wrapgo(s, 0, count(s), {adv: us_adv(f), w: w}, 0, 0, 0 - 1, Nil)
+fn us_wrapgo(s: str, i: int, n: int, m: any, start: int, x: int, brk: int, acc: any) -> any
+    if i >= n
+        return ub_rev(acc, Nil)
+    let c = ord_at(s, i)
+    let e = ui_gnext(s, i)
+    if c == 10 or c == 13 and e == i + 2
+        return us_wrapgo(s, e, n, m, e, 0, 0 - 1, Cons(e, acc))
+    let g = us_gcells(s, i) * m.adv
+    if c == 32
+        return us_wrapgo(s, e, n, m, start, x + g, e, acc)
+    if x + g > m.w and i > start
+        let b = if brk > start then brk else i
+        return us_wrapgo(s, b, n, m, b, 0, 0 - 1, Cons(b, acc))
+    us_wrapgo(s, e, n, m, start, x + g, if c == 45 then e else brk, acc)
+
+## --- pixels. g = {b: the buffer, w, h, sc: dpi, cl: the clip now, tx, ty, ts: the transform now} ---------------------------------------
+fn us_isqrt(n: int) -> int = if n <= 0 then 0 else us_newton(n, us_guess(n, 1))
+fn us_guess(n: int, g: int) -> int = if g * g >= n then g else us_guess(n, g * 2)
+fn us_newton(n: int, x: int) -> int = let y = (x + n / x) / 2 in if y >= x then x else us_newton(n, y)
+fn us_blend(b: any, o: int, c: int, cov: int) -> int
+    let a = ui_ca(c) * cov / 256
+    if a <= 0
+        return 0
+    if a >= 255
+        let z0 = buf_set(b, o, ui_cb(c))
+        let z1 = buf_set(b, o + 1, ui_cg(c))
+        let z2 = buf_set(b, o + 2, ui_cr(c))
+        let z3 = buf_set(b, o + 3, 255)
+        return 1
+    let y0 = buf_set(b, o, (buf_get(b, o) * (255 - a) + ui_cb(c) * a + 127) / 255)
+    let y1 = buf_set(b, o + 1, (buf_get(b, o + 1) * (255 - a) + ui_cg(c) * a + 127) / 255)
+    let y2 = buf_set(b, o + 2, (buf_get(b, o + 2) * (255 - a) + ui_cr(c) * a + 127) / 255)
+    let y3 = buf_set(b, o + 3, a + buf_get(b, o + 3) * (255 - a) / 255)
+    1
+## how much of the pixel p, 0 to 64, is inside a..b
+fn us_in1(p: int, a: int, b: int) -> int = let l = (if a > p * 64 then a else p * 64) in let r = (if b < p * 64 + 64 then b else p * 64 + 64) in if r <= l then 0 else r - l
+## how much of a pixel is inside a rectangle with round corners, 0 to 256
+fn us_cov(px: int, py: int, q: any) -> int
+    let c = us_in1(px, q.x0, q.x1) * us_in1(py, q.y0, q.y1) / 16
+    if c == 0 or q.r <= 0
+        return c
+    let mx = px * 64 + 32
+    let my = py * 64 + 32
+    let dx = if mx < q.x0 + q.r then q.x0 + q.r - mx else if mx > q.x1 - q.r then mx - q.x1 + q.r else 0
+    let dy = if my < q.y0 + q.r then q.y0 + q.r - my else if my > q.y1 - q.r then my - q.y1 + q.r else 0
+    if dx == 0 or dy == 0
+        return c
+    let d = q.r - us_isqrt(dx * dx + dy * dy) + 32
+    if d <= 0 then 0 else if d >= 64 then c else c * d / 64
+fn us_rr(x0: int, y0: int, x1: int, y1: int, r: int) -> any = {x0: x0, y0: y0, x1: x1, y1: y1, r: ui_max(0, ui_min(r, ui_min(x1 - x0, y1 - y0) / 2))}
+fn us_clipcov(cs: any, px: int, py: int, c: int) -> int = match cs
+    Nil        => c
+    Cons(h, t) => if c == 0 then 0 else us_clipcov(t, px, py, if h.r <= 0 and px * 64 >= h.x0 and px * 64 + 64 <= h.x1 and py * 64 >= h.y0 and py * 64 + 64 <= h.y1 then c else c * us_cov(px, py, h) / 256)
+## a length and a place of the list, in 1/64 of a pixel of the picture
+fn us_len(g: any, n: int) -> int = us_near(ub_big(ub_big(n) * g.ts / 1000) * g.sc / 96)
+fn ub_big(n: int) -> int = if n > 1099511627776 then 1099511627776 else if n < 0 - 1099511627776 then 0 - 1099511627776 else n
+fn us_near(n: int) -> int = if n > 536870912 then 536870912 else if n < 0 - 536870912 then 0 - 536870912 else n
+fn us_x(g: any, n: int) -> int = us_near(ub_big(ub_big(n) * g.ts / 1000 + g.tx) * g.sc / 96)
+fn us_y(g: any, n: int) -> int = us_near(ub_big(ub_big(n) * g.ts / 1000 + g.ty) * g.sc / 96)
+## pixels of a..b that are on the picture and inside the outer rectangle of the clip
+fn us_from(a: int, lo: int) -> int = let p = (if a < 0 then 0 else a / 64) in if p < lo then lo else p
+fn us_to(b: int, hi: int) -> int = let p = (if b < 0 then 0 else (b + 63) / 64) in if p > hi then hi else p
+## calls f(px, py) -> cov for every pixel of the box, and paints
+fn us_area(g: any, x0: int, y0: int, x1: int, y1: int, c: int, f: any) -> int = us_rows(g, us_from(x0, g.cx0), us_to(x1, g.cx1), us_from(y0, g.cy0), us_to(y1, g.cy1), c, f)
+fn us_rows(g: any, xa: int, xb: int, y: int, yb: int, c: int, f: any) -> int
+    if y >= yb or xa >= xb
+        return 0
+    let z = us_row(g, xa, xb, y, c, f)
+    us_rows(g, xa, xb, y + 1, yb, c, f)
+fn us_row(g: any, x: int, xb: int, y: int, c: int, f: any) -> int
+    if x >= xb
+        return 0
+    let v = us_clipcov(g.cl, x, y, f(x, y))
+    let z = if v > 0 then us_blend(g.b, (y * g.w + x) * 4, c, v) else 0
+    us_row(g, x + 1, xb, y, c, f)
+fn us_rect(g: any, q: any, c: int) -> int = us_area(g, q.x0, q.y0, q.x1, q.y1, c, fn(x, y) => us_cov(x, y, q))
+fn us_border(g: any, q: any, c: int, d: int) -> int
+    let i = us_rr(q.x0 + d, q.y0 + d, ui_max(q.x0 + d, q.x1 - d), ui_max(q.y0 + d, q.y1 - d), q.r - d)
+    us_area(g, q.x0, q.y0, q.x1, q.y1, c, fn(x, y) => us_cov(x, y, q) - us_cov(x, y, i))
+## a shadow: the distance to the rectangle, from full to nothing over the blur
+fn us_shadow(g: any, q: any, c: int, blur: int) -> int
+    let b = ui_max(blur, 1)
+    us_area(g, q.x0 - b, q.y0 - b, q.x1 + b, q.y1 + b, c, fn(x, y) => us_shade(x * 64 + 32, y * 64 + 32, q, b))
+fn us_shade(x: int, y: int, q: any, b: int) -> int
+    let dx = ui_max(0, ui_max(q.x0 + q.r - x, x - q.x1 + q.r))
+    let dy = ui_max(0, ui_max(q.y0 + q.r - y, y - q.y1 + q.r))
+    let d = us_isqrt(dx * dx + dy * dy) - q.r
+    if d <= 0 then 256 else if d >= b then 0 else (b - d) * (b - d) / b * 256 / b
+## a line: the distance from the middle of the pixel to the segment
+fn us_segcov(x: int, y: int, x0: int, y0: int, x1: int, y1: int, hw: int) -> int
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let l2 = dx * dx + dy * dy
+    let k = if l2 == 0 then 0 else ui_max(0, ui_min(1024, ((x - x0) * dx + (y - y0) * dy) * 1024 / l2))
+    let ex = x - x0 - dx * k / 1024
+    let ey = y - y0 - dy * k / 1024
+    let d = hw + 32 - us_isqrt(ex * ex + ey * ey)
+    let m = if hw < 32 then hw * 2 else 64
+    if d <= 0 then 0 else if d >= m then m * 4 else d * 4
+fn us_line(g: any, x0: int, y0: int, x1: int, y1: int, wide: int, c: int) -> int
+    let h = ui_max(wide / 2, 16)
+    let a = us_cut({x0: x0, y0: y0, x1: x1, y1: y1}, 0 - h - 64, 0 - h - 64, g.w * 64 + h + 64, g.h * 64 + h + 64)
+    if a.out == 1
+        return 0
+    us_area(g, ui_min(a.x0, a.x1) - h - 32, ui_min(a.y0, a.y1) - h - 32, ui_max(a.x0, a.x1) + h + 32, ui_max(a.y0, a.y1) + h + 32, c, fn(x, y) => us_segcov(x * 64 + 32, y * 64 + 32, a.x0, a.y0, a.x1, a.y1, h))
+## the part of a segment inside a box (Liang and Barsky), so that a line that goes far away costs what is seen
+fn us_cut(s: any, l: int, t: int, r: int, b: int) -> any
+    let dx = s.x1 - s.x0
+    let dy = s.y1 - s.y0
+    let k1 = us_cut1({a: 0, b: 65536}, 0 - dx, s.x0 - l)
+    let k2 = us_cut1(k1, dx, r - s.x0)
+    let k3 = us_cut1(k2, 0 - dy, s.y0 - t)
+    let k = us_cut1(k3, dy, b - s.y0)
+    if k.a > k.b then {x0: 0, y0: 0, x1: 0, y1: 0, out: 1} else {x0: s.x0 + us_part(dx, k.a), y0: s.y0 + us_part(dy, k.a), x1: s.x0 + us_part(dx, k.b), y1: s.y0 + us_part(dy, k.b), out: 0}
+fn us_part(d: int, k: int) -> int = d / 65536 * k + d % 65536 * k / 65536
+fn us_cut1(k: any, p: int, q: int) -> any
+    if k.a > k.b
+        return k
+    if p == 0
+        return if q < 0 then {a: 1, b: 0} else k
+    let r = us_ratio(q, p)
+    if p < 0 then {a: ui_max(k.a, r), b: k.b} else {a: k.a, b: ui_min(k.b, r)}
+fn us_ratio(q: int, p: int) -> int = if ui_abs(q) < 70368744177664 then q * 65536 / p else q / p * 65536
+## a filled polygon, even and odd: 4 lines of samples in each pixel, exact across
+fn us_flat(ps: any, g: any, acc: any) -> any = match ps
+    Nil         => ub_rev(acc, Nil)
+    Cons(x, t) => match t
+        Nil         => ub_rev(acc, Nil)
+        Cons(y, t2) => us_flat(t2, g, Cons({x: us_x(g, x), y: us_y(g, y)}, acc))
+fn us_edges(ps: any, last: any, acc: any) -> any = match ps
+    Nil        => acc
+    Cons(p, t) => us_edges(t, p, if p.y == last.y then acc else if p.y > last.y then Cons({x0: last.x, y0: last.y, x1: p.x, y1: p.y}, acc) else Cons({x0: p.x, y0: p.y, x1: last.x, y1: last.y}, acc))
+fn us_last(ps: any, d: any) -> any = match ps
+    Nil        => d
+    Cons(h, t) => us_last(t, h)
+fn us_ext(es: any, a: int, b: int, c: int, d: int) -> any = match es
+    Nil        => {x0: a, y0: b, x1: c, y1: d}
+    Cons(e, t) => us_ext(t, ui_min(a, ui_min(e.x0, e.x1)), ui_min(b, e.y0), ui_max(c, ui_max(e.x0, e.x1)), ui_max(d, e.y1))
+fn us_fill(g: any, ps: any, c: int) -> int
+    if ps == Nil
+        return 0
+    let es = us_edges(ps, us_last(ps, 0), Nil)
+    if es == Nil
+        return 0
+    let e = us_ext(es, ui_inf(), ui_inf(), 0 - ui_inf(), 0 - ui_inf())
+    us_fillrow(g, es, us_from(e.x0, g.cx0), us_to(e.x1, g.cx1), us_from(e.y0, g.cy0), us_to(e.y1, g.cy1), c)
+fn us_crosses(es: any, y: int, acc: any) -> any = match es
+    Nil        => acc
+    Cons(e, t) => us_crosses(t, y, if y >= e.y0 and y < e.y1 then us_sortin(e.x0 + us_mul(e.x1 - e.x0, y - e.y0, e.y1 - e.y0), acc) else acc)
+fn us_mul(a: int, b: int, c: int) -> int = if ui_abs(a) <= 1073741824 and b <= 1073741824 then a * b / c else a / c * b
+fn us_sortin(x: int, xs: any) -> any = match xs
+    Nil        => [x]
+    Cons(h, t) => if x <= h then Cons(x, xs) else Cons(h, us_sortin(x, t))
+fn us_spans(xs: any, px: int, acc: int) -> int = match xs
+    Nil        => acc
+    Cons(a, t) => match t
+        Nil         => acc
+        Cons(b, t2) => us_spans(t2, px, acc + us_in1(px, a, b))
+fn us_fillrow(g: any, es: any, xa: int, xb: int, y: int, yb: int, c: int) -> int
+    if y >= yb or xa >= xb
+        return 0
+    let r0 = us_crosses(es, y * 64 + 8, Nil)
+    let r1 = us_crosses(es, y * 64 + 24, Nil)
+    let r2 = us_crosses(es, y * 64 + 40, Nil)
+    let r3 = us_crosses(es, y * 64 + 56, Nil)
+    let z = if r0 == Nil and r1 == Nil and r2 == Nil and r3 == Nil then 0 else us_row(g, xa, xb, y, c, fn(x, yy) => us_spans(r0, x, 0) + us_spans(r1, x, 0) + us_spans(r2, x, 0) + us_spans(r3, x, 0))
+    us_fillrow(g, es, xa, xb, y + 1, yb, c)
+fn us_poly(g: any, ps: any, wide: int, c: int) -> int = match ps
+    Nil        => 0
+    Cons(a, t) => match t
+        Nil         => 0
+        Cons(b, t2) => us_poly2(g, a, b, t, wide, c)
+fn us_poly2(g: any, a: any, b: any, t: any, wide: int, c: int) -> int
+    let z = us_line(g, a.x, a.y, b.x, b.y, wide, c)
+    us_poly(g, t, wide, c)
+## a cubic curve as 24 lines: the point at k of 24
+fn us_cubic(a: int, b: int, c: int, d: int, k: int) -> int = let m = 24 - k in (a * m * m * m + 3 * b * m * m * k + 3 * c * m * k * k + d * k * k * k) / 13824
+fn us_bend(a: any, b: any, c: any, d: any, k: int, acc: any) -> any = if k < 0 then acc else us_bend(a, b, c, d, k - 1, Cons({x: us_cubic(a.x, b.x, c.x, d.x, k), y: us_cubic(a.y, b.y, c.y, d.y, k)}, acc))
+fn us_curve(ps: any) -> any = match ps
+    [a, b, c, d] => us_bend(a, b, c, d, 24, Nil)
+    _            => ps
+
+## --- letters ----------------------------------------------------------------------------------------------------------------------
+fn us_glyph(g: any, x: int, top: int, u: int, col: int, gl: int, c: int, bold: int) -> int
+    if col >= 5
+        return 0
+    let bits = if gl < 0 then (if col == 0 or col == 4 then 127 else 65) else us_col(gl, col)
+    let z = us_gcol(g, x + col * u, top, u, bits, 0, c, bold)
+    us_glyph(g, x, top, u, col + 1, gl, c, bold)
+fn us_gcol(g: any, x: int, top: int, u: int, bits: int, k: int, c: int, bold: int) -> int
+    if bits == 0
+        return 0
+    let z = if bits % 2 == 1 then us_rect(g, us_rr(x, top + k * u, x + u + bold, top + k * u + u, 0), c) else 0
+    us_gcol(g, x, top, u, bits / 2, k + 1, c, bold)
+fn us_over(g: any, x: int, top: int, u: int, m: int, c: int) -> int
+    if m == 0
+        return 0
+    let p = if m == 1 then [1, 2] else if m == 2 then [3, 2] else if m == 3 then [1, 3] else if m == 4 then [1, 2, 3] else if m == 5 then [1, 3] else [2]
+    us_dots(g, x, if m == 6 then top + 7 * u else top - 2 * u, u, p, c)
+fn us_dots(g: any, x: int, y: int, u: int, ps: any, c: int) -> int = match ps
+    Nil        => 0
+    Cons(p, t) => us_rect(g, us_rr(x + p * u, y, x + p * u + u, y + u, 0), c) * 0 + us_dots(g, x, y, u, t, c)
+fn us_run(g: any, s: str, i: int, x: int, top: int, u: int, adv: int, c: int, bold: int) -> int
+    if i >= count(s) or x > g.cx1 * 64
+        return 0
+    let r = utf8_next(s, i)
+    let b = us_base(r.cp)
+    let gl = if r.cp >= 32 and r.cp < 127 then r.cp - 32 else b.g
+    let w = us_gcells(s, i) * adv
+    let z = if r.cp == 32 or r.cp == 160 or x + w < g.cx0 * 64 then 0 else us_glyph(g, x + adv / 12, top, u, 0, gl, c, bold) + us_over(g, x + adv / 12, top, u, b.m, c)
+    us_run(g, s, ui_gnext(s, i), x + w, top, u, adv, c, bold)
+fn us_text(g: any, m: any) -> int
+    let size = us_len(g, m.f.size)
+    let u = ui_max(1, size / 10)
+    us_run(g, m.t, 0, us_x(g, m.x), us_y(g, m.y) - 7 * u, u, size * 6 / 10, m.c, if m.f.weight >= 600 then u / 2 else 0)
+
+## --- a picture ----------------------------------------------------------------------------------------------------------------------
+fn us_find(ps: any, id: int) -> any = match ps
+    Nil        => 0
+    Cons(h, t) => if h.id == id then h else us_find(t, id)
+fn us_image(g: any, q: any, p: any) -> int = us_imrow(g, q, p, us_from(q.x0, g.cx0), us_to(q.x1, g.cx1), us_from(q.y0, g.cy0), us_to(q.y1, g.cy1))
+fn us_imrow(g: any, q: any, p: any, xa: int, xb: int, y: int, yb: int) -> int
+    if y >= yb or xa >= xb
+        return 0
+    let z = us_impx(g, q, p, xa, xb, y, ui_clamp((y * 64 + 32 - q.y0) * p.h / ui_max(1, q.y1 - q.y0), 0, p.h - 1))
+    us_imrow(g, q, p, xa, xb, y + 1, yb)
+fn us_impx(g: any, q: any, p: any, x: int, xb: int, y: int, sy: int) -> int
+    if x >= xb
+        return 0
+    let sx = ui_clamp((x * 64 + 32 - q.x0) * p.w / ui_max(1, q.x1 - q.x0), 0, p.w - 1)
+    let o = (sy * p.w + sx) * 4
+    let c = ui_rgba(buf_get(p.b, o + 2), buf_get(p.b, o + 1), buf_get(p.b, o), buf_get(p.b, o + 3))
+    let z = us_blend(g.b, (y * g.w + x) * 4, c, us_clipcov(g.cl, x, y, 256))
+    us_impx(g, q, p, x + 1, xb, y, sy)
+
+## --- the commands. The state goes along: clips and transforms are stacks --------------------------------------------------------------------
+fn us_q(g: any, m: any, r: int) -> any = let x = us_x(g, m.x) in let y = us_y(g, m.y) in us_rr(x, y, us_x(g, ub_big(m.x) + ub_big(m.w)), us_y(g, ub_big(m.y) + ub_big(m.h)), us_len(g, r))
+fn us_draw(g: any, xs: any, st: any, images: any) -> int = match xs
+    Nil        => 0
+    Cons(m, t) => us_draw1(g, m, t, st, images)
+fn us_draw1(g: any, m: any, t: any, st: any, images: any) -> int
+    let k = m.k
+    if k == "clip"
+        let q = us_q(g, m, m.r)
+        return us_draw({g with cl: Cons(q, g.cl), cx0: us_from(q.x0, g.cx0), cy0: us_from(q.y0, g.cy0), cx1: ui_max(us_from(q.x0, g.cx0), us_to(q.x1, g.cx1)), cy1: ui_max(us_from(q.y0, g.cy0), us_to(q.y1, g.cy1))}, t, Cons(g, st), images)
+    if k == "push"
+        let s = ui_clamp(m.r, 1, 100000)
+        return us_draw({g with tx: ub_big(g.tx + ub_big(m.x) * g.ts / 1000), ty: ub_big(g.ty + ub_big(m.y) * g.ts / 1000), ts: ui_clamp(g.ts * s / 1000, 1, 1000000)}, t, Cons(g, st), images)
+    if k == "unclip" or k == "pop"
+        return match st
+            Nil         => us_draw(g, t, Nil, images)
+            Cons(h, t2) => us_draw(h, t, t2, images)
+    let z = us_prim(g, m, k, images)
+    us_draw(g, t, st, images)
+fn us_prim(g: any, m: any, k: str, images: any) -> int
+    if k == "text"
+        return us_text(g, m)
+    if k == "rect"
+        return us_rect(g, us_q(g, m, m.r), m.c)
+    if k == "border"
+        return us_border(g, us_q(g, m, m.r), m.c, ui_max(1, us_len(g, m.d)))
+    if k == "shadow"
+        return us_shadow(g, us_q(g, m, m.d), m.c, us_len(g, m.r))
+    if k == "line"
+        return us_dashes(g, us_x(g, m.x), us_y(g, m.y), us_x(g, ub_big(m.x) + ub_big(m.w)), us_y(g, ub_big(m.y) + ub_big(m.h)), us_len(g, m.r), m.c, us_len(g, m.d))
+    if k == "path"
+        let ps = us_flat(m.d, g, Nil)
+        return if m.r == 0 then us_fill(g, ps, m.c) else us_poly(g, ps, us_len(g, m.r), m.c)
+    if k == "curve"
+        return us_poly(g, us_curve(us_flat(m.d, g, Nil)), us_len(g, m.r), m.c)
+    if k == "image"
+        let p = us_find(images, m.d)
+        return if p == 0 then 0 else us_image(g, us_q(g, m, 0), p)
+    0
+fn us_dashes(g: any, x0: int, y0: int, x1: int, y1: int, wide: int, c: int, d: int) -> int
+    let l = us_isqrt(ub_big((ub_big(x1 - x0) / 64) * (ub_big(x1 - x0) / 64) + (ub_big(y1 - y0) / 64) * (ub_big(y1 - y0) / 64))) * 64
+    let n = if d <= 0 then 0 else l / (d * 2)
+    if n < 1 or n > 2000 then us_line(g, x0, y0, x1, y1, wide, c) else us_dash(g, x0, y0, x1 - x0, y1 - y0, wide, c, n * 2, 0)
+fn us_dash(g: any, x: int, y: int, dx: int, dy: int, wide: int, c: int, n: int, k: int) -> int
+    if k >= n
+        return 0
+    let z = us_line(g, x + dx * k / n, y + dy * k / n, x + dx * (k + 1) / n, y + dy * (k + 1) / n, wide, c)
+    us_dash(g, x, y, dx, dy, wide, c, n, k + 2)
+
+## --- the back end -----------------------------------------------------------------------------------------------------------------------
+fn us_new(w: int, h: int, dpi: int) -> any = let pw = ui_clamp(w * dpi / 96, 1, 16384) in let ph = ui_clamp(h * dpi / 96, 1, 16384) in {b: buf_new(pw * ph * 4), w: pw, h: ph}
+fn us_put(c: any, v: any) -> int = let z = c.set(v) in 0
+fn us_take(c: any) -> any = let v = c.get() in let z = c.set(Nil) in ub_rev(v, Nil)
+fn us_paint(s: any, xs: any, d: any) -> int
+    let p = s.pic.get()
+    let dpi = s.dpi.get()
+    let z = us_put(s.dirty, d)
+    let n = us_put(s.draws, s.draws.get() + 1)
+    let g = {b: p.b, w: p.w, h: p.h, sc: dpi, cl: Nil, tx: 0, ty: 0, ts: 1000, cx0: 0, cy0: 0, cx1: p.w, cy1: p.h}
+    let q = us_draw(g, Cons(dl_clip(d.x, d.y, d.w, d.h, 0), xs), Nil, s.images.get())
+    1
+fn us_image_new(s: any, b: any, w: int, h: int) -> int
+    if w <= 0 or h <= 0 or w > 16384 or h > 16384 or buf_len(b) < w * h * 4
+        return 0
+    let id = s.next.get() + 1
+    let z = us_put(s.next, id)
+    let y = us_put(s.images, Cons({id: id, b: b, w: w, h: h}, s.images.get()))
+    id
+fn us_without(ps: any, id: int) -> any = match ps
+    Nil        => Nil
+    Cons(h, t) => if h.id == id then t else Cons(h, us_without(t, id))
+fn ui_soft(w: int, h: int) -> any
+    let s = {w: cell(w), h: cell(h), dpi: cell(96), pic: cell(us_new(w, h, 96)), evs: cell(Nil), now: cell(0), title: cell(""), clip: cell(""), cur: cell("arrow"), tree: cell(Nil), ime: cell(0), dirty: cell({x: 0, y: 0, w: 0, h: 0}), images: cell(Nil), next: cell(0), draws: cell(0), theme: cell("dark"), reduced: cell(0), drag: cell("")}
+    {soft: s,
+     open: fn(title, ww, hh) => us_open(s, title),
+     close: fn(win) => 0,
+     size: fn(win) => {w: ui_px(s.w.get()), h: ui_px(s.h.get()), dpi: s.dpi.get()},
+     measure: us_measure, hit: us_hit, caret: us_caret, wrap: us_wrap,
+     draw: fn(win, xs, d) => us_paint(s, xs, d),
+     wait_handles: fn(win) => Nil,
+     events: fn(win) => us_take(s.evs),
+     wait: fn(win, hs, ms) => if s.evs.get() == Nil then 0 else 1,
+     now: fn() => s.now.get(),
+     theme: fn() => s.theme.get(),
+     reduced: fn() => s.reduced.get(),
+     clip_get: fn() => s.clip.get(),
+     clip_set: fn(t) => us_put(s.clip, t),
+     cursor: fn(win, k) => us_put(s.cur, k),
+     ime_at: fn(win, x, y, hh) => us_put(s.ime, {x: x, y: y, h: hh}),
+     title: fn(win, t) => us_put(s.title, t),
+     image: fn(b, ww, hh) => us_image_new(s, b, ww, hh),
+     image_free: fn(id) => us_put(s.images, us_without(s.images.get(), id)),
+     drag_start: fn(win, d) => us_put(s.drag, d),
+     a11y: fn(win, tree) => us_put(s.tree, tree)}
+fn us_open(s: any, title: str) -> int = let z = us_put(s.title, title) in 1
+fn ui_soft_send(be: any, e: any) -> int = us_put(be.soft.evs, Cons(e, be.soft.evs.get()))
+fn ui_soft_clock(be: any, ms: int) -> int = us_put(be.soft.now, ms)
+fn ui_soft_size(be: any, w: int, h: int) -> int
+    let s = be.soft
+    let a = us_put(s.w, w) + us_put(s.h, h) + us_put(s.pic, us_new(w, h, s.dpi.get()))
+    ui_soft_send(be, ui_ev("resize"))
+fn ui_soft_dpi(be: any, dpi: int) -> int
+    let s = be.soft
+    let a = us_put(s.dpi, ui_clamp(dpi, 24, 768))
+    let b = us_put(s.pic, us_new(s.w.get(), s.h.get(), s.dpi.get()))
+    ui_soft_send(be, ui_ev("dpi"))
+fn ui_soft_theme(be: any, t: str) -> int = us_put(be.soft.theme, t) + ui_soft_send(be, ui_ev("theme"))
+fn ui_soft_reduced(be: any, on: int) -> int = us_put(be.soft.reduced, on)
+fn ui_soft_pixels(be: any) -> any = let p = be.soft.pic.get() in {bgra: p.b, w: p.w, h: p.h}
+fn ui_soft_pixel(be: any, x: int, y: int) -> int = let p = be.soft.pic.get() in if x < 0 or y < 0 or x >= p.w or y >= p.h then 0 else let o = (y * p.w + x) * 4 in ui_rgba(buf_get(p.b, o + 2), buf_get(p.b, o + 1), buf_get(p.b, o), buf_get(p.b, o + 3))
+fn ui_soft_clip(be: any) -> str = be.soft.clip.get()
+fn ui_soft_set_clip(be: any, t: str) -> int = us_put(be.soft.clip, t)
+fn ui_soft_title(be: any) -> str = be.soft.title.get()
+fn ui_soft_cursor(be: any) -> str = be.soft.cur.get()
+fn ui_soft_a11y(be: any) -> any = be.soft.tree.get()
+fn ui_soft_ime(be: any) -> any = be.soft.ime.get()
+fn ui_soft_dirty(be: any) -> any = be.soft.dirty.get()
+fn ui_soft_draws(be: any) -> int = be.soft.draws.get()
+fn ui_soft_drag(be: any) -> any = be.soft.drag.get()
+fn us_le(n: int, k: int) -> str = if k == 0 then "" else chr(n % 256) + us_le(n / 256, k - 1)
+fn ui_soft_bmp(be: any, path: str) -> int
+    let p = be.soft.pic.get()
+    let size = p.w * p.h * 4
+    fs_write_sync(path, "BM" + us_le(54 + size, 4) + us_le(0, 4) + us_le(54, 4) + us_le(40, 4) + us_le(p.w, 4) + us_le(4294967296 - p.h, 4) + us_le(1, 2) + us_le(32, 2) + us_le(0, 4) + us_le(size, 4) + us_le(2835, 4) + us_le(2835, 4) + us_le(0, 8) + buf_to_str(p.b, 0, size))
+
+## --- tests ------------------------------------------------------------------------------------------------------------------------------
+fn us_t_f() -> any = ui_font("", 10, 400, 0, 0)
+fn us_t_draw(be: any, xs: any) -> int = us_paint(be.soft, xs, {x: 0, y: 0, w: ui_inf(), h: ui_inf()})
+fn test_soft_measure() = us_width(us_t_f(), "ação") == 4 * 384 and us_hit(us_t_f(), "abc", 384 + 100) == 1 and us_hit(us_t_f(), "abc", 384 + 300) == 2 and us_caret(us_t_f(), "çb", 2) == 384 and us_hit(us_t_f(), "abc", 0 - 50) == 0 and us_hit(us_t_f(), "abc", 99999) == 3
+fn test_soft_wrap() = us_wrap(us_t_f(), "one two three", 384 * 8) == [8] and us_wrap(us_t_f(), "abcdef", 384 * 4) == [4] and us_wrap(us_t_f(), "a\n\nb", 9999) == [2, 3] and us_wrap(us_t_f(), "abc", 0) == [1, 2] and us_wrap(us_t_f(), "", 0) == Nil
+fn test_soft_rect()
+    let be = ui_soft(20, 10)
+    let z = us_t_draw(be, [dl_rect(ui_px(2), ui_px(2), ui_px(4), ui_px(4), 0xFFFF0000, 0), dl_clip(0, 0, ui_px(10), ui_px(10), 0), dl_rect(ui_px(8), 0, ui_px(8), ui_px(4), 0x80FFFFFF, 0), dl_unclip(), dl_push(ui_px(10), 0, 2000), dl_rect(0, ui_px(3), ui_px(1), ui_px(1), 0xFF00FF00, 0), dl_pop()])
+    ui_soft_pixel(be, 2, 2) == 0xFFFF0000 and ui_soft_pixel(be, 5, 5) == 0xFFFF0000 and ui_soft_pixel(be, 6, 5) == 0 and ui_soft_pixel(be, 9, 1) == 0x80808080 and ui_soft_pixel(be, 10, 1) == 0 and ui_soft_pixel(be, 11, 7) == 0xFF00FF00 and ui_soft_pixel(be, 12, 7) == 0
+fn test_soft_shapes()
+    let be = ui_soft(40, 40)
+    let z = us_t_draw(be, [dl_rect(0, 0, ui_px(20), ui_px(20), 0xFFFFFFFF, ui_px(10)), dl_path([ui_px(20), ui_px(20), ui_px(40), ui_px(20), ui_px(20), ui_px(40)], 0xFF0000FF, 0), dl_line(0, ui_px(30), ui_px(18), ui_px(30), 0xFF00FF00, ui_px(2)), dl_border(ui_px(24), ui_px(2), ui_px(12), ui_px(12), 0xFFFF0000, 0, ui_px(1))])
+    ui_soft_pixel(be, 0, 0) == 0 and ui_soft_pixel(be, 10, 10) == 0xFFFFFFFF and ui_soft_pixel(be, 22, 22) == 0xFF0000FF and ui_soft_pixel(be, 38, 38) == 0 and ui_soft_pixel(be, 9, 30) == 0xFF00FF00 and ui_soft_pixel(be, 24, 8) == 0xFFFF0000 and ui_soft_pixel(be, 30, 8) == 0
+fn us_t_ink(be: any, x: int, y: int, x1: int, y1: int, k: int) -> int = if y >= y1 then k else if x >= x1 then us_t_ink(be, 0, y + 1, x1, y1, k) else us_t_ink(be, x + 1, y, x1, y1, if ui_soft_pixel(be, x, y) == 0 then k else k + 1)
+fn test_soft_text()
+    let be = ui_soft(40, 16)
+    let z = us_t_draw(be, [dl_text(0, ui_px(12), ui_px(20), ui_px(13), 0xFFFFFFFF, "Iç", us_t_f())])
+    let k = us_t_ink(be, 0, 0, 40, 16, 0)
+    k > 20 and k < 60
+## places and sizes nobody should send do not stop the program, and cost what is seen
+fn test_soft_huge()
+    let be = ui_soft(8, 8)
+    let b = 4611686018427387
+    let z = us_t_draw(be, [dl_rect(0 - b, 0 - b, 2 * b, 2 * b, 0xFF102030, b), dl_line(0 - b, 0 - b, b, b, 0xFFFFFFFF, 64), dl_path([0 - b, 0 - b, b, 0 - b, b, b, 0 - b, b], 0xFF010203, 0), dl_push(b, b, b), dl_text(b, b, b, b, 0xFFFFFFFF, "x", us_t_f()), dl_pop(), dl_pop(), dl_unclip(), dl_unclip()])
+    ui_soft_pixel(be, 4, 4) == 0xFF010203
