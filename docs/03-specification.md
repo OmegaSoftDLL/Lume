@@ -297,7 +297,8 @@ const MAX: int = 100      # comptime constant (module level)
 - `return expr`; a function body's last expression is its value if the function is written in
   expression form (`fn sq(x: int) -> int = x * x`).
 - `defer expr` runs at scope exit (LIFO); `errdefer expr` runs only when the scope exits with an
-  error.
+  error. A failure that a `try` takes leaves every scope between the two: their `defer`s, `errdefer`s and `Drop`s run, the last
+  one first, each once, before the code after the `try`. A cleanup that fails does not stop the others, and the first failure is the one told.
 - `fail Variant(args)` returns the error value from a function with an error-union return type.
 - `panic "message"` — unrecoverable bug; aborts the task (not the process) in `scope`-managed
   tasks; never caught by `match` or `catch`.
@@ -522,7 +523,8 @@ par for i in 0..n                             # data parallel
     out[i] = f(inp[i])
 ```
 - **Structured concurrency**: tasks are spawned inside a `scope`; the scope waits for all of
-  them; cancellation and errors propagate to the scope; no task outlives its scope (no leaks).
+  them; cancellation and errors propagate to the scope; no task outlives its scope (no leaks). `spawn(e)` is a
+  task whose value is waited for where it is used; `shard i in a..b => e` is the sum of `e` over `a <= i < b`, worked out in processes.
 - `chan[T]` channels (bounded/unbounded), `select` over channels and timers. `let (tx, rx) = chan[T]()` names the two
   ends; a channel is also one value that sends and receives.
 - No data race: the tasks of a process take turns and change only at `await`, `send`, `recv`, `select` and `sleep`, so
