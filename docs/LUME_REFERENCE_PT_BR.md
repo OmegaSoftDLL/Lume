@@ -175,6 +175,19 @@ Desde a 2026.51.18. Estas formas valem em todo sistema que o compilador nativo a
 | `rc(v)`, `arc(v)`, `r.downgrade()` | um valor com varios donos: a conta sobe quando o nome e dado a outro nome, a uma lista ou a um registro, e desce onde um nome acaba; o ultimo solta o valor (`impl Drop`). `r.strong_count()`, `r.get()`, `r.drop()`; `w.upgrade(other)` de um `weak`. Campos, metodos, indices e lacos usam o valor de dentro |
 | `cell(v)` | um lugar cujo valor muda: `c.get()`, `c.set(v)`; tipo `cell[T]` |
 | `mutex(v)`, `rwlock(v)`, `atomic(n)` | com `use std/sync`: `using g = m.lock()` e entao `g.get()`, `g.set(v)`; `m.with(f)`, `m.update(f)`; `l.read()`, `l.write()`; `n.add(1)`, `n.cas(old, new)`, `n.load()`. Tipos `mutex[T]`, `rwlock[T]`, `atomic[int]` |
+| `shared_words(n)` | n inteiros que varios processos mudam juntos, cada operacao de uma vez: `load store add sub swap cas max min wait len`. Crie antes de iniciar os processos |
+| `shared_box(bytes, v)` | qualquer valor sob uma trava, entre processos: `load`, `store`, `update(f)`, `with(f)`, `lost()`. Um processo que termina com ela deixa o ultimo valor inteiro e o proximo continua |
+| `weak` (`r.downgrade()`) | uma referencia fraca nunca mantem o valor vivo: quando o ultimo dono e solto com drop, ou quando nenhum rc ou arc e mais alcancavel e houve uma coleta, `w.upgrade(d)` responde `d`, e continua assim |
+| `b: &buf`, `b: &mut buf`, `&b`, `&mut b`, `own b` | um buffer tem um nome que o altera ou qualquer numero de nomes que o leem, em codigo com e sem anotacoes: [O0011] dado duas vezes a uma chamada que o altera, [O0013] usado depois de alterado por outro nome, [O0014] alterado atraves de `&`, [O0001] usado depois de `own`. Copie dados simples com `buf_slice(b, 0, buf_len(b))`, ou use um so nome |
+| `(unsafe f(..))`, `/ {unsafe}`, `unsafe fn` | obrigatorio para tudo que le ou escreve em um endereco, chama o sistema ou chama uma funcao de C ([E0201], na chamada). `lume fix --unsafe ARQ` escreve a palavra, `lume audit unsafe ARQ` lista essas linhas. Em um kernel, variaveis `@mmio` e `@port` nao precisam dele; um lugar fora da variavel para com [T0608] |
+| `/ {global}` | o efeito de uma funcao que le ou muda estado do nivel de cima (uma `cell`, um `signal`, um buffer ou uma arena num `let`, ou um registro, lista ou closure que guarde um deles), tambem atraves do que ela chama. E inferido quando nao ha linha de efeitos; `/ pure`, ou uma linha sem ele, e [E0200]; `shard`, `par for` e `kernel fn` o recusam. Um `var` do nivel de cima atribuido numa funcao e [R0209]. Cada processo tem a sua copia do estado |
+| `with alloc = a in corpo` | com `use std/arena`: o que o corpo cria pertence a arena `a` ate o corpo terminar; o resultado, e o que foi guardado fora, continua valido, o resto e liberado e zerado na hora. Os bytes pedidos pelo corpo contam na capacidade (saida 12 acima dela). Um valor que nao e uma arena viva para com 'invalid arena handle' |
+| `let secret_k = ..`, `buf_wipe(b)`, `(unsafe text_wipe(s))` | chaves: um texto ou buffer novo com nome `secret_` e zerado no fim do escopo quando nada mais o tem; a pilha e os registradores sao zerados depois de cada builtin `crypto_` e da funcao mais externa que lida com um segredo. `buf_wipe(b)` zera os bytes de b e responde b; `text_wipe(s)` responde 1 quando os bytes do texto foram zerados onde estao (todo outro nome do mesmo texto ve os zeros), 0 para um literal do programa ou um texto de ate 7 bytes. `stack_copies(b)` (std/arena) conta o que sobrou na pilha |
+| `defer`, `errdefer`, `using`, `drop` sob um `try` | quando um `try` pega uma falha, as limpezas de cada bloco entre os dois rodam, da ultima para a primeira, uma vez cada; uma limpeza que falha nao impede as outras. Uma falha que ninguem pega encerra o programa sem elas |
+| `spawn(e)`, `shard i in a..b => e` | num `scope`, `spawn(e)` e uma tarefa, esperada onde o valor e usado; `shard i in a..b => e` e a soma de e para a <= i < b, em processos |
+| `law l(x: int) requires R = B` | uma lei assume os seus `requires` e os `where` dos parametros na prova. `ensures`, `terminates` e `where` do resultado sao recusados numa lei, e `requires` numa lei temporal ([P0002]) |
+| `@stack_bound(N)` | a funcao, com tudo o que chama, precisa de no maximo N bytes de pilha, ou o build falha com o numero ([E0211]). x86-64 Linux, Windows, macOS e kernels; [E0212] nos outros alvos e com `--protect`. Sinais, interrupcoes e o caminho de um programa que esta terminando nao entram na conta |
+| `http.Failed(..)`, `sh.ShError.Failed(..)`, `use m (Failed)` | um construtor pertence ao modulo que o declara: dois modulos podem declarar um mesmo nome, e dentro de cada um o nome simples e o seu. Um uso que ve dois e nao escolhe e [W0003]. A impressao, as mensagens e o JSON mostram o nome como foi escrito |
 | `query t where a > 1 order by b desc select (a, sum(c) as total) limit 10` | com `use std/data`: sobre uma lista, um `table[T]` ou uma tabela de um banco, as mesmas palavras: `join u on ..`, `left join`, `where`, `group by`, `having`, `order by`, `select`, `distinct`, `limit`, `offset`. Um nome e uma coluna da linha, conferida com o tipo; `t.a` diz de quem ([P0009], [T0612]). O resultado e uma lista |
 | `table[T]()`, `index t by a, b`, `unique index t by a`, `persist table[T] t at "caminho" key a` | com `use std/data`: uma tabela com tipo, seus indices, e uma tabela num arquivo cujas mudancas acontecem inteiras ou nao acontecem. `table[T].in_db(pgsql_source(db), "nome")` e uma tabela do PostgreSQL, SQLite (`sqlite_source`) ou DuckDB (`duckdb_source`): um `query` sobre ela roda la |
 | `let i = index t by city, balance desc` | um indice como valor: as linhas nessa ordem, tambem depois de uma mudanca em `t`. `i.seek(chave)` (Some(linha) ou None), `i.seek_soft(chave)` (a primeira que nao vem antes), `i.range(de, ate)`, `i.rows()`, `for row in i`; a chave de varias colunas e `(a, b)`, e so as primeiras tambem servem de chave. `i.cursor()`: `top`, `bottom`, `skip(n)`, `seek`, `row`, `pos`, `eof`, `bof`, `refresh` |
@@ -365,15 +378,18 @@ pelo gate dos exemplos a cada versao.
 | `D0405` | simbolo ou endereco ausente do `.lsym` | lume symbolize | - |
 | `E0001` | interno: erro do compilador que o analisador nao classificou | analisador | - |
 | `E0002` | interno: uma analise parou (reporte com o programa) | analisador | - |
-| `E0200` | efeito que a assinatura nao declara (`/ pure`, kernel, ISR, shard, capacidade) | compilador | `E0200_effect_of_pure_fn` |
+| `E0200` | efeito que a assinatura nao declara (`/ pure`, kernel, ISR, shard, capacidade), inclusive o estado do nivel de cima (`global`) | compilador | `E0200_effect_of_pure_fn`, `E0200_state_of_the_top_level` |
+| `E0201` | memoria num endereco, o sistema ou uma funcao de C usados fora de `unsafe` | compilador | `E0201_address_without_unsafe` |
 | `E0210` | codigo `@no_alloc` que pode alocar (int sem limite, chamada que aloca) | compilador | `E0210_no_alloc_unbounded` |
+| `E0211` | a funcao precisa de mais pilha que o seu `@stack_bound(N)`, ou a pilha dela nao pode ser medida (a mensagem traz o numero medido) | lume build (lstack) | - |
+| `E0212` | `@stack_bound` onde nao ha codigo x86-64 para medir (outro alvo, `--protect`), ou numa funcao para a qual nao pode ser medido | compilador, driver | - |
 | `E0305` | valor usado depois de movido por `chan_send_linear` (imediatos copiados ficam) | compilador | `E0305_linear_used_after_send` |
 | `E0306` | locks fora da ordem, lock retido no retorno, ou ciclo de espera entre atores | compilador | `E0306_lock_never_released` |
 | `I0002` | funcao exportada para WASM fora do fragmento escalar i64 | analisador | - |
 | `I0003` | declaracao C nao suportada ou repetida no cabecalho | lume adapt | - |
 | `I0004` | funcao exportada para C (`pub extern "c" fn`) com mais de 6 parametros | compilador | - |
 | `I0275` | recusa de interoperabilidade do alvo | ltarget | - |
-| `K0005` | escrita fisica na faixa de texto/rodata do kernel [32768..262143] | analisador | `K0005_write_into_kernel_text` |
+| `K0005` | escrita fisica na faixa de texto/rodata do kernel [32768..458751] | analisador | `K0005_write_into_kernel_text` |
 | `K0006` | recursao mutua em kernel freestanding | analisador | `K0006_kernel_mutual_recursion` |
 | `K0007` | builtin so de kernel (I/O de porta, MSRs, cli / sti / hlt, CR3, invlpg, IDT, interrupcoes, boot de AP, troca de tarefa, `vga_*`) num programa hospedado | compilador | `K0007_kernel_builtin_in_hosted` |
 | `K0010` | certificado de outra fonte (hash diferente) | lcert | - |
@@ -406,12 +422,13 @@ pelo gate dos exemplos a cada versao.
 | `N0400` | `grad` / `jvp` / `vjp` de funcao fora do fragmento diferenciavel | compilador | `N0400_autodiff_division` |
 | `O0001` | uso de valor movido | compilador | `O0001_use_after_move` |
 | `O0002` | mover de um parametro emprestado | compilador | `O0002_move_from_borrowed` |
-| `O0004` | recurso nunca liberado, devolvido ou repassado | compilador | `O0004_resource_dropped` |
+| `O0004` | recurso nunca liberado, devolvido ou repassado: tambem o dado a um parametro que so olha, movido para `_`, posto em rc, arc, cell, signal ou numa lista entregue, ou um parametro `own` nao liberado em algum caminho | compilador | `O0004_resource_dropped` |
 | `O0010` | ligacao imutavel emprestada como `mut` | compilador | `O0010_immutable_to_mut` |
-| `O0011` | valor emprestado `mut` e lido na mesma chamada | compilador | `O0011_conflicting_borrows` |
+| `O0011` | valor emprestado `mut` e lido na mesma chamada; um buffer dado duas vezes a uma chamada que o altera, ou alterado por uma tarefa ou um `par for` enquanto algo o usa | compilador | `O0011_conflicting_borrows` |
 | `O0012` | parametro `own` recebeu argumento sem `own` | compilador | `O0012_missing_own` |
-| `O0013` | mover ou mutar com emprestimo ativo | compilador | `O0013_move_while_borrowed` |
-| `O0020` | emprestimo de local escapa da funcao | compilador | `O0020_borrow_escapes` |
+| `O0013` | mover ou mutar com emprestimo ativo; um buffer usado depois de alterado por outro nome | compilador | `O0013_move_while_borrowed` |
+| `O0014` | um buffer que so pode ser lido (`&`) e alterado | compilador | `O0014_write_through_shared` |
+| `O0020` | emprestimo de local escapa da funcao, tambem por uma funcao auxiliar, um construtor ou um conteiner (rc, arc, cell, signal, valor do nivel de cima, canal) | compilador | `O0020_borrow_escapes` |
 | `O0021` | `pub fn` devolve emprestimo sem `from PARAM` | compilador | `O0021_borrow_without_origin` |
 | `O0030` | alocacao em codigo `@freestanding` sem `with alloc` | compilador | - |
 | `P0001` | delimitador ainda aberto no fim do arquivo | compilador | `P0001_unclosed_at_end` |
@@ -441,10 +458,10 @@ pelo gate dos exemplos a cada versao.
 | `R0206` | nome com inicial maiuscula num padrao e lido como variavel (e construtor: o braco nunca roda) | compilador | `R0206_capitalized_pattern_name` |
 | `R0207` | `buf_addr(f(...))`: endereco de um buffer que nada segura (o coletor pode libera-lo) | compilador | `R0207_address_of_unnamed_buffer` |
 | `R0208` | nome de um modulo importado com lista, `use m (a, b)`, que nao esta na lista (ou nome listado que o modulo nao define) | bundler | `R0208_unlisted_import` |
-| `R0209` | um nome que esconderia uma variavel que o bloco muda, ou um nome que nao pode mudar ali | compilador | `R0209_hides_a_variable` |
+| `R0209` | um nome que esconderia uma variavel que o bloco muda, ou um nome que nao pode mudar ali (um `var` do nivel de cima atribuido numa funcao: use uma `cell`, ou um parametro e um resultado) | compilador | `R0209_hides_a_variable`, `R0209_var_of_the_top_level` |
 | `R0210` | um argumento ou uma parte por um nome que nao existe, dado duas vezes, ou antes de um por posicao | compilador | `R0210_no_such_parameter` |
 | `R0211` | `type T = schema "arquivo"` com um arquivo que falta, nao serve ou tem mais de um tipo | driver | `R0211_schema_file` |
-| `S0001` | spawn fora de scope, ou capturando valor nao Send ou `var` | compilador | `S0001_spawn_captures_var` |
+| `S0001` | spawn fora de scope, ou capturando valor nao Send ou `var` (um rc numa tarefa, tambem dentro de um registro, lista ou closure: use arc) | compilador | `S0001_spawn_captures_var` |
 | `T0001` | erro de tipo (argumento, ramo ou retorno de outro tipo) | compilador | `T0001_type_error` |
 | `T0300` | formas de tensor que nao concordam | compilador | `T0300_tensor_shape` |
 | `T0400` | impl sem um metodo do trait | compilador | `T0400_impl_missing_method` |
@@ -483,7 +500,7 @@ pelo gate dos exemplos a cada versao.
 | `V0005` | lei temporal (`always`, `eventually`, `until`, `leads_to`) refutada | prove | `V0005_temporal_law_refuted` |
 | `W0001` | credencial literal na fonte (`sk-`, `ghp_`, `AKIA`, PEM) | compilador | `W0001_hardcoded_secret` |
 | `W0002` | segredo literal achado pela varredura de protecao | lume protect | - |
-| `W0003` | funcao do programa com nome de uma importada | compilador (erro) | `W0003_duplicate_name` |
+| `W0003` | funcao do programa com nome de uma importada, ou um construtor que dois modulos visiveis declaram usado sem escolher um | compilador (erro) | `W0003_duplicate_name` |
 | `W0004` | f64 e int misturados numa expressao | compilador (aviso) | `W0004_f64_int_mix` |
 | `W0005` | chamada a funcao marcada `## Deprecated:` em outro modulo | compilador (aviso) | - |
 | `W0064` | programa sem a partida hospedada (imagem de kernel) para Windows | lumec --win64 | - |
@@ -530,7 +547,7 @@ B
 124
 8
 16
-1
+true
 0
 c
 3
@@ -583,8 +600,7 @@ failed: too big
 `buf_new(n)` (n bytes zerados), `buf_len(b)`, `buf_get(b, i)` (0..255), `buf_set(b, i, v)` (devolve b),
 `buf_get_u64le(b, off)` / `buf_set_u64le(b, off, v)` (8 bytes little-endian em off como inteiro de 64 bits com sinal),
 `buf_copy(dst, d_off, src, s_off, n)` (src um buffer ou uma string: um quadro que chega como string vai para um
-buffer que ja existe, sem criar outro), `buf_slice(b, off, n)`, `buf_from_str(s)`, `buf_to_str(b, off, n)`, `buf_wipe(b)` (todos os bytes a zero; para uma chave depois do ultimo uso),
-`text_wipe(s)` (o mesmo para os bytes de um texto da memoria, dentro de `unsafe`: qualquer outro nome desse texto ve os zeros),
+buffer que ja existe, sem criar outro), `buf_slice(b, off, n)`, `buf_from_str(s)`, `buf_to_str(b, off, n)`,
 `buf_addr(b)` (endereco do byte 0, para chamadas de sistema). Indice fora do buffer ou valor fora de 0..255 para o
 programa. `buf_shared(n)` e um buffer em memoria compartilhada com os processos que `os_fork` criar depois (o que
 um escreve, todos leem). Com `use par`: `par_pool(n, fn(k, job) => ...)` cria n processos trabalhadores uma vez,
@@ -740,7 +756,7 @@ print f64_pow(f64(2), f64(10))
 ```
 ```output
 5.0
-1
+true
 0.3333333333333333
 2.50
 1
@@ -813,8 +829,8 @@ print os_getenv("LUME_SURELY_UNSET_VAR") == ""
 hi
 1
 0
-1
-1
+true
+true
 ```
 
 Diretorios, trechos, renomeacoes e modos (estavel salvo quando a linha diz outra coisa; um caminho e relativo ao
@@ -1054,7 +1070,7 @@ print net_tcp_connect(47541)
 7
 ping
 1
-1
+true
 4
 -1
 ```
@@ -1137,6 +1153,9 @@ invlpg, a IDT, interrupcoes, boot de AP, troca de tarefa, `vga_*`) sao recusados
 | `deflate` | `inflate_buf` (recusa o que o zlib recusa), `deflate_level(b, off, n, level)` (o algoritmo e os parametros do zlib nos niveis 1-9: cadeias de hash, busca preguicosa a partir do nivel 4, um bloco a cada 16383 simbolos escrito no menor entre armazenado / Huffman fixo / Huffman dinamico; 0 = armazenado), `deflate_buf` (nivel 6), `zlib_decompress` / `zlib_compress` / `zlib_compress_level`, `gunzip` / `gzip` / `gzip_level`, `gunzip_str` / `gzip_str` (Adler-32 / CRC-32 conferidos); com limite para o tamanho descomprimido, `inflate_buf_max(b, off, n, max_out)`, `zlib_decompress_max(b, n, max_out)`, `gunzip_max(b, n, max_out)`, `gunzip_str_max(s, max_out)`: ok 0 e err "output larger than the limit" assim que a saida passaria de `max_out`, e nunca se aloca mais que `max_out` + 259 bytes para ela (use estas em dados que voce nao escreveu); tamanhos a 0,1 % do zlib no mesmo nivel | estavel |
 | `zstd` | `zstd_decompress(b, n)` -> `{ok, buf, n, err}` (RFC 8878: todo quadro, blocos crus / RLE / comprimidos, Huffman e FSE, offsets repetidos, quadros pulaveis e concatenados, tamanho do conteudo e checksum XXH64 conferidos; dicionarios recusados), `zstd_compress_level(b, n, level)` / `zstd_compress` (nivel 3: um quadro com o tamanho do conteudo e o checksum, blocos crus / RLE / comprimidos de ate 128 KiB; o `zstd -d` le), `zstd_decompress_str` / `zstd_compress_str`, `xxh64_buf` / `xxh64` -> `{hi, lo}`, `xxh64_hex` | estavel |
 | `http` | `http_get`, `http_post`, `http_request(metodo, url, cabecalhos, corpo, ms)`, `http_header`: chunked, gzip, redirecionamentos, prazos; `https://` pelo `tls`. `http_request_policy(metodo, url, cabecalhos, corpo, http_policy(ms, max_bytes, transporte))`: resposta maior que max_bytes e recusada na rede e depois do gzip; transporte `"https"` (todo salto, inclusive redirecionamentos), `"https+loopback"` ou `"any"`. Metodo, endereco ou cabecalho com fim de linha e recusado antes de enviar | estavel |
+| `http` (resposta aos pedacos) | `http_open(metodo, url, cabecalhos, corpo, ms)` responde quando chegam os cabecalhos: `{ok, status, headers, why, err}`. `http_read(s, ms)` da o proximo pedaco: `{k, data, why, err}` com k `"data"`, `"none"` (nada chegou nesse tempo; ms 0 nao espera), `"end"` ou `"error"`. `http_close(s)` a qualquer momento. Com e sem TLS, HTTP/1.1; uma resposta em gzip e recusada. Numa tarefa da linguagem (`s.spawn`) `http_read`, `sse_next` e `net_wait` deixam as outras tarefas seguirem. Nao foi executado no macOS | experimental |
+| `sse` | um fluxo de eventos lido conforme chega (Server-Sent Events): `sse_open(metodo, url, cabecalhos, corpo, sse_options())`, `sse_next(s, ms)` -> `{k, event, data, id, err, why}` com k `"event"`, `"none"`, `"end"` ou `"error"` (ms 0: sem esperar, -1: o tempo que for), `sse_close(s)`. `again` em `sse_options()`: quantas vezes seguidas a conexao e refeita, com o cabecalho Last-Event-ID (deixe em 0 para um pedido que custa ou muda alguma coisa). Bytes de qualquer origem: `sse_new(max)` / `sse_in(p, bytes)`; JSON em linhas: `lines_new(max)` / `lines_in(q, bytes)`, `json_lines_in(q, bytes)`. Testado contra servidores locais, sem provedor real; nao foi executado no macOS | experimental |
+| `evloop` | um laco so para um programa que faz muitas coisas ao mesmo tempo, numa espera so: `loop_new()`, depois as fontes, cada uma com `f(estado, evento) -> estado` e cada uma respondendo o seu numero: `loop_sse`, `loop_http`, `loop_child` / `loop_child_with`, `loop_pty`, `loop_every(l, ms, f)`, `loop_after`, `loop_lane`, `loop_window`, `loop_door`, `loop_listen`, `loop_conn`, `loop_fd`, `loop_aside`, `loop_post`. `loop_write(l, id, texto)`, `loop_shut`, `loop_cancel`, `loop_stop`, `loop_run(l, estado)` (responde o ultimo estado), `loop_close(l)`. Um evento e `{id, k, data, code, event, last, why, err, headers}`. Quando f falha o estado fica como estava, essa fonte e cancelada e as outras continuam (`loop_errors(l)`). Para um laco seu: `loop_turn(l, st, ms)`, `loop_due(l)`, `loop_handles(l)`. Trabalho pesado vai para `std/lane`, nunca em f. `loop_new()` inicia um ou dois processos auxiliares. Nao foi executado no macOS | experimental |
 | `yaml` | `yaml_parse(texto)` -> `{ok, value, err}`, sendo value um valor de `json`: mapas e sequencias em bloco, fluxo `[a, b]` / `{a: b}`, escalares simples e entre aspas, escalares de bloco; ancoras, aliases, tags, chaves complexas e segundo documento sao recusados com o numero da linha | estavel |
 | `dbf` | Tabelas dBase, Clipper, Harbour e FoxPro (.dbf) com seus arquivos memo (.dbt do dBase III e IV, .fpt), lidas e gravadas em Lume, sem biblioteca de fora: `dbf_open(caminho)` -> um valor tabela `{ok, err, rows, fields, ...}` (cada campo `name, kind, size, dec`), `dbf_get(t, i, nome)` (C sem o preenchimento, N / F os digitos, L `"T"` / `"F"` / `""`, D `"AAAAMMDD"`, M o texto do memo, I um inteiro, Y quatro decimais), `dbf_get_int`, `dbf_row(t, i)`, `dbf_names(t)`, `dbf_has_field`, `dbf_deleted(t, i)`, `dbf_find(t, nome, valor, inicio)`; as mudancas devolvem um novo valor tabela: `dbf_new([dbf_col("NOME", "C", 20, 0), ...])` (tipos C N F L D M), `dbf_append(t, [valores como texto])`, `dbf_put(t, i, nome, texto)`, `dbf_delete`, `dbf_recall`, `dbf_pack`, `dbf_set_codepage(t, 850)`; `dbf_save(t, caminho)` -> `{ok, err}` grava a tabela e o memo com outro nome e renomeia por cima (um memo que ja esta ao lado da tabela mantem o nome; um novo e `.dbt` / `.fpt` em minusculas, o nome que o Harbour abre no Linux). Nada e arredondado ou cortado: texto maior que o campo, numero mais largo que o campo ou com mais decimais, data impossivel e arquivo danificado sao recusados com o motivo. Texto dos programas DOS e Windows: `dbf_to_utf8(texto, 437|850|1252)`, `dbf_from_utf8(texto, cp)` -> `{ok, err, text}`, `dbf_codepage(t)` | estavel |
 | `bits` | as operacoes de palavra que os builtins `bit_` nao tem (`bit_shr` e aritmetico): `bits_shr_u(x, n)` desloca a direita abrindo zeros (n 0..63), `bits_rotl(x, n)` / `bits_rotr(x, n)` giram a palavra de 64 bits (qualquer n), `bits_shr_u32`, `bits_rotl32`, `bits_rotr32` trabalham nos 32 bits baixos; nada aloca |
@@ -1152,6 +1171,7 @@ invlpg, a IDT, interrupcoes, boot de AP, troca de tarefa, `vga_*`) sao recusados
 | `testing` | `skip_test(motivo)` como resposta de um teste que nao pode rodar aqui (sem servidor, outro sistema): sai como `skip` com o motivo, e nao como `ok`; `skip_without(nome)` da o valor de uma variavel de ambiente, ou "" e o teste e pulado. `lume test --changed` pergunta de novo | estavel |
 | `seq` | `seq_map`, `seq_filter`, `seq_fold`, `seq_loop(a, b, acc, f)` (laco sobre a..b-1 sem lista), `seq_while`, `seq_nth`, `seq_range`, `seq_concat` | estavel |
 | `arena` | `heap_stats()`, `gc_collect()`, `gc_count()`, `gc_library()`, `arena_new / alloc / reset / destroy` | estavel |
+| `arena` (referencias) | `arena_take(a, n)` da uma referencia a n bytes zerados; `arena_u8(r, i)` .. `arena_i64`, `arena_put_u8(r, i, v)` .., `arena_put_buf`, `arena_get_buf`, `arena_put_text`, `arena_text`, `arena_fill`, `arena_sub(r, i, n)`: todo uso e verificado (status 12 depois de `arena_reset` ou `arena_destroy`, ou alem de uma ponta); `arena_alive(r)` responde 1 ou 0. `arena_alloc` responde um endereco cru e e chamada dentro de `unsafe`. `arena_mark_secret(a)`, `heap_copies(b)`, `stack_copies(b)`. Uma arena congelada conta em `LUME_HEAP_CAP`, e `arena_freeze` responde 0 quando nao cabe | experimental |
 | `netctl`, `dns` | TCP com timeout, sockets nao bloqueantes, epoll, DNS; `net_peer_addr(fd)` (quem esta do outro lado), `net_files(n)` (lugar para n descritores: o macOS da 256 a um programa) | estavel |
 | `httpd` | Servidor de producao (HTTP/1.1, HTTP/2, TLS 1.3 com `tls: [httpd_cert(cadeia, chave)]`, HTTP/3 com `http3: 1`; `next: arquivo`: outro programa toma o lugar dele sem pausa): `httpd_run(options, app)`, `httpd_options(ip, port)`, `httpd_app(routes, uses)`, `httpd_route(method, pattern, f)`, `httpd_json_in(shape, f)`, `httpd_upload(method, pattern, max, f)`, `httpd_form_upload`, `httpd_stream`, `httpd_talk`, `httpd_param`, `httpd_int`, `httpd_query`, `httpd_form`, `httpd_header`, `httpd_peer`, `httpd_text`, `httpd_html`, `httpd_json`, `httpd_answer`, `httpd_redirect`, `httpd_with`, `httpd_health`, `httpd_ready`, `httpd_metrics`, `httpd_obs`; docs/51-http-server.md | experimental |
 | `tun` | interfaces TUN: `tun_open`, `tun_read`, `tun_write`, `tun_wait`, `tun_set_ipv4`, `tun_set_mtu`, `tun_set_up`, `tun_close`; rotas IPv4 `route_add`, `route_del`, `route_list` | linux + windows, privilegiado; no Windows o Wintun so entra pelo `lchameleon` |
@@ -1216,7 +1236,7 @@ print seq_fold([1, 2, 3], 0, fn(acc, x) => acc + x)
 ```
 ```output
 10
-Cons(10, Cons(20, Cons(30, Nil)))
+[10, 20, 30]
 6
 ```
 
@@ -1226,6 +1246,12 @@ Estes builtins sao para kernels `@freestanding` (anel 0, iniciados pela imagem q
 de runtime e de biblioteca de baixo nivel. Todos tem o efeito `sys`, exceto `cpu_rdtsc` (`time`) e
 `hw_scratch_addr`, `static_arena_addr`, `static_arena_cap` (puros). Argumentos inteiros sao palavras de maquina; um
 endereco e um int comum (num programa hospedado, obtido com `buf_addr(b)`).
+Os que leem ou escrevem em um endereco (`port_*`, `mmio_volatile_*`, `mem_copy`, `mem_set`, `mem_crc64`, `atomic_xadd64`,
+`vga_puts`, `vga_fill_row`, `vga_scroll_up`) sao chamados dentro de `unsafe` ([E0201]). Um kernel usa as suas variaveis
+`@mmio` e `@port` sem ele; um lugar fora da variavel para com [T0608].
+Com `use std.mem`: `mem.turns(state, step)` e o laco de um kernel que nunca termina (`step(state)` responde `Some(next)` ou
+`None`; o que uma volta criou e nao deixou no estado e devolvido); um heap de kernel cheio para o kernel com uma mensagem;
+`unsafe mem.settle(v)` guarda so v; `mem.ring(n)` aceita de 1 a 8188 numeros.
 
 Onde rodam: **kernel** = so dentro de um kernel `@freestanding`; num programa hospedado (Linux ou Windows) a
 instrucao e privilegiada ou toca memoria fisica que o processo nao tem, e o programa para com
@@ -1254,7 +1280,7 @@ programa hospedado, igual no Linux e no Windows.
 | `port_in8(porta)` / `port_in16(porta)` / `port_in32(porta)` | o byte / word / dword lido da porta de E/S | kernel |
 | `port_out8(porta, v)` / `port_out16(porta, v)` / `port_out32(porta, v)` | v, depois de escrever os 8 / 16 / 32 bits baixos na porta | kernel |
 | `mmio_volatile_read8(a)` / `mmio_volatile_read16(a)` / `mmio_volatile_read32(a)` / `mmio_volatile_read64(a)` | os 1 / 2 / 4 / 8 bytes no endereco a, little endian, sem sinal exceto a leitura de 64 bits; antes vem um `mfence` | estavel |
-| `mmio_volatile_write8(a, v)` / `mmio_volatile_write16(a, v)` / `mmio_volatile_write32(a, v)` / `mmio_volatile_write64(a, v)` | v, depois de gravar os 1 / 2 / 4 / 8 bytes baixos em a, e entao `mfence`; um endereco em 32768..262143 (o texto do kernel) nao e escrito: um literal e o erro [K0005] dentro de uma funcao, um calculado e ignorado | estavel |
+| `mmio_volatile_write8(a, v)` / `mmio_volatile_write16(a, v)` / `mmio_volatile_write32(a, v)` / `mmio_volatile_write64(a, v)` | v, depois de gravar os 1 / 2 / 4 / 8 bytes baixos em a, e entao `mfence`; um endereco em 32768..458751 (o texto do kernel) nao e escrito: um literal e o erro [K0005] dentro de uma funcao, um calculado e ignorado | estavel |
 | `mem_set(a, byte, n)` | n, depois de escrever os 8 bits baixos de byte em n bytes a partir de a (nada quando n <= 0) | estavel |
 | `mem_copy(dst, src, n)` | n, depois de copiar n bytes para frente, um por vez (nada quando n <= 0) | estavel |
 | `mem_crc64(a, n)` | o hash FNV-1a de 64 bits dos n bytes em a, como int com sinal (nao e um CRC) | estavel |
@@ -1278,12 +1304,12 @@ a COM1 para o `print`, e um kernel termina pela porta isa-debug-exit 0xF4 e `cli
 ```lume
 let b = buf_new(24)
 let a = buf_addr(b)
-print mem_set(a, 65, 3)
-print mem_copy(a + 8, a, 3)
+print (unsafe mem_set(a, 65, 3))
+print (unsafe mem_copy(a + 8, a, 3))
 print buf_to_str(b, 8, 3)
-print atomic_xadd64(a + 16, 5)
-print atomic_xadd64(a + 16, 2)
-print mmio_volatile_read8(a + 16)
+print (unsafe atomic_xadd64(a + 16, 5))
+print (unsafe atomic_xadd64(a + 16, 2))
+print (unsafe mmio_volatile_read8(a + 16))
 print krn_slot_write(1000, 42)
 print krn_slot_read(1000)
 print static_arena_cap()
@@ -1319,6 +1345,10 @@ indice fora do buffer para o programa); `buf_len(b)` e `count(s)` sao >= 0; `buf
 `buf_h264_quant4x4` e -1..16. Uma clausula que o provador prova nao pode ela mesma parar o programa: `p + n` pode
 estourar, entao limite p e n no `requires`.
 
+Uma lei pode ter `requires` e `where` nos parametros; sao assumidos na prova. So uma funcao que se mostra pura e matematica
+numa prova: a chamada de uma funcao de estado, ou de uma que altera o seu buffer, e um valor novo em cada lugar em que e
+escrita (`next() == next()` e `runtime_checked`), e `x - x == 0` sobre f64 nao e provado.
+
 ```lume
 fn put3(b: buf, p: int, v: int) -> int
     requires p >= 0 and p <= 1000000000
@@ -1346,6 +1376,13 @@ de suporte longo: `docs/STABILITY.md`). `grad`,
 ## 10. Limites conhecidos
 
 - O runtime tem uma thread so.
+- Uma thread por vez executa codigo Lume. Um callback que C faz em outra thread roda enquanto a thread principal esta dentro de uma
+  funcao de C ou numa chamada que espera; um laco que espera um callback chama `os_sleep_ms`. Um texto que uma funcao exportada
+  devolve a C vale ate que mais 64 textos sejam devolvidos: copie para guardar por mais tempo. Uma falha apanhada por `try` pode
+  sair de uma chamada de C; a limpeza do proprio C nao roda.
+- A regra de um so dono que altera um buffer nao ve: um elemento escolhido por um numero e o que um valor de funcao desconhecido
+  responde, em codigo sem anotacoes; lugares com mais de tres nomes de profundidade; uma funcao com mais de 12 partes.
+- `std/sse`, `std/evloop` e as respostas de `std/http` lidas aos pedacos nao foram executados no macOS.
 - No maximo 6 parametros no codigo `--raw` do runtime; funcoes comuns aceitam qualquer numero.
 - Listas e registros literais constantes (tambem os aninhados) sao dados estaticos compartilhados: nunca sao alterados (valores Lume sao
   imutaveis).

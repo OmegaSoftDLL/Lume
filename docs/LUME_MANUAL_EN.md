@@ -215,8 +215,13 @@ fn area(s) = match s
     Rect(w, h) => w * h
 ```
 
+- A constructor belongs to the module that declares it. Two modules may declare `Failed`; inside each module `Failed` is its own.
+  Elsewhere write `http.Failed(..)`, `sh.ShError.Failed(..)`, or list the one you use in `use m (Failed)`. A use that sees two and
+  chooses none is [W0003]. `Cons`, `Nil`, `Some`, `None`, `Ok` and `Err` stay of the language. Printing a value shows the name as written.
+
 ## 3.3 Financial & Tabular Types (`decimal`, `money`, `table`, `query`)
-- `decimal(p, s)`     Exact fixed-point decimal with precision `p` and scale `s`.
+- `decimal(p, s)`     Exact fixed-point decimal with precision `p` and scale `s`. A whole number given to a
+                     `decimal(p, s)` parameter takes its places (`1` is `1.00`), also without `use std/decimal`.
                       A literal with a point (`1.5`, `0.10`) is a decimal; it prints as written
                       (`print 0.10` gives `0.10`) and keeps exact arithmetic through parameters,
                       lists and records (`fn avg(a, b) = (a + b) / 2.0`); an int operand is n.0;
@@ -347,6 +352,32 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
 - Linear ownership (`own T`), shared borrows (`ref T`), exclusive borrows (`mut T`)
   verified by the borrow checker (`[O0001]`..`[O0030]`) + Perceus reuse (`__perceus_reuse_1`).
 - Freestanding hardware capabilities: `cap[Page]`, `cap[Port]`, `cap[Irq]`.
+- Buffers have one owner that changes them. `b: &buf` only reads, `b: &mut buf` is the only one that uses the buffer during the call,
+  `own b` takes it; `&b` and `&mut b` are written before an argument. Without annotations the compiler works out what each function
+  changes, reads, keeps and answers, through `let`, `if`, `match`, records, lists, closures, tasks, `par for` and values of the top level.
+  While one name changes a buffer no other name of it may be used after: [O0011] one buffer given twice to a call that changes it (or
+  changed by a task or a `par for` while something uses it), [O0013] used after a change through another name, [O0014] changed through
+  `&`, [O0001] used after `own`. Take a copy with `buf_slice(b, 0, buf_len(b))`, or use one name. A connection kept in a record and used
+  by its own name as well (`let s = {db: db}`, then `db` and `s.db`) is the usual case: use one name (`s.db`), not a copy, because a copy
+  of the state of a connection is another connection.
+  Not seen by the rule: an element chosen by a number and what an unknown function value answers, in code without annotations; places
+  deeper than three names; a function with more than 12 parts (only the first name is kept); `buf_addr` under `unsafe`; `buf_shared`,
+  signals, cells and arrays, which are shared by design.
+- Borrows, resources and tasks are followed through helpers, closures and containers. The origin of a borrow goes through functions,
+  constructors and containers; it cannot be kept in an rc, arc, cell, signal, a value of the top level or a channel, also when a helper
+  stores it ([O0020], [O0021]): keep the value or clone it. A resource given to a parameter that only looks, moved to `_`, put in an rc,
+  arc, cell, signal or a list that is given away, or taken with `own` and not released on some path is [O0004]: release it, or pass it
+  with `own`. A task of the same process (`scope s` / `s.spawn`) may use arc, cell, signal, mutex and chan, but not rc ([S0001]: use arc);
+  `par for` and other processes also refuse cell, signal, weak and ptr. The locks and linear sends are followed through named closures
+  and methods ([E0305], [E0306]).
+- A weak reference never keeps the value alive. When the last owner is dropped, or when no rc or arc is reachable any more and a
+  collection has run, `w.upgrade(d)` answers `d`, and it stays that way. A routine for signals, promises or weak references that is
+  given another kind of value stops with a message. An array has 0 to 2^40 places.
+- When a `try` takes a failure, every block between the two is left as if it had ended: its `defer`, `errdefer`, `using` and `drop`
+  run, the last one first, each once. A cleanup that fails does not stop the others, and the message is that of the first failure. A
+  failure nobody takes ends the program without them; an abandoned generator and `@freestanding` code have none.
+- `spawn(e)` in a `scope` is a task, waited for where its value is used. `shard i in a..b => e` is the sum of e for a <= i < b, in
+  processes; without a range it is [P0002].
 
 ## 3.6 Pointers, layouts, C and instructions (`unsafe`)
 ```lume
@@ -374,12 +405,25 @@ fn twice(a: int) -> int
 - `ptr[T]`: `p.read()`, `p.write(v)`, `p[i]`, `p + n` (n values), `p - q`, `p.is_null()`, `p as ptr[U]`, `p as int`, `b.as_ptr()` of a buffer, `p.text()`. `rawptr` points to anything, `cstr` is a text of C,
   `null` points nowhere, `size_of[T]()` is the size. A field is read and written through the pointer.
 - Reading, writing, moving a pointer, an `asm` and a call of an `unsafe fn` are [E0201] outside of `unsafe`. `/ {unsafe}` in the row of a function says the same of the whole of it.
+- `unsafe` is required for whatever reads or writes at an address, calls the system or calls a function of C: `mmio_volatile_*`, `port_*`,
+  `mem_copy` / `mem_set`, `sys_call`, `buf_shared`, `atomic_xadd64`, `cmem_*`, `arena_alloc`, `text_wipe`, `vga_puts` / `vga_fill_row` /
+  `vga_scroll_up`, a function of C and a `pub extern` function without a body. The error [E0201] is at the call. Write `(unsafe f(..))`
+  where what the call needs is certain, or `/ {unsafe}` after the parameters, and then the callers are asked the same. `buf_get`, `buf_set`
+  and the rest of `buf_*` test their bounds and need none.
+- In a kernel, `@mmio` and `@port` variables are used without `unsafe`, because their declaration says that the address is a device; a place
+  outside of the variable stops with [T0608]. In a hosted program a variable of `@mmio` asks `unsafe` as well.
+- `lume fix --unsafe [--check] [<file|dir>...]` writes `(unsafe ..)` around every such call that is outside of one; read each line it changed.
+  The address of a buffer that a helper made and returned is [R0207]: return the buffer and take the address where it is used.
 - `@repr(c)` has the offsets of C, `@packed` no space between the fields, `@bits` a number of bits for each. The types `u8 .. i64`, `f32`, `f64`, `bool`, `[T; n]`, another layout and `ptr[T]` have a place; [T0612] names one that has not.
 - `import c "h" [as z] [link "lib"] [(names)]`: functions, structs, enums and constants. The header is looked for beside the source, in `LUME_C_INCLUDE` (folders, as in PATH) and in the folders of the system. What the header
   declares and Lume has no form for is refused only where it is used.
 - Structs go to C and come back by value. A function of C takes any number of parameters, `f32` / `f64` and `...` too. `extern "c" fn` with a body is a function C calls: its name is its address (`cmp_i32 as rawptr`).
+- One thread at a time runs Lume code. A callback C makes on another thread runs while the main thread is inside a function of C or in a call that waits; a loop that waits for
+  a callback calls `os_sleep_ms`. A text an exported function returns to C stays valid until 64 more texts have been returned: copy it to keep it longer. A failure caught by `try`
+  may leave a call of C; C's own cleanup does not run. Bindings made by `lume agent bind` and `lume adapt c` call the
+  function of C inside `unsafe`.
 - `asm` takes the form of Intel, or of AT&T when it has a `%`; `{name}` is an operand, `name = value` goes in, `name = own v: T` comes out, `clobber rcx` is lost.
-- `lume audit unsafe <file> [--all] [--json] [--deny]` lists every such line of a program: `unsafe`, `asm`, `extern "c"` (functions of C and the callbacks C calls), `import c`, calls of the system, `buf_addr`, the chameleon (`chameleon_*`, `cabi_*`), memory shared with other processes (`buf_shared`), memory at an address (`cmem_*`, `mmio_*`, `load*` / `store*`) and `sym_addr`; `--json` gives them as rows, `--deny` ends with status 1 when the program itself has one (for CI). `buf_get` / `buf_set` and the rest of `buf_*` test their bounds and are safe.
+- `lume audit unsafe <file> [--all] [--json] [--deny]` lists every such line of a program: `unsafe`, `asm`, `extern "c"` (functions of C and the callbacks C calls), `import c`, calls of the system, the chameleon (`chameleon_*`, `cabi_*`), memory shared with other processes (`buf_shared`), memory at an address (`cmem_*`, `mmio_*` and the other builtins that ask `unsafe`) and calls of a function that says `unsafe`: what the compiler asks `unsafe` for, and the chameleon; `--json` gives them as rows, `--deny` ends with status 1 when the program itself has one (for CI). `buf_get` / `buf_set` and the rest of `buf_*` test their bounds and are safe.
 
 # CHAPTER 4: CONTRACTS, LAWS & FORMAL VERIFICATION
 
@@ -403,6 +447,12 @@ law clamp_implication(x: int, lo: int, hi: int) =
 - Implication Idiom (`if P then Q else 1 == 1`): Express logical implication $P \implies Q$
   inside `law` declarations using `if P then Q else 1 == 1`, which reduces directly to
   decidable `QF_LIA` branches in both `lcaas.src` and the standalone proof kernel `lcert.src`.
+- A law may have `requires` clauses and an inline `where` on its parameters; they are assumed when it is proven:
+  `law l(x: int) requires R = B` is `if R then B else true`. `ensures`, `terminates` and a `where` of the result are refused on a law, and
+  `requires` on a temporal law (`always`, `eventually`, `until`, `leads_to`): put the condition in its first argument ([P0002]).
+- State is no mathematics. Only a function shown to be pure is taken as a function of its arguments in a proof. A call of any other, and
+  of one that changes its buffer, is a new value at each place it is written: `next() == next()` is `runtime_checked`, never `proven`, and a
+  certificate that says otherwise is rejected by `lume verify-cert`. `x - x == 0` over f64 is not proven either (NaN).
 - Bounded products (QF_NIA by relaxation): `x * y` where `requires` bounds both factors (`dt >= 0 and dt <= 60000
   and rate >= 0 and rate <= 10000000000`) is bound by the four McCormick inequalities, so `ensures result <=
   600000000000` of `dt * rate / 1000` is proven by `lume prove` and certified by `lume certify`; a product with an
@@ -478,6 +528,20 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   `fs`. `use dns` functions are `{io, net, fs, time, panic}`. `f64` and the
   `f64_*` builtins are pure (no effect). The hardware builtins (`port_*`,
   `mmio_volatile_*`, `cpu_*`, `vga_*`, `mem_copy` / `mem_set` / `mem_crc64`, `sys_call`) are `sys`; `cpu_rdtsc` is `time`.
+- Global state and the effect `global`. A `let` of the top level is a constant: every function reads it, and reading it has no
+  effect. A `var` of the top level is for the top level only: a function that assigns it is refused ([R0209]). For state that
+  functions change, keep a value that can change in a `let`:
+  `let hits = cell(0)`
+  `fn hit() -> int / {global} = let _ = hits.set(hits.get() + 1) in hits.get()`
+  The same holds for `signal`, `buf_new(n)`, an arena, and a record, list or closure that holds one. Who reads or changes it has
+  the effect `global`, also through the functions and lambdas it calls. It is inferred when no row is written; `/ pure`, or a row
+  without it, is [E0200]. `shard`, `par for` and `kernel fn` refuse it; `interrupt` and `realtime` rows name it too. A cell given as
+  a parameter, or made and given out, is `alloc`; one used only inside the function is no effect.
+  Why no global `var`: any line could change it and no signature would say so. With `global` the signature tells it, a test can
+  give the state as a parameter, and the prover knows that two calls are two values: `hit() == hit()` is never proven.
+  Each process has its own copy: after `os_fork`, in the workers of `httpd` and in the turns of `par for`, only the process that
+  made a change sees it. To share, use `shared_words` or `shared_box` (std/sync), `buf_shared` with `atomic_xadd64` (both under
+  `unsafe`), a pipe, a file or a database.
 - Custom effects are declared with `effect Name { fn op(...) -> T }` and handled via
   `handle expr with { ... }`.
 
@@ -499,6 +563,27 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     operation such as `+`, `slice` or `buf_to_str`), so after the last use of a key and a collection no copy of it stays.
     `heap_copies(b)` (use std/arena) counts the places of the heap and arenas that hold the bytes of the buffer b besides b:
     a test asserts it is 0 (tests/runtime/secret_wipe_ok.src). Registers and the stack are not counted.
+  - `arena_take(a, n)` gives a reference to n zero bytes. Read and write it with `arena_u8(r, i)` ..
+    `arena_i64`, `arena_put_u8(r, i, v)` .., `arena_put_buf(r, i, b, off, n)`, `arena_get_buf(r, i, b, off, n)`,
+    `arena_put_text(r, i, s)`, `arena_text(r, i, n)`, `arena_fill(r, i, n, v)`; `arena_sub(r, i, n)` is a part
+    of it. Every use is checked: after `arena_reset` or `arena_destroy`, or past an end, the program stops with
+    status 12. `arena_alive(r)` says 1 or 0 without a stop. `arena_u64` and `arena_i64` give the same 64 bits.
+    `arena_alloc` answers a raw address and is called inside `unsafe`.
+  - `with alloc = a in body` (a from std/arena `arena_new`): what the body creates belongs to the arena until
+    the body ends. The result, and anything stored outside, stays valid; the rest is freed and zeroed at once,
+    also when a try outside catches an error. All the bytes the body asks for count in the capacity; past it the
+    program stops with exit 12. With `arena_mark_secret` its memory is also locked, so it does not go to the swap
+    file (Linux, Windows, macOS), and is left out of core dumps on Linux and of Windows Error Reporting. A system
+    may refuse; the program goes on. The end looks at the whole live heap: use it around a piece of work, not in a
+    tight loop. The value given must be a live arena of std/arena: any other stops with 'invalid arena handle', exit 12.
+  - Keys. After every `crypto_` builtin and after the outermost function that handles a secret (a parameter `secret` or
+    `secret_*`, `@secret`, `ct_*`), also when it stops with an error, the stack it used and the registers are zeroed.
+    `let secret_k = ..` zeroes a new text or buffer at the end of its scope when nothing else has it. `buf_wipe(b)` zeroes a
+    buffer; `(unsafe text_wipe(s))` a text, for every name it has. `stack_copies(b)` (use std/arena) counts what is left in
+    the stack. Copies made by `+` and `slice` wait for the collector. `tls_close` zeroes the connection, received bytes not
+    yet read included.
+  - The memory of a frozen arena may be given to the system or to C: its page comes back first. What a frozen arena stores
+    counts in `LUME_HEAP_CAP`, and `arena_freeze` answers 0 when it does not fit.
   - `arena_reset(a)` / `arena_destroy(a)`
   - `heap_stats()`               Query live heap allocations and bytes
   - `lume run --memory <file.src>` Measure peak RSS memory in KB
@@ -510,6 +595,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     times the live bytes, never under 8 MiB: a smaller headroom trades time for memory; under 64 KiB
     counts as 64 KiB); `LUME_GC=on|off`; `LUME_GC_STRESS=<n>` collects on every n-th allocation;
     `LUME_CRASH_FILE=<path>` keeps each stop on an error, with its calls, in that file.
+  - `LUME_GC_VERIFY=on` makes a second program look at every collection: what is reachable is worked out again by
+    another algorithm, and the free lists, the wiping and the sums are checked; the first difference stops the program
+    with exit 12. A number from 16 to 4194304 also makes the mark stack that many bytes, so that it runs full. Any other
+    value stops the program with exit 12. A collection takes about three times as long.
 
 ## 5.3 Tamper-Evident E-Capsules (`std.capsule` & `lume capsule`)
 - Seal execution traces, inputs, outputs, and SHA-256 digests into reproducible capsules:
@@ -754,6 +843,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   - Native VGA Console (`0xB8000` + CRT `0x3D4`/`0x3D5`): `vga_puts(row, col, attr, text)`,
     `vga_fill_row(row, attr, ch_ascii)`, `vga_scroll_up(top_row, bot_row, attr)`,
     `vga_set_cursor(row, col)`
+    (`vga_puts`, `vga_fill_row` and `vga_scroll_up` are called inside `unsafe`; they stay on the screen)
   - CPU, MSR & SMP: `cpu_cli()`, `cpu_sti()`, `cpu_hlt()`, `cpu_pause()`, `cpu_mfence()`,
                     `cpu_rdtsc()`, `cpu_rdmsr(msr)`, `cpu_wrmsr(msr, val)`, `cpu_read_cr3()`,
                     `cpu_write_cr3(v)`, `cpu_invlpg(va)`, `cpu_idt_init()`, `cpu_smp_boot_ap(v)`
@@ -764,6 +854,13 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   - Block Memory, Integrity & O(1) Kernel State: `mem_copy(dst, src, len)`, `mem_set(dst, b, len)`,
     `mem_crc64(addr, len)` (64-bit FNV-1a anti-rootkit page integrity), `krn_slot_write(idx, val)`,
     `krn_slot_read(idx)` (zero-allocation 1024-slot kernel state table)
+  - Kernel memory (`use std.mem`): the heap of a kernel is one stretch of almost 2 MiB and is not used again by itself; a full
+    heap stops the kernel with a message. `mem.turns(state, step)` is the loop of a kernel that never ends: `step(state)` answers
+    `Some(next)` or `None`; what a turn made and did not leave in the state is given back. `unsafe mem.settle(v)` keeps only v.
+    `mem.ring(n)` takes 1 to 8188 numbers. The stack of a kernel is 64 KiB and its BSS at most 172032 bytes.
+  - `@stack_bound(N)` before a function: with everything it calls, the function needs at most N bytes of stack, or the build
+    fails with the measured number ([E0211]). x86-64 Linux, Windows, macOS and kernels; refused on other targets and with
+    `--protect` ([E0212]). Signals, interrupts and the path of a program that is ending are not counted.
 - Failure:  `ctfail(msg)` (prints message to stderr and exits with non-zero code)
 
 ## 6.2 Standard Library Modules (`use <module>`)
@@ -813,6 +910,22 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
 - `use db`             Multi-way B+Tree + ACID WAL crash-recovery engine & SQL query executor
                        (`+/- 10^12` 64-bit scan bounds, nested `db_begin_tx` guard, and `BMInner`
                        separator subtree pruning, `6/6` `QF_LIA` proofs)
+- `use std/http`       An answer read by pieces: `http_open(method, url, headers, body, ms)` answers when the headers came,
+                       `{ok, status, headers, why, err}`; `http_read(s, ms)` gives the next piece, `{k, data, why, err}` with k
+                       "data", "none" (nothing came in that time; ms 0 does not wait), "end" or "error"; `http_close(s)` at
+                       any time. Plain and TLS, HTTP/1.1; an answer in gzip is refused. Not run on macOS.
+- `use std/sse`        A stream of events (Server-Sent Events): `sse_open(method, url, headers, body, sse_options())`,
+                       `sse_next(s, ms)` gives `{k, event, data, id, err, why}` with k "event", "none", "end" or "error",
+                       `sse_close(s)`. `again` in `sse_options()` makes the connection again with the header Last-Event-ID
+                       (leave it at 0 for a request that costs or changes something). JSON in lines: `lines_new`, `lines_in`,
+                       `json_lines_in`. Tested against local servers, no real provider; not run on macOS.
+- `use std/evloop`     One loop for streams of HTTP and TLS, child programs, terminals, sockets, lanes, timers and a window, in
+                       one wait: `loop_new()`, then `loop_sse`, `loop_http`, `loop_child`, `loop_pty`, `loop_every`, `loop_after`,
+                       `loop_lane`, `loop_window`, `loop_door`, `loop_listen`, `loop_conn`, `loop_fd`, `loop_aside`, each with
+                       `f(state, event) -> state`; `loop_write`, `loop_shut`, `loop_cancel`, `loop_stop`, `loop_run(l, state)`;
+                       `loop_turn`, `loop_due`, `loop_handles` for a loop of your own. An error of one source does not stop the
+                       others (`loop_errors(l)`). Work for the processor goes to `std/lane`. `loop_new()` starts one or two
+                       helper processes. Not run on macOS.
 - `use net`            Full TCP/IP, Wireshark Multi-Layer Dissector (`wireshark_dissect_frame`,
                        `wireshark_filter_match`, `.pcap` reader/writer), L2/L3/P4 Switch Firmware
                        Engine (IEEE 802.1Q VLAN admission fix, 802.1w RSTP, CAM/MAC learning, MPLS,
@@ -1569,6 +1682,13 @@ named by LUME_TEST_BROWSERS.
                                          `--corpus=<dir>` inputs to begin with, where the new ones are kept,
                                          `--replay=<file>` runs one input again, `--coverage=<mod>,..` the
                                          modules of the library that lead it too
+  lume fix --unsafe [--check] [<file|dir>...]  Write `(unsafe name(..))` around every call of what asks `unsafe` (a builtin
+                                         that reads or writes at an address, a function of C, a function that says
+                                         `unsafe`) and is outside of one, in the sources of the folders given (the
+                                         current one by default); the number is printed for each file. --check changes
+                                         nothing (status 1 when a source would change). Review each line it changed
+  lume run <file.lumb>                   Run a bytecode file made by `lume build -o X.lumb`; a contract that does not
+                                         hold ends with status 3, a file that cannot be read is [T0902]
   lume expand <source.src>               The program after its macros, its `when` and its `comptime` blocks (`--target <target>`)
   lume audit unsafe <source.src> [--all] [--json] [--deny]  Every line of the program with unsafe code (`unsafe`, `asm`,
                                          functions of C, calls of the system, addresses, the chameleon, memory at an
@@ -2011,13 +2131,16 @@ print run_lumeputer_demo()
 | `[T2002]` | Type Check           | A function returns a type other than the one it declares. Fix the body or the declared return type. |
 | `[E0200]` | Algebraic Effects    | Impure operation (`io`, `fs`, `net`, `arena_new`, `embed`) called inside a `/ pure` function. Remove `/ pure` or add the required effect to the function signature. |
 | `[O0001]` | Ownership / Borrow   | Use-after-move, double-close of file handle, or conflicting mutable borrow (`mut`). Clone or restructure ownership scope. |
+| `[E0201]` | Unsafe               | Memory at an address, a call of the system or a function of C used outside `unsafe`. Write `(unsafe f(..))`, or `/ {unsafe}` after the parameters; `lume fix --unsafe FILE` writes the word, then review each line. |
+| `[O0011]` `[O0013]` `[O0014]` | Buffers, one writer | A buffer given twice to a call that changes it, used after a change through another name, or changed through `&`. Use one name, or copy plain data with `buf_slice(b, 0, buf_len(b))`. |
+| `[E0211]` `[E0212]` | Stack Bound | The function needs more stack than its `@stack_bound(N)` (the message has the number), or there is no x86-64 code to measure. Raise N or cut the calls; remove the attribute for other targets and `--protect`. |
 | `[V0001]` | Contract / Law Proof | `requires`/`ensures` contract or `law` refuted by `QF_LIA` solver. Inspect the printed counterexample or run `lume heal <file.src>`. |
 | `[V0002]` | WCET Cycle Bound     | Function exceeds `@bound(cycles: N)` budget or uses unbounded recursion in `@interrupt`. |
 | `[I0003]` | Polyglot / C Interop | Unsafe or unsupported foreign declaration in `lume adapt c` or `lchameleon` (`unverified[T] -> verified[T]`). Add explicit `QF_LIA` bounds or `@repr(c)`. |
 | `[I0275]` | WASM Sandbox         | A WebAssembly module handed to the capability sandbox imports an ungranted host capability (`path_open`, `sock_*`), declares memory outside `1..16` pages, or is malformed. |
 | `[C0271]` | Comptime Embed       | `comptime embed("...")`: the path is not a string, is empty, contains `..`, or names a missing file. |
 | `[D0273]` | Table Schema         | `comptime table_schema(T)`: `T` is not a nominal record type, or a column has an unsupported type or an invalid money currency. |
-| `[K0005]` | Bare-Metal W^X / DMA | `mmio_volatile_write*`, `mem_copy`, or `mem_set` targets `.text`/`.rodata` (`[0x8000..0x3FFFF]`), including symbolic/affine `base + off`. Use a safe DMA RAM buffer (`>= 0x40000`). |
+| `[K0005]` | Bare-Metal W^X / DMA | `mmio_volatile_write*`, `mem_copy`, or `mem_set` targets `.text`/`.rodata` (`[0x8000..0x6FFFF]`), including symbolic/affine `base + off`. Use a safe DMA RAM buffer (`>= 0x70000`). |
 | `[K0006]` | Kernel Stack Safety  | Unbounded mutual recursion cycle (`f -> g -> f`) in `@freestanding` / `kernel_boot_entry` module. Use tail-loop state or bounded iteration. |
 | `[C0009]` | Constant-Time Crypto | Secret-dependent `if`/`match` branch, variable-latency `/` or `%`, short-circuit `and`/`or`, or secret-indexed memory lookup. Secrets are parameters named `secret` or `secret_*`; in a function whose name starts with `ct_` every parameter is a secret (only the `secret*` ones when it has some), so `fn ct_size(n) = if n == 0 then 1 else 2` fails and `fn size(n) = ...` passes. Use bitwise XOR/OR mask accumulation, or drop the `ct_` prefix when the function handles no secret. |
 | `[C0010]` | Machine Constant-Time | `lume tv`: the emitted code of a `@secret fn`, or of a routine it reaches by `call`, holds a conditional branch, a division or a memory access outside frame and stack. Write the function as a constant-time kernel (`@secret` + `@no_alloc`). |
@@ -2046,7 +2169,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume audit <unsafe> [--all] [--json] [--deny] unsafe <source.src> [--all] [--json] [--deny]    [experimental]
   lume expand [--target] <source.src>    [experimental]
   lume explain <name>    [stable]
-  lume fix [--imports] [--words] [--check] [file|dir]...    [experimental]
+  lume fix [--imports] [--words] [--unsafe] [--check] [file|dir]...    [experimental]
   lume new saas <directory>    [experimental]
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]

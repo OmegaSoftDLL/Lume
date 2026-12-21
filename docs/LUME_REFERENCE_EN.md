@@ -175,6 +175,19 @@ Since 2026.51.18. These forms work on every system that the native compiler reac
 | `rc(v)`, `arc(v)`, `r.downgrade()` | a value with several owners: the count goes up where the name is given to another name, a list or a record, and down where a name ends; the last one drops the value (`impl Drop`). `r.strong_count()`, `r.get()`, `r.drop()`; `w.upgrade(other)` of a `weak`. Fields, methods, indexes and loops take the value inside |
 | `cell(v)` | a place whose value changes: `c.get()`, `c.set(v)`; type `cell[T]` |
 | `mutex(v)`, `rwlock(v)`, `atomic(n)` | with `use std/sync`: `using g = m.lock()` then `g.get()`, `g.set(v)`; `m.with(f)`, `m.update(f)`; `l.read()`, `l.write()`; `n.add(1)`, `n.cas(old, new)`, `n.load()`. Types `mutex[T]`, `rwlock[T]`, `atomic[int]` |
+| `shared_words(n)` | n whole numbers that processes change together, each operation at once: `load store add sub swap cas max min wait len`. Make it before the processes start |
+| `shared_box(bytes, v)` | any value under a lock, for processes: `load`, `store`, `update(f)`, `with(f)`, `lost()`. A process that ends while it has it leaves the last whole value and the next one goes on |
+| `weak` (`r.downgrade()`) | a weak reference never keeps the value alive: when the last owner is dropped, or when no rc or arc is reachable any more and a collection has run, `w.upgrade(d)` answers `d`, and it stays that way |
+| `b: &buf`, `b: &mut buf`, `&b`, `&mut b`, `own b` | a buffer has one name that changes it or any number of names that read it, in code with and without annotations: [O0011] given twice to a call that changes it, [O0013] used after a change through another name, [O0014] changed through `&`, [O0001] used after `own`. Copy plain data with `buf_slice(b, 0, buf_len(b))`, or use one name |
+| `(unsafe f(..))`, `/ {unsafe}`, `unsafe fn` | required for whatever reads or writes at an address, calls the system or calls a function of C ([E0201], at the call). `lume fix --unsafe FILE` writes it, `lume audit unsafe FILE` lists it. In a kernel, `@mmio` and `@port` variables need none; a place outside of the variable stops with [T0608] |
+| `/ {global}` | the effect of a function that reads or changes state of the top level (a `cell`, a `signal`, a buffer or an arena in a `let`, or a record, list or closure that holds one), also through what it calls. Inferred when no row is written; `/ pure`, or a row without it, is [E0200]; `shard`, `par for` and `kernel fn` refuse it. A `var` of the top level assigned in a function is [R0209]. Each process has its own copy of the state |
+| `with alloc = a in body` | with `use std/arena`: what the body creates belongs to the arena `a` until the body ends; the result, and anything stored outside, stays valid, the rest is freed and zeroed at once. The bytes the body asks for count in the capacity (exit 12 past it). Another value than a live arena stops with 'invalid arena handle' |
+| `let secret_k = ..`, `buf_wipe(b)`, `(unsafe text_wipe(s))` | keys: a new text or buffer of a `secret_` name is zeroed at the end of its scope when nothing else has it; the stack and the registers are zeroed after every `crypto_` builtin and after the outermost function that handles a secret. `buf_wipe(b)` zeroes the bytes of b and answers b; `text_wipe(s)` answers 1 when the bytes of the text were zeroed where they are (every other name of the same text sees the zeros), 0 for a literal of the program or a text of up to 7 bytes. `stack_copies(b)` (std/arena) counts what is left in the stack |
+| `defer`, `errdefer`, `using`, `drop` under a `try` | when a `try` takes a failure, the cleanups of every block between the two run, the last one first, each once; a cleanup that fails does not stop the others. A failure nobody takes ends the program without them |
+| `spawn(e)`, `shard i in a..b => e` | in a `scope`, `spawn(e)` is a task, waited for where its value is used; `shard i in a..b => e` is the sum of e for a <= i < b, in processes |
+| `law l(x: int) requires R = B` | a law assumes its `requires` and the `where` of its parameters when it is proven. `ensures`, `terminates` and a `where` of the result are refused on a law, `requires` on a temporal law ([P0002]) |
+| `@stack_bound(N)` | the function, with everything it calls, needs at most N bytes of stack, or the build fails with the number ([E0211]). x86-64 Linux, Windows, macOS and kernels; [E0212] on other targets and with `--protect`. Signals, interrupts and the path of a program that is ending are not counted |
+| `http.Failed(..)`, `sh.ShError.Failed(..)`, `use m (Failed)` | a constructor belongs to the module that declares it: two modules may declare one name, and inside each the plain name is its own. A use that sees two and chooses none is [W0003]. Printing, messages and JSON show the name as written |
 | `query t where a > 1 order by b desc select (a, sum(c) as total) limit 10` | with `use std/data`: over a list, a `table[T]` or a table of a database, the same words: `join u on ..`, `left join`, `where`, `group by`, `having`, `order by`, `select`, `distinct`, `limit`, `offset`. A name is a column of the row, checked against its type; `t.a` says whose ([P0009], [T0612]). The result is a list |
 | `table[T]()`, `index t by a, b`, `unique index t by a`, `persist table[T] t at "path" key a` | with `use std/data`: a typed table, its indexes, and a table in a file whose changes are whole or are not there. `table[T].in_db(pgsql_source(db), "name")` is a table of PostgreSQL, SQLite (`sqlite_source`) or DuckDB (`duckdb_source`): a `query` over it runs there |
 | `let i = index t by city, balance desc` | an index as a value: the rows in that order, also after a change of `t`. `i.seek(key)` (Some(row) or None), `i.seek_soft(key)` (the first not before it), `i.range(from, to)`, `i.rows()`, `for row in i`; a key of several columns is `(a, b)`, and its first columns alone are a key too. `i.cursor()`: `top`, `bottom`, `skip(n)`, `seek`, `row`, `pos`, `eof`, `bof`, `refresh` |
@@ -365,15 +378,18 @@ both checked by the examples gate on every release.
 | `D0405` | symbol or address not in the `.lsym` sidecar | lume symbolize | - |
 | `E0001` | internal: a compiler error the analyser could not classify | analyser | - |
 | `E0002` | internal: an analysis stopped (report it with the program) | analyser | - |
-| `E0200` | an effect the signature does not declare (`/ pure`, kernel, ISR, shard, capability) | compiler | `E0200_effect_of_pure_fn` |
+| `E0200` | an effect the signature does not declare (`/ pure`, kernel, ISR, shard, capability), state of the top level (`global`) included | compiler | `E0200_effect_of_pure_fn`, `E0200_state_of_the_top_level` |
+| `E0201` | memory at an address, the system or a function of C used outside `unsafe` | compiler | `E0201_address_without_unsafe` |
 | `E0210` | `@no_alloc` code that may allocate (an unbounded int, a call that allocates) | compiler | `E0210_no_alloc_unbounded` |
+| `E0211` | a function needs more stack than its `@stack_bound(N)`, or its stack cannot be told (the message has the measured number) | lume build (lstack) | - |
+| `E0212` | `@stack_bound` where there is no x86-64 code to measure (another target, `--protect`), or on a function it cannot be measured for | compiler, driver | - |
 | `E0305` | a value used after `chan_send_linear` moved it (immediates copied around it are fine) | compiler | `E0305_linear_used_after_send` |
 | `E0306` | locks out of rank order, a lock held at return, or an actor wait cycle | compiler | `E0306_lock_never_released` |
 | `I0002` | a WASM-exported function outside the scalar i64 fragment | analyser | - |
 | `I0003` | unsupported or duplicate C declaration in a header | lume adapt | - |
 | `I0004` | a function exported to C (`pub extern "c" fn`) with more than 6 parameters | compiler | - |
 | `I0275` | target-specific interop refusal | ltarget | - |
-| `K0005` | physical write into the kernel text/rodata range [32768..262143] | analyser | `K0005_write_into_kernel_text` |
+| `K0005` | physical write into the kernel text/rodata range [32768..458751] | analyser | `K0005_write_into_kernel_text` |
 | `K0006` | mutual recursion in a freestanding kernel | analyser | `K0006_kernel_mutual_recursion` |
 | `K0007` | a kernel-only builtin (port I/O, MSRs, cli / sti / hlt, CR3, invlpg, IDT, interrupts, AP boot, task switch, `vga_*`) in a hosted program | compiler | `K0007_kernel_builtin_in_hosted` |
 | `K0010` | certificate for another source (hash mismatch) | lcert | - |
@@ -406,12 +422,13 @@ both checked by the examples gate on every release.
 | `N0400` | `grad` / `jvp` / `vjp` of a function outside the differentiable fragment | compiler | `N0400_autodiff_division` |
 | `O0001` | use of a moved value | compiler | `O0001_use_after_move` |
 | `O0002` | move out of a borrowed parameter | compiler | `O0002_move_from_borrowed` |
-| `O0004` | a resource never released, returned or passed on | compiler | `O0004_resource_dropped` |
+| `O0004` | a resource never released, returned or passed on: also one given to a parameter that only looks, moved to `_`, put in an rc, arc, cell, signal or a list given away, or an `own` parameter not released on some path | compiler | `O0004_resource_dropped` |
 | `O0010` | immutable binding borrowed as `mut` | compiler | `O0010_immutable_to_mut` |
-| `O0011` | one value borrowed `mut` and read in the same call | compiler | `O0011_conflicting_borrows` |
+| `O0011` | one value borrowed `mut` and read in the same call; one buffer given twice to a call that changes it, or changed by a task or a `par for` while something uses it | compiler | `O0011_conflicting_borrows` |
 | `O0012` | an `own` parameter given an argument without `own` | compiler | `O0012_missing_own` |
-| `O0013` | a move or mutation while a borrow is live | compiler | `O0013_move_while_borrowed` |
-| `O0020` | a borrow of a local escapes its function | compiler | `O0020_borrow_escapes` |
+| `O0013` | a move or mutation while a borrow is live; a buffer used after a change through another name | compiler | `O0013_move_while_borrowed` |
+| `O0014` | a buffer that may only be read (`&`) is changed | compiler | `O0014_write_through_shared` |
+| `O0020` | a borrow of a local escapes its function, also through a helper, a constructor or a container (an rc, arc, cell, signal, a value of the top level, a channel) | compiler | `O0020_borrow_escapes` |
 | `O0021` | a `pub fn` returns a borrow without `from PARAM` | compiler | `O0021_borrow_without_origin` |
 | `O0030` | heap allocation in `@freestanding` code without `with alloc` | compiler | - |
 | `P0001` | a delimiter still open at the end of the file | compiler | `P0001_unclosed_at_end` |
@@ -441,10 +458,10 @@ both checked by the examples gate on every release.
 | `R0206` | a capitalized name in a pattern is read as a variable (it is a constructor: the arm never runs) | compiler | `R0206_capitalized_pattern_name` |
 | `R0207` | `buf_addr(f(...))`: the address of a buffer nothing holds (the collector may free it) | compiler | `R0207_address_of_unnamed_buffer` |
 | `R0208` | a name of a module imported with a list, `use m (a, b)`, that is not in the list (or a listed name the module does not define) | bundler | `R0208_unlisted_import` |
-| `R0209` | a name that would hide a variable the block changes, or a name that cannot change there | compiler | `R0209_hides_a_variable` |
+| `R0209` | a name that would hide a variable the block changes, or a name that cannot change there (a `var` of the top level assigned in a function: use a `cell`, or a parameter and a result) | compiler | `R0209_hides_a_variable`, `R0209_var_of_the_top_level` |
 | `R0210` | an argument or a part by a name that is not there, given twice, or before one by place | compiler | `R0210_no_such_parameter` |
 | `R0211` | `type T = schema "file"` with a file that is missing, does not fit, or holds more than one type | driver | `R0211_schema_file` |
-| `S0001` | spawn outside a scope, or capturing a non-Send or `var` value | compiler | `S0001_spawn_captures_var` |
+| `S0001` | spawn outside a scope, or capturing a non-Send or `var` value (an rc in a task, also inside a record, a list or a closure: use arc) | compiler | `S0001_spawn_captures_var` |
 | `T0001` | type error (argument, branch or return of another type) | compiler | `T0001_type_error` |
 | `T0300` | tensor shapes that do not agree | compiler | `T0300_tensor_shape` |
 | `T0400` | an impl leaves out a method of its trait | compiler | `T0400_impl_missing_method` |
@@ -483,7 +500,7 @@ both checked by the examples gate on every release.
 | `V0005` | a temporal law (`always`, `eventually`, `until`, `leads_to`) refuted | prove | `V0005_temporal_law_refuted` |
 | `W0001` | a credential literal in the source (`sk-`, `ghp_`, `AKIA`, PEM) | compiler | `W0001_hardcoded_secret` |
 | `W0002` | a secret literal found by the protection scan | lume protect | - |
-| `W0003` | a program function has the name of an imported one | compiler (error) | `W0003_duplicate_name` |
+| `W0003` | a program function has the name of an imported one, or a constructor two visible modules declare is used without choosing one | compiler (error) | `W0003_duplicate_name` |
 | `W0004` | f64 and int mixed in one expression | compiler (warning) | `W0004_f64_int_mix` |
 | `W0005` | call to a function marked `## Deprecated:` in another module | compiler (warning) | - |
 | `W0064` | a program without the hosted start-up (a kernel image) for Windows | lumec --win64 | - |
@@ -530,7 +547,7 @@ B
 124
 8
 16
-1
+true
 0
 c
 3
@@ -582,8 +599,7 @@ failed: too big
 `buf_new(n)` (n bytes, all zero), `buf_len(b)`, `buf_get(b, i)` (0..255), `buf_set(b, i, v)` (answers b),
 `buf_get_u64le(b, off)` / `buf_set_u64le(b, off, v)` (8 little-endian bytes at off as a signed 64-bit int),
 `buf_copy(dst, d_off, src, s_off, n)` (src a buffer or a string: a frame that arrives as a string goes into an
-existing buffer without a new one), `buf_slice(b, off, n)`, `buf_from_str(s)`, `buf_to_str(b, off, n)`, `buf_wipe(b)` (every byte zero; for a key after its last use),
-`text_wipe(s)` (the same for the bytes of a text of the heap, inside `unsafe`: every other name of that text sees the zeros),
+existing buffer without a new one), `buf_slice(b, off, n)`, `buf_from_str(s)`, `buf_to_str(b, off, n)`,
 `buf_addr(b)` (the address of byte 0, for system calls). An index outside the buffer or a value outside
 0..255 stops the program. `buf_shared(n)` is a buffer in memory shared with the processes `os_fork` starts
 afterwards (what one writes, all read). With `use par`: `par_pool(n, fn(k, job) => ...)` starts n worker processes
@@ -737,7 +753,7 @@ print f64_pow(f64(2), f64(10))
 ```
 ```output
 5.0
-1
+true
 0.3333333333333333
 2.50
 1
@@ -809,8 +825,8 @@ print os_getenv("LUME_SURELY_UNSET_VAR") == ""
 hi
 1
 0
-1
-1
+true
+true
 ```
 
 Directories, ranges, renames and modes (stable unless the row says otherwise; a path is relative to the current
@@ -1047,7 +1063,7 @@ print net_tcp_connect(47541)
 7
 ping
 1
-1
+true
 4
 -1
 ```
@@ -1129,6 +1145,9 @@ AP boot, task switch, `vga_*`) are refused in a hosted program with [K0007].
 | `deflate` | `inflate_buf` (refuses what zlib refuses), `deflate_level(b, off, n, level)` (zlib's algorithm and parameters for levels 1-9: hash chains, lazy matching from level 4, a block every 16383 symbols written in the smallest of stored / fixed / dynamic Huffman; 0 = stored), `deflate_buf` (level 6), `zlib_decompress` / `zlib_compress` / `zlib_compress_level`, `gunzip` / `gzip` / `gzip_level`, `gunzip_str` / `gzip_str` (Adler-32 / CRC-32 checked); with a limit on the decompressed size, `inflate_buf_max(b, off, n, max_out)`, `zlib_decompress_max(b, n, max_out)`, `gunzip_max(b, n, max_out)`, `gunzip_str_max(s, max_out)`: ok 0 and err "output larger than the limit" as soon as the output would pass `max_out`, and no more than `max_out` + 259 bytes are ever allocated for it (use these on data you did not write); sizes within 0.1 % of zlib at the same level | stable |
 | `zstd` | `zstd_decompress(b, n)` -> `{ok, buf, n, err}` (RFC 8878: every frame, raw / RLE / compressed blocks, Huffman and FSE, repeat offsets, skippable and concatenated frames, content size and XXH64 checksum checked; dictionaries refused), `zstd_compress_level(b, n, level)` / `zstd_compress` (level 3: one frame with the content size and the checksum, raw / RLE / compressed blocks of up to 128 KiB; `zstd -d` reads it), `zstd_decompress_str` / `zstd_compress_str`, `xxh64_buf` / `xxh64` -> `{hi, lo}`, `xxh64_hex` | stable |
 | `http` | `http_get`, `http_post`, `http_request(method, url, headers, body, ms)`, `http_header`: chunked, gzip, redirects, deadlines; `https://` through `tls`. `http_request_policy(method, url, headers, body, http_policy(ms, max_bytes, transport))`: an answer larger than max_bytes is refused on the wire and after gzip; transport `"https"` (every hop, redirects included), `"https+loopback"` or `"any"`. A method, address or header carrying a line end is refused before anything is sent | stable |
+| `http` (an answer by pieces) | `http_open(method, url, headers, body, ms)` answers when the headers came: `{ok, status, headers, why, err}`. `http_read(s, ms)` gives the next piece: `{k, data, why, err}` with k `"data"`, `"none"` (nothing came in that time; ms 0 does not wait), `"end"` or `"error"`. `http_close(s)` at any time. Plain and TLS, HTTP/1.1; an answer in gzip is refused. In a task of the language (`s.spawn`) `http_read`, `sse_next` and `net_wait` let the other tasks go on. Not run on macOS | experimental |
+| `sse` | a stream of events read as it comes (Server-Sent Events): `sse_open(method, url, headers, body, sse_options())`, `sse_next(s, ms)` -> `{k, event, data, id, err, why}` with k `"event"`, `"none"`, `"end"` or `"error"` (ms 0: do not wait, -1: as long as it takes), `sse_close(s)`. `again` in `sse_options()`: how many times in a row the connection is made again, with the header Last-Event-ID (leave it at 0 for a request that costs or changes something). Bytes from anywhere: `sse_new(max)` / `sse_in(p, bytes)`; JSON in lines: `lines_new(max)` / `lines_in(q, bytes)`, `json_lines_in(q, bytes)`. Tested against local servers, no real provider; not run on macOS | experimental |
+| `evloop` | one loop for a program that does many things at once, in one wait: `loop_new()`, then the sources, each with `f(state, event) -> state` and each answering its number: `loop_sse`, `loop_http`, `loop_child` / `loop_child_with`, `loop_pty`, `loop_every(l, ms, f)`, `loop_after`, `loop_lane`, `loop_window`, `loop_door`, `loop_listen`, `loop_conn`, `loop_fd`, `loop_aside`, `loop_post`. `loop_write(l, id, text)`, `loop_shut`, `loop_cancel`, `loop_stop`, `loop_run(l, state)` (answers the last state), `loop_close(l)`. An event is `{id, k, data, code, event, last, why, err, headers}`. When f fails the state stays as it was, that source is cancelled and the others go on (`loop_errors(l)`). For a loop of your own: `loop_turn(l, st, ms)`, `loop_due(l)`, `loop_handles(l)`. Work for the processor goes to `std/lane`, never in f. `loop_new()` starts one or two helper processes. Not run on macOS | experimental |
 | `yaml` | `yaml_parse(text)` -> `{ok, value, err}`, the value being a `json` value: block mappings and sequences, flow `[a, b]` / `{a: b}`, plain and quoted scalars, block scalars; anchors, aliases, tags, complex keys and a second document are refused with the line number | stable |
 | `dbf` | dBase, Clipper, Harbour and FoxPro tables (.dbf) with their memo files (.dbt of dBase III and IV, .fpt), read and written in Lume, no foreign library: `dbf_open(path)` -> a table value `{ok, err, rows, fields, ...}` (each field `name, kind, size, dec`), `dbf_get(t, i, name)` (C without the padding, N / F the digits, L `"T"` / `"F"` / `""`, D `"YYYYMMDD"`, M the memo text, I a whole number, Y four decimals), `dbf_get_int`, `dbf_row(t, i)`, `dbf_names(t)`, `dbf_has_field`, `dbf_deleted(t, i)`, `dbf_find(t, name, value, start)`; changes answer a new table value: `dbf_new([dbf_col("NAME", "C", 20, 0), ...])` (kinds C N F L D M), `dbf_append(t, [values as text])`, `dbf_put(t, i, name, text)`, `dbf_delete`, `dbf_recall`, `dbf_pack`, `dbf_set_codepage(t, 850)`; `dbf_save(t, path)` -> `{ok, err}` writes the table and its memo file under another name and renames them over (a memo file already beside the table keeps its name; a new one is `.dbt` / `.fpt` in lower case, the name Harbour opens on Linux). Nothing is rounded or cut: a text longer than its field, a number wider than its field or with more decimals, an impossible date and a damaged file are refused with the reason. Text of the DOS and Windows programs: `dbf_to_utf8(text, 437|850|1252)`, `dbf_from_utf8(text, cp)` -> `{ok, err, text}`, `dbf_codepage(t)` | stable |
 | `bits` | the word operations the `bit_` builtins leave out (`bit_shr` is arithmetic): `bits_shr_u(x, n)` shifts right opening zeros (n 0..63), `bits_rotl(x, n)` / `bits_rotr(x, n)` rotate the 64-bit word (any n), `bits_shr_u32`, `bits_rotl32`, `bits_rotr32` work on the low 32 bits; nothing allocates |
@@ -1144,6 +1163,7 @@ AP boot, task switch, `vga_*`) are refused in a hosted program with [K0007].
 | `testing` | `skip_test(why)` as the answer of a test that cannot run here (no server, another system): it is told as `skip` with the reason, not as `ok`; `skip_without(name)` gives the value of an environment variable, or "" and the test is skipped. `lume test --changed` asks it again | stable |
 | `seq` | `seq_map`, `seq_filter`, `seq_fold`, `seq_loop(a, b, acc, f)` (a loop over a..b-1 without a list), `seq_while`, `seq_nth`, `seq_range`, `seq_concat` | stable |
 | `arena` | `heap_stats()`, `gc_collect()`, `gc_count()`, `gc_library()`, `arena_new / alloc / reset / destroy` | stable |
+| `arena` (references) | `arena_take(a, n)` gives a reference to n zero bytes; `arena_u8(r, i)` .. `arena_i64`, `arena_put_u8(r, i, v)` .., `arena_put_buf`, `arena_get_buf`, `arena_put_text`, `arena_text`, `arena_fill`, `arena_sub(r, i, n)`: every use is checked (status 12 after `arena_reset` or `arena_destroy`, or past an end); `arena_alive(r)` says 1 or 0. `arena_alloc` answers a raw address and is called inside `unsafe`. `arena_mark_secret(a)`, `heap_copies(b)`, `stack_copies(b)`. A frozen arena counts in `LUME_HEAP_CAP`, and `arena_freeze` answers 0 when it does not fit | experimental |
 | `netctl`, `dns` | TCP with timeouts, non-blocking sockets, epoll, DNS; `net_peer_addr(fd)` (who is on the other side), `net_files(n)` (room for n descriptors: macOS gives a program 256) | stable |
 | `httpd` | A server for production (HTTP/1.1, HTTP/2, TLS 1.3 with `tls: [httpd_cert(chain, key)]`, HTTP/3 with `http3: 1`; `next: file`: another program takes its place without a pause): `httpd_run(options, app)`, `httpd_options(ip, port)`, `httpd_app(routes, uses)`, `httpd_route(method, pattern, f)`, `httpd_json_in(shape, f)`, `httpd_upload(method, pattern, max, f)`, `httpd_form_upload`, `httpd_stream`, `httpd_talk`, `httpd_param`, `httpd_int`, `httpd_query`, `httpd_form`, `httpd_header`, `httpd_peer`, `httpd_text`, `httpd_html`, `httpd_json`, `httpd_answer`, `httpd_redirect`, `httpd_with`, `httpd_health`, `httpd_ready`, `httpd_metrics`, `httpd_obs`; docs/51-http-server.md | experimental |
 | `kv` | persistent key/value text store: `kv_open`, `kv_get`, `kv_has`, `kv_set`, `kv_del`, `kv_keys`, `kv_count`, `kv_save` (atomic) | stable |
@@ -1209,7 +1229,7 @@ print seq_fold([1, 2, 3], 0, fn(acc, x) => acc + x)
 ```
 ```output
 10
-Cons(10, Cons(20, Cons(30, Nil)))
+[10, 20, 30]
 6
 ```
 
@@ -1219,6 +1239,12 @@ These builtins are for `@freestanding` kernels (ring 0, booted from the image `l
 runtime and library code. Every one has the effect `sys`, except `cpu_rdtsc` (`time`) and `hw_scratch_addr`,
 `static_arena_addr`, `static_arena_cap` (pure). Integer arguments are machine words; an address is a plain int
 (in a hosted program, take it from `buf_addr(b)`).
+The ones that read or write at an address (`port_*`, `mmio_volatile_*`, `mem_copy`, `mem_set`, `mem_crc64`, `atomic_xadd64`,
+`vga_puts`, `vga_fill_row`, `vga_scroll_up`) are called inside `unsafe` ([E0201]). A kernel uses its `@mmio` and `@port`
+variables without it; a place outside of the variable stops with [T0608].
+With `use std.mem`: `mem.turns(state, step)` is the loop of a kernel that never ends (`step(state)` answers `Some(next)` or
+`None`; what a turn made and did not leave in the state is given back); a full kernel heap stops the kernel with a message;
+`unsafe mem.settle(v)` keeps only v; `mem.ring(n)` takes 1 to 8188 numbers.
 
 Where they run: **kernel** = only inside an `@freestanding` kernel; in a hosted program (Linux or Windows) the
 instruction is privileged or touches physical memory the process does not have, and the program stops with
@@ -1247,7 +1273,7 @@ program, the same on Linux and Windows.
 | `port_in8(port)` / `port_in16(port)` / `port_in32(port)` | the byte / word / dword read from the I/O port | kernel |
 | `port_out8(port, v)` / `port_out16(port, v)` / `port_out32(port, v)` | v, after writing its low 8 / 16 / 32 bits to the port | kernel |
 | `mmio_volatile_read8(a)` / `mmio_volatile_read16(a)` / `mmio_volatile_read32(a)` / `mmio_volatile_read64(a)` | the 1 / 2 / 4 / 8 bytes at address a, little endian, unsigned except the 64-bit read; an `mfence` comes first | stable |
-| `mmio_volatile_write8(a, v)` / `mmio_volatile_write16(a, v)` / `mmio_volatile_write32(a, v)` / `mmio_volatile_write64(a, v)` | v, after storing its low 1 / 2 / 4 / 8 bytes at a, then `mfence`; an address in 32768..262143 (the kernel text) is not written: a literal one is error [K0005] inside a function, a computed one is skipped | stable |
+| `mmio_volatile_write8(a, v)` / `mmio_volatile_write16(a, v)` / `mmio_volatile_write32(a, v)` / `mmio_volatile_write64(a, v)` | v, after storing its low 1 / 2 / 4 / 8 bytes at a, then `mfence`; an address in 32768..458751 (the kernel text) is not written: a literal one is error [K0005] inside a function, a computed one is skipped | stable |
 | `mem_set(a, byte, n)` | n, after writing the low 8 bits of byte into n bytes from a (nothing when n <= 0) | stable |
 | `mem_copy(dst, src, n)` | n, after copying n bytes forward, one at a time (nothing when n <= 0) | stable |
 | `mem_crc64(a, n)` | the 64-bit FNV-1a hash of the n bytes at a, as a signed int (not a CRC) | stable |
@@ -1271,12 +1297,12 @@ ends through the isa-debug-exit port 0xF4 and `cli; hlt`.
 ```lume
 let b = buf_new(24)
 let a = buf_addr(b)
-print mem_set(a, 65, 3)
-print mem_copy(a + 8, a, 3)
+print (unsafe mem_set(a, 65, 3))
+print (unsafe mem_copy(a + 8, a, 3))
 print buf_to_str(b, 8, 3)
-print atomic_xadd64(a + 16, 5)
-print atomic_xadd64(a + 16, 2)
-print mmio_volatile_read8(a + 16)
+print (unsafe atomic_xadd64(a + 16, 5))
+print (unsafe atomic_xadd64(a + 16, 2))
+print (unsafe mmio_volatile_read8(a + 16))
 print krn_slot_write(1000, 42)
 print krn_slot_read(1000)
 print static_arena_cap()
@@ -1312,6 +1338,10 @@ outside the buffer stops the program); `buf_len(b)` and `count(s)` are >= 0; `bu
 `buf_h264_quant4x4` is -1..16. A clause the prover proves must not trap itself: `p + n` can overflow, so bound
 p and n in `requires`.
 
+A law may have `requires` and an inline `where` on its parameters; they are assumed when it is proven. Only a function shown to
+be pure is mathematics in a proof: a call of a function of state, or of one that changes its buffer, is a new value at each place
+it is written (`next() == next()` is `runtime_checked`), and `x - x == 0` over f64 is not proven.
+
 ```lume
 fn put3(b: buf, p: int, v: int) -> int
     requires p >= 0 and p <= 1000000000
@@ -1340,6 +1370,13 @@ line: `docs/STABILITY.md`). `grad`, `value_and_grad`, `jvp`,
 
 - A program has one thread. Work on other processors runs in processes with shared buffers: `use std/lane` (a place changes
 hands without a copy, and the compiler refuses to use it after that), `use std/par`.
+- One thread at a time runs Lume code. A callback C makes on another thread runs while the main thread is inside a function of C or
+  in a call that waits; a loop that waits for a callback calls `os_sleep_ms`. A text an exported function returns to C stays valid
+  until 64 more texts have been returned: copy it to keep it longer. A failure caught by `try` may leave a call of C; C's own
+  cleanup does not run.
+- The rule of one owner that changes a buffer does not see: an element chosen by a number and what an unknown function value
+  answers, in code without annotations; places deeper than three names; a function with more than 12 parts.
+- `std/sse`, `std/evloop` and the answers of `std/http` read by pieces were not run on macOS.
 - At most 6 parameters in `--raw` runtime code; ordinary functions take any number.
 - Constant list and record literals (nested ones too) are shared static data: they are never mutated (Lume values are immutable).
 - Record flattening inlines small functions; `LUME_FL=off` turns it off (for measuring allocation or reading the
