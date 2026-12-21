@@ -46,9 +46,11 @@ changes, which it reads and which it answers (`bo_*`, own_flow.src; the builtins
 
 The answer of a change is the same owner, not a second one (`let b = buf_set(a, 0, 1)`), and `buf_copy(b, 0, b, 2, 4)` inside
 one buffer is defined. Where the program chooses the buffer when it runs (an element of a list taken by a number, what a
-function value answers), code without annotations is accepted as it is; a function with a `b: &mut buf` parameter
-compares it with its other buffers when it is called and stops with a message when two are the same. `buf_shared` is made to be
-shared and is left out, as are `signal`, `cell` and arrays, whose purpose is a value several names change.
+function value answers), or where the buffer is a part more than three names deep in a record, code without annotations is
+accepted as it is: such an alias is not reported. A function that changes or answers more than 12 different parts of its
+parameters is known by the first name of each part, and its parts are then not told apart either. A function with a
+`b: &mut buf` parameter compares it with its other buffers when it is called and stops with a message when two are the
+same. `buf_shared` is made to be shared and is left out, as are `signal`, `cell` and arrays, whose purpose is a value several names change.
 Tests: `tests/conformance/stage1/ownership/buf_*.src`, `tests/runtime/buf_owner_ok.src`.
 
 ## 3. Data races
