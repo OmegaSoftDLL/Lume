@@ -1,0 +1,46 @@
+# tests/runtime/dll_unload_ok.src -- a Lume library loaded, called and unloaded 200 times (ledger 352): each load
+# starts the library's runtime, which reserves its heap (1 TiB of addresses on Windows), and each unload must give it
+# all back. With the defect of 2026.51.19 (a .dll kept its reservation) the process ran out of addresses after about
+# 120 loads; a library that left memory behind would also show it in the commit size of the process.
+#   lume test tests/runtime/dll_unload_ok.src   (LUME_BIN names the driver, LUME_SELFTEST_DIR a scratch folder)
+use std/winsys
+use std/testing
+
+fn du_driver() = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn du_dir() = let e = os_getenv("LUME_SELFTEST_DIR") in let d = (if e != "" then e else if os_platform() == "windows" then "build/tmp_dll_unload" else "/tmp/lume_dll_unload") in let m = fs_mkdir(d) in d
+fn du_lib() = du_dir() + (if os_platform() == "windows" then "/dul.dll" else if os_platform() == "macos" then "/dul.dylib" else "/dul.so")
+
+# the library builds a list on every call, so its runtime and its heap are really started
+fn du_source() = "fn du_mk(n, acc) = if n == 0 then acc else du_mk(n - 1, Cons(n, acc))\nfn du_sum(xs, s) = match xs\n    Nil        => s\n    Cons(h, t) => du_sum(t, s + h)\npub extern \"C\" fn du_add(a: int, b: int) -> int = a + b + du_sum(du_mk(1000, Nil), 0) - 500500\n"
+
+fn du_build() =
+    let src = du_dir() + "/dul.src" in
+    let w = fs_write_sync(src, du_source()) in
+    os_run_capture(du_driver(), [ "build", src, "-o", du_lib() ], du_dir() + "/out", du_dir() + "/err")
+
+fn du_cstr(s) = let b = buf_new(count(s) + 1) in buf_copy(b, 0, buf_from_str(s), 0, count(s))
+# the two arguments as the words of the call: the layer's generic call (1011) puts them in rcx, rdx
+fn du_wcall(fp, a, b) = let args = buf_new(24) in let x = buf_set_u64le(args, 0, a) in let y = buf_set_u64le(args, 8, b) in sys_call(1011, fp, buf_addr(args), 2, 0, 0)
+# Windows: LoadLibraryW, GetProcAddress, the call, FreeLibrary; the answer is the number of rounds that went right
+fn du_win(path, i, n, ok) =
+    if i >= n then ok
+    else
+        let w = ws_wstr(path) in
+        let h = ws_callq("kernel32.dll", "LoadLibraryW", [buf_addr(w)]) in
+        let nm = du_cstr("du_add") in
+        let fp = (if h == 0 then 0 else ws_callq("kernel32.dll", "GetProcAddress", [h, buf_addr(nm)])) in
+        let r = (if fp == 0 then 0 else du_wcall(fp, i, 7)) in
+        let f = (if h == 0 then 0 else ws_call("kernel32.dll", "FreeLibrary", [h])) in
+        du_win(path, i + 1, n, if h != 0 and r == i + 7 and f != 0 then ok + 1 else ok)
+
+fn test_a_lume_library_loaded_and_unloaded_200_times() =
+    if os_platform() != "windows" then skip_test("a .dll is a Windows library: tests/runtime/so_unload_ok.src is the same on Linux and macOS") else
+    let rc = du_build() in
+    if rc != 0 then
+        let p = fs_append_sync("/dev/stdout", "  build: " + fs_read_file(du_dir() + "/err") + "\n") in
+        false
+    else
+        let path = du_lib() in
+        let ok = du_win(path, 0, 200, 0) in
+        let say = (if ok == 200 then 0 else fs_append_sync("/dev/stdout", "  rounds that worked: " + str(ok) + " of 200\n")) in
+        ok == 200

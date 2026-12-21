@@ -1,0 +1,82 @@
+# tests/memory/gc_fuzz_prog.src -- the program of the collector's fuzzer (scripts/gc_fuzz_selftest.src builds it).
+# `gc_fuzz_prog SEED STEPS` keeps 12 values of every kind the heap holds (numbers past 63 bits, lists, records, buffers,
+# texts, closures that hold values, lists of records), replaces, joins, cuts and changes them at random from the seed,
+# and prints one checksum of what is left. A collector that frees a value still in use, or keeps a wrong one, gives
+# another checksum or a crash: the self-test runs each seed without the collector (LUME_GC=off) and with collections
+# at every allocation, every third and every seventeenth (LUME_GC_STRESS), and the answers must all be the same.
+type Val = enum VInt(int) | VList([int]) | VRec(int, str) | VBuf(int) | VText(str) | VFun(int) | VRows(int)
+
+fn fz_next(x) = (x * 1103515245 + 12345) % 2147483648
+
+fn fz_list(n, x, acc) = if n == 0 then acc else fz_list(n - 1, fz_next(x), Cons(x % 1000, acc))
+fn fz_text(n, x, acc) = if n == 0 then acc else fz_text(n - 1, fz_next(x), acc + chr(97 + x % 26))
+fn fz_buf(n, x) = fz_bfill(buf_new(n), 0, n, x)
+fn fz_bfill(b, i, n, x) = if i >= n then b else let z = buf_set(b, i, x % 256) in fz_bfill(b, i + 1, n, fz_next(x))
+fn fz_rows(n, x, acc) = if n == 0 then acc else fz_rows(n - 1, fz_next(x), Cons({id: x % 977, name: fz_text(3 + x % 5, x, ""), tags: fz_list(x % 4, x, Nil)}, acc))
+
+# what a slot holds besides its tag lives in side lists of the same index: buffers, closures and rows
+fn fz_get(xs, k) = match xs
+    Nil        => 0
+    Cons(h, t) => if k == 0 then h else fz_get(t, k - 1)
+fn fz_set(xs, k, v) = match xs
+    Nil        => Nil
+    Cons(h, t) => if k == 0 then Cons(v, t) else Cons(h, fz_set(t, k - 1, v))
+fn fz_nil(n, v, acc) = if n == 0 then acc else fz_nil(n - 1, v, Cons(v, acc))
+
+fn fz_sum(xs, s) = match xs
+    Nil        => s
+    Cons(h, t) => fz_sum(t, (s * 31 + h) % 1000000007)
+fn fz_tsum(t, i, s) = if i >= count(t) then s else fz_tsum(t, i + 1, (s * 131 + ord(at(t, i))) % 1000000007)
+fn fz_bsum(b, i, s) = if i >= buf_len(b) then s else fz_bsum(b, i + 1, (s * 257 + buf_get(b, i)) % 1000000007)
+fn fz_rsum(rs, s) = match rs
+    Nil        => s
+    Cons(r, t) => fz_rsum(t, fz_sum(r.tags, fz_tsum(r.name, 0, (s * 7 + r.id) % 1000000007)))
+
+# one value's digest; st = {bufs, funs, rows}
+fn fz_dig(v, st, k) = match v
+    VInt(n)     => n % 1000000007
+    VList(xs)   => fz_sum(xs, 3)
+    VRec(i, s)  => fz_tsum(s, 0, i)
+    VBuf(i)     => fz_bsum(fz_get(st.bufs, k), 0, 5)
+    VText(s)    => fz_tsum(s, 0, 11)
+    VFun(i)     => (fz_get(st.funs, k))(i)
+    VRows(i)    => fz_rsum(fz_get(st.rows, k), i)
+
+fn fz_make(kind, x, st, k) =
+    if kind == 0 then {v: VInt(x * 4294967296 + x), st: st}
+    else if kind == 1 then {v: VList(fz_list(x % 60, x, Nil)), st: st}
+    else if kind == 2 then {v: VRec(x % 1000, fz_text(x % 40, x, "r")), st: st}
+    else if kind == 3 then {v: VBuf(0), st: {bufs: fz_set(st.bufs, k, fz_buf(1 + x % 300, x)), funs: st.funs, rows: st.rows}}
+    else if kind == 4 then {v: VText(fz_text(x % 90, x, "") + str(x)), st: st}
+    else if kind == 5 then (let keep = fz_list(1 + x % 20, x, Nil) in let base = x % 97 in {v: VFun(x % 13), st: {bufs: st.bufs, funs: fz_set(st.funs, k, fn(i) => fz_sum(keep, base + i)), rows: st.rows}})
+    else {v: VRows(x % 50), st: {bufs: st.bufs, funs: st.funs, rows: fz_set(st.rows, k, fz_rows(x % 25, x, Nil))}}
+
+# a change of a slot in place: a buffer gets a byte, a text and a list grow, a row list loses its head
+fn fz_change(v, x, st, k) = match v
+    VBuf(i)     => (let b = fz_get(st.bufs, k) in let z = buf_set(b, x % buf_len(b), x % 256) in {v: v, st: st})
+    VText(s)    => {v: VText(slice(s + fz_text(x % 7, x, ""), x % 3, count(s) + 2)), st: st}
+    VList(xs)   => {v: VList(Cons(x % 1000, xs)), st: st}
+    VRows(i)    => (let rs = fz_get(st.rows, k) in match rs
+        Nil        => {v: v, st: st}
+        Cons(h, t) => {v: v, st: {bufs: st.bufs, funs: st.funs, rows: fz_set(st.rows, k, t)}})
+    _           => {v: v, st: st}
+
+fn fz_step(n, x, pool, st) =
+    if n == 0 then
+        {pool: pool, st: st}
+    else
+        let k = x % 12 in
+        let y = fz_next(x) in
+        let r = (if y % 4 == 0 then fz_change(fz_get(pool, k), fz_next(y), st, k) else fz_make(y % 7, fz_next(y), st, k)) in
+        fz_step(n - 1, fz_next(fz_next(y)), fz_set(pool, k, r.v), r.st)
+
+fn fz_total(pool, st, k, s) = if k >= 12 then s else fz_total(pool, st, k + 1, (s * 1000003 + fz_dig(fz_get(pool, k), st, k)) % 1000000007)
+
+fn fz_run(seed, steps) =
+    let st = {bufs: fz_nil(12, buf_new(1), Nil), funs: fz_nil(12, fn(i) => i, Nil), rows: fz_nil(12, Nil, Nil)} in
+    let r = fz_step(steps, seed, fz_nil(12, VInt(0), Nil), st) in
+    fz_total(r.pool, r.st, 0, 1)
+
+let seed = (if os_arg_count() >= 2 then toint(os_arg_at(1)) else 1)
+let steps = (if os_arg_count() >= 3 then toint(os_arg_at(2)) else 2000)
+print "fuzz {seed} {steps} {fz_run(seed, steps)}"
