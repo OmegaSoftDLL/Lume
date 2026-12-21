@@ -4,6 +4,12 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes only. When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.51.26
+
+Since 2026.51.25.
+
+- `os_keychain_available()` answers 0 in a Windows logon session without a vault (one opened by ssh, a service account without its profile); it answered 1 and the put failed. `use keychain` answers "unavailable" there, as before.
+
 ## 2026.51.25
 
 Since 2026.51.24.

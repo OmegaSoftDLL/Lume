@@ -846,7 +846,8 @@ OS keychain: `os_keychain_put(name, secret)` stores secret (up to 2560 bytes) un
 negative error; `os_keychain_get(name)` answers `"+"` followed by the secret (so an empty secret is `"+"`), `""` only
 when there is no such entry, and `"-"` followed by the error number for any other failure (a locked or refused store
 is never read as an absent secret); `os_keychain_delete(name)` answers 1 when removed, 0 when there was no such entry,
-else a negative error; `os_keychain_available()` is 1 when the store can be used. **windows**: the Credential Manager
+else a negative error; `os_keychain_available()` is 1 when the store can be used (0 in a Windows logon session without a
+vault, as one opened by ssh: put answers -101312 there). **windows**: the Credential Manager
 (a generic credential that persists for this user on this machine); a Win32 failure e is -(100000 + e) (an empty name
 gives -100087) and a secret over 2560 bytes -22. On Linux there is no OS keychain: `os_keychain_available()` is 0,
 put and delete answer -38 and get `"-38"`; `use keychain` falls back to owner-only files there.

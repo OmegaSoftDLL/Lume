@@ -850,7 +850,8 @@ Chaveiro do sistema: `os_keychain_put(nome, segredo)` guarda segredo (ate 2560 b
 erro negativo; `os_keychain_get(nome)` responde `"+"` seguido do segredo (um segredo vazio e `"+"`), `""` so quando
 a entrada nao existe, e `"-"` seguido do numero do erro em qualquer outra falha (um cofre bloqueado ou que recusa
 nunca e lido como segredo ausente); `os_keychain_delete(nome)` responde 1 quando removeu, 0 quando a entrada nao
-existia, senao um erro negativo; `os_keychain_available()` e 1 quando o cofre pode ser usado. **windows**: o
+existia, senao um erro negativo; `os_keychain_available()` e 1 quando o cofre pode ser usado (0 numa sessao de logon
+do Windows sem cofre, como a aberta por ssh: put responde -101312 nela). **windows**: o
 Gerenciador de Credenciais (credencial generica que persiste para este usuario nesta maquina); uma falha Win32 e vira
 -(100000 + e) (nome vazio da -100087) e um segredo acima de 2560 bytes -22. No Linux nao ha chaveiro do sistema:
 `os_keychain_available()` e 0, put e delete respondem -38 e get `"-38"`; `use keychain` usa arquivos so do dono la.
