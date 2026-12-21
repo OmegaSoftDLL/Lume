@@ -17,9 +17,12 @@
 ##     +8  slot count (large: 1)                           +40 leaf flag (no pointers inside -> never enqueued)
 ##     +16 kind: 0 common, 1 of a secret arena (rt_region)  +48 live-slot mark count
 ##     +24 data offset (first slot; large: 72 to 2056)            +56 next chunk in the class live list / run length (large)
-##     +64 one mark byte per slot
+##     +64 one mark byte per slot: 0 not reached, 1 reached, 3 reached while the mark stack was full (its contents are still to be read)
 ##   a size class, __gc_cls + 48 * k (86 classes):
 ##     +0 free-list head  +8 carve cursor  +16 carve end  +24 element size  +32 leaf flag  +40 live-chunk list head
+
+## Every decision below (is this word in the object, is it new, does it fit, is the chunk dead ..) is a gcr_ function of rt_gcr.src, the file
+## gc_proof.src proves things about; rt_gcv.src (LUME_GC_VERIFY) looks at the result of a collection from outside.
 
 ## ---- scanning: for every word in [p, hi) treat it as a candidate pointer, mark the object it lands in, and (unless
 ## the object is a leaf) push the object onto the mark stack. `top` is the mark-stack top; the new top is returned.
@@ -52,25 +55,24 @@ fn __gc_mark(w, top) =
 ## store and a load of the same place in two pages look the same to the processor at first).
 fn __gc_color() =
     let c = load64(sym_addr("__gc_ncolor")) in
-    let z = store64(sym_addr("__gc_ncolor"), bit_and(c + 1, 31)) in 72 + c * 64
+    let z = store64(sym_addr("__gc_ncolor"), bit_and(c + 1, 31)) in gcr_color(c)
 
 ## large object: hidx is the head chunk index; the interior offset is the pointer minus the head chunk base.
 fn __gc_mark_large(hidx, off, lo, top) =
     let head = hidx * 65536 + lo in
     let d = off - hidx * 65536 - load64(head + 24) in
-    if d < 0 then
-        top
-    else if d >= load64(head) then
-        top
-    else if load8(head + 64) != 0 then
-        top
-    else
-        let m = store8(head + 64, 1) in
-        let c = store64(head + 48, load64(head + 48) + 1) in
-        if load64(head + 40) != 0 then
-            top
+    if gcr_in(d, load64(head)) then
+        if gcr_new(load8(head + 64)) then
+            let m = store8(head + 64, 1) in
+            let c = store64(head + 48, load64(head + 48) + 1) in
+            if gcr_read(load64(head + 40)) then
+                __gc_push(top, head + load64(head + 24), head + 64)
+            else
+                top
         else
-            __gc_push(top, head + load64(head + 24))
+            top
+    else
+        top
 
 ## small object: base is the chunk header, offreg the offset within the 64 KiB chunk.
 fn __gc_mark_small(base, offreg, top) =
@@ -79,17 +81,18 @@ fn __gc_mark_small(base, offreg, top) =
         top
     else
         let slot = d / load64(base) in
-        if slot >= load64(base + 8) then
-            top
-        else if load8(base + 64 + slot) != 0 then
-            top
-        else
-            let m = store8(base + 64 + slot, 1) in
-            let c = store64(base + 48, load64(base + 48) + 1) in
-            if load64(base + 40) != 0 then
-                top
+        if gcr_in(slot, load64(base + 8)) then
+            if gcr_new(load8(base + 64 + slot)) then
+                let m = store8(base + 64 + slot, 1) in
+                let c = store64(base + 48, load64(base + 48) + 1) in
+                if gcr_read(load64(base + 40)) then
+                    __gc_push(top, base + load64(base + 24) + slot * load64(base), base + 64 + slot)
+                else
+                    top
             else
-                __gc_push(top, base + load64(base + 24) + slot * load64(base))
+                top
+        else
+            top
 
 fn __gc_stack_ok(sp) =
     let top = load64(sym_addr("__gc_stack_top")) in
@@ -99,13 +102,36 @@ fn __gc_stack_bad() =
     let w = sys_call(1, 2, sym_addr("__gc_stk_msg"), strlen(sym_addr("__gc_stk_msg")), 0, 0) in
     sys_call(231, 12, 0, 0, 0, 0)
 
-fn __gc_push(top, obj) =
-    if top >= load64(sym_addr("__gc_ms_end")) then
-        let f = store64(sym_addr("__gc_ms_ovf"), 1) in
-        top
-    else
+## an object goes on the stack; when the stack is full its mark byte `m` says that it still has to be read (3), and the walk of
+## __gc_again finds it by that: each object is read once, whatever the size of the stack
+fn __gc_push(top, obj, m) =
+    if gcr_room(top, load64(sym_addr("__gc_ms_end"))) then
         let w = store64(top, obj) in
         top + 8
+    else
+        let o = store8(m, 3) in
+        let f = store64(sym_addr("__gc_ms_ovf"), 1) in
+        top
+
+## the mark stack: a mapping kept from one collection to the next, made again only when the heap has outgrown it (8 bytes for each slot
+## a chunk can have, 4 MiB at most: only the pages in use are real). Without memory for it the 64 KiB of the runtime do
+fn __gc_stack_for(n) =
+    if load64(sym_addr("__gc_ms_base")) != 0 and load64(sym_addr("__gc_ms_size")) >= n then
+        load64(sym_addr("__gc_ms_base"))
+    else
+        let u = __gc_stack_drop() in
+        let p = sys_call(9, 0, n, 3, 16418, 0 - 1) in
+        if p <= 0 then
+            let a = store64(sym_addr("__gc_ms_size"), 65536) in
+            sym_addr("__gc_ms_fb")
+        else
+            let b = store64(sym_addr("__gc_ms_base"), p) in
+            let c = store64(sym_addr("__gc_ms_size"), n) in
+            p
+fn __gc_stack_drop() =
+    let p = load64(sym_addr("__gc_ms_base")) in
+    let u = (if p != 0 then sys_call(11, p, load64(sym_addr("__gc_ms_size")), 0, 0, 0) else 0) in
+    store64(sym_addr("__gc_ms_base"), 0)
 
 ## a heap of at most 32 chunks in use (2 MiB) is marked with the static stack of 64 KiB: a mapping made and given back for each small
 ## collection was most of its time. What does not fit is found again by __gc_again, as after any overflow of the mark stack.
@@ -118,31 +144,26 @@ fn __gc_collect_lume(sp) =
         let pk = __rt_peak() in
         let um = __gc_unmark() in
         let raw = load64(sym_addr("__gc_nchunks")) * 32768 + 4096 in
-        let msz = if raw > 4194304 then 4194304 else raw in
-        let mbase = if load64(sym_addr("__gc_nchunks")) - load64(sym_addr("__gc_nfree")) <= 32 then 0 - 1 else sys_call(9, 0, msz, 3, 16418, 0 - 1) in
-        let mapped = if mbase < 0 then 0 else 1 in
-        let base = if mapped == 1 then mbase else sym_addr("__gc_ms_fb") in
-        let actual = if mapped == 1 then msz else 65536 in
-        let ssz = store64(sym_addr("__gc_ms_size"), actual) in
-        let sb = store64(sym_addr("__gc_ms_base"), base) in
-        let se = store64(sym_addr("__gc_ms_end"), base + actual) in
+        let base = __gc_stack_for(if raw > 4194304 then 4194304 else raw) in
+        let se = store64(sym_addr("__gc_ms_end"), base + __gcv_stack(load64(sym_addr("__gc_ms_size")))) in
         let so = store64(sym_addr("__gc_ms_ovf"), 0) in
         let t1 = __gc_scan(sp, load64(sym_addr("__gc_stack_top")), base) in
         let t2 = __gc_scan(sym_addr("__gc_bss_lo"), sym_addr("__gc_bss_hi"), t1) in
         let t3 = __gc_scan_arenas(sym_addr(".Lrt_ar_table"), sym_addr("__rt_az"), sym_addr(".Lrt_ar_table") + 96, t2) in
         let t4 = __gc_drain(base, t3) in
         let ag = __gc_again(base) in
-        let sw = __gc_sweep() in
-        let mu = if mapped == 1 then sys_call(11, base, actual, 0, 0, 0) else 0 in
+        let sw = __gc_sweep(sp) in
         __rt_az_tick()
 
+## the objects that did not fit in the mark stack (mark byte 3), chunk by chunk and slot by slot; each is read and the stack emptied
+## before the next one. One that is left behind the walk makes another walk
 fn __gc_again(base) =
-    if load64(sym_addr("__gc_ms_ovf")) == 0 then
-        0
-    else
+    if gcr_again(load64(sym_addr("__gc_ms_ovf"))) then
         let cl = store64(sym_addr("__gc_ms_ovf"), 0) in
         let z = __gc_rescan_loop(0, base) in
         __gc_again(base)
+    else
+        0
 
 fn __gc_rescan_loop(i, base) =
     if i >= load64(sym_addr("__gc_nchunks")) then
@@ -153,13 +174,11 @@ fn __gc_rescan_loop(i, base) =
             __gc_rescan_loop(i + 1, base)
         else if e == 2 then
             let ch = i * 65536 + load64(sym_addr("__gc_lo")) in
-            let z = if load8(ch + 64) != 0 and load64(ch + 40) == 0 then
-                __gc_drain(base, __gc_scan(ch + load64(ch + 24), ch + load64(ch + 24) + load64(ch), base))
-            else 0 in
+            let z = __gc_rescan_small(ch, 0, 1, load64(ch), ch + load64(ch + 24), base) in
             __gc_rescan_loop(i + load64(ch + 56), base)
         else
             let ch = i * 65536 + load64(sym_addr("__gc_lo")) in
-            let z = if load64(ch + 48) != 0 and load64(ch + 40) == 0 then
+            let z = if load64(ch + 48) != 0 then
                 __gc_rescan_small(ch, 0, load64(ch + 8), load64(ch), ch + load64(ch + 24), base)
             else 0 in
             __gc_rescan_loop(i + 1, base)
@@ -168,7 +187,8 @@ fn __gc_rescan_small(ch, s, n, esz, p, base) =
     if s >= n then
         0
     else
-        let z = if load8(ch + 64 + s) != 0 then
+        let z = if gcr_owed(load8(ch + 64 + s)) then
+            let r = store8(ch + 64 + s, 1) in
             __gc_drain(base, __gc_scan(p, p + esz, base))
         else 0 in
         __gc_rescan_small(ch, s + 1, n, esz, p + esz, base)
@@ -228,8 +248,11 @@ fn __gc_unmark_bytes(p, k) =
 ## under 512 MiB, and from there on the live bytes + 768 MiB + half of them (a program holding 2 GiB collects at
 ## 3.8 GiB, not at 6: a large heap grows in smaller steps, at the price of collecting a little more often).
 ## LUME_GC_HEADROOM (__gc_step, read by __rt_env_cap) bounds that growth: never more than so many bytes past the live ones.
-fn __gc_sweep() =
+## LUME_GC_VERIFY (__gc_verify): a second look at the whole heap before the first chunk is freed and after the last one (rt_gcv.src); `sp`
+## is where the stack of the program began for the marker.
+fn __gc_sweep(sp) =
     let sm = __gc_shared(sym_addr(".Lrt_shmem"), sym_addr(".Lrt_shmem"), 0) in
+    let v = (if load64(sym_addr("__gc_verify")) != 0 then __gcv_before(sp) else 0) in
     let r = __gc_sweep_reset(sym_addr("__gc_cls"), 86) in
     let r2 = __gc_sweep_reset(sym_addr("__gc_cls2"), 86) in
     let run = store64(sym_addr("__gc_run"), 0 - 1) in
@@ -237,33 +260,10 @@ fn __gc_sweep() =
     let fl = __gc_flush(load64(sym_addr("__gc_nchunks"))) in
     let ac = store64(sym_addr("__gc_acc"), load64(sym_addr("__gc_acc")) + load64(sym_addr(".Lrt_heap_used")) - used) in
     let hu = store64(sym_addr(".Lrt_heap_used"), used) in
-    let ha = used * 2 in
-    let hb = 805306368 + bit_shr(used, 1) in
-    let hq = if ha < hb then ha else hb in
     let st = load64(sym_addr("__gc_step")) in
-    let hr = if st != 0 and st < hq then st else hq in
-    let lim = used + hr in
-    let fl2 = if st != 0 and st < 8388608 then st else 8388608 in
-    let l2 = if lim >= fl2 then lim else fl2 in
-    let sl = store64(sym_addr("__gc_limit"), l2) in
-    store64(sym_addr("__gc_cursor"), 0)
-
-## memory shared with other processes whose cell (rt_shared.src) no mark reached: this process gives its mapping back. `at` is the word that names the
-## cell, `all` is not 0 when every one goes
-fn __gc_shared(s, at, all) =
-    let c = bit_xor(load64(at), -1) in
-    if c == -1 then
-        0
-    else if all == 0 and __gc_marked(c) == 1 then
-        __gc_shared(s, c + 16, all)
-    else
-        let n = bit_shr(load64(c), 16) in
-        let u = sys_call(11, load64(c + 8), n + 8, 0, 0, 0) in
-        let a = store64(s + 8, load64(s + 8) - 1) in
-        let b = store64(s + 16, load64(s + 16) - n) in
-        let d = store64(at, load64(c + 16)) in
-        __gc_shared(s, at, all)
-fn __gc_marked(p) = let c = __gc_cbase(p) in if load8(c + 64 + (p - c - load64(c + 24)) / load64(c)) != 0 then 1 else 0
+    let sl = store64(sym_addr("__gc_limit"), gcr_limit(used, st)) in
+    let cu = store64(sym_addr("__gc_cursor"), 0) in
+    if v != 0 then __gcv_after(v) else 0
 
 fn __gc_sweep_reset(cls, n) =
     if n == 0 then
@@ -290,7 +290,7 @@ fn __gc_sweep_loop(i, used) =
                 __gc_sweep_small(i, base, used)
 
 fn __gc_sweep_small(i, base, used) =
-    if load64(base + 48) == 0 then
+    if gcr_dead(load64(base + 48)) then
         let s = (if load64(base + 16) != 0 then __gc_untake(base, 1) else 0) in
         __gc_sweep_dead(i, used)
     else
@@ -313,7 +313,7 @@ fn __gc_wipe_dead(m, p, mend, esz) =
     if m >= mend then
         0
     else
-        let z = if load8(m) == 0 then __gc_wipe_slot(p, p + esz) else 0 in
+        let z = if gcr_wipe(load8(m)) then __gc_wipe_slot(p, p + esz) else 0 in
         __gc_wipe_dead(m + 1, p + esz, mend, esz)
 
 fn __gc_wipe_slot(p, e) =
@@ -331,7 +331,7 @@ fn __gc_sweep_dead(i, used) =
     __gc_sweep_loop(i + 1, used)
 
 fn __gc_sweep_large(i, base, used) =
-    if load64(base + 48) == 0 then
+    if gcr_dead(load64(base + 48)) then
         __gc_sweep_large_dead(i, base, used)
     else
         let f = __gc_flush(i) in
@@ -376,12 +376,7 @@ fn __gc_flush_keep(total) =
         0
     else
         let avail = bit_shr(load64(sym_addr("__gc_limit")), 16) - load64(sym_addr("__gc_rfree")) in
-        if avail <= 0 then
-            0
-        else if avail >= total then
-            total
-        else
-            avail
+        gcr_keep(avail, total)
 
 fn __gc_flush_zero(p, words) =
     if words == 0 then
@@ -397,6 +392,7 @@ fn __gc_flush_zero(p, words) =
 fn __gc_lib_fini() =
     let sm = __gc_shared(sym_addr(".Lrt_shmem"), sym_addr(".Lrt_shmem"), 1) in
     let ar = __gc_fini_arenas(0) in
+    let ms = __gc_stack_drop() in
     let tab = load64(sym_addr("__gc_tab")) in
     let t = (if tab != 0 and tab != sym_addr("__gc_tab0") then sys_call(11, tab, load64(sym_addr("__gc_tabcap")) * 8, 0, 0, 0) else 0) in
     let lo = load64(sym_addr("__gc_lo")) in

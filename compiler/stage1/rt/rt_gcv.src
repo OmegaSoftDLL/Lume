@@ -1,0 +1,459 @@
+## compiler/stage1/rt/rt_gcv.src - the collector looked at by a second program (LUME_GC_VERIFY), compiled by `lumec --raw` into the
+## rt_lume_os group, between rt_gc.src and rt_buf.src (the fault handler of rt_fail.src takes that range of code for the collector).
+##
+## __gc_sweep (rt_gc.src) calls __gcv_before when it is about to free memory and __gcv_after when it has done it. Between marking and
+## sweeping nothing of the collector is trusted: what the roots reach is worked out again by another algorithm, and compared.
+##   the marker (rt_gc.src)       depth first with a stack of objects, one mark byte in the chunk, the slot found by a division and a bound
+##   this file                    no stack at all: one state byte per slot in memory of its own, and a walk of the heap in the order of
+##                                its addresses that goes back to the lowest object still to be read, until there is none left; the
+##                                bound of an object is a product
+## Before the sweep: the head of every chunk agrees with its class; the free lists, the fresh part of a chunk and the chunks still to be
+## swept hold each slot at most once, at the beginning of a slot of their class, with nothing written into it since it was freed; every
+## object reached is marked, every mark is on an object that is reached, and the count of a chunk is the number of its marks.
+## After it: no object that was reached has lost its chunk, its mark or a byte of its contents; every other slot and every freed chunk is
+## zero; no free list, no cursor points anywhere; each live chunk is in the list of its class once; the bytes in use and the number of
+## free chunks are the sums. The first difference ends the program with status 12 and says what it is and where.
+##
+## Its memory (one mapping, given back after the sweep; 4112 bytes for each chunk of 64 KiB):
+##   +0 length  +8 the lowest chunk with something to read  +16 the lowest slot of the chunk being read  +24 that chunk
+##   +32 number of chunks (n)  +40 sum of the contents of what is reached  +48 bytes reached  +56 small chunks alive
+##   +128           one word per chunk: how many of its objects are still to be read (also: the chunk was met in a list)
+##   +128 + 8n      the chunk table as it was before the sweep
+##   +128 + 16n     4096 state bytes per chunk, one per slot: 1 reached and to be read, 2 reached and read, 4 free
+fn __gcv_pend(v, i) = v + 128 + i * 8
+fn __gcv_old(v, i) = v + 128 + load64(v + 32) * 8 + i * 8
+fn __gcv_st(v, i) = v + 128 + load64(v + 32) * 16 + i * 4096
+fn __gcv_ch(i) = load64(sym_addr("__gc_lo")) + i * 65536
+fn __gcv_tab(i) = load64(load64(sym_addr("__gc_tab")) + i * 8)
+
+## --- what the variable says: `on`, `off`, or the bytes of a small mark stack (16 to 4194304), which makes the stack of the marker run
+## full, so that its second way (__gc_again) does the work. __gc_verify: 0 off, 1 on, more: on with that many bytes
+fn __gcv_env(e) =
+    if load64(e) == 0 then
+        0
+    else
+        let s = __gcv_pre(load64(e), "LUME_GC_VERIFY=") in
+        if s == 0 then
+            __gcv_env(e + 8)
+        else if load8(s) == 111 and load8(s + 1) == 110 and load8(s + 2) == 0 then
+            store64(sym_addr("__gc_verify"), 1)
+        else if load8(s) == 111 and load8(s + 1) == 102 and load8(s + 2) == 102 and load8(s + 3) == 0 then
+            0
+        else
+            __gcv_env2(__gcv_dig(s, s, 0))
+fn __gcv_env2(n) =
+    if n < 16 or n > 4194304 then
+        let w = __gcv_puts("lume: invalid LUME_GC_VERIFY (expected on, off, or the bytes of a mark stack, 16 to 4194304)\n") in
+        sys_call(231, 12, 0, 0, 0, 0)
+    else
+        store64(sym_addr("__gc_verify"), n / 8 * 8)
+fn __gcv_pre(s, k) =
+    if load8(k) == 0 then
+        s
+    else if load8(s) != load8(k) then
+        0
+    else
+        __gcv_pre(s + 1, k + 1)
+fn __gcv_dig(s0, s, n) =
+    if load8(s) == 0 and s > s0 then
+        n
+    else if load8(s) < 48 or load8(s) > 57 or s - s0 > 9 then
+        0
+    else
+        __gcv_dig(s0, s + 1, n * 10 + load8(s) - 48)
+## the bytes of the mark stack: what the collector asks for, or the small one of the variable
+fn __gcv_stack(n) =
+    let w = load64(sym_addr("__gc_verify")) in
+    if w > 1 and w < n then w else n
+
+fn __gcv_puts(s) = sys_call(1, 2, s, strlen(s), 0, 0)
+fn __gcv_num(n) =
+    if n < 0 then
+        __gcv_puts("-")
+    else
+        __gcv_num2(sym_addr(".Lrt_pbuf") + 31, n, 0)
+fn __gcv_num2(p, n, k) =
+    let z = store8(p - k, n - n / 10 * 10 + 48) in
+    if n < 10 then
+        sys_call(1, 2, p - k, k + 1, 0, 0)
+    else
+        __gcv_num2(p, n / 10, k + 1)
+fn __gcv_fail(what, i, s) =
+    let a = __gcv_puts("lume: LUME_GC_VERIFY: ") in
+    let b = __gcv_puts(what) in
+    let c = __gcv_puts(" (collection ") in
+    let d = __gcv_num(load64(sym_addr("__gc_count"))) in
+    let e = __gcv_puts(", chunk ") in
+    let f = __gcv_num(i) in
+    let g = __gcv_puts(", slot ") in
+    let h = __gcv_num(s) in
+    let j = __gcv_puts(")\n") in
+    sys_call(231, 12, 0, 0, 0, 0)
+
+## --- before the sweep ----------------------------------------------------------------------------------------------------------
+fn __gcv_before(sp) =
+    let n = load64(sym_addr("__gc_nchunks")) in
+    let len = 128 + n * 4112 in
+    let v = sys_call(9, 0, len, 3, 16418, 0 - 1) in
+    if v <= 0 then
+        __gcv_fail("no memory for a second look at the heap", 0, 0)
+    else
+        let a = store64(v, len) in
+        let b = store64(v + 32, n) in
+        let h = __gcv_heads(v, 0, n) in
+        let l = __gcv_lists(v, sym_addr("__gc_cls"), 86) in
+        let l2 = __gcv_lists(v, sym_addr("__gc_cls2"), 86) in
+        let c = __gcv_clear(v + 128, v + 128 + n * 8) in
+        let r = __gcv_roots(v, sp) in
+        let w = __gcv_walk(v, 0, n) in
+        let m = __gcv_compare(v, 0, n) in
+        v
+fn __gcv_clear(p, hi) =
+    if p >= hi then
+        0
+    else
+        let z = store64(p, 0) in
+        __gcv_clear(p + 8, hi)
+
+## the table and the head of every chunk; the table is kept for the look after the sweep
+fn __gcv_heads(v, i, n) =
+    if i >= n then
+        0
+    else
+        let e = __gcv_tab(i) in
+        let k = store64(__gcv_old(v, i), e) in
+        if e == 0 then
+            __gcv_heads(v, i + 1, n)
+        else if e == 1 then
+            let s = __gcv_head_small(i, __gcv_ch(i), load64(__gcv_ch(i) + 32)) in
+            __gcv_heads(v, i + 1, n)
+        else if e == 2 then
+            let l = __gcv_head_large(i, __gcv_ch(i), n) in
+            let c = __gcv_cont(v, i, 1, load64(__gcv_ch(i) + 56)) in
+            __gcv_heads(v, i + load64(__gcv_ch(i) + 56), n)
+        else if e > 0 and bit_and(e, 7) == 3 and i + e / 8 <= n then
+            let c = __gcv_cont(v, i, 1, e / 8) in
+            __gcv_heads(v, i + e / 8, n)
+        else
+            __gcv_fail("an entry of the chunk table that is no chunk", i, 0)
+fn __gcv_head_small(i, ch, c) =
+    let k = c - sym_addr("__gc_cls") in
+    if k < 0 or k >= 4128 or k / 48 * 48 != k then
+        __gcv_fail("a chunk of no size class", i, 0)
+    else if load64(ch) != load64(c + 24) or load64(ch + 40) != load64(c + 32) then
+        __gcv_fail("a chunk that disagrees with its size class", i, 0)
+    else
+        let es = load64(ch) in
+        let n = load64(ch + 8) in
+        let d = load64(ch + 24) in
+        if gcr_fits(n, d, es) and bit_and(d, 7) == 0 then
+            0
+        else
+            __gcv_fail("the slots of a chunk do not fit in it", i, 0)
+fn __gcv_head_large(i, ch, n) =
+    let z = load64(ch) in
+    let k = load64(ch + 56) in
+    let d = load64(ch + 24) in
+    if gcr_holds(z, d, k) and i + k <= n and bit_and(d, 7) == 0 then
+        0
+    else
+        __gcv_fail("a large object does not fit in its chunks", i, 0)
+fn __gcv_cont(v, i, j, k) =
+    if j >= k then
+        0
+    else if __gcv_tab(i + j) != 0 - 1 - i then
+        __gcv_fail("a chunk of a large object does not name its head", i + j, 0)
+    else
+        let z = store64(__gcv_old(v, i + j), 0 - 1 - i) in
+        __gcv_cont(v, i, j + 1, k)
+
+## the lists the allocator gives memory from, class by class: the chunks still to be swept, the fresh part, the free slots
+## (the two kinds of chunks have a record of each class, __gc_cls and __gc_cls2: rt_region.src)
+fn __gcv_lists(v, c, k) =
+    if k == 0 then
+        0
+    else
+        let a = __gcv_unswept(v, c, load64(c + 40)) in
+        let b = (if load64(c + 8) < load64(c + 16) then __gcv_fresh(v, c, load64(c + 8), load64(c + 16)) else 0) in
+        let d = __gcv_free(v, c, load64(c)) in
+        __gcv_lists(v, c + 48, k - 1)
+## the chunk of an address: a small chunk of class c, or the program ends
+fn __gcv_home(v, c, p) =
+    let off = p - load64(sym_addr("__gc_lo")) in
+    if off < 0 or off >= load64(v + 32) * 65536 then
+        __gcv_fail("a list of the allocator leaves the heap", 0 - 1, 0)
+    else if __gcv_tab(off / 65536) != 1 or __gc_home(load64(__gcv_ch(off / 65536) + 32), load64(__gcv_ch(off / 65536) + 16)) != c then
+        __gcv_fail("a list of the allocator enters a chunk of another kind", off / 65536, 0)
+    else
+        off / 65536
+fn __gcv_unswept(v, c, ch) =
+    if ch == 0 then
+        0
+    else
+        let i = __gcv_home(v, c, ch) in
+        if __gcv_ch(i) != ch or load64(__gcv_pend(v, i)) != 0 then
+            __gcv_fail("a chunk to be swept is listed twice", i, 0)
+        else
+            let z = store64(__gcv_pend(v, i), 1) in
+            __gcv_unswept(v, c, load64(ch + 56))
+## slot number of the address p in chunk i, or the program ends
+fn __gcv_slot(i, p) =
+    let ch = __gcv_ch(i) in
+    let d = p - ch - load64(ch + 24) in
+    if d < 0 or d >= load64(ch) * load64(ch + 8) or d / load64(ch) * load64(ch) != d then
+        __gcv_fail("a free list holds an address that is no slot", i, d)
+    else
+        d / load64(ch)
+fn __gcv_give(v, i, s) =
+    let b = __gcv_st(v, i) + s in
+    if load64(__gcv_pend(v, i)) != 0 then
+        __gcv_fail("a free slot in a chunk that is still to be swept", i, s)
+    else if load8(b) != 0 then
+        __gcv_fail("a slot would be given twice", i, s)
+    else
+        store8(b, 4)
+fn __gcv_fresh(v, c, p, hi) =
+    let i = __gcv_home(v, c, p) in
+    let ch = __gcv_ch(i) in
+    if hi != ch + load64(ch + 24) + load64(ch) * load64(ch + 8) then
+        __gcv_fail("the fresh part of a chunk ends at another place", i, 0)
+    else
+        __gcv_fresh2(v, i, p, load64(ch), hi)
+fn __gcv_fresh2(v, i, p, es, hi) =
+    if p >= hi then
+        0
+    else
+        let g = __gcv_give(v, i, __gcv_slot(i, p)) in
+        let z = __gcv_blank(p, p + es, 0, i, __gcv_slot(i, p)) in
+        __gcv_fresh2(v, i, p + es, es, hi)
+## a link is stored as its complement; the rest of a free slot is as the sweep left it (zero, or the pattern of LUME_GC_STRESS)
+fn __gcv_free(v, c, p) =
+    if p == 0 then
+        0
+    else
+        let i = __gcv_home(v, c, p) in
+        let s = __gcv_slot(i, p) in
+        let g = __gcv_give(v, i, s) in
+        let z = __gcv_blank(p + 8, p + load64(__gcv_ch(i)), load64(sym_addr("__gc_poison")), i, s) in
+        __gcv_free(v, c, bit_xor(load64(p), 0 - 1))
+fn __gcv_blank(p, hi, w, i, s) =
+    if p >= hi then
+        0
+    else if load64(p) != 0 and load64(p) != w then
+        __gcv_fail("a free slot was written after it was freed", i, s)
+    else
+        __gcv_blank(p + 8, hi, w, i, s)
+
+## what the roots reach: the stack above the collector, the words of the program and of the runtime, the arenas that are not cold
+fn __gcv_roots(v, sp) =
+    let a = __gcv_scan(v, sp, load64(sym_addr("__gc_stack_top"))) in
+    let b = __gcv_scan(v, sym_addr("__gc_bss_lo"), sym_addr("__gc_bss_hi")) in
+    __gcv_arenas(v, 0)
+fn __gcv_arenas(v, k) =
+    if k >= 4 then
+        0
+    else
+        let a = sym_addr(".Lrt_ar_table") + k * 24 in
+        let s = (if load64(sym_addr("__rt_az") + k * 64 + 32) == 0 and load64(a + 16) != 0 then __gcv_scan(v, load64(a), load64(a + 8)) else 0) in
+        __gcv_arenas(v, k + 1)
+fn __gcv_scan(v, p, hi) =
+    if p >= hi then
+        0
+    else
+        let z = __gcv_see(v, load64(p)) in
+        __gcv_scan(v, p + 8, hi)
+fn __gcv_see(v, w) =
+    let off = w - load64(sym_addr("__gc_lo")) in
+    if off < 0 or off >= load64(v + 32) * 65536 then
+        0
+    else
+        let i = off / 65536 in
+        let e = __gcv_tab(i) in
+        if e == 1 then
+            __gcv_see_small(v, i, __gcv_ch(i), w)
+        else if e == 2 then
+            __gcv_see_large(v, i, __gcv_ch(i), w)
+        else if e < 0 and __gcv_tab(0 - 1 - e) == 2 then
+            __gcv_see_large(v, 0 - 1 - e, __gcv_ch(0 - 1 - e), w)
+        else
+            0
+fn __gcv_see_small(v, i, ch, w) =
+    let d = w - ch - load64(ch + 24) in
+    if d < 0 or d >= load64(ch) * load64(ch + 8) then
+        0
+    else
+        __gcv_reach(v, i, d / load64(ch), load64(ch + 40))
+fn __gcv_see_large(v, i, ch, w) =
+    let d = w - ch - load64(ch + 24) in
+    if d < 0 or d >= load64(ch) then 0 else __gcv_reach(v, i, 0, load64(ch + 40))
+fn __gcv_reach(v, i, s, leaf) =
+    let b = __gcv_st(v, i) + s in
+    let t = load8(b) in
+    if bit_and(t, 3) != 0 then
+        0
+    else if leaf != 0 then
+        store8(b, t + 2)
+    else
+        let a = store8(b, t + 1) in
+        let p = store64(__gcv_pend(v, i), load64(__gcv_pend(v, i)) + 1) in
+        let c = (if i < load64(v + 8) then store64(v + 8, i) else 0) in
+        if i == load64(v + 24) and s < load64(v + 16) then store64(v + 16, s) else 0
+
+## the walk: chunk by chunk upwards; a chunk below that got something to read is the next one
+fn __gcv_walk(v, i, n) =
+    if i >= n then
+        0
+    else if load64(__gcv_pend(v, i)) == 0 then
+        __gcv_walk(v, i + 1, n)
+    else
+        let a = store64(v + 8, i) in
+        let b = store64(v + 24, i) in
+        let r = __gcv_read(v, i, __gcv_ch(i), __gcv_st(v, i), 0) in
+        __gcv_walk(v, load64(v + 8), n)
+fn __gcv_read(v, i, ch, b, s) =
+    if load64(__gcv_pend(v, i)) == 0 or s >= load64(ch + 8) then
+        0
+    else if bit_and(load8(b + s), 3) != 1 then
+        __gcv_read(v, i, ch, b, s + 1)
+    else
+        let a = store8(b + s, load8(b + s) + 1) in
+        let p = store64(__gcv_pend(v, i), load64(__gcv_pend(v, i)) - 1) in
+        let l = store64(v + 16, s + 1) in
+        let o = ch + load64(ch + 24) + s * load64(ch) in
+        let z = __gcv_scan(v, o, o + load64(ch)) in
+        __gcv_read(v, i, ch, b, load64(v + 16))
+
+## what was reached against the marks
+fn __gcv_compare(v, i, n) =
+    if i >= n then
+        0
+    else
+        let e = load64(__gcv_old(v, i)) in
+        if e != 1 and e != 2 then
+            __gcv_compare(v, i + 1, n)
+        else
+            let ch = __gcv_ch(i) in
+            let k = __gcv_marks(i, ch, __gcv_st(v, i), 0, 0) in
+            let c = (if k != load64(ch + 48) then __gcv_fail("the count of a chunk is not the number of its marks", i, k) else 0) in
+            let u = store64(v + 48, load64(v + 48) + k * load64(ch)) in
+            let l = (if e == 1 and k > 0 then store64(v + 56, load64(v + 56) + 1) else 0) in
+            let h = store64(v + 40, __gcv_sum(ch, __gcv_st(v, i), 0, load64(v + 40))) in
+            __gcv_compare(v, i + 1, n)
+fn __gcv_marks(i, ch, b, s, k) =
+    if s >= load64(ch + 8) then
+        k
+    else
+        let r = bit_and(load8(b + s), 3) in
+        let m = load8(ch + 64 + s) in
+        if r != 0 and m == 0 then
+            __gcv_fail("an object the program can reach is not marked", i, s)
+        else if r == 0 and m != 0 then
+            __gcv_fail("a mark on an object that nothing reaches", i, s)
+        else if m > 1 then
+            __gcv_fail("a mark byte that is no mark", i, s)
+        else
+            __gcv_marks(i, ch, b, s + 1, k + m)
+## the contents of the objects reached in a chunk, mixed into one word
+fn __gcv_sum(ch, b, s, h) =
+    if s >= load64(ch + 8) then
+        h
+    else if bit_and(load8(b + s), 3) == 0 then
+        __gcv_sum(ch, b, s + 1, h)
+    else
+        let o = ch + load64(ch + 24) + s * load64(ch) in
+        __gcv_sum(ch, b, s + 1, __gcv_mix(o, o + load64(ch), h))
+fn __gcv_mix(p, hi, h) =
+    if p >= hi then
+        h
+    else
+        __gcv_mix(p + 8, hi, bit_xor(h, load64(p)) *% 1099511628211 + bit_shr(h, 47))
+
+## --- after the sweep -----------------------------------------------------------------------------------------------------------
+fn __gcv_after(v) =
+    let n = load64(v + 32) in
+    let c = __gcv_clear(v + 128, v + 128 + n * 8) in
+    let h = __gcv_kept(v, 0, n, 0) in
+    let a = (if h != load64(v + 40) then __gcv_fail("the contents of a live object changed during the sweep", 0 - 1, 0) else 0) in
+    let k = __gcv_listed(v, sym_addr("__gc_cls2"), 86, __gcv_listed(v, sym_addr("__gc_cls"), 86, 0)) in
+    let b = (if k != load64(v + 56) then __gcv_fail("a live chunk is in no list of a class", 0 - 1, k) else 0) in
+    let d = (if load64(sym_addr(".Lrt_heap_used")) != load64(v + 48) then __gcv_fail("the bytes in use are not the sum of the live objects", 0 - 1, 0) else 0) in
+    let e = (if __gcv_nfree(0, load64(sym_addr("__gc_nchunks")), 0) != load64(sym_addr("__gc_nfree")) then __gcv_fail("the number of free chunks is not what the table holds", 0 - 1, 0) else 0) in
+    let f = (if load64(sym_addr("__gc_limit")) < load64(v + 48) then __gcv_fail("the next collection is due under what is alive", 0 - 1, 0) else 0) in
+    sys_call(11, v, load64(v), 0, 0, 0)
+fn __gcv_nfree(i, n, k) =
+    if i >= n then
+        k
+    else
+        __gcv_nfree(i + 1, n, if __gcv_tab(i) == 0 then k + 1 else k)
+fn __gcv_any(b, s, n) =
+    if s >= n then
+        0
+    else if bit_and(load8(b + s), 3) != 0 then
+        1
+    else
+        __gcv_any(b, s + 1, n)
+fn __gcv_kept(v, i, n, h) =
+    if i >= n then
+        h
+    else
+        let e = load64(__gcv_old(v, i)) in
+        let b = __gcv_st(v, i) in
+        if (e == 1 or e == 2) and __gcv_any(b, 0, 4096) == 0 then
+            let z = __gcv_gone(v, i, 0, n) in
+            __gcv_kept(v, i + z, n, h)
+        else if __gcv_tab(i) != e then
+            __gcv_fail((if e == 0 then "a free chunk is in use after the sweep" else "a chunk with a live object was freed"), i, 0)
+        else if e == 1 then
+            let k = __gcv_slots(i, __gcv_ch(i), b, 0, 0) in
+            __gcv_kept(v, i + 1, n, __gcv_sum(__gcv_ch(i), b, 0, h))
+        else if e == 2 then
+            let m = (if load8(__gcv_ch(i) + 64) != 0 or load64(__gcv_ch(i) + 48) != 0 then __gcv_fail("a large object keeps its mark", i, 0) else 0) in
+            __gcv_kept(v, i + 1, n, __gcv_sum(__gcv_ch(i), b, 0, h))
+        else
+            __gcv_kept(v, i + 1, n, h)
+## the chunks of a dead object (or one dead small chunk): out of the table, and nothing of what they held is left. How many they were
+fn __gcv_gone(v, i, j, n) =
+    if j > 0 and (i + j >= n or load64(__gcv_old(v, i + j)) != 0 - 1 - i) then
+        j
+    else if __gcv_tab(i + j) != 0 then
+        __gcv_fail("a chunk without a live object was not freed", i + j, 0)
+    else
+        let z = __gcv_zero(__gcv_ch(i + j), __gcv_ch(i + j) + 65536, "a freed chunk still holds what was in it", i + j, 0) in
+        __gcv_gone(v, i, j + 1, n)
+fn __gcv_zero(p, hi, what, i, s) =
+    if p >= hi then
+        0
+    else if load64(p) != 0 then
+        __gcv_fail(what, i, s)
+    else
+        __gcv_zero(p + 8, hi, what, i, s)
+fn __gcv_slots(i, ch, b, s, k) =
+    if s >= load64(ch + 8) then
+        (if k != load64(ch + 48) then __gcv_fail("the sweep changed the count of a live chunk", i, k) else k)
+    else
+        let r = (if bit_and(load8(b + s), 3) != 0 then 1 else 0) in
+        let o = ch + load64(ch + 24) + s * load64(ch) in
+        if load8(ch + 64 + s) != r then
+            __gcv_fail("the sweep changed the mark of a slot", i, s)
+        else
+            let z = (if r == 0 then __gcv_zero(o, o + load64(ch), "a dead slot still holds what was in it", i, s) else 0) in
+            __gcv_slots(i, ch, b, s + 1, k + r)
+fn __gcv_listed(v, c, k, t) =
+    if k == 0 then
+        t
+    else if load64(c) != 0 or load64(c + 8) != 0 or load64(c + 16) != 0 then
+        __gcv_fail("a class still gives memory from before the sweep", 0 - 1, 86 - k)
+    else
+        __gcv_listed(v, c + 48, k - 1, t + __gcv_len(v, c, load64(c + 40), 0))
+fn __gcv_len(v, c, ch, k) =
+    if ch == 0 then
+        k
+    else
+        let u = __gcv_unswept1(v, c, ch) in
+        __gcv_len(v, c, load64(ch + 56), k + 1)
+fn __gcv_unswept1(v, c, ch) =
+    let i = __gcv_home(v, c, ch) in
+    if __gcv_ch(i) != ch or load64(__gcv_pend(v, i)) != 0 then
+        __gcv_fail("a live chunk is listed twice", i, 0)
+    else
+        store64(__gcv_pend(v, i), 1)

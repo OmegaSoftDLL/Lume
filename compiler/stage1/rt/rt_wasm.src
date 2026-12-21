@@ -218,20 +218,20 @@ fn __lume_alloc_a(n) =
                 let l = store64(c, bit_xor(load64(p), 0 - 1)) in
                 let z = store64(p, 0) in
                 p
-## atom 1: no pointers inside
+## atom 1: no pointers inside. A collection on the way counts again what is alive, and does not know of this object yet
 fn __gc_slow_alloc(n, atom) =
     if n < 0 or n >= 4294967296 then
         __rt_alloc_oom()
     else
         let r = store64(sym_addr("__gc_retry"), 0) in
+        let g = load64(sym_addr("__gc_count")) in
         let u = store64(sym_addr(".Lrt_heap_used"), load64(sym_addr(".Lrt_heap_used")) + n) in
         let k = store64(sym_addr(".Lrt_heap_allocs"), load64(sym_addr(".Lrt_heap_allocs")) + 1) in
         let b = __gr_check() in
         let z = bit_and(n + 7, 0 - 8) in
-        if z > 32480 then
-            __w_large(z, atom)
-        else
-            __w_small(z, atom, __w_class(sym_addr("__gc_cls") + atom * 2064, z))
+        let p = (if z > 32480 then __w_large(z, atom) else __w_small(z, atom, __w_class(sym_addr("__gc_cls") + atom * 2064, z))) in
+        let c = (if load64(sym_addr("__gc_count")) != g then store64(sym_addr(".Lrt_heap_used"), load64(sym_addr(".Lrt_heap_used")) + z) else 0) in
+        p
 fn __w_class(c, z) = if load64(c + 24) >= z then c else __w_class(c + 48, z)
 ## LUME_GC_STRESS=n collects at every n-th allocation: the class is then never written in the map, so that every
 ## allocation comes here
@@ -399,13 +399,14 @@ fn __w_grow(n) =
 ## The native mark stack is a lazy mapping big enough for every object; here an object that does not fit is marked and
 ## left out, and while that happened the heap is walked again for the marked objects (their fields push what is left).
 fn __gc_collect() = __gc_collect_lume(w_sp())
-fn __w_push(top, obj) =
-    if top >= sym_addr("__w_ms") + 524288 then
-        let f = store64(sym_addr("__w_msf"), 1) in
-        top
-    else
+fn __w_push(top, obj, m) =
+    if gcr_room(top, load64(sym_addr("__gc_ms_end"))) then
         let w = store64(top, obj) in
         top + 8
+    else
+        let o = store8(m, 3) in
+        let f = store64(sym_addr("__w_msf"), 1) in
+        top
 fn __gc_mark(w, top) =
     let lo = load64(sym_addr("__gc_lo")) in
     let off = w - lo in
@@ -437,34 +438,30 @@ fn __gc_scan(p, hi, top) =
 fn __gc_mark_large(hidx, off, lo, top) =
     let head = hidx * 65536 + lo in
     let d = off - hidx * 65536 - 72 in
-    if d < 0 or d >= load64(head) then
-        top
-    else if load8(head + 64) != 0 then
-        top
-    else
+    if gcr_in(d, load64(head)) and gcr_new(load8(head + 64)) then
         let m = store8(head + 64, 1) in
         let c = store64(head + 48, load64(head + 48) + 1) in
-        if load64(head + 40) != 0 then
-            top
+        if gcr_read(load64(head + 40)) then
+            __w_push(top, head + 72, head + 64)
         else
-            __w_push(top, head + 72)
+            top
+    else
+        top
 fn __gc_mark_small(base, offreg, top) =
     let d = offreg - load64(base + 24) in
     if d < 0 then
         top
     else
         let slot = d / load64(base) in
-        if slot >= load64(base + 8) then
-            top
-        else if load8(base + 64 + slot) != 0 then
-            top
-        else
+        if gcr_in(slot, load64(base + 8)) and gcr_new(load8(base + 64 + slot)) then
             let m = store8(base + 64 + slot, 1) in
             let c = store64(base + 48, load64(base + 48) + 1) in
-            if load64(base + 40) != 0 then
-                top
+            if gcr_read(load64(base + 40)) then
+                __w_push(top, base + load64(base + 24) + slot * load64(base), base + 64 + slot)
             else
-                __w_push(top, base + load64(base + 24) + slot * load64(base))
+                top
+        else
+            top
 ## the flag of a mark stack that ran full belongs to one collection: it starts at 0 whatever an earlier one left
 fn __gc_collect_lume(sp) =
     let m0 = store64(sym_addr("__w_msf"), 0) in
@@ -472,36 +469,54 @@ fn __gc_collect_lume(sp) =
     let pk = __rt_peak() in
     let um = __gc_unmark() in
     let base = sym_addr("__w_ms") in
+    let me = store64(sym_addr("__gc_ms_end"), base + __gcv_stack(524288)) in
     let t1 = __gc_scan(sp, load64(sym_addr("__gc_stack_top")), base) in
     let t2 = __gc_scan(sym_addr("__gc_bss_lo"), sym_addr("__gc_bss_hi"), t1) in
     let t3 = __gc_scan_arenas(sym_addr(".Lrt_ar_table"), sym_addr("__rt_az"), sym_addr(".Lrt_ar_table") + 96, t2) in
     let t4 = __gc_drain(base, __gc_scan(sym_addr("__w_root"), sym_addr("__w_root") + 8, t3)) in
     let ov = __w_again(base) in
-    let sw = __gc_sweep() in
+    let sw = __gc_sweep(sp) in
     __rt_az_tick()
 fn __w_again(base) =
-    if load64(sym_addr("__w_msf")) == 0 then
-        0
-    else
+    if gcr_again(load64(sym_addr("__w_msf"))) then
         let z = store64(sym_addr("__w_msf"), 0) in
         let w = __w_rescan(0, base) in
         __w_again(base)
-## every marked object with pointers, scanned once more (its chunk`s objects one by one, the stack drained after each)
+    else
+        0
+## every object that did not fit in the stack (mark byte 3), one by one, the stack drained after each
 fn __w_rescan(i, base) =
     if i >= load64(sym_addr("__gc_nchunks")) then
         0
     else
         let e = load64(load64(sym_addr("__gc_tab")) + i * 8) in
         let b = load64(sym_addr("__gc_lo")) + i * 65536 in
-        let r = if e == 1 and load64(b + 40) == 0 and load64(b + 48) != 0 then __w_rescan_small(b, 0, load64(b + 8), base) else if e == 2 and load64(b + 40) == 0 and load8(b + 64) != 0 then __gc_drain(base, __gc_scan(b + 72, b + 72 + load64(b), base)) else 0 in
+        let r = if (e == 1 or e == 2) and load64(b + 48) != 0 then __w_rescan_small(b, 0, load64(b + 8), base) else 0 in
         __w_rescan(i + 1, base)
 fn __w_rescan_small(b, k, n, base) =
     if k >= n then
         0
     else
         let o = b + load64(b + 24) + k * load64(b) in
-        let r = if load8(b + 64 + k) != 0 then __gc_drain(base, __gc_scan(o, o + load64(b), base)) else 0 in
+        let r = if gcr_owed(load8(b + 64 + k)) then __w_owed(b + 64 + k, o, o + load64(b), base) else 0 in
         __w_rescan_small(b, k + 1, n, base)
+fn __w_owed(m, o, hi, base) =
+    let r = store8(m, 1) in
+    __gc_drain(base, __gc_scan(o, hi, base))
+## the second look of rt_gcv.src reads the roots and the words of an object as this marker does: a number is an odd word, and what a
+## page keeps between two events is a root
+fn __gcv_scan(v, p, hi) =
+    if p >= hi then
+        0
+    else
+        let w = load64(p) in
+        let z = (if bit_and(w, 1) == 1 then 0 else __gcv_see(v, w)) in
+        __gcv_scan(v, p + 8, hi)
+fn __gcv_roots(v, sp) =
+    let a = __gcv_scan(v, sp, load64(sym_addr("__gc_stack_top"))) in
+    let b = __gcv_scan(v, sym_addr("__gc_bss_lo"), sym_addr("__gc_bss_hi")) in
+    let c = __gcv_scan(v, sym_addr("__w_root"), sym_addr("__w_root") + 8) in
+    __gcv_arenas(v, 0)
 ## the walk of rt_gc.src that also steps over the mappings
 fn __gc_sweep_loop(i, used) =
     if i >= load64(sym_addr("__gc_nchunks")) then

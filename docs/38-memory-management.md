@@ -19,8 +19,9 @@ The collector is **non-moving mark-sweep**, conservative for roots and for scann
 | Small objects | 43 size classes up to 32 KiB, separate for scanned and atomic objects. A fresh chunk is threaded one page at a time, so a small program only touches what it uses. |
 | Large objects | Their own run of chunks. |
 | Roots | Registers, stack, bss, every live arena. |
-| Pointers | Any word that points into a live object keeps it alive, interior pointers included. Atomic objects (string bytes) are not scanned. |
-| Sweep | Lazy. A collection frees whole chunks. Up to the collection limit of them stay mapped, zeroed, for the next allocations (the heap grows back to that limit before the next collection anyway, so peak RSS does not change and the chunks are not faulted in again); the rest go back to the OS through `madvise(MADV_DONTNEED)`, and under `LUME_HEAP_CAP` all of them do. A partly live chunk is swept when its size class next needs memory, so the pause is the mark phase. |
+| Pointers | Any word that points into a live object keeps it alive, interior pointers included; the address just past its end does not. Atomic objects (string bytes) are not scanned. |
+| Marking | Depth first, with a mark stack that is kept from one collection to the next. When it is full, an object that does not fit is noted in its mark byte and one more walk over the heap reads the noted ones, so no object is read twice. |
+| Sweep | In two parts. In the pause: chunks without a live object are zeroed and go back to the free chunks (up to the collection limit of them stay mapped for the next allocations; the rest go back to the OS through `madvise(MADV_DONTNEED)`, and under `LUME_HEAP_CAP` all of them do), and the dead slots of the other chunks are zeroed, so nothing the program let go of stays in memory after a collection. Later: the free list of a partly live chunk is made when its size class next needs memory. The pause is therefore the marking of the live heap plus the wiping of what died in it. |
 | Pacing | The next collection happens when the bytes allocated since the last one reach `max(8 MiB, 3 × live)`. A program below 8 MiB never collects; a small service stays near 10 MB of RSS (it was 64 MiB before 1.2.1). |
 | Zeroing | `alloc` always returns zeroed memory. |
 
@@ -39,8 +40,8 @@ These are real, and a production user should know them.
 - **Objects never move, so the heap can fragment.** A large object needs a contiguous run of free chunks. Under a
   tight `LUME_HEAP_CAP` such an allocation can fail closed while enough memory is free in total but scattered. A
   chunk with one live small object stays in its size class until that object dies.
-- **A shared library does not collect.** A Lume `.so` has no `_start`, and a C host may keep pointers that the
-  collector cannot see, so the export stubs initialize the heap with the collector off.
+- **A shared library does not collect by itself.** A Lume `.so` has no `_start`, and a C host may keep pointers that the
+  collector cannot see, so the export stubs initialize the heap with the collector off. `gc_library()` turns it on.
 - **Hosted x86-64 Linux only.** `@freestanding` kernel images keep their fixed bump heap. Other targets, and the
   non-Linux dispatch through the seed interpreter, are unchanged.
 - **No threads.** The hosted runtime is single-threaded today, and the collector relies on that.
@@ -52,6 +53,8 @@ These are real, and a production user should know them.
 | Variable | Meaning |
 | --- | --- |
 | `LUME_GC=on\|off` | `off` never collects. |
+| `LUME_GC_HEADROOM=<bytes>` | The next collection is never due further than this past what is alive (K/M/G suffixes). |
+| `LUME_GC_VERIFY=on\|off\|<n>` | A second program looks at every collection (see Evidence). `<n>`, 16 to 4194304, is the size in bytes of a small mark stack, so that it runs full. The program is slower and needs 4 KiB more for each 64 KiB of heap while a collection runs; without the variable a collection loads two words more. |
 | `LUME_GC_STRESS=<n>` | Collect on every n-th allocation and poison freed objects. This is how the collector itself is tested. |
 | `LUME_HEAP_CAP=<bytes>` | Cap on mapped heap plus arenas (K/M/G suffixes). Over the cap the runtime collects first, then fails closed with exit 12. |
 
@@ -194,6 +197,36 @@ This is what closed a real soundness hole: `let b = a in let c = bump(own a) in 
 print a value overwritten through `b`.
 
 ## Evidence
+
+### The collector
+
+Rust has no collector, so a collector that could be wrong would be a hole in the claim that a Lume program is memory safe. Three things
+look at it, and each covers what the others do not.
+
+1. **Proof.** The decisions of the collector (is this word in the object, is it new, does it fit in the stack, is another walk needed, is
+   the chunk dead, is the slot wiped, when is the next collection due) are functions of their own, `compiler/stage1/rt/rt_gcr.src`. The
+   runtime is compiled from that file and `compiler/stage1/gc_proof.src` imports the same file, so there is no copy to drift. Proven, and
+   checked by the independent kernel (`lume certify compiler/stage1/gc_proof.src`): for every history of marking, of any length, what a marked
+   object points to is marked when marking ends, also after the mark stack ran full, so everything reachable is marked; marking ends; a
+   chunk that is freed and a slot that is wiped hold no mark; a slot on a free list is never one the program holds; for each of the 43
+   size classes, the slot found for an address holds that address and two slots never overlap; a large object fits in its chunks at every
+   offset; the limit of the next collection cannot overflow and is never under what is in use.
+2. **A second look at run time.** `LUME_GC_VERIFY=on` (`compiler/stage1/rt/rt_gcv.src`) works out after each marking what the roots
+   reach, by another algorithm without a mark stack, and compares: an object that is reached and not marked, a mark on an object that is
+   not reached, a slot that two lists would give, a free slot that was written. After the sweep it looks that no live object lost its chunk,
+   its mark or a byte, that every dead slot and every freed chunk is zero, and that the bytes in use and the free chunks are the sums. The first
+   difference ends the program with exit 12 and says what and where.
+3. **A gate that breaks the collector on purpose.** `tests/harness/gc_mutation_gate.src` changes one line of the collector or of the
+   allocator at a time and requires that the second look or the proof refuses each change.
+
+What the proof does not say: that the loads and stores of `rt_gc.src`, and the allocator (assembly in `runtime_core.lume`), carry out the steps
+of the model. That is what 2 and 3 test; it is not proven. Both computations read the same roots, so a place that holds a pointer and
+is no root for either would not be seen.
+
+### Tests
+
+- `tests/runtime/gc_verify_ok.src`: the second look over every size class, large objects, arenas, closures, a fork, a deep stack, with
+  a mark stack that runs full and with a collection every few allocations.
 
 - `compiler/stage1/gc_ok.src`: live data survives forced collections, value by value, including interior
   pointers, large objects, closures, `rc` and deep stacks. Garbage is really freed.
