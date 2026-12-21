@@ -789,3 +789,692 @@ fn otrack_e(e) = match e
     ShardE(vnm, lo, hi, b) => if otrack_e(lo) == 1 or otrack_e(hi) == 1 then 1 else otrack_e(b)
     CT(i)            => otrack_e(i)
     _                => 0
+
+## --- one owner that changes a buffer (bo_*) --------------------------------------------------------------------------
+##
+## At any time a buffer has either one name that changes it or any number of names that read it. bo_check(prog) answers
+## "" or the message of the first place that breaks the rule. The whole program is looked at, annotated or not:
+##   - of every function a summary is made (a fixpoint over the call graph): the places it changes ("w"), reads ("r"), gives
+##     to a function it does not know ("u", "v" when the place may only be read) or changes in the turns of a `par for`
+##     ("p"), the places its answer is, and the places the tasks it leaves running use. A place is a root (parameter "P0",
+##     a global "G:name", a buffer made here) and a path in it ("data." a field, "0." the first part of a constructor, "*."
+##     an element of a list, "~." when it is too deep to follow).
+##   - in a body each name has a node, [the number of its root, the number of its binding, ..]. A name made from another
+##     is its child. A change made through one node ends every node of the same place that is not that node or an
+##     ancestor of it: using such a node afterwards is the error. The answer of a function that gives back its own argument
+##     (`let z = buf_set(b, ..)`) is the same owner, so it keeps the node.
+##   - a closure carries what it does with the names it holds: calling it, or giving it to a function that calls it, does that.
+## An item of a value: {q: the path inside the value, r: root, p: path of the place, e: the binding that chose an element
+## (0: none; below 0: it may be the one, a name that was put in a list and something taken out of it), n: node, o: 1 when it may only be read, s: 1 when it is the same owner as its argument, a: the name}.
+fn bo_it(q, pl, n, o, s, a) = {q: q, r: pl.r, p: pl.p, e: pl.e, n: n, o: o, s: s, a: a}
+fn bo_pl(r, p, e) = {r: r, p: p, e: e}
+fn bo_st(k, ev, ac, tk, er) = {k: k, ev: ev, ac: ac, tk: tk, er: er}
+fn bo_r(v, s) = {v: v, s: s}
+fn bo_err(s, m) = if s.er == "" then bo_st(s.k, s.ev, s.ac, s.tk, m) else s
+fn bo_tick(s) = bo_st(s.k + 1, s.ev, s.ac, s.tk, s.er)
+fn bo_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => bo_rev(t, Cons(h, acc))
+fn bo_len(p, i, n) = if i >= count(p) then n else bo_len(p, i + 1, if ord_at(p, i) == 46 then n + 1 else n)
+fn bo_has(p, c, i) = if i >= count(p) then 0 else if ord_at(p, i) == c then 1 else bo_has(p, c, i + 1)
+## an element nobody chose by name, or a place too deep: which one it is is not known
+fn bo_open(p) = if bo_has(p, 42, 0) == 1 then 1 else bo_has(p, 126, 0)
+fn bo_cut(p, i, n) = if n == 0 then slice(p, 0, i) else bo_cut(p, i + 1, if ord_at(p, i) == 46 then n - 1 else n)
+fn bo_join(p, q) = if q == "" then p else if bo_has(p, 126, 0) == 1 then p else let x = p + q in if bo_len(x, 0, 0) <= 3 then x else bo_cut(x, 0, 3) + "~."
+## the part of a value at path p
+fn bo_sel(v, p) = if p == "" then v else bo_sel1(v, p)
+fn bo_sel1(v, p) = match v
+    Nil        => Nil
+    Cons(h, t) => if h.q == "" or of_starts(p, h.q) == 1 then bo_sel2(h, slice(p, count(h.q), count(p)), bo_sel1(t, p)) else if of_starts(h.q, p) == 1 then Cons(bo_it(slice(h.q, count(p), count(h.q)), bo_pl(h.r, h.p, h.e), h.n, h.o, 0, h.a), bo_sel1(t, p)) else bo_sel1(t, p)
+fn bo_sel2(h, d, rest) = Cons(bo_it("", bo_pl(h.r, bo_join(h.p, d), if h.q != "" and bo_open(h.q) == 1 or h.e < 0 and bo_open(d) == 1 then 0 - 1 else if bo_open(d) == 1 then 0 else h.e), h.n, h.o, if d == "" then h.s else 0, h.a), rest)
+## the items of a value as a part of a larger one
+fn bo_in(v, f, rest) = match v
+    Nil        => rest
+    Cons(h, t) => Cons(bo_it(bo_join(f, h.q), bo_pl(h.r, h.p, h.e), h.n, h.o, 0, h.a), bo_in(t, f, rest))
+fn bo_mem_it(x, v) = match v
+    Nil        => 0
+    Cons(h, t) => if x.p == h.p and x.q == h.q and x.r == h.r and x.e == h.e then 1 else bo_mem_it(x, t)
+fn bo_uadd(x, v) = if bo_mem_it(x, v) == 1 then v else Cons(x, v)
+fn bo_union(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => bo_union(t, bo_uadd(h, ys))
+## a value gets a name: a child of what it was, unless it is the same owner
+fn bo_bind(v, nm, k) = match v
+    Nil        => Nil
+    Cons(h, t) => let e = (if h.e == 0 - 1 then 0 - k else if h.e == 0 and bo_open(h.p) == 1 then k else h.e) in Cons(bo_it(h.q, bo_pl(h.r, h.p, e), if h.s == 1 then h.n else of_app(h.n, Cons(k, Nil)), h.o, 0, nm), bo_bind(t, nm, k))
+fn bo_ro(v) = match v
+    Nil        => Nil
+    Cons(h, t) => Cons(bo_it(h.q, bo_pl(h.r, h.p, h.e), h.n, 1, 0, h.a), bo_ro(t))
+fn bo_new(r, s) = bo_r(Cons(bo_it("", bo_pl(r + str(s.k), "", 0), Cons(s.k, Nil), 0, 1, ""), Nil), bo_tick(s))
+fn bo_env(nm, env) = match env
+    Nil        => Nil
+    Cons(h, t) => if h.nm == nm then Cons(h, Nil) else bo_env(nm, t)
+fn bo_put(nm, v, env) = Cons({nm: nm, v: v}, env)
+fn bo_eq(a, b) = a.r == b.r and a.p == b.p and a.e == b.e and a.e != 0 - 1 and (a.e != 0 or bo_open(a.p) == 0)
+## node m, looked at after a change made at time t through node w: is it one the change ended?
+fn bo_ended(m, w, t) = match m
+    Nil        => 0
+    Cons(a, r) => match w
+        Nil         => if t > a then 1 else 0
+        Cons(b, wr) => if a == b then bo_ended(r, wr, t) else if t > a then 1 else 0
+fn bo_ended_l(m, l, t) = match l
+    Nil        => 1
+    Cons(w, r) => if bo_ended(m, w, t) == 0 then 0 else bo_ended_l(m, r, t)
+fn bo_stale(x, evs) = match evs
+    Nil        => Nil
+    Cons(h, t) => if bo_eq(h, x) and bo_ended(x.n, h.n, h.t) == 1 and bo_ended_l(x.n, h.l, h.t) == 1 then Cons(h, Nil) else bo_stale(x, t)
+fn bo_nm(x) = if x.a == "" then "a buffer" else "'" + x.a + "'"
+fn bo_at(c) = if c.f == "" then "" else ", in '" + c.f + "'"
+fn bo_by(w) = if w == "" then "" else " by '" + w + "'"
+fn bo_copy() = "'buf_slice(b, 0, buf_len(b))'"
+fn bo_ro_msg(x, how, c) = "lume: borrow error [O0014]: " + bo_nm(x) + " may only be read (it is '&'), and " + how + bo_at(c) + " (fix-it: write '&mut' in place of '&', or give a copy: " + bo_copy() + ")\n"
+## one access: k is "w" or "r", or "W", "R" for a value that may be a list or a map as well as a buffer (`b[i] = v`): it
+## counts where the value is known to be a buffer. w: the function that does it
+fn bo_acc(k, x, w, s, c) =
+    if of_starts(x.r, "s") == 1 then
+        s
+    else if k == "W" or k == "R" then
+        (if of_starts(x.r, "n") == 1 or x.o == 2 then bo_acc(if k == "W" then "w" else "r", x, w, s, c) else if of_starts(x.r, "P") == 1 then bo_rec(k, x, w, s) else s)
+    else if bo_has(x.p, 94, 0) == 1 then
+        bo_rec(k, x, w, s)
+    else if x.o > 0 and k == "w" then
+        bo_err(s, bo_ro_msg(x, "it is changed" + bo_by(w), c))
+    else
+        bo_acc2(k, x, w, s, c)
+fn bo_acc2(k, x, w, s, c) = match bo_task_of(k, x, s.tk)
+    Cons(h, t) => bo_err(s, "lume: borrow error [O0011]: conflicting borrow of " + bo_nm(x) + ": a task that may still run " + (if h.k == "w" then "changes" else "reads") + " it, and it is " + (if k == "w" then "changed" else "read") + bo_by(w) + bo_at(c) + " (fix-it: 'await' the task first, or give the task a copy: " + bo_copy() + ")\n")
+    Nil        => match bo_stale(x, s.ev)
+        Cons(h, t) => if bo_first(h.n) < 0 then bo_err(s, "lume: ownership error [O0001]: use of moved value " + bo_nm(x) + ": the buffer was given away" + bo_by(h.w) + bo_at(c) + " (fix-it: give it with '&mut' in place of 'own', or give a copy: " + bo_copy() + ")\n") else bo_err(s, "lume: borrow error [O0013]: " + bo_nm(x) + " is used after the same buffer was changed through another name, " + bo_nm(h) + bo_by(h.w) + bo_at(c) + " (fix-it: use one name for the buffer, or take a copy: " + bo_copy() + ")\n")
+        Nil        => bo_rec(k, x, w, s)
+fn bo_rec(k, x, w, s) = bo_st(s.k + 1, if k == "w" and bo_has(x.p, 94, 0) == 0 then Cons({t: s.k, r: x.r, p: x.p, e: x.e, n: x.n, l: Nil, w: w, a: x.a}, s.ev) else s.ev, bo_ac_add(bo_ac(k, x, Nil), s.ac), s.tk, s.er)
+fn bo_ac(k, x, h) = {k: k, r: x.r, p: x.p, e: x.e, n: x.n, o: x.o, a: x.a, h: h}
+fn bo_same_h(a, b) = match a
+    Nil        => if isnil(b) == 1 then 1 else 0
+    Cons(x, r) => match b
+        Nil         => 0
+        Cons(y, r2) => if x.r == y.r and x.p == y.p and x.i == y.i then 1 else 0
+fn bo_ac_has(x, ac) = match ac
+    Nil        => 0
+    Cons(h, t) => if h.k == x.k and h.r == x.r and h.p == x.p and h.e == x.e and bo_same_h(h.h, x.h) == 1 then 1 else bo_ac_has(x, t)
+fn bo_ac_add(x, ac) = if bo_ac_has(x, ac) == 1 then ac else Cons(x, ac)
+fn bo_task_of(k, x, tk) = match tk
+    Nil        => Nil
+    Cons(h, t) => if (h.k == "w" or k == "w") and bo_eq(h, x) then Cons(h, Nil) else bo_task_of(k, x, t)
+## a value may have reached one place by several ways (the two sides of an `if`, a field and the record that holds it):
+## a change through one of them leaves the names that came by the others as they are. l: the nodes of each way
+fn bo_ways(x, v) = match v
+    Nil        => Nil
+    Cons(h, t) => if h.q == "" and bo_eq(h, x) then Cons(h.n, bo_ways(x, t)) else bo_ways(x, t)
+fn bo_by_ways(s0, s, l) = match s.ev
+    Nil        => s
+    Cons(h, t) => if h.t < s0.k or of_len(l) < 2 then s else bo_st(s.k, Cons({t: h.t, r: h.r, p: h.p, e: h.e, n: h.n, l: l, w: h.w, a: h.a}, t), s.ac, s.tk, s.er)
+fn bo_accs(k, v, w, s, c) = bo_accs1(k, v, w, s, {c: c, v: v})
+fn bo_accs1(k, v, w, s, z) = match v
+    Nil        => s
+    Cons(h, t) => bo_accs1(k, t, w, if h.q == "" then bo_by_ways(s, bo_acc(k, h, w, s, z.c), bo_ways(h, z.v)) else s, z)
+## what a builtin does with its arguments
+fn bo_wk(nm, i) = if i == 0 then nf_w0(nm) else if i == 1 then nf_w1(nm) else if i == 2 then nf_w2(nm) else if i == 3 then nf_w3(nm) else if i == 4 then nf_w4(nm) else if i == 5 then nf_w5(nm) else 1 == 0
+fn bo_rk(nm, i) = if i == 0 then nf_r0(nm) else if i == 1 then nf_r1(nm) else if i == 2 then nf_r2(nm) else if i == 3 then nf_r3(nm) else 1 == 0
+fn bo_built(nm, vs, i, s, c) = match vs
+    Nil        => s
+    Cons(v, t) => bo_built(nm, t, i + 1, if bo_wk(nm, i) then bo_accs("w", v, nm, s, c) else if bo_rk(nm, i) then bo_accs("r", v, nm, s, c) else s, c)
+fn bo_touch(nm) = of_starts(nm, "buf_") == 1 or of_starts(nm, "crypto_") == 1 or nm == "__lume_vec" or nm == "__lume_vmm"
+## these answer the buffer they changed
+fn bo_back(nm) = nm == "buf_set" or nm == "buf_set_u64le" or nm == "buf_copy" or nm == "crypto_sha256_blocks" or nm == "crypto_chacha20_xor"
+fn bo_own1(v) = match v
+    Nil        => Nil
+    Cons(h, t) => Cons(bo_it(h.q, bo_pl(h.r, h.p, h.e), h.n, h.o, if h.q == "" then 1 else 0, h.a), bo_own1(t))
+fn bo_nth(vs, i) = match vs
+    Nil        => Nil
+    Cons(h, t) => if i == 0 then h else bo_nth(t, i - 1)
+
+## the arguments, from left to right: {v: their values, s}
+fn bo_args(xs, env, s, c) = match xs
+    Nil        => bo_r(Nil, s)
+    Cons(h, t) => let a = bo_e(h, env, s, c) in let r = bo_args(t, env, a.s, c) in bo_r(Cons(a.v, r.v), r.s)
+fn bo_seq(xs, env, s, c) = match xs
+    Nil        => s
+    Cons(h, t) => bo_seq(t, env, (bo_e(h, env, s, c)).s, c)
+fn bo_items(xs, env, s, c) = match xs
+    Nil        => bo_r(Nil, s)
+    Cons(h, t) => let a = bo_e(h.val, env, s, c) in let r = bo_items(t, env, a.s, c) in bo_r(bo_in(a.v, h.key + ".", r.v), r.s)
+fn bo_ctor(vs, i) = match vs
+    Nil        => Nil
+    Cons(v, t) => bo_in(v, str(i) + ".", bo_ctor(t, i + 1))
+## two ways through the program join: what either changed stays changed. a and b both began at s0
+fn bo_new_evs(xs, n, ys) = if n <= 0 then ys else match xs
+    Nil        => ys
+    Cons(h, t) => Cons(h, bo_new_evs(t, n - 1, ys))
+fn bo_fork(s0, a) = bo_st(a.k, s0.ev, a.ac, s0.tk, a.er)
+fn bo_merge(s0, a, b) = bo_st(b.k, bo_new_evs(a.ev, of_len(a.ev) - of_len(s0.ev), b.ev), b.ac, bo_tk_join(a.tk, b.tk), b.er)
+fn bo_tk_join(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => bo_tk_join(t, if bo_tk_has(h, ys) == 1 then ys else Cons(h, ys))
+fn bo_tk_has(x, ys) = match ys
+    Nil        => 0
+    Cons(h, t) => if h.k == x.k and h.r == x.r and h.p == x.p and h.t == x.t and h.c == x.c then 1 else bo_tk_has(x, t)
+
+fn bo_e(e, env, s, c) = match e
+    Num(n)           => bo_r(Nil, s)
+    Str(x)           => bo_r(Nil, s)
+    Var(nm)          => bo_r(bo_var(nm, env, c), s)
+    LetIn(nm, v, b)  => let a = bo_e(v, env, s, c) in bo_e(b, bo_letv(nm, a, env), bo_tick(a.s), c)
+    VarIn(nm, v, b)  => let a = bo_e(v, env, s, c) in bo_e(b, bo_letv(nm, a, env), bo_tick(a.s), c)
+    Bin(op, l, r)    => let a = bo_e(l, env, s, c) in let b = bo_e(r, env, a.s, c) in bo_r(Nil, b.s)
+    If(q, t, e2)     => let a = bo_e(q, env, s, c) in let x = bo_e(t, env, a.s, c) in let y = bo_e(e2, env, bo_fork(a.s, x.s), c) in bo_r(bo_union(x.v, y.v), bo_merge(a.s, x.s, y.s))
+    Field(o, f)      => let a = bo_e(o, env, s, c) in bo_r(bo_sel(a.v, f + "."), a.s)
+    Rec(items)       => bo_items(items, env, s, c)
+    RecT(tn, items)  => bo_items(items, env, s, c)
+    Match(sc, arms)  => let a = bo_e(sc, env, s, c) in bo_arms(arms, a.v, env, a.s, c)
+    Call(nm, args)   => bo_call0(nm, args, env, s, c)
+    LambdaE(ps, tys, rt, body) => bo_lam(ps, body, env, s, c)
+    OwnE(x)          => bo_e(x, env, s, c)
+    MutE(x)          => bo_e(x, env, s, c)
+    CT(x)            => bo_e(x, env, s, c)
+    DeferE(a, b)     => let r = bo_e(b, env, s, c) in bo_r(r.v, (bo_e(a, env, r.s, c)).s)
+    ErrDeferE(a, b)  => let r = bo_e(b, env, s, c) in bo_r(r.v, (bo_e(a, env, r.s, c)).s)
+    WithAllocE(a, b) => bo_e(b, env, (bo_e(a, env, s, c)).s, c)
+    ScopeE(sn, b)    => let r = bo_e(b, env, s, c) in bo_r(r.v, bo_st((r.s).k, (r.s).ev, (r.s).ac, s.tk, (r.s).er))
+    SpawnE(x)        => let f = bo_lam(Nil, x, env, s, c) in bo_spawn(Nil, f.v, f.s, c)
+    AwaitE(x)        => let r = bo_e(x, env, s, c) in bo_r(Nil, bo_await(r.v, r.s))
+    ShardE(v, lo, hi, b) => let s1 = bo_seq(Cons(lo, Cons(hi, Nil)), env, s, c) in let f = bo_lam(Cons(v, Nil), b, env, s1, c) in bo_r(Nil, bo_par(f.v, f.s, c))
+    _                => bo_r(Nil, bo_seq(ex_kids(e), env, s, c))
+## a name the lowering of nested functions makes for a captured name is that name
+fn bo_letv(nm, a, env) = bo_put(nm, if of_starts(nm, "__cap_") == 1 then a.v else bo_bind(a.v, nm, (a.s).k), env)
+fn bo_var(nm, env, c) = match bo_env(nm, env)
+    Cons(h, t) => h.v
+    Nil        => if sm_has(c.fns, nm) == 1 then bo_fnv(nm, c) else if of_ctor(nm) == 1 or count(nm) == 0 then Nil else Cons(bo_it("", bo_pl("G:" + bo_gname(nm, c), "", 0), Cons(0, Nil), 0, 0, nm), Nil)
+fn bo_gname(nm, c) = match sm_get(c.gl, nm)
+    Nil        => nm
+    Cons(h, t) => h
+## a function as a value: what it does with globals, and which of its parameters it changes ("^s." with ",0,2,") and
+## which it only reads (":1:")
+fn bo_fnv(nm, c) = match sm_get(c.m, nm)
+    Nil        => Nil
+    Cons(h, t) => Cons(bo_it("^s.", bo_pl("F" + bo_does_ps((h.sum).ac, "P"), "", 0), Cons(0, Nil), 0, 0, nm), bo_fng((h.sum).ac, nm))
+fn bo_does_ps(ac, pre) = bo_wlist(ac, pre) + bo_rlist(ac, pre)
+fn bo_rlist(ac, pre) = match ac
+    Nil        => ":"
+    Cons(h, t) => if h.k != "w" and h.k != "u" and of_starts(h.r, pre) == 1 then ":" + slice(h.r, count(pre), count(h.r)) + bo_rlist(t, pre) else bo_rlist(t, pre)
+fn bo_wlist(ac, pre) = match ac
+    Nil        => ","
+    Cons(h, t) => if (h.k == "w" or h.k == "u") and of_starts(h.r, pre) == 1 then "," + slice(h.r, count(pre), count(h.r)) + bo_wlist(t, pre) else bo_wlist(t, pre)
+fn bo_fng(ac, nm) = match ac
+    Nil        => Nil
+    Cons(h, t) => if of_starts(h.r, "G:") == 1 and (h.k == "w" or h.k == "r") then Cons(bo_it("^" + h.k + ".", bo_pl(h.r, h.p, h.e), Cons(0, Nil), 0, 0, bo_gshow(h.r)), bo_fng(t, nm)) else bo_fng(t, nm)
+
+fn bo_arms(arms, v, env, s, c) = match arms
+    Nil        => bo_r(Nil, s)
+    Cons(h, t) => let a = bo_e(h.body, bo_pat(h.pat, v, env, s.k), bo_tick(s), c) in if isnil(t) == 1 then a else let r = bo_arms(t, v, env, bo_fork(s, a.s), c) in bo_r(bo_union(a.v, r.v), bo_merge(s, a.s, r.s))
+fn bo_pat(p, v, env, k) = match p
+    PBind(nm)        => bo_put(nm, bo_bind(v, nm, k), env)
+    PCons(tag, subs) => if tag == "Cons" then bo_pat_cons(subs, v, env, k) else bo_pats(subs, v, 0, env, k)
+    _                => env
+fn bo_pat_cons(subs, v, env, k) = match subs
+    Nil        => env
+    Cons(h, t) => bo_pat_tail(t, v, bo_pat(h, bo_sel(v, "*."), env, k), k)
+fn bo_pat_tail(subs, v, env, k) = match subs
+    Nil        => env
+    Cons(h, t) => bo_pat(h, v, env, k)
+fn bo_pats(subs, v, i, env, k) = match subs
+    Nil        => env
+    Cons(h, t) => bo_pats(t, v, i + 1, bo_pat(h, bo_sel(v, str(i) + "."), env, k), k)
+
+## --- closures: the body is walked where it is made, and what it does with captured names becomes its value ---
+fn bo_lps(ps, pre, i, k, env) = match ps
+    Nil        => env
+    Cons(h, t) => bo_lps(t, pre, i + 1, k, bo_put(h, Cons(bo_it("", bo_pl(pre + str(i), "", 0), Cons(k, Nil), 0, 0, h), Nil), env))
+fn bo_lam(ps, body, env, s, c) =
+    let pre = "L" + str(s.k) + "_" in
+    let r = bo_e(body, bo_lps(ps, pre, 0, s.k, env), bo_st(s.k + 1, s.ev, Nil, s.tk, s.er), c) in
+    let u = r.s in
+    bo_r(Cons(bo_it("^s.", bo_pl("F" + bo_does_ps(u.ac, pre), "", 0), Cons(0, Nil), 0, 0, ""), bo_caps(u.ac, s.k)), bo_st(u.k, s.ev, bo_ac_out(u.ac, s.k, s.ac), s.tk, u.er))
+fn bo_first(n) = match n
+    Nil        => 0
+    Cons(h, t) => h
+fn bo_caps(ac, k) = match ac
+    Nil        => Nil
+    Cons(h, t) => if bo_first(h.n) < k and (h.k == "w" or h.k == "r") then Cons(bo_it("^" + h.k + ".", bo_pl(h.r, h.p, h.e), h.n, h.o, 0, h.a), bo_caps(t, k)) else bo_caps(t, k)
+## a closure that is made is taken as one that may be called: the function changes what its closure changes
+fn bo_ac_out(xs, k, ac) = match xs
+    Nil        => ac
+    Cons(h, t) => bo_ac_out(t, k, if bo_first(h.n) < k then bo_ac_add(h, ac) else ac)
+## a function value is called: what it does with what it holds, then what may happen to the arguments
+fn bo_apply(f, fv, vs, s, c) = let s1 = bo_accs("w", bo_sel(fv, "^w."), f, bo_accs("r", bo_sel(fv, "^r."), f, s, c), c) in bo_apply2(f, fv, vs, 0, s1, c)
+fn bo_apply2(f, fv, vs, i, s, c) = match vs
+    Nil        => s
+    Cons(v, t) => bo_apply2(f, fv, t, i + 1, bo_hand(f, fv, {v: v, i: i}, s, c), c)
+fn bo_hand(f, fv, a, s, c) = match bo_known(fv)
+    Cons(h, t) => if bo_idx(h.r, a.i) == 1 then bo_accs("w", a.v, f, s, c) else s
+    Nil        => bo_unk1(f, bo_hmap1(fv, a.i), a.v, s, c)
+fn bo_known(fv) = match fv
+    Nil        => Nil
+    Cons(h, t) => if h.q == "^s." then Cons(h, Nil) else bo_known(t)
+fn bo_idx(r, i) = bo_find(r, "," + str(i) + ",", 0)
+fn bo_find(s, w, i) = if i + count(w) > count(s) then 0 else if slice(s, i, i + count(w)) == w then 1 else bo_find(s, w, i + 1)
+## an argument of a function value nobody knows here. h: the parameter that value is, which who calls this function knows
+fn bo_hmap1(v, i) = match v
+    Nil        => Nil
+    Cons(x, t) => if x.q == "" and of_starts(x.r, "P") == 1 then Cons({r: x.r, p: x.p, i: i}, Nil) else bo_hmap1(t, i)
+fn bo_unk1(f, h, v, s, c) = match v
+    Nil        => s
+    Cons(x, t) => bo_unk1(f, h, t, if x.q != "" or bo_has(x.p, 94, 0) == 1 then s else if x.o > 0 and isnil(h) == 1 then bo_err(s, bo_ro_msg(x, "it is given to '" + f + "', a function value that may change it", c)) else bo_st(s.k, s.ev, bo_ac_add(bo_ac(if x.o > 0 then "v" else "u", x, h), s.ac), s.tk, s.er), c)
+
+## --- tasks: what a task uses stays taken until the task is awaited or its scope ends ---
+fn bo_root(v) = match v
+    Nil        => ""
+    Cons(h, t) => if h.q == "" then h.r + "|" + h.p else bo_root(t)
+fn bo_spawn(sv, fv, s, c) = let t = bo_new("t", s) in bo_r(t.v, bo_spawn2(fv, bo_root(t.v), bo_root(sv), t.s, c))
+fn bo_spawn2(fv, t, sc, s, c) =
+    let ws = bo_sel(fv, "^w.") in
+    let rs = bo_sel(fv, "^r.") in
+    let s1 = bo_accs("w", ws, "a task", bo_accs("r", rs, "a task", s, c), c) in
+    bo_st(s1.k, s1.ev, s1.ac, bo_tk_add("w", ws, t, sc, bo_tk_add("r", rs, t, sc, s1.tk)), s1.er)
+fn bo_tk_add(k, v, t, sc, tk) = match v
+    Nil        => tk
+    Cons(h, r) => bo_tk_add(k, r, t, sc, if h.q != "" or of_starts(h.r, "s") == 1 then tk else Cons({k: k, r: h.r, p: h.p, e: h.e, a: h.a, t: t, c: sc}, tk))
+fn bo_await(v, s) = bo_st(s.k, s.ev, s.ac, bo_tk_drop(s.tk, bo_root(v), 0), s.er)
+fn bo_close(v, s) = bo_st(s.k, s.ev, s.ac, bo_tk_drop(s.tk, bo_root(v), 1), s.er)
+## the task is not known by its name (it comes out of a list or a record): the ones that may be it end
+fn bo_tk_drop(tk, t, m) = match tk
+    Nil        => Nil
+    Cons(h, r) => if m == 1 and h.c == t or m == 0 and (h.t == t or of_starts(t, "t") == 0) then bo_tk_drop(r, t, m) else Cons(h, bo_tk_drop(r, t, m))
+## `par for`: each turn runs in a process of its own, so a change to a buffer that is not shared memory is lost
+fn bo_par(fv, s, c) = bo_pars(bo_sel(fv, "^w."), bo_accs("r", bo_sel(fv, "^r."), "par for", s, c), c)
+fn bo_pars(v, s, c) = match v
+    Nil        => s
+    Cons(h, t) => bo_pars(t, bo_par1(h, s, c), c)
+fn bo_par1(x, s, c) = if x.q != "" or of_starts(x.r, "s") == 1 then s else if of_starts(x.r, "n") == 1 or x.o > 0 then bo_err(s, "lume: borrow error [O0011]: conflicting borrow of " + bo_nm(x) + ": the turns of a 'par for' run at the same time and change it" + bo_at(c) + " (each turn has a copy of its own, so the change is lost; fix-it: answer the values with 'yield', or make the buffer with 'unsafe buf_shared(n)')\n") else bo_st(s.k, s.ev, bo_ac_add(bo_ac("p", x, Nil), s.ac), s.tk, s.er)
+
+## --- calls ---
+fn bo_call0(nm, args, env, s, c) = match bo_env(nm, env)
+    Cons(h, t) => let a = bo_args(args, env, s, c) in bo_r(Nil, bo_apply(nm, h.v, a.v, a.s, c))
+    Nil        => if nm == "__lume_global_get" then bo_r(Cons(bo_it("", bo_pl("G:" + bo_gname(bo_slot(args), c), "", 0), Cons(0, Nil), 0, 0, ""), Nil), s) else let a = bo_args(args, env, s, c) in if nm == "__lume_rec_with" or nm == "__lume_rec_update" then bo_r(of_app(bo_nth(a.v, 2), bo_less(bo_nth(a.v, 1), args)), a.s) else bo_call1(nm, a.v, a.s, c)
+## a value of the top level that is made when the program starts has a number, "#3", in the place of its name
+fn bo_slot(args) = match of_hd(args)
+    Num(k) => "#" + str(k)
+    _      => "#"
+## the old record keeps the fields that are not written; which ones are is read from the literal
+fn bo_less(v, args) = match args
+    Cons(a, r) => bo_less2(v, r)
+    Nil        => v
+fn bo_less2(v, args) = match args
+    Cons(a, r) => bo_less3(v, of_hd(r))
+    Nil        => v
+fn bo_less3(v, up) = match up
+    Rec(items)      => bo_less4(v, items)
+    RecT(tn, items) => bo_less4(v, items)
+    _               => v
+fn bo_less4(v, items) = match v
+    Nil        => Nil
+    Cons(h, t) => if bo_key(h.q, items) == 1 then bo_less4(t, items) else Cons(h, bo_less4(t, items))
+fn bo_key(q, items) = match items
+    Nil        => 0
+    Cons(h, t) => if of_starts(q, h.key + ".") == 1 then 1 else bo_key(q, t)
+fn bo_call1(nm, vs, s, c) =
+    if bo_touch(nm) then
+        bo_touched(nm, vs, s, c)
+    else if nm == "Cons" then
+        bo_r(bo_in(bo_nth(vs, 0), "*.", bo_nth(vs, 1)), s)
+    else if of_ctor(nm) == 1 then
+        bo_r(bo_ctor(vs, 0), s)
+    else if nm == "borrow" then
+        bo_r(bo_ro(bo_nth(vs, 0)), s)
+    else if nm == "move" then
+        bo_move(nm, bo_nth(vs, 0), s, c)
+    else if nm == "borrow_mut" or nm == "__lume_rev" or nm == "__lume_dyn" then
+        bo_r(bo_nth(vs, 0), s)
+    else if nm == "lidx" or nm == "__lume_get" then
+        bo_r(bo_sel(bo_nth(vs, 0), "*."), if nm == "lidx" then s else bo_accs("R", bo_nth(vs, 0), nm, s, c))
+    else if nm == "__lume_p_spawn" then
+        bo_spawn(bo_nth(vs, 0), bo_nth(vs, 1), s, c)
+    else if nm == "__lume_p_await" then
+        bo_r(Nil, bo_await(bo_nth(vs, 0), s))
+    else if nm == "__lume_p_sc_open" then
+        bo_new("t", s)
+    else if nm == "__lume_p_sc_close" then
+        bo_r(Nil, bo_close(bo_nth(vs, 0), s))
+    else if nm == "__lume_p_par" then
+        bo_r(Nil, bo_par(bo_nth(vs, 3), s, c))
+    else
+        bo_user(nm, vs, s, c)
+fn bo_touched(nm, vs, s, c) =
+    if sm_has(c.fns, nm) == 1 then
+        bo_user(nm, vs, s, c)
+    else if nm == "buf_new" or nm == "buf_from_str" then
+        bo_new("n", s)
+    else if nm == "buf_shared" then
+        bo_new("s", s)
+    else
+        let s1 = bo_built(nm, vs, 0, s, c) in
+        if nm == "buf_slice" then
+            bo_new("n", s1)
+        else
+            bo_r(if bo_back(nm) then bo_own1(bo_nth(vs, 0)) else Nil, s1)
+
+## a function of the program: its summary, with the places of the arguments in the place of its parameters
+fn bo_user(nm, vs, s, c) = match sm_get(c.m, nm)
+    Nil        => bo_r(Nil, s)
+    Cons(h, t) =>
+        let pl = bo_modes(nm, c) in
+        let z = h.sum in
+        let s0 = bo_excl(nm, pl, vs, s, c) in
+        let g = bo_gave(nm, pl, vs, s0, c) in
+        let ms = bo_map(z.ac, g.v, of_starts(nm, "__lume_")) in
+        let s1 = bo_pairs(ms, ms, {nm: nm, pl: pl}, g.s, c) in
+        let s2 = bo_does(ms, nm, s1, c) in
+        bo_ret1(z.rt, g.v, Nil, bo_tasks(z.tk, g.v, s2))
+## an `own` argument is given away: every name of it ends here (a change through no node at all, -1), and what the
+## function does with it, or answers of it, is a new owner
+fn bo_gave(nm, pl, vs, s, c) = match pl
+    Nil        => bo_r(vs, s)
+    Cons(m, t) => match vs
+        Nil        => bo_r(vs, s)
+        Cons(v, r) => let a = (if m == 2 then bo_move(nm, v, s, c) else bo_r(v, s)) in let b = bo_gave(nm, t, r, a.s, c) in bo_r(Cons(a.v, b.v), b.s)
+fn bo_move(nm, v, s, c) = let s1 = bo_moves(nm, v, bo_looks(nm, v, s, c), c) in bo_r(bo_fresh(v, s1.k), bo_tick(s1))
+fn bo_moves(nm, v, s, c) = match v
+    Nil        => s
+    Cons(h, t) => bo_moves(nm, t, if bo_has(h.q, 94, 0) == 1 or of_starts(h.r, "s") == 1 then s else bo_move1(nm, h, s), c)
+## a move of what was moved before
+fn bo_looks(nm, v, s, c) = match v
+    Nil        => s
+    Cons(h, t) => bo_looks(nm, t, bo_look(h, nm, s, c), c)
+fn bo_look(x, nm, s, c) = match bo_stale(x, s.ev)
+    Nil        => s
+    Cons(h, t) => if bo_first(h.n) < 0 then bo_acc2("r", x, nm, s, c) else s
+fn bo_move1(nm, h, s) = bo_st(s.k + 1, Cons({t: s.k, r: h.r, p: h.p, e: h.e, n: Cons(0 - 1, Nil), l: Nil, w: nm, a: h.a}, s.ev), s.ac, s.tk, s.er)
+fn bo_fresh(v, k) = match v
+    Nil        => Nil
+    Cons(h, t) => Cons(bo_it(h.q, bo_pl(h.r, h.p, h.e), Cons(k, Nil), h.o, h.s, h.a), bo_fresh(t, k))
+fn bo_modes(nm, c) = match sm_get(c.fns, nm)
+    Nil        => Nil
+    Cons(h, t) => h.cf
+fn bo_mode(pl, i) = match pl
+    Nil        => 0
+    Cons(h, t) => if i == 0 then h else bo_mode(t, i - 1)
+fn bo_gshow(r) = if of_starts(r, "G:") == 1 and of_starts(r, "G:#") == 0 then slice(r, 2, count(r)) else ""
+fn bo_pix(r) = if of_starts(r, "P") == 1 then toint(slice(r, 1, count(r))) else 0 - 1
+fn bo_arg(r, vs) = if of_starts(r, "P") == 1 then bo_nth(vs, bo_pix(r)) else Cons(bo_it("", bo_pl(r, "", 0), Cons(0, Nil), 0, 0, bo_gshow(r)), Nil)
+## the accesses of the function as accesses of the caller: {k, x: the item, i: the parameter, h: who knows the function value, m: 1 when the parameter is the
+## buffer itself}
+fn bo_weak(v, e) = if e == 0 then v else match v
+    Nil        => Nil
+    Cons(h, t) => Cons(bo_it(h.q, bo_pl(h.r, h.p, 0 - 1), h.n, h.o, 0, h.a), bo_weak(t, e))
+fn bo_sume(h) = if h.e < 0 then 0 - 1 else 0
+fn bo_map(ac, vs, pre) = match ac
+    Nil        => Nil
+    Cons(h, t) => bo_map1(h, bo_weak(bo_sel(bo_arg(h.r, vs), h.p), h.e), vs, {pre: pre, l: bo_map(t, vs, pre)})
+fn bo_map1(h, v, vs, z) = match v
+    Nil        => z.l
+    Cons(x, t) => bo_map1(h, t, vs, if x.q != "" then z else bo_map2(h, x, bo_kind(h, vs), vs, z))
+fn bo_map2(h, x, k, vs, z) = if k == "" then z else {pre: z.pre, l: Cons({k: bo_sure(k, x, z.pre), x: x, i: bo_pix(h.r), h: bo_hmap(h.h, vs), m: if h.p == "" then 1 else 0}, z.l)}
+## the functions of the prelude (pre) take lists, maps and buffers alike
+fn bo_sure(k, x, pre) = if k != "w" and k != "r" and k != "W" and k != "R" then k else let y = (if of_starts(x.r, "n") == 1 or x.o == 2 then 1 else 0) in if y == 1 then (if k == "W" or k == "w" then "w" else "r") else if pre == 1 then (if k == "w" then "W" else if k == "r" then "R" else k) else k
+## "u", "v": the function value is known here, or it is a parameter here too, or nobody knows it ("x": what may only be
+## read is changed, "": the function value does nothing with it)
+fn bo_kind(h, vs) = match h.h
+    Nil        => h.k
+    Cons(f, t) => match bo_known(bo_sel(bo_nth(vs, bo_pix(f.r)), f.p))
+        Nil         => if h.k == "v" and isnil(bo_hmap(h.h, vs)) == 1 then "x" else h.k
+        Cons(g, r2) => if bo_idx(g.r, f.i) == 0 then (if bo_find(g.r, ":" + str(f.i) + ":", 0) == 1 then "r" else "") else if h.k == "v" then "x" else "w"
+fn bo_hmap(h, vs) = match h
+    Nil        => Nil
+    Cons(f, t) => bo_hmap1(bo_sel(bo_nth(vs, bo_pix(f.r)), f.p), f.i)
+fn bo_does(ms, nm, s, c) = bo_does1(ms, ms, nm, s, c)
+fn bo_same_arg(ms, i) = match ms
+    Nil        => Nil
+    Cons(h, t) => if h.i == i then Cons(h.x, bo_same_arg(t, i)) else bo_same_arg(t, i)
+fn bo_does1(ms, all, nm, s, c) = match ms
+    Nil        => s
+    Cons(h, t) => bo_does1(t, all, nm, if h.k == "w" or h.k == "W" then bo_by_ways(s, bo_do1(h, nm, s, c), bo_ways(h.x, bo_same_arg(all, h.i))) else bo_do1(h, nm, s, c), c)
+fn bo_do1(h, nm, s, c) =
+    if h.k == "p" then
+        bo_par1(h.x, s, c)
+    else if h.k == "x" then
+        bo_err(s, bo_ro_msg(h.x, "the function given to '" + nm + "' changes it or is not known", c))
+    else if h.k == "v" then
+        bo_st(s.k, s.ev, bo_ac_add(bo_ac("v", h.x, h.h), s.ac), s.tk, s.er)
+    else if h.k == "u" then
+        bo_unk1(nm, h.h, Cons(h.x, Nil), s, c)
+    else
+        bo_acc(h.k, h.x, nm, s, c)
+## the same buffer behind two parameters, one of them changed. An element whose place in a list is not known counts when
+## one of the two parameters is the buffer itself and annotated; without annotations it is left out (the manual says so)
+fn bo_pairs(ms, all, f, s, c) = match ms
+    Nil        => s
+    Cons(h, t) => bo_pairs(t, all, f, if h.k == "w" then bo_pair1(h, all, f, s, c) else s, c)
+fn bo_pair1(h, all, f, s, c) = match all
+    Nil        => s
+    Cons(x, t) => if x.i != h.i and (x.k == "w" or x.k == "r") and bo_clash(h.x, x.x, h.m * bo_mode(f.pl, h.i) + x.m * bo_mode(f.pl, x.i)) == 1 then bo_err(s, bo_twice(h.x, x.x, f.nm, if x.k == "w" then "changes it through both" else "changes it through one and reads it through the other") + bo_at(c) + bo_fix()) else bo_pair1(h, t, f, s, c)
+fn bo_twice(a, b, nm, how) = "lume: borrow error [O0011]: conflicting borrow of " + bo_nm(a) + " in call to '" + nm + "' (" + (if a.a == b.a then "it is given twice" else bo_nm(b) + " is the same buffer") + ", and '" + nm + "' " + how + ")"
+fn bo_fix() = " (fix-it: give one of the two a copy: " + bo_copy() + ")\n"
+fn bo_clash(a, b, m) = if of_starts(a.r, "s") == 1 or bo_has(a.p, 94, 0) == 1 then 0 else if bo_eq(a, b) then 1 else if m > 0 and a.r == b.r and a.p == b.p and (a.e <= 0 or b.e <= 0) then 1 else 0
+## `&mut` and `own` take the argument alone, whatever the function does with it
+fn bo_excl(nm, pl, vs, s, c) = bo_excl1(nm, pl, {vs: vs, i: 0}, s, c)
+fn bo_excl1(nm, pl, z, s, c) = match pl
+    Nil        => s
+    Cons(m, t) => bo_excl1(nm, t, {vs: z.vs, i: z.i + 1}, if m == 2 or m == 3 then bo_excl2(nm, bo_nth(z.vs, z.i), z.vs, z.i, s, c) else s, c)
+fn bo_excl2(nm, v, vs, i, s, c) = match vs
+    Nil        => s
+    Cons(w, t) => bo_excl2(nm, v, t, i - 1, if i == 0 then bo_excl0(nm, v, s, c) else bo_excl3(nm, v, w, s, c), c)
+fn bo_excl0(nm, v, s, c) = match v
+    Nil        => s
+    Cons(h, t) => bo_excl0(nm, t, if h.q == "" and h.o > 0 then bo_err(s, bo_ro_msg(h, "'" + nm + "' asks for it as '&mut' or 'own'", c)) else s, c)
+fn bo_excl3(nm, v, w, s, c) = match v
+    Nil        => s
+    Cons(h, t) => bo_excl3(nm, t, w, if bo_has(h.q, 94, 0) == 1 then s else bo_excl4(nm, h, w, s, c), c)
+fn bo_excl4(nm, h, w, s, c) = match w
+    Nil        => s
+    Cons(x, t) => if x.q != "^s." and bo_clash(h, x, 1) == 1 then bo_err(s, bo_twice(h, x, nm, "takes it alone ('&mut' or 'own')") + bo_at(c) + bo_fix()) else bo_excl4(nm, h, t, s, c)
+fn bo_tasks(tk, vs, s) = match tk
+    Nil        => s
+    Cons(h, t) => bo_tasks(t, vs, bo_st(s.k, s.ev, s.ac, bo_tk_add(h.k, bo_sel(bo_arg(h.r, vs), h.p), "t?", bo_tname(h.c, vs), s.tk), s.er))
+## a scope that is a parameter of the function, "P1|", is what the caller gave
+fn bo_tname(t, vs) = if of_starts(t, "P") == 0 then "t?" else let i = bo_bar(t, 0) in bo_root(bo_sel(bo_nth(vs, toint(slice(t, 1, i))), slice(t, i + 1, count(t))))
+fn bo_bar(t, i) = if i >= count(t) then i else if ord_at(t, i) == 124 then i else bo_bar(t, i + 1)
+fn bo_ret1(rt, vs, acc, s) = match rt
+    Nil        => bo_r(acc, s)
+    Cons(h, t) => if h.r == "n" or h.r == "s" or h.r == "t" then (let b = bo_new(h.r, s) in bo_ret1(t, vs, bo_in1(b.v, h.q, 1, acc), b.s)) else bo_ret1(t, vs, bo_in1(bo_weak(bo_sel(bo_arg(h.r, vs), h.p), h.e), h.q, if h.p == "" and h.e == 0 then 1 else 0, acc), s)
+fn bo_in1(v, q, one, rest) = match v
+    Nil        => rest
+    Cons(h, t) => bo_in1(t, q, one, bo_uadd(bo_it(bo_join(q, h.q), bo_pl(h.r, h.p, h.e), h.n, h.o, if one == 1 and q == "" and h.q == "" then 1 else 0, h.a), rest))
+
+## --- summaries ---
+fn bo_pub(r) = of_starts(r, "P") == 1 or of_starts(r, "G:") == 1
+fn bo_sum_ac(ac, acc) = match ac
+    Nil        => acc
+    Cons(h, t) => bo_sum_ac(t, if bo_pub(h.r) then bo_ac_add({k: h.k, r: h.r, p: h.p, e: bo_sume(h), n: Nil, o: 0, a: h.a, h: h.h}, acc) else acc)
+fn bo_sum_rt(v, acc) = match v
+    Nil        => acc
+    Cons(h, t) => bo_sum_rt(t, if of_starts(h.r, "L") == 1 or of_starts(h.r, "F") == 1 or bo_has(h.q, 94, 0) == 1 then acc else bo_uadd(bo_it(h.q, bo_pl(if bo_pub(h.r) then h.r else slice(h.r, 0, 1), if bo_pub(h.r) then h.p else "", if bo_pub(h.r) then bo_sume(h) else 0), Nil, 0, 0, ""), acc))
+## a summary with many places tells only the first step of each: what is below it is not known by name any more
+fn bo_brief(p) = if bo_len(p, 0, 0) < 2 then p else bo_cut(p, 0, 1) + "~."
+fn bo_brief_ac(ac, acc) = match ac
+    Nil        => acc
+    Cons(h, t) => bo_brief_ac(t, bo_ac_add({k: h.k, r: h.r, p: bo_brief(h.p), e: h.e, n: Nil, o: 0, a: h.a, h: h.h}, acc))
+fn bo_brief_rt(v, acc) = match v
+    Nil        => acc
+    Cons(h, t) => bo_brief_rt(t, bo_uadd(bo_it(bo_brief(h.q), bo_pl(h.r, bo_brief(h.p), h.e), Nil, 0, 0, ""), acc))
+fn bo_few_ac(ac) = if of_len(ac) <= 12 then ac else bo_brief_ac(ac, Nil)
+fn bo_few_rt(v) = if of_len(v) <= 12 then v else bo_brief_rt(v, Nil)
+fn bo_sum_tk(tk, acc) = match tk
+    Nil        => acc
+    Cons(h, t) => let x = {k: h.k, r: h.r, p: h.p, e: 0, a: h.a, t: "t", c: if of_starts(h.c, "P") == 1 then h.c else "t"} in bo_sum_tk(t, if bo_pub(h.r) and bo_tk_has(x, acc) == 0 then Cons(x, acc) else acc)
+fn bo_size(z) = of_len(z.ac) + of_len(z.rt) + of_len(z.tk)
+fn bo_ps(ps, i, cfs, env) = match ps
+    Nil        => env
+    Cons(h, t) => bo_ps(t, i + 1, cfs, bo_put(h, Cons(bo_it("", bo_pl("P" + str(i), "", 0), Cons(1, Nil), if bo_mode(cfs, i) == 6 then 2 else if bo_mode(cfs, i) == 5 then 1 else 0, 0, h), Nil), env))
+fn bo_fn(f, c) =
+    let r = bo_e(f.body, bo_ps(f.ps, 0, f.cf, Nil), bo_st(2, Nil, Nil, Nil, ""), {f: f.nm, m: c.m, fns: c.fns, gl: c.gl}) in
+    {sum: {ac: bo_few_ac(bo_sum_ac((r.s).ac, Nil)), rt: bo_few_rt(bo_sum_rt(r.v, Nil)), tk: bo_sum_tk((r.s).tk, Nil)}, er: (r.s).er}
+
+## --- the functions of the program, each after the ones it calls ---
+## the modes of the parameters that exist at run time, or Nil when none is annotated: 2 own, 3 `&mut`, 5 `&`, 6 `&` of a buffer
+fn bo_cfs(pl) = match pl
+    Nil        => Nil
+    Cons(p, r) => if p.cf == 1 then bo_cfs(r) else Cons(if p.cf == 5 and bo_isb(p.pt) == 1 then 6 else p.cf, bo_cfs(r))
+fn bo_any_cf(pl) = match pl
+    Nil        => 0
+    Cons(p, r) => if p.cf >= 2 then 1 else bo_any_cf(r)
+fn bo_sigs(prog, m) = match prog
+    Nil        => m
+    Cons(h, t) => match h
+        OSig(nm, pb, fr, pl, rt, fp) => bo_sigs(t, if bo_any_cf(pl) == 1 then sm_put(m, nm, pl) else m)
+        _                            => bo_sigs(t, m)
+fn bo_fns(prog, sg, m) = match prog
+    Nil        => m
+    Cons(h, t) => match h
+        Fn(nm, ps, b) => bo_fns(t, sg, sm_put(m, nm, {nm: nm, ps: ps, cf: bo_cfs(bo_one(sm_get(sg, nm))), body: b}))
+        _             => bo_fns(t, sg, m)
+fn bo_one(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => h
+## `let b = a` at the top level: b is a
+fn bo_gls(prog, m) = match prog
+    Nil        => m
+    Cons(h, t) => match h
+        ConstDecl(nm, v) => bo_gls(t, bo_gl1(nm, v, m))
+        ExprS(v)         => bo_gls(t, bo_gl2(v, m))
+        _                => bo_gls(t, m)
+fn bo_gl1(nm, v, m) = match v
+    Var(x)        => sm_put(m, nm, bo_gname(x, {gl: m}))
+    Call(k, args) => if k == "__lume_global_get" then sm_put(m, nm, bo_gname(bo_slot(args), {gl: m})) else m
+    _      => m
+fn bo_gl2(e, m) = match e
+    Call(nm, args) => if nm == "__lume_global_set" then bo_gl1(bo_slot(args), bo_snd(args), m) else m
+    _              => m
+fn bo_snd(xs) = match xs
+    Nil        => Num(0)
+    Cons(h, t) => of_hd(t)
+## the functions a body names: {l, m} (the list, and the same as a set)
+fn bo_uses(e, fns, acc) = match e
+    Num(n)          => acc
+    Str(x)          => acc
+    Var(nm)         => bo_use(nm, fns, acc)
+    Call(nm, args)  => bo_uses_l(args, fns, bo_use(nm, fns, acc))
+    LetIn(nm, v, b) => bo_uses(b, fns, bo_uses(v, fns, acc))
+    Bin(op, l, r)   => bo_uses(r, fns, bo_uses(l, fns, acc))
+    If(c, t, e2)    => bo_uses(e2, fns, bo_uses(t, fns, bo_uses(c, fns, acc)))
+    Field(o, f)     => bo_uses(o, fns, acc)
+    Rec(items)      => bo_uses_r(items, fns, acc)
+    RecT(tn, items) => bo_uses_r(items, fns, acc)
+    Match(sc, arms) => bo_uses_a(arms, fns, bo_uses(sc, fns, acc))
+    _               => bo_uses_l(ex_kids(e), fns, acc)
+fn bo_use(nm, fns, acc) = if sm_has(fns, nm) == 0 or sm_has(acc.m, nm) == 1 then acc else {l: Cons(nm, acc.l), m: sm_put(acc.m, nm, 1)}
+fn bo_uses_l(xs, fns, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => bo_uses_l(t, fns, bo_uses(h, fns, acc))
+fn bo_uses_r(xs, fns, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => bo_uses_r(t, fns, bo_uses(h.val, fns, acc))
+fn bo_uses_a(xs, fns, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => bo_uses_a(t, fns, bo_uses(h.body, fns, acc))
+## z = {seen, us: name -> the functions it names, ord: the last one first}
+fn bo_visit(nm, fns, z) = if sm_has(z.seen, nm) == 1 then z else bo_visit2(nm, sm_get(fns, nm), fns, z)
+fn bo_visit2(nm, f, fns, z) = match f
+    Nil        => z
+    Cons(h, t) => let u = bo_uses(h.body, fns, {l: Nil, m: Nil}) in let y = bo_visits(u.l, fns, {seen: sm_put(z.seen, nm, 1), us: sm_put(z.us, nm, u.l), ord: z.ord}) in {seen: y.seen, us: y.us, ord: Cons(h, y.ord)}
+fn bo_visits(xs, fns, z) = match xs
+    Nil        => z
+    Cons(h, t) => bo_visits(t, fns, bo_visit(h, fns, z))
+fn bo_order(prog, fns, z) = match prog
+    Nil        => z
+    Cons(h, t) => match h
+        Fn(nm, ps, b) => bo_order(t, fns, bo_visit(nm, fns, z))
+        _             => bo_order(t, fns, z)
+## functions that call each other are done together, until nothing changes, and before the ones that call them: each
+## group is a tree of the graph with its arrows turned round, taken from the function that was left last
+fn bo_turn(fs, us, m) = match fs
+    Nil        => m
+    Cons(f, t) => bo_turn(t, us, bo_turn1(bo_one(sm_get(us, f.nm)), f.nm, m))
+fn bo_turn1(ns, nm, m) = match ns
+    Nil        => m
+    Cons(h, t) => bo_turn1(t, nm, sm_put(m, h, Cons(nm, bo_one(sm_get(m, h)))))
+fn bo_group(ns, id, tr, ids) = match ns
+    Nil        => ids
+    Cons(h, t) => if sm_has(ids, h) == 1 then bo_group(t, id, tr, ids) else bo_group(t, id, tr, bo_group(bo_one(sm_get(tr, h)), id, tr, sm_put(ids, h, id)))
+## {ids: name -> the number of its group, n: how many groups}: the callers have the lower numbers
+fn bo_groups(ord, tr, ids, n) = match ord
+    Nil        => {ids: ids, n: n}
+    Cons(f, t) => if sm_has(ids, f.nm) == 1 then bo_groups(t, tr, ids, n) else bo_groups(t, tr, bo_group(Cons(f.nm, Nil), str(n), tr, ids), n + 1)
+fn bo_gather(ord, ids, m) = match ord
+    Nil        => m
+    Cons(f, t) => let i = bo_one(sm_get(ids, f.nm)) in bo_gather(t, ids, sm_put(m, i, Cons(f, bo_one(sm_get(m, i)))))
+fn bo_solve(n, gs, us, c, k) = if n < 0 then c.m else let r = bo_rounds(bo_one(sm_get(gs, str(n))), us, c, k, 12) in bo_solve(n - 1, gs, us, {m: r.m, fns: c.fns, gl: c.gl}, r.k)
+fn bo_sums(ord, us, fns, gl) = let g = bo_groups(ord, bo_turn(ord, us, Nil), Nil, 0) in bo_solve(g.n - 1, bo_gather(ord, g.ids, Nil), us, {m: Nil, fns: fns, gl: gl}, 1)
+## one round: a function is done (again) when one it names got a larger summary after it was done.
+## m: name -> {sum, er, at: when it was done, ch: when its summary last grew}
+fn bo_later(us, m, at) = match us
+    Nil        => 0
+    Cons(h, t) => match sm_get(m, h)
+        Nil         => bo_later(t, m, at)
+        Cons(x, r2) => if x.ch > at then 1 else bo_later(t, m, at)
+fn bo_round(fs, us, c, k, n) = match fs
+    Nil        => {m: c.m, k: k, n: n}
+    Cons(f, t) => let old = sm_get(c.m, f.nm) in let at = bo_when(old) in if at > 0 and bo_later(bo_one(sm_get(us, f.nm)), c.m, at) == 0 then bo_round(t, us, c, k, n) else let r = bo_fn(f, c) in bo_round(t, us, {m: sm_put(c.m, f.nm, {sum: r.sum, er: r.er, at: k, ch: bo_grew(old, r.sum, k)}), fns: c.fns, gl: c.gl}, k + 2, n + 1)
+fn bo_when(old) = match old
+    Nil        => 0
+    Cons(h, t) => h.at
+fn bo_grew(old, z, k) = match old
+    Nil        => if bo_size(z) > 0 then k + 1 else 0
+    Cons(h, t) => if bo_size(z) != bo_size(h.sum) then k + 1 else h.ch
+fn bo_rounds(fs, us, c, k, left) = let r = bo_round(fs, us, c, k, 0) in if r.n == 0 or left == 0 then r else bo_rounds(fs, us, {m: r.m, fns: c.fns, gl: c.gl}, r.k, left - 1)
+fn bo_first_er(fs, m) = match fs
+    Nil        => ""
+    Cons(f, t) => let e = bo_er(sm_get(m, f.nm)) in if e != "" and of_starts(f.nm, "__lume_") == 0 then e else bo_first_er(t, m)
+fn bo_er(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h.er
+## the statements of the top level, one after the other: `let g = buf_new(8)` is the global g
+fn bo_top(prog, env, s, c) = match prog
+    Nil        => s.er
+    Cons(h, t) => match h
+        Print(v)         => bo_top(t, env, (bo_e(v, env, s, c)).s, c)
+        ExprS(v)         => bo_top(t, env, (bo_e(v, env, s, c)).s, c)
+        ConstDecl(nm, v) => let a = bo_e(v, env, s, c) in bo_top(t, bo_put(nm, bo_topv(bo_bind(a.v, nm, (a.s).k), nm), env), bo_tick(a.s), c)
+        _                => bo_top(t, env, s, c)
+fn bo_topv(v, nm) = match v
+    Nil        => Nil
+    Cons(h, t) => if h.q == "" and of_starts(h.r, "n") == 1 then Cons(bo_it("", bo_pl("G:" + nm, "", 0), Cons(0, Nil), 0, 0, nm), Nil) else Cons(h, bo_topv(t, nm))
+fn bo_check(prog) =
+    let fns = bo_fns(prog, bo_sigs(prog, Nil), Nil) in
+    let z = bo_order(prog, fns, {seen: Nil, us: Nil, ord: Nil}) in
+    let gl = bo_gls(prog, Nil) in
+    let m = bo_sums(z.ord, z.us, fns, gl) in
+    let e = bo_first_er(bo_rev(z.ord, Nil), m) in
+    if e != "" then
+        e
+    else
+        bo_top(prog, Nil, bo_st(2, Nil, Nil, Nil, ""), {f: "", m: m, fns: fns, gl: gl})
+fn bo_gate(prog) = let e = bo_check(prog) in if e == "" then 0 else ctfail(e)
+
+## --- where the program cannot be known before it runs ---
+## Two arguments that come from a map, a cell or a function value may be one buffer. A function with a buffer declared
+## `&mut` looks, when it is called, whether another of its buffers is the same one, and stops there.
+fn bo_isb(ty) = match ty
+    TyName(nm) => if nm == "buf" or nm == "buffer" or nm == "Buf" or nm == "Buffer" then 1 else 0
+    _          => 0
+fn bo_isa(ty) = match ty
+    TyAny => 1
+    _     => bo_isb(ty)
+fn bo_guards(pl, all, fnm, body) = match pl
+    Nil        => body
+    Cons(p, r) => if p.cf == 3 and bo_isb(p.pt) == 1 then bo_guards1(p.pn, all, fnm, bo_guards(r, all, fnm, body)) else bo_guards(r, all, fnm, body)
+fn bo_guards1(x, all, fnm, body) = match all
+    Nil        => body
+    Cons(p, r) => if p.cf == 1 or p.pn == x or bo_isa(p.pt) == 0 then bo_guards1(x, r, fnm, body) else If(bo_isbuf(x), If(bo_isbuf(p.pn), If(Bin("==", bo_addr(x), bo_addr(p.pn)), Call("ctfail", Cons(Str("lume: '" + x + "' and '" + p.pn + "' of '" + fnm + "' are the same buffer, and '" + x + "' is '&mut': it has to be the only one\n"), Nil)), bo_guards1(x, r, fnm, body)), bo_guards1(x, r, fnm, body)), bo_guards1(x, r, fnm, body))
+fn bo_isbuf(x) = Bin("==", Call("__lume_isbuf", Cons(Var(x), Nil)), Num(1))
+fn bo_addr(x) = Call("buf_addr", Cons(Var(x), Nil))
+fn bo_guarded(prog, sg) = match prog
+    Nil        => Nil
+    Cons(h, t) => match h
+        Fn(nm, ps, b) => Cons(bo_guard1(nm, ps, b, sm_get(sg, nm)), bo_guarded(t, sg))
+        _             => Cons(h, bo_guarded(t, sg))
+fn bo_guard1(nm, ps, b, pl) = match pl
+    Nil        => Fn(nm, ps, b)
+    Cons(h, t) => Fn(nm, ps, bo_guards(h, h, nm, b))
+## the check, and the program with what is left to look at when it runs
+fn bo_prog(prog) = let sg = bo_sigs(prog, Nil) in match sg
+    Nil => prog
+    _   => bo_guarded(prog, sg)

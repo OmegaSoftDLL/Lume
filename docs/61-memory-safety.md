@@ -27,12 +27,29 @@ run on Linux, Windows and macOS before each delivery (`lume run scripts/memory_b
 
 ## 2. Moves and exclusive borrows
 
-`own`, `mut` and `ref` are checked by the compiler (lumec) and by the checker (lcaas), and the two must agree
+`own`, `mut` (or `&mut`) and `&` are checked by the compiler (lumec) and by the checker (lcaas), and the two must agree
 (`tests/harness/ownership_gate.src`). A value used after it was moved is [O0001], a value borrowed `mut` while it is
 borrowed again in the same call is [O0011], a move while borrowed is [O0013], a borrow that escapes is [O0020]. The
 rules hold for values of the collector too: `tests/conformance/stage1/ownership/gc_*.src` are a buffer, a list and a
-record used after a move and a buffer borrowed `mut` twice or `mut` and read, all refused. Code that writes no `own` /
-`mut` needs no such rule: what it shares is immutable, and a buffer is changed only through its bound-checked calls.
+record used after a move and a buffer borrowed `mut` twice or `mut` and read, all refused.
+
+Buffers are the one value a program changes in place, so they have the rule of one owner in all code, annotated or not: at
+any time one writer or any number of readers. The compiler works out for every function which of its parameters it
+changes, which it reads and which it answers (`bo_*`, own_flow.src; the builtins say theirs with the tags `w0` .. `w5` and
+`r0` .. `r3` of builtins_table.src), through records, lists, `let`, `if`, `match`, closures and globals, and refuses:
+
+- [O0011]: one buffer given to a call under two parameters when the call changes it through one of them; a buffer a task
+  or a turn of a `par for` changes while something else uses it;
+- [O0013]: a change through a second name (`let b = a`) while the first one is still used after it;
+- [O0014]: a change through a parameter written `&b`, here or in a function it is passed to;
+- [O0001]: a use of a buffer that went to an `own` parameter.
+
+The answer of a change is the same owner, not a second one (`let b = buf_set(a, 0, 1)`), and `buf_copy(b, 0, b, 2, 4)` inside
+one buffer is defined. Where the program chooses the buffer when it runs (an element of a list taken by a number, what a
+function value answers), code without annotations is accepted as it is; a function with a `b: &mut buf` parameter
+compares it with its other buffers when it is called and stops with a message when two are the same. `buf_shared` is made to be
+shared and is left out, as are `signal`, `cell` and arrays, whose purpose is a value several names change.
+Tests: `tests/conformance/stage1/ownership/buf_*.src`, `tests/runtime/buf_owner_ok.src`.
 
 ## 3. Data races
 
