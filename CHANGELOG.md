@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `unsafe` is required for every access at an address, for a call of the system and for a function of C, with the error at the call ([E0201]); `lume fix --unsafe` writes the word and
+  `lume audit unsafe` lists what the compiler asks it for. In a kernel, `@mmio` and `@port` variables need none. Known memory attacks are fixed tests (memory_attacks_ok.src).
+- Buffers: one writer or any number of readers, checked in all code, with and without annotations; `&b`, `&mut b`, `&buf`, `&mut buf`; [O0011], [O0013], and the new [O0014].
+- Borrows, resources and what crosses to a task are followed through helpers, closures and containers ([O0004], [O0020], [O0021], [S0001], [E0305], [E0306]); `defer`, `errdefer`,
+  `using` and `Drop` run when a `try` takes a failure; `spawn(e)` in a scope is a task and `shard i in a..b => e` the sum over the range, as the specification says.
+- Keys do not stay in the stack or in registers: the stack is zeroed after every `crypto_` builtin and after a function with a secret; `secret_` scopes, `buf_wipe`, `text_wipe`,
+  `stack_copies`; tls, tlsd, session, kms, password and keychain zero the keys they are done with.
+- New effect `global`: a signature tells that a function uses state of the top level. [R0209] for a top-level `var`, and `print` in an expression, say what to write.
+- Memory safety: values from another process, counted values, arrays, picture strides and computations set aside are checked before use; the counted values (rc, arc, weak, promise,
+  signal) are Lume source, not assembly.
+- A program or library with exported functions runs one thread at a time in Lume code; the last 64 texts given to C stay valid.
+- Kernels: `mem.turns`, the loop that gives memory back; `@stack_bound(N)` ([E0211], [E0212]); `kernel_memory_gate`, `stack_bound_gate`.
+- std/http reads an answer by pieces (`http_open`, `http_read`, `http_close`); new std/sse (streams of events) and std/evloop (one loop for streams, child programs, terminals,
+  sockets, lanes, timers and a window); `net_wait`; example `examples/idiomatic/streaming_chat.src`. Not run on macOS.
+- A law assumes its `requires` and the `where` of its parameters. `unsafe fn` is known to every tool that reads declarations (docgen, apidiff, lmod, the editor server).
+- Constructors belong to their module: `use std/sh` with `use std/http` compiles; `module.Name`, `module.Type.Name` or `use m (Name)` choose one, and a use that sees two and chooses
+  none is [W0003]. Messages, printing and JSON show the written name.
 - A use of 1 or 8 bytes through an arena reference is checked in place; a loop over an arena that only computes costs the same as one over a buffer.
 - `lume build --incremental`: two modules with a function of one name no longer make a program that prints nothing; a new tree builds with modules of std. Secret arenas are locked in memory on Windows and macOS too.
 - The collector's decisions are proven and certified (gc_proof.src, 110 obligations) from the same source the runtime is compiled from; LUME_GC_VERIFY checks every collection by a second algorithm; a gate changes the collector in 38 ways and each is refused. Fixed: bytes in use after a collection started by an allocation; mark stack mapped at every collection; repeated reading after a full mark stack; wasm32-web-dom programs refused with [E0201]. The prover and the kernel do induction over constructors with numbers in them and over steps with nested conditions.
@@ -69,6 +86,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A weak reference kept its value in memory for ever when the rc or arc went out of scope with no drop, and after the last drop while the weak reference existed. In a kernel,
+  `mem.settle` lost the value of an rc, an arc and a signal.
+- The prover and the certificate kernel accepted false laws about functions of state (`next() == next()`) and about f64 (`x - x == 0`).
+- Callbacks on several threads corrupted the heap; a failure caught across C kept the lock for ever; an unloaded library kept frozen arenas and, on Windows, shared memory; `par for`
+  left processes behind; system calls refused memory of a frozen arena.
+- The TLS client read for ever, at 100 % of a processor, after a reset connection. On Windows `net_send_str` inside a task sent nothing (every send answered -1). `localhost` asked
+  the name server.
+- Kernels: the heap was used again while its values were alive; `mem.settle` on cycles and arrays; kernels with `@interrupt` did not compile; `lume check` said [K0006] of functions
+  the kernel does not use. `lume stack` on Windows and macOS text. A struct by value without an address in std/cabi.
+- Programs build for WebAssembly again (lwasm asked `unsafe` of the runtime itself). A failure after a function returned with its `try` open jumped into a dead frame.
+- std/embed, std/replay, std/hdl and std/db work in a program that declares an enum. `grad` / `value_and_grad` work in a program where a type has `impl Add`.
+- `lume run X.lumb` runs the bytecode again. `lume build --link X.a`, and `.a` / `.so` libraries that call functions of C, link again on Linux. `lume fmt` keeps the names of the parts
+  of a variant. `lume agent eval` evaluates handlers that go on with a value, and shows lists and bools as a program prints them. A whole number for a `decimal(p, s)` parameter takes
+  its places without std/decimal. Bindings of `lume agent bind` / `lume adapt c` call the function of C in `unsafe`.
 - Release builds (LumeDesk): `lume build --profile release` of a program with `pub extern "C" fn` or `use std/webauthn_plugin` failed with [L0001] undefined symbol; the protection pass renamed the function and left its `.globl`.
 - `lume certify` (LumeDesk): the kernel counts the bytes of a written text and knows that `count` of a parameter is never below 0, so laws on fixed prefixes and labels are proven.
 - A Linux or macOS program with exported functions read the thread register at its start (2026.51.22) and ended there.
