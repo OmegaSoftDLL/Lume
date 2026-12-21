@@ -1,0 +1,262 @@
+# sharedmem: memory that the processes of a program (os_fork, `par for`, the workers of httpd) change together, without a data race.
+# @agent: `use std/sync` has all of it. `shared_words(n)`: n whole numbers (`w.load(i)`, `w.store(i, v)`, `w.add(i, d)` and `w.sub(i, d)` answer the new value, `w.swap(i, v)`
+#   the old one, `w.cas(i, old, v)`, `w.max(i, v)`, `w.min(i, v)`, `w.wait(i, old, ms)`, `w.len()`). `shared_box(bytes, v)`: any value that `par for` can send, under a
+#   lock (`b.load()`, `b.store(v)`, `b.update(f)`, `b.with(f)`, `b.lost()`). Make them before the processes start. Neither gives the memory itself: buf_set and buf_get refuse it.
+## Every operation on a word is one locked instruction of the processor, or a load of a whole word: all processes see them in one order.
+##
+## The words of a box: 0 who has the lock (0: nobody), 1 how many times the value changed, 2 how many holders ended with the lock, 3 nothing, then two places, each a
+## length and the bytes. The value is in the place of the low bit of word 1; a new one is written in the other place, and word 1 is changed last. So who
+## reads needs no lock and always has a whole value, and a holder that is killed in the middle leaves the one that was there.
+
+pub type SharedWords = {mem: any}
+pub type SharedBox[T] = {mem: any, me: any}
+
+## n whole numbers, all 0, that the processes made after this change together
+pub fn shared_words(n: int) -> SharedWords / {io} = SharedWords(mem: __lume_sh_new(n, 0))
+
+## f(0), then back(0), also when f stops on an error: the error goes on after that
+fn sm_held(f: any, back: any) -> any
+    if __lume_try_begin() == 0
+        let v = f(0)
+        __lume_try_end()
+        back(0)
+        return v
+    let e = __lume_try_msg()
+    back(0)
+    ctfail(e)
+
+## how long to wait before the next look: not at all at first (who has a lock has it for some microseconds), then a millisecond each time
+fn sm_rest(turns: int) -> int
+    if turns > 2000
+        os_sleep_ms(1)
+    turns + 1
+
+impl SharedWords
+    fn len(self) -> int = __lume_sh_len(self.mem)
+    fn load(self, i: int) -> int = __lume_sh_load(self.mem, i)
+    fn store(self, i: int, v: int) -> int = __lume_sh_store(self.mem, i, v)
+    ## the value after d is added
+    fn add(self, i: int, d: int) -> int = __lume_sh_add(self.mem, i, d) + d
+    fn sub(self, i: int, d: int) -> int = __lume_sh_add(self.mem, i, 0 - d) - d
+    ## puts v and gives what was there
+    fn swap(self, i: int, v: int) -> int = __lume_sh_swap(self.mem, i, v)
+    ## puts v if the value is still `old`
+    fn cas(self, i: int, old: int, v: int) -> bool = __lume_sh_cas(self.mem, i, old, v) == old
+    ## the larger of the value and v stays, and is the answer
+    fn max(self, i: int, v: int) -> int
+        while true
+            let now = __lume_sh_load(self.mem, i)
+            if now >= v
+                return now
+            if __lume_sh_cas(self.mem, i, now, v) == now
+                return v
+        v
+    fn min(self, i: int, v: int) -> int
+        while true
+            let now = __lume_sh_load(self.mem, i)
+            if now <= v
+                return now
+            if __lume_sh_cas(self.mem, i, now, v) == now
+                return v
+        v
+    ## waits until the value is not `old` any more, ms milliseconds at most (below 0: no limit), and gives the value that is there
+    fn wait(self, i: int, old: int, ms: int) -> int
+        let t0 = os_monotonic_ns()
+        var turns = 0
+        while true
+            let now = __lume_sh_load(self.mem, i)
+            if now != old or (ms >= 0 and (os_monotonic_ns() - t0) / 1000000 >= ms)
+                return now
+            turns = sm_rest(turns)
+        old
+
+## --- who has a lock: the process and when it began, so that another process with the same number is not taken for it ----------------
+
+## a number for when the process began (1 and up); 0: there is none of that number, or it has ended; -1: the system does not say
+fn sm_born(pid: int) -> int
+    let os = os_platform()
+    if os == "linux"
+        return sm_linux(pid, fs_read_file("/proc/{pid}/stat"))
+    if os == "macos"
+        return sm_mac(pid)
+    if os == "windows"
+        return sm_win(pid)
+    0 - 1
+fn sm_asked(pid: int) -> int = if os_kill(pid, 0) == 0 - 3 then 0 else 0 - 1
+## "pid (name) state ..": the name may have spaces and parentheses. The 22nd word is the beginning, in ticks since the machine began
+fn sm_linux(pid: int, t: str) -> int
+    var i = count(t) - 1
+    while i > 0 and ord_at(t, i) != 41
+        i = i - 1
+    if i <= 0
+        return sm_asked(pid)
+    let state = at(t, i + 2)
+    if state == "Z" or state == "X" or state == "x"
+        return 0
+    var k = i + 2
+    var word = 0
+    var n = 0
+    while k < count(t) and word < 20
+        let c = ord_at(t, k)
+        if c == 32
+            word = word + 1
+        else if word == 19 and c >= 48 and c <= 57
+            n = n * 10 + c - 48
+        k = k + 1
+    n + 1
+## struct kinfo_proc (648 bytes): the beginning at 0 (seconds) and 8 (microseconds), the state at 36, of which 5 is a process that ended
+fn sm_mac(pid: int) -> int
+    let mib = buf_new(16)
+    sm_put32(mib, 0, 1)
+    sm_put32(mib, 4, 14)
+    sm_put32(mib, 8, 1)
+    sm_put32(mib, 12, pid)
+    let info = buf_new(648)
+    let size = buf_new(8)
+    buf_set_u64le(size, 0, 648)
+    let r = (unsafe sys_call(33554634, buf_addr(mib), 4, buf_addr(info), buf_addr(size), 0))
+    if r != 0
+        return sm_asked(pid)
+    if buf_get_u64le(size, 0) < 648 or buf_get(info, 36) == 5
+        return 0
+    buf_get_u64le(info, 0) * 1000000 + sm_get32(info, 8) + 1
+fn sm_put32(b: any, o: int, v: int)
+    for k in 0..4
+        buf_set(b, o + k, bit_and(bit_shr(v, 8 * k), 255))
+fn sm_get32(b: any, o: int) -> int = buf_get(b, o) + buf_get(b, o + 1) * 256 + buf_get(b, o + 2) * 65536 + buf_get(b, o + 3) * 16777216
+fn sm_k32(name: str, args: any, n: int) -> int
+    let dll = buf_from_str("kernel32.dll" + chr(0))
+    let nm = buf_from_str(name + chr(0))
+    let f = (unsafe sys_call(1010, buf_addr(dll), buf_addr(nm), 0, 0, 0))
+    if f <= 0 or buf_len(dll) + buf_len(nm) == 0
+        return 0
+    bit_and((unsafe sys_call(1011, f, buf_addr(args), n, 0, 0)), 4294967295)
+fn sm_args(a: int, b: int, c: int, d: int, e: int) -> any
+    let r = buf_new(40)
+    buf_set_u64le(r, 0, a)
+    buf_set_u64le(r, 8, b)
+    buf_set_u64le(r, 16, c)
+    buf_set_u64le(r, 24, d)
+    buf_set_u64le(r, 32, e)
+    r
+## a process that ended is there while somebody has it open: only the wait tells
+fn sm_win(pid: int) -> int
+    let h = sm_k32("OpenProcess", sm_args(1052672, 0, pid, 0, 0), 3)
+    if h == 0
+        return sm_asked(pid)
+    let over = sm_k32("WaitForSingleObject", sm_args(h, 0, 0, 0, 0), 2) == 0
+    let t = buf_new(32)
+    let p = buf_addr(t)
+    let ok = sm_k32("GetProcessTimes", sm_args(h, p, p + 8, p + 16, p + 24), 5)
+    sm_k32("CloseHandle", sm_args(h, 0, 0, 0, 0), 1)
+    if over then 0 else if ok == 0 then 0 - 1 else buf_get_u64le(t, 0) + 1
+
+## the number of this process in a lock: its process number, and 30 bits of when it began (0: not known) above. me keeps it; a process made
+## by os_fork has a copy of what its parent kept, with the number of the parent
+fn sm_me(me: any) -> int
+    let pid = os_getpid()
+    let had: int = me.get()
+    if had % 4294967296 == pid
+        return had
+    let b = sm_born(pid)
+    let t = pid + (if b <= 0 then 0 else b % 1073741824) * 4294967296
+    me.set(t)
+    t
+fn sm_dead(t: int) -> bool
+    let b = sm_born(t % 4294967296)
+    b == 0 or (b > 0 and t / 4294967296 != 0 and b % 1073741824 != t / 4294967296)
+
+## --- the box ----------------------------------------------------------------------------------------------------------------------
+
+## waits for the lock. A holder that ended without giving it back does not have it any more: what it was writing was never seen
+fn sm_take(b: any, me: any) -> int
+    let t = sm_me(me)
+    let t0 = os_monotonic_ns()
+    var turns = 0
+    while true
+        let had = __lume_sh_cas(b, 0, 0, t)
+        if had == 0
+            return t
+        if had == t
+            if __lume_kind(__lume_co_root()) == 0 or os_monotonic_ns() - t0 > 60000000000
+                ctfail("shared_box: this process has the box already: `update` or `with` inside the function of another one on the same box waits for itself\n")
+        else if turns > 2000 and turns % 8 == 5 and sm_dead(had)
+            if __lume_sh_cas(b, 0, had, t) == had
+                __lume_sh_add(b, 2, 1)
+                return t
+        turns = sm_rest(turns)
+    t
+## only who has it gives it back
+fn sm_give(b: any, me: any) -> int
+    let t = sm_me(me)
+    __lume_sh_cas(b, 0, t, 0)
+fn sm_cap(b: any) -> int = (__lume_sh_len(b) - 4) / 2 - 1
+fn sm_place(b: any, turn: int) -> int = 4 + turn % 2 * (sm_cap(b) + 1)
+## the bytes that are there now, a copy; Nil when it changed twice in the meantime (the copy may have parts of two values)
+fn sm_copy(b: any) -> any
+    let turn = __lume_sh_load(b, 1)
+    let at = sm_place(b, turn)
+    let c = (unsafe __lume_sh_read(b, at + 1, __lume_sh_load(b, at)))
+    if __lume_sh_add(b, 1, 0) == turn then Some(c) else None
+fn sm_read(b: any, me: any) -> any
+    for k in 0..64
+        match sm_copy(b)
+            Some(c) => return __lume_unpack(c)
+            None => 0
+    ## it changes faster than it is copied
+    sm_take(b, me)
+    let c = sm_copy(b)
+    sm_give(b, me)
+    match c
+        Some(x) => __lume_unpack(x)
+        None => ctfail("shared_box: the value changed under the lock\n")
+fn sm_fits(b: any, v: any) -> any
+    let p = __lume_pack(v)
+    if buf_len(p) > sm_cap(b) * 8
+        ctfail("shared_box: the value takes {buf_len(p)} bytes, the box was made for {sm_cap(b) * 8 - 16}\n")
+    p
+fn sm_write(b: any, p: any) -> int
+    let turn = __lume_sh_load(b, 1) + 1
+    let at = sm_place(b, turn)
+    (unsafe __lume_sh_write(b, at + 1, p))
+    __lume_sh_store(b, at, buf_len(p))
+    __lume_sh_store(b, 1, turn)
+## unsafe, here and in sm_copy and sm_write: the words of a box are reached only in this module. It writes, with the lock, to the place nobody reads
+## and tells of it with the last store; and a copy during which the value changed twice is not used
+fn sm_open(mem: any) -> any = (unsafe __lume_sh_open(mem))
+
+## a value of any kind under a lock, for the processes made after this. bytes: the most it takes (a text or a buffer of that length fits; a number takes 8, a list or
+## a record 16 and what is in it)
+pub fn shared_box[T](bytes: int, value: T) -> SharedBox[T] / {io}
+    if bytes < 0 or bytes > 1099511627776
+        ctfail("shared_box: a size of {bytes} bytes\n")
+    let mem = __lume_sh_new(4 + 2 * (3 + (bytes + 7) / 8), 1)
+    let b = sm_open(mem)
+    sm_write(b, sm_fits(b, value))
+    SharedBox(mem: mem, me: cell(0))
+
+## with the lock
+fn sm_change(b: any, me: any, f: any) -> any
+    let v = f(sm_read(b, me))
+    let p = sm_fits(b, v)
+    if __lume_sh_load(b, 0) != sm_me(me)
+        ctfail("shared_box: a process made inside the function of `update` came out of it: end it there with os_exit\n")
+    sm_write(b, p)
+    v
+
+impl SharedBox
+    ## the value, a copy. It waits for nobody
+    fn load(self) -> any = sm_read(sm_open(self.mem), self.me)
+    ## f has the value with the lock held, and its answer is the answer; the value stays as it is
+    fn with(self, f: any) -> any
+        let b = sm_open(self.mem)
+        sm_take(b, self.me)
+        sm_held(|z| f(sm_read(b, self.me)), |z| sm_give(b, self.me))
+    ## what f answers is the value from now on, and the answer. An error in f leaves the value as it was and gives the lock back
+    fn update(self, f: any) -> any
+        let b = sm_open(self.mem)
+        sm_take(b, self.me)
+        sm_held(|z| sm_change(b, self.me, f), |z| sm_give(b, self.me))
+    fn store(self, value: any) -> any = self.update(|old| value)
+    ## how many processes ended with the lock: what each of them was changing did not happen
+    fn lost(self) -> int = __lume_sh_load(sm_open(self.mem), 2)

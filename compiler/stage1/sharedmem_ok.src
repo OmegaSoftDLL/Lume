@@ -1,0 +1,250 @@
+# sharedmem_ok: several processes change shared_words, a shared_box and an atomic at the same time, and nothing is lost
+use std/sync
+
+## f in a process of its own, ms milliseconds at most: true when it answered true in that time. The process is ended either way
+fn so_in(ms: int, f: any) -> bool
+    let said = shared_words(1)
+    let pid = os_fork()
+    if pid == 0
+        said.store(0, if f(0) then 1 else 2)
+        os_exit(0)
+    let r = said.wait(0, 0, ms)
+    os_kill(pid, 9)
+    os_waitpid(pid)
+    r == 1
+## n processes run f(k); their numbers
+fn so_start(n: int, f: any) -> any
+    flush()
+    [so_one(k, f) for k in 0..n]
+fn so_one(k: int, f: any) -> int
+    let pid = os_fork()
+    if pid == 0
+        f(k)
+        os_exit(0)
+    pid
+fn so_join(pids: any)
+    for p in pids
+        os_waitpid(p)
+fn so_all(n: int, f: any) = so_join(so_start(n, f))
+
+fn so_add(w: any, n: int)
+    for i in 0..n
+        w.add(1, 1)
+fn test_three_processes_add_200000_each() -> bool
+    let w = shared_words(3)
+    so_all(3, |k| so_add(w, 200000))
+    w.load(1) == 600000 and w.load(0) == 0 and w.load(2) == 0
+
+fn so_cas(w: any, n: int)
+    for i in 0..n
+        var old = w.load(0)
+        while not w.cas(0, old, old + 3)
+            old = w.load(0)
+        w.max(1, old)
+        w.min(2, 0 - old)
+fn test_cas_loops() -> bool
+    let w = shared_words(3)
+    so_all(3, |k| so_cas(w, 30000))
+    w.load(0) == 270000 and w.load(1) == 269997 and w.load(2) == 0 - 269997
+
+## each number is taken by one process only: a swap gives it to who put the next
+fn so_swap(w: any, k: int, n: int)
+    for i in 0..n
+        w.add(1, w.swap(0, k * n + i + 1))
+fn test_swap_loses_nothing() -> bool
+    let w = shared_words(2)
+    so_all(3, |k| so_swap(w, k, 20000))
+    w.load(1) + w.load(0) == 60000 * 60001 / 2
+
+fn test_words() -> bool
+    let w = shared_words(2)
+    let big = 9223372036854775807
+    let a = w.store(1, 5) == 5 and w.add(1, 2) == 7 and w.sub(1, 10) == 0 - 3 and w.swap(1, 9) == 0 - 3 and w.load(1) == 9
+    let b = w.cas(1, 9, 1) and not w.cas(1, 9, 2) and w.load(1) == 1
+    let c = w.max(1, 4) == 4 and w.max(1, 3) == 4 and w.min(1, 0 - 2) == 0 - 2 and w.min(1, 8) == 0 - 2
+    w.store(0, big)
+    let d = w.load(0) == big and w.cas(0, big, 0 - big) and w.load(0) == 0 - big and w.swap(0, 0) == 0 - big
+    a and b and c and d and w.len() == 2 and w.load(0) == 0 and shared_words(0).len() == 0
+
+fn test_wait() -> bool
+    let w = shared_words(2)
+    let p = so_start(1, |k| so_later(w))
+    let v = w.wait(0, 0, 20000)
+    so_join(p)
+    let t = os_monotonic_ns()
+    let same = w.wait(1, 0, 30)
+    v == 7 and same == 0 and os_monotonic_ns() - t >= 30000000
+fn so_later(w: any)
+    os_sleep_ms(50)
+    w.store(0, 7)
+
+## what stops the program, or "" when nothing did
+fn so_err(f: any) -> str
+    if __lume_try_begin() == 0
+        f(0)
+        __lume_try_end()
+        return ""
+    __lume_try_msg()
+fn so_says(f: any, what: str) -> bool = what in so_err(f)
+fn test_a_place_outside_is_refused() -> bool
+    let w = shared_words(4)
+    let a = so_err(|z| w.load(4)) != "" and so_err(|z| w.load(0 - 1)) != "" and so_err(|z| w.store(4, 1)) != "" and so_err(|z| w.add(4, 1)) != ""
+    let b = so_err(|z| w.swap(9999999999, 1)) != "" and so_err(|z| w.cas(0 - 1, 0, 1)) != "" and so_err(|z| shared_words(1).load(1)) != ""
+    a and b and so_err(|z| w.load(3)) == ""
+
+## the memory inside is no buffer: nothing reads or writes it but the operations above, and the words of a box not even they
+fn test_the_memory_is_not_a_buffer() -> bool
+    let w = shared_words(4)
+    let b = shared_box(16, 1)
+    let n = atomic(3)
+    so_shut(w.mem) and so_shut(b.mem) and so_shut(n.words) and so_err(|z| __lume_sh_store(b.mem, 0, 1)) != "" and so_err(|z| SharedWords(mem: b.mem).add(0, 1)) != "" and so_err(|z| SharedBox(mem: w.mem, me: cell(0)).load()) != ""
+fn so_shut(m: any) -> bool
+    let a = so_err(|z| buf_set(m, 0, 1)) != "" and so_err(|z| buf_get(m, 0)) != "" and so_err(|z| buf_set_u64le(m, 0, 1)) != "" and so_err(|z| buf_get_u64le(m, 0)) != ""
+    a and so_err(|z| buf_len(m)) != "" and so_err(|z| buf_addr(m)) != "" and so_err(|z| buf_copy(m, 0, "abc", 0, 3)) != "" and so_err(|z| buf_slice(m, 0, 1)) != "" and so_err(|z| buf_to_str(m, 0, 1)) != ""
+
+fn test_a_box_holds_any_value() -> bool
+    let b = shared_box(400, "")
+    let t = "a text longer than a word, " + str(os_getpid())
+    let a = b.load() == "" and b.store(t) == t and b.load() == t and b.store([1, 2, 3]) == [1, 2, 3] and b.load() == [1, 2, 3]
+    b.store({x: 5, tags: ["one", "two and more than seven"]})
+    let r = b.load()
+    let buf = buf_from_str("bytes of a buffer")
+    b.store(buf)
+    buf_set(buf, 0, 0)
+    let c = b.load()
+    a and r.x == 5 and r.tags[1] == "two and more than seven" and buf_to_str(c, 0, 17) == "bytes of a buffer"
+fn test_the_size_of_a_box() -> bool
+    let b = shared_box(100, "")
+    let full = so_times("x", 100)
+    let ok = b.store(full) == full and b.load() == full
+    ok and so_says(|z| b.store(so_times("x", 200)), "the box was made for") and b.load() == full and b.store("free") == "free"
+fn so_times(c: str, n: int) -> str
+    let b = buf_new(n)
+    for i in 0..n
+        buf_set(b, i, ord_at(c, 0))
+    buf_to_str(b, 0, n)
+
+fn so_push(b: any, k: int, n: int)
+    for i in 0..n
+        b.update(|v| {n: v.n + 1, sum: v.sum + k, text: str(v.n + 1)})
+fn test_three_processes_update_a_box() -> bool
+    let b = shared_box(200, {n: 0, sum: 0, text: "0"})
+    so_all(3, |k| so_push(b, k, 3000))
+    let v = b.load()
+    v.n == 9000 and v.sum == 9000 and v.text == "9000" and b.lost() == 0
+
+## a value is seen whole: one process changes a text of one letter, others look at it
+fn so_same(s: str) -> bool = count(s) == 3000 and s == so_times(at(s, 0), 3000)
+fn so_paint(b: any, w: any)
+    let texts = [so_times(chr(97 + i), 3000) for i in 0..26]
+    var i = 0
+    while w.load(0) < 2
+        b.store(texts[i % 26])
+        i = i + 1
+fn so_look(b: any, w: any)
+    for i in 0..3000
+        if not so_same(b.load())
+            w.add(1, 1)
+    w.add(0, 1)
+fn test_a_reader_has_a_whole_value() -> bool
+    let b = shared_box(3000, so_times("z", 3000))
+    let w = shared_words(2)
+    so_all(3, |k| if k == 0 then so_paint(b, w) else so_look(b, w))
+    w.load(0) == 2 and w.load(1) == 0
+
+## a holder killed in the middle, before anybody waited for it: the next has the lock, the value is the one from before
+fn so_stuck(b: any, w: any)
+    b.update(|v| so_hang(w))
+fn so_hang(w: any) -> str
+    w.store(0, 1)
+    os_sleep_ms(60000)
+    "never"
+fn so_held(b: any, w: any) -> int
+    let p = so_start(1, |k| so_stuck(b, w))
+    w.wait(0, 0, 20000)
+    p[0]
+fn test_a_holder_killed_in_the_middle() -> bool
+    let b = shared_box(100, "before")
+    let w = shared_words(1)
+    let p = so_held(b, w)
+    let seen = b.load()
+    let waits = not so_in(300, |z| b.update(|v| v + "!") != "")
+    os_kill(p, 9)
+    let took = so_in(20000, |z| b.update(|v| v + ", after") == "before, after")
+    os_waitpid(p)
+    seen == "before" and waits and took and b.load() == "before, after" and b.lost() == 1 and b.update(|v| "end") == "end" and b.lost() == 1
+fn test_a_holder_that_exits() -> bool
+    let b = shared_box(100, 1)
+    so_all(1, |k| b.with(|v| os_exit(0)))
+    so_in(20000, |z| b.update(|v| v + 1) == 2) and b.lost() == 1
+## the number of the holder, written after a process that is alive but began at another time: another process has the number now
+fn test_a_process_number_used_again() -> bool
+    let t = sm_me(cell(0))
+    t / 4294967296 != 0 and not sm_dead(t) and sm_dead(t + 4294967296)
+
+fn test_an_error_gives_the_lock_back() -> bool
+    let b = shared_box(100, 7)
+    let a = so_says(|z| b.update(|v| ctfail("broken")), "broken") and so_says(|z| b.with(|v| ctfail("broken")), "broken")
+    a and b.load() == 7 and so_in(20000, |z| b.update(|v| v + 1) == 8) and b.lost() == 0
+
+fn test_two_boxes() -> bool
+    let a = shared_box(50, 0)
+    let b = shared_box(50, 0)
+    so_all(3, |k| so_two(a, b))
+    a.load() == 1500 and b.load() == 3000
+fn so_two(a: any, b: any)
+    for i in 0..500
+        a.update(|x| so_inner(b, x))
+fn so_inner(b: any, x: int) -> int
+    b.update(|y| y + 2)
+    x + 1
+fn test_the_same_box_inside_itself() -> bool
+    let b = shared_box(50, 1)
+    let r = so_says(|z| b.update(|v| b.update(|x| x + 1)), "has the box already")
+    r and b.with(|v| b.load() + v) == 2 and b.update(|v| v + 1) == 2
+
+## memory made in one process is at no address of another: it cannot be sent
+fn test_shared_memory_is_not_sent() -> bool
+    let b = shared_box(500, 0)
+    so_err(|z| b.store(shared_words(1))) != "" and so_err(|z| b.store([atomic(1)])) != "" and b.load() == 0
+
+fn test_atomic() -> bool
+    let n = atomic(5)
+    so_all(3, |k| so_bump(n))
+    n.load() == 120005 and n.update(|v| v - 5) == 120000 and n.cas(120000, 1) and not n.cas(120000, 1) and n.swap(2) == 1 and n.store(3) == 3 and n.sub(1) == 2
+fn so_bump(n: any)
+    for i in 0..20000
+        n.add(1)
+        n.update(|v| v + 1)
+
+## the memory of a value that nobody has any more is given back: Windows has 1024 at a time, and these are 5000; those in use stay
+fn so_drop(k: int) -> int
+    let n = atomic(k)
+    let w = shared_words(1000)
+    w.store(999, n.add(1)) - k
+fn test_memory_is_given_back() -> bool
+    let kept = [atomic(k) for k in 0..100]
+    let b = shared_box(100, "kept")
+    var sum = 0
+    for k in 0..2500
+        sum = sum + so_drop(k)
+    so_all(2, |k| b.update(|v| v + "!"))
+    sum == 2500 and count([n for n in kept if n.add(1) >= 1]) == 100 and kept[99].load() == 100 and b.load() == "kept!!"
+
+## a guard is no way to the value after its lock was given back
+fn test_a_closed_guard() -> bool
+    let m = mutex(10)
+    let g = m.lock()
+    g.set(11)
+    g.close()
+    let a = so_says(|z| g.set(999), "this guard was closed") and so_says(|z| g.get(), "this guard was closed") and g.close() == 0 and m.load() == 11
+    let l = rwlock(5)
+    let r = l.read()
+    let v = r.get()
+    r.close()
+    a and v == 5 and so_says(|z| r.get(), "this guard was closed") and l.update(|x| x + 1) == 6
+fn test_an_error_gives_back_a_mutex() -> bool
+    let m = mutex(1)
+    let l = rwlock(1)
+    let a = so_says(|z| m.update(|v| ctfail("broken")), "broken") and so_says(|z| m.with(|v| ctfail("broken")), "broken") and so_says(|z| l.update(|v| ctfail("broken")), "broken")
+    a and m.update(|v| v + 1) == 2 and l.update(|v| v + 1) == 2 and l.load() == 2

@@ -42,8 +42,19 @@ Lume code never runs on two threads at once:
   `supervise`), each with its own heap;
 - a C thread that calls an exported Lume function takes the program's entry lock first (re-entrant for the thread that
   holds it), and holds the collector while it runs (`tests/chameleon/langs`: four C threads at once);
-- the only memory two processes share is a buffer made by `buf_shared(n)`, and its words are changed atomically with
-  `atomic_xadd64`. `lume audit unsafe` lists every `buf_shared` as "memory shared with other processes", the one place where an order between processes has to be thought about.
+- the memory two processes share is one of these (`use std/sync`), and none of them can be read or written another way:
+  `shared_words(n)`, integers read and changed at once by the locked instructions of the processor, by index, the index
+  checked; `atomic(n)`, one of them; `shared_box(bytes, value)`, a value that one process at a time changes. The memory
+  inside is a cell of a kind of its own (23, rt_shared.src): every `buf_*` refuses it, and it cannot be sent to
+  another process, where it would be at another address.
+- a `shared_box` survives the death of who has it. The lock is a word with the number of the holder and the time it
+  began (a number used again by another process is not taken for it); who waits looks whether that process is
+  there, and takes the lock when it is not (`lost()` counts them). The value has two places: the new one is written in
+  the place that is not in use, and one store of the processor makes it the value. So a process killed at any point leaves
+  the value from before or the new one, whole. An error in the function given to `update` or `with` gives the lock back.
+- `buf_shared(n)` is a plain buffer in shared memory: only inside `unsafe`, and `lume audit unsafe` lists each one. The
+  library has it where one process at a time writes a place (`lane`, `jobs`, `httpd`, the names and the records of
+  `observe`), with the reason next to it.
 
 ## 4. Secrets
 

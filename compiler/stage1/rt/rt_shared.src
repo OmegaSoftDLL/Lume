@@ -1,0 +1,113 @@
+## compiler/stage1/rt/rt_shared.src - memory that the processes of a program change together, with no way to a plain read or write of it
+## (`use std/sync`: shared_words, shared_box, atomic). Compiled into rt_lume_mem.
+##
+## The memory is an anonymous shared mapping, zero at first. A program has a cell of the heap for it, 32 bytes: a word that says what it is (the
+## kind 23, which no other cell has, then in bits 8 .. 15 what it holds: 0 words, 1 a box; then its size in bytes), the address of the memory, the next
+## cell of the list, and the memory's owner (below). So buf_get, buf_set, buf_addr and all that takes a buffer refuse it (they want the kind 15), and there
+## is nothing a program can do with one but what is here. The collector gives the memory back when it finds the cell dead (__gc_shared, rt_gc.src): each
+## process has its own cell and its own mapping, so the others keep theirs.
+##
+## .Lrt_shmem: 0 the list (each address with its bits the other way round, so that the list keeps no cell alive), 8 how many cells it has, 16 how many bytes
+## they have, 24 and 32 at how many of each the next one is made after a collection. A mapping is a page at least (64 KiB on Windows, where a process has
+## 1024 at most), and the heap grows by 32 bytes only: without the two limits a program that makes atomics in a loop would never collect.
+
+## n places of 8 bytes
+fn __lume_sh_new(nv, tv) =
+    let n = rt_int(nv) in
+    let t = rt_int(tv) in
+    if n < 0 or n > 137438953472 or t < 0 or t > 1 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_bsize_msg"))
+    else
+        let s = sym_addr(".Lrt_shmem") in
+        let g = (if load64(s + 8) >= rsh_lim(load64(s + 24), 256) or load64(s + 16) + n * 8 > rsh_lim(load64(s + 32), 268435456) then rsh_gc(s) else 0) in
+        let c = alloc(32) in
+        let z = store64(c, 0) in
+        rsh_cell(s, c, rsh_map(s, n * 8 + 8), n * 8, t)
+fn rsh_lim(v, least) = if v < least then least else v
+## a collection, and the limits after it: twice what is alive
+fn rsh_gc(s) =
+    if load64(sym_addr("__gc_off")) != 0 then
+        0
+    else
+        let g = __gc_collect() in
+        let a = store64(s + 24, load64(s + 8) * 2) in
+        store64(s + 32, load64(s + 16) * 2)
+fn rsh_map(s, n) =
+    let p = sys_call(9, 0, n, 3, 33, -1) in
+    if p > 0 then
+        p
+    else
+        let g = rsh_gc(s) in
+        sys_call(9, 0, n, 3, 33, -1)
+fn rsh_cell(s, c, p, n, t) =
+    if p <= 0 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_bshare_msg"))
+    else
+        let a = store64(c + 8, p) in
+        let b = store64(c + 16, load64(s)) in
+        let d = store64(c + 24, 0) in
+        let e = store64(c, bit_shl(n, 16) + bit_shl(t, 8) + 23) in
+        let f = store64(s + 8, load64(s + 8) + 1) in
+        let g = store64(s + 16, load64(s + 16) + n) in
+        let h = store64(s, bit_xor(c, -1)) in
+        c
+fn rsh_no() = __rt_die3(0, 0, 0, 0, sym_addr("__rt_nbuf_msg"))
+fn rsh_word(h) = if h == 0 or bit_and(h, 7) != 0 then rsh_no() else load64(h)
+## the memory of a box as shared words (sharedmem.src, inside `unsafe`): a cell of its own, in no list, that keeps its owner alive
+fn __lume_sh_open(h) =
+    let w = rsh_word(h) in
+    if bit_and(w, 65535) != 279 then
+        rsh_no()
+    else
+        let c = alloc(32) in
+        let a = store64(c + 8, load64(h + 8)) in
+        let b = store64(c + 16, 0) in
+        let d = store64(c + 24, h) in
+        let e = store64(c, w - 256) in
+        c
+## the address of the word i, which has to be inside: of shared words, or of a buffer (its words are changed at once too)
+fn rsh_at(h, i) =
+    let w = rsh_word(h) in
+    if bit_and(w, 65535) == 23 then
+        rsh_in(load64(h + 8), bit_shr(w, 19), i)
+    else if bit_and(w, 255) == 15 then
+        rsh_in(h + 8, bit_shr(w, 11), i)
+    else
+        rsh_no()
+fn rsh_in(p, n, i) = if i < 0 or i >= n then __rt_die3(0, 0, 0, 0, sym_addr("__rt_boob_msg")) else p + i * 8
+fn __lume_sh_len(h) =
+    let w = rsh_word(h) in
+    mkint(if bit_and(w, 65535) == 23 then bit_shr(w, 19) else if bit_and(w, 255) == 15 then bit_shr(w, 11) else rsh_no())
+fn __lume_sh_load(h, i) = mkint(load64(rsh_at(h, rt_int(i))))
+fn __lume_sh_store(h, i, v) =
+    let n = rt_int(v) in
+    let a = __rt_lock_swap(rsh_at(h, rt_int(i)), n) in
+    v
+## these answer what was there before
+fn __lume_sh_swap(h, i, v) = let n = rt_int(v) in mkint(__rt_lock_swap(rsh_at(h, rt_int(i)), n))
+fn __lume_sh_add(h, i, d) = let n = rt_int(d) in mkint(__rt_lock_add(rsh_at(h, rt_int(i)), n))
+fn __lume_sh_cas(h, i, old, new) =
+    let a = rt_int(old) in
+    let b = rt_int(new) in
+    mkint(__rt_lock_cas(rsh_at(h, rt_int(i)), a, b))
+## the n bytes from the word i on, as a buffer of their own; and the bytes of the buffer b written from the word i on. These are plain copies
+## of many words: only inside `unsafe`, where something else says that nobody writes there at the time
+fn rsh_part(h, i, n) =
+    let w = rsh_word(h) in
+    if bit_and(w, 65535) != 23 then
+        rsh_no()
+    else if i < 0 or n < 0 or i > bit_shr(w, 19) or n > bit_shr(w, 16) - i * 8 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_boob_msg"))
+    else
+        load64(h + 8) + i * 8
+fn __lume_sh_read(h, iv, nv) =
+    let i = rt_int(iv) in
+    let n = rt_int(nv) in
+    let p = rsh_part(h, i, n) in
+    let b = rtb_cell(n) in
+    let w = rt_copyn(b + 8, load64(h + 8) + i * 8, 0, n) in
+    b
+fn __lume_sh_write(h, iv, b) =
+    let n = rtb_ck(b) in
+    let w = rt_copyn(rsh_part(h, rt_int(iv), n), b + 8, 0, n) in
+    mkint(n)
