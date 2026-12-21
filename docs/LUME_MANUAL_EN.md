@@ -1513,6 +1513,11 @@ named by LUME_TEST_BROWSERS.
     files with status, cached, detail). The diagnostics are the compiler's own (the real parser and
     checks); `fix` is the concrete fix-it of the message.
   lume check --lex <file>...             Lexical check only (strings, escapes, comments), FILE:LINE:COL
+  lume fix --words [--check] [<file|dir>...]  A name that became a form of the language (`when`, `macro`, `embed`)
+                                         is renamed NAME_ in every source of the folders given (the current one by
+                                         default) when one of them defines it; texts and comments stay as written,
+                                         the holes of a text change too. --check changes nothing (status 1 when a
+                                         source would change)
   lume fix --imports [--check] [<file|dir>...]  Write `use NAME` as `use std/NAME` where NAME can only be the
                                          standard library: the library has it, the search from the file's folder
                                          finds no project module NAME and no source under the given folders (the
@@ -2031,10 +2036,10 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]
   lume exports <source.src>    [stable]
-  lume audit unsafe <source.src> [--all]    [experimental]
+  lume audit <unsafe> [--all] unsafe <source.src> [--all]    [experimental]
   lume expand [--target] <source.src>    [experimental]
   lume explain <name>    [stable]
-  lume fix [--imports] [--check] [file|dir]...    [experimental]
+  lume fix [--imports] [--words] [--check] [file|dir]...    [experimental]
   lume new saas <directory>    [experimental]
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]

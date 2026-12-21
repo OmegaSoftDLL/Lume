@@ -27,6 +27,24 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-20, night (read this first; what is below is older)
+
+- INSTALLED: C:\Lume at 2026.51.23 = 2812ded0 (0 differ). 2026.51.24 (lume-w3 HEAD) is being made with `%TEMP%\e2\chain536.sh`. The homes wait for
+  the owner's `_reinstall_homes2.sh` after it. Every message to the LumeDesk names the delivery hash and the delivery of each fix (ledger 344).
+- IN 2026.51.23: 340 (release/ship with `pub extern "C"`: `lp_exported` in lprotect), 341 (`count` of a written text in a law: `lk_cfold` in lcert,
+  `count(p) >= 0`), the start of a Linux / macOS program with exports (2026.51.22 read %fs:0: `lffi_tid_linux` = arch_prctl), `gc_library` only from a
+  known stack, 294 (dyn, [T0404]), the agy's three bare-metal risks (mem.settle at 8 to 12 MiB and a shared part copied once; the boot sector makes the
+  whole BSS zero; mmio writes refused over the image 0x8000..0x70000: the BSS holds the static arena cap.page() writes; tests/kernel/settle_irq.lume
+  in future_selftest, QEMU on the Acer OK).
+- IN 2026.51.24: places of [T0608] and of [R0200] in a hole (346), `lume audit unsafe --all` in the command table, `lume fix --words` (345),
+  tests/regress/lumedesk_ok.src (343, in tests_all), lmanual tests (347), exported manuals and references.
+- CHECKED AND ALREADY CLOSED (agy message 2): f64 sum of query_group, LUME_TELL_BOOLS in a hole, the check of onnx.src, LNG-H5 ([R0209]; mu_mark keeps
+  other functions), a closure in a record (call it `(r.f)(x)`); K0006 of @freestanding + embed.src is the refusal of mutual recursion in a kernel.
+- OPEN: 342 (the prover and lcert using the range of `x: u8`), the `T ! E` ensures of 291, 338 for a record field, 339 (wasm generators), a slow check of
+  std.data + std/llm, 345's warning one version before, 343's battery on the three systems before a version, 324's 41 ELF hashes, old gates (ownership
+  P0002 fixture, README claim "20 verified end-to-end applications", tv_rt_gate not built, driver `.cover` left in build/, httpd_ok intermittent,
+  grpc_ok EADDRINUSE once on Linux), then the whole battery on the Acer and `stable`.
+
 ## State on 2026-12-19, noon (read this first)
 
 - INSTALLED: C:\Lume at the version 2026.51.17 = 21c8f4c2 (50 tools, 0 differ), channel `daily` on it; the Mac has it and its round passed. The two homes have it too (the

@@ -1,4 +1,4 @@
-# Lume Reference (factual) — v1.2.0
+# Lume Reference (factual; the version is the one `lume --version` names)
 
 This is the reference of what works today. It contains no roadmap and no vision material: that is in
 `lume manual vision` and in the other chapters, which mix both. Every example below is run by

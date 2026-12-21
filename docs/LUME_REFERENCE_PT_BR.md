@@ -1,4 +1,4 @@
-# Referencia da Lume (factual) — v1.2.0
+# Referencia da Lume (factual; a versao e a que `lume --version` mostra)
 
 Esta e a referencia do que funciona hoje. Ela nao tem roteiro nem material de visao: isso esta em
 `lume manual --pt visao` e nos outros capitulos, que misturam os dois. Cada exemplo abaixo e executado por

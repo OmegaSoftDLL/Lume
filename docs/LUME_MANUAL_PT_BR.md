@@ -1493,6 +1493,11 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
     status, cached, detail). Os diagnosticos sao os do proprio compilador (o parser e as checagens reais);
     `fix` e a correcao concreta da mensagem.
   lume check --lex <arquivo>...          Checagem lexica apenas (textos, escapes, comentarios), ARQ:LINHA:COL
+  lume fix --words [--check] [<arquivo|pasta>...]  Um nome que virou forma da linguagem (`when`, `macro`, `embed`)
+                                         passa a NOME_ em todos os fontes das pastas dadas (a atual por padrao)
+                                         quando um deles o define; textos e comentarios ficam como estao, os
+                                         buracos de um texto mudam tambem. --check nao muda nada (status 1 quando
+                                         um fonte mudaria)
   lume fix --imports [--check] [<arquivo|pasta>...]  Escreve `use NOME` como `use std/NOME` onde NOME so pode ser
                                          a biblioteca padrao: a biblioteca tem o modulo, a busca a partir da pasta
                                          do arquivo nao acha modulo NOME no projeto e nenhum fonte das pastas dadas
@@ -1999,10 +2004,10 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]
   lume exports <source.src>    [stable]
-  lume audit unsafe <source.src> [--all]    [experimental]
+  lume audit <unsafe> [--all] unsafe <source.src> [--all]    [experimental]
   lume expand [--target] <source.src>    [experimental]
   lume explain <name>    [stable]
-  lume fix [--imports] [--check] [file|dir]...    [experimental]
+  lume fix [--imports] [--words] [--check] [file|dir]...    [experimental]
   lume new saas <directory>    [experimental]
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
