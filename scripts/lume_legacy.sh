@@ -341,6 +341,15 @@ cmd_targets() {
     rm -f "$_t_in"
 }
 
+# asm_object ASSEMBLY OBJECT: the object file for the C linker. A function of a C library is `c__NAME` in the assembly, apart
+# from a routine of the program called NAME; the linker is given its own name (lasm does the same when it writes the file itself)
+asm_object() {
+    ${CC:-cc} -c -x assembler "$1" -o "$2" || return 1
+    sed -n 's/^[[:space:]]*\.extern c__\([A-Za-z0-9_]*\)[[:space:]]*$/c__\1 \1/p' "$1" | sort -u > "$2.names"
+    if [ -s "$2.names" ] && ! ${OBJCOPY:-objcopy} --redefine-syms="$2.names" "$2"; then rm -f "$2.names"; return 1; fi
+    rm -f "$2.names"
+}
+
 # macOS: next to the C header of a library build, <lib>.modulemap makes it a Clang module Swift imports
 # (`swiftc -Xcc -fmodule-map-file=libNAME.modulemap -L dir`, then `import NAME`): module NAME, header libNAME.h, link NAME
 swift_modulemap() {
@@ -785,7 +794,7 @@ EOF_RI
             # macOS: lasm writes the Mach-O object itself (the system assembler there takes no ELF directives)
             if [ "$(uname -s)" = "Darwin" ]; then
                 "$LASM" --strict --macho-obj < "$_tmps.lib.s" > "$_tmpo" || _tmpo_fail=1
-            elif ! ${CC:-cc} -c -x assembler "$_tmps.lib.s" -o "$_tmpo"; then
+            elif ! asm_object "$_tmps.lib.s" "$_tmpo"; then
                 _tmpo_fail=1
             fi
             if [ "${_tmpo_fail:-0}" = 1 ]; then
@@ -809,9 +818,10 @@ EOF_RI
             # macOS: lasm --shared writes the Mach-O dylib (MH_DYLIB) itself
             if [ "$(uname -s)" = "Darwin" ]; then
                 "$LASM" --strict --shared --soname "$(basename -- "$_out")" < "$_tmps.lib.s" > "$_out" || _so_fail=1
-            elif ! ${CC:-cc} -shared -fno-lto -x assembler "$_tmps.lib.s" -o "$_out"; then
+            elif ! asm_object "$_tmps.lib.s" "$_tmps.lib.o" || ! ${CC:-cc} -shared -fno-lto "$_tmps.lib.o" -o "$_out"; then
                 _so_fail=1
             fi
+            rm -f "$_tmps.lib.o"
             if [ "${_so_fail:-0}" = 1 ]; then
                 rm -f "$_bundled" "$_tmps" "$_tmps.lib.s" "$_out"
                 exit 1
@@ -867,13 +877,13 @@ EOF_RI
         return 0
     fi
     if [ "$_has_static_link" -eq 1 ]; then
-        sed '/^[ \t]*\.need /d; /^[ \t]*\.extern /d' "$_tmps" > "$_tmps.st.s"
-        if ! ${CC:-cc} -nostartfiles -no-pie -x assembler "$_tmps.st.s" -x none $_links -o "$_out"; then
-            rm -f "$_bundled" "$_tmps" "$_tmps.st.s" "$_out"
+        sed '/^[ \t]*\.need /d' "$_tmps" > "$_tmps.st.s"
+        if ! asm_object "$_tmps.st.s" "$_tmps.st.o" || ! ${CC:-cc} -nostartfiles -no-pie "$_tmps.st.o" $_links -o "$_out"; then
+            rm -f "$_bundled" "$_tmps" "$_tmps.st.s" "$_tmps.st.o" "$_out"
             exit 1
         fi
         chmod +x "$_out"
-        rm -f "$_bundled" "$_tmps" "$_tmps.st.s"
+        rm -f "$_bundled" "$_tmps" "$_tmps.st.s" "$_tmps.st.o"
         return 0
     fi
     if [ -n "$_need_hdr" ]; then
@@ -903,21 +913,29 @@ cmd_run() {
                 "$(dirname "$0")/../lume" unpack "$_file" -o "$_lumb_plain" >/dev/null || return 3
                 _file=$_lumb_plain
             fi
-            if command -v perl >/dev/null 2>&1; then
-                perl -e '
-                    open my $fh, "<:raw", $ARGV[0] or die;
-                    local $/; my $b = <$fh>;
-                    if (length($b) < 16 || substr($b, 0, 5) ne "LUMB\x01") {
-                        print STDERR "[T0902] error: invalid LUMB bytecode container\n";
-                        exit 3;
-                    }
-                    my $st = ord(substr($b, 5, 1));
-                    if ($st != 0) { exit $st; }
-                    my $out = substr($b, 16);
-                    print "$out\n" if length($out) > 0;
-                ' "$_file"
-                return $?
-            fi
+            # the bytecode runs in the stack machine of ltarget
+            _rt_in=$(mktemp)
+            printf '@run-lumb-hex\n' > "$_rt_in"
+            od -An -v -tx1 "$_file" | tr -d ' \n\r' >> "$_rt_in"
+            printf '\n' >> "$_rt_in"
+            _rt_res=$(run_core_tool ltarget "$_rt_in" | tr -d '\r')
+            rm -f "$_rt_in"
+            case "$_rt_res" in
+                TRAP:3*)
+                    exit 3
+                    ;;
+                ERR:*)
+                    printf '%s\n' "${_rt_res#ERR:}" >&2
+                    exit 1
+                    ;;
+                OK:*)
+                    printf '%s\n' "$_rt_res" | sed '1d'
+                    return 0
+                    ;;
+                *)
+                    exit 1
+                    ;;
+            esac
             ;;
         *.ptx|*.spvasm|*.v|*.vhd|*.avr.hex|*.avr.ihex|*.xtensa.hex|*.xtensa.ihex)
             _rt_in=$(mktemp)
@@ -955,7 +973,7 @@ cmd_run() {
                 *.avr.elf)    printf '@run-mcu-hex avr\n' > "$_rt_in" ;;
                 *.xtensa.elf) printf '@run-mcu-hex xtensa\n' > "$_rt_in" ;;
             esac
-            od -An -tx1 "$_file" | tr -d ' \n\r' >> "$_rt_in"
+            od -An -v -tx1 "$_file" | tr -d ' \n\r' >> "$_rt_in"
             printf '\n' >> "$_rt_in"
             _rt_res=$(run_core_tool ltarget "$_rt_in" | tr -d '\r')
             rm -f "$_rt_in"

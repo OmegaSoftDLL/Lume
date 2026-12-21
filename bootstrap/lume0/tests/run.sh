@@ -15,6 +15,9 @@ pass=0; fail=0; skip=0
 ok()   { pass=$((pass+1)); printf '  ok   %s\n' "$1"; }
 bad()  { fail=$((fail+1)); printf '  FAIL %s\n' "$1"; }
 skip() { skip=$((skip+1)); printf '  SKIP %s\n' "$1"; }
+# passed_least N: standard input is what `lume test` wrote; no test failed and at least N passed. New tests in a module or in a library that
+# it uses do not change the answer, a test that is gone does.
+passed_least() { awk -v least="$1" '/^[0-9]+ passed, 0 failed/ { if ($1 + 0 >= least + 0) found = 1 } END { exit found ? 0 : 1 }'; }
 have_py() { command -v python3 >/dev/null 2>&1; }
 
 if [ "${LUME_MESH_ONLY:-0}" = "1" ]; then
@@ -362,7 +365,7 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     printf 'fn test_ok() = 2 + 2 == 4\nfn test_broken() = 2 + 2 == 5\n' >"$ntmp/bad_test.src"
     LUME_BIN_DIR="$ntmp" ../../lume test "$ntmp/bad_test.src" >"$ntmp/bt.out" 2>"$ntmp/bt.err"; bt_code=$?
     if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/sample_test.src 2>/dev/null | diff -u ../../tests/conformance/stage1/ltest_pass_asm.expected - >/dev/null && [ "$bt_code" != 0 ] && grep -q "FAIL test_broken" "$ntmp/bt.out" && grep -q "1 passed, 1 failed" "$ntmp/bt.out"; then ok "phase-2 T1: lume test (native ltest.src) discovers fn test_*(), passes valid suite and fails broken suite"; else bad "phase-2 T1: lume test (native ltest.src) discovers and runs fn test_*()"; fi
-    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/decimal.src 2>/dev/null | grep -q "16 passed, 0 failed"; then ok "phase-2 D1: decimal precision/scale helper regressions pass through native lume test"; else bad "phase-2 D1: decimal precision/scale helper regressions"; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/decimal.src 2>/dev/null | passed_least 18; then ok "phase-2 D1: decimal precision/scale helper regressions pass through native lume test"; else bad "phase-2 D1: decimal precision/scale helper regressions"; fi
     cat ../../compiler/stage1/decimal.src >"$ntmp/decimal_bad.src"
     printf 'print decimal_format(decimal_cast(decimal_parse("1.234"), 4, 2))\n' >>"$ntmp/decimal_bad.src"
     if LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/decimal_bad.src" -o "$ntmp/decimal_bad" >/dev/null 2>&1; then
@@ -432,10 +435,14 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     printf 'fn f() -> str = 5\nprint f()\n' >"$ntmp/f2d.src"
     "$ntmp/lc" <"$ntmp/f2d.src" >"$ntmp/f2d.s" 2>"$ntmp/f2d.err"; f2d=$?
     if [ "$f2d" = 3 ] && [ ! -s "$ntmp/f2d.s" ] && grep -q "the body has type int but the function is declared to return str" "$ntmp/f2d.err"; then ok "phase-2 F2: literal body contradicting -> R is a clear type error"; else bad "phase-2 F2: literal body contradicting -> R is a clear type error"; fi
-    # D1: decimal(p, s) annotations identify decimal parameters for exact operator dispatch and reject wrong arguments.
-    printf 'fn takes_decimal(value: decimal(4, 2)) = value\nprint takes_decimal(1)\n' >"$ntmp/d1_type_bad.src"
+    # D1: decimal(p, s) annotations identify decimal parameters for exact operator dispatch and reject wrong arguments;
+    # a whole number is one of them and takes the places of the type, also when nothing else in the program is a decimal.
+    printf 'fn takes_decimal(value: decimal(4, 2)) = value\nprint takes_decimal(1)\n' >"$ntmp/d1_type_int.src"
+    "$ntmp/lc" <"$ntmp/d1_type_int.src" >"$ntmp/d1_type_int.s" 2>"$ntmp/d1_type_int.err"; "$ntmp/lasm" <"$ntmp/d1_type_int.s" >"$ntmp/d1_type_int.elf" 2>/dev/null; chmod +x "$ntmp/d1_type_int.elf"
+    if [ "$("$ntmp/d1_type_int.elf" 2>/dev/null)" = "1.00" ]; then ok "phase-2 D1: a whole number for a decimal(p, s) parameter takes its places (1 is 1.00)"; else bad "phase-2 D1: a whole number for a decimal(p, s) parameter"; cat "$ntmp/d1_type_int.err"; fi
+    printf 'fn takes_decimal(value: decimal(4, 2)) = value\nprint takes_decimal("1")\n' >"$ntmp/d1_type_bad.src"
     "$ntmp/lc" <"$ntmp/d1_type_bad.src" >"$ntmp/d1_type_bad.s" 2>"$ntmp/d1_type_bad.err"; d1tb=$?
-    if [ "$d1tb" = 3 ] && [ ! -s "$ntmp/d1_type_bad.s" ] && grep -q "argument 1 of 'takes_decimal' has type int but parameter 'value' expects decimal(4, 2)" "$ntmp/d1_type_bad.err"; then ok "phase-2 D1: decimal(p, s) parameter rejects an integer argument"; else bad "phase-2 D1: decimal(p, s) parameter rejects an integer argument"; fi
+    if [ "$d1tb" = 3 ] && [ ! -s "$ntmp/d1_type_bad.s" ] && grep -q "argument 1 of 'takes_decimal' has type str but parameter 'value' expects decimal(4, 2)" "$ntmp/d1_type_bad.err"; then ok "phase-2 D1: decimal(p, s) parameter rejects a text"; else bad "phase-2 D1: decimal(p, s) parameter rejects a text"; cat "$ntmp/d1_type_bad.err"; fi
     # GRADUAL (zero false positive): variables / fn-call results / operator expressions as arguments are NOT
     # checked (F3 inference), and annotations alone do not turn on the F1 constructor checks (Zonk stays free).
     printf 'fn f(a: int, b: str) = b\nfn g(z) = z\nprint f(g(1), g("s"))\nprint f(1 + 2, "q")\nfn h(k: int) = match k\n    Zonk(n) => n\nprint 0\n' >"$ntmp/f2e.src"
@@ -473,16 +480,16 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/merr/miss.src" -o "$ntmp/merr/miss.elf" 2>"$ntmp/merr/miss.err"; miss_rc=$?
     if [ "$cyc_rc" != 0 ] && grep -q "circular module dependency" "$ntmp/merr/cyc.err" && [ "$miss_rc" != 0 ] && grep -q "module 'no_such_mod' not found" "$ntmp/merr/miss.err"; then ok "phase-2 T3: native lmod.src rejects circular 'use' chains and missing modules"; else bad "phase-2 T3: native lmod.src cycle & missing-module errors"; fi
     LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/fs_read_byte_ok.src >"$ntmp/fs_read_byte.out" 2>"$ntmp/fs_read_byte.err"
-    if grep -q "7 passed, 0 failed" "$ntmp/fs_read_byte.out"; then ok "phase-2 binary filesystem evidence: fs_read_byte returns exact bytes and rejects missing paths and offsets"; else bad "phase-2 binary filesystem evidence: fs_read_byte"; cat "$ntmp/fs_read_byte.out" "$ntmp/fs_read_byte.err"; fi
+    if passed_least 7 <"$ntmp/fs_read_byte.out"; then ok "phase-2 binary filesystem evidence: fs_read_byte returns exact bytes and rejects missing paths and offsets"; else bad "phase-2 binary filesystem evidence: fs_read_byte"; cat "$ntmp/fs_read_byte.out" "$ntmp/fs_read_byte.err"; fi
     rm -f fs_read_byte_probe
     LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/fs_path_exists_ok.src >"$ntmp/fs_path_exists.out" 2>"$ntmp/fs_path_exists.err"
-    if grep -q "3 passed, 0 failed" "$ntmp/fs_path_exists.out"; then ok "phase-2 filesystem evidence: fs_path_exists distinguishes present, missing, and empty paths"; else bad "phase-2 filesystem evidence: fs_path_exists"; cat "$ntmp/fs_path_exists.out" "$ntmp/fs_path_exists.err"; fi
+    if passed_least 3 <"$ntmp/fs_path_exists.out"; then ok "phase-2 filesystem evidence: fs_path_exists distinguishes present, missing, and empty paths"; else bad "phase-2 filesystem evidence: fs_path_exists"; cat "$ntmp/fs_path_exists.out" "$ntmp/fs_path_exists.err"; fi
     rm -f fs_path_exists_empty_probe
     LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/fs_mkdir_ok.src >"$ntmp/fs_mkdir.out" 2>"$ntmp/fs_mkdir.err"
-    if grep -q "3 passed, 0 failed" "$ntmp/fs_mkdir.out"; then ok "phase-2 artifact filesystem: fs_mkdir creates, reuses, and validates artifact directories"; else bad "phase-2 artifact filesystem: fs_mkdir"; cat "$ntmp/fs_mkdir.out" "$ntmp/fs_mkdir.err"; fi
+    if passed_least 3 <"$ntmp/fs_mkdir.out"; then ok "phase-2 artifact filesystem: fs_mkdir creates, reuses, and validates artifact directories"; else bad "phase-2 artifact filesystem: fs_mkdir"; cat "$ntmp/fs_mkdir.out" "$ntmp/fs_mkdir.err"; fi
     rm -rf fs_mkdir_probe fs_mkdir_nested_probe definitely_missing_parent
     LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/fs_sha256_file.src >"$ntmp/fs_sha256_file.out" 2>"$ntmp/fs_sha256_file.err"
-    if grep -q "4 passed, 0 failed" "$ntmp/fs_sha256_file.out"; then ok "phase-2 binary evidence: fs_sha256_file matches FIPS 180-4 empty and abc vectors"; else bad "phase-2 binary evidence: fs_sha256_file"; cat "$ntmp/fs_sha256_file.out" "$ntmp/fs_sha256_file.err"; fi
+    if passed_least 4 <"$ntmp/fs_sha256_file.out"; then ok "phase-2 binary evidence: fs_sha256_file matches FIPS 180-4 empty and abc vectors"; else bad "phase-2 binary evidence: fs_sha256_file"; cat "$ntmp/fs_sha256_file.out" "$ntmp/fs_sha256_file.err"; fi
     rm -f fs_sha256_empty_probe fs_sha256_abc_probe
     if LUME_BIN_DIR="$ntmp" ../../lume run ../../compiler/stage1/fs_sha256_file_producer_ok.src >"$ntmp/fs_sha256_producer.out" 2>"$ntmp/fs_sha256_producer.err" && LUME_BIN_DIR="$ntmp" ../../lume run ../../compiler/stage1/fs_sha256_file_verifier_ok.src >"$ntmp/fs_sha256_verifier.out" 2>"$ntmp/fs_sha256_verifier.err" && diff -u "$ntmp/fs_sha256_producer.out" "$ntmp/fs_sha256_verifier.out" >/dev/null; then ok "phase-2 binary evidence: independent lcaas/lcert SHA-256 implementations agree on a real ELF with NUL and non-ASCII bytes"; else bad "phase-2 binary evidence: independent ELF SHA-256"; cat "$ntmp/fs_sha256_producer.out" "$ntmp/fs_sha256_producer.err" "$ntmp/fs_sha256_verifier.out" "$ntmp/fs_sha256_verifier.err"; fi
     # std.bytes (#406/#407-adjacent stdlib work): safe byte buffers over the native
@@ -504,7 +511,7 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     done
     # every documented builtin called once (a builtin missing from a release fails to compile here), on every platform
     LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/builtins_regress_ok.src >"$ntmp/breg.out" 2>"$ntmp/breg.err"
-    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/lumedesk36_ok.src 2>&1 | grep -q "10 passed, 0 failed"; then ok "buf_copy from a string, buf_bgra_to_i420_rows bands equal the whole conversion, os_cpu_count (lumedesk36_ok.src)"; else bad "buf_copy from a string / buf_bgra_to_i420_rows / os_cpu_count (lumedesk36_ok.src)"; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/lumedesk36_ok.src 2>&1 | passed_least 10; then ok "buf_copy from a string, buf_bgra_to_i420_rows bands equal the whole conversion, os_cpu_count (lumedesk36_ok.src)"; else bad "buf_copy from a string / buf_bgra_to_i420_rows / os_cpu_count (lumedesk36_ok.src)"; fi
     if grep -q " passed, 0 failed" "$ntmp/breg.out"; then ok "builtins regression: every documented builtin family answers as the reference says (builtins_regress_ok.src)"; else bad "builtins regression (builtins_regress_ok.src)"; tail -n 8 "$ntmp/breg.out" "$ntmp/breg.err"; fi
     # the reader, checker and generator of the builtins table (builtins_gate above runs the check on the tree)
     # three of its tests run lumec: LUME_BIN_DIR must name the built toolchain, as for the gates above
@@ -553,7 +560,7 @@ DEPMAIN
     stk_rc=0; LUME_BIN_DIR="$ntmp" ../../lume run "$ntmp/stk.src" >/dev/null 2>"$ntmp/stk2.err" || stk_rc=$?
     if [ "$stk_rc" = 3 ] && grep -q "^  at middle (.*stk.src:2) \[inlined here: inner\]$" "$ntmp/stk2.err" && grep -q "^  at outer (.*stk.src:3)$" "$ntmp/stk2.err"; then ok "run-time error names the inlined function on its caller's line"; else bad "run-time error inlined function"; cat "$ntmp/stk2.err"; fi
     # buf_h264_mb_i4: one Intra4x4 macroblock in one call equals the block builtins (modes, levels, codes, reconstruction)
-    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_mb_ok.src 2>&1 | grep -q "9 passed, 0 failed" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_mbp_ok.src 2>&1 | grep -q "6 passed, 0 failed" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_mbpc_ok.src 2>&1 | grep -q "6 passed, 0 failed" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_me_ok.src 2>&1 | grep -q "5 passed, 0 failed" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_mbi16_ok.src 2>&1 | grep -q "5 passed, 0 failed" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_mbic_ok.src 2>&1 | grep -q "5 passed, 0 failed" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_cavlcmb_ok.src 2>&1 | grep -q "5 passed, 0 failed" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_blocks_ok.src 2>&1 | grep -q " passed, 0 failed"; then ok "buf_h264_mb_i4 / mb_i16 / mb_ic / mb_p / mb_pc / me16 / cavlc_luma / cavlc_chroma: whole macroblocks (Intra4x4, Intra16x16, intra chroma, inter luma, inter chroma), their CAVLC and the motion search equal their references; block builtins against the formulas"; else bad "buf_h264_mb_i4 / h264 block builtins"; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_mb_ok.src 2>&1 | passed_least 9 && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_mbp_ok.src 2>&1 | passed_least 6 && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_mbpc_ok.src 2>&1 | passed_least 6 && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_me_ok.src 2>&1 | passed_least 5 && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_mbi16_ok.src 2>&1 | passed_least 5 && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_mbic_ok.src 2>&1 | passed_least 5 && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_cavlcmb_ok.src 2>&1 | passed_least 5 && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/h264_blocks_ok.src 2>&1 | grep -q " passed, 0 failed"; then ok "buf_h264_mb_i4 / mb_i16 / mb_ic / mb_p / mb_pc / me16 / cavlc_luma / cavlc_chroma: whole macroblocks (Intra4x4, Intra16x16, intra chroma, inter luma, inter chroma), their CAVLC and the motion search equal their references; block builtins against the formulas"; else bad "buf_h264_mb_i4 / h264 block builtins"; fi
     # lume debug --dap: a Debug Adapter Protocol session over the real debugger (breakpoint by line, call stack with
     # arguments, variables, evaluate, the stop on a run-time error, the exit code)
     dw=$(mktemp -d)
@@ -593,9 +600,9 @@ DEPMAIN
     if grep -q "^ok   good.src  (check [0-9]*\.[0-9]* s, test [0-9.]* s, prove [0-9.]* s, fmt [0-9.]* s, certify [0-9.]* s)$" "$vw/v1.out" && grep -q "^FAIL bad.src: check (exit" "$vw/v1.out" && grep -q "2 files: 1 passed" "$vw/v1.out" && grep -q "^ok   good.src  (check.*(cached)$" "$vw/v2.out"; then ok "lume verify: per-step times in each line, a failing step reported, a contract-free file passes, the cache answers the second run"; else bad "lume verify report"; cat "$vw/v1.out" "$vw/v2.out" | tail -n 8; fi
     rm -rf "$vw"
     # [E0305]: an immediate copied into or out of a sent record stays with the sender (tests/runtime/linear_imm_ok.src)
-    if LUME_BIN_DIR="$ntmp" ../../lume test ../../tests/runtime/linear_imm_ok.src 2>&1 | grep -q "2 passed, 0 failed"; then ok "[E0305] linear send: an int or bool copied into or out of the record stays with the sender"; else bad "[E0305] immediates copied around a linear send"; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume test ../../tests/runtime/linear_imm_ok.src 2>&1 | passed_least 2; then ok "[E0305] linear send: an int or bool copied into or out of the record stays with the sender"; else bad "[E0305] immediates copied around a linear send"; fi
     # a call through a parameter is the local function, not another module's global of the same name
-    if LUME_BIN_DIR="$ntmp" ../../lume test ../../tests/namespaces/localcall/localcall_ok.src 2>&1 | grep -q "3 passed, 0 failed"; then ok "a call through a parameter or let name is never checked against a global of the same name"; else bad "local callee vs global function"; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume test ../../tests/namespaces/localcall/localcall_ok.src 2>&1 | passed_least 3; then ok "a call through a parameter or let name is never checked against a global of the same name"; else bad "local callee vs global function"; fi
     # priv const / priv law (LumeDesk 2026-11-22): accepted in a single file, and cross-module they rename so a name
     # clash is resolved without renaming by hand; a record field of the same name stays a field
     pw2=$(mktemp -d); mkdir -p "$pw2/m"
@@ -605,14 +612,14 @@ DEPMAIN
     printf 'use ca\nuse cb\nfn test_caps() = ca_cap(15) + cb_cap(15) == 25\nfn test_field() = ca_mk(3) == 13\n' > "$pw2/m/app.src"
     LUME_BIN_DIR="$ntmp" ../../lume test "$pw2/single.src" > "$pw2/single.out" 2>&1
     LUME_BIN_DIR="$ntmp" ../../lume test "$pw2/m/app.src" > "$pw2/app.out" 2>&1
-    if grep -q "1 passed, 0 failed" "$pw2/single.out" && grep -q "2 passed, 0 failed" "$pw2/app.out" && ! grep -q "W0003" "$pw2/app.out"; then ok "priv const / priv law: parse in a single file, resolve a cross-module name clash, keep a same-named record field"; else bad "priv const / priv law"; tail -n 3 "$pw2/single.out" "$pw2/app.out"; fi
+    if passed_least 1 <"$pw2/single.out" && passed_least 2 <"$pw2/app.out" && ! grep -q "W0003" "$pw2/app.out"; then ok "priv const / priv law: parse in a single file, resolve a cross-module name clash, keep a same-named record field"; else bad "priv const / priv law"; tail -n 3 "$pw2/single.out" "$pw2/app.out"; fi
     # W0003 is a compile error on an unqualified use where two definitions are visible: fully-qualified uses are fine
     printf 'fn parse(x) = x + 1\n' > "$pw2/m/qa.src"; printf 'fn parse(x) = x + 2\n' > "$pw2/m/qb.src"
     printf 'use qa\nuse qb\nfn test_q() = qa.parse(1) + qb.parse(1) == 5\n' > "$pw2/m/qapp.src"
     printf 'use qa\nfn parse(x) = x + 9\nfn test_s() = parse(1) == 10\n' > "$pw2/m/sapp.src"
     LUME_BIN_DIR="$ntmp" ../../lume test "$pw2/m/qapp.src" > "$pw2/q.out" 2>&1
     LUME_BIN_DIR="$ntmp" ../../lume build "$pw2/m/sapp.src" -o "$pw2/s.bin" > "$pw2/s.out" 2>&1
-    if grep -q "1 passed, 0 failed" "$pw2/q.out" && ! grep -q "W0003" "$pw2/q.out" && grep -q "W0003" "$pw2/s.out" && grep -q "name error" "$pw2/s.out"; then ok "W0003 is an error on an unqualified use with two definitions visible, never on fully-qualified calls"; else bad "W0003 qualified vs unqualified"; tail -n 3 "$pw2/q.out" "$pw2/s.out"; fi
+    if passed_least 1 <"$pw2/q.out" && ! grep -q "W0003" "$pw2/q.out" && grep -q "W0003" "$pw2/s.out" && grep -q "name error" "$pw2/s.out"; then ok "W0003 is an error on an unqualified use with two definitions visible, never on fully-qualified calls"; else bad "W0003 qualified vs unqualified"; tail -n 3 "$pw2/q.out" "$pw2/s.out"; fi
     rm -rf "$pw2"
     # packages with versions: publish two versions, add ^1.0, install picks 1.2.0, runs its tests, locks it, use finds it
     pw=$(mktemp -d); cp -r ../../tests/registry/pkgver/* "$pw/"
@@ -629,7 +636,7 @@ DEPMAIN
     # builtin contracts known to the prover: buf_bits_write (p + n or -1), buf_get, buf_len, after a let or as the result
     LUME_BIN_DIR="$ntmp" ../../lume prove ../../tests/prove/builtin_contracts_ok.src >"$ntmp/bic.json" 2>/dev/null || true
     LUME_BIN_DIR="$ntmp" ../../lume test ../../tests/prove/builtin_contracts_ok.src >"$ntmp/bic.out" 2>&1 || true
-    if [ "$(grep -o '"status":"proven"' "$ntmp/bic.json" | wc -l)" -eq 4 ] && grep -q "2 passed, 0 failed" "$ntmp/bic.out"; then ok "prover: builtin contracts (buf_bits_write, buf_get, buf_len) prove 4/4"; else bad "prover: builtin contracts"; head -c 600 "$ntmp/bic.json"; tail -n 3 "$ntmp/bic.out"; fi
+    if [ "$(grep -o '"status":"proven"' "$ntmp/bic.json" | wc -l)" -eq 4 ] && passed_least 2 <"$ntmp/bic.out"; then ok "prover: builtin contracts (buf_bits_write, buf_get, buf_len) prove 4/4"; else bad "prover: builtin contracts"; head -c 600 "$ntmp/bic.json"; tail -n 3 "$ntmp/bic.out"; fi
     LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/gc_ok.src >"$ntmp/gc_ok.out" 2>"$ntmp/gc_ok.err"
     if grep -q " passed, 0 failed" "$ntmp/gc_ok.out"; then ok "collector: live data survives forced collections, garbage is freed (gc_ok.src)"; else bad "collector: gc_ok.src"; tail -n 5 "$ntmp/gc_ok.out"; fi
     LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/gc_stress_ok.src -o "$ntmp/gc_stress_ok.elf" 2>"$ntmp/gcs_build.err"
@@ -677,106 +684,107 @@ DEPMAIN
     # these two measure the heap filling with records that are never read: record flattening would (rightly) remove
     # those allocations, so it is off for them
     LUME_FL=off LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/arena_ok.src >"$ntmp/arena_ok.out" 2>"$ntmp/arena_ok.err"
-    if grep -q "8 passed, 0 failed" "$ntmp/arena_ok.out"; then ok "#404: heap_stats + arenas (bump/reset/destroy, 1M-cell bulk used-drop, monotonic no-arena growth)"; else bad "#404: heap_stats + scoped arena"; cat "$ntmp/arena_ok.out" "$ntmp/arena_ok.err"; fi
+    if passed_least 8 <"$ntmp/arena_ok.out"; then ok "#404: heap_stats + arenas (bump/reset/destroy, 1M-cell bulk used-drop, monotonic no-arena growth)"; else bad "#404: heap_stats + scoped arena"; cat "$ntmp/arena_ok.out" "$ntmp/arena_ok.err"; fi
     if LUME_FL=off LUME_BIN_DIR="$ntmp" ../../lume run ../../compiler/stage1/arena_mem.src >"$ntmp/arena_mem.out" 2>"$ntmp/arena_mem.err" && grep -q "^arena_drop 1" "$ntmp/arena_mem.out" && grep -q "^monotonic_growth 1" "$ntmp/arena_mem.out" && grep -q "^vmhwm_at_least_24m 1" "$ntmp/arena_mem.out"; then ok "#404: memory-peak evidence (heap_stats used drop + peak high-water + VmHWM peak RSS)"; else bad "#404: memory-peak evidence"; cat "$ntmp/arena_mem.out" "$ntmp/arena_mem.err"; fi
-    memfail=0
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/heap_cap_fail.src -o "$ntmp/heap_cap_fail.elf" 2>"$ntmp/hcf_build.err" || memfail=1
+    memfail=0; memwhy=""
+    memno() { memfail=1; memwhy="$memwhy $1"; }
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/heap_cap_fail.src -o "$ntmp/heap_cap_fail.elf" 2>"$ntmp/hcf_build.err" || memno "$LINENO"
     LUME_HEAP_CAP=32m "$ntmp/heap_cap_fail.elf" >"$ntmp/hcf.out" 2>"$ntmp/hcf.err"; hcf_rc=$?
-    if [ "$hcf_rc" != 12 ] || ! grep -q "heap cap exceeded" "$ntmp/hcf.err" || ! grep -q "33554432" "$ntmp/hcf.err"; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/heap_env_bad_fail.src -o "$ntmp/heap_env_bad_fail.elf" 2>"$ntmp/heb_build.err" || memfail=1
+    if [ "$hcf_rc" != 12 ] || ! grep -q "heap cap exceeded" "$ntmp/hcf.err" || ! grep -q "33554432" "$ntmp/hcf.err"; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/heap_env_bad_fail.src -o "$ntmp/heap_env_bad_fail.elf" 2>"$ntmp/heb_build.err" || memno "$LINENO"
     LUME_HEAP_CAP=bogus "$ntmp/heap_env_bad_fail.elf" >"$ntmp/heb.out" 2>"$ntmp/heb.err"; heb_rc=$?
-    if [ "$heb_rc" != 12 ] || ! grep -q "invalid LUME_HEAP_CAP" "$ntmp/heb.err"; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_busy_fail.src -o "$ntmp/arena_busy_fail.elf" 2>"$ntmp/abf_build.err" || memfail=1
+    if [ "$heb_rc" != 12 ] || ! grep -q "invalid LUME_HEAP_CAP" "$ntmp/heb.err"; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_busy_fail.src -o "$ntmp/arena_busy_fail.elf" 2>"$ntmp/abf_build.err" || memno "$LINENO"
     "$ntmp/arena_busy_fail.elf" >"$ntmp/abf.out" 2>"$ntmp/abf.err"; abf_rc=$?
-    if [ "$abf_rc" != 12 ] || ! grep -q "too many live arenas" "$ntmp/abf.err"; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_budget_fail.src -o "$ntmp/arena_budget_fail.elf" 2>"$ntmp/abg_build.err" || memfail=1
+    if [ "$abf_rc" != 12 ] || ! grep -q "too many live arenas" "$ntmp/abf.err"; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_budget_fail.src -o "$ntmp/arena_budget_fail.elf" 2>"$ntmp/abg_build.err" || memno "$LINENO"
     "$ntmp/arena_budget_fail.elf" >"$ntmp/abg.out" 2>"$ntmp/abg.err"; abg_rc=$?
-    if [ "$abg_rc" != 12 ] || ! grep -q "capacity exceeded" "$ntmp/abg.err"; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_nopin_ok.src -o "$ntmp/arena_nopin_ok.elf" 2>"$ntmp/ap_build.err" || memfail=1
+    if [ "$abg_rc" != 12 ] || ! grep -q "capacity exceeded" "$ntmp/abg.err"; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_nopin_ok.src -o "$ntmp/arena_nopin_ok.elf" 2>"$ntmp/ap_build.err" || memno "$LINENO"
     "$ntmp/arena_nopin_ok.elf" >"$ntmp/ap.out" 2>"$ntmp/ap.err"; ap_rc=$?
-    if [ "$ap_rc" != 0 ] || [ "$(cat "$ntmp/ap.out")" != 1000000 ]; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/gc_cap_ok.src -o "$ntmp/gc_cap_ok.elf" 2>"$ntmp/gcc_build.err" || memfail=1
+    if [ "$ap_rc" != 0 ] || [ "$(cat "$ntmp/ap.out")" != 1000000 ]; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/gc_cap_ok.src -o "$ntmp/gc_cap_ok.elf" 2>"$ntmp/gcc_build.err" || memno "$LINENO"
     LUME_HEAP_CAP=32m "$ntmp/gc_cap_ok.elf" >"$ntmp/gcc.out" 2>"$ntmp/gcc.err"; gcc_rc=$?
-    if [ "$gcc_rc" != 0 ] || [ "$(cat "$ntmp/gcc.out")" != 10000000 ]; then memfail=1; fi
+    if [ "$gcc_rc" != 0 ] || [ "$(cat "$ntmp/gcc.out")" != 10000000 ]; then memno "$LINENO"; fi
     LUME_GC=off LUME_HEAP_CAP=32m "$ntmp/gc_cap_ok.elf" >"$ntmp/gco.out" 2>"$ntmp/gco.err"; gco_rc=$?
-    if [ "$gco_rc" != 12 ] || ! grep -q "heap cap exceeded" "$ntmp/gco.err"; then memfail=1; fi
+    if [ "$gco_rc" != 12 ] || ! grep -q "heap cap exceeded" "$ntmp/gco.err"; then memno "$LINENO"; fi
     LUME_GC=bogus "$ntmp/gc_cap_ok.elf" >"$ntmp/gcb.out" 2>"$ntmp/gcb.err"; gcb_rc=$?
-    if [ "$gcb_rc" != 12 ] || ! grep -q "invalid LUME_GC" "$ntmp/gcb.err"; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/gc_frag_cap_ok.src -o "$ntmp/gc_frag_cap_ok.elf" 2>"$ntmp/gfc_build.err" || memfail=1
-    LUME_HEAP_CAP=16m "$ntmp/gc_frag_cap_ok.elf" >"$ntmp/gfc.out" 2>"$ntmp/gfc.err" || memfail=1
-    if [ "$(cat "$ntmp/gfc.out")" != 1000 ]; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_cap_ok.src -o "$ntmp/arena_cap_ok.elf" 2>"$ntmp/acp_build.err" || memfail=1
-    LUME_HEAP_CAP=64m "$ntmp/arena_cap_ok.elf" >"$ntmp/acp.out" 2>"$ntmp/acp.err" || memfail=1
-    if [ "$(cat "$ntmp/acp.out")" != 7 ]; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/dir_race_ok.src -o "$ntmp/dir_race_ok.elf" 2>"$ntmp/drc_build.err" || memfail=1
+    if [ "$gcb_rc" != 12 ] || ! grep -q "invalid LUME_GC" "$ntmp/gcb.err"; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/gc_frag_cap_ok.src -o "$ntmp/gc_frag_cap_ok.elf" 2>"$ntmp/gfc_build.err" || memno "$LINENO"
+    LUME_HEAP_CAP=16m "$ntmp/gc_frag_cap_ok.elf" >"$ntmp/gfc.out" 2>"$ntmp/gfc.err" || memno "$LINENO"
+    if [ "$(cat "$ntmp/gfc.out")" != 1000 ]; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_cap_ok.src -o "$ntmp/arena_cap_ok.elf" 2>"$ntmp/acp_build.err" || memno "$LINENO"
+    LUME_HEAP_CAP=64m "$ntmp/arena_cap_ok.elf" >"$ntmp/acp.out" 2>"$ntmp/acp.err" || memno "$LINENO"
+    if [ "$(cat "$ntmp/acp.out")" != 7 ]; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/dir_race_ok.src -o "$ntmp/dir_race_ok.elf" 2>"$ntmp/drc_build.err" || memno "$LINENO"
     mkdir -p "$ntmp/racedir"
     ( i=0; while [ "$i" -lt 2000 ] && [ ! -e "$ntmp/racedir.stop" ]; do : > "$ntmp/racedir/entry_with_a_long_enough_name_$i"; i=$((i+1)); done ) &
     drc_pid=$!
     "$ntmp/dir_race_ok.elf" "$ntmp/racedir" >"$ntmp/drc.out" 2>"$ntmp/drc.err"; drc_rc=$?
     : > "$ntmp/racedir.stop"; wait "$drc_pid"
-    if [ "$drc_rc" != 0 ] || [ "$(cat "$ntmp/drc.out")" != 4000 ]; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/values_ok.src -o "$ntmp/values_ok.elf" 2>"$ntmp/val_build.err" || memfail=1
-    "$ntmp/values_ok.elf" 2>&1 | diff -u ../../tests/memory/values_ok.expected - >/dev/null || memfail=1
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/type_error_fail.src -o "$ntmp/type_error_fail.elf" 2>"$ntmp/te_build.err" || memfail=1
+    if [ "$drc_rc" != 0 ] || [ "$(cat "$ntmp/drc.out")" != 4000 ]; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/values_ok.src -o "$ntmp/values_ok.elf" 2>"$ntmp/val_build.err" || memno "$LINENO"
+    "$ntmp/values_ok.elf" 2>&1 | diff -u ../../tests/memory/values_ok.expected - >/dev/null || memno "$LINENO"
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/type_error_fail.src -o "$ntmp/type_error_fail.elf" 2>"$ntmp/te_build.err" || memno "$LINENO"
     "$ntmp/type_error_fail.elf" >"$ntmp/te.out" 2>"$ntmp/te.err"; te_rc=$?
-    if [ "$te_rc" != 3 ] || ! grep -q "needs a string" "$ntmp/te.err"; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/div_zero_fail.src -o "$ntmp/div_zero_fail.elf" 2>"$ntmp/dz_build.err" || memfail=1
+    if [ "$te_rc" != 3 ] || ! grep -q "needs a string" "$ntmp/te.err"; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/div_zero_fail.src -o "$ntmp/div_zero_fail.elf" 2>"$ntmp/dz_build.err" || memno "$LINENO"
     "$ntmp/div_zero_fail.elf" >"$ntmp/dz.out" 2>"$ntmp/dz.err"; dz_rc=$?
-    if [ "$dz_rc" != 3 ] || ! grep -q "division by zero" "$ntmp/dz.err"; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/int_wrap_ok.src -o "$ntmp/int_wrap_ok.elf" 2>"$ntmp/iw_build.err" || memfail=1
-    "$ntmp/int_wrap_ok.elf" 2>&1 | diff -u ../../tests/memory/int_wrap_ok.expected - >/dev/null || memfail=1
+    if [ "$dz_rc" != 3 ] || ! grep -q "division by zero" "$ntmp/dz.err"; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/int_wrap_ok.src -o "$ntmp/int_wrap_ok.elf" 2>"$ntmp/iw_build.err" || memno "$LINENO"
+    "$ntmp/int_wrap_ok.elf" 2>&1 | diff -u ../../tests/memory/int_wrap_ok.expected - >/dev/null || memno "$LINENO"
     for ovf_expr in 'big() + 1' '0 - big() - 2' 'big() * 2'; do
         printf 'fn big() = 9223372036854775807\nprint %s\n' "$ovf_expr" >"$ntmp/ovf.src"
-        "$ntmp/lc" <"$ntmp/ovf.src" >"$ntmp/ovf.s" 2>"$ntmp/ovf.cerr" || memfail=1
+        "$ntmp/lc" <"$ntmp/ovf.src" >"$ntmp/ovf.s" 2>"$ntmp/ovf.cerr" || memno "$LINENO"
         "$ntmp/lasm" <"$ntmp/ovf.s" >"$ntmp/ovf.elf" 2>/dev/null; chmod +x "$ntmp/ovf.elf"
         "$ntmp/ovf.elf" >"$ntmp/ovf.out" 2>"$ntmp/ovf.err"; ovf_rc=$?
-        if [ "$ovf_rc" != 3 ] || ! grep -q "integer overflow" "$ntmp/ovf.err"; then memfail=1; fi
+        if [ "$ovf_rc" != 3 ] || ! grep -q "integer overflow" "$ntmp/ovf.err"; then memno "$LINENO"; fi
     done
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/dyn_type_fail.src -o "$ntmp/dyn_type_fail.elf" 2>"$ntmp/dt_build.err" || memfail=1
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/dyn_type_fail.src -o "$ntmp/dyn_type_fail.elf" 2>"$ntmp/dt_build.err" || memno "$LINENO"
     dt_args=""
     for dt_want in "no match arm" "has no" "has no" "has no" "arithmetic needs integers" "arithmetic needs integers" "arithmetic needs integers" "integer overflow" "condition needs a boolean" "integer overflow" "integer overflow" "division by zero"; do
         "$ntmp/dyn_type_fail.elf" $dt_args >"$ntmp/dt.out" 2>"$ntmp/dt.err"; dt_rc=$?
-        if [ "$dt_rc" != 3 ] || ! grep -q "$dt_want" "$ntmp/dt.err"; then memfail=1; fi
+        if [ "$dt_rc" != 3 ] || ! grep -q "$dt_want" "$ntmp/dt.err"; then memno "$LINENO"; fi
         dt_args="$dt_args x"
     done
     for ok_t in bool_ok handler_lowering_ok hof_only_ok slicen_ok rec_update_ok shadow_call_ok pattern_int_ok comptime_limits_ok toint_ok; do
-        LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/$ok_t.src -o "$ntmp/$ok_t.elf" 2>"$ntmp/$ok_t.berr" || memfail=1
-        "$ntmp/$ok_t.elf" 2>&1 | diff -u ../../tests/memory/$ok_t.expected - >/dev/null || memfail=1
+        LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/$ok_t.src -o "$ntmp/$ok_t.elf" 2>"$ntmp/$ok_t.berr" || memno "$LINENO"
+        "$ntmp/$ok_t.elf" 2>&1 | diff -u ../../tests/memory/$ok_t.expected - >/dev/null || memno "$LINENO"
     done
     for fl_t in "string_index_fail:string index out of bounds" "string_index_neg_fail:string index out of bounds" "index_type_fail:this needs an integer" "at_type_fail:this needs an integer" "slice_type_fail:this needs an integer" "toint_overflow_fail:integer overflow"; do
         fl_n=${fl_t%%:*}; fl_m=${fl_t#*:}
-        LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/$fl_n.src -o "$ntmp/$fl_n.elf" 2>"$ntmp/$fl_n.berr" || memfail=1
+        LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/$fl_n.src -o "$ntmp/$fl_n.elf" 2>"$ntmp/$fl_n.berr" || memno "$LINENO"
         "$ntmp/$fl_n.elf" >"$ntmp/$fl_n.out" 2>"$ntmp/$fl_n.err"; fl_rc=$?
-        if [ "$fl_rc" != 3 ] || ! grep -q "$fl_m" "$ntmp/$fl_n.err"; then memfail=1; fi
+        if [ "$fl_rc" != 3 ] || ! grep -q "$fl_m" "$ntmp/$fl_n.err"; then memno "$LINENO"; fi
     done
     printf 'fn f(a, b, c) = (a < b) == c\nprint f(1, 2, 1)\n' >"$ntmp/fmt_cmp.src"
-    LUME_BIN_DIR="$ntmp" ../../lume fmt "$ntmp/fmt_cmp.src" >/dev/null 2>&1 || memfail=1
-    grep -q '(a < b) == c' "$ntmp/fmt_cmp.src" || memfail=1
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/rec_update_fail.src -o "$ntmp/rec_update_fail.elf" 2>"$ntmp/ruf.berr" || memfail=1
+    LUME_BIN_DIR="$ntmp" ../../lume fmt "$ntmp/fmt_cmp.src" >/dev/null 2>&1 || memno "$LINENO"
+    grep -q '(a < b) == c' "$ntmp/fmt_cmp.src" || memno "$LINENO"
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/rec_update_fail.src -o "$ntmp/rec_update_fail.elf" 2>"$ntmp/ruf.berr" || memno "$LINENO"
     "$ntmp/rec_update_fail.elf" >"$ntmp/ruf.out" 2>"$ntmp/ruf.err"; ruf_rc=$?
-    if [ "$ruf_rc" != 3 ] || ! grep -q "has no field" "$ntmp/ruf.err"; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/fn_values_ok.src -o "$ntmp/fn_values_ok.elf" 2>"$ntmp/fv_build.err" || memfail=1
-    "$ntmp/fn_values_ok.elf" 2>&1 | diff -u ../../tests/memory/fn_values_ok.expected - >/dev/null || memfail=1
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/closures_ok.src -o "$ntmp/closures_ok.elf" 2>"$ntmp/cl_build.err" || memfail=1
-    "$ntmp/closures_ok.elf" 2>&1 | diff -u ../../tests/memory/closures_ok.expected - >/dev/null || memfail=1
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/closure_arity_fail.src -o "$ntmp/closure_arity_fail.elf" 2>"$ntmp/cla_build.err" || memfail=1
+    if [ "$ruf_rc" != 3 ] || ! grep -q "has no field" "$ntmp/ruf.err"; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/fn_values_ok.src -o "$ntmp/fn_values_ok.elf" 2>"$ntmp/fv_build.err" || memno "$LINENO"
+    "$ntmp/fn_values_ok.elf" 2>&1 | diff -u ../../tests/memory/fn_values_ok.expected - >/dev/null || memno "$LINENO"
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/closures_ok.src -o "$ntmp/closures_ok.elf" 2>"$ntmp/cl_build.err" || memno "$LINENO"
+    "$ntmp/closures_ok.elf" 2>&1 | diff -u ../../tests/memory/closures_ok.expected - >/dev/null || memno "$LINENO"
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/closure_arity_fail.src -o "$ntmp/closure_arity_fail.elf" 2>"$ntmp/cla_build.err" || memno "$LINENO"
     "$ntmp/closure_arity_fail.elf" >"$ntmp/cla.out" 2>"$ntmp/cla.err"; cla_rc=$?
-    if [ "$cla_rc" != 3 ] || ! grep -q "not a function of that many arguments" "$ntmp/cla.err"; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_ok.src -o "$ntmp/list_index_ok.elf" 2>"$ntmp/li_build.err" || memfail=1
-    "$ntmp/list_index_ok.elf" 2>&1 | diff -u ../../tests/memory/list_index_ok.expected - >/dev/null || memfail=1
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_fail.src -o "$ntmp/list_index_fail.elf" 2>"$ntmp/lif_build.err" || memfail=1
+    if [ "$cla_rc" != 3 ] || ! grep -q "not a function of that many arguments" "$ntmp/cla.err"; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_ok.src -o "$ntmp/list_index_ok.elf" 2>"$ntmp/li_build.err" || memno "$LINENO"
+    "$ntmp/list_index_ok.elf" 2>&1 | diff -u ../../tests/memory/list_index_ok.expected - >/dev/null || memno "$LINENO"
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_fail.src -o "$ntmp/list_index_fail.elf" 2>"$ntmp/lif_build.err" || memno "$LINENO"
     "$ntmp/list_index_fail.elf" >"$ntmp/lif.out" 2>"$ntmp/lif.err"; lif_rc=$?
-    if [ "$lif_rc" != 3 ] || ! grep -q "out of bounds" "$ntmp/lif.err"; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_type_fail.src -o "$ntmp/list_index_type_fail.elf" 2>"$ntmp/lit_build.err" || memfail=1
+    if [ "$lif_rc" != 3 ] || ! grep -q "out of bounds" "$ntmp/lif.err"; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_type_fail.src -o "$ntmp/list_index_type_fail.elf" 2>"$ntmp/lit_build.err" || memno "$LINENO"
     "$ntmp/list_index_type_fail.elf" >"$ntmp/lit.out" 2>"$ntmp/lit.err"; lit_rc=$?
-    if [ "$lit_rc" != 3 ] || ! grep -q "indexing needs" "$ntmp/lit.err"; then memfail=1; fi
+    if [ "$lit_rc" != 3 ] || ! grep -q "indexing needs" "$ntmp/lit.err"; then memno "$LINENO"; fi
     printf 'fn count(x: int) -> int = x + 1\nprint count(41)\n' >"$ntmp/clash.src"
     "$ntmp/lc" <"$ntmp/clash.src" >"$ntmp/clash.s" 2>"$ntmp/clash.err"; clash_rc=$?
-    if [ "$clash_rc" != 3 ] || ! grep -q "\[R0201\]" "$ntmp/clash.err"; then memfail=1; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/stack_overflow_fail.src -o "$ntmp/stack_overflow_fail.elf" 2>"$ntmp/so_build.err" || memfail=1
+    if [ "$clash_rc" != 3 ] || ! grep -q "\[R0201\]" "$ntmp/clash.err"; then memno "$LINENO"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/stack_overflow_fail.src -o "$ntmp/stack_overflow_fail.elf" 2>"$ntmp/so_build.err" || memno "$LINENO"
     (ulimit -Ss 8192 2>/dev/null; ulimit -Hs 65536 2>/dev/null; "$ntmp/stack_overflow_fail.elf" >"$ntmp/so.out" 2>"$ntmp/so.err"; echo $? >"$ntmp/so.code")
-    if [ "$(cat "$ntmp/so.code")" != 12 ] || ! grep -q "stack overflow" "$ntmp/so.err"; then memfail=1; fi
-    if [ "$memfail" = 0 ]; then ok "#404: heap cap + arena + collector (cap/bad-env/too-many/budget/no-pin, 2 GiB of garbage under a 32 MiB cap, and the same run failing closed with LUME_GC=off)"; else bad "#404: heap cap + arena + collector"; cat "$ntmp/hcf.err" "$ntmp/heb.err" "$ntmp/abf.err" "$ntmp/abg.err" "$ntmp/ap.err" "$ntmp/hcf_build.err" "$ntmp/heb_build.err" "$ntmp/abf_build.err" "$ntmp/abg_build.err" "$ntmp/ap_build.err"; fi
+    if [ "$(cat "$ntmp/so.code")" != 12 ] || ! grep -q "stack overflow" "$ntmp/so.err"; then memno "$LINENO"; fi
+    if [ "$memfail" = 0 ]; then ok "#404: heap cap + arena + collector (cap/bad-env/too-many/budget/no-pin, 2 GiB of garbage under a 32 MiB cap, and the same run failing closed with LUME_GC=off)"; else bad "#404: heap cap + arena + collector (failed at lines:$memwhy)"; cat "$ntmp/hcf.err" "$ntmp/heb.err" "$ntmp/abf.err" "$ntmp/abg.err" "$ntmp/ap.err" "$ntmp/hcf_build.err" "$ntmp/heb_build.err" "$ntmp/abf_build.err" "$ntmp/abg_build.err" "$ntmp/ap_build.err"; fi
     LUME_BIN_DIR="$ntmp" ../../lume pkg init "$ntmp/pkgdemo" >/dev/null 2>&1
     LUME_BIN_DIR="$ntmp" ../../lume pkg lock "$ntmp/pkgdemo" >/dev/null 2>&1
     pkg_ok=1
@@ -807,7 +815,7 @@ DEPMAIN
     # invoicing & reports app in examples/apps/inventory/ combining lume.toml + lume.lock, diamond `use`, exact
     # decimal(10, 2), typed table[T] CSV ingestion, compile-time checked query (where/order/join/group), comptime
     # functions/assertions/precomputed tables, hygienic quasiquote macros, and `lume test` (25 passed, 0 failed).
-    if LUME_BIN_DIR="$ntmp" ../../lume pkg verify ../../examples/apps/inventory >/dev/null 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume run ../../examples/apps/inventory/main.src 2>/dev/null | diff -u ../../tests/conformance/stage1/inventory_app_asm.expected - >/dev/null && LUME_BIN_DIR="$ntmp" ../../lume test ../../examples/apps/inventory/main.src 2>/dev/null | grep -q "26 passed, 0 failed"; then ok "phase-2 capstone: examples/apps/inventory (lume pkg verify + lume run + lume test: 26 passed, 0 failed)"; else bad "phase-2 capstone: examples/apps/inventory (inventory + invoicing + reports)"; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume pkg verify ../../examples/apps/inventory >/dev/null 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume run ../../examples/apps/inventory/main.src 2>/dev/null | diff -u ../../tests/conformance/stage1/inventory_app_asm.expected - >/dev/null && LUME_BIN_DIR="$ntmp" ../../lume test ../../examples/apps/inventory/main.src 2>/dev/null | passed_least 26; then ok "phase-2 capstone: examples/apps/inventory (lume pkg verify + lume run + lume test: 26 tests or more, 0 failed)"; else bad "phase-2 capstone: examples/apps/inventory (inventory + invoicing + reports)"; fi
     # phase-2 C3: generic functions via comptime type parameters (`fn id(comptime T: type, x: T)`). The comptime
     # parameter is ERASED at runtime (the function takes only the runtime params; each call drops the type arg),
     # the type parameter is bound at the call site and the remaining annotated args are checked (reusing F2).
@@ -849,25 +857,25 @@ DEPMAIN
         "$ntmp/lc" <../../compiler/stage1/$prog.src >"$ntmp/c3_$prog.s" 2>/dev/null; "$ntmp/lasm" <"$ntmp/c3_$prog.s" >"$ntmp/c3_$prog.elf" 2>/dev/null; chmod +x "$ntmp/c3_$prog.elf"
         if [ -x "$ntmp/c3_$prog.elf" ] && "$ntmp/c3_$prog.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/${prog}_asm.expected - >/dev/null; then ok "phase-2 C3: backward-compat -- comptime-free $prog.src unchanged"; else bad "phase-2 C3: backward-compat -- comptime-free $prog.src unchanged"; fi
     done
-    # D2 generic row types: `table[T]` survives generic return substitution and rejects a mismatched row type.
-    "$ntmp/lc" <../../compiler/stage1/table_generic.src >"$ntmp/tg.s" 2>"$ntmp/tg.err"
-    "$ntmp/lasm" <"$ntmp/tg.s" >"$ntmp/tg.elf" 2>/dev/null; chmod +x "$ntmp/tg.elf"
+    # D2 generic row types: `table[T]` of std/table survives generic return substitution and rejects a mismatched row type.
+    # (without that module `table[T]` belongs to std/data, [P0009]: the programs are built with the module, by the driver)
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../compiler/stage1/table_generic.src -o "$ntmp/tg.elf" 2>"$ntmp/tg.err"
     if [ -x "$ntmp/tg.elf" ] && "$ntmp/tg.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/table_generic_asm.expected - >/dev/null; then ok "phase-2 D2: table[T] annotations type-check generic function results"; else bad "phase-2 D2: table[T] annotations type-check generic function results"; cat "$ntmp/tg.err"; fi
-    "$ntmp/lc" <../../compiler/stage1/table_generic_bad.src >"$ntmp/tgbad.s" 2>"$ntmp/tgbad.err"; tgbad=$?
-    if [ "$tgbad" = 3 ] && [ ! -s "$ntmp/tgbad.s" ] && grep -q "has type table\[str\] but parameter 'table' expects table\[int\]" "$ntmp/tgbad.err"; then ok "phase-2 D2: table[T] rejects a mismatched generic row type"; else bad "phase-2 D2: table[T] rejects a mismatched generic row type"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../compiler/stage1/table_generic_bad.src -o "$ntmp/tgbad.elf" 2>"$ntmp/tgbad.err"; tgbad=$?
+    if [ "$tgbad" != 0 ] && [ ! -e "$ntmp/tgbad.elf" ] && grep -q "has type table\[str\] but parameter 'table' expects table\[int\]" "$ntmp/tgbad.err"; then ok "phase-2 D2: table[T] rejects a mismatched generic row type"; else bad "phase-2 D2: table[T] rejects a mismatched generic row type"; cat "$ntmp/tgbad.err"; fi
     mkdir -p "$ntmp/d3_iso"
     printf 'use decimal\nuse table\nuse query\ntype Customer = record id: int, spend: int, city: str\ntype Order = record id: int, customer_id: int\ntype Joined = record orders_id: int, orders_customer_id: int, customers_id: int, customers_spend: int, customers_city: str\ntype Agg = record city: str, count: int, sum: int\nfn q(table: table[Customer]) = query_where(Customer, table, "spend", ">", 4)\nfn o(table: table[Customer]) = query_order(Customer, table, "spend", "desc")\nfn j(a: table[Order], b: table[Customer]) = query_join(Order, Customer, Joined, a, b, "orders", "customers", "customer_id", "id")\nfn g(table: table[Customer]) = query_group(Customer, Agg, table, "city", "spend")\n' >"$ntmp/d3_iso/d3ok.src"
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/d3_iso/d3ok.src" -o "$ntmp/d3_iso/d3ok.elf" 2>"$ntmp/d3ok.err"; d3ok=$?
     if [ "$d3ok" = 0 ] && [ -s "$ntmp/d3_iso/d3ok.elf" ]; then ok "phase-2 D3: query field and literal types are accepted"; else bad "phase-2 D3: query field and literal types are accepted"; cat "$ntmp/d3ok.err"; fi
-    printf 'type Customer = record id: int, spend: int\nfn q(table: table[Customer]) = query_where(Customer, table, "missing", ">", 4)\n' >"$ntmp/d3field.src"
-    "$ntmp/lc" <"$ntmp/d3field.src" >"$ntmp/d3field.s" 2>"$ntmp/d3field.err"; d3field=$?
-    if [ "$d3field" = 3 ] && [ ! -s "$ntmp/d3field.s" ] && grep -q "query on 'Customer' has no field 'missing'" "$ntmp/d3field.err"; then ok "phase-2 D3: query rejects an unknown record field"; else bad "phase-2 D3: query rejects an unknown record field"; cat "$ntmp/d3field.err"; fi
-    printf 'type Customer = record id: int, spend: int\nfn q(table: table[Customer]) = query_where(Customer, table, "spend", ">", "four")\n' >"$ntmp/d3type.src"
-    "$ntmp/lc" <"$ntmp/d3type.src" >"$ntmp/d3type.s" 2>"$ntmp/d3type.err"; d3type=$?
-    if [ "$d3type" = 3 ] && [ ! -s "$ntmp/d3type.s" ] && grep -q "query value for 'spend' has incompatible type" "$ntmp/d3type.err"; then ok "phase-2 D3: query rejects a mismatched comparison type"; else bad "phase-2 D3: query rejects a mismatched comparison type"; cat "$ntmp/d3type.err"; fi
-    printf 'type Customer = record id: int, city: str\ntype Order = record customer_id: str\nfn q(a: table[Order], b: table[Customer]) = query_join(Order, Customer, Joined, a, b, "orders", "customers", "customer_id", "id")\ntype Joined = record orders_customer_id: str, customers_id: int, customers_city: str\n' >"$ntmp/d3join.src"
-    "$ntmp/lc" <"$ntmp/d3join.src" >"$ntmp/d3join.s" 2>"$ntmp/d3join.err"; d3join=$?
-    if [ "$d3join" = 3 ] && [ ! -s "$ntmp/d3join.s" ] && grep -q "query_join key fields have different types" "$ntmp/d3join.err"; then ok "phase-2 D3: join rejects incompatible key types"; else bad "phase-2 D3: join rejects incompatible key types"; cat "$ntmp/d3join.err"; fi
+    printf 'use std/table\nuse std/query\ntype Customer = record id: int, spend: int\nfn q(table: table[Customer]) = query_where(Customer, table, "missing", ">", 4)\n' >"$ntmp/d3_iso/d3field.src"
+    LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/d3_iso/d3field.src" -o "$ntmp/d3_iso/d3field.elf" 2>"$ntmp/d3field.err"; d3field=$?
+    if [ "$d3field" != 0 ] && [ ! -e "$ntmp/d3_iso/d3field.elf" ] && grep -q "query on 'Customer' has no field 'missing'" "$ntmp/d3field.err"; then ok "phase-2 D3: query rejects an unknown record field"; else bad "phase-2 D3: query rejects an unknown record field"; cat "$ntmp/d3field.err"; fi
+    printf 'use std/table\nuse std/query\ntype Customer = record id: int, spend: int\nfn q(table: table[Customer]) = query_where(Customer, table, "spend", ">", "four")\n' >"$ntmp/d3_iso/d3type.src"
+    LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/d3_iso/d3type.src" -o "$ntmp/d3_iso/d3type.elf" 2>"$ntmp/d3type.err"; d3type=$?
+    if [ "$d3type" != 0 ] && [ ! -e "$ntmp/d3_iso/d3type.elf" ] && grep -q "query value for 'spend' has incompatible type" "$ntmp/d3type.err"; then ok "phase-2 D3: query rejects a mismatched comparison type"; else bad "phase-2 D3: query rejects a mismatched comparison type"; cat "$ntmp/d3type.err"; fi
+    printf 'use std/table\nuse std/query\ntype Customer = record id: int, city: str\ntype Order = record customer_id: str\nfn q(a: table[Order], b: table[Customer]) = query_join(Order, Customer, Joined, a, b, "orders", "customers", "customer_id", "id")\ntype Joined = record orders_customer_id: str, customers_id: int, customers_city: str\n' >"$ntmp/d3_iso/d3join.src"
+    LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/d3_iso/d3join.src" -o "$ntmp/d3_iso/d3join.elf" 2>"$ntmp/d3join.err"; d3join=$?
+    if [ "$d3join" != 0 ] && [ ! -e "$ntmp/d3_iso/d3join.elf" ] && grep -q "query_join key fields have different types" "$ntmp/d3join.err"; then ok "phase-2 D3: join rejects incompatible key types"; else bad "phase-2 D3: join rejects incompatible key types"; cat "$ntmp/d3join.err"; fi
     # phase-2 M1: the AST as a first-class comptime value (`quote`, `match` over AST constructors + string/int patterns, `splice`).
     "$ntmp/lc" <../../compiler/stage1/ast_meta.src >"$ntmp/am.s" 2>/dev/null; "$ntmp/lasm" <"$ntmp/am.s" >"$ntmp/am.elf" 2>/dev/null; chmod +x "$ntmp/am.elf"
     m1_ok=1
@@ -964,17 +972,20 @@ DEPMAIN
     cmp -s "$ntmp/el.s" "$ntmp/el_nested.s" || el_ok=0
     if [ "$el_ok" = 1 ]; then ok "phase-2 F4: elif chain and else-if nesting emit identical asm, and run"; else bad "phase-2 F4: elif desugaring"; cat "$ntmp/el.err"; fi
     # phase-2 F4 (slice 2): string interpolation `"hi {who()}, the answer is {answer()}!"` desugars to a left-associative
-    # `+` chain with each hole wrapped in `str(...)`, emitting byte-identical assembly to explicit concatenation.
+    # `+` chain with each hole made a text by `__lume_text` (str, but true / false for a bool): the assembly is the one of the
+    # explicit concatenation with `str(...)`, except for the name of that routine at the two holes.
     "$ntmp/lc" <../../compiler/stage1/interp.src >"$ntmp/ip.s" 2>"$ntmp/ip.err"; "$ntmp/lasm" <"$ntmp/ip.s" >"$ntmp/ip.elf" 2>/dev/null; chmod +x "$ntmp/ip.elf"
     printf 'fn who() -> str = "lume"\nfn answer() -> int = 42\nprint "hi " + str(who()) + ", the answer is " + str(answer()) + "!"\n' >"$ntmp/ip_explicit.src"
     "$ntmp/lc" <"$ntmp/ip_explicit.src" >"$ntmp/ipx.s" 2>/dev/null
     ip_ok=1
     { [ -x "$ntmp/ip.elf" ] && "$ntmp/ip.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/interp_asm.expected - >/dev/null; } || ip_ok=0
-    cmp -s "$ntmp/ip.s" "$ntmp/ipx.s" || ip_ok=0
+    [ "$(diff "$ntmp/ip.s" "$ntmp/ipx.s" | grep -c "^< *call __lume_text$")" = 2 ] || ip_ok=0
+    sed -E "/^(_start|__darwin_lume_start):/,\$s/call __lume_text$/call str/" "$ntmp/ip.s" >"$ntmp/ip_str.s"; cmp -s "$ntmp/ip_str.s" "$ntmp/ipx.s" || ip_ok=0
     if [ "$ip_ok" = 1 ]; then ok "phase-2 F4: string interpolation and explicit str-concatenation emit identical asm, and run"; else bad "phase-2 F4: string interpolation"; cat "$ntmp/ip.err"; fi
     # phase-2 F4 (slice 4, full unification): indented layout form (`f4_layout.src`), explicit-brace form (`f4_brace.src`,
     # docs/05-vision.md:224), and canonical inline Lume-Core form (`f4_core.src`) all lower to the exact same AST, emit
-    # byte-identical assembly, run natively, and `lume fmt` normalises both surface forms into `f4_core.src`.
+    # byte-identical assembly, run natively, and `lume fmt` normalises both surface forms: the brace form into `f4_core.src`,
+    # the layout form into the same with its two types left one part to a line (a type written over several lines stays so).
     "$ntmp/lc" <../../compiler/stage1/f4_layout.src >"$ntmp/f4l.s" 2>"$ntmp/f4l.err"; "$ntmp/lasm" <"$ntmp/f4l.s" >"$ntmp/f4l.elf" 2>/dev/null; chmod +x "$ntmp/f4l.elf"
     "$ntmp/lc" <../../compiler/stage1/f4_brace.src >"$ntmp/f4b.s" 2>"$ntmp/f4b.err"
     "$ntmp/lc" <../../compiler/stage1/f4_core.src >"$ntmp/f4c.s" 2>"$ntmp/f4c.err"
@@ -984,7 +995,7 @@ DEPMAIN
     { [ -x "$ntmp/f4l.elf" ] && "$ntmp/f4l.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/f4_unify_asm.expected - >/dev/null; } || f4_ok=0
     cmp -s "$ntmp/f4l.s" "$ntmp/f4b.s" || f4_ok=0
     cmp -s "$ntmp/f4l.s" "$ntmp/f4c.s" || f4_ok=0
-    cmp -s "$ntmp/f4l_fmt.src" ../../compiler/stage1/f4_core.src || f4_ok=0
+    cmp -s "$ntmp/f4l_fmt.src" ../../tests/conformance/stage1/f4_layout_fmt.expected || f4_ok=0
     cmp -s "$ntmp/f4b_fmt.src" ../../compiler/stage1/f4_core.src || f4_ok=0
     if [ "$f4_ok" = 1 ]; then ok "phase-2 F4: layout form, explicit-brace form, and inline core form emit byte-identical asm and normalise via lume fmt"; else bad "phase-2 F4: layout/brace/core front-end unification"; cat "$ntmp/f4l.err" "$ntmp/f4b.err" "$ntmp/f4c.err"; fi
     # phase-2 E1b: in-process compiler-as-a-service library (`use lcaas` + `lume agent` JSON query protocol).
@@ -1034,10 +1045,12 @@ PY
         LUME_BIN_DIR="$ntmp" ../../lume evolve approve ../../evolve/proposals/0001_math_clamp --by ricardo --sig ed25519:00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 >"$ntmp/ev_forged.json" 2>/dev/null; ev_forged_rc=$?
         LUME_BIN_DIR="$ntmp" ../../lume evolve propose "Add bounded range helper" >"$ntmp/ev_prop_goal.json" 2>/dev/null || true
         awk '/^@baseline$/{p=1;next} /^@end$/&&p{exit} p{print}' ../../evolve/proposals/0003_decimal_clamp/proposal.bundle >"$ntmp/dec_apply_test.src"
+        # what is applied is the candidate the maintainer signed (the decimal.src of today has it and later work too)
+        awk '/^@candidate$/{p=1;next} /^@end$/&&p{exit} p{print}' ../../evolve/proposals/0003_decimal_clamp/proposal.bundle >"$ntmp/dec_apply_want.src"
         LUME_BIN_DIR="$ntmp" ../../lume evolve apply ../../evolve/proposals/0001_math_clamp --target "$ntmp/dec_apply_test.src" >"$ntmp/ev_apply_bad.json" 2>/dev/null; ev_app_bad_rc=$?
         ! grep -q "fn decimal_clamp" "$ntmp/dec_apply_test.src" && ev_unmod_ok=1 || ev_unmod_ok=0
         LUME_BIN_DIR="$ntmp" ../../lume evolve apply ../../evolve/proposals/0003_decimal_clamp --target "$ntmp/dec_apply_test.src" >"$ntmp/ev_apply_ok.json" 2>"$ntmp/ev_app.err"; ev_app_ok_rc=$?
-        if [ "$ev_nosig_rc" != 0 ] && [ "$ev_unauth_rc" != 0 ] && [ "$ev_forged_rc" != 0 ] && [ "$ev_app_bad_rc" != 0 ] && [ "$ev_unmod_ok" = 1 ] && [ "$ev_app_ok_rc" = 0 ] && cmp -s "$ntmp/dec_apply_test.src" ../../compiler/stage1/decimal.src && LUME_BIN_DIR="$ntmp" ../../lume test "$ntmp/dec_apply_test.src" 2>/dev/null | grep -q "16 passed, 0 failed" && python3 - "$ntmp/ev_verify.json" "$ntmp/ev_approve.json" "$ntmp/ev_nosig.json" "$ntmp/ev_unauth.json" "$ntmp/ev_forged.json" "$ntmp/ev_prop_goal.json" "$ntmp/ev_apply_ok.json" <<'PY' >/dev/null 2>&1
+        if [ "$ev_nosig_rc" != 0 ] && [ "$ev_unauth_rc" != 0 ] && [ "$ev_forged_rc" != 0 ] && [ "$ev_app_bad_rc" != 0 ] && [ "$ev_unmod_ok" = 1 ] && [ "$ev_app_ok_rc" = 0 ] && cmp -s "$ntmp/dec_apply_test.src" "$ntmp/dec_apply_want.src" && grep -q "^fn decimal_clamp(" ../../compiler/stage1/decimal.src && LUME_BIN_DIR="$ntmp" ../../lume test "$ntmp/dec_apply_test.src" 2>/dev/null | passed_least 16 && python3 - "$ntmp/ev_verify.json" "$ntmp/ev_approve.json" "$ntmp/ev_nosig.json" "$ntmp/ev_unauth.json" "$ntmp/ev_forged.json" "$ntmp/ev_prop_goal.json" "$ntmp/ev_apply_ok.json" <<'PY' >/dev/null 2>&1
 import json, sys
 v = json.load(open(sys.argv[1]))
 a = json.load(open(sys.argv[2]))
@@ -1123,7 +1136,7 @@ PY
     "$ntmp/lc" <../../compiler/stage1/own_ok.src >"$ntmp/own.s" 2>"$ntmp/own.err"
     if [ -s "$ntmp/own.s" ]; then "$ntmp/lasm" <"$ntmp/own.s" >"$ntmp/own.elf" 2>/dev/null; chmod +x "$ntmp/own.elf"; fi
     if [ -x "$ntmp/own.elf" ] && "$ntmp/own.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/own_ok_asm.expected - >/dev/null; then ok "phase-3 O1-O4: ownership, mut/own borrows, LIFO defer/errdefer, 'from' regions, and '@freestanding' compile + run"; else bad "phase-3 O1-O4: own_ok.src compile + run"; cat "$ntmp/own.err"; fi
-    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/ownership.src 2>/dev/null | grep -q "7 passed, 0 failed" && ! grep -Eq '^fn (rc_|arc_|weak_)' ../../compiler/stage1/ownership.src; then ok "phase-3 O4: ownership.src tiers (compiler rc[T]/arc[T]/weak[T], cell, arena) pass native lume test"; else bad "phase-3 O4: ownership.src tiers unit tests"; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/ownership.src 2>/dev/null | passed_least 7 && ! grep -Eq '^fn (rc_|arc_|weak_)' ../../compiler/stage1/ownership.src; then ok "phase-3 O4: ownership.src tiers (compiler rc[T]/arc[T]/weak[T], cell, arena) pass native lume test"; else bad "phase-3 O4: ownership.src tiers unit tests"; fi
     # O0001: use of moved value
     printf 'fn consume(own x: int) -> int = x\nfn bad() -> int = let f = 42 in let c = consume(own f) in f\nprint bad()\n' >"$ntmp/o1.src"
     "$ntmp/lc" <"$ntmp/o1.src" >"$ntmp/o1.s" 2>"$ntmp/o1.err"; o1c=$?
@@ -1208,8 +1221,8 @@ PY
     "$ntmp/lc" <../../compiler/stage1/concurrency_ok.src >"$ntmp/conc.s" 2>"$ntmp/conc.err"
     if [ -s "$ntmp/conc.s" ]; then "$ntmp/lasm" <"$ntmp/conc.s" >"$ntmp/conc.elf" 2>/dev/null; chmod +x "$ntmp/conc.elf"; fi
     if [ -x "$ntmp/conc.elf" ] && "$ntmp/conc.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/concurrency_ok_asm.expected - >/dev/null; then ok "phase-3 S1: structured 'scope'/'spawn' with 'arc[T]' (Send + Sync) and 'own' transfer compiles + runs"; else bad "phase-3 S1: concurrency_ok.src compile + run"; cat "$ntmp/conc.err"; fi
-    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/concurrency.src 2>/dev/null | grep -q "5 passed, 0 failed"; then ok "phase-3 S2: concurrency.src (chan[T], deterministic select, par_map/par_for) passes native lume test"; else bad "phase-3 S2: concurrency.src unit tests"; fi
-    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/actor.src 2>/dev/null | grep -q "5 passed, 0 failed"; then ok "phase-3 S3: actor.src (std.actor, supervisor one_for_one/one_for_all, std.time.logical) passes native lume test"; else bad "phase-3 S3: actor.src unit tests"; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/concurrency.src 2>/dev/null | passed_least 5; then ok "phase-3 S2: concurrency.src (chan[T], deterministic select, par_map/par_for) passes native lume test"; else bad "phase-3 S2: concurrency.src unit tests"; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/actor.src 2>/dev/null | passed_least 5; then ok "phase-3 S3: actor.src (std.actor, supervisor one_for_one/one_for_all, std.time.logical) passes native lume test"; else bad "phase-3 S3: actor.src unit tests"; fi
     "$ntmp/lc" <../../compiler/stage1/os_run_probe.src >"$ntmp/os_run_probe.s" 2>"$ntmp/os_run_probe.err"
     "$ntmp/lasm" <"$ntmp/os_run_probe.s" >"$ntmp/os_run_probe" 2>/dev/null
     chmod +x "$ntmp/os_run_probe"
@@ -1223,7 +1236,7 @@ PY
     chmod +x "$ntmp/os_run_input_probe"
     printf '%s' "$ntmp/os_run_input_probe" > os_run_input_probe_path
     LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/os_run_ok.src >"$ntmp/os_run_test.out" 2>"$ntmp/os_run_test.err"
-    if grep -q "13 passed, 0 failed" "$ntmp/os_run_test.out"; then ok "phase-3 K7: os_run executes a Lume binary via fork+execve and reports wait status"; else bad "phase-3 K7: os_run native process execution"; cat "$ntmp/os_run_test.out" "$ntmp/os_run_test.err"; fi
+    if passed_least 13 <"$ntmp/os_run_test.out"; then ok "phase-3 K7: os_run executes a Lume binary via fork+execve and reports wait status"; else bad "phase-3 K7: os_run native process execution"; cat "$ntmp/os_run_test.out" "$ntmp/os_run_test.err"; fi
     rm -f os_run_probe_path os_run_slow_probe_path os_run_input_probe_path os_run_capture_stdout os_run_capture_stderr os_run_timeout_stdout os_run_timeout_stderr os_run_input_data os_run_input_stdout os_run_input_stderr os_run_input_missing_stdout os_run_input_missing_stderr
     # std.process (#406): safe process wrapper composing os_run_capture / os_run_input_capture_timeout.
     "$ntmp/lc" <../../compiler/stage1/process_probe.src >"$ntmp/process_probe.s" 2>"$ntmp/process_probe.err"
@@ -1232,7 +1245,7 @@ PY
     printf '%s' "$ntmp/process_probe" > process_probe_path
     printf '%s' "$ntmp/os_run_slow_probe" > std_process_slow_probe_path
     LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/process_ok.src >"$ntmp/process_ok.out" 2>"$ntmp/process_ok.err"
-    if diff -u ../../tests/conformance/stage1/process_ok_asm.expected "$ntmp/process_ok.out" >/dev/null 2>&1; then ok "std.process (#406): run_collect/with-input over real child processes (separated streams, exit status, timeout kill, fail-closed missing binary)"; else bad "std.process (#406): safe process wrapper"; cat "$ntmp/process_ok.out" "$ntmp/process_ok.err"; fi
+    if [ "$(grep "^  ok " ../../tests/conformance/stage1/process_ok_asm.expected | grep -cvxFf "$ntmp/process_ok.out")" = 0 ] && passed_least 20 <"$ntmp/process_ok.out"; then ok "std.process (#406): run_collect/with-input over real child processes (separated streams, exit status, timeout kill, fail-closed missing binary)"; else bad "std.process (#406): safe process wrapper"; cat "$ntmp/process_ok.out" "$ntmp/process_ok.err"; fi
     rm -f process_probe_path std_process_slow_probe_path std_process_stdin_probe std_process_stdout_probe std_process_stderr_probe
     # S0001: unstructured `spawn` outside `scope`, capturing non-`Send` `rc[T]`, or capturing unmoved `var`/`mut` across `spawn`
     printf 'fn bad_unscoped() -> int = spawn(42)\nprint bad_unscoped()\n' >"$ntmp/s1a.src"
@@ -1289,16 +1302,19 @@ PY
     if [ -x "$ntmp/qflia.elf" ] && "$ntmp/qflia.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/qflia_ok_asm.expected - >/dev/null && grep -q '"name":"g","kind":"contract","status":"proven"' "$ntmp/qflia_prove.json" && grep -q '"name":"imax","kind":"contract","status":"proven"' "$ntmp/qflia_prove.json" && grep -q '"name":"deposit","kind":"contract","status":"proven"' "$ntmp/qflia_prove.json" && grep -q '"name":"safe_withdraw","kind":"contract","status":"proven"' "$ntmp/qflia_prove.json" && grep -q '"name":"clamp_non_neg","kind":"contract","status":"proven"' "$ntmp/qflia_prove.json" && grep -q '"name":"clamp_range","kind":"contract","status":"proven"' "$ntmp/qflia_prove.json" && grep -q '"name":"sq","kind":"contract","status":"proven"' "$ntmp/qflia_prove.json" && grep -q '"name":"deposit_withdraw_roundtrip","kind":"law","status":"proven"' "$ntmp/qflia_prove.json" && grep -q '"name":"clamp_idempotent","kind":"law","status":"proven"' "$ntmp/qflia_prove.json" && grep -q '"name":"fee_conservation","kind":"law","status":"proven"' "$ntmp/qflia_prove.json" && ! grep -q "runtime contract violation (ensures)" "$ntmp/qflia.s" && [ -s "$ntmp/qf_g.s" ] && [ -s "$ntmp/qf_imax.s" ] && ! grep -q "call ctfail" "$ntmp/qf_imax.s" && [ -s "$ntmp/qf_dep.s" ] && [ -s "$ntmp/qf_sw.s" ] && [ -s "$ntmp/qf_cnn.s" ] && ! grep -q "call ctfail" "$ntmp/qf_cnn.s" && [ -s "$ntmp/qf_cr.s" ] && ! grep -q "call ctfail" "$ntmp/qf_cr.s" && [ -s "$ntmp/qf_sq.s" ] && ! grep -q "call ctfail" "$ntmp/qf_sq.s" && [ -s "$ntmp/lc_imax.s" ] && ! grep -q "call ctfail" "$ntmp/lc_imax.s" && [ -s "$ntmp/lc_numend.s" ] && grep -q "call ctfail" "$ntmp/lc_numend.s"; then ok "inflection Stage B (#173 cases 3, 4 & 5, #255): QF_LIA/QF_NIA-proven contracts elide ensures guards in asm (incl. imax in lumec & sq), while out-of-fragment numend retains its runtime guard"; else bad "inflection Stage B (#173 cases 3, 4 & 5): qflia_ok.src & asm guard elision"; cat "$ntmp/qflia.err" "$ntmp/qflia_prove.json" 2>/dev/null; fi
     if LUME_BIN_DIR="$ntmp" ../../lume prove ../../compiler/stage1/contracts_ok.src 2>/dev/null | grep -q '"status":"proven"' && ! LUME_BIN_DIR="$ntmp" ../../lume prove "$ntmp/v1.src" >/dev/null 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume agent prove "$ntmp/v1.src" 2>/dev/null | grep -q '"code":"V0001"' && LUME_BIN_DIR="$ntmp" ../../lume agent prove "$ntmp/v1.src" 2>/dev/null | grep -q '"counterexample":"bal = 0, amt = 1 (result = -1)"'; then ok "phase-3 V2: lume prove and lume agent prove emit structured proof obligations and counterexamples in JSON"; else bad "phase-3 V2: lume prove JSON obligations & counterexamples"; fi
     # Stage 3 Exit-Criterion Capstone (`examples/apps/job_server/`): pkg verify, lume prove, lume test, and native lume run
-    if LUME_BIN_DIR="$ntmp" ../../lume pkg verify ../../examples/apps/job_server >"$ntmp/js_pkg.out" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume prove ../../examples/apps/job_server/main.src >"$ntmp/js_prove.json" 2>&1 && grep -q '"status":"runtime_checked"' "$ntmp/js_prove.json" && LUME_BIN_DIR="$ntmp" ../../lume test ../../examples/apps/job_server/main.src >"$ntmp/js_test.out" 2>&1 && grep -q "7 passed, 0 failed" "$ntmp/js_test.out" && LUME_BIN_DIR="$ntmp" ../../lume run ../../examples/apps/job_server/main.src >"$ntmp/js_run.out" 2>"$ntmp/js_run.err" && diff -u ../../examples/apps/job_server/expected_output.txt "$ntmp/js_run.out" >/dev/null; then ok "phase-3 capstone: examples/apps/job_server/ (pkg verify + lume prove + 7 lume test assertions + native run, zero unsafe)"; else bad "phase-3 capstone: examples/apps/job_server/"; cat "$ntmp/js_pkg.out" "$ntmp/js_prove.json" "$ntmp/js_test.out" "$ntmp/js_run.err" "$ntmp/js_run.out" 2>/dev/null; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume pkg verify ../../examples/apps/job_server >"$ntmp/js_pkg.out" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume prove ../../examples/apps/job_server/main.src >"$ntmp/js_prove.json" 2>&1 && grep -q '"status":"runtime_checked"' "$ntmp/js_prove.json" && LUME_BIN_DIR="$ntmp" ../../lume test ../../examples/apps/job_server/main.src >"$ntmp/js_test.out" 2>&1 && passed_least 7 <"$ntmp/js_test.out" && LUME_BIN_DIR="$ntmp" ../../lume run ../../examples/apps/job_server/main.src >"$ntmp/js_run.out" 2>"$ntmp/js_run.err" && diff -u ../../examples/apps/job_server/expected_output.txt "$ntmp/js_run.out" >/dev/null; then ok "phase-3 capstone: examples/apps/job_server/ (pkg verify + lume prove + 7 lume test assertions + native run, zero unsafe)"; else bad "phase-3 capstone: examples/apps/job_server/"; cat "$ntmp/js_pkg.out" "$ntmp/js_prove.json" "$ntmp/js_test.out" "$ntmp/js_run.err" "$ntmp/js_run.out" 2>/dev/null; fi
     # Inflection Stage A (docs/21-inflection-plan.md): dogfooding V1 contracts across Lexer (01_lexer.src),
     # Parser (02_parser.src, 04_parser_decls.src), and Typecheck (06_typecheck.src) passes.
     # 1. All 9 compiler contracts are emitted into lumec's own assembly, compile + run in compiler_contracts_ok.src,
-    #    and `lume prove` reports the recursive ones as `runtime_checked` (never falsely `proven` or `refuted`); the
-    #    two whose certificate term the kernel decides (hbind: a Cons is not Nil; parsetypedecimal2: no ensures) are proven.
+    #    and `lume prove` reports the recursive ones as `runtime_checked` (never falsely `proven` or `refuted`). A contract
+    #    with no ensures (parsetypedecimal2) or whose clause has a term that may not evaluate (hbind) is checked at run time too;
+    #    the fact under hbind, a Cons is not Nil, is proven as a law.
     "$ntmp/lc" <../../compiler/stage1/compiler_contracts_ok.src >"$ntmp/cc_ok.s" 2>"$ntmp/cc_ok.err"
     if [ -s "$ntmp/cc_ok.s" ]; then "$ntmp/lasm" <"$ntmp/cc_ok.s" >"$ntmp/cc_ok.elf" 2>/dev/null; chmod +x "$ntmp/cc_ok.elf"; fi
     LUME_BIN_DIR="$ntmp" ../../lume prove --json ../../compiler/stage1/compiler_contracts_ok.src >"$ntmp/cc_prove.json" 2>/dev/null
-    if [ -x "$ntmp/cc_ok.elf" ] && "$ntmp/cc_ok.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/compiler_contracts_ok_asm.expected - >/dev/null && grep -q '"name":"numend"' "$ntmp/cc_prove.json" && grep -q '"name":"decimalend"' "$ntmp/cc_prove.json" && grep -q '"name":"decscan"' "$ntmp/cc_prove.json" && grep -q '"name":"findcloseb"' "$ntmp/cc_prove.json" && grep -q '"name":"parsevariantend"' "$ntmp/cc_prove.json" && grep -q '"name":"parsetypedecimal2"' "$ntmp/cc_prove.json" && grep -q '"name":"tifn3"' "$ntmp/cc_prove.json" && grep -q '"name":"henv0"' "$ntmp/cc_prove.json" && grep -q '"name":"hbind"' "$ntmp/cc_prove.json" && grep -q '"status":"runtime_checked"' "$ntmp/cc_prove.json" && grep -q '"name":"hbind","kind":"contract","status":"proven"' "$ntmp/cc_prove.json" && ! grep -qE '"name":"(numend|decimalend|decscan|findcloseb|tifn3|henv0)","kind":"contract","status":"proven"' "$ntmp/cc_prove.json" && ! grep -q '"status":"refuted"' "$ntmp/cc_prove.json"; then ok "inflection Stage A: 9 compiler contracts (Lexer/Parser/Typecheck) compile, run, and report runtime_checked (the recursive ones never proven) in lume prove"; else bad "inflection Stage A: compiler_contracts_ok.src & lume prove runtime_checked"; cat "$ntmp/cc_ok.err" "$ntmp/cc_prove.json" 2>/dev/null; fi
+    printf 'fn isnil(xs) = match xs\n    Nil => 1\n    Cons(h, t) => 0\nlaw cc_cons_not_nil(n: int, xs: list[int]) = isnil(Cons(n, xs)) == 0\nprint 1\n' >"$ntmp/cc_law.src"
+    LUME_BIN_DIR="$ntmp" ../../lume prove --json "$ntmp/cc_law.src" >"$ntmp/cc_law.json" 2>/dev/null
+    if [ -x "$ntmp/cc_ok.elf" ] && "$ntmp/cc_ok.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/compiler_contracts_ok_asm.expected - >/dev/null && grep -q '"name":"numend"' "$ntmp/cc_prove.json" && grep -q '"name":"decimalend"' "$ntmp/cc_prove.json" && grep -q '"name":"decscan"' "$ntmp/cc_prove.json" && grep -q '"name":"findcloseb"' "$ntmp/cc_prove.json" && grep -q '"name":"parsevariantend"' "$ntmp/cc_prove.json" && grep -q '"name":"parsetypedecimal2"' "$ntmp/cc_prove.json" && grep -q '"name":"tifn3"' "$ntmp/cc_prove.json" && grep -q '"name":"henv0"' "$ntmp/cc_prove.json" && grep -q '"name":"hbind"' "$ntmp/cc_prove.json" && grep -q '"status":"runtime_checked"' "$ntmp/cc_prove.json" && grep -q '"name":"cc_cons_not_nil","kind":"law","status":"proven"' "$ntmp/cc_law.json" && ! grep -qE '"name":"(numend|decimalend|decscan|findcloseb|tifn3|henv0|hbind|parsetypedecimal2)","kind":"contract","status":"proven"' "$ntmp/cc_prove.json" && ! grep -q '"status":"refuted"' "$ntmp/cc_prove.json"; then ok "inflection Stage A: 9 compiler contracts (Lexer/Parser/Typecheck) compile, run, and report runtime_checked (never proven, never refuted) in lume prove"; else bad "inflection Stage A: compiler_contracts_ok.src & lume prove runtime_checked"; cat "$ntmp/cc_ok.err" "$ntmp/cc_prove.json" 2>/dev/null; fi
     # 2. One regression test per compiler contract (all 9 contracts across Lexer, Parser, and Typecheck):
     sed '/^print /d' ../../compiler/stage1/compiler_contracts_ok.src >"$ntmp/cc_base.src"
     { cat "$ntmp/cc_base.src"; printf 'print numend("12", 0 - 1)\n'; } >"$ntmp/cc_bad1.src"
@@ -1399,7 +1415,7 @@ PY
     LUME_BIN_DIR="$ntmp" ../../lume agent check "$ntmp/p4_bad_ad2.src" >"$ntmp/p4_bad_ad2.json" 2>/dev/null || true
     if [ -x "$ntmp/p4_ok.elf" ] && "$ntmp/p4_ok.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/phase4_ai_ok_asm.expected - >/dev/null && ! grep -q "runtime contract violation (ensures)" "$ntmp/p4_ok.s" && [ -s "$ntmp/p4_grad.s" ] && [ -s "$ntmp/p4_jv.s" ] && [ -s "$ntmp/p4_jit.s" ] && ! grep -q "call fused_affine_relu" "$ntmp/p4_jit.s" && grep -q '"mode":"kernel"' "$ntmp/p4_kern.json" && grep -q 'mul.lo.s64' "$ntmp/p4_kern.json" && grep -q 'selp.s64' "$ntmp/p4_kern.json" && grep -q 'OpIMul' "$ntmp/p4_kern.json" && grep -q 'OpSelect' "$ntmp/p4_kern.json" && grep -q '"gpu_emu_verified":true' "$ntmp/p4_kern.json" && grep -q '"ptx_exec_result":21' "$ntmp/p4_kern.json" && grep -q '"spirv_exec_result":21' "$ntmp/p4_kern.json" && grep -q '"ptx_grid_outputs":\[21,0,0,2\]' "$ntmp/p4_kern.json" && grep -q '"spirv_grid_outputs":\[21,0,0,2\]' "$ntmp/p4_kern.json" && grep -q '"gpu_emu_verified":true' "$ntmp/p4_kern2.json" && grep -q '"ptx_exec_result":119' "$ntmp/p4_kern2.json" && grep -q '"spirv_exec_result":119' "$ntmp/p4_kern2.json" && grep -q '"ptx_grid_outputs":\[119,-15,-4,-11\]' "$ntmp/p4_kern2.json" && grep -q '"spirv_grid_outputs":\[119,-15,-4,-11\]' "$ntmp/p4_kern2.json" && grep -q '"gpu_emu_verified":true' "$ntmp/p4_kern3.json" && grep -q '"ptx_grid_outputs":\[-3,3,9,-10\]' "$ntmp/p4_kern3.json" && grep -q '"spirv_grid_outputs":\[-3,3,9,-10\]' "$ntmp/p4_kern3.json" && grep -q '"ok":false' "$ntmp/p4_bad_krec.json" && grep -q '"code":"K0400"' "$ntmp/p4_bad_krec.json" && grep -q '"ok":false' "$ntmp/p4_bad_kstr.json" && grep -q '"code":"K0400"' "$ntmp/p4_bad_kstr.json" && [ "$p4bc0001" = 3 ] && [ ! -s "$ntmp/p4_bad_c0001.s" ] && grep -q "\[C0001\]" "$ntmp/p4_bad_c0001.err" && grep -q '"name":"verified_grad_step","kind":"contract","status":"proven"' "$ntmp/p4_prove.json" && grep -q '"name":"verified_jvp_vjp","kind":"contract","status":"proven"' "$ntmp/p4_prove.json" && [ "$p4bsh" = 3 ] && [ ! -s "$ntmp/p4_bad_sh.s" ] && grep -q "\[T0300\]" "$ntmp/p4_bad_sh.err" && [ "$p4bk" = 3 ] && [ ! -s "$ntmp/p4_bad_k.s" ] && grep -q "\[E0200\]" "$ntmp/p4_bad_k.err" && [ "$p4bad1" = 3 ] && [ ! -s "$ntmp/p4_bad_ad1.s" ] && grep -q "\[N0400\]" "$ntmp/p4_bad_ad1.err" && grep -q '"code":"N0400"' "$ntmp/p4_bad_ad1.json" && [ "$p4bad2" = 3 ] && [ ! -s "$ntmp/p4_bad_ad2.s" ] && grep -q "\[N0400\]" "$ntmp/p4_bad_ad2.err" && grep -q '"code":"N0400"' "$ntmp/p4_bad_ad2.json" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/tensor.src 2>/dev/null | grep -Eq "[1-9][0-9]* passed, 0 failed" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/nn.src 2>/dev/null | grep -Eq "[1-9][0-9]* passed, 0 failed" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/ai_runtime.src 2>/dev/null | grep -Eq "[1-9][0-9]* passed, 0 failed"; then ok "phase-4 N1/N2/N3 (#184, #192, #250): tensors ([T0300]), autodiff ([N0400] + QF_LIA zero-guard prove), jit specialisation, SSA kernel AST->PTX/SPIR-V + multi-point PTX/SPIR-V VM execution ([K0400], [C0001]), prob MCMC/SVI/SMC, semi-naive Datalog & 15 stdlib tests"; else bad "phase-4 N1/N2/N3 (#184, #192, #250): phase4_ai_ok.src & stdlib tests"; cat "$ntmp/p4_ok.err" "$ntmp/p4_jit.s" "$ntmp/p4_kern.json" "$ntmp/p4_kern2.json" "$ntmp/p4_kern3.json" "$ntmp/p4_bad_krec.json" "$ntmp/p4_bad_kstr.json" "$ntmp/p4_bad_c0001.err" "$ntmp/p4_prove.json" "$ntmp/p4_bad_sh.err" "$ntmp/p4_bad_k.err" "$ntmp/p4_bad_ad1.err" "$ntmp/p4_bad_ad2.err" 2>/dev/null; fi
     # 3. Stage 4 Exit-Criterion Capstones (`examples/apps/mnist/` & `examples/apps/agent/`):
-    if LUME_BIN_DIR="$ntmp" ../../lume pkg verify ../../examples/apps/mnist >"$ntmp/mn_pkg.out" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume test ../../examples/apps/mnist/main.src >"$ntmp/mn_test.out" 2>&1 && grep -Eq "(13|14|16) passed, 0 failed" "$ntmp/mn_test.out" && LUME_BIN_DIR="$ntmp" ../../lume run ../../examples/apps/mnist/main.src >"$ntmp/mn_run.out" 2>"$ntmp/mn_run.err" && diff -u ../../examples/apps/mnist/expected_output.txt "$ntmp/mn_run.out" >/dev/null && grep -Eq 'hash=sha256:[0-9a-f]{64}$' "$ntmp/mn_run.out" && LUME_BIN_DIR="$ntmp" ../../lume pkg verify ../../examples/apps/agent >"$ntmp/ag_pkg.out" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume test ../../examples/apps/agent/main.src >"$ntmp/ag_test.out" 2>&1 && grep -Eq "(8|9) passed, 0 failed" "$ntmp/ag_test.out" && LUME_BIN_DIR="$ntmp" ../../lume run ../../examples/apps/agent/main.src >"$ntmp/ag_run.out" 2>"$ntmp/ag_run.err" && diff -u ../../examples/apps/agent/expected_output.txt "$ntmp/ag_run.out" >/dev/null; then ok "phase-4 capstones: examples/apps/mnist/ (100% accuracy + 64-hex SHA-256 safetensors/onnx) & examples/apps/agent/ (LLM contract repair + Datalog + MCMC + LIF)"; else bad "phase-4 capstones: examples/apps/mnist/ & examples/apps/agent/"; cat "$ntmp/mn_pkg.out" "$ntmp/mn_test.out" "$ntmp/mn_run.err" "$ntmp/mn_run.out" "$ntmp/ag_pkg.out" "$ntmp/ag_test.out" "$ntmp/ag_run.err" "$ntmp/ag_run.out" 2>/dev/null; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume pkg verify ../../examples/apps/mnist >"$ntmp/mn_pkg.out" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume test ../../examples/apps/mnist/main.src >"$ntmp/mn_test.out" 2>&1 && passed_least 13 <"$ntmp/mn_test.out" && LUME_BIN_DIR="$ntmp" ../../lume run ../../examples/apps/mnist/main.src >"$ntmp/mn_run.out" 2>"$ntmp/mn_run.err" && diff -u ../../examples/apps/mnist/expected_output.txt "$ntmp/mn_run.out" >/dev/null && grep -Eq 'hash=sha256:[0-9a-f]{64}$' "$ntmp/mn_run.out" && LUME_BIN_DIR="$ntmp" ../../lume pkg verify ../../examples/apps/agent >"$ntmp/ag_pkg.out" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume test ../../examples/apps/agent/main.src >"$ntmp/ag_test.out" 2>&1 && passed_least 8 <"$ntmp/ag_test.out" && LUME_BIN_DIR="$ntmp" ../../lume run ../../examples/apps/agent/main.src >"$ntmp/ag_run.out" 2>"$ntmp/ag_run.err" && diff -u ../../examples/apps/agent/expected_output.txt "$ntmp/ag_run.out" >/dev/null; then ok "phase-4 capstones: examples/apps/mnist/ (100% accuracy + 64-hex SHA-256 safetensors/onnx) & examples/apps/agent/ (LLM contract repair + Datalog + MCMC + LIF)"; else bad "phase-4 capstones: examples/apps/mnist/ & examples/apps/agent/"; cat "$ntmp/mn_pkg.out" "$ntmp/mn_test.out" "$ntmp/mn_run.err" "$ntmp/mn_run.out" "$ntmp/ag_pkg.out" "$ntmp/ag_test.out" "$ntmp/ag_run.err" "$ntmp/ag_run.out" 2>/dev/null; fi
     # Phase 5 (Stage 5 — docs/25-phase5-plan.md, docs/20-interop.md, docs/22-adoption.md, docs/23-horizon.md):
     # Machine-level attributes (@repr(c), @packed, @bits, @mmio), C/WASM Interop (extern "c" fn, pub extern "c" fn,
     # lume agent bind, std.wasm), Realtime & Interrupts (@interrupt, @bound cycle budget [V0002], cap[Page] [O0001]),
@@ -1580,16 +1596,16 @@ EOF
     # C2 (docs/42 section 10): on macOS a Lume program reaches the Objective-C runtime, Foundation and AppKit (use cocoa,
     # built with --link objc: the layer's run-time resolver 1010 and generic call 1011)
     if [ "$_darwin" = 1 ]; then
-        printf 'use cocoa\nfn c() = cocoa_open()\nprint cocoa_cpu_count(c()) == os_cpu_count()\nprint cocoa_str(c(), cocoa_nsstring(c(), "lume"))\nprint cocoa_appkit(c())\n' >"$ntmp/c2_cocoa.src"
+        printf 'use cocoa\nfn c() = cocoa_open()\nprint cocoa_cpu_count(c()) == os_cpu_count()\nprint (unsafe cocoa_str(c(), cocoa_nsstring(c(), "lume")))\nprint cocoa_appkit(c())\n' >"$ntmp/c2_cocoa.src"
         (cd "$ntmp" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c2_cocoa.src -o c2_cocoa >c2.err 2>&1 && ./c2_cocoa >c2.out 2>>c2.err)
-        if [ "$(tr '\n' ',' <"$ntmp/c2.out" 2>/dev/null)" = "1,lume,1," ]; then ok "C2: use cocoa reaches NSProcessInfo, NSString and AppKit through the Objective-C runtime (--link objc)"; else bad "C2: use cocoa (Objective-C runtime)"; head -5 "$ntmp/c2.out" "$ntmp/c2.err" 2>/dev/null; fi
+        if [ "$(tr '\n' ',' <"$ntmp/c2.out" 2>/dev/null)" = "true,lume,1," ]; then ok "C2: use cocoa reaches NSProcessInfo, NSString and AppKit through the Objective-C runtime (--link objc)"; else bad "C2: use cocoa (Objective-C runtime)"; head -5 "$ntmp/c2.out" "$ntmp/c2.err" 2>/dev/null; fi
         # C2 (docs/42 section 10): f64 arguments and results, NSRect on the stack, objc_msgSend_stret and an x87 long double result (sys_call 1017)
-        printf 'use cocoa\nfn c() = cocoa_open()\nfn num() = cocoa_word(cocoa_fsend(c(), cocoa_class(c(), "NSNumber"), cocoa_sel(c(), "numberWithDouble:"), Nil, Cons(f64("2.5"), Nil), Nil), 0)\nfn val() = cocoa_word(cocoa_fsend(c(), cocoa_class(c(), "NSValue"), cocoa_sel(c(), "valueWithRect:"), Nil, Nil, cocoa_rect_words(1, 2, 3, 4)), 0)\nprint cocoa_send_f64(c(), num(), "doubleValue", Nil, Nil)\nprint cocoa_str(c(), cocoa_word(cocoa_ccall(cocoa_symbol("/System/Library/Frameworks/Foundation.framework/Foundation", "NSStringFromRect"), Nil, Nil, cocoa_rect_words(1, 2, 3, 4)), 0))\nprint cocoa_rect(cocoa_send_stret(c(), val(), "rectValue", Nil, Nil, Nil, 32)).w\nprint cocoa_ccall_ld(cocoa_symbol("/usr/lib/libSystem.B.dylib", "sqrtl"), Nil, Nil, let l = cocoa_ld(2) in Cons(l.lo, Cons(l.hi, Nil))) == f64_sqrt(f64(2))\n' >"$ntmp/c2_float.src"
+        printf 'use cocoa\nfn c() = cocoa_open()\nfn num() = cocoa_word((unsafe cocoa_fsend(c(), cocoa_class(c(), "NSNumber"), cocoa_sel(c(), "numberWithDouble:"), Nil, Cons(f64("2.5"), Nil), Nil)), 0)\nfn val() = cocoa_word((unsafe cocoa_fsend(c(), cocoa_class(c(), "NSValue"), cocoa_sel(c(), "valueWithRect:"), Nil, Nil, cocoa_rect_words(1, 2, 3, 4))), 0)\nprint (unsafe cocoa_send_f64(c(), num(), "doubleValue", Nil, Nil))\nprint (unsafe cocoa_str(c(), cocoa_word(cocoa_ccall(cocoa_symbol("/System/Library/Frameworks/Foundation.framework/Foundation", "NSStringFromRect"), Nil, Nil, cocoa_rect_words(1, 2, 3, 4)), 0)))\nprint cocoa_rect((unsafe cocoa_send_stret(c(), val(), "rectValue", Nil, Nil, Nil, 32))).w\nprint (unsafe cocoa_ccall_ld(cocoa_symbol("/usr/lib/libSystem.B.dylib", "sqrtl"), Nil, Nil, let l = cocoa_ld(2) in Cons(l.lo, Cons(l.hi, Nil)))) == f64_sqrt(f64(2))\n' >"$ntmp/c2_float.src"
         (cd "$ntmp" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c2_float.src -o c2_float >c2f.err 2>&1 && ./c2_float >c2f.out 2>>c2f.err)
-        if [ "$(tr '\n' ',' <"$ntmp/c2f.out" 2>/dev/null)" = "2.5,{{1, 2}, {3, 4}},3.0,1," ]; then ok "C2: cocoa passes f64 in xmm, an NSRect on the stack, reads objc_msgSend_stret and an x87 long double (sys_call 1017)"; else bad "C2: cocoa floating point and struct calls"; head -5 "$ntmp/c2f.out" "$ntmp/c2f.err" 2>/dev/null; fi
+        if [ "$(tr '\n' ',' <"$ntmp/c2f.out" 2>/dev/null)" = "2.5,{{1, 2}, {3, 4}},3.0,true," ]; then ok "C2: cocoa passes f64 in xmm, an NSRect on the stack, reads objc_msgSend_stret and an x87 long double (sys_call 1017)"; else bad "C2: cocoa floating point and struct calls"; head -5 "$ntmp/c2f.out" "$ntmp/c2f.err" 2>/dev/null; fi
         # C2 (docs/42 section 10): C callbacks into Lume -- libSystem qsort calls a trampoline (cocoa_cb_ptr(0)) as its
         # comparator; each call is enqueued in the Darwin callback ring (sys_call 1018) and drained back as an event.
-        printf 'use cocoa\nfn qs(p) = let bb = buf_new(32) in cocoa_ccall(cocoa_symbol("/usr/lib/libSystem.B.dylib", "qsort"), Cons(buf_addr(bb), Cons(4, Cons(8, Cons(p, Nil)))), Nil, Nil)\nfn n_events() = let z = cocoa_cb_reset() in let p = cocoa_cb_ptr(0) in let q = qs(p) in cocoa_cb_count(buf_new(40), 0)\nfn slot0() = let z = cocoa_cb_reset() in let p = cocoa_cb_ptr(0) in let q = qs(p) in let d = buf_new(40) in let r = cocoa_cb_drain(d) in (if r == 1 then cocoa_cb_event(d).slot else (0 - 1))\nprint (if n_events() >= 1 then 1 else 0)\nprint slot0()\n' >"$ntmp/c2_cb.src"
+        printf 'use cocoa\nfn qs(p) = let bb = buf_new(32) in (unsafe cocoa_ccall(cocoa_symbol("/usr/lib/libSystem.B.dylib", "qsort"), Cons(buf_addr(bb), Cons(4, Cons(8, Cons(p, Nil)))), Nil, Nil))\nfn n_events() = let z = cocoa_cb_reset() in let p = cocoa_cb_ptr(0) in let q = qs(p) in cocoa_cb_count(buf_new(40), 0)\nfn slot0() = let z = cocoa_cb_reset() in let p = cocoa_cb_ptr(0) in let q = qs(p) in let d = buf_new(40) in let r = cocoa_cb_drain(d) in (if r == 1 then cocoa_cb_event(d).slot else (0 - 1))\nprint (if n_events() >= 1 then 1 else 0)\nprint slot0()\n' >"$ntmp/c2_cb.src"
         (cd "$ntmp" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c2_cb.src -o c2_cb >c2cb.err 2>&1 && ./c2_cb >c2cb.out 2>>c2cb.err)
         if [ "$(tr '\n' ',' <"$ntmp/c2cb.out" 2>/dev/null)" = "1,0," ]; then ok "C2: a C function (qsort) calls back into Lume through the Darwin callback ring (sys_call 1018), drained as events"; else bad "C2: C callbacks into Lume (callback ring)"; head -5 "$ntmp/c2cb.out" "$ntmp/c2cb.err" 2>/dev/null; fi
     fi
@@ -1607,7 +1623,7 @@ EOF
     if [ "$(cat "$ntmp/ffi_91/dyn.out" 2>/dev/null)" = "183" ] && [ "$(cat "$ntmp/ffi_91/stat.out" 2>/dev/null)" = "183" ] && [ "$(cat "$ntmp/ffi_91/generated.out" 2>/dev/null)" = "183" ] && [ "$(cat "$ntmp/ffi_91/host_stat.out" 2>/dev/null)" = "265,42" ] && [ "$(cat "$ntmp/ffi_91/host_dyn.out" 2>/dev/null)" = "265,42" ] && grep -q "extern int64_t lume_clamp_add(int64_t x, int64_t hi, int64_t bonus);" "$ntmp/ffi_91/liblumecore.h" && grep -q '(export "lume_clamp_add")' "$ntmp/ffi_91/lumecore.wat" && [ -s "$ntmp/ffi_91/lumecore.wasm" ] && [ "$ffi91_bman" != 0 ] && grep -q "\[E0200\]" "$ntmp/ffi_91/bad_man.err" && [ "$ffi91_bwasm" = 3 ] && grep -q '"code":"I0002"' "$ntmp/ffi_91/bad_wasm.err"; then ok "phase-5 Track I (#191/#334): real dynamic (.so via lasm DT_NEEDED/PLT/GOT) & static (.a) C FFI linking + executable generated adapters + reverse C-ABI (.h/.a/.so called from C) & WASM (.wat/.wasm + [I0002]) export"; else bad "phase-5 Track I (#191/#334): real FFI linking, generated adapters & C-ABI/WASM export"; cat "$ntmp/ffi_91/dyn.err" "$ntmp/ffi_91/dyn.out" "$ntmp/ffi_91/stat.err" "$ntmp/ffi_91/stat.out" "$ntmp/ffi_91/bind.err" "$ntmp/ffi_91/generated.err" "$ntmp/ffi_91/generated.out" "$ntmp/ffi_91/exp.err" "$ntmp/ffi_91/host_stat.out" "$ntmp/ffi_91/host_dyn.out" "$ntmp/ffi_91/bad_man.err" "$ntmp/ffi_91/bad_wasm.err" 2>/dev/null; fi
     if LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/harness/c_adapter_gate.src -o "$ntmp/c_adapter_gate" >"$ntmp/c_adapter.out" 2>"$ntmp/c_adapter.err" && printf '@root %s\n' "$(CDPATH= cd -- ../.. && pwd)" | "$ntmp/c_adapter_gate" >>"$ntmp/c_adapter.out" 2>>"$ntmp/c_adapter.err"; then ok "phase-5 I3 sized C buffers (#334): strict lume adapt c, fail-closed diagnostics, provenance metadata, and real shared-library execution"; else bad "phase-5 I3 sized C buffers (#334): lume adapt c and real shared-library execution"; cat "$ntmp/c_adapter.out" "$ntmp/c_adapter.err"; fi
     # Stage 5 Exit-Criterion Capstone (`examples/apps/lume_os/`):
-    if LUME_BIN_DIR="$ntmp" ../../lume pkg verify ../../examples/apps/lume_os >"$ntmp/os_pkg.out" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume certify --json ../../examples/apps/lume_os/caps.src >"$ntmp/os_caps.cert.json" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume verify-cert --json "$ntmp/os_caps.cert.json" >"$ntmp/os_caps_vcert.json" 2>&1 && grep -q '"kernel_verified":true' "$ntmp/os_caps_vcert.json" && grep -q '"hash_verified":true' "$ntmp/os_caps_vcert.json" && LUME_BIN_DIR="$ntmp" ../../lume certify --json ../../examples/apps/lume_os/scheduler.src >"$ntmp/os_sched.cert.json" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume verify-cert --json "$ntmp/os_sched.cert.json" >"$ntmp/os_sched_vcert.json" 2>&1 && grep -q '"kernel_verified":true' "$ntmp/os_sched_vcert.json" && grep -q '"hash_verified":true' "$ntmp/os_sched_vcert.json" && grep -q '"kind":"wcet","status":"budget_checked"' "$ntmp/os_sched_vcert.json" && LUME_BIN_DIR="$ntmp" ../../lume test ../../examples/apps/lume_os/main.src >"$ntmp/os_test.out" 2>&1 && grep -Eq "(13|14|15) passed, 0 failed" "$ntmp/os_test.out" && LUME_BIN_DIR="$ntmp" ../../lume run ../../examples/apps/lume_os/main.src >"$ntmp/os_run.out" 2>"$ntmp/os_run.err" && diff -u ../../examples/apps/lume_os/expected_output.txt "$ntmp/os_run.out" >/dev/null; then ok "phase-5 capstone: examples/apps/lume_os/ (independently verified capability microkernel + budget_checked scheduler + WASM driver + Stage-4 agent over IPC)"; else bad "phase-5 capstone: examples/apps/lume_os/"; cat "$ntmp/os_pkg.out" "$ntmp/os_caps_vcert.json" "$ntmp/os_sched_vcert.json" "$ntmp/os_test.out" "$ntmp/os_run.err" "$ntmp/os_run.out" 2>/dev/null; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume pkg verify ../../examples/apps/lume_os >"$ntmp/os_pkg.out" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume certify --json ../../examples/apps/lume_os/caps.src >"$ntmp/os_caps.cert.json" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume verify-cert --json "$ntmp/os_caps.cert.json" >"$ntmp/os_caps_vcert.json" 2>&1 && grep -q '"kernel_verified":true' "$ntmp/os_caps_vcert.json" && grep -q '"hash_verified":true' "$ntmp/os_caps_vcert.json" && LUME_BIN_DIR="$ntmp" ../../lume certify --json ../../examples/apps/lume_os/scheduler.src >"$ntmp/os_sched.cert.json" 2>&1 && LUME_BIN_DIR="$ntmp" ../../lume verify-cert --json "$ntmp/os_sched.cert.json" >"$ntmp/os_sched_vcert.json" 2>&1 && grep -q '"kernel_verified":true' "$ntmp/os_sched_vcert.json" && grep -q '"hash_verified":true' "$ntmp/os_sched_vcert.json" && grep -q '"kind":"wcet","status":"budget_checked"' "$ntmp/os_sched_vcert.json" && LUME_BIN_DIR="$ntmp" ../../lume test ../../examples/apps/lume_os/main.src >"$ntmp/os_test.out" 2>&1 && passed_least 13 <"$ntmp/os_test.out" && LUME_BIN_DIR="$ntmp" ../../lume run ../../examples/apps/lume_os/main.src >"$ntmp/os_run.out" 2>"$ntmp/os_run.err" && diff -u ../../examples/apps/lume_os/expected_output.txt "$ntmp/os_run.out" >/dev/null; then ok "phase-5 capstone: examples/apps/lume_os/ (independently verified capability microkernel + budget_checked scheduler + WASM driver + Stage-4 agent over IPC)"; else bad "phase-5 capstone: examples/apps/lume_os/"; cat "$ntmp/os_pkg.out" "$ntmp/os_caps_vcert.json" "$ntmp/os_sched_vcert.json" "$ntmp/os_test.out" "$ntmp/os_run.err" "$ntmp/os_run.out" 2>/dev/null; fi
     # P33 Software Protection (docs/06-software-protection.md, #188 — Bricks W1–W5):
     printf 'pub fn leak_api_key() -> str = "sk-live-9876543210secret"\nprint 0\n' >"$ntmp/p33_bad_sec.src"
     "$ntmp/lc" <"$ntmp/p33_bad_sec.src" >"$ntmp/p33_bad_sec.s" 2>"$ntmp/p33_bad_sec.err"; p33bsec=$?
@@ -1616,7 +1632,7 @@ EOF
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/p33_app.src" -o "$ntmp/p33_plain.elf" 2>"$ntmp/p33_build.err"
     LUME_BIN_DIR="$ntmp" ../../lume build --protect hardened --lsym "$ntmp/p33.lsym" "$ntmp/p33_app.src" -o "$ntmp/p33_hard.elf" 2>>"$ntmp/p33_build.err"
     LUME_BIN_DIR="$ntmp" ../../lume build --protect max "$ntmp/p33_app.src" -o "$ntmp/p33_max.elf" 2>>"$ntmp/p33_build.err"
-    if [ "$p33bsec" = 3 ] && [ ! -s "$ntmp/p33_bad_sec.s" ] && grep -q "\[W0001\]" "$ntmp/p33_bad_sec.err" && grep -q '"code":"W0001"' "$ntmp/p33_bad_sec.json" && [ -x "$ntmp/p33_plain.elf" ] && [ -x "$ntmp/p33_hard.elf" ] && [ -x "$ntmp/p33_max.elf" ] && [ "$("$ntmp/p33_plain.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && [ "$("$ntmp/p33_hard.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && [ "$("$ntmp/p33_max.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && grep -a -q "PROPRIETARY_FORMULA_SECRET:" "$ntmp/p33_plain.elf" && ! grep -a -q "PROPRIETARY_FORMULA_SECRET:" "$ntmp/p33_hard.elf" && ! grep -a -q "lume: runtime contract violation" "$ntmp/p33_hard.elf" && grep -q '"format":"lume-lsym-v1"' "$ntmp/p33.lsym" && grep -q '"symbol":"compute_license"' "$ntmp/p33.lsym" && grep -q '"code":"E#1"' "$ntmp/p33.lsym" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/protect.src 2>/dev/null | grep -q "5 passed, 0 failed"; then ok "phase-5 P33 (#188, docs/06): software protection W1-W5 ([W0001], std.secret, .lsym sidecar, .rodata string encryption, MBA/CFF/VM/seal/whitebox)"; else bad "phase-5 P33 (#188, docs/06): software protection W1-W5"; cat "$ntmp/p33_bad_sec.err" "$ntmp/p33_bad_sec.json" "$ntmp/p33_build.err" "$ntmp/p33.lsym" 2>/dev/null; fi
+    if [ "$p33bsec" = 3 ] && [ ! -s "$ntmp/p33_bad_sec.s" ] && grep -q "\[W0001\]" "$ntmp/p33_bad_sec.err" && grep -q '"code":"W0001"' "$ntmp/p33_bad_sec.json" && [ -x "$ntmp/p33_plain.elf" ] && [ -x "$ntmp/p33_hard.elf" ] && [ -x "$ntmp/p33_max.elf" ] && [ "$("$ntmp/p33_plain.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && [ "$("$ntmp/p33_hard.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && [ "$("$ntmp/p33_max.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && grep -a -q "PROPRIETARY_FORMULA_SECRET:" "$ntmp/p33_plain.elf" && ! grep -a -q "PROPRIETARY_FORMULA_SECRET:" "$ntmp/p33_hard.elf" && ! grep -a -q "lume: runtime contract violation" "$ntmp/p33_hard.elf" && grep -q '"format":"lume-lsym-v1"' "$ntmp/p33.lsym" && grep -q '"symbol":"compute_license"' "$ntmp/p33.lsym" && grep -q '"code":"E#1"' "$ntmp/p33.lsym" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/protect.src 2>/dev/null | passed_least 5; then ok "phase-5 P33 (#188, docs/06): software protection W1-W5 ([W0001], std.secret, .lsym sidecar, .rodata string encryption, MBA/CFF/VM/seal/whitebox)"; else bad "phase-5 P33 (#188, docs/06): software protection W1-W5"; cat "$ntmp/p33_bad_sec.err" "$ntmp/p33_bad_sec.json" "$ntmp/p33_build.err" "$ntmp/p33.lsym" 2>/dev/null; fi
     # Track D4 (#214): durable on-disk WAL persistence (open+flock+write+fsync+close, cross-process crash recovery,
     # mid-write truncation rejection, concurrent multi-process access, negative tamper detection), versioned time-travel,
     # money[CCY] unit-typed currency, and @soa columnar layout:
@@ -1660,7 +1676,7 @@ EOF
     mv "$ntmp/crash_tampered.wal" lume_crossproc_crash.wal
     "$ntmp/d4_iso/procs/d4_reader.elf" >"$ntmp/d4_r_neg.out"
     rm -f lume_crossproc_crash.wal lume_crossproc_crash.wal.old lume_crossproc_crash.wal.lock
-    if diff -u ../../tests/conformance/stage1/data_d4_ok_asm.expected "$ntmp/d4_run.out" >/dev/null && grep -q "22 passed, 0 failed" "$ntmp/d4_test.out" && grep -q "test_persist_wal_crash_recovery" "$ntmp/d4_test.out" && grep -q "test_soa_columnar_vectorised_ops" "$ntmp/d4_test.out" && [ "$d4bccy" = 3 ] && [ ! -s "$ntmp/d4_bad_ccy.s" ] && grep -q "type error: argument 1 of 'take_brl' has type money\[USD\] but parameter 'x' expects money\[BRL\]" "$ntmp/d4_bad_ccy.err" && grep -q '"code":"T2001"' "$ntmp/d4_bad_ccy.json" && [ "$(cat "$ntmp/d4_w.out")" = "1" ] && [ "$(cat "$ntmp/d4_r1.out")" = "23" ] && [ "$(cat "$ntmp/d4_tx1.out")" = "1" ] && [ "$(cat "$ntmp/d4_tx2.out")" = "1" ] && [ "$(cat "$ntmp/d4_r2.out")" = "45" ] && [ "$(cat "$ntmp/d4_r_neg.out")" = "0" ]; then ok "phase-2 D4 (#214): durable on-disk WAL (open+flock+write+fsync+close, cross-process crash recovery, concurrent tx & tamper rejection), versioned, money[CCY] & @soa"; else bad "phase-2 D4 (#214): durable on-disk WAL & money[CCY] check"; cat "$ntmp/d4_build.err" "$ntmp/d4_run.err" "$ntmp/d4_run.out" "$ntmp/d4_test.out" "$ntmp/d4_w.out" "$ntmp/d4_r1.out" "$ntmp/d4_r2.out" "$ntmp/d4_r_neg.out" 2>/dev/null; fi
+    if diff -u ../../tests/conformance/stage1/data_d4_ok_asm.expected "$ntmp/d4_run.out" >/dev/null && passed_least 22 <"$ntmp/d4_test.out" && grep -q "test_persist_wal_crash_recovery" "$ntmp/d4_test.out" && grep -q "test_soa_columnar_vectorised_ops" "$ntmp/d4_test.out" && [ "$d4bccy" = 3 ] && [ ! -s "$ntmp/d4_bad_ccy.s" ] && grep -q "type error: argument 1 of 'take_brl' has type money\[USD\] but parameter 'x' expects money\[BRL\]" "$ntmp/d4_bad_ccy.err" && grep -q '"code":"T2001"' "$ntmp/d4_bad_ccy.json" && [ "$(cat "$ntmp/d4_w.out")" = "1" ] && [ "$(cat "$ntmp/d4_r1.out")" = "23" ] && [ "$(cat "$ntmp/d4_tx1.out")" = "1" ] && [ "$(cat "$ntmp/d4_tx2.out")" = "1" ] && [ "$(cat "$ntmp/d4_r2.out")" = "45" ] && [ "$(cat "$ntmp/d4_r_neg.out")" = "0" ]; then ok "phase-2 D4 (#214): durable on-disk WAL (open+flock+write+fsync+close, cross-process crash recovery, concurrent tx & tamper rejection), versioned, money[CCY] & @soa"; else bad "phase-2 D4 (#214): durable on-disk WAL & money[CCY] check"; cat "$ntmp/d4_build.err" "$ntmp/d4_run.err" "$ntmp/d4_run.out" "$ntmp/d4_test.out" "$ntmp/d4_w.out" "$ntmp/d4_r1.out" "$ntmp/d4_r2.out" "$ntmp/d4_r_neg.out" 2>/dev/null; fi
     # Stage 1/2 Tooling & AI-Author Substrate (#209, #210, #211, #230):
     # 1. One-shot & substrate checks (`lume agent hashes|grammar|project`, `lume lsp --json`, `lume dap --json`, `lume repl --kernel <file>`):
     printf 'fn clamp_pos(x: int) -> int requires x >= 0 ensures result >= 0 = x + 1\nlaw id_law(x: int) = clamp_pos(x) > x\nprint clamp_pos(5)\n' >"$ntmp/sub_ok.src"
@@ -1729,7 +1745,7 @@ EOF
     for gate in prover_fuzz_gate cert_source_gate; do
         if LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/harness/$gate.src -o ../../build/bin/$gate 2>"$ntmp/$gate.err" && printf '@root %s\n' "$(cd ../.. && pwd)" | LUME_BIN_DIR="$(cd ../.. && pwd)/build/bin" ../../build/bin/$gate >"$ntmp/$gate.out" 2>>"$ntmp/$gate.err"; then ok "$(tail -n 1 "$ntmp/$gate.out" | cut -c1-200)"; else bad "$gate"; tail -n 5 "$ntmp/$gate.out" "$ntmp/$gate.err"; fi
     done
-    if LUME_BIN_DIR="$ntmp" ../../lume test ../../tests/runtime/format_ok.src 2>&1 | grep -q "1 passed, 0 failed"; then ok "the format of a hole of a text: precision, width, fill, sign, base (format_ok.src)"; else bad "the format of a hole of a text (format_ok.src)"; fi
+    if LUME_BIN_DIR="$ntmp" ../../lume test ../../tests/runtime/format_ok.src 2>&1 | passed_least 1; then ok "the format of a hole of a text: precision, width, fill, sign, base (format_ok.src)"; else bad "the format of a hole of a text (format_ok.src)"; fi
     ## the language as it is written since 2026.51.19: each file has its own tests, and a file that cannot run on this system says so
     for _lg in language_ok compile_time_ok rules_persistent_ok sharing_ok pipeline_ok dates_ok data_query_ok data_index_ok report_form_ok tensor_ok secret_operators_ok data_database_ok; do
         LUME_BIN_DIR="$ntmp" ../../lume test --own "../../tests/language/$_lg.src" >"$ntmp/lg_$_lg.out" 2>&1
@@ -1967,7 +1983,7 @@ EOF
         LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/registry/gate.src -o "$ntmp/registry_gate" >"$ntmp/registry_gate_build.out" 2>"$ntmp/registry_gate_build.err" || true
         if printf '@root %s\n' "$(CDPATH= cd -- ../.. && pwd)" | "$ntmp/registry_gate" >"$ntmp/verified_registry.out" 2>&1; then ok "verified registry (#337): real artifact CIDs, independent proofs, native tests, discovery, freshness, target checks & adversarial rejection"; else bad "verified registry (#337): publication/resolution adversarial checks"; cat "$ntmp/registry_gate_build.err" "$ntmp/verified_registry.out"; fi
         rm -rf ../../build/registry-gate
-        if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/lregistry_cid_lib.src >"$ntmp/registry_cid_test.out" 2>"$ntmp/registry_cid_test.err" && grep -q "3 passed, 0 failed" "$ntmp/registry_cid_test.out"; then ok "verified registry (#337): Lume-native CID oracle recomputation, canonical capabilities, and schema rejection"; else bad "verified registry (#337): Lume-native CID oracle"; cat "$ntmp/registry_cid_test.err" "$ntmp/registry_cid_test.out"; fi
+        if LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/lregistry_cid_lib.src >"$ntmp/registry_cid_test.out" 2>"$ntmp/registry_cid_test.err" && passed_least 3 <"$ntmp/registry_cid_test.out"; then ok "verified registry (#337): Lume-native CID oracle recomputation, canonical capabilities, and schema rejection"; else bad "verified registry (#337): Lume-native CID oracle"; cat "$ntmp/registry_cid_test.err" "$ntmp/registry_cid_test.out"; fi
     else
         ok "verified registry (#337): native execution covered by the dedicated Ubuntu gate; not applicable in this host/configuration"
     fi
