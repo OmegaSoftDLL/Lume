@@ -5,19 +5,33 @@
 ## Data (kept in the runtime's .bss): .Lrt_ar_table, four arenas of 24 bytes (base, cur, end; end 0 = free);
 ## __rt_az, their freeze states, 64 bytes each: 0 the store of the compressed pages, 8 its size, 16 the page table
 ## (16 bytes a page: the offset in the store, then the code: 0 a zero page, 4096 * 4 + 1 stored raw, n * 4 + 2 n
-## compressed bytes, 3 back in place), 24 pages, 32 frozen, 40 secret (never compressed), 48 idle collections,
+## compressed bytes, 3 back in place), 24 pages, 32 frozen, 40 secret (never compressed), 48 nothing,
 ## 56 stored bytes. __rt_az_cold: after this many collections without a touch an arena is frozen (0: never).
 ## __rt_az_tag, 32 bytes for each slot: 0 the generation (how many arenas the slot has had, raised by arena_new; a handle is
 ## generation * 4 + slot), 8 the epoch (raised by arena_new, arena_reset and arena_destroy: a reference holds epoch * 4 + slot
 ## and is dead when the epoch is another), 16 the top of what earlier epochs of this arena used (0 when none did),
 ## 24 is 1 when arena_alloc gave an address in this epoch: such memory may hold heap addresses, and a frozen arena is no
 ## root of the collector, so only the program freezes it, never the idle count.
+## __rt_az_win, 32 bytes for each slot, is what a use of a reference looks at, here and in the code 05_codegen.src writes in
+## place for a use of 1 or 8 bytes (lar_*): 0 the key of the references that are alive as a Lume number, 8 the base, 16 the
+## used bytes u as 2 u + 2, 24 the idle collections. The first and the third are 0 when the slot has no arena or it is
+## frozen: no use passes then, not even one with the key 0, and it goes the long way. rta_sync writes the entry after every
+## change of the others.
 ## A frozen arena's pages are PROT_NONE; the first touch faults and __rt_on_segv (runtime_core) calls __rt_az_in for
 ## that page, so the program never sees the difference.
 
 fn rta_tab(k) = sym_addr(".Lrt_ar_table") + 24 * k
 fn rta_az(k) = sym_addr("__rt_az") + 64 * k
 fn rta_tag(k) = sym_addr("__rt_az_tag") + 32 * k
+fn rta_win(k) = sym_addr("__rt_az_win") + 32 * k
+fn rta_sync(k) =
+    let e = rta_tab(k) in
+    let w = rta_win(k) in
+    let l = (if load64(e + 16) == 0 or load64(rta_az(k) + 32) != 0 then 0 else 1) in
+    let a = store64(w, if l == 1 then 8 * load64(rta_tag(k) + 8) + 2 * k + 1 else 0) in
+    let b = store64(w + 8, load64(e)) in
+    store64(w + 16, if l == 1 then 2 * (load64(e + 8) - load64(e)) + 2 else 0)
+fn rta_slot(z) = bit_shr(z - sym_addr("__rt_az"), 6)
 ## the counters every collection and allocation keeps: the highest used + arena bytes so far
 fn __rt_peak() =
     let u = load64(sym_addr(".Lrt_heap_used")) + load64(sym_addr(".Lrt_heap_arena_used")) in
@@ -44,6 +58,7 @@ fn rta_frz2(e, z, np, stored) =
     let b = sys_call(10, load64(e), np * 4096, 0, 0, 0) in
     let c = store64(z + 24, np) in
     let d = store64(z + 32, 1) in
+    let y = rta_sync(rta_slot(z)) in
     let f = store64(z + 56, stored) in
     let g = __rt_peak() in
     let h = rta_addused(0 - (load64(e + 8) - load64(e) - stored)) in
@@ -98,12 +113,13 @@ fn __rt_az_thaw(e, z, drop) =
 fn rta_inall(e, z, i, n) = if i >= n then 0 else let a = __rt_az_in(e, z, i) in rta_inall(e, z, i + 1, n)
 fn rta_clear(z) =
     let a = store64(z + 32, 0) in
-    let b = store64(z + 48, 0) in
+    let b = store64(rta_win(rta_slot(z)) + 24, 0) in
     let c = store64(z + 56, 0) in
     let d = store64(z, 0) in
-    store64(z + 16, 0)
+    let g = store64(z + 16, 0) in
+    rta_sync(rta_slot(z))
 ## an arena in use again: its idle count restarts and it is thawed if it was frozen; a reset or destroy drops it
-fn rta_live(k) = let a = store64(rta_az(k) + 48, 0) in __rt_az_thaw(rta_tab(k), rta_az(k), 0)
+fn rta_live(k) = let a = store64(rta_win(k) + 24, 0) in __rt_az_thaw(rta_tab(k), rta_az(k), 0)
 fn rta_drop(k) = __rt_az_thaw(rta_tab(k), rta_az(k), 1)
 
 ## --- after each collection: an arena idle for __rt_az_cold collections (not secret, not frozen) is frozen ----------
@@ -116,8 +132,8 @@ fn rta_tick(k) =
         let a = (if load64(rta_tab(k) + 16) != 0 and load64(z + 32) == 0 and load64(z + 40) == 0 and load64(rta_tag(k) + 24) == 0 then rta_idle(k, z) else 0) in
         rta_tick(k + 1)
 fn rta_idle(k, z) =
-    let a = store64(z + 48, load64(z + 48) + 1) in
-    if load64(z + 48) >= load64(sym_addr("__rt_az_cold")) then __rt_az_freeze(rta_tab(k), z) else 0
+    let a = store64(rta_win(k) + 24, load64(rta_win(k) + 24) + 1) in
+    if load64(rta_win(k) + 24) >= load64(sym_addr("__rt_az_cold")) then __rt_az_freeze(rta_tab(k), z) else 0
 
 ## --- the builtins ---------------------------------------------------------------------------------------------------
 ## an arena error: the message on stderr, exit 12 (as an out-of-memory stop)
@@ -134,7 +150,7 @@ fn rta_k(h) =
     else
         k
 ## every reference taken from the slot so far is dead from here on
-fn rta_epoch(k) = store64(rta_tag(k) + 8, load64(rta_tag(k) + 8) + 1)
+fn rta_epoch(k) = let a = store64(rta_tag(k) + 8, load64(rta_tag(k) + 8) + 1) in rta_sync(k)
 
 ## --- the table of global values (__lume_global_set / __lume_global_get, the slots of top-level lets) ----------------
 ## __rt_gtab holds __rt_gcap words (a heap cell the collector reaches through .bss); a slot past the end grows it to

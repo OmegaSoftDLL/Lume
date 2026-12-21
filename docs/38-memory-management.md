@@ -74,7 +74,9 @@ writes: the arena is alive, it was not reset since, and the bytes lie inside the
 the arena. Anything else stops with exit 12. A handle holds the generation of its slot, so the handle of a destroyed
 arena never reaches the arena that took the slot. A reference holds the epoch, which `arena_new`, `arena_reset` and
 `arena_destroy` raise. `arena_alloc(arena, n)` answers a raw address, which dangles after a reset or a destroy; it is
-called inside `unsafe` ([E0201]). Test: `tests/runtime/arena_ref_ok.src`.
+called inside `unsafe` ([E0201]). The check of a use of 1 or 8 bytes is written in place; a loop
+that only computes (`tl_` in `05_codegen.src`) checks its arena once on the way in and each place at each turn, as it does
+with a buffer, and costs the same. Tests: `tests/runtime/arena_ref_ok.src`.
 
 ## Value words
 
