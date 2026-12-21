@@ -583,7 +583,8 @@ failed: too big
 `buf_new(n)` (n bytes zerados), `buf_len(b)`, `buf_get(b, i)` (0..255), `buf_set(b, i, v)` (devolve b),
 `buf_get_u64le(b, off)` / `buf_set_u64le(b, off, v)` (8 bytes little-endian em off como inteiro de 64 bits com sinal),
 `buf_copy(dst, d_off, src, s_off, n)` (src um buffer ou uma string: um quadro que chega como string vai para um
-buffer que ja existe, sem criar outro), `buf_slice(b, off, n)`, `buf_from_str(s)`, `buf_to_str(b, off, n)`,
+buffer que ja existe, sem criar outro), `buf_slice(b, off, n)`, `buf_from_str(s)`, `buf_to_str(b, off, n)`, `buf_wipe(b)` (todos os bytes a zero; para uma chave depois do ultimo uso),
+`text_wipe(s)` (o mesmo para os bytes de um texto da memoria, dentro de `unsafe`: qualquer outro nome desse texto ve os zeros),
 `buf_addr(b)` (endereco do byte 0, para chamadas de sistema). Indice fora do buffer ou valor fora de 0..255 para o
 programa. `buf_shared(n)` e um buffer em memoria compartilhada com os processos que `os_fork` criar depois (o que
 um escreve, todos leem). Com `use par`: `par_pool(n, fn(k, job) => ...)` cria n processos trabalhadores uma vez,

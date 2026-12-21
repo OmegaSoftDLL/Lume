@@ -582,7 +582,8 @@ failed: too big
 `buf_new(n)` (n bytes, all zero), `buf_len(b)`, `buf_get(b, i)` (0..255), `buf_set(b, i, v)` (answers b),
 `buf_get_u64le(b, off)` / `buf_set_u64le(b, off, v)` (8 little-endian bytes at off as a signed 64-bit int),
 `buf_copy(dst, d_off, src, s_off, n)` (src a buffer or a string: a frame that arrives as a string goes into an
-existing buffer without a new one), `buf_slice(b, off, n)`, `buf_from_str(s)`, `buf_to_str(b, off, n)`,
+existing buffer without a new one), `buf_slice(b, off, n)`, `buf_from_str(s)`, `buf_to_str(b, off, n)`, `buf_wipe(b)` (every byte zero; for a key after its last use),
+`text_wipe(s)` (the same for the bytes of a text of the heap, inside `unsafe`: every other name of that text sees the zeros),
 `buf_addr(b)` (the address of byte 0, for system calls). An index outside the buffer or a value outside
 0..255 stops the program. `buf_shared(n)` is a buffer in memory shared with the processes `os_fork` starts
 afterwards (what one writes, all read). With `use par`: `par_pool(n, fn(k, job) => ...)` starts n worker processes

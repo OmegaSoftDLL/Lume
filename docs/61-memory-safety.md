@@ -67,8 +67,20 @@ Lume code never runs on two threads at once:
 - `heap_copies(b)` (`use std/arena`) counts the places of the heap and of the arenas that hold the bytes of the buffer b
   besides b itself. `tests/runtime/secret_wipe_ok.src` shows four copies while the key is in use and none after its
   last use and a collection, and none in a secret arena after a reset.
-- Not counted: registers and the stack. A key passed through many calls may leave a word on the stack until a later call
-  writes over it; code that must clear those calls deep functions before it ends, as the test does.
+- The stack and the registers. After every `crypto_` builtin, after the outermost function that handles a secret (a
+  parameter `secret` or `secret_*`, a name `ct_*`, or `@secret`) and where a caught error comes back in such a program,
+  the compiler calls `__rt_wipe_keep` (`rt/rt_wipe.src`): it zeroes the stack under the caller down to the end of what
+  was used (2 KiB in a row that are zero already; big frames get marks so that they have no such hole), then the
+  registers a caller may not count on. A call from one such function to another wipes nothing: the outermost does.
+- `let secret_x = ..` inside a function: when the value is a new text or buffer that nothing keeps, its bytes are zeroed
+  at the end of the scope, before a call that ends the function too. In doubt the collector zeroes it, later.
+- `buf_wipe(b)` zeroes a buffer, `text_wipe(s)` (unsafe) the bytes of a text for every name it has. `stack_copies(b)`
+  (`use std/arena`) counts what the registers, the stack below and the work areas of the runtime hold of b.
+  `tests/runtime/key_traces_ok.src` sends a key through every crypto builtin and finds nothing, and shows that an
+  ordinary function does leave copies. `LUME_WIPE=off` at the compilation leaves all of this out.
+- Not covered: bare-metal programs and wasm; the frames of C code called by the program; xmm6 to xmm15 on Windows, which
+  belong to the caller there (the crypto routines put them back); a key kept in a record or a list that the program
+  still reaches; copies made by `+` and `slice` in the program's own code, which wait for the collector.
 - Names of parameters (`secret`, `secret_*`) and functions (`ct_*`) make the compiler refuse branches, divisions and
   table indices on the secret ([C0009]), so the time of a computation does not depend on it.
 
