@@ -513,7 +513,7 @@ Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 t
 - Corrections are made by the maintainer; the tool agy only audits, on the exact hash of an installed delivery.
 - No test on the Acer, the Dell G3 or the Mac before all the items below are finished on the development PC; then one battery on each system.
 - A break is an error at once, not a warning, when it closes a hole.
-- Phases 2 to 4 of the audit by agy (386 to 389, 391, 399, 412 to 417; and 426 to 430) begin only when phase 1 (M1 to M17 and the eight items) is closed and installed (owner, 2026-12-21).
+- Phases 2 to 4 of the audit by agy (386 to 389, 391, 399, 412 to 417; and 426 to 436) begin only when phase 1 (M1 to M17 and the eight items) is closed and installed (owner, 2026-12-21).
 
 ### Y.2 Items
 
@@ -629,6 +629,12 @@ these is started. A comparison with another language is written in a public docu
 | 428 | 2 | The same: bare targets ARM Cortex-R and RISC-V, FPGA cores | open; beside 427 |
 | 429 | 2 | The same: `std/quantum`: a type `qubit` used exactly once (no copy, no silent end), uncomputation, contracts on qubits, depth of T gates and ancillas | open. `lume` has `own` and the `qasm3` target, which makes a reversible circuit of an integer function and simulates it (`lqasm.src`) |
 | 430 | 3 | The same: QIR beside OpenQASM 3.0, a simulator by state vector and by stabilizers in `lume test` | open; after 429 |
+| 431 | 1 | The developer of LUMECLAW, 2026-12-21, for a real kernel, piece 1: a bare target with no system and no collector, ELF64 for x86-64, ARM64 and RISC-V, linker script | part. There: `@freestanding` / `@target(freestanding)`, a kernel in Lume that starts from the image `lasm` writes, without a system and without a collector (x86-64, run under QEMU); `larm64` and `lriscv` compile the integer part only. Left: the whole language on ARM64 and RISC-V (53), the choice of the addresses of the sections, a start by UEFI and by Multiboot |
+| 432 | 1 | Piece 2: page frames of 4 KiB and 2 MiB with one owner by type, never in two processes | part. There: `cap[Page]` with `own` (`std/os.cap`), `table.install(own page, at)`, arenas, `with alloc`. The frames are those from 1 MiB to 2 MiB only and are not given back. Left: the map of the memory of the machine, frames of 2 MiB, giving back, one owner for each process, proven |
+| 433 | 1 | Piece 3: volatile MMIO and the smallest border of assembly: CR3, GDT / IDT, syscall / sysret, APIC, DMA | part. There: `mmio_volatile_*`, `port_*`, CR3, MSR, `invlpg`, IDT with the page fault and the timer, start of a second processor. Left: ring 3 (GDT with user segments, TSS), `syscall` / `sysret`, the other interrupts, x2APIC / IOAPIC, DMA with an owner; all as builtins and Lume, no assembly by hand |
+| 434 | 1 | Piece 4: `@interrupt` handlers and a switch of context with a known bound, checked by `lume stack` | part. There: `@interrupt`, `@stack_bound`, `lume stack`, a switch between two tasks as a demonstration (`cpu_run_2tasks`). Left: a scheduler that takes the processor away from any number of tasks, and the bound of the switch (with 427) |
+| 435 | 2 | Piece 5: a microkernel with drivers in user space, started again by a supervisor when they stop | open. There: `std/supervise` for programs of a system; the scheduler, messages and capabilities of `examples/apps/lume_os` with their contracts proven, as models. Needs 432, 433, 434 |
+| 436 | 2 | Piece 6: five VirtIO drivers (disk, network, GPU, keyboard, serial), one real machine, POSIX / WASM in user space | open. No VirtIO driver yet; `los.src` has the layers of files and network as models. Tested under QEMU first; needs 433, 435 |
 
 Order proposed: 410 with 2026.51.26; then 401, 406 and 411 (tests and labels); 407 and 408 beside the new application; 396, 397 and 398 as one piece of
 work; 399 and 400; 404; 403; 402, 405 and 409.
