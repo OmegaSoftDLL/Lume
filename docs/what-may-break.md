@@ -2,6 +2,13 @@
 
 What a program that compiled and ran with the version before may have to change. Every version has its text, also when nothing is known.
 
+## 2026.51.24
+
+Since 2026.51.23.
+
+- A range error [T0608] of a written number and an undefined name written in a hole of a text ([R0200], `"{got}"`) are placed where they are written; they were placed past the end of the file, or at a binding of the same name in another module. Tools that read the place of these messages see another line.
+- The command table lists `lume audit unsafe` and its `--all`.
+
 ## 2026.51.23
 
 Since 2026.51.22.
