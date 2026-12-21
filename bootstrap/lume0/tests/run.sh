@@ -1470,7 +1470,7 @@ EOF
     "$ntmp/lc" <"$ntmp/p5_bad_wcet.src" >"$ntmp/p5_bad_wcet.s" 2>"$ntmp/p5_bad_wcet.err"; p5bw=$?
     printf '@interrupt(irq: 32)\nfn bad_isr(x: int) -> int = let p = alloc_heap(x) in x\nprint bad_isr(1)\n' >"$ntmp/p5_bad_isr.src"
     "$ntmp/lc" <"$ntmp/p5_bad_isr.src" >"$ntmp/p5_bad_isr.s" 2>"$ntmp/p5_bad_isr.err"; p5bi=$?
-    printf 'extern "c" fn c_untrusted(x: int) -> int\npub fn bad_ffi(x: int) -> int / {ffi} = c_untrusted(x)\nprint 0\n' >"$ntmp/p5_bad_ffi.src"
+    printf 'extern "c" fn c_untrusted(x: int) -> int\npub fn bad_ffi(x: int) -> int / {ffi} = (unsafe c_untrusted(x))\nprint 0\n' >"$ntmp/p5_bad_ffi.src"
     "$ntmp/lc" <"$ntmp/p5_bad_ffi.src" >"$ntmp/p5_bad_ffi.s" 2>"$ntmp/p5_bad_ffi.err"; p5bf=$?
     printf 'fn bad_cap(own pg) = let a = cap_page_map(pg, 4096) in cap_page_map(pg, 8192)\nprint 0\n' >"$ntmp/p5_bad_cap.src"
     "$ntmp/lc" <"$ntmp/p5_bad_cap.src" >"$ntmp/p5_bad_cap.s" 2>"$ntmp/p5_bad_cap.err"; p5bc=$?
@@ -1524,7 +1524,7 @@ EOF
 @capability(allow: ["ffi"])
 extern "c" fn c_weighted_sum(a: int, b: int, w: int) -> int
 extern "c" fn c_str_checksum(s: str) -> int
-pub fn safe_call_c() -> int / {ffi} ensures result >= 0 = let v1 = verify(c_weighted_sum(6, 7, 10)) in let v2 = verify(c_str_checksum("Lume")) in let tot = v1 + v2 in if tot >= 0 then tot else 0
+pub fn safe_call_c() -> int / {ffi} ensures result >= 0 = let v1 = verify((unsafe c_weighted_sum(6, 7, 10))) in let v2 = verify((unsafe c_str_checksum("Lume"))) in let tot = v1 + v2 in if tot >= 0 then tot else 0
 print safe_call_c()
 EOF
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/ffi_91/call_c.src" -o "$ntmp/ffi_91/call_c_dyn.elf" 2>"$ntmp/ffi_91/dyn.err" || true
@@ -1741,7 +1741,7 @@ EOF
     cat >"$ntmp/par_os_ok.src" <<'EOF'
 use concurrency
 
-fn run_parallel_proof() = let r = par_fork_scale2(7, 14, 3) in let xs = Cons(2, Cons(4, Cons(6, Nil))) in let ys = par_map_scale_os(xs, 5) in let psum = par_sum(ys) in let s = hw_scratch_addr() in let z0 = mmio_volatile_write64(s, 0) in let z1 = mmio_volatile_write64(s + 8, 100) in let a1 = par_atomic_inc_under_spinlock(s, s + 8, 25) in let a2 = par_atomic_inc_under_spinlock(s, s + 8, 17) in let distinct_pids = (if r.parent_pid > 0 and r.worker1_pid > 0 and r.worker2_pid > 0 and r.worker1_pid != r.parent_pid and r.worker2_pid != r.parent_pid and r.worker1_pid != r.worker2_pid then 1 else 0) in "par_os=ok distinct_pids=" + str(distinct_pids) + " val1=" + str(r.val1) + " val2=" + str(r.val2) + " sum=" + str(r.sum) + " map_sum=" + str(psum) + " atomic=" + str(a2)
+fn run_parallel_proof() = let r = par_fork_scale2(7, 14, 3) in let xs = Cons(2, Cons(4, Cons(6, Nil))) in let ys = par_map_scale_os(xs, 5) in let psum = par_sum(ys) in let s = hw_scratch_addr() in let z0 = (unsafe mmio_volatile_write64(s, 0)) in let z1 = (unsafe mmio_volatile_write64(s + 8, 100)) in let a1 = (unsafe par_atomic_inc_under_spinlock(s, s + 8, 25)) in let a2 = (unsafe par_atomic_inc_under_spinlock(s, s + 8, 17)) in let distinct_pids = (if r.parent_pid > 0 and r.worker1_pid > 0 and r.worker2_pid > 0 and r.worker1_pid != r.parent_pid and r.worker2_pid != r.parent_pid and r.worker1_pid != r.worker2_pid then 1 else 0) in "par_os=ok distinct_pids=" + str(distinct_pids) + " val1=" + str(r.val1) + " val2=" + str(r.val2) + " sum=" + str(r.sum) + " map_sum=" + str(psum) + " atomic=" + str(a2)
 
 print run_parallel_proof()
 EOF
