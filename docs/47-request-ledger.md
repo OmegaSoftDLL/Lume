@@ -106,7 +106,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 54 | 39 model-only and 10 mixed domains into real computation | open |
 | 55 | Gate: the documentation cannot claim what the code does not do | part (2026-12-19): `tests/docs/claims_gate.src`, in the battery: every command, function, module, variable, code and file named in the 23 documents in use is there (and `lume channel add` refuses a version that lost one); the examples of the reference are run since before. What a sentence says in words is still read by a person |
 | 56 | False claims of the plan, section 6: build what is missing | open |
-| 57 | `.lume` extension everywhere | open |
+| 57 | `.lume` extension everywhere; a `.src` file must not exist in Lume (owner, golden rule of 2026-12-09, said again 2026-12-21) | part: the driver takes `.lume` first and `.src` still (1b99fd1c). On 2026-12-21 the repository has 1282 `.src` files and 190 `.lume`. Next item after the memory work is joined, because it renames the files that every branch of that work changes. Steps in section Y.4 |
 | 58 | Development scripts in Lume | open |
 | 59 | Orphan lcaas processes | done: confirmed by the developer |
 | 60 | `unix_ms` in `term_bcast.src` | done: confirmed by the developer |
@@ -321,7 +321,7 @@ checks a proof covers 85, inlining 86, vectors 37 and 87, collector pauses 88, b
 | 200 | Editor answers under 200 ms in a project of 262 files; the VS Code extension as a package to install | open |
 | 201 | A profiler with little interference that can be turned on in a program in use | open: `--profile` is chosen at build time (98) |
 | 202 | `lume help` separates the commands of every day from the experimental ones | done, 2026-12-19: `ld_help_short`; `lume help --all` has every command |
-| 203 | Owner: every debt to the languages Lume was made from goes into this list (docs/01, "Lume takes"; docs/03). Items 205 to 248; this one closes when they do | open |
+| 203 | Owner: every debt to the languages Lume was made from goes into this list (docs/01, "Lume takes"; docs/03). Items 205 to 248; this one closes when they do | done 2026-12-21: the 44 items 205 to 248 are done |
 | 204 | `lume test` on Windows of a module that is for Linux and macOS (`cabi`, `clr_ok`, `cpython_ok`, `duckdb_ok`, `httpd3_ok`) ends with 127 and `undefined symbol: dlopen`; it should say that the module is not for this system | done 2026-12-20 |
 
 ## V. What the other languages have and Lume said it would take
@@ -505,3 +505,79 @@ Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 t
 | 352 | LumeDesk 2026-12-21 (owner: priority 0) | 0 | memory safety at the level of Rust: (1) a proof that the collector is right: fuzzing of the collector and the runtime and a fixed battery of memory cases (C callbacks, a DLL loaded and unloaded, `@soa` copies, `buf_*`) on the three systems at each delivery; (2) the compiler refuses use after move and two mutable references to one value, in code with the collector too; (3) a secret is zeroed in every copy, after the collector moved it, with a test; (4) a list of the unsafe code: every `extern "C"`, `buf_*` and chameleon use; (5) how actors and callbacks from another thread stay free of data races | part 2026-12-21 (docs/61): (1) scripts/memory_battery.src (13 cases) and the fuzzer scripts/gc_fuzz_selftest.src, tests dll_unload_ok / so_unload_ok (`cabi_unload`); (2) the rules were there (O0001, O0011, O0013), now with fixtures of values of the collector; (3) the collector zeroes dead slots, a secret arena is zeroed at reset, `heap_copies` and secret_wipe_ok; (4) `lume audit unsafe` lists the chameleon, cmem, buf_shared, load / store, sym_addr, with --json and --deny; (5) answered in docs/61 (no threads in Lume code; the entry lock; buf_shared + atomic_xadd64). A library unloaded gives its memory back: `__gc_lib_fini` (rt_gc.src) is named by DT_FINI in a .so and by a __mod_term_func section in a .dylib (lasm); a .dll did it already (__win_dllmain). The battery on 2026.51.25: Linux 13 of 13, macOS 13 of 13, Windows (the Acer, over ssh) 12 of 13, and the 13th file passes with 353 |
 | 353 | the memory battery on the Acer's Windows, 2026-12-21 | - | `os_keychain_available()` answered 1 in a Windows logon session that has no vault (one opened by ssh; a service account without its profile), where every put fails with ERROR_NO_SUCH_LOGON_SESSION | done 2026-12-21, for 2026.51.26: it reads a name too and answers 0 for 1312 and 1385; `keychain_backend()` stays "os" on Windows, so `keychain_set` answers "unavailable" and a secret never goes to a file unasked; keychain_ok 26/0 and builtins_regress_ok 71/0 in both kinds of session |
 | 354 | found by the battery on the Acer | 0 | the frozen seed could not compile the compiler of 2026.51.18 to 2026.51.25: a fresh clone did not bootstrap (the installed toolchain was not touched: it is made by lumec itself). Causes: a parameter named `loop`, others named `use` and `from` (words of the seed), a line that begins with `else` deeper than its `if`, one lambda | done 2026-12-21: names changed, the seed's layout (layout.lume) takes an `else` line as the rest of the line above, the lambda is a function (`uf_volp`); the `lume` script takes `use std/NAME` when it puts the driver together; seed_safe_gate runs the seed over lumec.src when it is built. The whole clean build ran on the Acer (seed, lumec by itself, 161 files in build/bin) |
+
+## Y. Memory safety above Rust, and the map of what is open (2026-12-21)
+
+### Y.1 Rules of the owner for this work
+- The memory items come first; every other open item waits.
+- Corrections are made by the maintainer; the tool agy only audits, on the exact hash of an installed delivery.
+- No test on the Acer, the Dell G3 or the Mac before all the items below are finished on the development PC; then one battery on each system.
+- A break is an error at once, not a warning, when it closes a hole.
+
+### Y.2 Items
+
+| N | Source | P | Item | Status |
+|---|---|---|---|---|
+| 355 | found while answering the owner, 2026-12-21 | 0 | the prover and the independent kernel accept a false law about a function that changes or reads state: `law same(x: int) = next() == next()` is proven and certified while the program prints false | open, in work 2026-12-21 for 2026.51.26 |
+| 356 | owner 2026-12-21 | 0 | the effect `global`: a function that reads or changes a top-level value that can change says so; [E0200] in a `/ pure` function or a row without it (principle P11) | open, in work 2026-12-21 for 2026.51.26 |
+| 357 | owner 2026-12-21 | 1 | [R0209] on a top-level `var` teaches the `cell`; `print` inside an expression says what to write; a manual section "Global state" (EN and PT) | open, in work 2026-12-21 for 2026.51.26 |
+| 358 | owner 2026-12-21, memory item 1 | 0 | `unsafe` is asked by everything that reads or writes at an address (mmio, sys_call, cmem, functions of C, the C door of the chameleon, buf_shared), as an error; `lume fix --unsafe` writes it | part: 66d3ca8e (compiler, library, `lume fix --unsafe`); left: a function of C named as a word of the language is not refused, the place of the error names the definition and not the call, `pub extern "c" fn` without a body |
+| 359 | owner 2026-12-21, memory item 2 | 0 | arenas without a loose address: a reference checked at every use | part: 9a942973 (`arena_take`, `arena_u8` .. ; 24 tests on Windows and Linux of the development PC); left: 384 |
+| 360 | owner 2026-12-21, memory item 3 | 0 | safe shared memory: only atomic operations or a lock | open, in work 2026-12-21 for 2026.51.26 |
+| 361 | owner 2026-12-21, memory item 4 | 0 | `with alloc` that allocates there; a secret arena keeps and erases the values made in it | open, in work 2026-12-21 for 2026.51.26 |
+| 362 | owner 2026-12-21, memory item 5 | 0 | buffers with one writer, the rule of Rust | open, in work 2026-12-21 for 2026.51.26 |
+| 363 | owner 2026-12-21, memory item 6 | 0 | the collector verified: marking and sweeping | open, in work 2026-12-21 for 2026.51.26 |
+| 364 | owner 2026-12-21, memory item 7 | 0 | keys erased from the stack and the registers | open, in work 2026-12-21 for 2026.51.26 |
+| 365 | owner 2026-12-21, memory item 8 | 0 | each attack of the audits as a fixed test on the three systems | open, in work 2026-12-21 for 2026.51.26 |
+| 366 | audit by agy, 2026-12-21, M1 | 0 | `__lume_unpack` makes a buffer out of any bytes | open, in work 2026-12-21 for 2026.51.26 |
+| 367 | audit by agy, 2026-12-21, M2 | 0 | `unsafe` turned off with `let __lume_unsafe = 0`; `pub extern "c" fn` not checked | part: the first is refused since 66d3ca8e; the second in work |
+| 368 | audit by agy, 2026-12-21, M3 | 0 | signal_set, promise_resolve, weak_downgrade and the others of that tier trust their argument | open, in work 2026-12-21 for 2026.51.26 |
+| 369 | audit by agy, 2026-12-21, M4 | 0 | `__lume_arr_new` / `__lume_arr_set`: sizes that overflow, null | open, in work 2026-12-21 for 2026.51.26 |
+| 370 | audit by agy, 2026-12-21, M5 | 0 | buf_sad16x16: a stride that overflows the bounds test | open, in work 2026-12-21 for 2026.51.26 |
+| 371 | audit by agy, 2026-12-21, M6 | 0 | `__lume_co_*` called by a program | open, in work 2026-12-21 for 2026.51.26 |
+| 372 | audit by agy, 2026-12-21, M7 | 0 | two `mut` parameters given the same buffer | open, in work 2026-12-21 for 2026.51.26 |
+| 373 | audit by agy, 2026-12-21, M8 | 0 | a buffer of an immutable `let` changed under a borrow, and used after it was moved | open, in work 2026-12-21 for 2026.51.26 |
+| 374 | audit by agy, 2026-12-21, M9 | 0 | a borrow of a local leaves its function through a helper or a container | open, in work 2026-12-21 for 2026.51.26 |
+| 375 | audit by agy, 2026-12-21, M10 | 0 | a value of a `resource type` lost without an error | open, in work 2026-12-21 for 2026.51.26 |
+| 376 | audit by agy, 2026-12-21, M11 | 0 | [S0001] does not see `s.spawn`, lambdas and containers | open, in work 2026-12-21 for 2026.51.26 |
+| 377 | audit by agy, 2026-12-21, M12 | 0 | a `weak` keeps the dropped value alive; clone, drop and upgrade of `arc` are not one atomic decision | open, in work 2026-12-21 for 2026.51.26 |
+| 378 | audit by agy, 2026-12-21, M13 | 0 | Guard used after close; the lock of sync starves; atomic() never gives its page back | open, in work 2026-12-21 for 2026.51.26 |
+| 379 | audit by agy, 2026-12-21, M14 | 0 | arenas: alignment and overflow (points 1 to 3), frozen pages in system calls, frozen store not counted, heap_copies (points 4 to 6) | part: points 1 to 3 done in 9a942973; 4 to 6 in work |
+| 380 | audit by agy, 2026-12-21, M15 | 0 | libraries and C: callbacks on another thread, thread identity on static Linux, a failure that leaves an exported call, life of a text given to C, unloading on Windows, [R0207] through a helper, null structure, `par for` | open, in work 2026-12-21 for 2026.51.26 |
+| 381 | audit by agy, 2026-12-21, M16 | 0 | bare metal: the full heap begins again over live values, mem.settle, the BSS at boot, mem.src | open, in work 2026-12-21 for 2026.51.26 |
+| 382 | audit by agy, 2026-12-21, M17 | 1 | no cleanup after a failure caught by `try`; `with alloc`; spawn and shard as expressions; the collector's account and mark stack; lstack; names missing in the list of `unsafe` | open, in work 2026-12-21 for 2026.51.26 |
+| 383 | found 2026-12-21 | 1 | with item 1 in place `lume test` and `lumec --raw` refused their own code ([E0201]); gen_runtime left the old runtime in place | part: corrected in 3b008197; gen_runtime that stops with an error is in work |
+| 384 | item 2, 2026-12-21 | 1 | a byte loop over an arena takes about 10 times a loop over a buffer: the checked access inline in the code generator, at most 2 times | open, in work 2026-12-21 for 2026.51.26 |
+| 385 | the battery on the Acer (Linux) of 7480805e | 0 | 602 passed, 38 failed: the cause of each one, corrected without making a test weaker | part: 4 done in ad902918 (the seed runs its own form of decimal, table and query); 34 in work |
+| 386 | audit by agy, phase 2 | 2 | ordinary programs without the collector: reuse and release of values decided by the compiler (records, any number of fields, branches), the collector only where it is asked for | open: begins after the holes are closed |
+| 387 | audit by agy, phase 2 | 2 | a precise collector: maps of the stack written by the compiler, so that a number is never taken for an address (with 88: a known longest pause) | open: after 386 |
+| 388 | audit by agy, phase 3 | 2 | a type for secrets: erased in the heap, arenas, stack and registers, pages kept out of the swap file | open: after 364 |
+| 389 | audit by agy, phase 3 | 2 | `unsafe` of a dependency only with a permission in lume.toml | open |
+| 390 | audit by agy, phase 3 | 2 | `@stack_bound(N)` checked by the compiler on every target | open: x86-64 in work with M17 |
+| 391 | audit by agy, phase 4 | 1 | README, the description on GitHub and docs/61 say what the tests show, with a table Lume and Rust and a test beside each line | open: publishing waits for the owner's order |
+| 392 | item 2, 2026-12-21 | 2 | a type declared in a library module makes programs with undeclared constructors fail (`constructor 'Leaf' is not declared`) | open: to decide whether it is the rule or a defect |
+
+### Y.3 Map of the open items besides memory
+Counted on 2026-12-21 from this file: 354 items before this section, 258 done with 203, 88 open or in part, 7 outside, and 352 (memory).
+
+- Validation and stable channel: 1, 52, 68, 170, 177, 181, 182, 183, 184, 185, 324, 343, 345, 349
+- Speed of the generated code: 35, 37, 84, 85, 86, 87, 88, 89, 91, 92, 93, 168, 195, 196
+- Speed and memory of the compiler: 29, 73, 74, 75, 76, 80, 81, 82, 190, 191, 193, 348
+- Prover and certificates: 30, 31, 32
+- Language and errors: 21, 28, 45, 99, 100, 103, 104, 106, 186, 188
+- Systems and targets: 47, 48, 51, 53, 339
+- Depth, documentation and house rules: 54, 55, 56, 57, 58, 69, 110, 111, 112, 113, 117, 120
+- Debugger, editor, profiler: 96, 194, 197, 198, 199, 200, 201
+- Web, databases, services: 137, 139, 144, 149, 150, 153, 155, 156, 157, 158, 159
+- Outside (a device, an account, a decision of the owner): 8, 13, 14, 61, 123, 124, 189
+
+Order after the memory work: 57 (the `.lume` extension), then the stable channel, then the speed of the compiler, then the domains of 54.
+
+### Y.4 The `.lume` extension (57), how it ends
+No `.src` file in the repository, in an installation, or written by a tool. It is one work, made when all branches are joined:
+1. A list of the places that write or look for `.src`: the driver, lmod, amalgamate, gen_runtime, the installers, `run.sh`, the seed's list of files, the editors, the packages, the documents.
+2. `git mv` of all files, the 570 of compiler/stage1 with the generated `lumec.src` -> `lumec.lume` first; the names inside sources, tests and documents follow. The 190 files that are `.lume` already include
+   seed programs and demonstrations: a name that exists twice after the change is resolved by hand, never overwritten.
+3. The bootstrap from the frozen seed and the fixpoint give the same compiler bytes as before, except for the names of files.
+4. `lume fix --extension` renames the files of a project and the paths in its sources and lume.toml.
+5. The tools stop on a `.src` with an error that names that command, and nothing in the repository can add one again (a gate).

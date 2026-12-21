@@ -27,7 +27,20 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-20, night (read this first; what is below is older)
+## State on 2026-12-21 (read this first; what is below is older)
+
+- INSTALLED: C:\Lume and the two homes at 2026.51.25 = 36922f4e. Not `stable`: its Linux battery (7480805e) ended with 602 passed, 38 failed (ledger 385).
+- EVERYTHING OPEN IS IN docs/47-request-ledger.md, section Y: the memory items 355 to 392, the map of the other open items by subject (Y.3), the plan of the
+  `.lume` extension (Y.4). A new finding gets its number there the same day.
+- ORDER OF THE OWNER: (1) the memory items of 2026.51.26; (2) joined, built and installed on this PC; (3) only then ONE battery on each system, nothing runs on the
+  Acer, the G3 or the Mac before; (4) then `.src` disappears from Lume (57), the stable channel, the speed of the compiler. agy only audits, it corrects nothing.
+- HOW THE WORK IS SPLIT: one agent per item, each in its worktree: m2 arenas, m3 shared memory + M13, m4 `with alloc`, m5 one writer of buffers + M7 M8, m6 the collector
+  + M17d, m7 keys in stack and registers, m8 `unsafe` + attacks + M2, ma M1 M3 to M6 M12, mb M9 to M11 M17a M17c, mc M14 M15, md global state + prover (355 to 357),
+  me the 38 failures, mf M15g M16 M17e (L:\lume-m2 .. L:\lume-mf). Their common rules: %TEMP%\e2\BRIEF.md. Joined in L:\lume-w3 by cherry-pick; the generated files
+  (runtime_lume.lume, the builtin lists, lumec.src) are made again after a join, never merged by hand. The texts for the manuals: %TEMP%\e2\texts.
+- STILL TO WRITE at the join: manuals EN and PT with the references, docs/what-may-break.md 2026.51.26, CHANGELOG, docs/38, docs/61, `lume fix --unsafe` in the help.
+
+## State on 2026-12-20, night
 
 - INSTALLED: C:\Lume at 2026.51.23 = 2812ded0 (0 differ). 2026.51.24 (lume-w3 HEAD) is being made with `%TEMP%\e2\chain536.sh`. The homes wait for
   the owner's `_reinstall_homes2.sh` after it. Every message to the LumeDesk names the delivery hash and the delivery of each fix (ledger 344).
