@@ -1550,10 +1550,10 @@ EOF
     rm -f "$ntmp/ffi_91/lume.toml"
     LUME_BIN_DIR="$ntmp" ../../lume build --link "$ntmp/ffi_91/libcmathext.a" "$ntmp/ffi_91/call_c.src" -o "$ntmp/ffi_91/call_c_stat.elf" 2>"$ntmp/ffi_91/stat.err" || true
     "$ntmp/ffi_91/call_c_stat.elf" >"$ntmp/ffi_91/stat.out" 2>>"$ntmp/ffi_91/stat.err" || true
+    # (no print here: a library runs its top level at its first call, and the text would come before that of the host)
     cat >"$ntmp/ffi_91/lume_lib.src" <<'EOF'
 @export("C")
 pub fn lume_clamp_add(x: int, hi: int, bonus: int) -> int requires hi >= 0 ensures result >= bonus = let c = if x > hi then hi else x in c + bonus
-print 0
 EOF
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/ffi_91/lume_lib.src" -o "$ntmp/ffi_91/liblumecore.a" 2>"$ntmp/ffi_91/exp.err" || true
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/ffi_91/lume_lib.src" -o "$ntmp/ffi_91/liblumecore.so" 2>>"$ntmp/ffi_91/exp.err" || true
@@ -1586,7 +1586,7 @@ EOF
             # pure Swift value type, exercised headless (no run loop): 180 deg -> pi rad, 90 deg -> pi/2, in milliradians.
             printf 'import SwiftUI\n@_cdecl("lume_swiftui_deg2rad_milli")\npublic func lume_swiftui_deg2rad_milli(_ deg: Int) -> Int { return Int((Angle(degrees: Double(deg)).radians * 1000.0).rounded()) }\n' >"$ntmp/ffi_91/swiftui_shim.swift"
             (cd "$ntmp/ffi_91" && swiftc -emit-library -o liblumeui.dylib swiftui_shim.swift >swiftui.err 2>&1)
-            printf 'use cocoa\nfn deg(d) = cocoa_word(cocoa_ccall(cocoa_symbol("%s/liblumeui.dylib", "lume_swiftui_deg2rad_milli"), Cons(d, Nil), Nil, Nil), 0)\nprint deg(180)\nprint deg(90)\n' "$ntmp/ffi_91" >"$ntmp/ffi_91/c6.src"
+            printf 'use cocoa\nfn deg(d) = cocoa_word((unsafe cocoa_ccall(cocoa_symbol("%s/liblumeui.dylib", "lume_swiftui_deg2rad_milli"), Cons(d, Nil), Nil, Nil)), 0)\nprint deg(180)\nprint deg(90)\n' "$ntmp/ffi_91" >"$ntmp/ffi_91/c6.src"
             (cd "$ntmp/ffi_91" && LUME_BIN_DIR="$ntmp" "$OLDPWD/../../lume" build --link objc c6.src -o c6 >c6.err 2>&1 && ./c6 >c6.out 2>>c6.err)
             if [ "$(tr '\n' ',' <"$ntmp/ffi_91/c6.out" 2>/dev/null)" = "3142,1571," ]; then ok "C6: Lume reaches a Swift-only API (SwiftUI Angle) through a generated @_cdecl Swift shim dylib (swiftc), resolved like a C symbol"; else bad "C6: Swift shim dylib for a Swift-only API"; head -5 "$ntmp/ffi_91/c6.out" "$ntmp/ffi_91/swiftui.err" "$ntmp/ffi_91/c6.err" 2>/dev/null; fi
         else
