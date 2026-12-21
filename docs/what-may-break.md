@@ -10,6 +10,7 @@ Since 2026.51.22.
 - `lume certify`: a law on `count` of a written text is proven, and so is one that needs `count(p) >= 0` of a parameter; certificates of such programs change from `runtime_checked` to `proven`.
 - A Linux or macOS program with exported functions no longer ends at its start (2026.51.22 read the thread register there).
 - `gc_library()` answers 0 and leaves the collector off when it is called from a stack the library does not know.
+- A kernel: `mem.settle` keeps its values from 8 to 12 MiB (it was 4 to 8, which a kernel with `@interrupt` had partly taken) and copies a shared part once; the boot sector makes the whole BSS zero and the build refuses a BSS past 0x9F000; `mmio_volatile_write*` refuses the whole image (0x8000 to 0x70000).
 
 ## 2026.51.22
 
