@@ -449,6 +449,7 @@ pelo gate dos exemplos a cada versao.
 | `T0300` | formas de tensor que nao concordam | compilador | `T0300_tensor_shape` |
 | `T0400` | impl sem um metodo do trait | compilador | `T0400_impl_missing_method` |
 | `T0401` | metodo chamado em tipo sem impl | compilador | `T0401_method_without_impl` |
+| `T0404` | dois impls de um metodo para tipos que sao o mesmo valor quando o programa roda (`distinct`, `mod N`, a base deles): um valor `dyn` nao seria distinguido | compilador | `T0404_dyn_same_value` |
 | `T0402` | metodo do impl que nao esta no trait | compilador | - |
 | `T0403` | metodo do impl com tipos diferentes do trait | compilador | - |
 | `T0500` | funcao generica de let usada em tipo incompativel | compilador | `T0500_polymorphic_let_misuse` |

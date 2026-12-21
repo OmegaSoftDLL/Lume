@@ -449,6 +449,7 @@ both checked by the examples gate on every release.
 | `T0300` | tensor shapes that do not agree | compiler | `T0300_tensor_shape` |
 | `T0400` | an impl leaves out a method of its trait | compiler | `T0400_impl_missing_method` |
 | `T0401` | a method called on a type with no impl of it | compiler | `T0401_method_without_impl` |
+| `T0404` | two impls of a method for types that are the same value when the program runs (`distinct`, `mod N`, their base): a `dyn` value could not be told apart | compiler | `T0404_dyn_same_value` |
 | `T0402` | an impl method that is not in its trait | compiler | - |
 | `T0403` | an impl method whose types differ from the trait | compiler | - |
 | `T0500` | a generic let function used at an incompatible type | compiler | `T0500_polymorphic_let_misuse` |
