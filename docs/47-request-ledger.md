@@ -513,7 +513,7 @@ Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 t
 - Corrections are made by the maintainer; the tool agy only audits, on the exact hash of an installed delivery.
 - No test on the Acer, the Dell G3 or the Mac before all the items below are finished on the development PC; then one battery on each system.
 - A break is an error at once, not a warning, when it closes a hole.
-- Phases 2 to 4 of the audit by agy (386 to 389, 391, 399, 412 to 417) begin only when phase 1 (M1 to M17 and the eight items) is closed and installed (owner, 2026-12-21).
+- Phases 2 to 4 of the audit by agy (386 to 389, 391, 399, 412 to 417; and 426 to 430) begin only when phase 1 (M1 to M17 and the eight items) is closed and installed (owner, 2026-12-21).
 
 ### Y.2 Items
 
@@ -624,6 +624,11 @@ these is started. A comparison with another language is written in a public docu
 | 423 | 1 | The same, P2: winsys, pty, audio, httpd, websocket, sqlite, keychain and password stable | part of 401: the label changes when the tests of each one pass on the systems it is for and its public names are written down |
 | 424 | 0 | The developer of the Dell G3, 2026-12-21: `lume verify` stopped with "this value has no field 'alone'" at any file with a contract left to run time, and told that the system had killed the worker for memory | in work for 2026.51.26: a field had two names after `own` became a reserved word; a worker that stops is told with how it ended, and the files after it go to a new one; `scripts/verify_selftest.src` |
 | 425 | 1 | The same: `std/observe` calls `sys_call(228)`, said not to run on Windows | not a defect: run on Windows with 2026.51.25 (`obs_count`, `obs_metrics`, `obs_log`): the time and the numbers are right. The layer of Windows answers this call and `buf_shared` |
+| 426 | 1 | The developer of LUMECLAW, 2026-12-21, for after 2026.51.26: post-quantum cryptography. ML-KEM-768 / 1024 (FIPS 203), ML-DSA-65 / 87 (FIPS 204), SLH-DSA (FIPS 205, optional), constant-time (`@secret @no_alloc`, [C0011]) and checked in the machine code; `X25519MLKEM768` in TLS 1.3 and QUIC; `Ed25519 + ML-DSA-65` for releases, licences and synchronisation | open. Nothing of it is in the library today. Needs first SHA-3 / SHAKE; tests with the vectors of NIST and against another implementation; the first of the three after phase 1 |
+| 427 | 2 | The same: `@realtime(max_us = ..)`: no pause of the collector, no memory asked, bounded stack and a time of the worst case; `popcnt`, `ctz`, `clmul`, matrices over GF(2); decoders (union-find, qLDPC) | open. There are `@no_alloc`, `@bound(cycles: N)`, `@stack_bound`, `lume stack` and the decoder of the repetition code (`quantum_qec.src`). A bound in microseconds needs a processor whose times are known (Cortex-R, a RISC-V core without caches): on x86-64 it is a measure, not a proof |
+| 428 | 2 | The same: bare targets ARM Cortex-R and RISC-V, FPGA cores | open; beside 427 |
+| 429 | 2 | The same: `std/quantum`: a type `qubit` used exactly once (no copy, no silent end), uncomputation, contracts on qubits, depth of T gates and ancillas | open. `lume` has `own` and the `qasm3` target, which makes a reversible circuit of an integer function and simulates it (`lqasm.src`) |
+| 430 | 3 | The same: QIR beside OpenQASM 3.0, a simulator by state vector and by stabilizers in `lume test` | open; after 429 |
 
 Order proposed: 410 with 2026.51.26; then 401, 406 and 411 (tests and labels); 407 and 408 beside the new application; 396, 397 and 398 as one piece of
 work; 399 and 400; 404; 403; 402, 405 and 409.
