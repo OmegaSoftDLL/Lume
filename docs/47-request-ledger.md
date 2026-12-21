@@ -513,6 +513,7 @@ Batches: 1 security and runtime, 2 proofs and ownership, 3 the new language, 4 t
 - Corrections are made by the maintainer; the tool agy only audits, on the exact hash of an installed delivery.
 - No test on the Acer, the Dell G3 or the Mac before all the items below are finished on the development PC; then one battery on each system.
 - A break is an error at once, not a warning, when it closes a hole.
+- Phases 2 to 4 of the audit by agy (386 to 389, 391, 399, 412 to 417) begin only when phase 1 (M1 to M17 and the eight items) is closed and installed (owner, 2026-12-21).
 
 ### Y.2 Items
 
@@ -613,8 +614,10 @@ these is started. A comparison with another language is written in a public docu
 | 407 | 1 | One kit for windows on Windows, macOS and Linux: sharp text (DirectWrite, CoreText), text that can be edited and selected, input methods and accents, lists and tables of any length, charts, Markdown, layout with flexbox and grid, a canvas, screen readers | open. Today: `winsys` (Windows), `cocoa` (macOS), `gui` and `web` (the browser). The new application on the Dell G3 is the first user: its screens decide the order of the components |
 | 408 | 1 | The same `view(state)` makes the program for the desktop and the page for the browser | open: with 407; the tree and its events are those of `std/web`, and 407 is the second place where it is drawn |
 | 409 | 2 | Editor: completion, contracts on hover, rename, and the screen that changes while the program runs, all stable | part: `lume lsp --stdio` exists (116) and `lume run --watch` starts the program again. Left: the label, and a change of the screen that keeps the state |
-| 410 | 1 | `MANIFEST.sha256` in what is installed | open, a defect: a whole installation has it; the package made by hand for the Dell G3 has not. It goes there with 2026.51.26, and the installer of 394 writes it |
+| 410 | 1 | `MANIFEST.sha256` in what is installed | in work for 2026.51.26, a defect (`lume self verify` says it): a whole installation has it; the package made by hand for the Dell G3 has not. It goes there with 2026.51.26, and the installer of 394 writes it |
 | 411 | 1 | The chameleon stable: Python, JVM, .NET, Node, C | part: they run (docs/59 has the catalogue); the label waits for the battery of the three systems |
+| 418 | 1 | First request of the developer of the new program on the Dell G3 (2026-12-21): `lume check` of `runtime/providers/stream_parsers.src` takes 40.3 s, the other modules 0.2 to 1.8 s; it joins `std/json`, `ssrf_guard` and `registry`. The time of the check may grow faster than the program | in work for 2026.51.26: reproduced (77 s here, all in the proof of the contracts and laws of `ssrf_guard`, not in the imports) |
+| 419 | 0 | The developer of the Dell G3, 2026-12-21: `use std/sh` and `use std/http` together do not compile: both have a constructor `Failed` ([T1001], [T1002]). A constructor that two modules define belongs to its module, as functions and types do | in work for 2026.51.26 |
 
 Order proposed: 410 with 2026.51.26; then 401, 406 and 411 (tests and labels); 407 and 408 beside the new application; 396, 397 and 398 as one piece of
 work; 399 and 400; 404; 403; 402, 405 and 409.
