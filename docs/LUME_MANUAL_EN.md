@@ -1,5 +1,5 @@
 # ============================================================================
-# LUME PROGRAMMING LANGUAGE — BUILT-IN HUMAN & AI MANUAL (v1.2.0 / Wave 10)
+# LUME PROGRAMMING LANGUAGE — BUILT-IN HUMAN & AI MANUAL (the version is the one `lume --version` names)
 # Edition 2026 | Zero-C Self-Hosted Steady State | "Lume builds Lume"
 # ============================================================================
 
@@ -1872,8 +1872,8 @@ named by LUME_TEST_BROWSERS.
   `lume_crypto_blockchain_engine`, `lume_reversa_engine`, `lume_pingora_proxy_engine`,
   `lume_egm_engine`, `lume_ncm_engine`, `lume_opentpu_engine`, `lume_continuum_nexus_engine`,
   `lume_quantum_nexus_engine`, `lchameleon`, `lsentience`, `lmanual`, `KerneLume` Bare-Metal OS,
-  `[K0005]`/`[K0006]`/`[C0009]`/SRA guards, and `MANIFEST.sha256`: 700 formal obligations +
-  162 unit tests + 99 verified toolchain artifacts + 112 autonomous domains + 17 LumePuter modules).
+  `[K0005]`/`[K0006]`/`[C0009]`/SRA guards, and `MANIFEST.sha256`; the JSON gives the formal obligations
+  and the unit tests it counted in this run).
 - `lume dev selfbuild [--root <dir>] [--tools <list>] [--check] [--verbose]`: Rebuilds the toolchain of a source
   checkout from its own sources, in Lume (no shell script): regenerates `compiler/stage1/runtime_lume.lume` with
   `compiler/stage1/gen_runtime.src`, amalgamates the compiler and builds `lumec` with the current `lumec` and `lasm`,

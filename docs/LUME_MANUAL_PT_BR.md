@@ -1,5 +1,5 @@
 # ============================================================================
-# LINGUAGEM LUME — MANUAL INTERNO PARA HUMANOS E IA (v1.2.0 / Onda 10)
+# LINGUAGEM LUME — MANUAL INTERNO PARA HUMANOS E IA (a versao e a que `lume --version` mostra)
 # Edicao 2026 | Zero-C Self-Hosted | "Lume gera Lume"
 # ============================================================================
 
@@ -1840,8 +1840,8 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   `lume_crypto_blockchain_engine`, `lume_reversa_engine`, `lume_pingora_proxy_engine`,
   `lume_egm_engine`, `lume_ncm_engine`, `lume_opentpu_engine`, `lume_continuum_nexus_engine`,
   `lume_quantum_nexus_engine`, `lchameleon`, `lsentience`, `lmanual`, `KerneLume` Bare-Metal OS,
-  guardas `[K0005]`/`[K0006]`/`[C0009]`/SRA e `MANIFEST.sha256`: 700 obrigacoes formais +
-  162 testes unitarios + 99 artefatos verificados + 112 dominios autonomos + 17 modulos LumePuter).
+  guardas `[K0005]`/`[K0006]`/`[C0009]`/SRA e `MANIFEST.sha256`; o JSON traz as obrigacoes formais
+  e os testes unitarios que contou nesta execucao).
 - `lume dev selfbuild [--root <dir>] [--tools <list>] [--check] [--verbose]`: Reconstroi o toolchain de um checkout
   a partir das proprias fontes, em Lume (sem script de shell): regenera `compiler/stage1/runtime_lume.lume` com
   `compiler/stage1/gen_runtime.src`, amalgama o compilador e compila o `lumec` com o `lumec` e o `lasm` atuais,
