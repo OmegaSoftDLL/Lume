@@ -815,8 +815,15 @@ fn ohd_s(xs, def) = match xs
 fn ostrip_borrow(org) = if ostarts(org, "borrow:") == 1 then ostrip_borrow(slice(org, 7, count(org))) else org
 
 fn ois_res_rty(rty, otypes) = match rty
-    TyName(n) => if otypelookup(n, otypes) == "resource" then n else ""
-    _         => ""
+    TyName(n)       => if otypelookup(n, otypes) == "resource" then n else ""
+    TyList(t)       => ois_res_rty(t, otypes)
+    TyRefine(t, p)  => ois_res_rty(t, otypes)
+    TyApply(n, sub) => if of_res_holds(n) == 1 then ois_res_rty(sub, otypes) else ""
+    TyRec(fs)       => ois_res_rtys(fs, otypes)
+    _               => ""
+fn ois_res_rtys(fs, otypes) = match fs
+    Nil        => ""
+    Cons(h, t) => let r = ois_res_rty(h.fty, otypes) in if r != "" then r else ois_res_rtys(t, otypes)
 
 fn oinfer_res_call(cnm, osigs, otypes) = match osiglookup(cnm, osigs)
     Cons(sg, r) => ois_res_rty(sg.rty, otypes)
@@ -861,6 +868,33 @@ fn oinfer_priv_osigs(fns, osigs, otypes) = match fns
     Nil        => osigs
     Cons(f, r) => oinfer_priv_one(f, oinfer_priv_osigs(r, osigs, otypes), otypes)
 
+## what a function gives back is a resource also when it comes from a function written below it, or from a parameter it owns: the answers of one round are used in the next
+fn oinfer_osigs(fns, raw, otypes, sigs, prog) = if oinfer_first(otypes) == "" then oinfer_priv_osigs(fns, raw, otypes) else let o1 = oinfer_more(fns, oinfer_priv_osigs(fns, raw, otypes), otypes, sigs, 0) in oinfer_globs(prog, o1, otypes, sigs)
+fn oinfer_first(otypes) = match otypes
+    Nil        => ""
+    Cons(h, t) => if h.kind == "resource" then h.nm else oinfer_first(t)
+fn oinfer_more(fns, osigs, otypes, sigs, n) = let r = oinfer_round(fns, {o: osigs, k: 0}, otypes, sigs) in if r.k == 0 or n > 40 then r.o else oinfer_more(fns, r.o, otypes, sigs, n + 1)
+fn oinfer_round(fns, st, otypes, sigs) = match fns
+    Nil        => st
+    Cons(f, r) => oinfer_round(r, if oinfer_known(f.nm, st.o, otypes) then st else let oa = {al: Nil, edges: Nil, flds: Nil, res: oinfer_owned(f.nm, st.o, otypes), dep: 0, track: 1, osigs: st.o, otypes: otypes, sigs: sigs} in if of_res_value(f.body, oa) == 0 then st else let tn = oinfer_first(otypes) in {o: oinfer_priv_one_m(osiglookup(f.nm, st.o), f, st.o, tn, ""), k: st.k + 1}, otypes, sigs)
+fn oinfer_known(nm, osigs, otypes) = match osiglookup(nm, osigs)
+    Cons(sg, r) => ois_res_rty(sg.rty, otypes) != ""
+    Nil         => false
+fn oinfer_owned(nm, osigs, otypes) = match osiglookup(nm, osigs)
+    Cons(sg, r) => oinfer_owned_pl(sg.pl, otypes)
+    Nil         => Nil
+fn oinfer_owned_pl(pl, otypes) = match pl
+    Nil        => Nil
+    Cons(p, r) => if p.cf == 2 and ois_res_rty(p.pt, otypes) != "" then Cons(p.pn, oinfer_owned_pl(r, otypes)) else oinfer_owned_pl(r, otypes)
+## a name of the whole program that keeps a resource is in the table as "__global_N"
+fn oinfer_globs(prog, osigs, otypes, sigs) = match prog
+    Nil        => osigs
+    Cons(h, t) => oinfer_globs(t, match h
+        ExprS(v) => oinfer_glob(v, osigs, otypes, sigs)
+        _        => osigs, otypes, sigs)
+fn oinfer_glob(v, osigs, otypes, sigs) = match v
+    Call(nm, args) => if nm == "__lume_global_set" and len(args) == 2 and of_res_value(ohd_e(ptl(args)), oa_new("<main>", osigs, otypes, sigs, v)) == 1 then Cons({nm: "__global_" + oa_num_str(ohd_e(args)), pubf: 0, freef: 0, pl: Nil, rty: TyName(oinfer_first(otypes)), fromp: ""}, osigs) else osigs
+    _              => osigs
 fn oinfer_priv_one(f, osigs, otypes) = let rtn = if isnil(otypes) == 1 then "" else oinfer_res_body(f.body, osigs, otypes) in let fp = oinfer_fromp(f) in oinfer_priv_one_m(osiglookup(f.nm, osigs), f, osigs, rtn, fp)
 
 fn oinfer_priv_one_m(m, f, osigs, rtn, fp) = match m
@@ -973,7 +1007,7 @@ fn ochk_free_e(e, fnm, halloc, fns) = match e
     _                => 0
 
 ## --- core expression ownership/borrow/region check: returns {moved, origin} ---
-fn ochk_own_path(p, inner, ctx, moved) = if p.root != "" then omove_var(p.root, p.path, "value '" + p.root + p.path + "'", ctx, moved) else let r = ochke(inner, ctx, moved) in {moved: app(oa_kill_all(oa_flow_all(oa_flow(inner, ctx.oa)), ctx.oa), r.moved), origin: ""}
+fn ochk_own_path(p, inner, ctx, moved) = if ostarts(p.root, "__global_") == 1 and ctx.fnm != "<main>" and isnil(osiglookup(p.root, ctx.osigs)) == 0 then ctfail("lume: ownership error [O0002]: '" + ctx.fnm + "' cannot give up a resource kept in a name of the whole program: the function may be called again (help: give it up in a statement of the program, or pass it as an 'own' parameter)\n") else if p.root != "" then omove_var(p.root, p.path, "value '" + p.root + p.path + "'", ctx, moved) else let r = ochke(inner, ctx, moved) in {moved: app(oa_kill_all(oa_flow_all(oa_flow(inner, ctx.oa)), ctx.oa), r.moved), origin: ""}
 
 fn ochk_own_target(inner, ctx, moved) = ochk_own_path(oa_path(inner), inner, ctx, moved)
 
@@ -1018,7 +1052,7 @@ fn ochk_match_res_sc(sc, arms, ctx) = match sc
 
 fn ochk_match_res_arms(arms) = match arms
     Nil        => 1
-    Cons(h, t) => if omust_any(oa_pat_names(h.pat), h.body) == 1 then ochk_match_res_arms(t) else 0
+    Cons(h, t) => if omust_pat(h.pat, h.body) == 1 then ochk_match_res_arms(t) else 0
 
 fn ochke(e, ctx, moved) = match e
     Var(x)                     => if oa_moved(oa_rid(x, ctx.oa), moved) == 1 then omoved_err(x) else {moved: moved, origin: olookup_origin(x, ctx.origins)}
@@ -1701,6 +1735,7 @@ fn sx_ty(ty, recs, d) = match ty
     TyApply(n, e) => let i = sx_ty(e, recs, d) in if n == "rc" or n == "Ref" then sx_mk(sx_or(1, i.k)) else if n == "cell" or n == "signal" or n == "weak" or n == "ptr" then sx_mk(sx_or(2, i.k)) else sx_mk(i.k)
     TyList(e)     => sx_mk((sx_ty(e, recs, d)).k)
     TyName(n)     => if n == "ptr" then sx_mk(2) else if d <= 0 then sx_no() else sx_trec(n, recs, recs, d - 1)
+    TyRec(fs)     => sx_rec(sx_tfs(fs, recs, d))
     _             => sx_no()
 fn sx_trec(n, rs, recs, d) = match rs
     Nil        => sx_no()
@@ -1721,9 +1756,93 @@ fn sx_items(xs, env, cx) = match xs
     Nil        => Nil
     Cons(h, t) => Cons({n: h.key, v: sx_e(h.val, env, cx)}, sx_items(t, env, cx))
 fn sx_join(a, b) = if a.k == 0 and isnil(a.fs) == 1 then b else if b.k == 0 and isnil(b.fs) == 1 then a else {k: sx_or(a.k, b.k), fs: app(a.fs, b.fs)}
-fn sx_arms(xs, env, cx) = match xs
+fn sx_arms(xs, v, env, cx) = match xs
     Nil        => sx_no()
-    Cons(h, t) => sx_join(sx_e(h.body, sx_hide(apat_binds(h.pat), env), cx), sx_arms(t, env, cx))
+    Cons(h, t) => sx_join(sx_e(h.body, sx_pat(h.pat, v, env, cx), cx), sx_arms(t, v, env, cx))
+## what a pattern takes out of the value v: a variant of the program says the types of its parts; of an option, a list or a result each part holds what the value holds
+fn sx_pat(p, v, env, cx) = match p
+    PBind(n)         => Cons({n: n, v: v}, env)
+    PCons(tag, subs) => match sx_ctor(tag, ((cx.ot).sxm).rc)
+        Cons(c, r) => sx_pats(subs, c.ptys, env, cx)
+        Nil        => if tag == "Some" or tag == "Ok" or tag == "Cons" then sx_patv(subs, sx_mk(v.k), env, cx) else sx_hide(apat_binds(p), env)
+    _                => sx_hide(apat_binds(p), env)
+fn sx_pats(subs, ts, env, cx) = match subs
+    Nil        => env
+    Cons(h, t) => sx_pats(t, ptl(ts), sx_pat(h, sx_ty(ohd_ty(ts), ((cx.ot).sxm).rc, 4), env, cx), cx)
+fn sx_patv(subs, v, env, cx) = match subs
+    Nil        => env
+    Cons(h, t) => sx_patv(t, v, sx_pat(h, v, env, cx), cx)
+fn sx_ctor(tag, rcs) = match rcs
+    Nil        => Nil
+    Cons(h, t) => let r = sx_ctor1(tag, h.vs) in if isnil(r) == 0 then r else sx_ctor(tag, t)
+fn sx_ctor1(tag, vs) = match vs
+    Nil        => Nil
+    Cons(h, t) => if h.tag == tag then Cons(h, Nil) else sx_ctor1(tag, t)
+## the records and the enums of the program: an enum holds what any of its variants holds
+fn sx_types(prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => match h
+        TypeS(nm, k, items) => Cons(if k == "record" then {rname: nm, fields: items, vs: Nil} else {rname: nm, fields: sx_vfs(items), vs: items}, sx_types(t))
+        _                   => sx_types(t)
+fn sx_vfs(vs) = match vs
+    Nil        => Nil
+    Cons(h, t) => app(sx_vf(h.tag, h.ptys, 0), sx_vfs(t))
+fn sx_vf(tag, ts, i) = match ts
+    Nil        => Nil
+    Cons(h, t) => Cons({fname: tag + "#" + str(i), fty: h}, sx_vf(tag, t, i + 1))
+## the names of the whole program that hold an rc, by the number of their place, and the functions that read one, by themselves or through a function they call
+fn sx_globs(prog, nms) = match prog
+    Nil        => Nil
+    Cons(h, t) => match h
+        ExprS(v) => app(sx_glob(v, nms), sx_globs(t, nms))
+        _        => sx_globs(t, nms)
+fn sx_glob(v, nms) = match v
+    Call(nm, args) => if nm == "__lume_global_set" and len(args) == 2 and w12_uses(v, nms) == 1 then Cons({n: oa_num_str(ohd_e(args)), e: ohd_e(ptl(args))}, Nil) else Nil
+    _              => Nil
+fn sx_gfind(n, gs) = match gs
+    Nil        => Nil
+    Cons(h, t) => if h.n == n then Cons(h, Nil) else sx_gfind(n, t)
+fn sx_gval(args, cx) = if cx.d <= 0 then sx_no() else match sx_gfind(oa_num_str(ohd_e(args)), ((cx.ot).sxm).g)
+    Nil        => sx_no()
+    Cons(h, r) => let v = sx_e(h.e, Nil, sx_down(cx)) in if sx_has(v.k, 1) then sx_mk(1) else sx_no()
+## does e read such a name (or call one of the functions rd that do)?
+fn sx_reads(e, rd, cx) = match e
+    Call(nm, args)   => if nm == "__lume_global_get" then (sx_gval(args, cx)).k == 1 else omem(nm, rd) == 1 or sx_reads_l(args, rd, cx)
+    Bin(op, l, r)    => sx_reads(l, rd, cx) or sx_reads(r, rd, cx)
+    If(c, t, x)      => sx_reads(c, rd, cx) or sx_reads(t, rd, cx) or sx_reads(x, rd, cx)
+    LetIn(n, v, b)   => sx_reads(v, rd, cx) or sx_reads(b, rd, cx)
+    VarIn(n, v, b)   => sx_reads(v, rd, cx) or sx_reads(b, rd, cx)
+    Rec(items)       => sx_reads_i(items, rd, cx)
+    RecT(tn, items)  => sx_reads_i(items, rd, cx)
+    Field(o, f)      => sx_reads(o, rd, cx)
+    Match(sc, arms)  => sx_reads(sc, rd, cx) or sx_reads_a(arms, rd, cx)
+    OwnE(i)          => sx_reads(i, rd, cx)
+    MutE(i)          => sx_reads(i, rd, cx)
+    CT(i)            => sx_reads(i, rd, cx)
+    AwaitE(i)        => sx_reads(i, rd, cx)
+    SpawnE(i)        => sx_reads(i, rd, cx)
+    ScopeE(s, b)     => sx_reads(b, rd, cx)
+    ShardE(v, l, h, b) => sx_reads(l, rd, cx) or sx_reads(h, rd, cx) or sx_reads(b, rd, cx)
+    DeferE(c, b)     => sx_reads(c, rd, cx) or sx_reads(b, rd, cx)
+    ErrDeferE(c, b)  => sx_reads(c, rd, cx) or sx_reads(b, rd, cx)
+    WithAllocE(a, b) => sx_reads(a, rd, cx) or sx_reads(b, rd, cx)
+    WithHandlerE(en, hs, b) => sx_reads(b, rd, cx)
+    _                => false
+fn sx_reads_l(xs, rd, cx) = match xs
+    Nil        => false
+    Cons(h, t) => sx_reads(h, rd, cx) or sx_reads_l(t, rd, cx)
+fn sx_reads_i(xs, rd, cx) = match xs
+    Nil        => false
+    Cons(h, t) => sx_reads(h.val, rd, cx) or sx_reads_i(t, rd, cx)
+fn sx_reads_a(xs, rd, cx) = match xs
+    Nil        => false
+    Cons(h, t) => sx_reads(h.body, rd, cx) or sx_reads_a(t, rd, cx)
+fn sx_readers(fns, rd, cx) = match fns
+    Nil        => rd
+    Cons(f, r) => sx_readers(r, if ostarts(f.nm, "__lume_") == 0 and omem(f.nm, rd) == 0 and sx_reads(f.body, rd, cx) then Cons(f.nm, rd) else rd, cx)
+fn sx_readfix(fns, rd, cx) = let r2 = sx_readers(fns, rd, cx) in if len(r2) == len(rd) then rd else sx_readfix(fns, r2, cx)
+## the tables above are made when the others are there: the functions that read such a name
+fn sx_ot(ot) = if isnil((ot.sxm).g) == 1 then ot else let rd = sx_readfix(ot.fns, Nil, {fnm: "", ot: ot, d: 3}) in {osigs: ot.osigs, otypes: ot.otypes, recs: ot.recs, sigs: ot.sigs, sgl: ot.sgl, fns: ot.fns, fm: ot.fm, ksigs: ot.ksigs, edecls: ot.edecls, caps: ot.caps, vsigs: ot.vsigs, invs: ot.invs, laws: ot.laws, wcets: ot.wcets, tsigs: ot.tsigs, sxm: {on: (ot.sxm).on, l: (ot.sxm).l, rc: (ot.sxm).rc, g: (ot.sxm).g, rd: rd}, hk: ot.hk}
 ## the names of a pattern are other values than the ones they hide
 fn sx_hide(ns, env) = match ns
     Nil        => env
@@ -1739,11 +1858,12 @@ fn sx_rt(nm, cx) = match tsiglookup(nm, (cx.ot).sigs)
     Nil        => TyAny
     Cons(h, t) => h.rt
 ## the value of a call: the declared type says it; without one the body of the function does, with what the arguments hold
-fn sx_ucall(nm, args, env, cx) = let rt = sx_rt(nm, cx) in if isany(rt) == 0 then sx_ty(rt, (cx.ot).recs, 4) else if cx.d <= 0 or sx_args(args, env, cx) == 0 and omem(nm, ((cx.ot).sxm).l) == 0 then sx_no() else match vfnlookup(nm, (cx.ot).fm)
+fn sx_ucall(nm, args, env, cx) = let rt = sx_rt(nm, cx) in if isany(rt) == 0 then sx_ty(rt, ((cx.ot).sxm).rc, 4) else if cx.d <= 0 or sx_args(args, env, cx) == 0 and omem(nm, ((cx.ot).sxm).l) == 0 then sx_no() else match vfnlookup(nm, (cx.ot).fm)
     Nil        => sx_no()
     Cons(f, r) => sx_e(f.body, sx_zip(f.ps, args, env, cx), sx_down(cx))
 fn sx_call(nm, args, env, cx) = let n = len(args) in
-    if isctor(nm) or nm == "_tylist_" or nm == "arc" and n == 1 or nm == "arc_new" or nm == "promise" or nm == "__lume_rec_update" or nm == "__lume_rec_with" then sx_mk(sx_args(args, env, cx))
+    if nm == "__lume_global_get" then sx_gval(args, cx)
+    else if isctor(nm) or nm == "_tylist_" or nm == "arc" and n == 1 or nm == "arc_new" or nm == "promise" or nm == "__lume_rec_update" or nm == "__lume_rec_with" then sx_mk(sx_args(args, env, cx))
     else if nm == "rc" and n == 1 or nm == "rc_new" or nm == "borrow_mut" then sx_mk(sx_or(1, sx_args(args, env, cx)))
     else if nm == "cell" and n == 1 or nm == "signal" and n == 1 or nm == "cell_new" or nm == "signal_new" then sx_mk(sx_or(2, sx_args(args, env, cx)))
     else if (nm == "clone" or nm == "rc_clone" or nm == "arc_clone" or nm == "move" or nm == "borrow" or nm == "upgrade" or nm == "weak_upgrade") and n == 1 then sx_e(ohd_e(args), env, cx)
@@ -1761,7 +1881,7 @@ fn sx_e(e, env, cx) = match e
     If(c, t, e2)     => sx_join(sx_e(t, env, cx), sx_e(e2, env, cx))
     LetIn(nm, v, b)  => sx_e(b, Cons({n: nm, v: sx_e(v, env, cx)}, env), cx)
     VarIn(nm, v, b)  => sx_e(b, Cons({n: nm, v: sx_e(v, env, cx)}, env), cx)
-    Match(sc, arms)  => sx_arms(arms, env, cx)
+    Match(sc, arms)  => sx_arms(arms, sx_e(sc, env, cx), env, cx)
     DeferE(c, b)     => sx_e(b, env, cx)
     ErrDeferE(c, b)  => sx_e(b, env, cx)
     WithAllocE(a, b) => sx_e(b, env, cx)
@@ -1774,7 +1894,13 @@ fn sx_first(xs, m) = match xs
 fn sx_what(k, m) = if m == 1 or k == 1 then "an 'rc', whose owners are of one task" else "a place of this process (a cell, a signal or an address)"
 fn sx_msg(nm, k, m, how, fnm) = "cannot capture non-Send value " + (if nm == "" then "" else "'" + nm + "' ") + "across '" + how + "' in '" + fnm + "': it holds " + sx_what(k, m) + (if m == 1 then " (fix-it: use 'arc', or pass the value inside)" else ", and each turn runs in another process (fix-it: read the value into a 'let' before, and let the loop change a 'var')")
 ## the closure that crosses: its environment says what it captures. Where it is not written there, the value itself says
-fn sx_cross(e, m, how, env, cx) = let v = sx_e(e, env, cx) in if sx_has(v.k, m) == false then "" else let nm = sx_first((sx_field(v, "__env")).fs, m) in sx_msg(nm, if nm == "" then v.k else (sx_get(nm, (sx_field(v, "__env")).fs)).k, m, how, cx.fnm)
+fn sx_cross(e, m, how, env, cx) = let v = sx_e(e, env, cx) in if sx_has(v.k, m) == false then (if m == 1 and isnil(((cx.ot).sxm).g) == 0 and sx_glo(e, cx) then "the work of '" + how + "' in '" + cx.fnm + "' uses a name of the whole program that holds an 'rc', whose owners are of one task (fix-it: use 'arc')" else "") else let nm = sx_first((sx_field(v, "__env")).fs, m) in sx_msg(nm, if nm == "" then v.k else (sx_get(nm, (sx_field(v, "__env")).fs)).k, m, how, cx.fnm)
+## the work of a task reads such a name by itself, not from what it captures
+fn sx_glo(e, cx) = match e
+    Rec(items) => let id = afn_rec_fnid(items) in if id < 0 then false else match vfnlookup("__lambda_" + str(id), (cx.ot).fm)
+        Nil        => false
+        Cons(f, r) => sx_reads(f.body, ((cx.ot).sxm).rd, cx)
+    _          => false
 fn sx_cross_l(xs, m, how, env, cx) = match xs
     Nil        => ""
     Cons(h, t) => let z = sx_cross(h, m, how, env, cx) in if z != "" then z else sx_cross_l(t, m, how, env, cx)
@@ -1784,9 +1910,9 @@ fn sx_wl(xs, env, cx) = match xs
 fn sx_wi(xs, env, cx) = match xs
     Nil        => ""
     Cons(h, t) => let z = sx_w(h.val, env, cx) in if z != "" then z else sx_wi(t, env, cx)
-fn sx_wa(xs, env, cx) = match xs
+fn sx_wa(xs, v, env, cx) = match xs
     Nil        => ""
-    Cons(h, t) => let z = sx_w(h.body, sx_hide(apat_binds(h.pat), env), cx) in if z != "" then z else sx_wa(t, env, cx)
+    Cons(h, t) => let z = sx_w(h.body, sx_pat(h.pat, v, env, cx), cx) in if z != "" then z else sx_wa(t, v, env, cx)
 fn sx_w2(a, b, env, cx) = let z = sx_w(a, env, cx) in if z != "" then z else sx_w(b, env, cx)
 fn sx_wlet(nm, v, b, env, cx) = let z = sx_w(v, env, cx) in if z != "" then z else sx_w(b, Cons({n: nm, v: sx_e(v, env, cx)}, env), cx)
 ## a function that is called with such a value, and whose parameters say nothing of it, is looked at with it; `m` = 1 only for the parameters without a type
@@ -1812,7 +1938,7 @@ fn sx_w(e, env, cx) = match e
     RecT(tn, items)  => sx_wi(items, env, cx)
     Bin(op, l, r)    => sx_w2(l, r, env, cx)
     If(c, t, e2)     => let z = sx_w(c, env, cx) in if z != "" then z else sx_w2(t, e2, env, cx)
-    Match(sc, arms)  => let z = sx_w(sc, env, cx) in if z != "" then z else sx_wa(arms, env, cx)
+    Match(sc, arms)  => let z = sx_w(sc, env, cx) in if z != "" then z else sx_wa(arms, sx_e(sc, env, cx), env, cx)
     Field(o, f)      => sx_w(o, env, cx)
     OwnE(i)          => sx_w(i, env, cx)
     MutE(i)          => sx_w(i, env, cx)
@@ -1832,8 +1958,8 @@ fn sx_ctors() = Cons("rc", Cons("rc_new", Cons("cell", Cons("cell_new", Cons("si
 fn sx_round(fns, nms, acc) = match fns
     Nil        => acc
     Cons(f, r) => sx_round(r, nms, if ostarts(f.nm, "__lume_") == 0 and omem(f.nm, acc) == 0 and w12_uses(f.body, nms) == 1 then Cons(f.nm, acc) else acc)
-fn sx_makers(fns) = let fm = vfn_map(fns) in if isnil(vfnlookup("__lume_p_spawn", fm)) == 1 and isnil(vfnlookup("__lume_p_par", fm)) == 1 and isnil(vfnlookup("__lume_p_parmapc", fm)) == 1 then {on: 0, l: Nil} else let a = sx_round(fns, sx_ctors(), Nil) in let b = (if isnil(a) == 1 then a else sx_round(fns, a, a)) in {on: 1, l: if isnil(b) == 1 then b else sx_round(fns, b, b)}
-fn sx_fn(nm, ps, body, msig, ot) = if (ot.sxm).on == 0 or ostarts(nm, "__") == 1 then "" else let env = sx_env0(ps, msig, ot.recs) in if isnil((ot.sxm).l) == 1 and sx_any(env) == false and w12_uses(body, sx_ctors()) == 0 then "" else sx_w(body, env, {fnm: nm, ot: ot, d: 3})
+fn sx_makers(fns, prog) = let fm = vfn_map(fns) in if isnil(vfnlookup("__lume_p_spawn", fm)) == 1 and isnil(vfnlookup("__lume_p_par", fm)) == 1 and isnil(vfnlookup("__lume_p_parmapc", fm)) == 1 then {on: 0, l: Nil, rc: Nil, g: Nil, rd: Nil} else let a = sx_round(fns, sx_ctors(), Nil) in let b = (if isnil(a) == 1 then a else sx_round(fns, a, a)) in let l = (if isnil(b) == 1 then b else sx_round(fns, b, b)) in {on: 1, l: l, rc: sx_types(prog), g: sx_globs(prog, Cons("rc", Cons("rc_new", l))), rd: Nil}
+fn sx_fn(nm, ps, body, msig, ot) = if (ot.sxm).on == 0 or ostarts(nm, "__") == 1 then "" else let env = sx_env0(ps, msig, (ot.sxm).rc) in if isnil((ot.sxm).l) == 1 and isnil((ot.sxm).g) == 1 and sx_any(env) == false and w12_uses(body, sx_ctors()) == 0 then "" else sx_w(body, env, {fnm: nm, ot: ot, d: 3})
 
 ## ============================================================================================================
 ## Track V: Contract Verification (`requires` / `ensures` / `invariant` / `old`), QF_LIA Prover & `law` (`[V0001]`)
@@ -4254,7 +4380,7 @@ fn ochkstmt1(st, rest, ot, moved) = match st
     Fn(nm, ps, body)       => let z = if ostarts(nm, "__fnval_") == 1 then 0 else ochkfn(nm, ps, body, ot) in ochkstmts(rest, ot, moved)
     VContractSig(nm, ps, reqs, enss) => let zc = vcl_l(nm, enss, ot, vcl_l(nm, reqs, ot, 0)) in ochkstmts(rest, ot, moved)
     Print(v)               => let zv = vchk_expr_e(v, "<main>", ot) in let zk = kchk_fn_effs("<main>", 0, v, ot) in let zs = schk_conc_e(v, "<main>", 0, Nil, Nil) in let zsx = oerr_if("concurrency error [S0001]", sx_fn("<main>", Nil, v, Nil, ot)) in let zp = achk_prov_e(v, "<main>", Nil, ot) in let ctx = {fnm: "<main>", pubf: 0, freef: 0, halloc: 0, bparams: Nil, mvars: Nil, pnames: Nil, locals: Nil, origins: Nil, osigs: ot.osigs, otypes: ot.otypes, oa: oa_new("<main>", ot.osigs, ot.otypes, ot.sgl, v), hk: ot.hk} in let r = ochke(v, ctx, moved) in ochkstmts(rest, ot, r.moved)
-    ExprS(v)               => let zv = vchk_expr_e(v, "<main>", ot) in let zk = kchk_fn_effs("<main>", 0, v, ot) in let zs = schk_conc_e(v, "<main>", 0, Nil, Nil) in let zsx = oerr_if("concurrency error [S0001]", sx_fn("<main>", Nil, v, Nil, ot)) in let zp = achk_prov_e(v, "<main>", Nil, ot) in let ctx = {fnm: "<main>", pubf: 0, freef: 0, halloc: 0, bparams: Nil, mvars: Nil, pnames: Nil, locals: Nil, origins: Nil, osigs: ot.osigs, otypes: ot.otypes, oa: oa_new("<main>", ot.osigs, ot.otypes, ot.sgl, v), hk: ot.hk} in let r = ochke(v, ctx, moved) in ochkstmts(rest, ot, r.moved)
+    ExprS(v)               => let zrt = oerr_if("ownership error [O0004]", oa_res_top(v, rest, oa_new("<main>", ot.osigs, ot.otypes, ot.sgl, v))) in let zv = vchk_expr_e(v, "<main>", ot) in let zk = kchk_fn_effs("<main>", 0, v, ot) in let zs = schk_conc_e(v, "<main>", 0, Nil, Nil) in let zsx = oerr_if("concurrency error [S0001]", sx_fn("<main>", Nil, v, Nil, ot)) in let zp = achk_prov_e(v, "<main>", Nil, ot) in let ctx = {fnm: "<main>", pubf: 0, freef: 0, halloc: 0, bparams: Nil, mvars: Nil, pnames: Nil, locals: Nil, origins: Nil, osigs: ot.osigs, otypes: ot.otypes, oa: oa_new("<main>", ot.osigs, ot.otypes, ot.sgl, v), hk: ot.hk} in let r = ochke(v, ctx, moved) in ochkstmts(rest, ot, r.moved)
     _                      => ochkstmts(rest, ot, moved)
 
 ## --- lower Track O, Track A, Track K, Track S & Track V surface AST nodes into canonical Lume-Core (`LetIn`/`If`) ---
@@ -6099,7 +6225,7 @@ fn ocheck_mod1(prog) = let zcz = cz_prog(prog) in let zw12 = w12_conc_prog(prog)
 ## The steps of the check, apart: lcaas runs the same ones and puts its own choice of statements between them (a function
 ## whose text, and the text of all it reaches, did not change since a check that passed is not checked again).
 fn ock_traits(prog0) = let traits = t4_collect_traits(prog0) in let impls = t4_collect_impls(prog0) in let ztr = t4_chk_impls(impls, traits, impls) in let sigs = tcollects(prog0) in let zgn = gn_decls(sigs, traits) in let prog_tr = if isnil(traits) == 1 and gn_any(sigs) == false then prog0 else t4_resolve_prog(prog0, traits, impls, sigs, tcollectc(prog0)) in prog_tr
-fn ock_tables(prog_tr) = let prog = cl_convert_prog(prog_tr) in let raw_osigs = ocollects(prog) in let raw_fns0 = ocollectf(prog) in let grad_fns = n4_synth_grad_fns(n4_collect_grads_prog(prog, Nil), raw_fns0) in let prog1 = app(grad_fns, prog) in let raw_fns = ocollectf(prog1) in let otypes = ocollectt(prog1) in let osigs = oinfer_priv_osigs(raw_fns, raw_osigs, otypes) in let recs = tcollectr(prog1) in let sigs = tcollects(prog1) in let ksigs = app(ge_marks(prog1, vfn_map(raw_fns)), kcollect_effsigs(prog1)) in let edecls = kcollect_effdecls(prog1) in let caps = kcollect_caps(prog1) in let vsigs = vcollect_vsigs(prog1) in let invs = vcollect_invs(prog1) in let laws = vcollect_laws(prog1) in let wcets = vcollect_wcets(prog1) in let prog2 = afill_prog_holes(prog1, sigs, osigs, vsigs, laws, raw_fns) in let fns = vty_attach(prog2, ocollectf(prog2)) in let ufns = ocollectfnms(prog2) in let ot = {osigs: osigs, otypes: otypes, recs: recs, sigs: tsig_map(sigs), sgl: sigs, fns: fns, fm: vfn_map(fns), ksigs: ksigs, edecls: edecls, caps: caps, vsigs: vsigs, invs: invs, laws: laws, wcets: wcets, tsigs: tm_collect(prog1), sxm: sx_makers(fns), hk: oh_table(prog2, fns)} in {prog: prog2, ot: ot, ufns: ufns, prog1: prog1}
+fn ock_tables(prog_tr) = let prog = cl_convert_prog(prog_tr) in let raw_osigs = ocollects(prog) in let raw_fns0 = ocollectf(prog) in let grad_fns = n4_synth_grad_fns(n4_collect_grads_prog(prog, Nil), raw_fns0) in let prog1 = app(grad_fns, prog) in let raw_fns = ocollectf(prog1) in let otypes = ocollectt(prog1) in let sigs = tcollects(prog1) in let osigs = oinfer_osigs(raw_fns, raw_osigs, otypes, sigs, prog1) in let recs = tcollectr(prog1) in let ksigs = app(ge_marks(prog1, vfn_map(raw_fns)), kcollect_effsigs(prog1)) in let edecls = kcollect_effdecls(prog1) in let caps = kcollect_caps(prog1) in let vsigs = vcollect_vsigs(prog1) in let invs = vcollect_invs(prog1) in let laws = vcollect_laws(prog1) in let wcets = vcollect_wcets(prog1) in let prog2 = afill_prog_holes(prog1, sigs, osigs, vsigs, laws, raw_fns) in let fns = vty_attach(prog2, ocollectf(prog2)) in let ufns = ocollectfnms(prog2) in let ot = {osigs: osigs, otypes: otypes, recs: recs, sigs: tsig_map(sigs), sgl: sigs, fns: fns, fm: vfn_map(fns), ksigs: ksigs, edecls: edecls, caps: caps, vsigs: vsigs, invs: invs, laws: laws, wcets: wcets, tsigs: tm_collect(prog1), sxm: sx_makers(fns, prog2), hk: oh_table(prog2, fns)} in {prog: prog2, ot: sx_ot(ot), ufns: ufns, prog1: prog1}
 fn ock_lower(tb) = let p = cu_prog(ock_lower1(tb)) in rgn_prog(p, p, lhas_free_osig(tb.prog))
 fn ock_lower1(tb) = olowerprog(tb.prog, tb.ufns, (tb.ot).osigs, {vsigs: (tb.ot).vsigs, fns: (tb.ot).fns, uniq: pu_unique(tb.prog, (tb.ot).osigs), tsigs: tm_collect(tb.prog1), cu: cu_on(tb.prog)})
 fn ocheckforce2(prog0) = let prog_tr = ock_traits(prog0) in let zhm = (if cl_has_lambda_prog(prog_tr) == 1 then tcheck_only(prog_tr, prog_tr) else 0) in let tb = ock_tables(prog_tr) in let z = ochkstmts(tb.prog, tb.ot, Nil) in ock_lower(tb)
@@ -6936,12 +7062,22 @@ fn lc_hops(xs, cx, al, mv) = match xs
     Cons(h, t) => lc_hops(t, cx, al, lc_union(lc_e(h.body, cx, al, mv), mv))
 ## a function kept under a name (`let f = fn(m) => chan_send_linear(ch, m)`) moves what is given to it, as a function of the program does
 fn lc_idx_e(v, cx) = match v
-    LambdaE(ps, tys, rt, body) => lc_idx_of(ps, lc_e(body, {fnm: cx.fnm, sums: cx.sums, strict: 0}, Nil, Nil), 0)
+    LambdaE(ps, tys, rt, body) => lc_idx_of(ps, lc_e(body, {fnm: cx.fnm, sums: cx.sums, strict: 0, fm: cx.fm, d: cx.d}, Nil, Nil), 0)
     Var(x)                     => lc_sum_lookup(x, cx.sums)
     _                          => Nil
-fn lc_named(nm, v, cx) = let idx = lc_idx_e(v, cx) in if isnil(idx) == 1 and isnil(lc_sum_lookup(nm, cx.sums)) == 1 then cx else {fnm: cx.fnm, sums: Cons({nm: nm, idx: idx}, cx.sums), strict: cx.strict}
+fn lc_named(nm, v, cx) = let idx = lc_idx_e(v, cx) in if isnil(idx) == 1 and isnil(lc_sum_lookup(nm, cx.sums)) == 1 then cx else {fnm: cx.fnm, sums: Cons({nm: nm, idx: idx}, cx.sums), strict: cx.strict, fm: cx.fm, d: cx.d}
 fn lc_let(nm, v, b, cx, al, mv) = let mv1 = lc_e(v, cx, al, mv) in let r = lc_e(b, lc_named(nm, v, cx), lc_bind(nm, v, al), orem(nm, mv1)) in lc_keep(Cons(nm, Nil), mv1, r)
-fn lc_call(cnm, args, cx, al, mv) = if cnm == "_call" and len(args) > 0 then (let mv1 = lc_e(ohd_e(args), cx, al, mv) in lc_move_idx(lc_idx_e(ohd_e(args), cx), ptl(args), cx, al, lc_args(ptl(args), cx, al, mv1))) else if cnm == "chan_send_linear" and len(args) == 2 then lc_close(lc_roots(lc_nth(args, 1)), al, lc_args(args, cx, al, mv)) else lc_move_idx(lc_sum_lookup(cnm, cx.sums), args, cx, al, lc_args(args, cx, al, mv))
+fn lc_call(cnm, args, cx, al, mv) = if cnm == "_call" and len(args) > 0 then (let mv1 = lc_e(ohd_e(args), cx, al, mv) in lc_move_idx(lc_idx_e(ohd_e(args), cx), ptl(args), cx, al, lc_args(ptl(args), cx, al, mv1))) else if cnm == "chan_send_linear" and len(args) == 2 then lc_close(lc_roots(lc_nth(args, 1)), al, lc_args(args, cx, al, mv)) else lc_move_idx(lc_idx_with(cnm, args, cx), args, cx, al, lc_args(args, cx, al, mv))
+## a function that is given a function which sends what it gets: it is looked at with that one in the place of its parameter
+fn lc_idx_with(cnm, args, cx) = let ow = lc_sum_lookup(cnm, cx.sums) in if cx.d <= 0 or lc_fnargs(args, cx) == false then ow else match vfnlookup(cnm, cx.fm)
+    Nil        => ow
+    Cons(f, r) => lc_idx_of(f.ps, lc_e(f.body, {fnm: cnm, sums: lc_bind_fns(f.ps, args, cx), strict: 0, fm: cx.fm, d: cx.d - 1}, Nil, Nil), 0)
+fn lc_fnargs(args, cx) = match args
+    Nil        => false
+    Cons(h, t) => if isnil(lc_idx_e(h, cx)) == 0 then true else lc_fnargs(t, cx)
+fn lc_bind_fns(ps, args, cx) = match ps
+    Nil        => cx.sums
+    Cons(p, r) => if isnil(args) == 1 then cx.sums else Cons({nm: p, idx: lc_idx_e(ohd_e(args), cx)}, lc_bind_fns(r, ptl(args), cx))
 ## returns the names moved after `e`; reading a moved name is [E0305] (cx.strict == 0 only collects, for summaries)
 fn lc_e(e, cx, al, mv) = match e
     Var(x)                     => if cx.strict == 1 and omem(x, mv) == 1 then lc_err(x, cx.fnm) else mv
@@ -6970,23 +7106,23 @@ fn lc_e(e, cx, al, mv) = match e
 fn lc_idx_of(ps, mv, i) = match ps
     Nil        => Nil
     Cons(p, r) => if omem(p, mv) == 1 then Cons(i, lc_idx_of(r, mv, i + 1)) else lc_idx_of(r, mv, i + 1)
-fn lc_sum_round(fns, sums) = match fns
+fn lc_sum_round(fns, sums, fm) = match fns
     Nil        => Nil
-    Cons(f, r) => Cons({nm: f.nm, idx: lc_idx_of(f.ps, lc_e(f.body, {fnm: f.nm, sums: sums, strict: 0}, Nil, Nil), 0)}, lc_sum_round(r, sums))
+    Cons(f, r) => Cons({nm: f.nm, idx: lc_idx_of(f.ps, lc_e(f.body, {fnm: f.nm, sums: sums, strict: 0, fm: fm, d: 2}, Nil, Nil), 0)}, lc_sum_round(r, sums, fm))
 fn lc_sum_size(sums) = match sums
     Nil        => 0
     Cons(h, t) => len(h.idx) + lc_sum_size(t)
 ## the summaries only grow, so the iteration stops at the fixpoint (at most one round per parameter in the program)
-fn lc_sum_fix(fns, sums, n) = let next = lc_sum_round(fns, sums) in if lc_sum_size(next) == n then next else lc_sum_fix(fns, next, lc_sum_size(next))
-fn lc_chk_stmts(prog, sums) = match prog
+fn lc_sum_fix(fns, sums, n, fm) = let next = lc_sum_round(fns, sums, fm) in if lc_sum_size(next) == n then next else lc_sum_fix(fns, next, lc_sum_size(next), fm)
+fn lc_chk_stmts(prog, sums, fm) = match prog
     Nil        => 0
-    Cons(h, t) => let z = lc_chk_stmt(h, sums) in lc_chk_stmts(t, sums)
-fn lc_chk_stmt(st, sums) = match st
-    Fn(nm, ps, body) => let z = lc_e(body, {fnm: nm, sums: sums, strict: 1}, Nil, Nil) in 0
-    Print(v)         => let z = lc_e(v, {fnm: "<main>", sums: sums, strict: 1}, Nil, Nil) in 0
-    ExprS(v)         => let z = lc_e(v, {fnm: "<main>", sums: sums, strict: 1}, Nil, Nil) in 0
+    Cons(h, t) => let z = lc_chk_stmt(h, sums, fm) in lc_chk_stmts(t, sums, fm)
+fn lc_chk_stmt(st, sums, fm) = match st
+    Fn(nm, ps, body) => let z = lc_e(body, {fnm: nm, sums: sums, strict: 1, fm: fm, d: 3}, Nil, Nil) in 0
+    Print(v)         => let z = lc_e(v, {fnm: "<main>", sums: sums, strict: 1, fm: fm, d: 3}, Nil, Nil) in 0
+    ExprS(v)         => let z = lc_e(v, {fnm: "<main>", sums: sums, strict: 1, fm: fm, d: 3}, Nil, Nil) in 0
     _                => 0
-fn lc_prog(prog) = lc_chk_stmts(prog, lc_sum_fix(ocollectf(prog), Nil, 0 - 1))
+fn lc_prog(prog) = let fns = ocollectf(prog) in let fm = vfn_map(fns) in lc_chk_stmts(prog, lc_sum_fix(fns, Nil, 0 - 1, fm), fm)
 
 ## --- [E0306]: no circular wait. Two static disciplines, both over compile-time constants: ------------------------
 ##  * lock / channel-endpoint ranks: `lock_acquire(k)` while a rank >= k is held is rejected, also when the
