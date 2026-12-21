@@ -48,7 +48,8 @@ must name the principle it breaks.
   type system is the first line of testing.
 - **P11 — Local reasoning.** A function's signature tells the truth about it: parameters,
   ownership, return, errors, effects. No global mutable state without an effect; no action at a
-  distance. You can understand a function without reading the rest of the program.
+  distance. You can understand a function without reading the rest of the program. (State of the top level is
+  the effect `global`: `docs/03-specification.md` 8.2.)
 - **P12 — Values by default.** `let` is immutable; records have value semantics; mutation requires
   `var`/`mut` and is visible at the call site. Shared mutability is a named, visible type
   (`rc`, `arc`, `cell`, `@gc`), never the default.

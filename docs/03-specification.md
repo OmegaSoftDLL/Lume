@@ -448,7 +448,7 @@ fn fetch(url: str) -> str ! NetError / {net, async}
 ```
 - The effect row `/ {…}` lists what a function may do. Built-in effects: `alloc`, `io`, `fs`,
   `net`, `env`, `time`, `rand`, `async`, `panic`, `unsafe`, `ffi`, `gpu`, `prob`, `llm`,
-  `interrupt`, `realtime`, `comptime`. User effects can be declared (`effect Logger …`) with
+  `interrupt`, `realtime`, `global`, `comptime`. User effects can be declared (`effect Logger …`) with
   handlers: `handle e with`, where an arm goes on with `resume(v)`, once, several times or never.
 - `io` allows `env` too (reading the environment), and `llm` allows what asking a model does: the network, the clock, the files
   of kept answers.
@@ -464,6 +464,13 @@ fn fetch(url: str) -> str ! NetError / {net, async}
   (the compiler requires `for` over finite ranges or `@bound(n)` on `while`) and makes `lume
   prove` attempt a WCET bound **[Stage 5]**.
   Both are checked: a call whose effects the row forbids is `[E0200]`, also through functions without a declared row.
+- `global`: the function reads or changes a value of the top level that can change: a `let` that holds a cell, a signal, a buffer or an
+  arena, a record, list or closure that holds one, or the answer of a function that makes one. A value of the top level that cannot change
+  has no effect. A `var` of the top level cannot be used in a function (`[R0209]`). A cell that a function is given, or that it makes and gives
+  out, is `alloc`, as a buffer is; one it makes and uses only itself is no effect. `shard`, `par for` and `kernel fn` do not take `global`.
+- What a contract or a law says of a function is only taken for mathematics when its answer is made of its parameters alone. The answer of any
+  other function (state, clock, files, random numbers, memory that is written) is another value at each call: `f() == f()` is not proven of it.
+  The prover and the kernel that checks certificates decide this each by itself, from the source.
 
 ### 8.3 Panics
 `panic` is for bugs. It unwinds the current **task**, running `defer`s and `Drop`s, and is reported
