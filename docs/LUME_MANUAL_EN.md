@@ -378,7 +378,7 @@ fn twice(a: int) -> int
   declares and Lume has no form for is refused only where it is used.
 - Structs go to C and come back by value. A function of C takes any number of parameters, `f32` / `f64` and `...` too. `extern "c" fn` with a body is a function C calls: its name is its address (`cmp_i32 as rawptr`).
 - `asm` takes the form of Intel, or of AT&T when it has a `%`; `{name}` is an operand, `name = value` goes in, `name = own v: T` comes out, `clobber rcx` is lost.
-- `lume audit unsafe <file>` lists every such line of a program.
+- `lume audit unsafe <file> [--all] [--json] [--deny]` lists every such line of a program: `unsafe`, `asm`, `extern "c"` (functions of C and the callbacks C calls), `import c`, calls of the system, `buf_addr`, the chameleon (`chameleon_*`, `cabi_*`), memory at an address (`cmem_*`, `mmio_*`, `load*` / `store*`) and `sym_addr`; `--json` gives them as rows, `--deny` ends with status 1 when the program itself has one (for CI). `buf_get` / `buf_set` and the rest of `buf_*` test their bounds and are safe.
 
 # CHAPTER 4: CONTRACTS, LAWS & FORMAL VERIFICATION
 
@@ -1564,8 +1564,9 @@ named by LUME_TEST_BROWSERS.
                                          `--replay=<file>` runs one input again, `--coverage=<mod>,..` the
                                          modules of the library that lead it too
   lume expand <source.src>               The program after its macros, its `when` and its `comptime` blocks (`--target <target>`)
-  lume audit unsafe <source.src> [--all] Every line of the program with unsafe code (`unsafe`, `asm`, functions of C, calls
-                                         of the system, addresses), and how many each module of the library has
+  lume audit unsafe <source.src> [--all] [--json] [--deny]  Every line of the program with unsafe code (`unsafe`, `asm`,
+                                         functions of C, calls of the system, addresses, the chameleon, memory at an
+                                         address), and how many each module of the library has; --deny: status 1 if any
   lume exports <source.src>              The functions another module can call in that file (not `priv`, not a
                                          test): the signature as written and the `##` comment above each one.
   lume manual ai for [<word>]             For each need, the module to use and what goes along in the deployment
@@ -2036,7 +2037,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]
   lume exports <source.src>    [stable]
-  lume audit <unsafe> [--all] unsafe <source.src> [--all]    [experimental]
+  lume audit <unsafe> [--all] [--json] [--deny] unsafe <source.src> [--all] [--json] [--deny]    [experimental]
   lume expand [--target] <source.src>    [experimental]
   lume explain <name>    [stable]
   lume fix [--imports] [--words] [--check] [file|dir]...    [experimental]

@@ -366,7 +366,7 @@ fn twice(a: int) -> int
   declara e nao tem forma na Lume e recusado so onde for usado.
 - Structs vao e voltam de C por valor. Uma funcao de C recebe qualquer numero de parametros, `f32` / `f64` e `...` tambem. `extern "c" fn` com corpo e uma funcao que C chama: o nome e o endereco (`cmp_i32 as rawptr`).
 - `asm` usa a forma da Intel, ou a da AT&T quando tem um `%`; `{nome}` e um operando, `nome = valor` entra, `nome = own v: T` sai, `clobber rcx` se perde.
-- `lume audit unsafe <arquivo>` lista cada linha dessas em um programa.
+- `lume audit unsafe <arquivo> [--all] [--json] [--deny]` lista cada linha dessas em um programa: `unsafe`, `asm`, `extern "c"` (funcoes de C e os callbacks que C chama), `import c`, chamadas do sistema, `buf_addr`, o camaleao (`chameleon_*`, `cabi_*`), memoria num endereco (`cmem_*`, `mmio_*`, `load*` / `store*`) e `sym_addr`; `--json` as da em linhas, `--deny` termina com status 1 quando o proprio programa tem uma (para CI). `buf_get` / `buf_set` e o resto de `buf_*` testam os limites e sao seguros.
 
 # CAPITULO 4: CONTRATOS, LEIS MATEMATICAS E VERIFICACAO FORMAL
 
@@ -1544,8 +1544,9 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          `--replay=<arquivo>` roda uma entrada de novo, `--coverage=<mod>,..` os
                                          modulos da biblioteca que tambem guiam
   lume expand <fonte.src>                O programa depois das macros, dos `when` e dos blocos `comptime` (`--target <alvo>`)
-  lume audit unsafe <fonte.src> [--all]  Cada linha do programa com codigo nao seguro (`unsafe`, `asm`, funcoes de C,
-                                         chamadas do sistema, enderecos), e quantas cada modulo da biblioteca tem
+  lume audit unsafe <fonte.src> [--all] [--json] [--deny]  Cada linha do programa com codigo nao seguro (`unsafe`,
+                                         `asm`, funcoes de C, chamadas do sistema, enderecos, o camaleao, memoria num
+                                         endereco), e quantas cada modulo da biblioteca tem; --deny: status 1 se houver
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
   lume manual ai for [<palavra>]          Para cada necessidade, o modulo a usar e o que vai junto na implantacao
@@ -2004,7 +2005,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]
   lume exports <source.src>    [stable]
-  lume audit <unsafe> [--all] unsafe <source.src> [--all]    [experimental]
+  lume audit <unsafe> [--all] [--json] [--deny] unsafe <source.src> [--all] [--json] [--deny]    [experimental]
   lume expand [--target] <source.src>    [experimental]
   lume explain <name>    [stable]
   lume fix [--imports] [--words] [--check] [file|dir]...    [experimental]
