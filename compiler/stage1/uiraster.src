@@ -1,0 +1,688 @@
+## uiraster.src -- the drawing of std/uidraw without help of the system: the list of commands painted on a buffer of BGRA pixels, with letters read from TrueType
+## files. The Linux back end (uidraw_x11.src) draws with this; nothing in it calls the system but the reading of the fonts.
+##
+## Everything that has a border is a polygon: its area over each pixel is added up in whole numbers (1/256 of a pixel, the sums are exact), so edges, letters
+## and curves have the same quality, and boxes that fall on whole pixels are filled without that.
+##
+## Letters: outlines of TrueType ("glyf"), the characters of Unicode (cmap 4 and 12), other fonts of the system for the characters the first does not have.
+## There is no shaping (Arabic is written letter by letter, no kerning), no CFF fonts (.otf, most .ttc) and no glyphs of colours: a character that no font has is
+## the box of the first font. A letter that is italic or bold in no file is leaned or drawn twice.
+
+fn ur_min(a, b) = if a < b then a else b
+fn ur_max(a, b) = if a > b then a else b
+fn ur_abs(a) = if a < 0 then 0 - a else a
+fn ur_fdiv(a, d) = if a >= 0 then a / d else 0 - (d - 1 - a) / d
+fn ur_len(xs, n) = match xs
+    Nil        => n
+    Cons(_, t) => ur_len(t, n + 1)
+fn ur_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => ur_rev(t, Cons(h, acc))
+
+## --- the area of a polygon ---------------------------------------------------------------------------------------------------------------
+## r: a = sums of w + 2 numbers a row, w x h pixels. Points are in 1/256 pixel. A whole pixel is 256 * 512
+fn ur_new(w, h) = {a: buf_new(8 * (w + 2) * h + 8), w: w, h: h}
+fn ur_add(b, i, v) = buf_set_u64le(b, 8 * i, buf_get_u64le(b, 8 * i) + v)
+fn ur_seg(r, base, xa, ya, xb, yb) =
+    if ya == yb then 0
+    else
+        let c = ur_min(xa, xb) / 256 in
+        let e = 256 * c + 256 in
+        if ur_max(xa, xb) <= e then
+            let f = xa + xb - 512 * c in
+            let z = ur_add(r.a, base + c, (yb - ya) * (512 - f)) in
+            let y = ur_add(r.a, base + c + 1, (yb - ya) * f) in
+            0
+        else
+            let xm = (if xa < xb then e else (xa - 1) / 256 * 256) in
+            let ym = ya + (yb - ya) * (xm - xa) / (xb - xa) in
+            let z = ur_seg(r, base, xa, ya, xm, ym) in
+            ur_seg(r, base, xm, ym, xb, yb)
+fn ur_rows(r, l, xa, ya) =
+    if ya == l.yb then 0
+    else
+        let down = l.yb > l.ya in
+        let row = (if down then ya / 256 else (ya - 1) / 256) in
+        let yn = (if down then ur_min(l.yb, 256 * row + 256) else ur_max(l.yb, 256 * row)) in
+        let xn = (if yn == l.y1 then l.x1 else l.x0 + (l.x1 - l.x0) * (yn - l.y0) / (l.y1 - l.y0)) in
+        let hi = 256 * r.w in
+        let z = ur_seg(r, row * (r.w + 2), ur_max(0, ur_min(hi, xa)), ya, ur_max(0, ur_min(hi, xn)), yn) in
+        ur_rows(r, l, xn, yn)
+## a side of the polygon; what is over, under or beside the pixels is cut
+fn ur_line(r, x0, y0, x1, y1) =
+    let hi = 256 * r.h in
+    let ya = ur_max(0, ur_min(hi, y0)) in
+    let yb = ur_max(0, ur_min(hi, y1)) in
+    if ya == yb then 0 else ur_rows(r, {x0: x0, y0: y0, x1: x1, y1: y1, ya: ya, yb: yb}, if ya == y0 then x0 else x0 + (x1 - x0) * (ya - y0) / (y1 - y0), ya)
+fn ur_quad(r, x0, y0, cx, cy, x1, y1) =
+    let d = ur_abs(x0 - 2 * cx + x1) + ur_abs(y0 - 2 * cy + y1) in
+    let n = (if d < 128 then 1 else if d < 512 then 2 else if d < 2048 then 4 else if d < 16384 then 8 else 16) in
+    ur_quad_go(r, {x0: x0, y0: y0, cx: cx, cy: cy, x1: x1, y1: y1, n: n}, 1, x0, y0)
+fn ur_quad_go(r, q, i, x, y) =
+    if i > q.n then 0
+    else
+        let j = q.n - i in
+        let nn = q.n * q.n in
+        let nx = (if j == 0 then q.x1 else (j * j * q.x0 + 2 * i * j * q.cx + i * i * q.x1) / nn) in
+        let ny = (if j == 0 then q.y1 else (j * j * q.y0 + 2 * i * j * q.cy + i * i * q.y1) / nn) in
+        let z = ur_line(r, x, y, nx, ny) in
+        ur_quad_go(r, q, i + 1, nx, ny)
+## the sums as 0 to 255 for each pixel
+fn ur_mask(r) = ur_mask_go(r, buf_new(ur_max(1, r.w * r.h)), 0, 0, 0)
+fn ur_mask_go(r, m, y, x, s) =
+    if y >= r.h then m
+    else if x >= r.w then ur_mask_go(r, m, y + 1, 0, 0)
+    else
+        let v = s + buf_get_u64le(r.a, 8 * (y * (r.w + 2) + x)) in
+        let c = ur_abs(v) * 255 / 131072 in
+        let z = (if c > 0 then buf_set(m, y * r.w + x, if c > 255 then 255 else c) else m) in
+        ur_mask_go(r, m, y, x + 1, v)
+
+## --- pixels ---------------------------------------------------------------------------------------------------------------------------------
+## cv: {b, w, h}; k: the box that may be painted {l, t, r, b}
+fn ur_dot(b, o, c, a) =
+    if a >= 255 then buf_set(buf_set(buf_set(b, o, bit_and(c, 255)), o + 1, bit_and(bit_shr(c, 8), 255)), o + 2, bit_and(bit_shr(c, 16), 255))
+    else
+        let q = 255 - a in
+        buf_set(buf_set(buf_set(b, o, (bit_and(c, 255) * a + buf_get(b, o) * q + 127) / 255), o + 1, (bit_and(bit_shr(c, 8), 255) * a + buf_get(b, o + 1) * q + 127) / 255), o + 2, (bit_and(bit_shr(c, 16), 255) * a + buf_get(b, o + 2) * q + 127) / 255)
+fn ur_cut(k, l, t, r, b) = {l: ur_max(k.l, l), t: ur_max(k.t, t), r: ur_min(k.r, r), b: ur_min(k.b, b)}
+fn ur_box_row(b, o, e, c, a) = if o >= e then 0 else let z = ur_dot(b, o, c, a) in ur_box_row(b, o + 4, e, c, a)
+fn ur_box_all(cv, q, c, a, y) = if y >= q.b then 0 else let z = ur_box_row(cv.b, 4 * (y * cv.w + q.l), 4 * (y * cv.w + q.r), c, a) in ur_box_all(cv, q, c, a, y + 1)
+fn ur_row_copy(b, at0, n, done) = if done >= n then 0 else let m = ur_min(done, n - done) in let z = buf_copy(b, at0 + done, b, at0, m) in ur_row_copy(b, at0, n, done + m)
+fn ur_rows_copy(cv, q, y) = if y >= q.b then 0 else let z = buf_copy(cv.b, 4 * (y * cv.w + q.l), cv.b, 4 * (q.t * cv.w + q.l), 4 * (q.r - q.l)) in ur_rows_copy(cv, q, y + 1)
+## a box of whole pixels
+fn ur_box(cv, k, l, t, r, b, c) =
+    let q = ur_cut(k, l, t, r, b) in
+    let a = bit_shr(c, 24) in
+    if q.l >= q.r or q.t >= q.b or a == 0 then 0
+    else if a < 255 then ur_box_all(cv, q, c, a, q.t)
+    else
+        let o = 4 * (q.t * cv.w + q.l) in
+        let z = buf_set(ur_dot(cv.b, o, c, 255), o + 3, 255) in
+        let y = ur_row_copy(cv.b, o, 4 * (q.r - q.l), 4) in
+        ur_rows_copy(cv, q, q.t + 1)
+## a mask {m, w, h} with its corner at x, y
+fn ur_stamp(cv, k, m, x, y, c) =
+    let q = ur_cut(k, x, y, x + m.w, y + m.h) in
+    let a = bit_shr(c, 24) in
+    if q.l >= q.r or q.t >= q.b or a == 0 then 0 else ur_stamp_go(cv, q, {b: m.m, o: m.o, w: m.w, x: x, y: y, c: c, a: a}, q.t, q.l)
+fn ur_stamp_go(cv, q, m, y, x) =
+    if y >= q.b then 0
+    else if x >= q.r then ur_stamp_go(cv, q, m, y + 1, q.l)
+    else
+        let v = buf_get(m.b, m.o + (y - m.y) * m.w + x - m.x) in
+        let z = (if v == 0 then cv.b else ur_dot(cv.b, 4 * (y * cv.w + x), m.c, if m.a == 255 then v else (v * m.a + 127) / 255)) in
+        ur_stamp_go(cv, q, m, y, x + 1)
+## a polygon given by f, which adds its sides to a raster; box: the pixels it may touch
+fn ur_poly(cv, k, l, t, r, b, c, f) =
+    let q = ur_cut(k, l, t, r, b) in
+    if q.l >= q.r or q.t >= q.b then 0
+    else let s = ur_new(q.r - q.l, q.b - q.t) in let z = f(s, 256 * q.l, 256 * q.t) in ur_stamp(cv, q, {m: ur_mask(s), o: 0, w: s.w, h: s.h}, q.l, q.t, c)
+
+## --- shapes in 1/256 pixel --------------------------------------------------------------------------------------------------------------------
+fn ur_cos(i) = if i == 0 then 65536 else if i == 1 then 64277 else if i == 2 then 60547 else if i == 3 then 54491 else if i == 4 then 46341 else if i == 5 then 36410 else if i == 6 then 25080 else if i == 7 then 12785 else 0
+## a quarter of a circle from one side to the next, eight lines; (ux, uy) the way it begins, (vx, vy) the way it ends
+fn ur_arc(s, g, i, x, y) =
+    if i > 8 then {x: x, y: y}
+    else
+        let nx = g.cx + (g.ux * ur_cos(i) + g.vx * ur_cos(8 - i)) * g.r / 65536 in
+        let ny = g.cy + (g.uy * ur_cos(i) + g.vy * ur_cos(8 - i)) * g.r / 65536 in
+        let z = ur_line(s, x, y, nx, ny) in
+        ur_arc(s, g, i + 1, nx, ny)
+## a box with round corners; back = 1 goes the other way round, which takes it out of what is there
+fn ur_round(s, l, t, r, b, rad, back) =
+    let d = ur_max(0, ur_min(rad, ur_min(r - l, b - t) / 2)) in
+    let c = [{cx: r - d, cy: t + d, ux: 0, uy: 0 - 1, vx: 1, vy: 0, r: d}, {cx: r - d, cy: b - d, ux: 1, uy: 0, vx: 0, vy: 1, r: d}, {cx: l + d, cy: b - d, ux: 0, uy: 1, vx: 0 - 1, vy: 0, r: d}, {cx: l + d, cy: t + d, ux: 0 - 1, uy: 0, vx: 0, vy: 0 - 1, r: d}] in
+    if d == 0 then (if back == 1 then ur_loop(s, [l, t, l, b, r, b, r, t]) else ur_loop(s, [l, t, r, t, r, b, l, b]))
+    else if back == 1 then ur_corners(s, ur_turned(c, Nil), l + d, t, l + d, t) else ur_corners(s, c, l + d, t, l + d, t)
+fn ur_turned(cs, acc) = match cs
+    Nil        => acc
+    Cons(g, t) => ur_turned(t, Cons({cx: g.cx, cy: g.cy, ux: g.vx, uy: g.vy, vx: g.ux, vy: g.uy, r: g.r}, acc))
+fn ur_corners(s, cs, x, y, x0, y0) = match cs
+    Nil        => ur_line(s, x, y, x0, y0)
+    Cons(g, t) =>
+        let ax = g.cx + g.ux * g.r in
+        let ay = g.cy + g.uy * g.r in
+        let z = ur_line(s, x, y, ax, ay) in
+        let e = ur_arc(s, g, 1, ax, ay) in
+        ur_corners(s, t, e.x, e.y, x0, y0)
+fn ur_loop(s, d) = match d
+    Nil        => 0
+    Cons(x, r) => (match r
+        Nil         => 0
+        Cons(y, r2) => ur_loop_go(s, r2, x, y, x, y))
+fn ur_loop_go(s, d, x, y, x0, y0) = match d
+    Nil        => ur_line(s, x, y, x0, y0)
+    Cons(a, r) => (match r
+        Nil         => ur_line(s, x, y, x0, y0)
+        Cons(b, r2) => let z = ur_line(s, x, y, a, b) in ur_loop_go(s, r2, a, b, x0, y0))
+fn ur_isqrt(n) = if n <= 0 then 0 else ur_newton(n, ur_guess(n, 1))
+fn ur_guess(n, g) = if g * g >= n then g else ur_guess(n, 2 * g)
+fn ur_newton(n, x) = let y = (x + n / x) / 2 in if y >= x then x else ur_newton(n, y)
+## a line of width 2 * hw as its box, with round ends when it is wide enough to see; every piece turns the same way, so they add up and never take away
+fn ur_stroke(s, x0, y0, x1, y1, hw) =
+    let dx = x1 - x0 in
+    let dy = y1 - y0 in
+    let n = ur_isqrt(dx * dx + dy * dy) in
+    let e = (if hw < 192 then 0 else ur_round(s, x0 - hw, y0 - hw, x0 + hw, y0 + hw, hw, 0) + ur_round(s, x1 - hw, y1 - hw, x1 + hw, y1 + hw, hw, 0)) in
+    if n == 0 then 0
+    else let nx = 0 - dy * hw / n in let ny = dx * hw / n in ur_loop(s, [x0 - nx, y0 - ny, x1 - nx, y1 - ny, x1 + nx, y1 + ny, x0 + nx, y0 + ny])
+fn ur_strokes(s, d, hw) = match d
+    Nil        => 0
+    Cons(x, r) => (match r
+        Nil         => 0
+        Cons(y, r2) => (match r2
+            Nil         => 0
+            Cons(a, r3) => (match r3
+                Nil        => 0
+                Cons(b, _) => let z = ur_stroke(s, x, y, a, b, hw) in ur_strokes(s, r2, hw))))
+## the points of a chain of cubics, sixteen lines each
+fn ur_cubics(d, acc) = match d
+    Nil        => acc
+    Cons(x, r) => if ur_len(d, 0) < 8 then acc else let y = d[1] in ur_cubics(ur_drop(d, 6), ur_cubic(d, 1, if ur_len(acc, 0) == 0 then [y, x] else acc))
+fn ur_drop(xs, n) = if n == 0 then xs else match xs
+    Nil        => Nil
+    Cons(_, t) => ur_drop(t, n - 1)
+fn ur_cubic(d, i, acc) = if i > 16 then acc else let j = 16 - i in let at_ = (fn(k) => (j * j * j * d[k] + 3 * i * j * j * d[k + 2] + 3 * i * i * j * d[k + 4] + i * i * i * d[k + 6]) / 4096) in ur_cubic(d, i + 1, Cons(at_(1), Cons(at_(0), acc)))
+fn ur_bounds(d, i, q) = match d
+    Nil        => q
+    Cons(v, t) => ur_bounds(t, 1 - i, if i == 0 then {l: ur_min(q.l, v), r: ur_max(q.r, v), t: q.t, b: q.b} else {l: q.l, r: q.r, t: ur_min(q.t, v), b: ur_max(q.b, v)})
+fn ur_move(d, ox, oy, i, acc) = match d
+    Nil        => ur_rev(acc, Nil)
+    Cons(v, t) => ur_move(t, ox, oy, 1 - i, Cons(v - (if i == 0 then ox else oy), acc))
+
+## --- TrueType -----------------------------------------------------------------------------------------------------------------------------------
+fn ur_u16(b, o) = if o < 0 or o + 2 > buf_len(b) then 0 else buf_get(b, o) * 256 + buf_get(b, o + 1)
+fn ur_s16(b, o) = let v = ur_u16(b, o) in if v >= 32768 then v - 65536 else v
+fn ur_u32(b, o) = ur_u16(b, o) * 65536 + ur_u16(b, o + 2)
+fn ur_table(b, tag, i, n) = if i >= n then 0 else let e = 12 + 16 * i in if ur_u32(b, e) == tag then ur_u32(b, e + 8) else ur_table(b, tag, i + 1, n)
+fn ur_tag(s) = ((ord_at(s, 0) * 256 + ord_at(s, 1)) * 256 + ord_at(s, 2)) * 256 + ord_at(s, 3)
+fn ur_cmap(b, c, i, n, best) =
+    if i >= n then best
+    else
+        let e = c + 4 + 8 * i in
+        let p = ur_u16(b, e) in
+        let o = c + ur_u32(b, e + 4) in
+        let f = ur_u16(b, o) in
+        let good = (p == 0 or p == 3) and (f == 4 or f == 12) in
+        ur_cmap(b, c, i + 1, n, if good and f > best.f then {f: f, o: o} else best)
+## a face of a file: {ok, ..}. ok = 0: not a font with outlines of TrueType
+fn ur_face(b) =
+    let v = ur_u32(b, 0) in
+    let n = ur_u16(b, 4) in
+    let tb = (fn(t) => ur_table(b, ur_tag(t), 0, n)) in
+    let head = tb("head") in
+    let hhea = tb("hhea") in
+    let cm = tb("cmap") in
+    let gl = tb("glyf") in
+    let lo = tb("loca") in
+    let hm = tb("hmtx") in
+    let q = (if cm == 0 then {f: 0, o: 0} else ur_cmap(b, cm, 0, ur_u16(b, cm + 2), {f: 0, o: 0})) in
+    let up = ur_u16(b, head + 18) in
+    let ok = (if (v == 65536 or v == 1953658213) and head > 0 and hhea > 0 and gl > 0 and lo > 0 and hm > 0 and q.f > 0 and up >= 16 then 1 else 0) in
+    {ok: ok, b: b, up: if up < 16 then 16 else up, long: ur_u16(b, head + 50), gl: gl, lo: lo, hm: hm, nh: ur_max(1, ur_u16(b, hhea + 34)), asc: ur_s16(b, hhea + 4), desc: 0 - ur_s16(b, hhea + 6), gap: ur_max(0, ur_s16(b, hhea + 8)), f: q.f, cm: q.o}
+fn ur_glyph(k, cp) = if k.f == 12 then ur_glyph12(k.b, k.cm + 16, cp, 0, ur_u32(k.b, k.cm + 12)) else if cp > 65535 then 0 else let n = ur_u16(k.b, k.cm + 6) / 2 in let i = ur_seg4(k.b, k.cm + 14, cp, 0, n) in ur_glyph4(k.b, k.cm, n, i, cp)
+fn ur_glyph12(b, o, cp, lo, hi) =
+    if lo >= hi then 0
+    else let m = (lo + hi) / 2 in let e = o + 12 * m in if cp < ur_u32(b, e) then ur_glyph12(b, o, cp, lo, m) else if cp > ur_u32(b, e + 4) then ur_glyph12(b, o, cp, m + 1, hi) else ur_u32(b, e + 8) + cp - ur_u32(b, e)
+## the first segment that ends at cp or after it
+fn ur_seg4(b, o, cp, lo, hi) = if lo >= hi then lo else let m = (lo + hi) / 2 in if ur_u16(b, o + 2 * m) < cp then ur_seg4(b, o, cp, m + 1, hi) else ur_seg4(b, o, cp, lo, m)
+fn ur_glyph4(b, c, n, i, cp) =
+    let first = ur_u16(b, c + 16 + 2 * n + 2 * i) in
+    let delta = ur_u16(b, c + 16 + 4 * n + 2 * i) in
+    let ra = c + 16 + 6 * n + 2 * i in
+    let r = ur_u16(b, ra) in
+    if i >= n or cp < first then 0
+    else if r == 0 then (cp + delta) % 65536
+    else let g = ur_u16(b, ra + r + 2 * (cp - first)) in if g == 0 then 0 else (g + delta) % 65536
+fn ur_adv(k, g) = ur_u16(k.b, k.hm + 4 * ur_min(g, k.nh - 1))
+fn ur_at(k, g) = if k.long == 0 then 2 * ur_u16(k.b, k.lo + 2 * g) else ur_u32(k.b, k.lo + 4 * g)
+## the sides of a glyph to a raster. m: {s: size in 1/64 pixel, lean, ox, oy} places its origin, in 1/256 pixel; the parts of a glyph made of others are moved
+## and scaled too, five levels at most
+fn ur_px(k, m, x, y) = m.ox + (x * m.a + y * m.c) / 16384 * 4 * m.s / k.up + (if m.lean == 1 then y * 4 * m.s / k.up / 5 else 0)
+fn ur_py(k, m, x, y) = m.oy - (x * m.b + y * m.d) / 16384 * 4 * m.s / k.up
+fn ur_outline(k, g, m, depth, s) =
+    let o = k.gl + ur_at(k, g) in
+    let e = k.gl + ur_at(k, g + 1) in
+    let n = ur_s16(k.b, o) in
+    if e <= o or depth > 5 then 0
+    else if n < 0 then ur_parts(k, o + 10, m, depth, s, 0)
+    else if n == 0 then 0
+    else
+        let np = ur_u16(k.b, o + 8 + 2 * n) + 1 in
+        let at0 = o + 10 + 2 * n in
+        let f = buf_new(np) in
+        let xs = buf_new(8 * np) in
+        let ys = buf_new(8 * np) in
+        let p1 = ur_flags(k.b, at0 + 2 + ur_u16(k.b, at0), f, 0, np) in
+        let p2 = ur_coords(k.b, p1, f, xs, 0, np, 2, 16, 0) in
+        let p3 = ur_coords(k.b, p2, f, ys, 0, np, 4, 32, 0) in
+        ur_contours(k, m, s, {f: f, x: xs, y: ys, np: np}, o + 10, 0, n, 0)
+fn ur_flags(b, p, f, i, n) = if i >= n then p else if p >= buf_len(b) then p else let v = buf_get(b, p) in if bit_and(v, 8) == 0 then let z = buf_set(f, i, v) in ur_flags(b, p + 1, f, i + 1, n) else let c = (if p + 1 < buf_len(b) then buf_get(b, p + 1) else 0) in let j = ur_flag_fill(f, i, ur_min(n, i + 1 + c), v) in ur_flags(b, p + 2, f, j, n)
+fn ur_flag_fill(f, i, e, v) = if i >= e then i else let z = buf_set(f, i, v) in ur_flag_fill(f, i + 1, e, v)
+fn ur_coords(b, p, f, o, i, n, short, same, v) =
+    if i >= n then p
+    else
+        let g = buf_get(f, i) in
+        let s = bit_and(g, short) != 0 in
+        let q = bit_and(g, same) != 0 in
+        let d = (if s then (let u = (if p < buf_len(b) then buf_get(b, p) else 0) in if q then u else 0 - u) else if q then 0 else ur_s16(b, p)) in
+        let z = buf_set_u64le(o, 8 * i, v + d) in
+        ur_coords(b, if s then p + 1 else if q then p else p + 2, f, o, i + 1, n, short, same, v + d)
+fn ur_contours(k, m, s, g, o, i, n, first) =
+    if i >= n then 0
+    else
+        let last = ur_u16(k.b, o + 2 * i) in
+        let z = (if last < first or last >= g.np then 0 else ur_contour(k, m, s, g, first, last - first + 1)) in
+        ur_contours(k, m, s, g, o, i + 1, n, last + 1)
+fn ur_pt(k, m, g, i) = let x = buf_get_u64le(g.x, 8 * i) in let y = buf_get_u64le(g.y, 8 * i) in {x: ur_px(k, m, x, y), y: ur_py(k, m, x, y), on: bit_and(buf_get(g.f, i), 1)}
+fn ur_mid(a, b) = {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, on: 1}
+## a contour begins at a point that is on it, or half way between two that are not; two points off the line in a row have one on it between them
+fn ur_contour(k, m, s, g, first, n) =
+    let a = ur_pt(k, m, g, first) in
+    let z = ur_pt(k, m, g, first + n - 1) in
+    let st = (if a.on == 1 then a else if z.on == 1 then z else ur_mid(a, z)) in
+    ur_contour_go(k, m, s, {g: g, first: first, n: n, st: st}, if a.on == 1 then 1 else 0, st, {x: 0, y: 0, on: 1})
+fn ur_contour_go(k, m, s, c, i, p, off) =
+    if i >= c.n then (if off.on == 0 then ur_quad(s, p.x, p.y, off.x, off.y, (c.st).x, (c.st).y) else ur_line(s, p.x, p.y, (c.st).x, (c.st).y))
+    else
+        let q = ur_pt(k, m, c.g, c.first + i) in
+        if q.on == 1 then
+            let z = (if off.on == 0 then ur_quad(s, p.x, p.y, off.x, off.y, q.x, q.y) else ur_line(s, p.x, p.y, q.x, q.y)) in
+            ur_contour_go(k, m, s, c, i + 1, q, {x: 0, y: 0, on: 1})
+        else if off.on == 0 then
+            let h = ur_mid(off, q) in
+            let z = ur_quad(s, p.x, p.y, off.x, off.y, h.x, h.y) in
+            ur_contour_go(k, m, s, c, i + 1, h, q)
+        else ur_contour_go(k, m, s, c, i + 1, p, q)
+fn ur_s8(b, o) = let v = (if o < buf_len(b) then buf_get(b, o) else 0) in if v >= 128 then v - 256 else v
+fn ur_parts(k, o, m, depth, s, n) =
+    let fl = ur_u16(k.b, o) in
+    let g = ur_u16(k.b, o + 2) in
+    let wide = bit_and(fl, 1) != 0 in
+    let xy = bit_and(fl, 2) != 0 in
+    let dx = (if not xy then 0 else if wide then ur_s16(k.b, o + 4) else ur_s8(k.b, o + 4)) in
+    let dy = (if not xy then 0 else if wide then ur_s16(k.b, o + 6) else ur_s8(k.b, o + 5)) in
+    let p = o + (if wide then 8 else 6) in
+    let a = (if bit_and(fl, 200) != 0 then ur_s16(k.b, p) else 16384) in
+    let b = (if bit_and(fl, 128) != 0 then ur_s16(k.b, p + 2) else 0) in
+    let c = (if bit_and(fl, 128) != 0 then ur_s16(k.b, p + 4) else 0) in
+    let d = (if bit_and(fl, 128) != 0 then ur_s16(k.b, p + 6) else if bit_and(fl, 64) != 0 then ur_s16(k.b, p + 2) else a) in
+    let e = p + (if bit_and(fl, 128) != 0 then 8 else if bit_and(fl, 64) != 0 then 4 else if bit_and(fl, 8) != 0 then 2 else 0) in
+    let m2 = {s: m.s, lean: m.lean, a: (a * m.a + b * m.c) / 16384, b: (a * m.b + b * m.d) / 16384, c: (c * m.a + d * m.c) / 16384, d: (c * m.b + d * m.d) / 16384, ox: ur_px(k, m, dx, dy), oy: ur_py(k, m, dx, dy)} in
+    let z = ur_outline(k, g, m2, depth + 1, s) in
+    if bit_and(fl, 32) == 0 or n > 64 then 0 else ur_parts(k, e, m, depth, s, n + 1)
+
+## --- the fonts of the system ------------------------------------------------------------------------------------------------------------------------
+fn ur_dirs() = let h = os_getenv("HOME") in ["/usr/share/fonts", "/usr/local/share/fonts", h + "/.local/share/fonts", h + "/.fonts", "/System/Library/Fonts", "/Library/Fonts", "C:/Windows/Fonts"]
+fn ur_split(s, i, from, acc) = if i >= count(s) then acc else if ord_at(s, i) == 10 then ur_split(s, i + 1, i + 1, if i > from then Cons(slice(s, from, i), acc) else acc) else ur_split(s, i + 1, from, acc)
+fn ur_low(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in ur_low(s, i + 1, if c >= 65 and c <= 90 then acc + chr(c + 32) else if c == 32 or c == 45 or c == 95 then acc else acc + chr(c))
+fn ur_ends(s, e) = count(s) >= count(e) and slice(s, count(s) - count(e), count(s)) == e
+## every .ttf under the folders: {p: its path, n: its name without spaces, in small letters}
+fn ur_walk(dirs, depth, acc) = match dirs
+    Nil        => acc
+    Cons(d, t) => ur_walk(t, depth, ur_names(d, ur_split(fs_read_dir(d), 0, 0, Nil), depth, acc))
+fn ur_names(d, xs, depth, acc) = match xs
+    Nil        => acc
+    Cons(h, t) =>
+        let n = ur_low(h, 0, "") in
+        ur_names(d, t, depth, if ur_ends(n, ".ttf") then Cons({p: d + "/" + h, n: slice(n, 0, count(n) - 4)}, acc) else if depth < 4 and ur_ends(n, "") and ur_dotless(h, 0) then ur_walk([d + "/" + h], depth + 1, acc) else acc)
+fn ur_dotless(s, i) = if i >= count(s) then true else if at(s, i) == "." then false else ur_dotless(s, i + 1)
+fn ur_find(files, n) = match files
+    Nil        => ""
+    Cons(h, t) => if h.n == n then h.p else ur_find(t, n)
+fn ur_first(files, bases, ends_) = match bases
+    Nil        => ""
+    Cons(b, t) => let p = ur_first_end(files, b, ends_) in if p != "" then p else ur_first(files, t, ends_)
+fn ur_first_end(files, b, ends_) = match ends_
+    Nil        => ""
+    Cons(e, t) => let p = ur_find(files, b + e) in if p != "" then p else ur_first_end(files, b, t)
+fn ur_ends_of(bold, lean) = if bold and lean then ["bolditalic", "boldoblique", "bi", "z"] else if bold then ["bold", "b", "bd"] else if lean then ["italic", "oblique", "ri", "i"] else ["regular", "", "r"]
+fn ur_bases(f) = let sys = (if f.mono != 0 then ["notosansmono", "dejavusansmono", "ubuntumono", "liberationmono", "freemono", "consola"] else ["notosans", "ubuntu", "cantarell", "dejavusans", "liberationsans", "opensans", "freesans", "segoeui", "arial"]) in if f.fam == "" then sys else Cons(ur_low(f.fam, 0, ""), sys)
+
+## x: the state. files, faces ({p, k}), fonts ({key, id, ks: the faces to try, asc, desc, bold, lean}); ix: 8192 places of 8 words {character and font + 1, face, glyph, advance in units,
+## place of the mask + 1, w * 65536 + h, left, top}; m: the masks, full = everything of ix is forgotten; st: 0 places taken, 1 bytes of m, 2 all faces were read
+fn ur_state() = {files: cell([]), faces: cell([]), fonts: cell([]), ix: buf_new(524288), m: buf_new(2097152), st: buf_new(64), last: cell({fam: "", size: 0 - 1, weight: 0, italic: 0, mono: 0, id: 0, k: ur_face(buf_new(8)), bold: 0, lean: 0, asc: 0, desc: 0})}
+fn ur_face_at(xs, i) = match xs
+    Nil        => ur_face(buf_new(8))
+    Cons(h, t) => if i == 0 then h.k else ur_face_at(t, i - 1)
+fn ur_face_ix(xs, p, i) = match xs
+    Nil        => 0 - 1
+    Cons(h, t) => if h.p == p then i else ur_face_ix(t, p, i + 1)
+## the number of the face of a file (faces are added at the end); -1 when it is not one
+fn ur_load(x, p) =
+    let i = ur_face_ix(x.faces.get(), p, 0) in
+    if i >= 0 then i
+    else if p == "" then 0 - 1
+    else let k = ur_face(buf_from_str(fs_read_file(p))) in let z = x.faces.set(ur_rev(Cons({p: p, k: k}, ur_rev(x.faces.get(), Nil)), Nil)) in ur_len(x.faces.get(), 0) - 1
+fn ur_files(x) = let f = x.files.get() in if ur_len(f, 0) > 0 then f else let g = ur_walk(ur_dirs(), 0, Nil) in let z = x.files.set(g) in g
+fn ur_same(a, f) = a.size == f.size and a.weight == f.weight and a.italic == f.italic and a.mono == f.mono and a.fam == f.fam
+fn ur_font_find(xs, f) = match xs
+    Nil        => 0
+    Cons(h, t) => if ur_same(h, f) then h.id else ur_font_find(t, f)
+fn ur_font_id(xs, id) = match xs
+    Nil        => {fam: "", size: 0 - 1, weight: 0, italic: 0, mono: 0, id: 0, k: ur_face(buf_new(8)), bold: 0, lean: 0, asc: 0, desc: 0}
+    Cons(h, t) => if h.id == id then h else ur_font_id(t, id)
+## a font: its first face, and whether it has to be made bold or leaned. Its height is that of the first face
+fn ur_font(x, f) =
+    let l = x.last.get() in
+    if l.id != 0 and ur_same(l, f) then l
+    else
+        let had = ur_font_find(x.fonts.get(), f) in
+        let r = (if had != 0 then ur_font_id(x.fonts.get(), had) else ur_font_new(x, f)) in
+        let z = x.last.set(r) in
+        r
+fn ur_font_new(x, f) =
+    let files = ur_files(x) in
+    let bold = f.weight >= 600 in
+    let lean = f.italic != 0 in
+    let bs = ur_bases(f) in
+    let p1 = ur_first(files, bs, ur_ends_of(bold, lean)) in
+    let plain = ur_first(files, bs, ur_ends_of(false, false)) in
+    ## the exact cut of the first family that has it, but not of a family later in the list than the plain one
+    let same = p1 != "" and (plain == "" or ur_rank(files, bs, p1, 0) <= ur_rank(files, bs, plain, 0)) in
+    let p = (if same then p1 else if plain != "" then plain else match files
+        Nil        => ""
+        Cons(h, _) => h.p) in
+    let i = ur_load(x, p) in
+    let k = ur_face_at(x.faces.get(), if i < 0 then 1000000 else i) in
+    let id = ur_len(x.fonts.get(), 0) + 1 in
+    let n = {fam: f.fam, size: f.size, weight: f.weight, italic: f.italic, mono: f.mono, id: id, k: k, bold: if bold and not same then 1 else 0, lean: if lean and not same then 1 else 0, asc: k.asc * f.size / k.up, desc: (k.desc + k.gap) * f.size / k.up} in
+    let z = x.fonts.set(Cons(n, x.fonts.get())) in
+    n
+fn ur_rank(files, bs, p, i) = match bs
+    Nil        => i
+    Cons(b, t) => if ur_any(files, b, p, [ur_ends_of(false, false), ur_ends_of(true, false), ur_ends_of(false, true), ur_ends_of(true, true)]) then i else ur_rank(files, t, p, i + 1)
+fn ur_any(files, b, p, es) = match es
+    Nil        => false
+    Cons(e, t) => ur_first_end(files, b, e) == p or ur_any(files, b, p, t)
+fn ur_xg(x, e, k) = buf_get_u64le(x.ix, 64 * e + 8 * k)
+fn ur_xp(x, e, k, v) = buf_get_u64le(buf_set_u64le(x.ix, 64 * e + 8 * k, v), 64 * e + 8 * k)
+fn ur_zero(b, i, n) = if i >= n then 0 else let z = buf_set_u64le(b, i, 0) in ur_zero(b, i + 8, n)
+fn ur_forget(x) = let z = ur_zero(x.ix, 0, 524288) in ur_zero(x.st, 0, 16)
+fn ur_probe(x, i, key) = let v = ur_xg(x, i, 0) in if v == 0 or v == key then i else ur_probe(x, bit_and(i + 1, 8191), key)
+## the face of the system that has a character, other than the first; -1 = none. All of them are read the first time one is missing
+fn ur_other(xs, cp, i) = match xs
+    Nil        => 0 - 1
+    Cons(h, t) => let k = h.k in if k.ok == 1 and ur_glyph(k, cp) != 0 then i else ur_other(t, cp, i + 1)
+fn ur_load_all(x, fs, n) = match fs
+    Nil        => 0
+    Cons(h, t) => if n > 200 then 0 else let i = ur_load(x, h.p) in ur_load_all(x, t, n + 1)
+## the place in ix of a character of a font: its face, glyph and advance are known then
+fn ur_entry(x, f, cp) =
+    let z = (if buf_get_u64le(x.st, 0) > 6000 then ur_forget(x) else 0) in
+    let key = f.id * 2097152 + cp + 1 in
+    let e = ur_probe(x, bit_and(cp * 31 + f.id * 1021, 8191), key) in
+    if ur_xg(x, e, 0) == key then e
+    else
+        let k = f.k in
+        let g = (if k.ok == 1 then ur_glyph(k, cp) else 0) in
+        let all = (if g != 0 or cp < 33 or buf_get_u64le(x.st, 16) == 1 then 0 else let a = ur_load_all(x, ur_files(x), 0) in buf_len(buf_set_u64le(x.st, 16, 1))) in
+        let o = (if g != 0 or cp < 33 then 0 - 1 else ur_other(x.faces.get(), cp, 0)) in
+        let k2 = (if o < 0 then k else ur_face_at(x.faces.get(), o)) in
+        let g2 = (if o < 0 then g else ur_glyph(k2, cp)) in
+        let s1 = ur_xp(x, e, 0, key) in
+        let s2 = ur_xp(x, e, 1, o) in
+        let s3 = ur_xp(x, e, 2, g2) in
+        let s4 = ur_xp(x, e, 3, if k2.ok == 0 or (cp < 32 and cp != 9) then 0 else (if cp == 9 then 4 * ur_adv(k2, ur_glyph(k2, 32)) else ur_adv(k2, g2)) * f.size / k2.up) in
+        let s5 = ur_xp(x, e, 4, 0) in
+        let c = buf_set_u64le(x.st, 0, buf_get_u64le(x.st, 0) + 1) in
+        e
+## the mask of a character of a font at a size of the screen (that size is the size of f)
+fn ur_ink(x, f, cp) =
+    let e = ur_entry(x, f, cp) in
+    if ur_xg(x, e, 4) != 0 then e
+    else
+        let k = (if ur_xg(x, e, 1) < 0 then f.k else ur_face_at(x.faces.get(), ur_xg(x, e, 1))) in
+        let g = ur_xg(x, e, 2) in
+        let o = k.gl + ur_at(k, g) in
+        let none = k.ok == 0 or cp < 33 or ur_at(k, g + 1) <= ur_at(k, g) in
+        let sc = (fn(v) => ur_fdiv(v * f.size, k.up * 64)) in
+        let l = (if none then 0 else sc(ur_s16(k.b, o + 2)) - 1 - (if f.lean == 1 then f.size / 200 else 0)) in
+        let t = (if none then 0 else 0 - sc(ur_s16(k.b, o + 8)) - 2) in
+        let w = (if none then 0 else ur_min(1024, sc(ur_s16(k.b, o + 6)) + 3 + (if f.lean == 1 then f.size / 200 else 0) - l)) in
+        let h = (if none then 0 else ur_min(1024, 2 - sc(ur_s16(k.b, o + 4)) - t)) in
+        if none or w <= 0 or h <= 0 then (let z4 = ur_xp(x, e, 4, 1) in let z5 = ur_xp(x, e, 5, 0) in e)
+        else if buf_get_u64le(x.st, 8) + w * h > 2097152 then (let z = ur_forget(x) in ur_ink(x, f, cp))
+        else
+            let s = ur_new(w, h) in
+            let m = {s: f.size, lean: f.lean, a: 16384, b: 0, c: 0, d: 16384, ox: 0 - 256 * l, oy: 0 - 256 * t} in
+            let d = ur_outline(k, g, m, 0, s) in
+            let d2 = (if f.bold == 0 then 0 else ur_outline(k, g, {s: m.s, lean: m.lean, a: m.a, b: 0, c: 0, d: m.d, ox: m.ox + f.size * 4 / 24, oy: m.oy}, 0, s)) in
+            let at0 = buf_get_u64le(x.st, 8) in
+            let c = buf_copy(x.m, at0, ur_mask(s), 0, w * h) in
+            let z1 = buf_set_u64le(x.st, 8, at0 + w * h) in
+            let z4 = ur_xp(x, e, 4, at0 + 1) in
+            let z5 = ur_xp(x, e, 5, w * 65536 + h) in
+            let z6 = ur_xp(x, e, 6, l) in
+            let z7 = ur_xp(x, e, 7, t) in
+            e
+
+## --- texts --------------------------------------------------------------------------------------------------------------------------------------------
+## a byte that is not UTF-8 is one character U+FFFD
+fn ur_cont(s, i) = if i >= count(s) then 0 - 1 else let c = ord_at(s, i) in if c >= 128 and c < 192 then c - 128 else 0 - 1
+fn ur_cp(s, i) =
+    let c = ord_at(s, i) in
+    if c < 128 then {cp: c, n: 1}
+    else
+        let a = ur_cont(s, i + 1) in
+        let b = ur_cont(s, i + 2) in
+        let d = ur_cont(s, i + 3) in
+        if c >= 194 and c < 224 and a >= 0 then {cp: (c - 192) * 64 + a, n: 2}
+        else if c >= 224 and c < 240 and a >= 0 and b >= 0 then {cp: ((c - 224) * 64 + a) * 64 + b, n: 3}
+        else if c >= 240 and c < 245 and a >= 0 and b >= 0 and d >= 0 then {cp: (((c - 240) * 64 + a) * 64 + b) * 64 + d, n: 4}
+        else {cp: 65533, n: 1}
+fn ur_ww(x, f, cp) = ur_xg(x, ur_entry(x, f, cp), 3)
+fn ur_wide(x, f, s, i, e, w) = if i >= e then w else let c = ur_cp(s, i) in ur_wide(x, f, s, i + c.n, e, w + ur_ww(x, f, c.cp))
+## the lines of a text: [{a, b, w}], a and b bytes; broken at a line end, and at w (0 = never) after a space, or inside a word that is longer than a line
+fn ur_lines(x, f, s, w) = ur_lines_go(x, f, s, {w: w, n: count(s)}, 0, 0, 0, 0 - 1, Nil)
+fn ur_lines_go(x, f, s, m, from, i, cur, brk, acc) =
+    if i >= m.n then ur_rev(Cons({a: from, b: i}, acc), Nil)
+    else
+        let c = ur_cp(s, i) in
+        let j = i + c.n in
+        if c.cp == 10 then ur_lines_go(x, f, s, m, j, j, 0, 0 - 1, Cons({a: from, b: j}, acc))
+        else
+            let nw = cur + ur_ww(x, f, c.cp) in
+            if m.w > 0 and nw > m.w and c.cp != 32 and i > from then (if brk > from then ur_lines_go(x, f, s, m, brk, brk, 0, 0 - 1, Cons({a: from, b: brk}, acc)) else ur_lines_go(x, f, s, m, i, i, 0, 0 - 1, Cons({a: from, b: i}, acc)))
+            else ur_lines_go(x, f, s, m, from, j, nw, if c.cp == 32 then j else brk, acc)
+fn ur_one(s, i) = if i >= count(s) then true else if ord_at(s, i) == 10 then false else ur_one(s, i + 1)
+fn ur_all_lines(x, f, s, w) = if w <= 0 and ur_one(s, 0) then [{a: 0, b: count(s)}] else ur_lines(x, f, s, w)
+fn ur_measure(x, font, s) = let f = ur_font(x, font) in {w: (ur_text_size(x, font, s, 0)).w, asc: f.asc, desc: f.desc}
+fn ur_widest(x, f, s, ls, w, n) = match ls
+    Nil        => {w: w, n: n}
+    Cons(h, t) => ur_widest(x, f, s, t, ur_max(w, ur_wide(x, f, s, h.a, h.b, 0)), n + 1)
+fn ur_text_size(x, font, s, w) = let f = ur_font(x, font) in let r = ur_widest(x, f, s, ur_all_lines(x, f, s, w), 0, 0) in {w: if w > 0 then ur_min(w, r.w) else r.w, h: r.n * (f.asc + f.desc), lines: r.n}
+fn ur_starts(ls, acc) = match ls
+    Nil        => ur_rev(acc, Nil)
+    Cons(h, t) => ur_starts(t, if h.a > 0 then Cons(h.a, acc) else acc)
+fn ur_wrap(x, font, s, w) = ur_starts(ur_all_lines(x, ur_font(x, font), s, w), Nil)
+fn ur_hit(x, font, s, w, px, py) = let f = ur_font(x, font) in ur_hit_line(x, f, s, ur_all_lines(x, f, s, w), px, if py < 0 then 0 else py / ur_max(1, f.asc + f.desc))
+fn ur_hit_line(x, f, s, ls, px, row) = match ls
+    Nil        => count(s)
+    Cons(h, t) => (match t
+        Nil        => ur_hit_go(x, f, s, h.a, h.b, px, 0)
+        Cons(_, _) => if row <= 0 then ur_hit_go(x, f, s, h.a, ur_back(s, h.b), px, 0) else ur_hit_line(x, f, s, t, px, row - 1))
+## before the space or line end that ends a line
+fn ur_back(s, e) = if e > 0 and (ord_at(s, e - 1) == 10 or ord_at(s, e - 1) == 32) then e - 1 else e
+fn ur_hit_go(x, f, s, i, e, px, at0) = if i >= e then e else let c = ur_cp(s, i) in let w = ur_ww(x, f, c.cp) in if 2 * px < 2 * at0 + w then i else ur_hit_go(x, f, s, i + c.n, e, px, at0 + w)
+fn ur_caret(x, font, s, w, off) = let f = ur_font(x, font) in ur_caret_go(x, f, s, ur_all_lines(x, f, s, w), ur_max(0, ur_min(off, count(s))), 0)
+fn ur_caret_go(x, f, s, ls, off, y) = match ls
+    Nil        => {x: 0, y: y, h: f.asc + f.desc}
+    Cons(h, t) => if off < h.b or ur_len(t, 0) == 0 then {x: ur_wide(x, f, s, h.a, off, 0), y: y, h: f.asc + f.desc} else ur_caret_go(x, f, s, t, off, y + f.asc + f.desc)
+
+## --- the list of commands ---------------------------------------------------------------------------------------------------------------------------------
+## t: {m: 1/64 of a logical pixel to 1/256 of a pixel, times 2^20; ox, oy in 1/256 pixel; sn: 1 = nothing scales, edges go to whole pixels; k: the box that may be painted; sc: the scale in 2^20}
+fn ur_x(t, v) = t.ox + ur_fdiv(v * t.m + 524288, 1048576)
+fn ur_y(t, v) = t.oy + ur_fdiv(v * t.m + 524288, 1048576)
+fn ur_near(v) = ur_fdiv(v + 128, 256) * 256
+fn ur_sx(t, v) = if t.sn == 1 then ur_near(ur_x(t, v)) else ur_x(t, v)
+fn ur_sy(t, v) = if t.sn == 1 then ur_near(ur_y(t, v)) else ur_y(t, v)
+fn ur_ln(t, v) = v * t.m / 1048576
+fn ur_up(v) = ur_fdiv(v + 255, 256)
+fn ur_dn(v) = ur_fdiv(v, 256)
+fn ur_c_rect(cv, t, c) =
+    let l = ur_sx(t, c.x) in
+    let tp = ur_sy(t, c.y) in
+    let r = ur_sx(t, c.x + c.w) in
+    let b = ur_sy(t, c.y + c.h) in
+    let rad = ur_ln(t, c.r) in
+    if c.w <= 0 or c.h <= 0 then 0
+    else if rad <= 0 and (l + 1048576) % 256 + (tp + 1048576) % 256 + (r + 1048576) % 256 + (b + 1048576) % 256 == 0 then ur_box(cv, t.k, l / 256, tp / 256, r / 256, b / 256, c.c)
+    ## a big box with small corners: three boxes and two strips with the corners
+    else ur_poly(cv, t.k, ur_dn(l), ur_dn(tp), ur_up(r), ur_up(b), c.c, fn(s, ox, oy) => ur_round(s, l - ox, tp - oy, r - ox, b - oy, rad, 0))
+fn ur_head(xs, v) = match xs
+    Nil        => v
+    Cons(h, _) => h
+fn ur_c_border(cv, t, c) =
+    let l = ur_sx(t, c.x) in
+    let tp = ur_sy(t, c.y) in
+    let r = ur_sx(t, c.x + c.w) in
+    let b = ur_sy(t, c.y + c.h) in
+    let d0 = ur_ln(t, ur_head(c.d, 64)) in
+    let d = (if t.sn == 1 then ur_max(256, ur_near(d0)) else d0) in
+    let rad = ur_ln(t, c.r) in
+    if c.w <= 0 or c.h <= 0 or d <= 0 or ur_head(c.d, 64) <= 0 then 0
+    else if 2 * d >= r - l or 2 * d >= b - tp then ur_c_rect(cv, t, c)
+    else
+        let f = (fn(s, ox, oy) => let z = ur_round(s, l - ox, tp - oy, r - ox, b - oy, rad, 0) in ur_round(s, l + d - ox, tp + d - oy, r - d - ox, b - d - oy, rad - d, 1)) in
+        ## in four strips, so the empty inside is not looked at
+        let e = ur_up(ur_max(d, rad)) in
+        let y0 = ur_dn(tp) in
+        let y1 = ur_up(b) in
+        let ym = ur_min(y0 + e, y1) in
+        let yn = ur_max(ym, y1 - e) in
+        let a1 = ur_poly(cv, t.k, ur_dn(l), y0, ur_up(r), ym, c.c, f) in
+        let a2 = ur_poly(cv, t.k, ur_dn(l), yn, ur_up(r), y1, c.c, f) in
+        let a3 = ur_poly(cv, t.k, ur_dn(l), ym, ur_up(l + d), yn, c.c, f) in
+        ur_poly(cv, t.k, ur_dn(r - d), ym, ur_up(r), yn, c.c, f)
+fn ur_c_line(cv, t, c) =
+    let w = (if c.r <= 0 then 64 else c.r) in
+    if t.sn == 1 and (c.h == 0 or c.w == 0) then
+        let d = ur_max(256, ur_near(ur_ln(t, w))) in
+        let x0 = ur_min(c.x, c.x + c.w) in
+        let y0 = ur_min(c.y, c.y + c.h) in
+        if c.h == 0 then (let y = ur_near(ur_y(t, c.y - w / 2)) / 256 in ur_box(cv, t.k, ur_sx(t, x0) / 256, y, ur_sx(t, x0 + ur_abs(c.w)) / 256, y + d / 256, c.c))
+        else let l = ur_near(ur_x(t, c.x - w / 2)) / 256 in ur_box(cv, t.k, l, ur_sy(t, y0) / 256, l + d / 256, ur_sy(t, y0 + ur_abs(c.h)) / 256, c.c)
+    else ur_lines_draw(cv, t, [ur_x(t, c.x), ur_y(t, c.y), ur_x(t, c.x + c.w), ur_y(t, c.y + c.h)], ur_ln(t, w) / 2, c.c)
+fn ur_lines_draw(cv, t, d, hw, c) = if ur_len(d, 0) < 4 then 0 else let h = ur_max(64, hw) in let q = ur_bounds(d, 0, {l: 1073741824, r: 0 - 1073741824, t: 1073741824, b: 0 - 1073741824}) in ur_poly(cv, t.k, ur_dn(q.l - h), ur_dn(q.t - h), ur_up(q.r + h), ur_up(q.b + h), c, fn(s, ox, oy) => ur_strokes(s, ur_move(d, ox, oy, 0, Nil), h))
+fn ur_points(t, d, i, acc) = match d
+    Nil        => ur_rev(if i == 1 then ur_drop(acc, 1) else acc, Nil)
+    Cons(v, r) => ur_points(t, r, 1 - i, Cons(if i == 0 then ur_x(t, v) else ur_y(t, v), acc))
+fn ur_c_path(cv, t, c) =
+    let d = ur_points(t, c.d, 0, Nil) in
+    if ur_len(d, 0) < 4 then 0
+    else if c.r > 0 then ur_lines_draw(cv, t, d, ur_ln(t, c.r) / 2, c.c)
+    else let q = ur_bounds(d, 0, {l: 1073741824, r: 0 - 1073741824, t: 1073741824, b: 0 - 1073741824}) in ur_poly(cv, t.k, ur_dn(q.l), ur_dn(q.t), ur_up(q.r), ur_up(q.b), c.c, fn(s, ox, oy) => ur_loop(s, ur_move(d, ox, oy, 0, Nil)))
+fn ur_c_curve(cv, t, c) = ur_lines_draw(cv, t, ur_rev(ur_cubics(ur_points(t, c.d, 0, Nil), Nil), Nil), ur_ln(t, if c.r <= 0 then 64 else c.r) / 2, c.c)
+## a text: each letter goes to a whole pixel, the place it has without rounding is kept, so a long line is as long as measure says
+fn ur_c_text(x, cv, t, c) =
+    if c.t == "" then 0
+    else
+        let f = ur_font(x, c.f) in
+        let big = ur_max(64, ur_ln(t, (c.f).size) / 4) in
+        let g = ur_font(x, {fam: (c.f).fam, size: big, weight: (c.f).weight, italic: (c.f).italic, mono: (c.f).mono}) in
+        ur_t_lines(x, cv, t, {f: f, g: g, s: c.t, c: c.c, x: c.x}, ur_all_lines(x, f, c.t, c.w), c.y + f.asc)
+fn ur_t_lines(x, cv, t, q, ls, y) = match ls
+    Nil        => 0
+    Cons(h, r) => let z = ur_t_go(x, cv, t, q, h.a, h.b, 0, ur_fdiv(ur_y(t, y) + 128, 256)) in ur_t_lines(x, cv, t, q, r, y + (q.f).asc + (q.f).desc)
+fn ur_t_go(x, cv, t, q, i, e, w, by) =
+    if i >= e then 0
+    else
+        let c = ur_cp(q.s, i) in
+        let px = ur_fdiv(ur_x(t, q.x + w) + 128, 256) in
+        let a = ur_ww(x, q.f, c.cp) in
+        let d = (if px >= (t.k).r then 0 else
+            let n = ur_ink(x, q.g, c.cp) in
+            let wh = ur_xg(x, n, 5) in
+            if wh == 0 then 0 else ur_stamp(cv, t.k, {m: x.m, o: ur_xg(x, n, 4) - 1, w: wh / 65536, h: wh % 65536}, px + ur_xg(x, n, 6), by + ur_xg(x, n, 7), q.c)) in
+        if px >= (t.k).r then 0 else ur_t_go(x, cv, t, q, i + c.n, e, w + a, by)
+## a shadow: the blurred box is the product of a blurred line across and one down (the corners are as round as the blur makes them)
+fn ur_ramp(blur) = let n = 2 * blur + 1 in ur_ramp_go(buf_new(8 * n), blur, 0, n)
+## the integral of a cubic bump, 0 at -blur and 65536 at +blur
+fn ur_ramp_go(b, r, i, n) = if i >= n then b else let v = i * 65536 / (2 * r) in let s = v * v / 65536 * (196608 - 2 * v) / 65536 in ur_ramp_go(buf_set_u64le(b, 8 * i, s), r, i + 1, n)
+fn ur_edge(g, r, d) = if d <= 0 - r then 0 else if d >= r then 65536 else buf_get_u64le(g, 8 * (d + r))
+fn ur_c_shadow(cv, t, c) =
+    let blur = ur_min(128, ur_ln(t, c.r) / 256) in
+    let dy = (match c.d
+        Nil        => 0
+        Cons(_, r) => ur_head(r, 0)) in
+    let l = ur_sx(t, c.x) / 256 in
+    let tp = ur_sy(t, c.y + dy) / 256 in
+    let r = ur_sx(t, c.x + c.w) / 256 in
+    let b = ur_sy(t, c.y + dy + c.h) / 256 in
+    if blur < 1 or c.w <= 0 or c.h <= 0 then 0
+    else let q = ur_cut(t.k, l - blur, tp - blur, r + blur, b + blur) in if q.l >= q.r or q.t >= q.b then 0 else ur_sh_go(cv, q, {g: ur_ramp(blur), r: blur, l: l, t: tp, rr: r, b: b, c: c.c, a: bit_shr(c.c, 24)}, q.t, q.l, 0 - 1)
+fn ur_sh_go(cv, q, s, y, x, row) =
+    if y >= q.b then 0
+    else if x >= q.r then ur_sh_go(cv, q, s, y + 1, q.l, 0 - 1)
+    else if row < 0 then ur_sh_go(cv, q, s, y, x, ur_edge(s.g, s.r, y - s.t) * ur_edge(s.g, s.r, s.b - 1 - y) / 65536)
+    else
+        let v = row * (ur_edge(s.g, s.r, x - s.l) * ur_edge(s.g, s.r, s.rr - 1 - x) / 65536) / 65536 * s.a / 65536 in
+        let z = (if v == 0 then cv.b else ur_dot(cv.b, 4 * (y * cv.w + x), s.c, v)) in
+        ur_sh_go(cv, q, s, y, x + 1, row)
+## an image {b: BGRA with the colours as they came, w, h} stretched to a box, between its four nearest pixels when it grows
+fn ur_c_image(cv, t, c, im) =
+    let l = ur_sx(t, c.x) / 256 in
+    let tp = ur_sy(t, c.y) / 256 in
+    let r = ur_sx(t, c.x + c.w) / 256 in
+    let b = ur_sy(t, c.y + c.h) / 256 in
+    let q = ur_cut(t.k, l, tp, r, b) in
+    let op = (if c.r <= 0 or c.r >= 1000 then 256 else c.r * 256 / 1000) in
+    if q.l >= q.r or q.t >= q.b then 0 else ur_im_go(cv, q, {b: im.b, w: im.w, h: im.h, l: l, t: tp, dw: r - l, dh: b - tp, op: op}, q.t, q.l)
+fn ur_im_go(cv, q, m, y, x) =
+    if y >= q.b then 0
+    else if x >= q.r then ur_im_go(cv, q, m, y + 1, q.l)
+    else
+        let sx = ur_max(0, ur_min((m.w - 1) * 256, ((2 * (x - m.l) + 1) * m.w * 128) / m.dw - 128)) in
+        let sy = ur_max(0, ur_min((m.h - 1) * 256, ((2 * (y - m.t) + 1) * m.h * 128) / m.dh - 128)) in
+        let i = sx / 256 in
+        let j = sy / 256 in
+        let fx = sx % 256 in
+        let fy = sy % 256 in
+        let o = 4 * (y * cv.w + x) in
+        let p = 4 * (j * m.w + i) in
+        let z = (if fx == 0 and fy == 0 then ur_im_dot(cv.b, o, bit_and(buf_get(m.b, p) + 256 * buf_get(m.b, p + 1) + 65536 * buf_get(m.b, p + 2), 16777215), buf_get(m.b, p + 3) * m.op / 256) else
+            let i1 = 4 * (j * m.w + ur_min(i + 1, m.w - 1)) in
+            let i2 = 4 * (ur_min(j + 1, m.h - 1) * m.w + i) in
+            let i3 = i2 + i1 - p in
+            let w0 = (256 - fx) * (256 - fy) in
+            let w1 = fx * (256 - fy) in
+            let w2 = (256 - fx) * fy in
+            let w3 = fx * fy in
+            let a0 = w0 * buf_get(m.b, p + 3) in
+            let a1 = w1 * buf_get(m.b, i1 + 3) in
+            let a2 = w2 * buf_get(m.b, i2 + 3) in
+            let a3 = w3 * buf_get(m.b, i3 + 3) in
+            let sum = a0 + a1 + a2 + a3 in
+            let ch = (fn(k) => (a0 * buf_get(m.b, p + k) + a1 * buf_get(m.b, i1 + k) + a2 * buf_get(m.b, i2 + k) + a3 * buf_get(m.b, i3 + k)) / sum) in
+            if sum == 0 then cv.b else ur_im_dot(cv.b, o, ch(0) + 256 * ch(1) + 65536 * ch(2), sum / 65536 * m.op / 256)) in
+        ur_im_go(cv, q, m, y, x + 1)
+fn ur_im_dot(b, o, c, a) = if a == 0 then b else ur_dot(b, o, c, a)
+fn ur_scaled(t, c) =
+    let r = (if c.r <= 0 then 1000 else c.r) in
+    {m: if r == 1000 then t.m else t.m * r / 1000, ox: ur_x(t, c.x), oy: ur_y(t, c.y), sn: if r == 1000 then t.sn else 0, k: t.k}
+fn ur_run(x, cv, xs, t, st, ks, image) = match xs
+    Nil        => 0
+    Cons(c, r) =>
+        if c.k == "push" then ur_run(x, cv, r, ur_scaled(t, c), Cons(t, st), ks, image)
+        else if c.k == "pop" then (match st
+            Nil          => ur_run(x, cv, r, t, st, ks, image)
+            Cons(p, st2) => ur_run(x, cv, r, {m: p.m, ox: p.ox, oy: p.oy, sn: p.sn, k: t.k}, st2, ks, image))
+        else if c.k == "clip" then (let k = ur_cut(t.k, ur_fdiv(ur_x(t, c.x) + 128, 256), ur_fdiv(ur_y(t, c.y) + 128, 256), ur_fdiv(ur_x(t, c.x + ur_max(0, c.w)) + 128, 256), ur_fdiv(ur_y(t, c.y + ur_max(0, c.h)) + 128, 256)) in ur_run(x, cv, r, {m: t.m, ox: t.ox, oy: t.oy, sn: t.sn, k: k}, st, Cons(t.k, ks), image))
+        else if c.k == "unclip" then (match ks
+            Nil          => ur_run(x, cv, r, t, st, ks, image)
+            Cons(k, ks2) => ur_run(x, cv, r, {m: t.m, ox: t.ox, oy: t.oy, sn: t.sn, k: k}, st, ks2, image))
+        else
+            let z = (if c.k == "rect" then ur_c_rect(cv, t, c)
+                else if c.k == "text" then ur_c_text(x, cv, t, c)
+                else if c.k == "border" then ur_c_border(cv, t, c)
+                else if c.k == "line" then ur_c_line(cv, t, c)
+                else if c.k == "path" then ur_c_path(cv, t, c)
+                else if c.k == "curve" then ur_c_curve(cv, t, c)
+                else if c.k == "shadow" then ur_c_shadow(cv, t, c)
+                else if c.k == "image" then (let im = image(ur_head(c.d, 0)) in if im.w <= 0 or c.w <= 0 or c.h <= 0 then 0 else ur_c_image(cv, t, c, im))
+                else 0) in
+            ur_run(x, cv, r, t, st, ks, image)
+## paints the list on cv {b, w, h} at a scale, inside the box k. image(handle) -> {b, w, h}, w = 0 when there is none
+fn ur_draw(x, cv, xs, dpi, k, image) = ur_run(x, cv, xs, {m: dpi * 1048576 / 24, ox: 0, oy: 0, sn: 1, k: ur_cut({l: 0, t: 0, r: cv.w, b: cv.h}, k.l, k.t, k.r, k.b)}, Nil, Nil, image)
