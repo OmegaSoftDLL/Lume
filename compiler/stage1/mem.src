@@ -3,18 +3,33 @@
 ##   unsafe mem.read_volatile(ptr[u8](0xB8000))     and unsafe mem.write_volatile(p, v): the compiler makes them, of the size of the type
 ##   const keys = mem.ring(64)               keys.push_nonblocking(code): false when it is full; keys.take(): an option
 ##   const table = mem.current_pages()          unsafe table.install(own page, at): the frame of a cap[Page] at the address `at`
+##   mem.turns(state, step)                  the loop of a kernel that never ends, in a heap that does not fill
 ## What these keep is in the static memory of the program (64 KiB), so that an interrupt takes no memory of the heap. The first 64 bytes of it hold
-## what std.os.cap counts and how much of the rest is taken.
-## The heap of a kernel is one stretch that is used again from the beginning when it ends (about 1 MiB). A loop that never ends gives what it keeps to
-## unsafe mem.settle(state) in each turn: the answer is a copy in a place of its own (2 MiB), and every other value made before is gone
+## what std.os.cap counts, how much of the rest is taken, and where the last ring is.
+## The heap of a kernel is one stretch of almost 2 MiB. It is not used again by itself: when it is full the kernel stops with a message.
+## mem.turns gives it back, and is safe. unsafe mem.settle(v) gives everything back at once: the answer is v at its new place, and every
+## other value made before is gone (what the constants hold and what krn_slot_write keeps stay).
+
+## The loop of a kernel. step(state) answers Some(the state of the next turn), or None to end; the answer is the last state. What a turn
+## made and did not leave in the state is given back between two turns. What was made before the loop stays where it is, so the step may
+## use it. An array or a cell made before the loop that is changed to hold a value of a turn keeps the memory of the turns from being given back
+fn turns(state: any, step: any) -> any
+    (unsafe __lume_kloop(1, 0))
+    mem_turns(state, step)
+priv fn mem_turns(state: any, step: any) -> any = match step(state)
+    Some(next) => mem_turns((unsafe __lume_kloop(2, next)), step)
+    None       => (unsafe __lume_kloop(3, state))
 fn settle(v: any) -> any / {unsafe} = __lume_ksettle(v)
 
 ## n bytes that begin at a multiple of `unit`, with zeros
 fn mem_take(n: int, unit: int) -> int
     let a = static_arena_addr()
+    let cap = static_arena_cap()
+    if n <= 0 or n > cap or unit <= 0 or unit > cap
+        ctfail("mem: {n} bytes at a multiple of {unit} were asked of the static memory, which has {cap}\n")
     let used = (unsafe mmio_volatile_read64(a + 8))
     let at_ = ((a + (if used < 64 then 64 else used)) + unit - 1) / unit * unit
-    if at_ + n > a + static_arena_cap()
+    if at_ + n > a + cap
         ctfail("mem: the static memory has no {n} bytes left\n")
     (unsafe mmio_volatile_write64(a + 8, at_ + n - a))
     (unsafe mem_zero(at_, at_ + n))
@@ -25,51 +40,79 @@ unsafe fn mem_zero(a: int, end_: int) -> int
         p += 1
     a
 
-## one who puts (an interrupt) and one who takes: each writes its own count only
+## one who puts (an interrupt) and one who takes: each writes its own count only. The memory of a ring: how many were put, how many were
+## taken, how many it holds, the ring made before it, and then the numbers. A Ring is a record that a program can write by hand, so each
+## use looks for its address among the rings that ring() made, and the size is the one in the memory
 type Ring = record
     at_: int
     size: int
-fn ring(size: int) -> Ring = Ring(at_: mem_take(size * 8 + 16, 8), size: size)
+fn ring(size: int) -> Ring
+    if size <= 0 or size > 8188
+        ctfail("mem: a ring holds 1 to 8188 numbers, not {size}\n")
+    let r = mem_take(size * 8 + 32, 8)
+    let last = static_arena_addr() + 16
+    (unsafe mmio_volatile_write64(r + 16, size))
+    (unsafe mmio_volatile_write64(r + 24, mmio_volatile_read64(last)))
+    (unsafe mmio_volatile_write64(last, r))
+    Ring(at_: r, size: size)
+priv fn mem_ring(at_: int, r: int) -> int =
+    if r == at_ and r != 0 then r
+    else if r == 0 then ctfail("mem: {at_} is not a ring that mem.ring made\n")
+    else mem_ring(at_, (unsafe mmio_volatile_read64(r + 24)))
+priv fn mem_ring_of(at_: int) -> int = mem_ring(at_, (unsafe mmio_volatile_read64(static_arena_addr() + 16)))
 impl Ring
     fn push_nonblocking(self, v: int) -> bool
-        let put = (unsafe mmio_volatile_read64(self.at_))
-        if put - (unsafe mmio_volatile_read64(self.at_ + 8)) >= self.size
+        let r = mem_ring_of(self.at_)
+        let size = (unsafe mmio_volatile_read64(r + 16))
+        let put = (unsafe mmio_volatile_read64(r))
+        if put - (unsafe mmio_volatile_read64(r + 8)) >= size
             return false
-        (unsafe mmio_volatile_write64(self.at_ + 16 + put % self.size * 8, v))
-        (unsafe mmio_volatile_write64(self.at_, put + 1))
+        (unsafe mmio_volatile_write64(r + 32 + put % size * 8, v))
+        (unsafe mmio_volatile_write64(r, put + 1))
         true
     fn take(self) -> any
-        let taken = (unsafe mmio_volatile_read64(self.at_ + 8))
-        if taken >= (unsafe mmio_volatile_read64(self.at_))
+        let r = mem_ring_of(self.at_)
+        let taken = (unsafe mmio_volatile_read64(r + 8))
+        if taken >= (unsafe mmio_volatile_read64(r))
             return None
-        let v = (unsafe mmio_volatile_read64(self.at_ + 16 + taken % self.size * 8))
-        (unsafe mmio_volatile_write64(self.at_ + 8, taken + 1))
+        let v = (unsafe mmio_volatile_read64(r + 32 + taken % (unsafe mmio_volatile_read64(r + 16)) * 8))
+        (unsafe mmio_volatile_write64(r + 8, taken + 1))
         Some(v)
-    fn len(self) -> int = (unsafe mmio_volatile_read64(self.at_)) - (unsafe mmio_volatile_read64(self.at_ + 8))
+    fn len(self) -> int
+        let r = mem_ring_of(self.at_)
+        (unsafe mmio_volatile_read64(r)) - (unsafe mmio_volatile_read64(r + 8))
 
-## the four levels the processor goes through (Intel SDM vol. 3, 5.5): the tables that are missing are made here
+## the four levels the processor goes through (Intel SDM vol. 3, 5.5): the tables that are missing are made here. An address of the upper half
+## (0xFFFF_8000_0000_0000 on) is a negative number, and so is an entry with bit 63 (no code): their parts are bits, not quotients
 type PageTable = record
     root: int
-fn current_pages() -> PageTable = PageTable(root: cpu_read_cr3() / 4096 * 4096)
-fn mem_frame(entry: int) -> int = entry / 4096 % 1099511627776 * 4096
-unsafe fn mem_level(table: int, at_: int, span: int) -> int
-    let e = table + at_ / span % 512 * 8
+fn current_pages() -> PageTable = PageTable(root: mem_frame(cpu_read_cr3()))
+## bits 12 to 51 of an entry: the frame it stands for
+fn mem_frame(entry: int) -> int = bit_and(entry, 4503599627366400)
+## the place of an address in the table of a level, whose entries stand for 2^shift bytes each
+priv fn mem_index(at_: int, shift: int) -> int = bit_and(bit_shr(at_, shift), 511)
+## bits 47 to 63 of an address are all equal; the processor refuses any other
+priv fn mem_canonical(at_: int) -> bool = let h = bit_shr(at_, 47) in h == 0 or h == 0 - 1
+unsafe fn mem_level(table: int, at_: int, shift: int) -> int
+    let e = table + mem_index(at_, shift) * 8
     let v = mmio_volatile_read64(e)
-    if v % 2 == 0
+    if bit_and(v, 1) == 0
         let t = mem_take(4096, 4096)
         mmio_volatile_write64(e, t + 3)
         return t
-    if v / 128 % 2 == 1
+    if bit_and(v, 128) != 0
         ctfail("mem: the address {at_} is of a large page already\n")
     mem_frame(v)
 impl PageTable
     ## 0, or the program stops: an address that has a page already is not given another
     fn install(self, page: own any, at_: int) -> int / {unsafe}
-        if at_ % 4096 != 0
+        if bit_and(at_, 4095) != 0
             ctfail("mem: {at_} is not the beginning of a page\n")
-        let t = (unsafe mem_level(mem_level(mem_level(self.root, at_, 549755813888), at_, 1073741824), at_, 2097152))
-        let e = t + at_ / 4096 % 512 * 8
-        if (unsafe mmio_volatile_read64(e)) % 2 == 1
+        if not mem_canonical(at_)
+            ctfail("mem: {at_} is not an address of this processor: bits 47 to 63 differ\n")
+        let t = (unsafe mem_level(mem_level(mem_level(self.root, at_, 39), at_, 30), at_, 21))
+        let e = t + mem_index(at_, 12) * 8
+        if bit_and((unsafe mmio_volatile_read64(e)), 1) == 1
             ctfail("mem: {at_} has a page\n")
         (unsafe mmio_volatile_write64(e, page.of.frame + 3))
         let z = (unsafe cpu_invlpg(at_))

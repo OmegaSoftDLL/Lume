@@ -658,7 +658,12 @@ pub fn _start() -> never / {interrupt} …
   and `for p in ps` work as with a list.
 - `var x: T = undefined`: no first value; reading it before `x = ..` is `[T0614]`, or stops with the line where the compiler cannot tell.
 - A chain of `map`, `filter`, `sum` and `fold` with simple functions walks the list once.
-- `mem.settle(v)` keeps only v in a kernel with a loop that never ends. Images up to 416 KiB, and a stack of 64 KiB.
+- The heap of a kernel (almost 2 MiB) is never used again by itself: a full one stops the kernel with a message. `mem.turns(state, step)` is the loop of a kernel that never ends: `step(state)` answers `Some(next)` or `None`, and what a turn made and did not leave in the state is given back. `unsafe mem.settle(v)` keeps only v. Images up to 416 KiB, and a stack of 64 KiB with a page that nothing has below it.
+- `@stack_bound(N)` before a function: with everything it calls it needs at most N bytes of stack, or the build fails with the number it
+  needs (`[E0211]`). The function is `@no_alloc` too, has at most 6 parameters, and stops with a message when it is given a number that does
+  not fit 63 bits. The number is read from the machine code of the program: x86-64 for Linux, Windows and macOS, and kernels. The other targets
+  and `--protect` refuse the attribute (`[E0212]`). The frames of signals and interrupts, and the path of a program that is ending with a
+  message, are not in the number. `lume check` does not measure.
 - A library (`-o x.dll`, `.so`, `.dylib`) runs its top level once, at the first call of one of its functions.
 
 ---
@@ -859,7 +864,7 @@ an `int` into a `bool`. Tests: `w14_strict_types`.
 
 ### 19.6 Attributes
 An attribute is `@name` or `@name(args)` on the line(s) before the item. The names with a meaning in `lumec`:
-`@bound(cycles: n)`, `@no_alloc`, `@secret`, `@freestanding`, `@interrupt`, `@export`, `@protect` (before `fn`,
+`@bound(cycles: n)`, `@no_alloc`, `@stack_bound(n)`, `@secret`, `@freestanding`, `@interrupt`, `@export`, `@protect` (before `fn`,
 `pub fn`, `total fn`, `pub total fn` and `extern .. fn`), `@gc` / `@soa` (before `type`), `@capability` / `@grant`,
 `@link` / `@need` (module level). The names this specification reserves for later stages are read and have no
 effect in Stage 1: `@repr @schedule @autotune @derive @inline @noinline @cold @deprecated @test @bench @target @mmio

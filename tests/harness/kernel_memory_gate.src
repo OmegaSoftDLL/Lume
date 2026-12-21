@@ -1,0 +1,81 @@
+## kernel_memory_gate.src -- the memory of a kernel, on the machine: each program of tests/kernel is built, checked as an image, and started in
+## QEMU, and what it writes on its serial port and the status it ends with are compared.
+##   lume run tests/harness/kernel_memory_gate.src            from the root of the repository
+## LUME_BIN names the driver. LUME_KERNEL_IMAGES is a folder for the images: those that are there are not built again, so a machine that has the
+## compiler can build them and one that has QEMU can start them. Without a QEMU the images are built and checked, and the gate says that
+## no kernel was started.
+use std/process
+
+fn driver() -> str = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn folder() -> str = let e = os_getenv("LUME_KERNEL_IMAGES") in if e == "" then "build/kernel_memory_gate.{os_getpid()}" else e
+fn qemu() -> str
+    for d in ["/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/"]
+        if fs_path_exists(d + "qemu-system-x86_64") == 1
+            return d + "qemu-system-x86_64"
+    ""
+fn told(name: str, ok: bool, said: str) -> int
+    print (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + said)
+    if ok then 0 else 1
+
+type Case = record
+    name: str
+    src: str
+    which: str
+    says: any
+    ends: int
+## `ends` is what QEMU answers: 1 when the program wrote 0 to the exit device, 7 after an error (3), 25 when the heap is full (12)
+fn cases() -> any = [
+    Case(name: "turns_long", src: "turns_long", which: "", says: ["turns 200000, 199999 200, depth 20, 199999 a name made before the loop, 9000000000000000000\n", "inside 2000 40000, 300\n"], ends: 1),
+    Case(name: "settle_values", src: "settle_values", which: "", says: ["true x 3 two 3 in\n", "true x 1300 two 3 in\n", "kept from the turn 300 300\n"], ends: 1),
+    Case(name: "heap_full", src: "heap_full", which: "", says: ["begins\n", "lume: the heap of the kernel is full: "], ends: 25),
+    Case(name: "no_memory_there", src: "stops", which: "1", says: ["begins\n", "lume: an address that no memory is at was read or written\n"], ends: 7),
+    Case(name: "division", src: "stops", which: "2", says: ["begins\n", "lume: division by zero\n"], ends: 7),
+    Case(name: "index", src: "stops", which: "3", says: ["begins\n", "lume: list index out of bounds\n"], ends: 7),
+    Case(name: "ring_of_a_negative_size", src: "stops", which: "4", says: ["begins\n", "mem: a ring holds 1 to 8188 numbers, not -4\n"], ends: 7),
+    Case(name: "ring_written_by_hand", src: "stops", which: "5", says: ["begins\n", "mem: 3000000 is not a ring that mem.ring made\n"], ends: 7),
+    Case(name: "stack_too_deep", src: "stops", which: "6", says: ["begins\n"], ends: 0),
+    Case(name: "page_not_aligned", src: "stops", which: "7", says: ["begins\n", "mem: 1073741825 is not the beginning of a page\n"], ends: 7),
+    Case(name: "address_not_of_the_processor", src: "stops", which: "8", says: ["begins\n", "is not an address of this processor: bits 47 to 63 differ\n"], ends: 7),
+    Case(name: "page_of_the_upper_half", src: "stops", which: "9", says: ["begins\n", "went on 4242\n"], ends: 1),
+    Case(name: "write_into_the_program", src: "stops", which: "10", says: ["begins\n", "went on 0\n"], ends: 1)
+]
+fn image(c: Case) -> str = folder() + "/" + c.name + ".kernel"
+fn built(c: Case) -> str
+    let img = image(c)
+    if fs_path_exists(img) == 1
+        return ""
+    let text = fs_read_file("tests/kernel/{c.src}.lume")
+    let src = folder() + "/" + c.name + ".lume"
+    fs_write_sync(src, if c.which == "" then text else text.replace("const WHICH = 1\n", "const WHICH = {c.which}\n"))
+    let rc = os_run_capture(driver(), ["build", src, "-o", img], folder() + "/out", folder() + "/err")
+    if rc == 0 and fs_path_exists(img) == 1 then "" else "not built: " + fs_read_file(folder() + "/out") + fs_read_file(folder() + "/err")
+## the image ends with the mark of a boot sector in its first 512 bytes
+fn sound(img: str) -> bool = let b = fs_read_file(img) in count(b) > 1024 and ord_at(b, 510) == 85 and ord_at(b, 511) == 170
+fn missing(s: str, parts: any) -> str
+    for p in parts
+        if not s.contains(p)
+            return p
+    ""
+fn started(c: Case) -> int
+    let out = folder() + "/" + c.name + ".serial"
+    let rc = os_run_capture_timeout(qemu(), ["-drive", "format=raw,file=" + image(c), "-serial", "stdio", "-display", "none", "-no-reboot", "-monitor", "none", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"], out, folder() + "/qerr", 120000)
+    let s = fs_read_file(out)
+    let m = missing(s, c.says)
+    let st = (if rc >= 256 then rc / 256 else rc)
+    told(c.name, m == "" and st == c.ends, "status {st} for {c.ends}, without `{m}`: {s} {fs_read_file(folder() + "/qerr")}")
+
+fn main()
+    fs_mkdir(folder())
+    var bad = 0
+    var ran = 0
+    for c in cases()
+        let e = built(c)
+        if e != "" or not sound(image(c))
+            bad += told(c.name, false, if e == "" then "the image is not one of a kernel" else e)
+        else if qemu() != ""
+            bad += started(c)
+            ran += 1
+    print (if qemu() == "" then "  no qemu-system-x86_64 on this machine: the images were built, no kernel was started" else "  {ran} kernels started")
+    print (if bad == 0 then "KERNEL MEMORY GATE: OK" else "KERNEL MEMORY GATE: FAILED")
+    os_exit(if bad == 0 then 0 else 1)
+main()
