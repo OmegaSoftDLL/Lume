@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Arenas: references checked at every use, handles that die with their arena, zeroed bytes after a reset. Fixed: a heap value named only from an unaligned arena block could be freed; the capacity check of `arena_new` overflowed on huge sizes; an arena marked secret while frozen stayed compressed.
+- std/sync: `shared_words` and `shared_box`, memory that processes change together without a data race and that survives a killed holder; `atomic` without a lock, its memory given back; a closed guard refuses use; `with` and `update` give the lock back on an error. observe: a series made by two processes at once is one.
+- `with alloc = arena in body` is real: the body's memory is budgeted, freed and zeroed when it ends; secret arenas use locked chunks on Linux.
 - `lume debug --replay`: a program that goes back in time (`step`, `back`, `goto`, `change NAME`), and `std/replay`.
 - `std/hotswap`: functions of a running program changed for new ones, and back. `std/embed` and `embed_c`: Lume as the language of scripts of another program, from Lume or from C.
 - `lume build FILE --fn=NAME -o NAME.v` (`std/hdl`): a function as a circuit. `lume doc FOLDER` makes the pages of a package and runs the examples in its comments. `lume pkg publish`

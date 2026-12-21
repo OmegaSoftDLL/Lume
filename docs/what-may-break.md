@@ -9,6 +9,9 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 Since 2026.51.25.
 
 - `os_keychain_available()` answers 0 in a Windows logon session without a vault (one opened by ssh, a service account without its profile); it answered 1 and the put failed. `use keychain` answers "unavailable" there, as before.
+- Arenas. `arena_alloc` asks `unsafe` ([E0201]). Use `arena_take` and the `arena_*` readers and writers, or `(unsafe arena_alloc(..))` when a function of C needs the address. The handle of an arena is no longer 1 to 4: do not compute or store it as a slot number. A destroyed handle always stops. Blocks begin at multiples of 8, so many small odd-sized blocks fill an arena sooner. `LUME_ARENA_COLD` no longer freezes an arena that gave an address with `arena_alloc`.
+- Memory shared between processes. `Atomic.update(f)` may call f more than once. `Atomic.words` and `par_queue()` are not buffers any more: they cannot be sent between processes, nor be the result of a `par for` body. A guard used after `close()` stops the program. `oidc.mem` is a shared_box; the observe handle has a new field `mk`, `ob_read` lost a parameter.
+- `with alloc = x`: x must be a live arena of std/arena; any other value (0, or the record of std/ownership's arena_new) now stops with 'invalid arena handle', exit 12. The body is held to the arena's capacity. @freestanding code is unchanged.
 
 ## 2026.51.25
 
