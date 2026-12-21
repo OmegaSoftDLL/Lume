@@ -1,0 +1,433 @@
+## compiler/stage1/rt/rt_x.src - who runs the Lume code of a program or of a library that exports functions to C.
+##
+## The runtime keeps one heap and no state for each thread, so one thread at a time runs Lume code, and it holds the lock while it does:
+##   - the main thread of a program holds it from its start (__rt_x_main);
+##   - a call of an exported function takes it on the way in and gives it back on the way out (__rt_x_enter / __rt_x_leave);
+##   - who calls C, or the system for something that waits (a sleep, a read, a poll, the end of a child), gives it back for
+##     as long as that lasts (__rt_x_park / __rt_x_unpark). So a callback on another thread runs then, never in the middle of
+##     Lume code, and a main thread that waits in C for that callback does not stop it.
+## Each of the two makes a record (kept outside the stacks: a failure that leaves a call jumps over them), and what the runtime
+## knows about the thread goes in it: the top of its stack, its open tries, its coroutine. A thread that comes in from outside
+## starts with none of them, so a failure of its own never jumps into the stack of another thread.
+## The collector runs with the stacks of the threads that wait in the system (their arguments are on their stacks). While one of
+## them is inside C, which may hold addresses the collector cannot see, it waits, but for a callback on that same thread.
+##
+## The five registers a routine keeps for its caller are copied too (__rt_x_regs): a value may be only there.
+##
+## __rt_x (nothing uses it in a program without exports): 0 the lock, 8 its holder, 16 1 when the rules above are on, 24 1 in a program
+## without a thread pointer, 32 the entry that runs, 40 the records of who waits, 48 counts the changes of thread, 56 the free records,
+## 64 the pages they are in, 72 1 while the collector is held, 80 its state before that, 88 somebody waits for the lock, 96 the answer of
+## a call __rt_x_pre made itself, 104 the main thread, 112 .. 127 a time of 50 microseconds, 128 .. 143 the clock, 144 one descriptor of a poll, 152 the stack of
+## the routine that waits, 160 1 when a library has to run its top level, 168 1 when a call has an address of an arena, 176 .. 215 the five registers
+##
+## a record (1792 bytes): 0 its kind (1 an entry, 2 who waits, 3 an entry of the thread that already holds the lock), 8 next, 16 the one before,
+## 24 the thread, 32 the entry that ran, 40 the wait an entry comes from, 48 the count of changes, 56 the coroutine outside, 64 .. 127 what
+## the runtime knows (top of the stack, open tries, five words of the coroutines, the message of the last failure), 128 the tries, 512 their
+## registers, 1192 their coroutines, 1328 their entries, 1472 a time, 1488 the stack pointer, 1496 1 when the collector may run meanwhile,
+## 1504 the five registers, 1544 the bytes of an address of the network
+
+fn rx(o) = sym_addr("__rt_x") + o
+fn rx_cp(to, from, n) = if n <= 0 then 0 else let a = store64(to, load64(from)) in rx_cp(to + 8, from + 8, n - 8)
+
+## the registers of who calls the routine that waits, and the place its stack has reached (512 bytes below it are looked at too: its own frame)
+fn __rt_x_regs() = regs_save(sym_addr("__rt_x") + 176)
+
+## --- the lock ------------------------------------------------------------------------------------------------------------
+fn rx_take(tid, k) =
+    if __rt_x_swap(rx(0), 1) == 0 then
+        store64(rx(8), tid)
+    else
+        let w = store64(rx(88), 1) in
+        let s = (if k > 100 then rx_wait50() else 0) in
+        rx_take(tid, k + 1)
+fn rx_wait50() =
+    let a = store64(rx(112), 0) in
+    let b = store64(rx(120), 50000) in
+    sys_call(35, rx(112), 0, 0, 0, 0)
+## who comes back from C lets the others that wait have a turn first
+fn rx_back(tid) =
+    let w = (if load64(rx(88)) != 0 then rx_turn(store64(rx(88), 0)) else 0) in
+    rx_take(tid, 0)
+fn rx_turn(z) = rx_wait50()
+fn rx_give() =
+    let a = store64(rx(32), 0) in
+    let b = store64(rx(8), 0) in
+    store64(rx(0), 0)
+fn __rt_x_main() =
+    if load64(rx(0)) != 0 then
+        0
+    else
+        let t = load64(rx(104)) in
+        let a = (if t == 0 then store64(rx(24), 1) else 0) in
+        let b = store64(rx(8), if t == 0 then 1 else t) in
+        let c = store64(rx(16), 1) in
+        store64(rx(0), 1)
+
+## --- the records ---------------------------------------------------------------------------------------------------------
+fn rx_rec() =
+    let f = load64(rx(56)) in
+    if f == 0 then
+        rx_page(sys_call(9, 0, 65536, 3, 34, 0 - 1))
+    else
+        let a = store64(rx(56), load64(f + 8)) in
+        f
+fn rx_page(p) =
+    if p < 0 then
+        __rt_alloc_oom()
+    else
+        let a = store64(p, load64(rx(64))) in
+        let b = store64(rx(64), p) in
+        let c = rx_links(p + 64 + 1792, p + 65536 - 1792) in
+        p + 64
+fn rx_links(r, e) = if r > e then 0 else let a = rx_free(r) in rx_links(r + 1792, e)
+fn rx_free(r) =
+    let a = store64(r + 8, load64(rx(56))) in
+    store64(rx(56), r)
+fn rx_ins(r) =
+    let h = load64(rx(40)) in
+    let a = store64(r + 8, h) in
+    let b = store64(r + 16, 0) in
+    let c = (if h != 0 then store64(h + 16, r) else 0) in
+    store64(rx(40), r)
+fn rx_del(r) =
+    let n = load64(r + 8) in
+    let p = load64(r + 16) in
+    let a = (if n != 0 then store64(n + 16, p) else 0) in
+    if p != 0 then store64(p + 8, n) else store64(rx(40), n)
+## the last wait of a thread, 0 when it has none
+fn rx_mine(r, tid) = if r == 0 then 0 else if load64(r + 24) == tid then r else rx_mine(load64(r + 8), tid)
+## another thread is inside C
+fn rx_other(r, tid) = if r == 0 then 0 else if load64(r + 24) != tid and load64(r + 1496) == 0 then 1 else rx_other(load64(r + 8), tid)
+fn rx_hold(tid) =
+    let h = rx_other(load64(rx(40)), tid) in
+    let q = load64(rx(72)) in
+    if h != 0 and q == 0 then
+        let a = store64(rx(80), load64(sym_addr("__gc_off"))) in
+        let b = store64(sym_addr("__gc_off"), 1) in
+        store64(rx(72), 1)
+    else if h == 0 and q != 0 then
+        let c = store64(sym_addr("__gc_off"), load64(rx(80))) in
+        store64(rx(72), 0)
+    else
+        0
+## gc_library() of a thread that runs while another one is inside C: the collector is on from the moment nobody is
+fn __rt_x_gclib() =
+    if load64(rx(72)) != 0 and load64(rx(80)) == 2 then
+        store64(rx(80), 0) + 1
+    else if load64(rx(72)) != 0 and load64(rx(80)) == 0 then
+        1
+    else
+        0
+
+## what the runtime knows about the thread that runs, to a record and back
+fn rx_save(r) =
+    let n = load64(sym_addr("__rt_try_n")) in
+    let a = store64(r + 64, load64(sym_addr("__gc_stack_top"))) in
+    let b = store64(r + 72, n) in
+    let c = store64(r + 80, load64(sym_addr("__rt_co_base"))) in
+    let d = store64(r + 88, load64(sym_addr("__rt_co_val"))) in
+    let e = store64(r + 96, load64(sym_addr("__rt_co_root"))) in
+    let f = store64(r + 104, load64(sym_addr("__rt_co_k"))) in
+    let g = store64(r + 112, load64(sym_addr("__rt_co_st"))) in
+    let h = store64(r + 120, load64(sym_addr("__rt_try_msg"))) in
+    let i = store64(r + 48, load64(rx(48))) in
+    if n <= 0 then 0 else rx_tries(r, n)
+fn rx_tries(r, n) =
+    let a = rx_cp(r + 128, sym_addr("__rt_try_stk"), n * 24) in
+    let b = rx_cp(r + 512, sym_addr("__rt_try_regs"), n * 40) in
+    let c = rx_cp(r + 1192, sym_addr("__rt_try_co"), n * 8) in
+    rx_cp(r + 1328, sym_addr("__rt_try_x"), n * 8)
+fn rx_load(r) =
+    let n = load64(r + 72) in
+    let a = store64(sym_addr("__gc_stack_top"), load64(r + 64)) in
+    let b = store64(sym_addr("__rt_try_n"), n) in
+    let c = store64(sym_addr("__rt_co_base"), load64(r + 80)) in
+    let d = store64(sym_addr("__rt_co_val"), load64(r + 88)) in
+    let e = store64(sym_addr("__rt_co_root"), load64(r + 96)) in
+    let f = store64(sym_addr("__rt_co_k"), load64(r + 104)) in
+    let g = store64(sym_addr("__rt_co_st"), load64(r + 112)) in
+    let h = store64(sym_addr("__rt_try_msg"), load64(r + 120)) in
+    let i = rx_cp(sym_addr("__rt_try_stk"), r + 128, n * 24) in
+    let j = rx_cp(sym_addr("__rt_try_regs"), r + 512, n * 40) in
+    let k = rx_cp(sym_addr("__rt_try_co"), r + 1192, n * 8) in
+    let l = rx_cp(sym_addr("__rt_try_x"), r + 1328, n * 8) in
+    rx_other_now()
+fn rx_other_now() = store64(rx(48), load64(rx(48)) + 1)
+
+## --- a call of an exported function: fp is the frame of its stub, the answer goes back to __rt_x_leave ------------------------------
+fn __rt_x_enter(fp, tid) =
+    if load64(rx(8)) == tid and load64(rx(0)) != 0 then
+        rx_again(rx_rec())
+    else
+        let a = rx_take(tid, 0) in
+        let i = (if load64(sym_addr("__gc_lo")) == 0 then rx_start() else 0) in
+        let b = store64(rx(16), 1) in
+        let r = rx_rec() in
+        let p = rx_mine(load64(rx(40)), tid) in
+        let c = store64(r, 1) in
+        let d = store64(r + 24, tid) in
+        let e = store64(r + 32, 0) in
+        let f = store64(r + 40, p) in
+        let g = (if p != 0 then rx_ent_same(r, p) else rx_ent_new(r, fp)) in
+        let h = store64(rx(32), r) in
+        let j = rx_hold(tid) in
+        r
+## the first call of a library: its runtime starts here, its top level in the stub (that needs the record)
+fn rx_start() = let a = __lume_lib_init() in store64(rx(160), 1)
+fn rx_again(r) =
+    let a = store64(r, 3) in
+    let b = store64(r + 32, load64(rx(32))) in
+    store64(rx(32), r)
+## C that this thread called calls back: its stack goes on, its tries are open, but a coroutine outside of C cannot be stopped from here
+fn rx_ent_same(r, p) =
+    let a = (if load64(p + 48) != load64(rx(48)) then rx_load(p) else 0) in
+    let b = store64(r + 56, load64(sym_addr("__rt_co_base"))) in
+    store64(sym_addr("__rt_co_base"), 0)
+fn rx_ent_new(r, fp) =
+    let a = store64(r + 64, load64(sym_addr("__gc_stack_top"))) in
+    let b = store64(sym_addr("__gc_stack_top"), fp) in
+    let c = store64(sym_addr("__rt_try_n"), 0) in
+    let d = store64(sym_addr("__rt_co_base"), 0) in
+    if load64(rx(40)) == 0 then
+        0
+    else
+        let e = store64(sym_addr("__rt_co_val"), 0) in
+        let f = store64(sym_addr("__rt_co_root"), 0) in
+        let g = store64(sym_addr("__rt_co_k"), 0) in
+        rx_other_now()
+fn __rt_x_leave(r) =
+    if load64(r) == 3 then
+        let a = store64(rx(32), load64(r + 32)) in
+        rx_free(r)
+    else
+        let p = load64(r + 40) in
+        let b = (if p != 0 then rx_lv_same(r, p) else store64(sym_addr("__gc_stack_top"), load64(r + 64))) in
+        let c = rx_free(r) in
+        rx_give()
+fn rx_lv_same(r, p) =
+    let a = store64(sym_addr("__rt_co_base"), load64(r + 56)) in
+    rx_save(p)
+
+## --- out of Lume code and back: sp is the stack pointer of who calls, every value it still needs is above it ----------------------
+fn __rt_x_park(tid, sp, ok) =
+    let r = rx_rec() in
+    let a = store64(r, 2) in
+    let b = store64(r + 24, tid) in
+    let c = store64(r + 32, load64(rx(32))) in
+    let d = store64(r + 1488, sp) in
+    let e = store64(r + 1496, ok) in
+    let i = rx_cp(r + 1504, rx(176), 40) in
+    let f = rx_save(r) in
+    let g = rx_ins(r) in
+    let h = rx_give() in
+    r
+fn __rt_x_unpark(r) =
+    let a = rx_back(load64(r + 24)) in
+    let b = rx_del(r) in
+    let c = (if load64(r + 48) != load64(rx(48)) then rx_load(r) else 0) in
+    let d = store64(rx(32), load64(r + 32)) in
+    let e = rx_hold(load64(r + 24)) in
+    rx_free(r)
+## a failure goes to a try opened when the entry t ran: the entries and the waits it leaves are undone. The lock stays with this thread,
+## and nothing is read back from the records: the try puts back what it knows
+fn __rt_x_unwind(t) =
+    let r = load64(rx(32)) in
+    if r == t or r == 0 then
+        0
+    else if load64(r) == 3 then
+        let a = store64(rx(32), load64(r + 32)) in
+        let b = rx_free(r) in
+        __rt_x_unwind(t)
+    else if load64(r + 40) == 0 then
+        0
+    else
+        let p = load64(r + 40) in
+        let c = store64(rx(32), load64(p + 32)) in
+        let d = rx_del(p) in
+        let e = rx_free(p) in
+        let f = rx_free(r) in
+        let g = rx_hold(load64(rx(8))) in
+        __rt_x_unwind(t)
+
+## the collector: the stacks of the threads that wait in the system, and what the records hold for them
+fn __rt_x_roots(top) = if load64(rx(40)) == 0 then top else rx_roots(load64(rx(40)), top)
+fn rx_roots(r, top) =
+    if r == 0 then
+        top
+    else
+        rx_roots(load64(r + 8), __gc_scan(r + 64, r + 128, if load64(r + 24) == load64(rx(8)) then top else __gc_scan(bit_and(load64(r + 1488), 0 - 8) - 512, load64(r + 64), __gc_scan(r + 1504, r + 1544, top))))
+
+## the fault handler: 1 when the stack pointer is in a stretch of C, called by a thread that gave the lock back (a try cannot take
+## the program out of there: the lock is not its own, and C may hold locks too)
+fn __rt_x_inc(sp) = if load64(rx(16)) == 0 then 0 else rx_inc(load64(rx(40)), sp, 0, if load64(rx(0)) != 0 and load64(sym_addr("__gc_stack_top")) > sp then load64(sym_addr("__gc_stack_top")) else 0)
+fn rx_inc(r, sp, best, top) =
+    if r == 0 then
+        if best == 0 then 0 else if top != 0 and top < load64(best + 1488) then 0 else 1
+    else if load64(r + 1488) > sp and (best == 0 or load64(r + 1488) < load64(best + 1488)) and rx_runs(load64(rx(32)), r) == 0 then
+        rx_inc(load64(r + 8), sp, r, top)
+    else
+        rx_inc(load64(r + 8), sp, best, top)
+fn rx_runs(e, p) =
+    if e == 0 then
+        0
+    else if load64(e) == 3 then
+        rx_runs(load64(e + 32), p)
+    else if load64(e + 40) == p then
+        1
+    else if load64(e + 40) == 0 then
+        0
+    else
+        rx_runs(load64(load64(e + 40) + 32), p)
+
+## --- a call of the system a program makes (sys_call): lsyscall in 05_codegen comes here -----------------------------------------------
+## __rt_x_pre looks at it first. Its answer: 0 make the call; 1 it was made, what it gave is in __rt_x + 96; else a record: the lock is given
+## back, make the call and take it again. An address in a frozen arena: the system does not fault its pages in, so they come back first; a page it
+## did not find (-EFAULT: an address inside a structure) brings every arena back, and the call is made once more.
+## A program without exported functions and without an arena has nothing to look at
+fn __rt_sysc(n, a, b, c, d, e) = if rx_plain(sym_addr(".Lrt_ar_table") + 16) == 0 then sys_call(n, a, b, c, d, e) else rx_sysc(n, a, b, c, d, e)
+fn rx_plain(t) = bit_or(load64(sym_addr("__rt_x") + 16), bit_or(bit_or(load64(t), load64(t + 24)), bit_or(load64(t + 48), load64(t + 72))))
+fn rx_sysc(n, a, b, c, d, e) =
+    let g = __rt_x_regs() in
+    let s = store64(sym_addr("__rt_x") + 152, frame_ptr()) in
+    let p = __rt_x_pre(n, a, b, c, d, e) in
+    let r = (if p == 1 then load64(sym_addr("__rt_x") + 96) else sys_call(n, a, b, c, d, e)) in
+    let u = (if p > 1 then __rt_x_unpark(p) else 0) in
+    if r == 0 - 14 then rx_again14(n, a, b, c, d, e) else r
+fn rx_again14(n, a, b, c, d, e) = if __rt_az_all(0) == 0 then 0 - 14 else sys_call(n, a, b, c, d, e)
+fn __rt_x_pre(n, a, b, c, d, e) =
+    let t = store64(rx(168), if __rt_az_any(0) == 0 then 0 else rx_thaws(n, a, b, c, d, e)) in
+    if load64(rx(16)) == 0 then
+        0
+    else
+        rx_pre(bit_and(n, 1099511627775), bit_shr(n, 40), a, b, c, d, e)
+fn rx_thaws(n, a, b, c, d, e) =
+    let v = __rt_az_at(a) + __rt_az_at(b) + __rt_az_at(c) + __rt_az_at(d) + __rt_az_at(e) in
+    if n == 1011 or n == 1018 then v + __rt_az_words(b, c) else v
+## s 1: the runtime made the call, with addresses of its own that every thread shares (__rt_x_sc in runtime_core). It is never made without the
+## lock then: what it waits for is asked for in turns, and what is in those places is written again or copied. So it is for the calls the layers of
+## Windows and macOS keep words of their own for
+fn rx_pre(n, s, a, b, c, d, e) =
+    let p = load8(sym_addr(".Lrt_platform")) in
+    if n == 1011 or n == 1018 then
+        rx_direct(0)
+    else if n == 61 then
+        if bit_and(c, 1) != 0 then 0 else rx_child(a, b, c, d)
+    else if n == 35 then
+        if s != 0 then rx_sleep(a) else rx_direct(1)
+    else if n == 42 then
+        if s != 0 then rx_conn(a, b, c) else rx_direct(1)
+    else if n == 45 or n == 43 then
+        if s != 0 then rx_scr(rx_input(a), if n == 43 then b else e) else if n == 43 and p == 119 then rx_input(a) else rx_direct(1)
+    else if n == 0 or n == 1 or n == 44 then
+        if s != 0 then 0 else rx_direct(1)
+    else if n == 7 then
+        if s != 0 or p == 119 then rx_poll(7, a, b, c, d, c, rx_end(c)) else rx_direct(1)
+    else if n == 232 or n == 281 then
+        if s != 0 or p != 108 then rx_poll(n, a, b, c, d, d, rx_end(d)) else rx_direct(1)
+    else if p != 119 and (n == 73 or n == 202 or n == 230) then
+        rx_direct(1)
+    else if p != 119 and (n == 46 or n == 47 or n == 247 or n == 271 or n == 288 or n == 426) then
+        rx_direct(0)
+    else
+        0
+## the collector does not run while the system writes in an arena (it freezes the idle ones)
+fn rx_direct(ok) = __rt_x_park(load64(rx(8)), load64(rx(152)), if load64(rx(168)) != 0 then 0 else ok)
+fn rx_made(r) = let a = store64(rx(96), r) in 1
+## a sleep, and a connection, of the runtime's own: the time and the address are copied before the lock is given back
+fn rx_sleep(t) =
+    let g = __rt_x_regs() in
+    let v = load64(t) in
+    let w = load64(t + 8) in
+    let r = __rt_x_park(load64(rx(8)), frame_ptr(), 1) in
+    let a = store64(r + 1472, v) in
+    let b = store64(r + 1480, w) in
+    let c = sys_call(35, r + 1472, 0, 0, 0, 0) in
+    let u = __rt_x_unpark(r) in
+    rx_made(c)
+fn rx_conn(fd, p, n) =
+    if n > 128 or n <= 0 then
+        0
+    else
+        let g = __rt_x_regs() in
+        let q = rx_rec() in
+        let y = rx_cp(q + 1544, p, n) in
+        let r = __rt_x_park(load64(rx(8)), frame_ptr(), 1) in
+        let c = sys_call(42, fd, q + 1544, n, 0, 0) in
+        let u = __rt_x_unpark(r) in
+        let f = rx_free(q) in
+        rx_made(c)
+## the address of who called, or sent, and its size, as the runtime left them before the wait
+fn rx_scr(v, z) =
+    let a = store64(z, 0) in
+    let b = store64(z + 8, 0) in
+    let c = store64(z + 16, 0) in
+    let d = store64(z + 24, 0) in
+    let e = store64(z + 32, 28) in
+    v
+## a millisecond without the lock
+fn rx_nap() =
+    let g = __rt_x_regs() in
+    let r = __rt_x_park(load64(rx(8)), frame_ptr(), 1) in
+    let a = store64(r + 1472, 0) in
+    let b = store64(r + 1480, 1000000) in
+    let c = sys_call(35, r + 1472, 0, 0, 0, 0) in
+    __rt_x_unpark(r)
+fn rx_child(a, b, c, d) =
+    let r = sys_call(61, a, b, bit_or(c, 1), d, 0) in
+    if r != 0 then
+        rx_made(r)
+    else
+        let z = rx_nap() in
+        rx_child(a, b, c, d)
+fn rx_now() = let r = sys_call(228, 1, rx(128), 0, 0, 0) in load64(rx(128)) * 1000 + load64(rx(136)) / 1000000
+fn rx_end(ms) = if ms <= 0 then 0 else rx_now() + ms
+fn rx_poll(n, a, b, c, d, ms, end) =
+    let r = (if n == 7 then sys_call(7, a, b, 0, 0, 0) else sys_call(n, a, b, c, 0, 0)) in
+    if r != 0 or ms == 0 then
+        rx_made(r)
+    else if ms > 0 and rx_now() >= end then
+        rx_made(0)
+    else
+        let z = rx_nap() in
+        rx_poll(n, a, b, c, d, ms, end)
+## a socket with something to take (or an error to tell): the call that follows does not wait. One that never waits (O_NONBLOCK) is left as it is
+fn rx_input(fd) =
+    let f = sys_call(72, fd, 3, 0, 0, 0) in
+    if f < 0 or bit_and(f, 2048) != 0 then 0 else rx_inp2(fd)
+fn rx_inp2(fd) =
+    let a = store64(rx(144), bit_or(bit_and(fd, 4294967295), 4294967296)) in
+    let r = sys_call(7, rx(144), 1, 0, 0, 0) in
+    if r != 0 then
+        0
+    else
+        let z = rx_nap() in
+        rx_inp2(fd)
+## the standard input of read(), readall() and io_read_byte(); one byte goes through the record, its place is one every thread shares
+fn __rt_x_rd(p, n) =
+    if load64(rx(16)) == 0 then
+        sys_call(0, 0, p, n, 0, 0)
+    else
+        let k = __rt_x_regs() in
+        let r = __rt_x_park(load64(rx(8)), frame_ptr(), 1) in
+        let q = (if n == 1 then r + 1544 else p) in
+        let g = sys_call(0, 0, q, n, 0, 0) in
+        let u = __rt_x_unpark(r) in
+        let w = (if n == 1 and g == 1 then store8(p, load8(q)) else 0) in
+        g
+
+## --- a text C got from an exported function ----------------------------------------------------------------------------------------
+## C has the address of its bytes in the heap. The last 64 are kept alive here (the collector reads these words), whoever asked for them and
+## whatever is called in between: 0 .. 511 the addresses, 512 the next place
+fn __rt_x_keep(p) =
+    let i = load64(sym_addr("__rt_x_txt") + 512) in
+    let a = store64(sym_addr("__rt_x_txt") + 512, bit_and(i + 1, 63)) in
+    store64(sym_addr("__rt_x_txt") + 8 * bit_and(i, 63), p)
+
+## a library that is unloaded: the pages of the records
+fn __rt_x_fini(p) =
+    if p == 0 then
+        0
+    else
+        let n = load64(p) in
+        let u = sys_call(11, p, 65536, 0, 0, 0) in
+        __rt_x_fini(n)

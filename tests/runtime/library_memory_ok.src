@@ -1,0 +1,186 @@
+# tests/runtime/library_memory_ok.src -- the memory of a program that C calls back, on every system (audit M14 and M15):
+#   callbacks of other threads come while the main thread runs Lume code, waits, or is inside C: never two threads in the runtime, and no deadlock
+#   a failure caught by `try` that leaves a call of C gives back everything the call took
+#   a text given to C stays valid for the next 63 texts; the pages of a frozen arena come back before an address goes to the system; the store
+#   of a frozen arena is as small as what is in it, and counts
+## @link c
+use std/arena
+use std/winsys
+
+when target.os == "windows"
+    fn lm_start(f: int, p: int) -> int / {unsafe, ffi, alloc} = ws_callq("kernel32.dll", "CreateThread", [0, 0, f, p, 0, 0])
+    ## 1 when the thread ended within 60 seconds
+    fn lm_join(h: int) -> int / {unsafe, ffi, alloc} = if ws_callq("kernel32.dll", "WaitForSingleObject", [h, 60000]) == 0 then ws_callq("kernel32.dll", "CloseHandle", [h]) else 0
+    fn lm_call(f: int, p: int) -> int / {unsafe, ffi, alloc} = let a = buf_new(8) in let z = buf_set_u64le(a, 0, p) in sys_call(1011, f, buf_addr(a), 1, 0, 0)
+else
+    extern "c" fn pthread_create(t: usize, a: usize, f: usize, p: usize) -> i32
+    extern "c" fn pthread_join(t: usize, r: usize) -> i32
+    fn lm_start(f: int, p: int) -> int / {unsafe, ffi, alloc} = let t = buf_new(8) in if pthread_create(buf_addr(t), 0, f, p) == 0 then buf_get_u64le(t, 0) else 0
+    fn lm_join(h: int) -> int / {unsafe, ffi, alloc} = if pthread_join(h, 0) == 0 then 1 else 0
+    ## C calls the function with p on a thread of its own; what it gives back
+    fn lm_call(f: int, p: int) -> int / {unsafe, ffi, alloc} = let t = lm_start(f, p) in let r = buf_new(8) in if pthread_join(t, buf_addr(r)) == 0 then buf_get_u64le(r, 0) else 0 - 1
+extern "c" fn strlen(p: usize) -> usize
+extern "c" fn qsort(b: usize, n: usize, s: usize, f: usize) -> unit
+
+let lm_box = buf_new(64)
+unsafe fn lm_at(i: int) -> int = mmio_volatile_read64(buf_addr(lm_box) + 8 * i)
+unsafe fn lm_put(i: int, v: int) -> int = let z = mmio_volatile_write64(buf_addr(lm_box) + 8 * i, v) in v
+
+fn lm_list(n: int, acc: any) -> any = if n == 0 then acc else lm_list(n - 1, Cons(n, acc))
+fn lm_sum(xs: any, s: int) -> int = match xs
+    Nil => s
+    Cons(h, t) => lm_sum(t, s + h)
+## k lists of 2000 numbers, how many have a wrong sum
+fn lm_work(k: int, bad: int) -> int = if k == 0 then bad else lm_work(k - 1, if lm_sum(lm_list(2000, Nil), 0) == 2001000 then bad else bad + 1)
+
+extern "c" fn lm_cb_work(k: int) -> int / {unsafe, alloc}
+    let bad = lm_work(k, 0)
+    let a = atomic_xadd64(buf_addr(lm_box), 1)
+    let b = atomic_xadd64(buf_addr(lm_box) + 8, bad)
+    0
+extern "c" fn lm_cb_fail(n: int) -> int = 10 / n
+extern "c" fn lm_cb_inner(n: int) -> int = if __lume_try_begin() == 0 then (let r = 10 / n in let e = __lume_try_end() in r) else 77
+extern "c" fn lm_cb_text(n: int) -> str = "the text number " + str(n) + " for C"
+extern "c" fn lm_cb_write(fd: int) -> int / {unsafe, time, alloc}
+    let z = os_sleep_ms(50)
+    let b = buf_from_str("ready")
+    sys_call(1, fd, buf_addr(b), 5, 0, 0)
+extern "c" fn lm_cmp_bad(a: ptr[i32], b: ptr[i32]) -> i32 = 1 / lm_zero()
+fn lm_zero() -> int = count("")
+extern "c" fn lm_cmp(a: ptr[i32], b: ptr[i32]) -> i32 / {unsafe, alloc}
+    let z = gc_collect()
+    a.read() - b.read()
+
+unsafe fn lm_starts(f: int, p: int, n: int, acc: any) -> any = if n == 0 then acc else lm_starts(f, p, n - 1, Cons(lm_start(f, p), acc))
+unsafe fn lm_joins(ts: any, s: int) -> int = match ts
+    Nil => s
+    Cons(h, t) => lm_joins(t, s + lm_join(h))
+
+fn test_callbacks_of_other_threads_while_the_main_thread_runs() =
+    unsafe
+        let z = lm_put(0, 0) + lm_put(1, 0)
+        let ts = lm_starts(lm_cb_work as rawptr as int, 60, 4, Nil)
+        let mine = lm_work(400, 0)
+        let n = lm_joins(ts, 0)
+        n == 4 and mine == 0 and lm_at(0) == 4 and lm_at(1) == 0
+
+unsafe fn lm_wait(want: int, k: int) -> int = if lm_at(0) >= want or k == 0 then lm_at(0) else let z = os_sleep_ms(5) in lm_wait(want, k - 1)
+fn test_a_callback_runs_while_the_main_thread_sleeps() =
+    unsafe
+        let z = lm_put(0, 0) + lm_put(1, 0)
+        let ts = lm_starts(lm_cb_work as rawptr as int, 20, 3, Nil)
+        let keep = lm_list(1000, Nil)
+        let n = lm_wait(3, 6000)
+        let j = lm_joins(ts, 0)
+        n == 3 and j == 3 and lm_at(1) == 0 and lm_sum(keep, 0) == 500500
+
+fn test_a_callback_writes_what_the_main_thread_waits_for() =
+    unsafe
+        let p = os_pipe_new()
+        let t = lm_start(lm_cb_write as rawptr as int, p % 10000)
+        let b = buf_new(16)
+        let n = sys_call(0, p / 10000, buf_addr(b), 16, 0, 0)
+        let j = lm_join(t)
+        let c = sys_call(3, p / 10000, 0, 0, 0, 0) + sys_call(3, p % 10000, 0, 0, 0, 0)
+        n == 5 and j == 1 and buf_to_str(b, 0, 5) == "ready"
+
+## C (qsort) is in the middle between the try and the failure
+unsafe fn lm_sort(b: any, f: int) -> int = let z = qsort(buf_addr(b), 4, 4, f) in 1
+fn lm_nums() = let b = buf_new(16) in let z = [buf_set(b, 0, 9), buf_set(b, 4, 2), buf_set(b, 8, 7), buf_set(b, 12, 1)] in b
+fn lm_try_bad(k: int, a: int) -> int = if k == 0 then a else let r = (if __lume_try_begin() == 0 then (let x = (unsafe lm_sort(lm_nums(), lm_cmp_bad as rawptr as int)) in let e = __lume_try_end() in 100) else 1) in lm_try_bad(k - 1, a + r)
+fn test_a_failure_that_leaves_a_call_of_c_gives_the_lock_back() =
+    unsafe
+        let keep = lm_list(1000, Nil)
+        let g0 = gc_count()
+        let n = lm_try_bad(300, 0)
+        let z = lm_put(0, 0) + lm_put(1, 0)
+        let ts = lm_starts(lm_cb_work as rawptr as int, 5, 2, Nil)
+        let j = lm_joins(ts, 0)
+        let b = lm_nums()
+        let s = lm_sort(b, lm_cmp as rawptr as int)
+        let g = gc_collect()
+        n == 300 and j == 2 and lm_at(0) == 2 and lm_at(1) == 0 and buf_get(b, 0) == 1 and buf_get(b, 12) == 9 and gc_count() > g0 and lm_sum(keep, 0) == 500500
+
+fn test_a_failure_inside_a_callback_of_another_thread_stays_there() =
+    unsafe
+        let a = lm_call(lm_cb_inner as rawptr as int, 0)
+        let b = lm_call(lm_cb_inner as rawptr as int, 5)
+        a == 77 and b == 2 and lm_work(5, 0) == 0
+
+unsafe fn lm_texts(n: int, acc: any) -> any = if n == 0 then acc else lm_texts(n - 1, Cons(lm_call(lm_cb_text as rawptr as int, n), acc))
+unsafe fn lm_lens(ps: any, i: int, bad: int) -> int = match ps
+    Nil => bad
+    Cons(p, t) => lm_lens(t, i + 1, if strlen(p) == count("the text number " + str(i) + " for C") then bad else bad + 1)
+fn test_the_last_64_texts_given_to_c_stay_valid() =
+    unsafe
+        let ps = lm_texts(64, Nil)
+        let w = lm_work(50, 0)
+        let g = gc_collect()
+        let w2 = lm_work(50, 0)
+        w + w2 == 0 and lm_lens(ps, 1, 0) == 0
+
+unsafe fn lm_fill(p: int, i: int, n: int) -> int = if i >= n then 0 else let z = mmio_volatile_write64(p + i, i % 251 + 72340172838076673) in lm_fill(p, i + 8, n)
+## the bytes of a frozen arena written to a pipe, and read into it
+fn test_a_frozen_page_given_to_the_system() =
+    unsafe
+        let a = arena_new(4194304)
+        let p = arena_alloc(a, 1048576)
+        let f = lm_fill(p, 0, 1048576)
+        let s = arena_freeze(a)
+        let was = arena_frozen(a)
+        let q = os_pipe_new()
+        let w = sys_call(1, q % 10000, p + 8192, 64, 0, 0)
+        let b = buf_new(64)
+        let r = sys_call(0, q / 10000, buf_addr(b), 64, 0, 0)
+        let s2 = arena_freeze(a)
+        let w2 = sys_call(1, q % 10000, buf_addr(b), 64, 0, 0)
+        let r2 = sys_call(0, q / 10000, p + 524288, 64, 0, 0)
+        let same = mmio_volatile_read64(p + 524288) == mmio_volatile_read64(p + 8192) and mmio_volatile_read64(p + 8192) == 8192 % 251 + 72340172838076673
+        let c = sys_call(3, q / 10000, 0, 0, 0, 0) + sys_call(3, q % 10000, 0, 0, 0, 0)
+        let s3 = arena_freeze(a)
+        let n = strlen(p + 8)
+        let d = arena_destroy(a)
+        was == 1 and w == 64 and r == 64 and w2 == 64 and r2 == 64 and same and n > 8
+
+## without a cap, heap_stats().cap is what the program has taken from the system: the store of the frozen pages is part of it. With one it is the cap itself
+fn test_the_store_of_a_frozen_arena_is_small_and_counts() =
+    unsafe
+        let a = arena_new(8388608)
+        let p = arena_alloc(a, 8388608)
+        let f = lm_fill(p, 0, 8388608)
+        let c0 = (heap_stats()).cap
+        let s = arena_freeze(a)
+        let c1 = (heap_stats()).cap
+        let t = arena_thaw(a)
+        let c2 = (heap_stats()).cap
+        let d = arena_destroy(a)
+        let capped = os_getenv("LUME_HEAP_CAP") != ""
+        let say = if capped or s > 0 and c1 > c0 + s and c1 < c0 + s + 65536 and c2 == c0 then 0 else fs_append_sync("/dev/stdout", "  store " + str(s) + ", cap " + str(c0) + " " + str(c1) + " " + str(c2) + "\n")
+        s > 0 and (capped or (c1 > c0 + s and c1 < c0 + s + 65536 and c2 == c0))
+
+fn test_heap_copies_counts_what_is_in_use() =
+    let b = buf_from_str("a secret of forty bytes that nobody else has")
+    let c = buf_from_str(buf_to_str(b, 0, buf_len(b)))
+    let big = buf_new(300000)
+    let z = buf_copy(big, 200000, b, 0, buf_len(b))
+    let n = heap_copies(b)
+    n >= 2 and buf_len(c) == buf_len(b) and buf_get(big, 200000) == 97
+
+## a program ended in the middle of its `par for`: its processes take no more work
+fn lm_slow(b: any, n: int) -> int / {unsafe, time, alloc, sys}
+    par for i in 0..n
+        let z = os_sleep_ms(60)
+        let a = atomic_xadd64(buf_addr(b), 1)
+    0
+fn test_the_processes_of_a_par_loop_end_with_their_program() =
+    unsafe
+        let b = buf_shared(64)
+        let c = os_fork()
+        let s = if c == 0 then os_exit(lm_slow(b, 400)) else 0
+        let z = os_sleep_ms(1500)
+        let k = os_kill(c, 9)
+        let w = os_waitpid_status(c)
+        let z2 = os_sleep_ms(500)
+        let n1 = buf_get_u64le(b, 0)
+        let z3 = os_sleep_ms(600)
+        k == 0 and n1 < 400 and buf_get_u64le(b, 0) == n1

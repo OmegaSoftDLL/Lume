@@ -41,7 +41,8 @@ fn rta_addused(d) = store64(sym_addr(".Lrt_heap_arena_used"), load64(sym_addr(".
 fn rta_map(n) = let p = sys_call(9, 0, n, 3, 16418, -1) in if p < 0 then __rt_alloc_oom() else p
 
 ## --- freeze: compress every page of the used part into a new store, give the pages back, protect them ------------
-fn __rt_az_freeze(e, z) =
+## by: 1 the program asked, 0 the collector did (an idle arena)
+fn __rt_az_freeze(e, z, by) =
     if load64(z + 32) != 0 then
         load64(z + 56)
     else
@@ -52,7 +53,31 @@ fn __rt_az_freeze(e, z) =
             let pt = store64(z + 16, rta_map(np * 16)) in
             let st = store64(z, rta_map(np * 4384)) in
             let sz = store64(z + 8, np * 4384) in
-            rta_frz2(e, z, np, rta_fzpages(e, z, 0, np, 0))
+            rta_fit(e, z, np, rta_fzpages(e, z, 0, np, 0), by)
+## the store keeps the pages it needs and gives the others back. What stays (and the table of the pages) is memory of the program and counts
+## in LUME_HEAP_CAP as an arena does, on top of the arena, whose pages come back at the first touch. A store that does not fit under the cap, or
+## an idle arena (by 0: nobody asked) whose pages take as much again compressed, is not worth it: nothing changes, the arena stays as it was
+fn rta_fit(e, z, np, stored, by) =
+    let sz = bit_shl(bit_shr(stored + 4095, 12), 12) in
+    if stored < 0 or __rt_az_room(sz + np * 16) == 0 or (by == 0 and sz + np * 16 >= np * 4096) then
+        let a = sys_call(11, load64(z), np * 4384, 0, 0, 0) in
+        let b = sys_call(11, load64(z + 16), np * 16, 0, 0, 0) in
+        let c = rta_clear(z) in
+        0
+    else
+        let c = sys_call(11, load64(z) + sz, bit_shl(bit_shr(np * 4384 + 4095, 12), 12) - sz, 0, 0, 0) in
+        let d = store64(z + 8, sz) in
+        let m = rta_mapped(sz + np * 16) in
+        let r = rta_frz2(e, z, np, stored) in
+        if by == 0 then 0 else r
+fn rta_mapped(d) = store64(sym_addr("__gc_arena_mapped"), load64(sym_addr("__gc_arena_mapped")) + d)
+fn __rt_az_room(n) =
+    if load64(sym_addr(".Lrt_heap_cap")) == 0 then
+        1
+    else if (load64(sym_addr("__gc_nchunks")) - load64(sym_addr("__gc_nfree"))) * 65536 + load64(sym_addr("__gc_arena_mapped")) + n <= load64(sym_addr(".Lrt_heap_cap")) then
+        1
+    else
+        0
 fn rta_frz2(e, z, np, stored) =
     let a = sys_call(28, load64(e), np * 4096, 4, 0, 0) in
     let b = sys_call(10, load64(e), np * 4096, 0, 0, 0) in
@@ -63,10 +88,12 @@ fn rta_frz2(e, z, np, stored) =
     let g = __rt_peak() in
     let h = rta_addused(0 - (load64(e + 8) - load64(e) - stored)) in
     stored
-## page i of np, the store filled up to o; answers the stored bytes
+## page i of np, the store filled up to o; answers the stored bytes, -1 when the store grows past the cap
 fn rta_fzpages(e, z, i, np, o) =
     if i >= np then
         o
+    else if __rt_az_room(o + 4096 + np * 16) == 0 then
+        0 - 1
     else
         let src = load64(e) + bit_shl(i, 12) in
         let pe = load64(z + 16) + bit_shl(i, 4) in
@@ -106,10 +133,17 @@ fn __rt_az_thaw(e, z, drop) =
     else
         let a = (if drop == 0 then rta_inall(e, z, 0, load64(z + 24)) else 0) in
         let b = sys_call(10, load64(e), bit_shl(load64(z + 24), 12), 3, 0, 0) in
-        let c = sys_call(11, load64(z), load64(z + 8), 0, 0, 0) in
-        let d = sys_call(11, load64(z + 16), bit_shl(load64(z + 24), 4), 0, 0, 0) in
+        let c = __rt_az_free(z) in
+        let d = rta_mapped(0 - (load64(z + 8) + bit_shl(load64(z + 24), 4))) in
         let f = rta_addused(load64(e + 8) - load64(e) - load64(z + 56)) in
         rta_clear(z)
+## the store and the page table of a frozen arena go back to the system
+fn __rt_az_free(z) =
+    if load64(z + 32) == 0 then
+        0
+    else
+        let a = (if load64(z + 8) > 0 then sys_call(11, load64(z), load64(z + 8), 0, 0, 0) else 0) in
+        sys_call(11, load64(z + 16), bit_shl(load64(z + 24), 4), 0, 0, 0)
 fn rta_inall(e, z, i, n) = if i >= n then 0 else let a = __rt_az_in(e, z, i) in rta_inall(e, z, i + 1, n)
 fn rta_clear(z) =
     let a = store64(z + 32, 0) in
@@ -133,7 +167,7 @@ fn rta_tick(k) =
         rta_tick(k + 1)
 fn rta_idle(k, z) =
     let a = store64(rta_win(k) + 24, load64(rta_win(k) + 24) + 1) in
-    if load64(rta_win(k) + 24) >= load64(sym_addr("__rt_az_cold")) then __rt_az_freeze(rta_tab(k), z) else 0
+    if load64(rta_win(k) + 24) >= load64(sym_addr("__rt_az_cold")) then __rt_az_freeze(rta_tab(k), z, 0) else 0
 
 ## --- the builtins ---------------------------------------------------------------------------------------------------
 ## an arena error: the message on stderr, exit 12 (as an out-of-memory stop)
@@ -178,3 +212,30 @@ fn __lume_global_get(iv) =
         let v = load64(load64(sym_addr("__rt_gtab")) + 8 * i) in
         if v == 0 then rta_early() else v
 fn rta_early() = let w = sys_call(1, 2, sym_addr("__rt_early_msg"), strlen(sym_addr("__rt_early_msg")), 0, 0) in sys_call(231, 3, 0, 0, 0, 0)
+
+## --- an address that goes to the system or to C ----------------------------------------------------------------------------------------
+## The system does not fault in the pages of a frozen arena: it answers -EFAULT. So an arena an address lies in comes back before the call
+## (__rt_sysc in rt_x.src, the stubs of the functions of C), and its idle count begins again.
+## __rt_az_any: 1 when there is an arena at all; __rt_az_at(p): 1 when p is in one; __rt_az_words(p, n): the n words at p;
+## __rt_az_all: every frozen arena comes back, 1 when there was one
+fn __rt_az_any(k) = if k >= 4 then 0 else if load64(rta_tab(k) + 16) != 0 then 1 else __rt_az_any(k + 1)
+fn __rt_az_at(p) = rta_at_k(p, 0)
+fn rta_at_k(p, k) =
+    if k >= 4 then
+        0
+    else if load64(rta_tab(k) + 16) != 0 and p >= load64(rta_tab(k)) and p < load64(rta_tab(k) + 16) then
+        let a = rta_live(k) in
+        1
+    else
+        rta_at_k(p, k + 1)
+fn __rt_az_words(p, n) = if __rt_az_any(0) == 0 then 0 else rta_wds(p, n, 0)
+fn rta_wds(p, n, s) = if n <= 0 then s else let a = __rt_az_at(load64(p)) in rta_wds(p + 8, n - 1, if a != 0 then 1 else s)
+fn __rt_az_all(x) = rta_all_k(0, 0)
+fn rta_all_k(k, s) =
+    if k >= 4 then
+        s
+    else if load64(rta_az(k) + 32) != 0 then
+        let a = rta_live(k) in
+        rta_all_k(k + 1, 1)
+    else
+        rta_all_k(k + 1, s)
