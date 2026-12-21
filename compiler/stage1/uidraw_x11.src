@@ -1,0 +1,802 @@
+## uidraw_x11.src -- the windows of std/uidraw on Linux: the X11 protocol spoken on its socket (an X server or the XWayland of a Wayland desktop), with no library
+## of the system. The pictures are painted by std/uiraster and sent with PutImage; only the part that changed goes.
+##
+## What it does not have, and says: input methods that compose (dead keys and AltGr work, IBus and Fcitx do not), dragging out of the window (drag_start answers 0),
+## a tree for screen readers (a11y answers 0), pictures on the clipboard. A screen of 24 or 32 bits is needed. Without an X server open answers 0 and err says why;
+## offscreen, pixels and the measures work without one.
+##
+## One connection for all the windows; a window is found by its number, which is never used again. Every address given to the system is that of a buffer whose
+## length was looked at in the same function (xl_out, xl_in, xl_poll).
+use netctl
+use uiraster
+
+## --- bytes -------------------------------------------------------------------------------------------------------------------------------------
+fn xl_p8(b, o, v) = buf_set(b, o, bit_and(v, 255))
+fn xl_p16(b, o, v) = xl_p8(xl_p8(b, o, v), o + 1, bit_shr(bit_and(v, 65535), 8))
+fn xl_p32(b, o, v) = xl_p16(xl_p16(b, o, v), o + 2, bit_shr(bit_and(v, 4294967295), 16))
+fn xl_g16(b, o) = buf_get(b, o) + 256 * buf_get(b, o + 1)
+fn xl_s16(b, o) = let v = xl_g16(b, o) in if v >= 32768 then v - 65536 else v
+fn xl_g32(b, o) = xl_g16(b, o) + 65536 * xl_g16(b, o + 2)
+fn xl_pad(n) = (n + 3) / 4 * 4
+fn xl_puts(b, o, s) = buf_copy(b, o, buf_from_str(s), 0, count(s))
+fn xl_words(b, o, xs) = match xs
+    Nil        => b
+    Cons(h, t) => xl_words(xl_p32(b, o, h), o + 4, t)
+fn xl_find(s, p, i) = if i + count(p) > count(s) then 0 - 1 else if slice(s, i, i + count(p)) == p then i else xl_find(s, p, i + 1)
+fn xl_int(s, i, e, v) = if i >= e then v else let c = ord_at(s, i) in if c < 48 or c > 57 then 0 - 1 else xl_int(s, i + 1, e, v * 10 + c - 48)
+fn xl_upto(s, c, i) = if i >= count(s) then i else if ord_at(s, i) == c then i else xl_upto(s, c, i + 1)
+fn xl_append(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, xl_append(t, b))
+
+## --- the socket ----------------------------------------------------------------------------------------------------------------------------------
+## x: n = numbers: 0 the socket + 1 (0 = none), 1 requests sent, 2 base of the names, 3 how many were given, 4 the longest request in bytes, 5 root window, 6 dots per inch,
+## 7 first key code, 8 last, 9 names for a key, 10 the time of the last event, 11 the last window number, 12 the pipe to wake: reading end + 1, 13 writing end + 1,
+## 14 the font of the cursors, 15 the connection was lost, 16 the bits in a pixel are 32, 17 the window that owns the clipboard, 18 height of the screen, 19 width
+fn xl_state() = {n: buf_new(256), er: cell(""), inq: cell([]), wins: cell([]), out: cell([]), atoms: cell([]), keys: cell(buf_new(0)), r: ur_state(), clip: cell({t: "", h: ""}), imgs: cell([]), curs: cell([]), held: buf_new(256), dead: cell(0), drop: cell({src: 0, ty: 0, win: 0, x: 0, y: 0, files: 0}), extra: cell(buf_new(0))}
+fn xl_g(x, i) = buf_get_u64le(x.n, 8 * i)
+fn xl_s(x, i, v) = let z = buf_set_u64le(x.n, 8 * i, v) in v
+fn xl_fail(x, why) = let z = x.er.set(why) in 0
+fn xl_lost(x) =
+    if xl_g(x, 0) == 0 then 0
+    else let c = net_close(xl_g(x, 0) - 1) in let z = xl_s(x, 0, 0) in let l = xl_s(x, 15, 1) in let o = xl_all_close(x, x.wins.get()) in xl_fail(x, "the connection to the X server was lost")
+fn xl_all_close(x, ws) = match ws
+    Nil        => 0
+    Cons(w, t) => let z = xl_tell(x, w.id, xl_ev("close", 0, 0, 0, 0, 0, "")) in xl_all_close(x, t)
+## sleeps until a descriptor can be read (or written: want = 4), or ms; answers whether the first one is ready, 2 when only another is
+fn xl_poll(fds, want, ms) =
+    let n = ur_len(fds, 0) in
+    let b = xl_pollset(buf_new(8 * n + 8), fds, want, 0) in
+    let ba = buf_addr(b) in
+    let r = (unsafe sys_call(7, ba, n, ms, 0, 0)) in
+    if r == 0 - 4 then 0 else if r <= 0 or buf_len(b) == 0 then 0 else if xl_g16(b, 6) != 0 then 1 else 2
+fn xl_pollset(b, fds, want, i) = match fds
+    Nil        => b
+    Cons(h, t) => xl_pollset(xl_p16(xl_p32(b, 8 * i, h), 8 * i + 4, want), t, 1, i + 1)
+## every byte of b from o to e; 0 when the server is gone
+fn xl_out(x, b, o, e) =
+    if o >= e then 1
+    else if o < 0 or e > buf_len(b) or xl_g(x, 0) == 0 then 0
+    else
+        let ba = buf_addr(b) in
+        let r = (unsafe sys_call(44, xl_g(x, 0) - 1, ba + o, ur_min(1048576, e - o), 16384, 0)) in
+        if r > 0 then xl_out(x, b, o + r, e)
+        else if r == 0 - 4 then xl_out(x, b, o, e)
+        else if r == 0 - 11 then (if xl_poll([xl_g(x, 0) - 1], 4, 10000) == 0 then xl_lost(x) else xl_out(x, b, o, e))
+        else xl_lost(x)
+## fills b from o to e, waiting at most ms for each piece; 0 when it did not come
+fn xl_in(x, b, o, e, ms) =
+    if o >= e then 1
+    else if o < 0 or e > buf_len(b) or xl_g(x, 0) == 0 then 0
+    else if xl_poll([xl_g(x, 0) - 1], 1, ms) != 1 then (if o > 0 then xl_lost(x) else 0)
+    else
+        let ba = buf_addr(b) in
+        let r = (unsafe sys_call(45, xl_g(x, 0) - 1, ba + o, e - o, 0, 0)) in
+        if r > 0 then xl_in(x, b, o + r, e, 10000)
+        else if r == 0 - 4 or r == 0 - 11 then xl_in(x, b, o, e, ms)
+        else xl_lost(x)
+## a request: op, the byte after it, and the words that follow; answers its number (0 when it could not be sent)
+fn xl_send(x, b, n) = let r = xl_out(x, b, 0, n) in if r == 0 then 0 else xl_s(x, 1, xl_g(x, 1) + 1)
+## the head of a request of n bytes: {b, h}, h where the words begin. Past 256 KB the length is 0 and the next word holds it (BIG-REQUESTS)
+fn xl_head(op, d, n) = if n <= 262140 then {b: xl_p16(xl_p8(xl_p8(buf_new(n), 0, op), 1, d), 2, n / 4), h: 4} else {b: xl_p32(xl_p8(xl_p8(buf_new(n + 4), 0, op), 1, d), 4, (n + 4) / 4), h: 8}
+fn xl_req(x, op, d, xs) = let n = 4 + 4 * ur_len(xs, 0) in let q = xl_head(op, d, n) in xl_send(x, xl_words(q.b, q.h, xs), buf_len(q.b))
+## the same with the bytes of a text at the end
+fn xl_reqs(x, op, d, xs, s) = let w = 4 * ur_len(xs, 0) in let n = 4 + w + xl_pad(count(s)) in let q = xl_head(op, d, n) in xl_send(x, xl_puts(xl_words(q.b, q.h, xs), q.h + w, s), buf_len(q.b))
+fn xl_id(x) = let k = xl_s(x, 3, xl_g(x, 3) + 1) in xl_g(x, 2) + k
+
+## one packet of the server: 32 bytes, and what follows for a reply. {k: 0 nothing came, 1 a reply, 2 an error, 3 an event; q: the number of the request it answers}
+fn xl_none() = {k: 0, q: 0, b: buf_new(32)}
+fn xl_packet(x, ms) =
+    let b = buf_new(32) in
+    if xl_in(x, b, 0, 32, ms) == 0 then xl_none()
+    else
+        let c = bit_and(buf_get(b, 0), 127) in
+        let more = (if c == 1 or c == 35 then 4 * xl_g32(b, 4) else 0) in
+        if more > 268435456 then (let z = xl_lost(x) in xl_none())
+        else
+            let f = (if more == 0 then b else buf_copy(buf_new(32 + more), 0, b, 0, 32)) in
+            if more > 0 and xl_in(x, f, 32, 32 + more, 10000) == 0 then (let z = xl_lost(x) in xl_none())
+            else {k: if c == 1 then 1 else if c == 0 then 2 else 3, q: xl_g16(b, 2), b: f}
+## the answer to what was asked after a picture: the window has nothing to wait for any more
+fn xl_shown(ws, q) = match ws
+    Nil        => 0
+    Cons(w, t) => let z = (if xl_wg(w, 8) != 0 and xl_wg(w, 8) % 65536 == q then xl_ws(w, 8, 0) else 0) in xl_shown(t, q)
+fn xl_keep(x, p) = if p.k != 3 then xl_shown(x.wins.get(), p.q) else let z = x.inq.set(Cons(p.b, x.inq.get())) in 1
+## the reply of request q (its number); an empty buffer when the server answered with an error or not at all
+fn xl_reply(x, q) =
+    if q == 0 then buf_new(0)
+    else
+        let p = xl_packet(x, 5000) in
+        if p.k == 0 then buf_new(0)
+        else if p.k < 3 and p.q == q % 65536 then (if p.k == 1 then p.b else buf_new(0))
+        else let z = xl_keep(x, p) in xl_reply(x, q)
+## the first event to come that f takes, the others are kept; an empty buffer after ms
+fn xl_until(x, f, end_) =
+    let left = end_ - os_monotonic_ns() / 1000000 in
+    if left <= 0 then buf_new(0)
+    else
+        let p = xl_packet(x, left) in
+        if p.k == 0 then buf_new(0)
+        else if p.k == 3 and f(p.b) then p.b
+        else let z = xl_keep(x, p) in xl_until(x, f, end_)
+fn xl_gather(x, n) = if n <= 0 then 0 else let p = xl_packet(x, 0) in if p.k == 0 then 0 else let z = xl_keep(x, p) in xl_gather(x, n - 1)
+
+## --- names, properties ----------------------------------------------------------------------------------------------------------------------------
+fn xl_atom_of(xs, s) = match xs
+    Nil        => 0
+    Cons(h, t) => if h.s == s then h.a else xl_atom_of(t, s)
+fn xl_atom(x, s) =
+    let had = xl_atom_of(x.atoms.get(), s) in
+    if had != 0 then had
+    else
+        let r = xl_reply(x, xl_reqs(x, 16, 0, [count(s)], s)) in
+        if buf_len(r) < 32 then 0 else let a = xl_g32(r, 8) in let z = x.atoms.set(Cons({s: s, a: a}, x.atoms.get())) in a
+fn xl_prop32(x, w, p, ty, xs) = let n = ur_len(xs, 0) in xl_req(x, 18, 0, xl_append([w, p, ty, 32, n], xs))
+fn xl_prop8(x, w, p, ty, s) = xl_reqs(x, 18, 0, [w, p, ty, 8, count(s)], s)
+## a property {ty: its type (0 = there is none), b, o: where the bytes begin, n}; del = 1 takes it away
+fn xl_getprop(x, w, p, del) =
+    let r = xl_reply(x, xl_req(x, 20, del, [w, p, 0, 0, 16777216])) in
+    if buf_len(r) < 32 then {ty: 0, b: r, o: 0, n: 0}
+    else let n = xl_g32(r, 16) * (buf_get(r, 1) / 8) in {ty: xl_g32(r, 8), b: r, o: 32, n: ur_max(0, ur_min(n, buf_len(r) - 32))}
+fn xl_ptext(p) = if p.n == 0 then "" else buf_to_str(p.b, p.o, p.n)
+fn xl_patoms(p, i, acc) = if 4 * i + 4 > p.n then ur_rev(acc, Nil) else xl_patoms(p, i + 1, Cons(xl_g32(p.b, p.o + 4 * i), acc))
+fn xl_has(xs, a) = match xs
+    Nil        => false
+    Cons(h, t) => h == a or xl_has(t, a)
+## a message to a window (or, of = the root, to who manages the windows)
+fn xl_message(x, to, mask, w, ty, xs) =
+    let e = xl_words(xl_p32(xl_p32(xl_p8(xl_p8(buf_new(44), 12, 33), 13, 32), 16, w), 20, ty), 24, xs) in
+    let b = xl_p32(xl_p32(xl_p16(xl_p8(e, 0, 25), 2, 11), 4, to), 8, mask) in
+    xl_send(x, b, 44)
+
+## --- the beginning ----------------------------------------------------------------------------------------------------------------------------------
+fn xl_display(s) =
+    let c = xl_find(s, ":", 0) in
+    let e = (if c < 0 then 0 else xl_upto(s, 46, c)) in
+    let n = (if c < 0 or e == c + 1 then 0 - 1 else xl_int(s, c + 1, e, 0)) in
+    {host: if c < 0 then "" else slice(s, 0, c), n: n}
+fn xl_be16(b, o) = if o + 2 > buf_len(b) then 0 else 256 * buf_get(b, o) + buf_get(b, o + 1)
+## the key of the display in the file of xauth: entries of family, address, number, name and data, each with its length before
+fn xl_field(b, o) = {s: if o + 2 + xl_be16(b, o) > buf_len(b) then "" else buf_to_str(b, o + 2, xl_be16(b, o)), e: o + 2 + xl_be16(b, o)}
+fn xl_cookie(b, o, n) =
+    if o + 10 > buf_len(b) then ""
+    else
+        let a = xl_field(b, o + 2) in
+        let d = xl_field(b, a.e) in
+        let k = xl_field(b, d.e) in
+        let v = xl_field(b, k.e) in
+        if k.s == "MIT-MAGIC-COOKIE-1" and (d.s == "" or d.s == str(n)) then v.s else if v.e <= o then "" else xl_cookie(b, v.e, n)
+## the socket of a display on this computer: first the abstract name Linux has (the only one when /tmp/.X11-unix cannot be written), then the file
+fn xl_abstract(n) =
+    let p = "/tmp/.X11-unix/X" + str(n) in
+    let a = xl_puts(xl_p16(buf_new(110), 0, 1), 3, p) in
+    let fd = (unsafe sys_call(41, 1, 524289, 0, 0, 0)) in
+    if fd < 0 then 0 - 1
+    else let aa = buf_addr(a) in if buf_len(a) >= 3 + count(p) and (unsafe sys_call(42, fd, aa, 3 + count(p), 0, 0)) == 0 then fd else let c = net_close(fd) in 0 - 1
+fn xl_local(n) = let a = (if os_platform() == "linux" then xl_abstract(n) else 0 - 1) in if a >= 0 then a else net_unix_connect("/tmp/.X11-unix/X" + str(n))
+fn xl_connect(x) =
+    let name = os_getenv("DISPLAY") in
+    let d = xl_display(name) in
+    if name == "" then xl_fail(x, "there is no X display: DISPLAY is not set")
+    else if d.n < 0 then xl_fail(x, "DISPLAY is not the name of an X display: " + name)
+    else
+        let fd = (if d.host == "" or d.host == "unix" then xl_local(d.n) else net_tcp_connect_addr_timeout(if d.host == "localhost" then "127.0.0.1" else d.host, 6000 + d.n, 5000)) in
+        if fd < 0 then xl_fail(x, "the X server of DISPLAY=" + name + " does not answer")
+        else
+            let f = os_getenv("XAUTHORITY") in
+            let key = xl_cookie(buf_from_str(fs_read_file(if f != "" then f else os_getenv("HOME") + "/.Xauthority")), 0, d.n) in
+            let z = xl_s(x, 0, fd + 1) in
+            let l = xl_s(x, 15, 0) in
+            let q = xl_s(x, 1, 0) in
+            let i = xl_s(x, 3, 0) in
+            let nm = (if key == "" then "" else "MIT-MAGIC-COOKIE-1") in
+            let n = 12 + xl_pad(count(nm)) + xl_pad(count(key)) in
+            let b = xl_puts(xl_puts(xl_p16(xl_p16(xl_p16(xl_p8(buf_new(n), 0, 108), 2, 11), 6, count(nm)), 8, count(key)), 12, nm), 12 + xl_pad(count(nm)), key) in
+            let h = buf_new(8) in
+            if xl_out(x, b, 0, n) == 0 or xl_in(x, h, 0, 8, 5000) == 0 then (let c = xl_lost(x) in xl_fail(x, "the X server does not answer"))
+            else
+                let r = buf_new(4 * xl_g16(h, 6)) in
+                let ok = xl_in(x, r, 0, buf_len(r), 5000) in
+                if ok == 0 or buf_get(h, 0) != 1 then (let c = xl_lost(x) in xl_fail(x, "the X server refused the program" + (if buf_get(h, 0) == 0 and buf_get(h, 1) <= buf_len(r) then ": " + buf_to_str(r, 0, buf_get(h, 1)) else "")))
+                else xl_begin(x, r)
+## the answer of the server: vendor and pixel formats, then the first screen
+fn xl_format(r, o, n, depth) = if n == 0 or o + 8 > buf_len(r) then 0 else if buf_get(r, o) == depth then buf_get(r, o + 1) else xl_format(r, o + 8, n - 1, depth)
+fn xl_begin(x, r) =
+    let s = 32 + xl_pad(xl_g16(r, 16)) + 8 * buf_get(r, 21) in
+    if buf_len(r) < 32 or buf_len(r) < s + 40 then (let c = xl_lost(x) in xl_fail(x, "the X server gave a wrong answer"))
+    else
+        let depth = buf_get(r, s + 38) in
+        let bits = xl_format(r, 32 + xl_pad(xl_g16(r, 16)), buf_get(r, 21), depth) in
+        let z = [xl_s(x, 2, xl_g32(r, 4)), xl_s(x, 4, 4 * xl_g16(r, 18)), xl_s(x, 5, xl_g32(r, s)), xl_s(x, 7, buf_get(r, 26)), xl_s(x, 8, buf_get(r, 27)), xl_s(x, 16, depth), xl_s(x, 19, xl_g16(r, s + 20)), xl_s(x, 18, xl_g16(r, s + 22)), xl_s(x, 10, 0), xl_s(x, 14, 0), xl_s(x, 17, 0)] in
+        let c = [x.atoms.set([]), x.curs.set([]), x.inq.set([])] in
+        if bits != 32 or (depth != 24 and depth != 32) or buf_get(r, 22) != 0 then (let l = xl_lost(x) in xl_fail(x, "the screen of the X server has " + str(depth) + " bits a pixel: 24 are needed"))
+        else
+            let e = xl_reply(x, xl_reqs(x, 98, 0, [12], "BIG-REQUESTS")) in
+            let big = (if buf_len(e) >= 32 and buf_get(e, 8) == 1 then xl_reply(x, xl_req(x, buf_get(e, 9), 0, Nil)) else buf_new(0)) in
+            let m = (if buf_len(big) >= 32 then xl_s(x, 4, 4 * ur_min(4194303, xl_g32(big, 8))) else 0) in
+            let k = xl_keymap(x) in
+            let d = xl_s(x, 6, xl_dots(xl_ptext(xl_getprop(x, xl_g(x, 5), 23, 0)))) in
+            if xl_g(x, 0) == 0 then 0 else xl_wakes(x)
+## the scale the desktop asks for: "Xft.dpi: 144" among the resources of the root window
+fn xl_dots(s) = let i = xl_find(s, "Xft.dpi:", 0) in if i < 0 then 96 else let a = xl_blank(s, i + 8) in let v = xl_num(s, a, 0) in if v < 48 or v > 768 then 96 else v
+fn xl_blank(s, i) = if i < count(s) and (ord_at(s, i) == 32 or ord_at(s, i) == 9) then xl_blank(s, i + 1) else i
+fn xl_num(s, i, v) = if i >= count(s) or v > 100000 then v else let c = ord_at(s, i) in if c < 48 or c > 57 then v else xl_num(s, i + 1, 10 * v + c - 48)
+fn xl_keymap(x) =
+    let lo = xl_g(x, 7) in
+    let n = xl_g(x, 8) - lo + 1 in
+    let r = xl_reply(x, xl_send(x, xl_p8(xl_p8(xl_p16(xl_p8(buf_new(8), 0, 101), 2, 2), 4, lo), 5, n), 8)) in
+    if buf_len(r) < 32 then 0 else let k = xl_s(x, 9, buf_get(r, 1)) in let z = x.keys.set(r) in 1
+fn xl_wakes(x) =
+    if xl_g(x, 12) != 0 then 1
+    else
+        let b = buf_new(8) in
+        let ba = buf_addr(b) in
+        let r = (unsafe sys_call(293, ba, 526336, 0, 0, 0)) in
+        if r != 0 or buf_len(b) == 0 then 1 else let a = xl_s(x, 12, xl_g32(b, 0) + 1) in let c = xl_s(x, 13, xl_g32(b, 4) + 1) in 1
+fn xl_ready(x) = if xl_g(x, 0) != 0 then 1 else xl_connect(x)
+
+## --- the windows ---------------------------------------------------------------------------------------------------------------------------------------
+## a window: id, xid (0 = nobody sees it), gc, cv: its picture {b, w, h}, s: numbers: 0 dpi, 1 the next picture has to be whole, 2 it was shown (mapped), 3 the last press:
+## time, 4 x, 5 y, 6 clicks, 7 button; 8 the request asked for after the last picture, 9 when it was drawn, 10 quiet, 11 state said, 12 maximize when shown, 13 stay hidden, 14 pointer inside
+fn xl_win_of(ws, id) = match ws
+    Nil        => {id: 0, xid: 0, gc: 0, cv: cell({b: buf_new(0), w: 0, h: 0}), s: buf_new(128), t: cell([])}
+    Cons(h, t) => if h.id == id then h else xl_win_of(t, id)
+fn xl_win(x, id) = xl_win_of(x.wins.get(), id)
+fn xl_by_xid(ws, i) = match ws
+    Nil        => xl_win_of(Nil, 0)
+    Cons(h, t) => if h.xid == i then h else xl_by_xid(t, i)
+fn xl_wg(w, i) = buf_get_u64le(w.s, 8 * i)
+fn xl_ws(w, i, v) = let z = buf_set_u64le(w.s, 8 * i, v) in v
+fn xl_to(v, dpi) = ur_fdiv(v * dpi + 3072, 6144)
+fn xl_from(p, dpi) = p * 6144 / dpi
+fn xl_add(x, xid, gc, w, h, dpi) =
+    let id = xl_s(x, 11, xl_g(x, 11) + 1) in
+    let n = {id: id, xid: xid, gc: gc, cv: cell({b: buf_new(4 * w * h), w: w, h: h}), s: buf_new(128), t: cell([])} in
+    let z = [xl_ws(n, 0, dpi), xl_ws(n, 1, 1)] in
+    let a = x.wins.set(Cons(n, x.wins.get())) in
+    id
+fn xl_fits(w, h) = w >= 1 and h >= 1 and w <= 16384 and h <= 16384
+fn xl_offscreen(x, w, h, dpi) = let d = (if dpi < 24 or dpi > 960 then 96 else dpi) in let pw = xl_to(w, d) in let ph = xl_to(h, d) in if xl_fits(pw, ph) then xl_add(x, 0, 0, pw, ph, d) else xl_fail(x, "a window of this size cannot be made")
+fn xl_open(x, title, w, h) =
+    if xl_ready(x) == 0 then 0
+    else
+        let d = xl_g(x, 6) in
+        let pw = xl_to(w, d) in
+        let ph = xl_to(h, d) in
+        if not xl_fits(pw, ph) then xl_fail(x, "a window of this size cannot be made")
+        else
+            let i = xl_id(x) in
+            let gc = xl_id(x) in
+            ## event mask: keys, buttons, pointer in and out, moves, exposure, structure, focus, properties; bits stay at the top left corner when the size changes
+            let c = xl_req(x, 1, 0, [i, xl_g(x, 5), 0, pw + 65536 * ph, 65536, 0, 2064, 1, 6455423]) in
+            let g = xl_req(x, 55, 0, [gc, i, 0]) in
+            let p = xl_prop32(x, i, xl_atom(x, "WM_PROTOCOLS"), 4, [xl_atom(x, "WM_DELETE_WINDOW")]) in
+            let k = xl_prop8(x, i, 67, 31, "lume" + chr(0) + "Lume" + chr(0)) in
+            let v = xl_prop32(x, i, xl_atom(x, "XdndAware"), 4, [5]) in
+            let t = xl_retitle(x, i, title) in
+            ## the server says now whether the window is there
+            let q = xl_reply(x, xl_req(x, 14, 0, [i])) in
+            if buf_len(q) < 32 then xl_fail(x, "the X server did not make the window") else xl_add(x, i, gc, pw, ph, d)
+fn xl_retitle(x, i, t) = let a = xl_prop8(x, i, 39, xl_atom(x, "UTF8_STRING"), t) in xl_prop8(x, i, xl_atom(x, "_NET_WM_NAME"), xl_atom(x, "UTF8_STRING"), t)
+fn xl_without(ws, id, acc) = match ws
+    Nil        => ur_rev(acc, Nil)
+    Cons(h, t) => if h.id == id then xl_without(t, id, acc) else xl_without(t, id, Cons(h, acc))
+fn xl_close(x, id) =
+    let w = xl_win(x, id) in
+    if w.id == 0 then 0
+    else
+        let z = (if w.xid == 0 or xl_g(x, 0) == 0 then 0 else let g = xl_req(x, 60, 0, [w.gc]) in xl_req(x, 4, 0, [w.xid])) in
+        let o = (if xl_g(x, 17) == w.xid then xl_s(x, 17, 0) else 0) in
+        let a = x.wins.set(xl_without(x.wins.get(), id, Nil)) in
+        let b = x.out.set(xl_not(x.out.get(), id, Nil)) in
+        1
+fn xl_end(x) = let z = xl_close_all(x, x.wins.get()) in let c = (if xl_g(x, 0) == 0 then 0 else net_close(xl_s(x, 0, xl_g(x, 0)) - 1)) in let p = (if xl_g(x, 12) == 0 then 0 else net_close(xl_g(x, 12) - 1) + net_close(xl_g(x, 13) - 1)) in let e = [xl_s(x, 0, 0), xl_s(x, 12, 0), xl_s(x, 13, 0)] in let i = x.imgs.set([]) in 1
+fn xl_close_all(x, ws) = match ws
+    Nil        => 0
+    Cons(h, t) => let z = xl_close(x, h.id) in xl_close_all(x, t)
+fn xl_size(x, id) = let w = xl_win(x, id) in if w.id == 0 then {w: 0, h: 0, dpi: 0} else let c = w.cv.get() in {w: xl_from(c.w, xl_wg(w, 0)), h: xl_from(c.h, xl_wg(w, 0)), dpi: xl_wg(w, 0)}
+
+## --- the pictures -----------------------------------------------------------------------------------------------------------------------------------------
+## the box q of the picture to the window, in requests that the server takes; a request has 24 bytes before the pixels (28 when it is longer than 256 KB)
+fn xl_show(x, w, q) =
+    let c = w.cv.get() in
+    let k = ur_cut({l: 0, t: 0, r: c.w, b: c.h}, q.l, q.t, q.r, q.b) in
+    if k.l >= k.r or k.t >= k.b or w.xid == 0 then 0 else xl_show_go(x, w, c, k, ur_max(1, (ur_min(xl_g(x, 4), 16777216) - 28) / (4 * (k.r - k.l))), k.t)
+fn xl_show_go(x, w, c, k, most, y) =
+    if y >= k.b then 1
+    else
+        let n = ur_min(most, k.b - y) in
+        let row = 4 * (k.r - k.l) in
+        let big = row * n + 24 > 262140 in
+        let h = (if big then 28 else 24) in
+        let b0 = xl_p8(xl_p8(buf_new(h + row * n), 0, 72), 1, 2) in
+        let b1 = (if big then xl_p32(b0, 4, (h + row * n) / 4) else xl_p16(b0, 2, (h + row * n) / 4)) in
+        let b2 = xl_words(b1, h - 20, [w.xid, w.gc, k.r - k.l + 65536 * n, k.l + 65536 * y, 256 * xl_g(x, 16)]) in
+        let b3 = xl_rows(b2, h, c, k, row, y, y + n) in
+        if xl_send(x, b3, h + row * n) == 0 then 0 else xl_show_go(x, w, c, k, most, y + n)
+fn xl_rows(b, o, c, k, row, y, e) = if y >= e then b else xl_rows(buf_copy(b, o, c.b, 4 * (y * c.w + k.l), row), o + row, c, k, row, y + 1, e)
+## before a new picture: the server has shown the last one (it answered what was asked after it), and at least 15 ms went by, so pictures do not pile up
+fn xl_pace(x, w) =
+    let q = xl_wg(w, 8) in
+    let z = (if q == 0 then 0 else let r = xl_reply(x, q) in xl_ws(w, 8, 0)) in
+    let left = 15 - (os_monotonic_ns() / 1000000 - xl_wg(w, 9)) in
+    if left > 0 and left <= 15 then os_sleep_ms(left) else 0
+fn xl_draw(x, id, list, dirty) =
+    let w = xl_win(x, id) in
+    if w.id == 0 then 0
+    else if w.xid != 0 and xl_g(x, 0) == 0 then 0
+    else if dirty.w > 0 and xl_wg(w, 1) == 1 then 0 - 1
+    else if xl_wg(w, 11) == 1 or xl_wg(w, 13) == 1 then 0
+    else
+        let p = (if w.xid == 0 then 0 else xl_pace(x, w)) in
+        let c = w.cv.get() in
+        let d = xl_wg(w, 0) in
+        let k = (if dirty.w <= 0 then {l: 0, t: 0, r: c.w, b: c.h} else {l: ur_fdiv(dirty.x * d, 6144), t: ur_fdiv(dirty.y * d, 6144), r: 0 - ur_fdiv(0 - (dirty.x + dirty.w) * d, 6144), b: 0 - ur_fdiv(0 - (dirty.y + dirty.h) * d, 6144)}) in
+        let r = ur_draw(x.r, c, list, d, k, fn(h) => xl_image_of(x.imgs.get(), h)) in
+        let f = xl_ws(w, 1, 0) in
+        if w.xid == 0 then 1
+        else
+            let m = (if xl_wg(w, 2) == 1 then 0 else xl_map(x, w)) in
+            let s = xl_show(x, w, k) in
+            let q = xl_ws(w, 8, xl_req(x, 43, 0, Nil)) in
+            let t = xl_ws(w, 9, os_monotonic_ns() / 1000000) in
+            if xl_g(x, 0) == 0 then 0 else 1
+## the first picture is there: the window may be seen. Quiet: it does not ask for the keyboard
+fn xl_map(x, w) =
+    let hint = xl_prop32(x, w.xid, 35, 35, [3, if xl_wg(w, 10) == 1 then 0 else 1, 1, 0, 0, 0, 0, 0, 0]) in
+    let ut = (if xl_wg(w, 10) == 1 then xl_prop32(x, w.xid, xl_atom(x, "_NET_WM_USER_TIME"), 6, [0]) else 0) in
+    let mx = (if xl_wg(w, 12) == 1 then xl_prop32(x, w.xid, xl_atom(x, "_NET_WM_STATE"), 4, [xl_atom(x, "_NET_WM_STATE_MAXIMIZED_HORZ"), xl_atom(x, "_NET_WM_STATE_MAXIMIZED_VERT")]) else 0) in
+    let m = xl_req(x, 8, 0, [w.xid]) in
+    xl_ws(w, 2, 1)
+fn xl_pixels(x, id) = let w = xl_win(x, id) in let c = w.cv.get() in {w: c.w, h: c.h, bgra: xl_opaque(buf_copy(buf_new(4 * c.w * c.h), 0, c.b, 0, 4 * c.w * c.h), 3, 4 * c.w * c.h)}
+fn xl_opaque(b, i, n) = if i >= n then b else xl_opaque(buf_set(b, i, 255), i + 4, n)
+fn xl_image_of(xs, h) = match xs
+    Nil        => {id: 0, b: buf_new(0), w: 0, h: 0}
+    Cons(i, t) => if i.id == h then i else xl_image_of(t, h)
+fn xl_image(x, b, w, h) =
+    if not xl_fits(w, h) or buf_len(b) < 4 * w * h then xl_fail(x, "an image needs 4 bytes a pixel and at most 16384 pixels a side")
+    else let id = xl_s(x, 11, xl_g(x, 11) + 1) in let z = x.imgs.set(Cons({id: id, b: buf_copy(buf_new(4 * w * h), 0, b, 0, 4 * w * h), w: w, h: h}, x.imgs.get())) in id
+fn xl_image_set(x, h, b) = let i = xl_image_of(x.imgs.get(), h) in if i.id == 0 or buf_len(b) < 4 * i.w * i.h then 0 else let z = buf_copy(i.b, 0, b, 0, 4 * i.w * i.h) in 1
+fn xl_image_free(x, h) = let i = xl_image_of(x.imgs.get(), h) in if i.id == 0 then 0 else let z = x.imgs.set(xl_without(x.imgs.get(), h, Nil)) in 1
+
+## --- the keyboard ---------------------------------------------------------------------------------------------------------------------------------------------
+fn xl_sym(x, code, col) = let k = xl_g(x, 9) in let i = (code - xl_g(x, 7)) * k + col in let b = x.keys.get() in if col >= k or code < xl_g(x, 7) or 32 + 4 * i + 4 > buf_len(b) then 0 else xl_g32(b, 32 + 4 * i)
+## the letters of the old names of keys: Latin 2 (0x1a1 on), and the Cyrillic of 0x6c0 on, in their order
+fn xl_latin2() = [260, 728, 321, 164, 317, 346, 167, 168, 352, 350, 356, 377, 173, 381, 379, 176, 261, 731, 322, 180, 318, 347, 711, 184, 353, 351, 357, 378, 733, 382, 380, 340, 193, 194, 258, 196, 313, 262, 199, 268, 201, 280, 203, 282, 205, 206, 270, 272, 323, 327, 211, 212, 336, 214, 215, 344, 366, 218, 368, 220, 221, 354, 223, 341, 225, 226, 259, 228, 314, 263, 231, 269, 233, 281, 235, 283, 237, 238, 271, 273, 324, 328, 243, 244, 337, 246, 247, 345, 367, 250, 369, 252, 253, 355, 729]
+fn xl_cyrillic() = [1102, 1072, 1073, 1094, 1076, 1077, 1092, 1075, 1093, 1080, 1081, 1082, 1083, 1084, 1085, 1086, 1087, 1103, 1088, 1089, 1090, 1091, 1078, 1074, 1100, 1099, 1079, 1096, 1101, 1097, 1095, 1098]
+fn xl_nth(xs, i, v) = match xs
+    Nil        => v
+    Cons(h, t) => if i == 0 then h else xl_nth(t, i - 1, v)
+## the character a key name stands for, 0 = none
+fn xl_char(s) =
+    if (s >= 32 and s < 127) or (s >= 160 and s < 256) then s
+    else if s >= 16777216 and s < 17891328 then s - 16777216
+    else if s >= 417 and s <= 511 then xl_nth(xl_latin2(), s - 417, 0)
+    else if s >= 1728 and s < 1760 then xl_nth(xl_cyrillic(), s - 1728, 0)
+    else if s >= 1760 and s < 1792 then xl_nth(xl_cyrillic(), s - 1760, 32) - 32
+    else if s == 1699 then 1105 else if s == 1715 then 1025
+    else if s >= 1985 and s <= 1993 or s >= 1994 and s <= 2002 then (if s == 2002 then 931 else s - 1072)
+    else if s >= 2004 and s <= 2009 then s - 1072
+    else if s >= 2017 and s <= 2033 then s - 1072
+    else if s == 2034 then 963 else if s == 2035 then 962
+    else if s >= 2036 and s <= 2041 then s - 1072
+    else if s == 8364 then 8364
+    else if s >= 65450 and s <= 65465 then s - 65408
+    else if s == 65408 then 32 else if s == 65469 then 61
+    else if s == 5052 then 338 else if s == 5053 then 339 else if s == 5054 then 376
+    else if s == 2814 then 8230 else if s == 2769 then 8482 else if s == 2801 then 8224
+    else if s == 2768 then 8216 else if s == 2771 then 8221 else if s == 2770 then 8220 else if s == 2729 then 8212 else if s == 2730 then 8211 else if s == 2734 then 8230
+    else 0
+fn xl_named() = [{s: 65293, n: "enter"}, {s: 65421, n: "enter"}, {s: 65289, n: "tab"}, {s: 65056, n: "tab"}, {s: 65307, n: "esc"}, {s: 65288, n: "backspace"}, {s: 65535, n: "delete"}, {s: 65439, n: "delete"}, {s: 65379, n: "insert"}, {s: 65438, n: "insert"}, {s: 65360, n: "home"}, {s: 65429, n: "home"}, {s: 65367, n: "end"}, {s: 65436, n: "end"}, {s: 65365, n: "pageup"}, {s: 65434, n: "pageup"}, {s: 65366, n: "pagedown"}, {s: 65435, n: "pagedown"}, {s: 65361, n: "left"}, {s: 65430, n: "left"}, {s: 65363, n: "right"}, {s: 65432, n: "right"}, {s: 65362, n: "up"}, {s: 65431, n: "up"}, {s: 65364, n: "down"}, {s: 65433, n: "down"}, {s: 32, n: "space"}, {s: 65408, n: "space"}, {s: 65505, n: "shift"}, {s: 65506, n: "shift"}, {s: 65507, n: "ctrl"}, {s: 65508, n: "ctrl"}, {s: 65513, n: "alt"}, {s: 65514, n: "alt"}, {s: 65515, n: "win"}, {s: 65516, n: "win"}, {s: 65383, n: "menu"}, {s: 65509, n: "capslock"}, {s: 65299, n: "pause"}]
+fn xl_name_in(xs, s) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.s == s then h.n else xl_name_in(t, s)
+fn xl_lower(c) = if c >= 65 and c <= 90 or c >= 192 and c <= 222 and c != 215 or c >= 1040 and c <= 1071 then c + 32 else c
+fn xl_upper(c) = if c >= 97 and c <= 122 or c >= 224 and c <= 254 and c != 247 or c >= 1072 and c <= 1103 then c - 32 else c
+fn xl_keyname(s) = let n = xl_name_in(xl_named(), s) in if n != "" then n else if s >= 65470 and s <= 65493 then "f" + str(s - 65469) else let c = xl_lower(xl_char(s)) in if c == 0 then "" else utf8_chr(c)
+## what a dead key makes of the letter after it: [letter, result, ..]
+fn xl_dead(d) =
+    if d == 65104 then [97, 224, 101, 232, 105, 236, 111, 242, 117, 249, 65, 192, 69, 200, 73, 204, 79, 210, 85, 217, 110, 505, 32, 96, 96, 96]
+    else if d == 65105 then [97, 225, 101, 233, 105, 237, 111, 243, 117, 250, 121, 253, 99, 231, 65, 193, 69, 201, 73, 205, 79, 211, 85, 218, 89, 221, 67, 199, 110, 324, 115, 347, 122, 378, 108, 314, 114, 341, 78, 323, 83, 346, 90, 377, 32, 39, 39, 180, 180, 180]
+    else if d == 65106 then [97, 226, 101, 234, 105, 238, 111, 244, 117, 251, 65, 194, 69, 202, 73, 206, 79, 212, 85, 219, 99, 265, 103, 285, 104, 293, 106, 309, 115, 349, 119, 373, 121, 375, 48, 8304, 49, 185, 50, 178, 51, 179, 32, 94, 94, 94]
+    else if d == 65107 then [97, 227, 111, 245, 110, 241, 65, 195, 79, 213, 78, 209, 105, 297, 117, 361, 101, 7869, 121, 7929, 32, 126, 126, 126]
+    else if d == 65108 then [97, 257, 101, 275, 105, 299, 111, 333, 117, 363, 65, 256, 69, 274, 73, 298, 79, 332, 85, 362, 32, 175]
+    else if d == 65109 then [97, 259, 103, 287, 117, 365, 65, 258, 71, 286, 32, 728]
+    else if d == 65110 then [122, 380, 101, 279, 99, 267, 103, 289, 90, 379, 69, 278, 73, 304, 105, 305, 32, 729]
+    else if d == 65111 then [97, 228, 101, 235, 105, 239, 111, 246, 117, 252, 121, 255, 65, 196, 69, 203, 73, 207, 79, 214, 85, 220, 89, 376, 32, 34, 34, 168, 168, 168]
+    else if d == 65112 then [97, 229, 65, 197, 117, 367, 85, 366, 32, 176]
+    else if d == 65113 then [111, 337, 117, 369, 79, 336, 85, 368, 32, 733]
+    else if d == 65114 then [99, 269, 115, 353, 122, 382, 114, 345, 101, 283, 110, 328, 100, 271, 116, 357, 67, 268, 83, 352, 90, 381, 82, 344, 69, 282, 78, 327, 68, 270, 84, 356, 32, 711]
+    else if d == 65115 then [99, 231, 67, 199, 115, 351, 83, 350, 116, 355, 84, 354, 32, 184]
+    else if d == 65116 then [97, 261, 101, 281, 105, 303, 117, 371, 65, 260, 69, 280, 32, 731]
+    else Nil
+fn xl_pair(xs, c) = match xs
+    Nil        => 0
+    Cons(a, r) => (match r
+        Nil        => 0
+        Cons(b, t) => if a == c then b else xl_pair(t, c))
+## the name of a key with what is held: groups are in columns 0 1 (levels 3 and 4 in 4 5) and 2 3 (6 7); level 3 is AltGr
+fn xl_key_sym(x, code, st) =
+    let g = (if bit_and(bit_shr(st, 13), 3) == 1 and xl_sym(x, code, 2) != 0 then 2 else 0) in
+    let shift = bit_and(st, 1) in
+    let third = bit_and(st, 128) != 0 and xl_sym(x, code, g + 4) != 0 in
+    let base = (if third then g + 4 else g) in
+    let a = xl_sym(x, code, base) in
+    let b = (if xl_sym(x, code, base + 1) == 0 then a else xl_sym(x, code, base + 1)) in
+    let pad = b >= 65450 and b <= 65465 in
+    if pad and bit_and(st, 16) != 0 then (if shift == 1 then a else b)
+    else let s = (if shift == 1 then b else a) in let c = xl_char(s) in if bit_and(st, 2) != 0 and c != 0 and s < 65280 and (xl_upper(c) != c or xl_lower(c) != c) then (if shift == 1 then xl_unicode(xl_lower(c)) else xl_unicode(xl_upper(c))) else s
+fn xl_unicode(c) = if c < 256 then c else c + 16777216
+fn xl_mods(st) = bit_and(st, 1) + (if bit_and(st, 4) != 0 then 2 else 0) + (if bit_and(st, 8) != 0 then 4 else 0) + (if bit_and(st, 64) != 0 then 8 else 0)
+
+## --- the events -----------------------------------------------------------------------------------------------------------------------------------------------------
+fn xl_ev(k, px, py, a, b, mods, t) = {k: k, x: px, y: py, a: a, b: b, mods: mods, t: t}
+fn xl_tell(x, id, e) = let z = x.out.set(Cons({id: id, e: e}, x.out.get())) in 1
+fn xl_not(xs, id, acc) = match xs
+    Nil        => ur_rev(acc, Nil)
+    Cons(h, t) => xl_not(t, id, if h.id == id then acc else Cons(h, acc))
+## the events of a window, first the oldest (out has the newest first)
+fn xl_of(xs, id, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => xl_of(t, id, if h.id == id then Cons(h.e, acc) else acc)
+fn xl_key(x, w, b, again) =
+    let code = buf_get(b, 1) in
+    let st = xl_g16(b, 28) in
+    let s = xl_key_sym(x, code, st) in
+    let m = xl_mods(st) in
+    let name = xl_keyname(xl_sym(x, code, 0)) in
+    let name2 = (if xl_char(s) != 0 and s >= 65450 and s <= 65465 then utf8_chr(xl_char(s)) else name) in
+    let cp = (if count(name2) > 0 and (ur_cp(name2, 0)).n == count(name2) then (ur_cp(name2, 0)).cp else 0) in
+    let z = (if name2 == "" then 0 else xl_tell(x, w.id, xl_ev("key", 0, 0, cp, again, m, name2))) in
+    if s >= 65104 and s <= 65120 then x.dead.set(s)
+    else
+        let c = xl_char(s) in
+        if c < 32 or bit_and(m, 14) != 0 then 0
+        else
+            let d = x.dead.get() in
+            let r = (if d == 0 then 0 else xl_pair(xl_dead(d), c)) in
+            let e = x.dead.set(0) in
+            let alone = (if d == 0 or r != 0 then 0 else xl_pair(xl_dead(d), 32)) in
+            let f = (if alone == 0 then 0 else xl_tell(x, w.id, xl_ev("char", 0, 0, 0, 0, m, utf8_chr(alone)))) in
+            xl_tell(x, w.id, xl_ev("char", 0, 0, 0, again, m, utf8_chr(if r != 0 then r else c)))
+fn xl_button(x, w, b, down) =
+    let n = buf_get(b, 1) in
+    let d = xl_wg(w, 0) in
+    let px = xl_s16(b, 24) in
+    let py = xl_s16(b, 26) in
+    let m = xl_mods(xl_g16(b, 28)) in
+    let lx = xl_from(px, d) in
+    let ly = xl_from(py, d) in
+    if n >= 4 and n <= 7 then (if down == 0 then 0 else xl_tell(x, w.id, xl_ev("wheel", lx, ly, if n == 6 then 0 - 3840 else if n == 7 then 3840 else 0, if n == 4 then 0 - 3840 else if n == 5 then 3840 else 0, m, "")))
+    else
+        let a = (if n == 1 then 1 else if n == 2 then 3 else if n == 3 then 2 else if n == 8 then 4 else if n == 9 then 5 else 0) in
+        if a == 0 then 0
+        else if down == 0 then xl_tell(x, w.id, xl_ev("up", lx, ly, a, xl_wg(w, 6), m, ""))
+        else
+            let t = xl_g32(b, 4) in
+            let near = xl_wg(w, 7) == a and t - xl_wg(w, 3) < 400 and t >= xl_wg(w, 3) and ur_abs(px - xl_wg(w, 4)) <= 4 and ur_abs(py - xl_wg(w, 5)) <= 4 and xl_wg(w, 6) < 3 in
+            let c = (if near then xl_wg(w, 6) + 1 else 1) in
+            let z = [xl_ws(w, 3, t), xl_ws(w, 4, px), xl_ws(w, 5, py), xl_ws(w, 6, c), xl_ws(w, 7, a)] in
+            xl_tell(x, w.id, xl_ev("down", lx, ly, a, c, m, ""))
+fn xl_resized(x, w, nw, nh) =
+    let c = w.cv.get() in
+    if (nw == c.w and nh == c.h) or not xl_fits(nw, nh) then 0
+    else
+        let z = w.cv.set({b: buf_new(4 * nw * nh), w: nw, h: nh}) in
+        let f = xl_ws(w, 1, 1) in
+        xl_tell(x, w.id, xl_ev("resize", xl_from(nw, xl_wg(w, 0)), xl_from(nh, xl_wg(w, 0)), 0, 0, 0, ""))
+## minimized (WM_STATE 3) or maximized: told when it changes
+fn xl_states(x, w) =
+    let i = xl_getprop(x, w.xid, xl_atom(x, "WM_STATE"), 0) in
+    let s = xl_patoms(xl_getprop(x, w.xid, xl_atom(x, "_NET_WM_STATE"), 0), 0, Nil) in
+    let icon = i.n >= 4 and xl_g32(i.b, i.o) == 3 or xl_has(s, xl_atom(x, "_NET_WM_STATE_HIDDEN")) in
+    let v = (if icon then 1 else if xl_has(s, xl_atom(x, "_NET_WM_STATE_MAXIMIZED_VERT")) and xl_has(s, xl_atom(x, "_NET_WM_STATE_MAXIMIZED_HORZ")) then 2 else 0) in
+    if v == xl_wg(w, 11) then 0 else let z = xl_ws(w, 11, v) in xl_tell(x, w.id, xl_ev("state", 0, 0, v, 0, 0, ""))
+fn xl_event(x, b, next) =
+    let k = bit_and(buf_get(b, 0), 127) in
+    let ws = x.wins.get() in
+    if k >= 2 and k <= 8 then
+        let w = xl_by_xid(ws, xl_g32(b, 12)) in
+        let t = xl_s(x, 10, xl_g32(b, 4)) in
+        let code = buf_get(b, 1) in
+        if w.id == 0 then 0
+        else if k == 2 then (let again = buf_get(x.held, code) in let h = buf_set(x.held, code, 1) in xl_key(x, w, b, again))
+        else if k == 3 then
+            ## a key that repeats is let go and pressed again at the same moment
+            if buf_len(next) >= 32 and bit_and(buf_get(next, 0), 127) == 2 and buf_get(next, 1) == code and xl_g32(next, 4) == xl_g32(b, 4) then 0
+            else let h = buf_set(x.held, code, 0) in let n = xl_keyname(xl_sym(x, code, 0)) in if n == "" then 0 else xl_tell(x, w.id, xl_ev("keyup", 0, 0, 0, 0, xl_mods(xl_g16(b, 28)), n))
+        else if k == 4 or k == 5 then xl_button(x, w, b, 5 - k)
+        else if k == 6 then
+            ## only the last place counts when another move of the same window is next
+            if buf_len(next) >= 32 and bit_and(buf_get(next, 0), 127) == 6 and xl_g32(next, 12) == w.xid then 0
+            else xl_tell(x, w.id, xl_ev("move", xl_from(xl_s16(b, 24), xl_wg(w, 0)), xl_from(xl_s16(b, 26), xl_wg(w, 0)), 0, 0, xl_mods(xl_g16(b, 28)), ""))
+        else if k == 7 then xl_ws(w, 14, 1)
+        else if buf_get(b, 30) != 0 then (if buf_get(b, 30) == 1 then xl_tell(x, w.id, xl_ev("cancel", 0, 0, 0, 0, 0, "")) else 0)
+        else let z = xl_ws(w, 14, 0) in xl_tell(x, w.id, xl_ev("leave", 0, 0, 0, 0, 0, ""))
+    else if k == 9 or k == 10 then
+        let w = xl_by_xid(ws, xl_g32(b, 4)) in
+        ## while a key is grabbed by the desktop (modes 1 and 2) the window keeps its place
+        if w.id == 0 or buf_get(b, 8) == 1 or buf_get(b, 8) == 2 then 0
+        else let h = (if k == 10 then xl_let_go(x.held, 0) else 0) in let d = x.dead.set(0) in xl_tell(x, w.id, xl_ev(if k == 9 then "focus" else "blur", 0, 0, 0, 0, 0, ""))
+    else if k == 12 then
+        let w = xl_by_xid(ws, xl_g32(b, 4)) in
+        if w.id == 0 or xl_wg(w, 1) == 1 then 0 else let l = xl_g16(b, 8) in let t = xl_g16(b, 10) in xl_show(x, w, {l: l, t: t, r: l + xl_g16(b, 12), b: t + xl_g16(b, 14)})
+    else if k == 22 then
+        let w = xl_by_xid(ws, xl_g32(b, 8)) in
+        if w.id == 0 then 0 else xl_resized(x, w, xl_g16(b, 20), xl_g16(b, 22))
+    else if k == 28 then
+        let w = xl_by_xid(ws, xl_g32(b, 4)) in
+        let a = xl_g32(b, 8) in
+        if w.id == 0 then 0 else if a == xl_atom(x, "WM_STATE") or a == xl_atom(x, "_NET_WM_STATE") then xl_states(x, w) else 0
+    else if k == 29 then (if xl_g32(b, 12) == xl_atom(x, "CLIPBOARD") and xl_g32(b, 8) == xl_g(x, 17) then xl_s(x, 17, 0) else 0)
+    else if k == 30 then xl_asked(x, b)
+    else if k == 33 then xl_message_in(x, b)
+    else if k == 34 then xl_keymap(x)
+    else 0
+fn xl_let_go(b, i) = if i >= 256 then 0 else let z = buf_set(b, i, 0) in xl_let_go(b, i + 1)
+fn xl_message_in(x, b) =
+    let w = xl_by_xid(x.wins.get(), xl_g32(b, 4)) in
+    let ty = xl_g32(b, 8) in
+    if w.id == 0 then 0
+    else if ty == xl_atom(x, "WM_PROTOCOLS") then (if xl_g32(b, 12) == xl_atom(x, "WM_DELETE_WINDOW") then xl_tell(x, w.id, xl_ev("close", 0, 0, 0, 0, 0, "")) else 0)
+    else if ty == xl_atom(x, "XdndEnter") then xl_drag_in(x, w, b)
+    else if ty == xl_atom(x, "XdndPosition") then xl_drag_over(x, w, b)
+    else if ty == xl_atom(x, "XdndLeave") then (let z = x.drop.set({src: 0, ty: 0, win: 0, x: 0, y: 0, files: 0}) in xl_tell(x, w.id, xl_ev("dropleave", 0, 0, 0, 0, 0, "")))
+    else if ty == xl_atom(x, "XdndDrop") then xl_dropped(x, w, b)
+    else 0
+## reads what came and turns it into events; a letting go of a key at the end waits 2 ms to see whether the key is pressed again
+fn xl_digest(x, n) =
+    let g = xl_gather(x, 4096) in
+    let q = x.inq.get() in
+    let last = (match q
+        Nil        => 0
+        Cons(h, _) => bit_and(buf_get(h, 0), 127)) in
+    let g2 = (if last == 3 then (let p = xl_packet(x, 2) in xl_keep(x, p)) else 0) in
+    let all = ur_rev(x.inq.get(), Nil) in
+    let e = x.inq.set([]) in
+    let r = xl_digest_go(x, all) in
+    if n > 0 and ur_len(x.inq.get(), 0) > 0 then xl_digest(x, n - 1) else 0
+fn xl_digest_go(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let z = xl_event(x, h, match t
+        Nil        => buf_new(0)
+        Cons(n, _) => n) in xl_digest_go(x, t)
+fn xl_events(x, id) =
+    let w = xl_win(x, id) in
+    if w.id == 0 then Nil
+    else
+        let d = (if xl_g(x, 0) == 0 then 0 else xl_digest(x, 8)) in
+        let k = xl_woken(x) in
+        let t = xl_ticks(x, w) in
+        let r = xl_of(x.out.get(), id, Nil) in
+        let z = x.out.set(xl_not(x.out.get(), id, Nil)) in
+        r
+## wake from any place: the numbers of the windows through a pipe
+fn xl_wake(x, id) =
+    let w = xl_win(x, id) in
+    if w.id == 0 or (xl_g(x, 13) == 0 and xl_wakes(x) == 1 and xl_g(x, 13) == 0) then 0
+    else let b = buf_set_u64le(buf_new(8), 0, id) in let ba = buf_addr(b) in if (unsafe sys_call(1, xl_g(x, 13) - 1, ba, 8, 0, 0)) == 8 and buf_len(b) == 8 then 1 else 0
+fn xl_woken(x) =
+    if xl_g(x, 12) == 0 then 0
+    else let b = buf_new(8) in let ba = buf_addr(b) in if (unsafe sys_call(0, xl_g(x, 12) - 1, ba, 8, 0, 0)) != 8 then 0 else let z = xl_tell(x, buf_get_u64le(b, 0), xl_ev("wake", 0, 0, 0, 0, 0, "")) in xl_woken(x)
+fn xl_timer(x, id, n, ms) =
+    let w = xl_win(x, id) in
+    if w.id == 0 or n <= 0 then 0
+    else let r = xl_no_timer(w.t.get(), n, Nil) in let z = w.t.set(if ms <= 0 then r else Cons({n: n, ms: ms, at_: os_monotonic_ns() / 1000000 + ms}, r)) in 1
+fn xl_no_timer(xs, n, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => xl_no_timer(t, n, if h.n == n then acc else Cons(h, acc))
+fn xl_ticks(x, w) = let z = w.t.set(xl_ticks_go(x, w, w.t.get(), os_monotonic_ns() / 1000000, Nil)) in 0
+fn xl_ticks_go(x, w, xs, now, acc) = match xs
+    Nil        => ur_rev(acc, Nil)
+    Cons(h, t) => if h.at_ > now then xl_ticks_go(x, w, t, now, Cons(h, acc)) else let z = xl_tell(x, w.id, xl_ev("timer", 0, 0, h.n, 0, 0, "")) in xl_ticks_go(x, w, t, now, Cons({n: h.n, ms: h.ms, at_: now + h.ms}, acc))
+fn xl_soon(xs, now, best) = match xs
+    Nil        => best
+    Cons(h, t) => let l = ur_max(0, h.at_ - now) in xl_soon(t, now, if best < 0 or l < best then l else best)
+fn xl_soonest(ws, now, best) = match ws
+    Nil        => best
+    Cons(w, t) => xl_soonest(t, now, xl_soon(w.t.get(), now, best))
+fn xl_wait(x, id, handles, ms) =
+    if ur_len(x.out.get(), 0) > 0 or ur_len(x.inq.get(), 0) > 0 then 1
+    else
+        let t = xl_soonest(x.wins.get(), os_monotonic_ns() / 1000000, 0 - 1) in
+        let m = (if t < 0 then ms else if ms < 0 then t else ur_min(t, ms)) in
+        let a = (if xl_g(x, 12) == 0 then handles else Cons(xl_g(x, 12) - 1, handles)) in
+        let fds = (if xl_g(x, 0) == 0 then a else Cons(xl_g(x, 0) - 1, a)) in
+        if ur_len(fds, 0) == 0 and m < 0 then 0
+        else let r = xl_poll(fds, 1, m) in if r != 0 or (t >= 0 and m == t) then 1 else 0
+
+## --- the clipboard: whoever copied keeps the text and gives it to who asks -----------------------------------------------------------------------------------------------
+fn xl_seen(ws) = match ws
+    Nil        => xl_win_of(Nil, 0)
+    Cons(h, t) => if h.xid != 0 then h else xl_seen(t)
+fn xl_clip_set(x, t, h) =
+    let w = xl_seen(x.wins.get()) in
+    if w.id == 0 or xl_g(x, 0) == 0 then xl_fail(x, "the clipboard needs an open window")
+    else
+        let a = xl_atom(x, "CLIPBOARD") in
+        let z = x.clip.set({t: t, h: h}) in
+        let s = xl_req(x, 22, 0, [w.xid, a, xl_g(x, 10)]) in
+        let r = xl_reply(x, xl_req(x, 23, 0, [a])) in
+        if buf_len(r) >= 32 and xl_g32(r, 8) == w.xid then (let o = xl_s(x, 17, w.xid) in 1) else 0
+fn xl_texts(x) = [xl_atom(x, "UTF8_STRING"), xl_atom(x, "text/plain;charset=utf-8"), 31, xl_atom(x, "TEXT"), xl_atom(x, "text/plain")]
+fn xl_asked(x, b) =
+    let to = xl_g32(b, 12) in
+    let ty = xl_g32(b, 20) in
+    let p0 = xl_g32(b, 24) in
+    let p = (if p0 == 0 then ty else p0) in
+    let c = x.clip.get() in
+    let html = xl_atom(x, "text/html") in
+    let mine = xl_g(x, 17) != 0 and xl_g32(b, 16) == xl_atom(x, "CLIPBOARD") in
+    let s = (if ty == html then c.h else if xl_has(xl_texts(x), ty) then c.t else "") in
+    let done = (if not mine then 0
+        else if ty == xl_atom(x, "TARGETS") then xl_prop32(x, to, p, 4, Cons(ty, if c.h == "" then xl_texts(x) else Cons(html, xl_texts(x))))
+        else if (ty != html or c.h == "") and not xl_has(xl_texts(x), ty) then 0
+        else if count(s) + 32 > xl_g(x, 4) then 0
+        else xl_prop8(x, to, p, ty, s)) in
+    ## SelectionNotify to who asked; property 0 = no
+    let e = xl_words(xl_p8(buf_new(44), 12, 31), 16, [xl_g32(b, 4), to, xl_g32(b, 16), ty, if done == 0 then 0 else p]) in
+    xl_send(x, xl_p32(xl_p32(xl_p16(xl_p8(e, 0, 25), 2, 11), 4, to), 8, 0), 44)
+## asks who owns a selection for it as a type: {ok, t}. A long text may come in pieces (INCR), each after the one before was taken away; 64 MB at most
+fn xl_convert(x, w, sel, ty, tm) =
+    let p = xl_atom(x, "LUME_SELECTION") in
+    let z = xl_req(x, 24, 0, [w.xid, sel, ty, p, tm]) in
+    let e = xl_until(x, fn(b) => bit_and(buf_get(b, 0), 127) == 31 and xl_g32(b, 8) == w.xid and xl_g32(b, 12) == sel, os_monotonic_ns() / 1000000 + 2000) in
+    if buf_len(e) < 32 then {ok: 0, t: ""}
+    else if xl_g32(e, 20) == 0 then {ok: 0, t: ""}
+    else
+        let v = xl_getprop(x, w.xid, p, 1) in
+        if v.ty != 0 and v.ty == xl_atom(x, "INCR") then xl_pieces(x, w, p, Nil, 0) else {ok: if v.ty == 0 then 0 else 1, t: xl_ptext(v)}
+fn xl_pieces(x, w, p, acc, n) =
+    let e = xl_until(x, fn(b) => bit_and(buf_get(b, 0), 127) == 28 and xl_g32(b, 4) == w.xid and xl_g32(b, 8) == p and buf_get(b, 16) == 0, os_monotonic_ns() / 1000000 + 3000) in
+    if buf_len(e) < 32 or n > 67108864 then {ok: 0, t: ""}
+    else let v = xl_getprop(x, w.xid, p, 1) in if v.n == 0 then {ok: 1, t: str_join(ur_rev(acc, Nil), "")} else xl_pieces(x, w, p, Cons(xl_ptext(v), acc), n + v.n)
+fn xl_clip_get(x, html) =
+    let w = xl_seen(x.wins.get()) in
+    let c = x.clip.get() in
+    if xl_g(x, 17) != 0 then (if html == 1 then c.h else c.t)
+    else if w.id == 0 or xl_g(x, 0) == 0 then ""
+    else
+        let s = xl_atom(x, "CLIPBOARD") in
+        let a = xl_convert(x, w, s, xl_atom(x, if html == 1 then "text/html" else "UTF8_STRING"), xl_g(x, 10)) in
+        if a.ok == 1 or html == 1 then a.t else xl_latin1((xl_convert(x, w, s, 31, xl_g(x, 10))).t, 0, Nil)
+fn xl_latin1(s, i, acc) = if i >= count(s) then str_join(ur_rev(acc, Nil), "") else xl_latin1(s, i + 1, Cons(utf8_chr(ord_at(s, i)), acc))
+
+## --- what is dropped on a window (XDND 5) ----------------------------------------------------------------------------------------------------------------------------------------
+fn xl_drag_in(x, w, b) =
+    let src = xl_g32(b, 12) in
+    let few = [xl_g32(b, 20), xl_g32(b, 24), xl_g32(b, 28)] in
+    let ts = (if bit_and(xl_g32(b, 16), 1) == 1 then xl_patoms(xl_getprop(x, src, xl_atom(x, "XdndTypeList"), 0), 0, Nil) else few) in
+    let uri = xl_atom(x, "text/uri-list") in
+    let ty = (if xl_has(ts, uri) then uri else xl_first_of(xl_texts(x), ts)) in
+    x.drop.set({src: src, ty: ty, win: w.id, x: 0, y: 0, files: if ty == uri then 1 else 0})
+fn xl_first_of(want, ts) = match want
+    Nil        => 0
+    Cons(h, t) => if xl_has(ts, h) then h else xl_first_of(t, ts)
+fn xl_drag_over(x, w, b) =
+    let d = x.drop.get() in
+    let r = xl_reply(x, xl_req(x, 40, 0, [xl_g(x, 5), w.xid, xl_g32(b, 20) / 65536 + 65536 * (xl_g32(b, 20) % 65536)])) in
+    let px = (if buf_len(r) < 32 then 0 else xl_from(xl_s16(r, 12), xl_wg(w, 0))) in
+    let py = (if buf_len(r) < 32 then 0 else xl_from(xl_s16(r, 14), xl_wg(w, 0))) in
+    let z = x.drop.set({src: d.src, ty: d.ty, win: w.id, x: px, y: py, files: d.files}) in
+    let s = xl_message(x, xl_g32(b, 12), 0, xl_g32(b, 12), xl_atom(x, "XdndStatus"), [w.xid, if d.ty == 0 then 0 else 1, 0, 0, if d.ty == 0 then 0 else xl_atom(x, "XdndActionCopy")]) in
+    xl_tell(x, w.id, xl_ev("dropover", px, py, 0, 0, 0, if d.ty == 0 then "" else if d.files == 1 then "files" else "text"))
+fn xl_dropped(x, w, b) =
+    let d = x.drop.get() in
+    let v = (if d.ty == 0 or d.win != w.id then {ok: 0, t: ""} else xl_convert(x, w, xl_atom(x, "XdndSelection"), d.ty, xl_g32(b, 20))) in
+    let f = xl_message(x, xl_g32(b, 12), 0, xl_g32(b, 12), xl_atom(x, "XdndFinished"), [w.xid, v.ok, if v.ok == 1 then xl_atom(x, "XdndActionCopy") else 0, 0, 0]) in
+    let z = x.drop.set({src: 0, ty: 0, win: 0, x: 0, y: 0, files: 0}) in
+    if v.ok == 0 then xl_tell(x, w.id, xl_ev("dropleave", 0, 0, 0, 0, 0, ""))
+    else xl_tell(x, w.id, xl_ev("drop", d.x, d.y, if d.files == 1 then 1 else 2, 0, 0, if d.files == 1 then str_join(xl_paths(v.t, 0, Nil), chr(10)) else v.t))
+## the paths of a text/uri-list: lines of file://host/path with %XX, # begins a comment
+fn xl_paths(s, i, acc) =
+    if i >= count(s) then ur_rev(acc, Nil)
+    else
+        let e = xl_upto(s, 10, i) in
+        let l0 = slice(s, i, e) in
+        let l = (if count(l0) > 0 and ord_at(l0, count(l0) - 1) == 13 then slice(l0, 0, count(l0) - 1) else l0) in
+        let p = (if count(l) > 7 and slice(l, 0, 7) == "file://" then xl_unquote(l, xl_upto(l, 47, 7), Nil) else "") in
+        xl_paths(s, e + 1, if p == "" then acc else Cons(p, acc))
+fn xl_hex(c) = if c >= 48 and c <= 57 then c - 48 else if c >= 65 and c <= 70 then c - 55 else if c >= 97 and c <= 102 then c - 87 else 0 - 1
+fn xl_unquote(s, i, acc) =
+    if i >= count(s) then str_join(ur_rev(acc, Nil), "")
+    else if ord_at(s, i) == 37 and i + 2 < count(s) and xl_hex(ord_at(s, i + 1)) >= 0 and xl_hex(ord_at(s, i + 2)) >= 0 then xl_unquote(s, i + 3, Cons(chr(16 * xl_hex(ord_at(s, i + 1)) + xl_hex(ord_at(s, i + 2))), acc))
+    else xl_unquote(s, i + 1, Cons(at(s, i), acc))
+
+## --- the rest ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+## the shapes of the font "cursor" of every X server
+fn xl_shape(k) = if k == "text" then 152 else if k == "hand" then 60 else if k == "wait" then 150 else if k == "cross" then 34 else if k == "ew" then 108 else if k == "ns" then 116 else if k == "nwse" then 14 else if k == "nesw" then 12 else if k == "move" then 52 else if k == "no" then 0 else 68
+fn xl_cursor_of(xs, k) = match xs
+    Nil        => 0
+    Cons(h, t) => if h.k == k then h.c else xl_cursor_of(t, k)
+fn xl_cursor_new(x, w, k) =
+    let c = xl_id(x) in
+    let r = (if k == "none" then
+            let p = xl_id(x) in
+            let a = xl_req(x, 53, 1, [p, w.xid, 65537]) in
+            let g = xl_id(x) in
+            let n = xl_req(x, 55, 0, [g, p, 0]) in
+            let f = xl_reqs(x, 70, 0, [p, g, 0, 65537], "") in
+            let m = xl_req(x, 93, 0, [c, p, p, 0, 0, 0, 0]) in
+            let e = xl_req(x, 60, 0, [g]) in
+            xl_req(x, 54, 0, [p])
+        else
+            let f = (if xl_g(x, 14) != 0 then xl_g(x, 14) else let i = xl_s(x, 14, xl_id(x)) in let o = xl_reqs(x, 45, 0, [i, 6], "cursor") in i) in
+            let s = xl_shape(k) in
+            xl_req(x, 94, 0, [c, f, f, s + 65536 * (s + 1), 0, 4294901760, 4294967295])) in
+    let z = x.curs.set(Cons({k: k, c: c}, x.curs.get())) in
+    c
+fn xl_cursor(x, id, k) =
+    let w = xl_win(x, id) in
+    if w.xid == 0 or xl_g(x, 0) == 0 then 0
+    else let had = xl_cursor_of(x.curs.get(), k) in let c = (if had != 0 then had else xl_cursor_new(x, w, k)) in if xl_req(x, 2, 0, [w.xid, 16384, c]) == 0 then 0 else 1
+fn xl_title(x, id, t) = let w = xl_win(x, id) in if w.xid == 0 then 0 else if xl_retitle(x, w.xid, t) == 0 then 0 else 1
+fn xl_ask_max(x, w, on) = xl_message(x, xl_g(x, 5), 1572864, w.xid, xl_atom(x, "_NET_WM_STATE"), [on, xl_atom(x, "_NET_WM_STATE_MAXIMIZED_HORZ"), xl_atom(x, "_NET_WM_STATE_MAXIMIZED_VERT"), 1, 0])
+fn xl_state_set(x, id, what) =
+    let w = xl_win(x, id) in
+    let seen = xl_wg(w, 2) == 1 in
+    if w.xid == 0 or xl_g(x, 0) == 0 then 0
+    else if what == "quiet" then xl_ws(w, 10, 1)
+    else if what == "dark" or what == "light" then (if xl_prop8(x, w.xid, xl_atom(x, "_GTK_THEME_VARIANT"), xl_atom(x, "UTF8_STRING"), what) == 0 then 0 else 1)
+    else if what == "max" then (if seen then ur_min(1, xl_ask_max(x, w, 1)) else xl_ws(w, 12, 1))
+    else if what == "min" then (if seen then ur_min(1, xl_message(x, xl_g(x, 5), 1572864, w.xid, xl_atom(x, "WM_CHANGE_STATE"), [3])) else 0)
+    else if what == "hide" then (let h = xl_ws(w, 13, 1) in let m = (if seen then xl_req(x, 10, 0, [w.xid]) else 1) in let s = xl_ws(w, 2, 0) in ur_min(1, m))
+    else if what == "show" or what == "normal" then
+        let h = xl_ws(w, 13, 0) in
+        let n = (if what == "normal" then (if seen then xl_ask_max(x, w, 0) else xl_ws(w, 12, 0)) else 0) in
+        let m = (if xl_wg(w, 1) == 1 then 0 else let a = xl_req(x, 8, 0, [w.xid]) in xl_ws(w, 2, 1)) in
+        1
+    else 0
+## WM_NORMAL_HINTS with only the smallest size
+fn xl_least(x, id, w, h) = let v = xl_win(x, id) in let d = xl_wg(v, 0) in if v.xid == 0 then 0 else if xl_prop32(x, v.xid, 40, 41, [16, 0, 0, 0, 0, xl_to(w, d), xl_to(h, d), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == 0 then 0 else 1
+## dark when the desktop asks GTK programs for it
+fn xl_theme() =
+    let e = os_getenv("GTK_THEME") in
+    let s = fs_read_file((if os_getenv("XDG_CONFIG_HOME") != "" then os_getenv("XDG_CONFIG_HOME") else os_getenv("HOME") + "/.config") + "/gtk-3.0/settings.ini") in
+    let dark = xl_find(e, "dark", 0) >= 0 or xl_find(s, "gtk-application-prefer-dark-theme=1", 0) >= 0 or xl_find(s, "gtk-application-prefer-dark-theme=true", 0) >= 0 or xl_find(s, "-dark" + chr(10), 0) >= 0 in
+    {dark: if dark then 1 else 0, accent: 4278221012}
+
+fn uidraw_x11_record(x) =
+    {name: "x11",
+     open: fn(title, w, h) => xl_open(x, title, w, h),
+     close: fn(win) => xl_close(x, win),
+     size: fn(win) => xl_size(x, win),
+     measure: fn(font, text) => ur_measure(x.r, font, text),
+     hit: fn(font, text, px) => ur_hit(x.r, font, text, 0, px, 0),
+     caret: fn(font, text, off) => (ur_caret(x.r, font, text, 0, off)).x,
+     wrap: fn(font, text, w) => ur_wrap(x.r, font, text, w),
+     text_size: fn(font, text, w) => ur_text_size(x.r, font, text, w),
+     hit2: fn(font, text, w, px, py) => ur_hit(x.r, font, text, w, px, py),
+     caret2: fn(font, text, w, off) => ur_caret(x.r, font, text, w, off),
+     draw: fn(win, list, dirty) => xl_draw(x, win, list, dirty),
+     wait_handles: fn(win) => if xl_g(x, 0) == 0 then Nil else [xl_g(x, 0) - 1],
+     events: fn(win) => xl_events(x, win),
+     wait: fn(win, handles, ms) => xl_wait(x, win, handles, ms),
+     now: fn() => os_monotonic_ns() / 1000000,
+     reduced: fn() => 0,
+     clip_get: fn() => xl_clip_get(x, 0),
+     clip_set: fn(text) => xl_clip_set(x, text, ""),
+     clip_get_html: fn() => xl_clip_get(x, 1),
+     clip_set_html: fn(html, text) => xl_clip_set(x, text, html),
+     clip_get_image: fn() => {w: 0, h: 0, bgra: buf_new(0)},
+     clip_set_image: fn(bgra, w, h) => xl_fail(x, "std/uidraw puts no pictures on the clipboard of X11"),
+     clip_files: fn() => let w = xl_seen(x.wins.get()) in if w.id == 0 or xl_g(x, 0) == 0 then Nil else xl_paths((xl_convert(x, w, xl_atom(x, "CLIPBOARD"), xl_atom(x, "text/uri-list"), xl_g(x, 10))).t, 0, Nil),
+     cursor: fn(win, kind) => xl_cursor(x, win, kind),
+     ime_at: fn(win, px, py, h) => 0,
+     title: fn(win, t) => xl_title(x, win, t),
+     state: fn(win, what) => xl_state_set(x, win, what),
+     least: fn(win, w, h) => xl_least(x, win, w, h),
+     image: fn(bgra, w, h) => xl_image(x, bgra, w, h),
+     image_set: fn(h, bgra) => xl_image_set(x, h, bgra),
+     image_free: fn(h) => xl_image_free(x, h),
+     drag_start: fn(win, data) => xl_fail(x, "std/uidraw does not drag out of a window on X11"),
+     a11y: fn(win, tree) => 0,
+     theme: fn() => xl_theme(),
+     wake: fn(win) => xl_wake(x, win),
+     timer: fn(win, id, ms) => xl_timer(x, win, id, ms),
+     offscreen: fn(w, h, dpi) => xl_offscreen(x, w, h, dpi),
+     pixels: fn(win) => xl_pixels(x, win),
+     native: fn(win) => (xl_win(x, win)).xid,
+     way: fn() => "soft",
+     end: fn() => xl_end(x),
+     err: fn() => x.er.get()}
