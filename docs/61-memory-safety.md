@@ -49,8 +49,8 @@ records, lists, `let`, `if`, `match` and calls, mutual recursion included. Left 
 value alive as before: an arena that ends on one side of an `if` only, a reference that goes through a function value, a
 method (`c.set(v)`), a map, an array, a table, a channel or a part more than four names deep, a reference a function takes
 from a global, and what another process does. Tests: `tests/runtime/arena_region_ok.src` (the programs refused, the ones
-that look alike and are right, and the ones left to the run time), `examples/diagnostics/O0020_arena_reference_escapes`,
-`examples/diagnostics/O0020_with_alloc_value_stored`.
+that look alike and are right, and the ones left to the run time), `examples/diagnostics/O0020_arena_reference_escapes.bad`,
+`examples/diagnostics/O0020_with_alloc_value_stored.bad`.
 
 ## 2. Moves and exclusive borrows
 
