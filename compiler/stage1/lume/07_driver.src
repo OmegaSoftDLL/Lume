@@ -94,6 +94,191 @@ fn dfe_nfn(prog, n) = match prog
 fn dfe_note(prog, out) = if os_getenv("LUME_TIMINGS") == "" or os_getenv("LUME_TIMINGS") == "0" then out else let z = fs_append_sync("/dev/stderr", "lume: timing:   functions compiled: " + str(dfe_nfn(out, 0)) + " of " + str(dfe_nfn(prog, 0)) + " (the others are reached by nothing)\n") in out
 fn dfe_prog(prog) = if dfe_on() == false then prog else let live = dfe_reach(dfe_roots(prog, dfe_attr(prog, Nil), Nil), dfe_fns(prog, Nil), Nil) in dfe_note(prog, dfe_keep(prog, live))
 fn lumec_compile(src) / {io, fs} = lgen_src(dfe_prog(nf_late(lumec_expand(src))), src)
+## --- the questions of the optimizer (ledger 399): `lumec --facts-ask < bundle` ------------------------------------------------
+## For every function, as the code generator will see it (lgen_final, then the same lcf / lalpha / lsra_expr as lafn_ord), every
+## sum, difference and product and every inline buf_get / buf_set / buf_get_u64le is a place where a check could go. For a place
+## the pass writes a term for the certificate kernel (lcert.src, `@facts`), made of what the body itself guarantees there:
+##   the tests on the way to it (`if c` holds in the then branch, not in the else branch; the right side of `and` / `or`),
+##   the values of the `let` on the way to it when they are sums, differences and products of names and numbers,
+##   a guard: a `let` whose value is `if c then v else ctfail(..)` (the `requires` of the function and the range test of a
+##   sized parameter are written so by the compiler, at the entry of every call) -- c holds in all that follows.
+## The goal: for + - *, "when both operands are small integers (2^62 either way), so is the result"; for an index,
+## "0 <= i and i < the length of the buffer" (i + 8 <= for buf_get_u64le). The length of a buffer never changes, so
+## buf_len(b) of a name b is one number, written pv_len_<b>. A parameter keeps its name; every other binder (let, pattern)
+## gets a name of its own, pv<k>_<name>, where it is bound (two `let self` are two names), and a name is looked up in the
+## scope of the place. Everything else (calls, fields, texts, records, a name the function does not bind) is a value nobody
+## knows anything about, and a place whose operands hold one is not asked. Nothing here is trusted by the code generator:
+## a key is used only when lcert proved the term of EVERY place of the body with that text, and the kernel is also told
+## which names the source does not declare integers (lk_term_ints).
+## Out: `R` real, then for a function `F name parameters-not-int body` and `O key names|term ...` (tabs between).
+fn pvf_no() = {t: "", vs: Nil}
+fn pvf_okname_at(s, i, n) = if i >= n then 1 else let c = ord_at(s, i) in if c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95 then pvf_okname_at(s, i + 1, n) else 0
+fn pvf_okname(s) = let n = count(s) in if n == 0 or n > 60 then 0 else if s == "_" or s == "true" or s == "false" or s == "result" or s == "ret" or s == "old" then 0 else if (ord_at(s, 0) < 97 or ord_at(s, 0) > 122) and ord_at(s, 0) != 95 then 0 else if n >= 2 and slice(s, 0, 2) == "pv" then 0 else pvf_okname_at(s, 0, n)
+fn pvf_tn(nm, k) = if pvf_okname(nm) == 1 then "pv" + str(k) + "_" + nm else ""
+fn pvf_look(env, x) = match env
+    Nil        => ""
+    Cons(h, t) => if h.k == x then h.v else pvf_look(t, x)
+fn pvf_num(n) = if n >= 0 then {t: str(n), vs: Nil} else if n < 0 - 4611686018427387904 then pvf_no() else {t: "(- 0 " + str(0 - n) + ")", vs: Nil}
+fn pvf_isarith(op) = if op == "+" or op == "-" or op == "*" then 1 else 0
+fn pvf_iscmp(op) = if op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!=" then 1 else 0
+fn pvf_join2(op, a, b) = if a.t == "" or b.t == "" then pvf_no() else {t: "(" + op + " " + a.t + " " + b.t + ")", vs: app(a.vs, b.vs)}
+fn pvf_var(tn) = if tn == "" then pvf_no() else {t: tn, vs: Cons(tn, Nil)}
+fn pvf_ptlen(args, env) = match args
+    Nil        => pvf_no()
+    Cons(h, t) => if isnil(t) == 1 then pvf_ptlen1(h, env) else pvf_no()
+fn pvf_ptlen1(e, env) = match e
+    Var(x) => let tn = pvf_look(env, x) in if tn == "" then pvf_no() else pvf_var("pv_len_" + tn)
+    _      => pvf_no()
+## a value written with the names in scope, numbers, + - * and the length of a named buffer
+fn pvf_pt(e, env) = match e
+    Num(n)         => pvf_num(n)
+    Var(x)         => pvf_var(pvf_look(env, x))
+    Bin(op, l, r)  => if pvf_isarith(op) == 1 then pvf_join2(op, pvf_pt(l, env), pvf_pt(r, env)) else pvf_no()
+    Call(nm, args) => if nm == "buf_len" then pvf_ptlen(args, env) else pvf_no()
+    _              => pvf_no()
+## a test, whole (it may be denied)
+fn pvf_cond(c, env) = match c
+    Bin(op, l, r) => if pvf_iscmp(op) == 1 then pvf_join2(op, pvf_pt(l, env), pvf_pt(r, env)) else if op == "and" or op == "or" then pvf_join2(op, pvf_cond(l, env), pvf_cond(r, env)) else pvf_no()
+    _             => pvf_no()
+## what is known where a test held: of an `and`, the sides that can be written
+fn pvf_condp(c, env) = match c
+    Bin(op, l, r) => if op == "and" then pvf_and(pvf_condp(l, env), pvf_condp(r, env)) else pvf_cond(c, env)
+    _             => pvf_no()
+fn pvf_and(a, b) = if a.t == "" then b else if b.t == "" then a else pvf_join2("and", a, b)
+fn pvf_hyp(k, c, fr) = if c.t == "" then fr else Cons({k: k, n: "", t: c.t, vs: c.vs}, fr)
+fn pvf_hst(k, c, st) = {fr: pvf_hyp(k, c, st.fr), env: st.env, k: st.k}
+fn pvf_isfail(e) = match e
+    Call(nm, args) => if nm == "ctfail" then 1 else 0
+    _              => 0
+## after `let nm = <r>` at a place whose scope is env: nm is a new name, equal to the value when the value can be written
+fn pvf_bind(nm, r, env) = let tn = pvf_tn(nm, r.k) in {fr: (if r.t != "" and tn != "" then Cons({k: "L", n: tn, t: r.t, vs: r.vs}, r.fr) else r.fr), env: Cons({k: nm, v: tn}, env), k: r.k + 1}
+fn pvf_pbind(p, st) = match p
+    PBind(nm)        => {fr: st.fr, env: Cons({k: nm, v: pvf_tn(nm, st.k)}, st.env), k: st.k + 1}
+    PCons(tag, subs) => pvf_pbinds(subs, st)
+    _                => st
+fn pvf_pbinds(xs, st) = match xs
+    Nil        => st
+    Cons(h, t) => pvf_pbinds(t, pvf_pbind(h, st))
+fn pvf_valif(c, a, b, st) = if c.t == "" or a.t == "" or b.t == "" then {t: "", vs: Nil, fr: st.fr, k: st.k} else {t: "(if " + c.t + " " + a.t + " " + b.t + ")", vs: app(c.vs, app(a.vs, b.vs)), fr: st.fr, k: st.k}
+fn pvf_val2(op, rl, rr) = if rl.t == "" or rr.t == "" then {t: "", vs: Nil, fr: rr.fr, k: rr.k} else {t: "(" + op + " " + rl.t + " " + rr.t + ")", vs: app(rl.vs, rr.vs), fr: rr.fr, k: rr.k}
+fn pvf_after(r, st) = {fr: r.fr, env: st.env, k: r.k}
+## the value of an expression that has just been computed, and what its guards have shown on the way: {t, vs, fr, k}
+fn pvf_val(e, st) = match e
+    LetIn(nm, v, b) => pvf_val(b, pvf_bind(nm, pvf_val(v, st), st.env))
+    If(c, t, e2)    => if pvf_isfail(e2) == 1 then pvf_val(t, pvf_hst("P", pvf_condp(c, st.env), st)) else if pvf_isfail(t) == 1 then pvf_val(e2, pvf_hst("N", pvf_cond(c, st.env), st)) else pvf_valif(pvf_cond(c, st.env), pvf_pt(t, st.env), pvf_pt(e2, st.env), st)
+    Bin(op, l, r)   => if pvf_isarith(op) == 1 then (let rl = pvf_val(l, st) in pvf_val2(op, rl, pvf_val(r, pvf_after(rl, st)))) else {t: "", vs: Nil, fr: st.fr, k: st.k}
+    _               => let p = pvf_pt(e, st.env) in {t: p.t, vs: p.vs, fr: st.fr, k: st.k}
+## the frames a goal needs: those that say something of a name of the goal, and of the names these bring
+fn pvf_mem(xs, x) = match xs
+    Nil        => 0
+    Cons(h, t) => if h == x then 1 else pvf_mem(t, x)
+fn pvf_meets(xs, ys) = match xs
+    Nil        => 0
+    Cons(h, t) => if pvf_mem(ys, h) == 1 then 1 else pvf_meets(t, ys)
+fn pvf_add(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => if pvf_mem(ys, h) == 1 then pvf_add(t, ys) else pvf_add(t, Cons(h, ys))
+fn pvf_takes(f, vs) = if f.k == "L" and pvf_mem(vs, f.n) == 1 then 1 else pvf_meets(f.vs, vs)
+fn pvf_grow(fr, vs) = match fr
+    Nil        => vs
+    Cons(f, t) => pvf_grow(t, if pvf_takes(f, vs) == 1 then pvf_add(f.vs, (if f.k == "L" then pvf_add(Cons(f.n, Nil), vs) else vs)) else vs)
+fn pvf_fix(fr, vs, k) = let v2 = pvf_grow(fr, vs) in if k <= 0 or len(v2) == len(vs) then v2 else pvf_fix(fr, v2, k - 1)
+fn pvf_said(fr, vs, x) = match fr
+    Nil        => 0
+    Cons(f, t) => if pvf_takes(f, vs) == 1 and (f.k == "L" and f.n == x or pvf_mem(f.vs, x) == 1) then 1 else pvf_said(t, vs, x)
+fn pvf_allsaid(xs, fr, vs) = match xs
+    Nil        => 1
+    Cons(h, t) => if pvf_said(fr, vs, h) == 0 then 0 else pvf_allsaid(t, fr, vs)
+fn pvf_wrap(fr, vs, body) = match fr
+    Nil        => body
+    Cons(f, t) => pvf_wrap(t, vs, if pvf_takes(f, vs) == 0 then body else if f.k == "L" then "(let " + f.n + " " + f.t + " " + body + ")" else if f.k == "P" then "(if " + f.t + " " + body + " true)" else "(if " + f.t + " true " + body + ")")
+## the names of a term that are no parameters: the kernel is told that nothing is known of what they hold
+fn pvf_bsus(vs) = match vs
+    Nil        => ""
+    Cons(h, t) => (if count(h) > 2 and slice(h, 0, 2) == "pv" and (count(h) < 7 or slice(h, 0, 7) != "pv_len_") then h + ":1," else "") + pvf_bsus(t)
+## the length of a buffer is in 56 bits of its header (rt_buf.src: the word at the address is the length times 256 plus the kind)
+fn pvf_lens(vs, body) = match vs
+    Nil        => body
+    Cons(h, t) => pvf_lens(t, if count(h) > 7 and slice(h, 0, 7) == "pv_len_" then "(if (and (<= 0 " + h + ") (<= " + h + " 72057594037927935)) " + body + " true)" else body)
+fn pvf_term(gv, fr, goal) = if isnil(gv) == 1 or len(fr) > 200 then "" else let vs = pvf_fix(fr, pvf_add(gv, Nil), 8) in if len(vs) > 60 or pvf_allsaid(gv, fr, vs) == 0 then "" else let t = "(implies (and) " + pvf_lens(vs, pvf_wrap(fr, vs, goal)) + ")" in if count(t) > 6000 then "" else pvf_bsus(vs) + "|" + t
+fn pvf_min() = "(- 0 4611686018427387904)"
+fn pvf_max() = "4611686018427387903"
+fn pvf_small(r) = if isnil(r.vs) == 1 then "" else "(and (<= " + pvf_min() + " " + r.t + ") (<= " + r.t + " " + pvf_max() + "))"
+fn pvf_under(g1, g2, goal) = if g1 == "" and g2 == "" then goal else if g1 == "" then "(if " + g2 + " " + goal + " true)" else if g2 == "" then "(if " + g1 + " " + goal + " true)" else "(if (and " + g1 + " " + g2 + ") " + goal + " true)"
+fn pvf_arith_q(op, rl, rr) = if rl.t == "" or rr.t == "" then "" else let ex = "(" + op + " " + rl.t + " " + rr.t + ")" in pvf_term(app(rl.vs, rr.vs), rr.fr, pvf_under(pvf_small(rl), pvf_small(rr), "(and (<= " + pvf_min() + " " + ex + ") (<= " + ex + " " + pvf_max() + "))"))
+fn pvf_arith_s(op, l, r, w) = let rl = pvf_val(l, w.st) in {e: w.e, k: "a", t: pvf_arith_q(op, rl, pvf_val(r, pvf_after(rl, w.st)))}
+fn pvf_idx_q(nm, bn, ri) = if ri.t == "" then "" else pvf_term(Cons(bn, ri.vs), ri.fr, "(and (<= 0 " + ri.t + ") " + (if nm == "buf_get_u64le" then "(<= (+ " + ri.t + " 8) " + bn + ")" else "(< " + ri.t + " " + bn + ")") + ")")
+fn pvf_idx_b(nm, b, i, w) = match b
+    Var(x) => let tn = pvf_look(w.st.env, x) in if tn == "" then "" else pvf_idx_q(nm, "pv_len_" + tn, pvf_val(i, w.st))
+    _      => ""
+fn pvf_idx_s(nm, args, w) = match args
+    Nil        => {e: w.e, k: "x", t: ""}
+    Cons(b, t) => pvf_idx_s1(nm, b, t, w)
+fn pvf_idx_s1(nm, b, t, w) = match t
+    Nil        => {e: w.e, k: "x", t: ""}
+    Cons(i, r) => {e: w.e, k: "x", t: pvf_idx_b(nm, b, i, w)}
+## every place of a body, with what holds there; a form this pass does not know ends the function ("!")
+fn pvf_wl(xs, st, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pvf_wl(t, st, pvf_w(h, st, acc))
+fn pvf_wi(xs, st, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pvf_wi(t, st, pvf_w(h.val, st, acc))
+fn pvf_wa(xs, st, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pvf_wa(t, st, pvf_w(h.body, pvf_pbind(h.pat, st), acc))
+fn pvf_wbin(op, l, r, w, acc) = if op == "and" then pvf_w(r, pvf_hst("P", pvf_condp(l, w.st.env), w.st), pvf_w(l, w.st, acc)) else if op == "or" then pvf_w(r, pvf_hst("N", pvf_cond(l, w.st.env), w.st), pvf_w(l, w.st, acc)) else let a1 = pvf_w(r, w.st, pvf_w(l, w.st, acc)) in if pvf_isarith(op) == 1 then Cons(pvf_arith_s(op, l, r, w), a1) else a1
+fn pvf_wcall(nm, args, w, acc) = if nm == "forall_range" or nm == "exists_range" then Cons({e: w.e, k: "!", t: ""}, acc) else let a1 = pvf_wl(args, w.st, acc) in if (nm == "buf_get" or nm == "buf_get_u64le") and len(args) == 2 or nm == "buf_set" and len(args) == 3 then Cons(pvf_idx_s(nm, args, w), a1) else a1
+fn pvf_wif(c, t, e2, w, acc) = let a1 = pvf_w(c, w.st, acc) in let a2 = pvf_w(t, pvf_hst("P", pvf_condp(c, w.st.env), w.st), a1) in pvf_w(e2, pvf_hst("N", pvf_cond(c, w.st.env), w.st), a2)
+fn pvf_w(e, st, acc) = match e
+    Num(n)          => acc
+    Str(s)          => acc
+    Var(x)          => acc
+    LetIn(nm, v, b) => pvf_w(b, pvf_bind(nm, pvf_val(v, st), st.env), pvf_w(v, st, acc))
+    If(c, t, e2)    => pvf_wif(c, t, e2, {e: e, st: st}, acc)
+    Bin(op, l, r)   => pvf_wbin(op, l, r, {e: e, st: st}, acc)
+    Call(nm, args)  => pvf_wcall(nm, args, {e: e, st: st}, acc)
+    Field(o, k)     => pvf_w(o, st, acc)
+    Rec(items)      => pvf_wi(items, st, acc)
+    RecT(tn, items) => pvf_wi(items, st, acc)
+    Match(sc, arms) => pvf_wa(arms, st, pvf_w(sc, st, acc))
+    _               => Cons({e: e, k: "!", t: ""}, acc)
+## the places of a function by their text: a key is asked only when every place with it has a term
+fn pvf_bad(acc) = match acc
+    Nil        => 0
+    Cons(h, t) => if h.k == "!" then 1 else pvf_bad(t)
+fn pvf_any(acc) = match acc
+    Nil        => 0
+    Cons(h, t) => if h.t != "" then 1 else pvf_any(t)
+fn pvf_clean(s) = if pvf_esc(s) == s and vpc_has(s, vpc_bad(), 0) == false then 1 else 0
+fn pvf_keyed(acc, out) = match acc
+    Nil        => out
+    Cons(h, t) => let x = pvf_text(h.e) in pvf_keyed(t, Cons({k: h.k + x, t: (if pvf_clean(x) == 1 then h.t else "")}, out))
+fn pvf_grp1(got, t) = match got
+    Nil        => t
+    Cons(h, r) => if h == "" or t == "" then "" else if h == t then h else h + "\t" + t
+fn pvf_grp(ks, m) = match ks
+    Nil        => m
+    Cons(h, t) => pvf_grp(t, sm_put(m, h.k, pvf_grp1(sm_get(m, h.k), h.t)))
+fn pvf_olines(ks, m, seen, out) = match ks
+    Nil        => out
+    Cons(h, t) => if sm_has(seen, h.k) == 1 then pvf_olines(t, m, seen, out) else pvf_olines(t, m, sm_put(seen, h.k, 1), pvf_oline(h.k, sm_get(m, h.k), out))
+fn pvf_oline(k, got, out) = match got
+    Nil        => out
+    Cons(h, t) => if h == "" then out else Cons("O\t" + k + "\t" + h + "\n", out)
+fn pvf_penv(ps) = match ps
+    Nil        => Nil
+    Cons(h, t) => Cons({k: h, v: (if pvf_okname(h) == 1 then h else "")}, pvf_penv(t))
+fn pvf_fn2(nm, ps, body, g) = let acc = pvf_w(body, {fr: Nil, env: pvf_penv(ps), k: 0}, Nil) in if pvf_any(acc) == 0 or pvf_bad(acc) == 1 or len(acc) > 600 then "" else let bt = pvf_text(body) in if vpc_has(bt, vpc_bad(), 0) then "" else let ks = pvf_keyed(acc, Nil) in let ol = pvf_olines(ks, pvf_grp(ks, Nil), Nil, Nil) in if isnil(ol) == 1 then "" else "F\t" + nm + "\t" + pvf_psus(nm, ps, g) + "\t" + pvf_esc(bt) + "\n" + joinall(own ol)
+fn pvf_fn(nm, ps, body0, g) = if lct_has(g.cts, nm) == 1 or pvf_esc(nm) != nm then "" else pvf_fn2(nm, ps, lsra_expr(lalpha(lcf(body0), ps)), g)
+fn pvf_st(st, g) = match st
+    Fn(nm, ps, body) => pvf_fn(nm, ps, body, g)
+    _                => ""
+fn pvf_prog(prog, g, acc) = match prog
+    Nil        => joinall(own rev(acc))
+    Cons(h, t) => pvf_prog(t, g, Cons(pvf_st(h, g), acc))
+fn pvf_ask2(prog, g0) = pvf_prog(prog, {sx: g0.sx, rts: g0.rts, real: g0.real, cts: lct_names(prog)}, Cons("lume-facts-ask-v1\nR\t" + str(g0.real) + "\n", Nil))
+fn pvf_ask(src) = let prog = lgen_final(dfe_prog(nf_late(lumec_expand(src)))) in pvf_ask2(prog, pvf_g(prog))
 fn lumec_drive() / {CompilerIO, io, fs} = lumec_compile(read_source())
 
 ## ============================================================================================================
@@ -667,5 +852,5 @@ fn lw_darwin_auto(asm) = if lw_hosted(asm) == 0 then asm else lw_darwin_do(asm)
 ## `lumec --lex`: only the lexer over the source (string literals, escapes, comments, """...""" strings): silent and
 ## exit 0 when it reads, its L0001 error otherwise. `lume check --lex` runs it over files in milliseconds.
 fn lumec_mode_lex(src) = let toks = lex(src, 0) in ""
-fn lumec_main(src) = if os_arg_count() >= 2 and os_arg_at(1) == "--lex" then lumec_mode_lex(src) else if os_arg_count() >= 4 and os_arg_at(1) == "--expand" then lumec_expand_text(src, toint(os_arg_at(2)), toint(os_arg_at(3))) else if os_arg_count() >= 2 and os_arg_at(1) == "--raw" then lpeep(rw_prog(parseprogram(src))) else if os_arg_count() >= 2 and os_arg_at(1) == "--ast-hash" then lumec_mode_asthash(src) else if os_arg_count() >= 5 and os_arg_at(1) == "--module" then lumec_mode_module(os_arg_at(2), os_arg_at(3), os_arg_at(4), src) else if os_arg_count() >= 2 and os_arg_at(1) == "--link" then (if lw_flag(2) == 1 then lw_win64(lumec_mode_link(src)) else if lw_darwin_flag(2) == 1 then lw_darwin(lumec_mode_link(src)) else if lw_host_darwin(2) == 1 then lw_darwin_auto(lumec_mode_link(src)) else lumec_mode_link(src)) else if lw_flag(1) == 1 then ldf_win(lw_win64(lumec_compile(src))) else if lw_darwin_flag(1) == 1 then lw_darwin(ldf_on(lumec_compile(src))) else let dp = ldw_path(1) in if dp != "" then (if lw_host_darwin(1) == 1 then lw_darwin_auto(ldw_annotate(lumec_compile(src), src, dp)) else ldw_annotate(lumec_compile(src), src, dp)) else if lw_host_darwin(1) == 1 then lw_darwin_auto(ldf_on(lumec_compile(src))) else ldf_on(lumec_compile(src))
+fn lumec_main(src) = if os_arg_count() >= 2 and os_arg_at(1) == "--lex" then lumec_mode_lex(src) else if os_arg_count() >= 2 and os_arg_at(1) == "--facts-ask" then pvf_ask(src) else if os_arg_count() >= 4 and os_arg_at(1) == "--expand" then lumec_expand_text(src, toint(os_arg_at(2)), toint(os_arg_at(3))) else if os_arg_count() >= 2 and os_arg_at(1) == "--raw" then lpeep(rw_prog(parseprogram(src))) else if os_arg_count() >= 2 and os_arg_at(1) == "--ast-hash" then lumec_mode_asthash(src) else if os_arg_count() >= 5 and os_arg_at(1) == "--module" then lumec_mode_module(os_arg_at(2), os_arg_at(3), os_arg_at(4), src) else if os_arg_count() >= 2 and os_arg_at(1) == "--link" then (if lw_flag(2) == 1 then lw_win64(lumec_mode_link(src)) else if lw_darwin_flag(2) == 1 then lw_darwin(lumec_mode_link(src)) else if lw_host_darwin(2) == 1 then lw_darwin_auto(lumec_mode_link(src)) else lumec_mode_link(src)) else if lw_flag(1) == 1 then ldf_win(lw_win64(lumec_compile(src))) else if lw_darwin_flag(1) == 1 then lw_darwin(ldf_on(lumec_compile(src))) else let dp = ldw_path(1) in if dp != "" then (if lw_host_darwin(1) == 1 then lw_darwin_auto(ldw_annotate(lumec_compile(src), src, dp)) else ldw_annotate(lumec_compile(src), src, dp)) else if lw_host_darwin(1) == 1 then lw_darwin_auto(ldf_on(lumec_compile(src))) else ldf_on(lumec_compile(src))
 print with handler CompilerIO { fn read_source() -> str = readall() } in lumec_main(read_source())
