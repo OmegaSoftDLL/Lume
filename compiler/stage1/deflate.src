@@ -152,7 +152,10 @@ fn ih_slow(b, p, t, len, code, first, index) =
 fn df_nolimit() = 1152921504606846976
 fn df_over() = "output larger than the limit"
 fn inflate_buf(b, off, n) = ib_run(b, off, n, df_nolimit())
-fn inflate_buf_max(b, off, n, max_out) = if max_out < 0 then df_bad("negative output limit") else ib_run(b, off, n, max_out)
+## the limit holds: a result that is not a refusal has at most max_out bytes (checked at each call when not proven: one comparison)
+fn inflate_buf_max(b, off, n, max_out)
+    ensures result.ok == 0 or result.n <= max_out
+= if max_out < 0 then df_bad("negative output limit") else ib_run(b, off, n, max_out)
 ## the output buffer holding n used bytes with room for need more, never longer than cap + 259 (asked only while
 ## n + need <= cap + 259)
 fn ib_room(o, n, need, cap) =
@@ -1110,3 +1113,239 @@ fn gunzip_str_max(s, max_out) =
         ctfail("gunzip: " + r.err + "\n")
     else
         buf_to_str(r.buf, 0, r.n)
+
+## --- what a compressed stream stands for: the reference decoder -------------------------------------------------------
+## The value of a DEFLATE stream is the bytes it stands for. `rfd_inflate` is that value, written to be read against
+## RFC 1951 and not to be fast: one bit at a time, the canonical code found by counting, the output a list of bytes,
+## a copy one byte at a time. It shares nothing with the decoder above (no table, no peek, no buffer written), so that
+## the two agreeing says something. It is the `@model` of the type `Deflated`: laws and tests call it, a program does
+## not, and a build gives it no code.
+##   rfd_inflate(b, off, n) -> {ok, bytes, n, next, err}   bytes: the list of the bytes, in order; next: as inflate_buf
+type Deflated = {b: any, off: int, n: int}
+@model
+fn deflated_bytes(z: Deflated) -> any = rfd_inflate(z.b, z.off, z.n)
+
+fn rfd_nth(xs, i) = match xs
+    Nil        => 0
+    Cons(h, t) => if i <= 0 then h else rfd_nth(t, i - 1)
+fn rfd_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => rfd_rev(t, Cons(h, acc))
+fn rfd_rep(k, v, rest) = if k <= 0 then rest else rfd_rep(k - 1, v, Cons(v, rest))
+fn rfd_first(xs, k) = match xs
+    Nil        => Nil
+    Cons(h, t) => if k <= 0 then Nil else Cons(h, rfd_first(t, k - 1))
+fn rfd_drop(xs, k) = match xs
+    Nil        => Nil
+    Cons(h, t) => if k <= 0 then xs else rfd_drop(t, k - 1)
+fn rfd_index(xs, v, i) = match xs
+    Nil        => i
+    Cons(h, t) => if h == v then i else rfd_index(t, v, i + 1)
+fn rfd_pow2(k) = if k <= 0 then 1 else 2 * rfd_pow2(k - 1)
+## bit p of the data (bit 0 of a byte is its least significant), and k bits as a number, the first bit the lowest
+fn rfd_bit(b, p) = (buf_get(b, p / 8) / rfd_pow2(p % 8)) % 2
+fn rfd_bits(b, p, k) = if k <= 0 then 0 else rfd_bit(b, p) + 2 * rfd_bits(b, p + 1, k - 1)
+fn rfd_s(ok, p, out, cnt, err) = {ok: ok, p: p, out: out, n: cnt, err: err}
+fn rfd_bad(err) = {ok: 0, bytes: Nil, n: 0, next: 0, err: err}
+fn rfd_inflate(b, off, n) = rfd_blocks(b, off * 8, (off + n) * 8, Nil, 0)
+## 3.2.3: a block is its last-block bit, two bits of kind, and its data; `out` is the output so far, the last byte first
+fn rfd_blocks(b, p, end, out, cnt) =
+    if p + 3 > end then
+        rfd_bad("truncated data")
+    else
+        let last = rfd_bit(b, p) in
+        let kind = rfd_bits(b, p + 1, 2) in
+        let r = if kind == 0 then rfd_stored(b, p + 3, end, out, cnt) else if kind == 1 then rfd_syms(b, p + 3, end, rfd_s(1, 0, out, cnt, ""), rfd_code(rfd_fixed_lit()), rfd_code(rfd_fixed_dist())) else if kind == 2 then rfd_dynamic(b, p + 3, end, out, cnt) else rfd_s(0, p, out, cnt, "reserved block type") in
+        if r.ok == 0 then
+            rfd_bad(r.err)
+        else if last == 1 then
+            {ok: 1, bytes: rfd_rev(r.out, Nil), n: r.n, next: (r.p + 7) / 8, err: ""}
+        else
+            rfd_blocks(b, r.p, end, r.out, r.n)
+## 3.2.4: from the next whole byte, LEN, its complement, LEN bytes
+fn rfd_stored(b, p, end, out, cnt) =
+    let i = (p + 7) / 8 in
+    if i * 8 + 32 > end then
+        rfd_s(0, p, out, cnt, "truncated stored block")
+    else
+        let len = buf_get(b, i) + 256 * buf_get(b, i + 1) in
+        let nlen = buf_get(b, i + 2) + 256 * buf_get(b, i + 3) in
+        if len + nlen != 65535 then
+            rfd_s(0, p, out, cnt, "stored block length check")
+        else if (i + 4 + len) * 8 > end then
+            rfd_s(0, p, out, cnt, "truncated stored block")
+        else
+            rfd_s(1, (i + 4 + len) * 8, rfd_take(b, i + 4, len, out), cnt + len, "")
+fn rfd_take(b, i, k, out) = if k <= 0 then out else rfd_take(b, i + 1, k - 1, Cons(buf_get(b, i), out))
+## 3.2.2: a code is the list of the lengths of its symbols; cnt is how many symbols have each length 0 .. 15
+fn rfd_code(lens) = {lens: lens, cnt: rfd_counts(lens, 0)}
+fn rfd_counts(lens, l) = if l > 15 then Nil else Cons(rfd_count(lens, l, 0), rfd_counts(lens, l + 1))
+fn rfd_count(lens, l, acc) = match lens
+    Nil        => acc
+    Cons(h, t) => rfd_count(t, l, if h == l then acc + 1 else acc)
+## the k-th symbol, from 0 and in the order of the symbols, whose code has l bits
+fn rfd_kth(lens, l, k, s) = match lens
+    Nil        => 0 - 1
+    Cons(h, t) => if h != l then rfd_kth(t, l, k, s + 1) else if k == 0 then s else rfd_kth(t, l, k - 1, s + 1)
+## one symbol from bit p: {p, s}. The codes of one length are consecutive numbers given in the order of the symbols, and
+## the first of a length is twice (the first of the length before + how many it had). s: -1 no such code, -2 the data ended
+fn rfd_sym(b, p, end, c, len, code, first) =
+    if len > 15 then
+        {p: p, s: 0 - 1}
+    else if p >= end then
+        {p: p, s: 0 - 2}
+    else
+        let c2 = code * 2 + rfd_bit(b, p) in
+        let count = rfd_nth(c.cnt, len) in
+        if c2 - first < count then {p: p + 1, s: rfd_kth(c.lens, len, c2 - first, 0)} else rfd_sym(b, p + 1, end, c, len + 1, c2, (first + count) * 2)
+## how much of the code space the lengths use, in units of 2^-15: 32768 is a complete code
+fn rfd_kraft(lens, acc) = match lens
+    Nil        => acc
+    Cons(h, t) => rfd_kraft(t, if h > 0 then acc + rfd_pow2(15 - h) else acc)
+fn rfd_used(lens, acc) = match lens
+    Nil        => acc
+    Cons(h, t) => rfd_used(t, if h > 0 then acc + 1 else acc)
+## a complete code, or one code of one bit (accepted, as zlib does)
+fn rfd_ok_code(lens) = rfd_kraft(lens, 0) == 32768 or (rfd_used(lens, 0) == 1 and rfd_count(lens, 1, 0) == 1)
+## 3.2.5: the tables of the lengths and of the distances, as the RFC prints them
+fn rfd_lbase(i) = rfd_nth([3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258], i)
+fn rfd_lext(i) = rfd_nth([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0], i)
+fn rfd_dbase(i) = rfd_nth([1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577], i)
+fn rfd_dext(i) = rfd_nth([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13], i)
+## 3.2.6: the fixed codes
+fn rfd_fixed_lit() = rfd_rep(144, 8, rfd_rep(112, 9, rfd_rep(24, 7, rfd_rep(8, 8, Nil))))
+fn rfd_fixed_dist() = rfd_rep(30, 5, Nil)
+## the symbols of a block, to its end-of-block symbol; st = {ok, p, out, n, err} carries the output
+fn rfd_syms(b, p, end, st, lc, dc) =
+    let r = rfd_sym(b, p, end, lc, 1, 0, 0) in
+    let s = r.s in
+    if s == 0 - 2 then
+        rfd_s(0, p, st.out, st.n, "truncated data")
+    else if s < 0 or s > 285 then
+        rfd_s(0, p, st.out, st.n, "bad literal/length code")
+    else if s < 256 then
+        rfd_syms(b, r.p, end, rfd_s(1, 0, Cons(s, st.out), st.n + 1, ""), lc, dc)
+    else if s == 256 then
+        rfd_s(1, r.p, st.out, st.n, "")
+    else
+        rfd_match(b, r.p, end, st, {lc: lc, dc: dc, li: s - 257})
+## a length and a distance: len bytes, each the byte dist places back in the output
+fn rfd_match(b, p, end, st, c) =
+    let le = rfd_lext(c.li) in
+    if p + le > end then
+        rfd_s(0, p, st.out, st.n, "truncated data")
+    else
+        let len = rfd_lbase(c.li) + rfd_bits(b, p, le) in
+        let d = rfd_sym(b, p + le, end, c.dc, 1, 0, 0) in
+        if d.s == 0 - 2 then
+            rfd_s(0, p, st.out, st.n, "truncated data")
+        else if d.s < 0 or d.s > 29 then
+            rfd_s(0, p, st.out, st.n, "bad distance code")
+        else
+            let de = rfd_dext(d.s) in
+            if d.p + de > end then
+                rfd_s(0, p, st.out, st.n, "truncated data")
+            else
+                let dist = rfd_dbase(d.s) + rfd_bits(b, d.p, de) in
+                if dist > st.n then rfd_s(0, p, st.out, st.n, "distance too far back") else rfd_syms(b, d.p + de, end, rfd_s(1, 0, rfd_copy(st.out, dist, len), st.n + len, ""), c.lc, c.dc)
+fn rfd_copy(out, dist, len) = if len <= 0 then out else rfd_copy(Cons(rfd_nth(out, dist - 1), out), dist, len - 1)
+## 3.2.7: a block that brings its codes: how many, the lengths of the code of the lengths (in their odd order), the lengths
+fn rfd_dynamic(b, p, end, out, cnt) =
+    if p + 14 > end then
+        rfd_s(0, p, out, cnt, "truncated data")
+    else
+        let hlit = rfd_bits(b, p, 5) + 257 in
+        let hdist = rfd_bits(b, p + 5, 5) + 1 in
+        let hclen = rfd_bits(b, p + 10, 4) + 4 in
+        if hlit > 286 or hdist > 30 then
+            rfd_s(0, p, out, cnt, "too many length or distance codes")
+        else if p + 14 + hclen * 3 > end then
+            rfd_s(0, p, out, cnt, "truncated data")
+        else
+            let cl = rfd_cl(b, p + 14, hclen, 0) in
+            if rfd_kraft(cl, 0) != 32768 then
+                rfd_s(0, p, out, cnt, "bad code-length code")
+            else
+                let r = rfd_lens(b, p + 14 + hclen * 3, end, rfd_code(cl), {acc: Nil, i: 0, n: hlit + hdist}) in
+                if r.ok == 0 then rfd_s(0, p, out, cnt, r.err) else rfd_dyn2(b, r.p, end, rfd_s(1, 0, out, cnt, ""), rfd_first(rfd_rev(r.acc, Nil), hlit), rfd_drop(rfd_rev(r.acc, Nil), hlit))
+fn rfd_dyn2(b, p, end, st, ll, dl) =
+    if rfd_nth(rfd_drop(ll, 256), 0) == 0 then
+        rfd_s(0, p, st.out, st.n, "missing end-of-block code")
+    else if not rfd_ok_code(ll) then
+        rfd_s(0, p, st.out, st.n, "bad literal/length code lengths")
+    else if not (rfd_ok_code(dl) or rfd_used(dl, 0) == 0) then
+        rfd_s(0, p, st.out, st.n, "bad distance code lengths")
+    else
+        rfd_syms(b, p, end, st, rfd_code(ll), rfd_code(dl))
+## the length of symbol s of the code of the lengths: three bits at its place in the order of 3.2.7, 0 when not sent
+fn rfd_cl(b, p, hclen, s) =
+    if s > 18 then
+        Nil
+    else
+        let k = rfd_index([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15], s, 0) in
+        Cons(if k < hclen then rfd_bits(b, p + k * 3, 3) else 0, rfd_cl(b, p, hclen, s + 1))
+## the lengths of the two codes, one list (w.acc, the last first): 0 .. 15 a length, 16 the one before 3 .. 6 times,
+## 17 and 18 zero 3 .. 10 and 11 .. 138 times
+fn rfd_lens(b, p, end, c, w) =
+    if w.i >= w.n then
+        {ok: 1, p: p, acc: w.acc, err: ""}
+    else
+        let r = rfd_sym(b, p, end, c, 1, 0, 0) in
+        let s = r.s in
+        if s == 0 - 2 then
+            {ok: 0, p: p, acc: Nil, err: "truncated data"}
+        else if s < 0 or s > 18 then
+            {ok: 0, p: p, acc: Nil, err: "bad code-length code"}
+        else if s < 16 then
+            rfd_lens(b, r.p, end, c, {acc: Cons(s, w.acc), i: w.i + 1, n: w.n})
+        else if s == 16 and w.i == 0 then
+            {ok: 0, p: p, acc: Nil, err: "repeat with no previous length"}
+        else
+            let xb = if s == 16 then 2 else if s == 17 then 3 else 7 in
+            if r.p + xb > end then
+                {ok: 0, p: p, acc: Nil, err: "truncated data"}
+            else
+                let k = (if s == 18 then 11 else 3) + rfd_bits(b, r.p, xb) in
+                if w.i + k > w.n then {ok: 0, p: p, acc: Nil, err: "code lengths overflow"} else rfd_lens(b, r.p + xb, end, c, {acc: rfd_rep(k, if s == 16 then rfd_nth(w.acc, 0) else 0, w.acc), i: w.i + k, n: w.n})
+
+## --- what the decoder and the encoder promise ------------------------------------------------------------------------
+## the bytes of a result of inflate_buf are the list m, byte for byte
+fn df_same_bytes(buf, i, m) = match m
+    Nil        => 1
+    Cons(h, t) => if buf_get(buf, i) != h then 0 else df_same_bytes(buf, i + 1, t)
+## a result of inflate_buf says what the reference decoder says: both refuse, or the same bytes and the same end
+fn df_same(r, m) = if r.ok == 0 or m.ok == 0 then (if r.ok == m.ok then 1 else 0) else if r.n != m.n or r.next != m.next then 0 else df_same_bytes(r.buf, 0, m.bytes)
+## the bytes of two buffers are the same from 0 to n
+fn df_same_buf(a, b, i, n) = if i >= n then 1 else if buf_get(a, i) != buf_get(b, i) then 0 else df_same_buf(a, b, i + 1, n)
+## (1) the fast decoder gives the value of the stream, or refuses when the stream has none
+law inflate_gives_the_bytes_of_the_stream(z: Deflated) = df_same(inflate_buf(z.b, z.off, z.n), model(z)) == 1
+## (2) what deflate writes stands for the bytes it was given, at every level (0 is stored blocks only)
+law deflate_stands_for_its_input(z: Deflated, level: int) = level < 0 or level > 9 or df_round(z.b, z.off, z.n, deflate_level(z.b, z.off, z.n, level)) == 1
+fn df_round(b, off, n, d) = let r = inflate_buf(d.buf, 0, d.n) in if r.ok == 0 or r.n != n then 0 else df_same_buf(r.buf, buf_slice(b, off, n), 0, n)
+## (3) the tables written as arithmetic are the tables of the RFC, and their values stay in range
+law lbase_is_the_table(i: int) = i < 0 or i > 28 or df_lbase(i) == rfd_lbase(i)
+law lext_is_the_table(i: int) = i < 0 or i > 28 or df_lext(i) == rfd_lext(i)
+law dbase_is_the_table(i: int) = i < 0 or i > 29 or df_dbase(i) == rfd_dbase(i)
+law dext_is_the_table(i: int) = i < 0 or i > 29 or df_dext(i) == rfd_dext(i)
+law lext_in_range(i: int) = df_lext(i) >= 0 and df_lext(i) <= 5
+law dext_in_range(i: int) = i < 0 or i > 29 or (df_dext(i) >= 0 and df_dext(i) <= 13)
+law clorder_in_range(i: int) = i < 0 or i > 18 or (df_clorder(i) >= 0 and df_clorder(i) <= 18)
+law lbase_in_range(i: int) = i < 0 or i > 28 or (df_lbase(i) >= 3 and df_lbase(i) <= 258)
+law dbase_in_range(i: int) = i < 0 or i > 29 or (df_dbase(i) >= 1 and df_dbase(i) <= 24577)
+## (3) indexes: an entry of a first-level table of 5, 7, 9 or 10 bits is read inside the table (2^bits entries of two bytes)
+law fast_index_5(v: int) = bit_and(v, 31) * 2 >= 0 and bit_and(v, 31) * 2 + 1 < 64
+law fast_index_7(v: int) = bit_and(v, 127) * 2 >= 0 and bit_and(v, 127) * 2 + 1 < 256
+law fast_index_9(v: int) = bit_and(v, 511) * 2 >= 0 and bit_and(v, 511) * 2 + 1 < 1024
+law fast_index_10(v: int) = bit_and(v, 1023) * 2 >= 0 and bit_and(v, 1023) * 2 + 1 < 2048
+## a decoded word is (new position) * 512 + symbol: a length symbol 257 .. 285 gives an index 0 .. 28 of the length tables
+law length_index_in_range(r: int) = r < 0 or r % 512 < 257 or r % 512 > 285 or (r % 512 - 257 >= 0 and r % 512 - 257 <= 28)
+## the four bytes a peek reads at bit p are inside the input copy (n bytes and 16 of padding) while p is at most 48 bits past the end
+law peek_in_range(p: int, n: int) = p < 0 or n < 0 or p > n * 8 + 48 or (p / 8 >= 0 and p / 8 + 3 < n + 16)
+## the bytes of a stored block are read inside the input: its end was compared with the end of the data in bits
+law stored_read_in_range(i: int, len: int, n: int) = (i + 4 + len) * 8 > n * 8 or i + 4 + len <= n
+## a literal or a match is written inside the output: a block asks room for 258 bytes before each symbol, a match has at most 258
+law match_write_in_range(cnt: int, room: int, len: int) = cnt + 258 > room or len > 258 or cnt + len <= room
+## the output buffer that grows is never longer than the limit and 259 bytes
+law room_never_passes_the_limit(have: int, need: int, cap: int) = (if (have + need) * 2 > cap + 259 then cap + 259 else (have + need) * 2) <= cap + 259
+## a 16-bit word is written as two bytes
+law word_bytes_in_range(v: int) = v < 0 or v > 65535 or (v % 256 >= 0 and v % 256 <= 255 and v / 256 >= 0 and v / 256 <= 255)
