@@ -1751,6 +1751,30 @@ EOF
         LUME_BIN_DIR="$ntmp" ../../lume test --own "../../tests/language/$_lg.src" >"$ntmp/lg_$_lg.out" 2>&1
         if [ $? = 0 ] && grep -q " passed, 0 failed" "$ntmp/lg_$_lg.out"; then ok "language: tests/language/$_lg.src"; else bad "language: tests/language/$_lg.src"; tail -8 "$ntmp/lg_$_lg.out" | cut -c1-400; fi
     done
+    ## the tests written for 2026.51.26 (ledger 451): the memory model, the loop of events, the user interface, the prover and the sizes. Each file has
+    ## its own tests and says which of them cannot run on this system; they run from the root of the repository, where they find the driver
+    ## (build/bin/lume_driver) and the folders they name
+    for _mt in compiler/stage1/sharedmem_ok tests/runtime/arena_ref_ok tests/runtime/with_alloc_ok tests/runtime/gc_verify_ok tests/runtime/buf_owner_ok tests/runtime/key_traces_ok tests/runtime/unwind_cleanup_ok tests/runtime/uncaught_cleanup_ok tests/runtime/unwind_interp_ok tests/runtime/unwind_region_ok compiler/stage1/memory_attacks_ok tests/runtime/library_memory_ok tests/runtime/library_unload_ok compiler/stage1/runtime_guard_ok tests/runtime/global_state_ok tests/runtime/unsafe_when_ok tests/runtime/http_effect_ok tests/cli/check_again_ok compiler/stage1/embed_enum_ok compiler/stage1/evloop compiler/stage1/evloop_ok compiler/stage1/http_stream_ok compiler/stage1/sse compiler/stage1/uidraw_ok compiler/stage1/uiraster_ok compiler/stage1/uidraw_x11_ok compiler/stage1/uidraw_mac_ok compiler/stage1/uikit_ok compiler/stage1/uibase compiler/stage1/uiboard compiler/stage1/uicanvas compiler/stage1/uichart compiler/stage1/uicode compiler/stage1/uidiff compiler/stage1/uikit compiler/stage1/uilayout compiler/stage1/uilist compiler/stage1/uimd compiler/stage1/uiparts compiler/stage1/uirows compiler/stage1/uisoft compiler/stage1/uiterm compiler/stage1/uitext compiler/stage1/prover_paths_ok compiler/stage1/parser_scale_ok compiler/stage1/check_scale_ok; do
+        _mo="$ntmp/mt_$(basename "$_mt").out"
+        (cd ../.. && LUME_BIN_DIR="$ntmp" ./lume test --own "$_mt.src") >"$_mo" 2>&1
+        if [ $? = 0 ] && grep -q " passed, 0 failed" "$_mo"; then ok "2026.51.26: $_mt.src ($(grep ' passed, 0 failed' "$_mo" | tail -n 1))"; else bad "2026.51.26: $_mt.src"; tail -8 "$_mo" | cut -c1-400; fi
+    done
+    ## what is proven about the collector: every obligation of gc_proof.src is proven and checked by the independent kernel, none is left to run time
+    (cd ../.. && LUME_BIN_DIR="$ntmp" ./lume certify compiler/stage1/gc_proof.src) >"$ntmp/gc_proof.out" 2>&1
+    _gp=$(sed -n 's/.*"proven_count":\([0-9]*\),"budget_checked_count":0,"total_obligations":\([0-9]*\).*/\1 \2/p' "$ntmp/gc_proof.out" | head -n 1)
+    if grep -q '"ok":true' "$ntmp/gc_proof.out" && grep -q '"kernel_verified":true' "$ntmp/gc_proof.out" && [ -n "$_gp" ] && [ "${_gp% *}" = "${_gp#* }" ] && [ "${_gp% *}" -ge 110 ]; then ok "the collector: ${_gp% *} obligations of gc_proof.src proven and checked by the kernel (lume certify)"; else bad "the collector: lume certify compiler/stage1/gc_proof.src"; tail -c 600 "$ntmp/gc_proof.out"; fi
+    ## the memory of a kernel on the machine (QEMU starts each kernel when there is one, the images are built and checked without it), the bound
+    ## of a stack that lstack proves, and the image of a kernel for each of its targets: each gate builds its programs and ends with its verdict
+    for gate in kernel_memory_gate stack_bound_gate kernel_targets_gate; do
+        (cd ../.. && LUME_BIN_DIR="$ntmp" LUME_BIN="$(pwd)/build/bin/lume_driver" LUME_LSTACK="$(pwd)/build/bin/lstack" ./lume run tests/harness/$gate.src) >"$ntmp/$gate.out" 2>&1
+        if [ $? = 0 ] && tail -n 1 "$ntmp/$gate.out" | grep -q "GATE: OK$"; then ok "$gate: $(grep -c '^  ok ' "$ntmp/$gate.out") cases$(grep 'kernels started\|no kernel was started' "$ntmp/$gate.out" | head -n 1 | sed 's/^ */, /')"; else bad "$gate"; grep -v '^  ok ' "$ntmp/$gate.out" | tail -n 12 | cut -c1-600; fi
+    done
+    ## a constructor belongs to the module that declares it (each module compiled apart too), and `lume verify` over several files
+    for _st in ctorname_selftest verify_selftest; do
+        mkdir -p "$ntmp/$_st"
+        (cd ../.. && LUME_BIN_DIR="$ntmp" LUME_BIN="$(pwd)/build/bin/lume_driver" LUME_SELFTEST_DIR="$ntmp/$_st" ./lume run scripts/$_st.src) >"$ntmp/$_st.out" 2>&1
+        if [ $? = 0 ] && grep -q "SELFTEST: OK" "$ntmp/$_st.out"; then ok "$_st: $(grep -c '^  ok ' "$ntmp/$_st.out") steps"; else bad "$_st"; grep -v '^  ok ' "$ntmp/$_st.out" | tail -n 12 | cut -c1-600; fi
+    done
 
 
     # 6. Phase 3 Track S (#193) + K7: Real OS Multi-Process Parallelism (`sys_fork` + `sys_pipe` + `sys_wait4`) & Hardware Atomics (`lock xaddq`, spinlocks):
