@@ -238,6 +238,29 @@ Not there today, each with its number in [the ledger](47-request-ledger.md):
 Done since 2026.51.26, and so gone from this list: the type for secrets (388), the permission for the unsafe code of a dependency
 (389), the refusal at compile time of a value that leaves its arena (413), `@stack_bound` on AArch64, RISC-V and Windows x64 (416).
 
+### 9.1 Who checks the proofs, and what the certifier from outside does not cover
+
+Two certifiers check what Lume proves. `lcert`, written in Lume, is the kernel that checks every proof again, and it is the one in use.
+The other is from outside, on purpose: Lean 4, in `formal/`, the only piece of the repository that is not Lume. It only checks; no
+build, installation or program needs it. `formal/lean/LumeCert.lean` reads the certificate of `lume certify` and has Lean prove each
+term again; `LumeRules.lean` states the rules `lcert` uses; `LumeCore.lean`, `LumeLang.lean` and `LumeMem.lean` are models of the core,
+of the language and of memory without a collector (owners, moves, borrows, arenas). It runs by hand, with Lean 4.14.0, on a machine
+outside this project's battery: it is not in the CI and not in the battery, and no machine of the project has Lean installed (ledger
+502). What it does not cover, as `formal/README.md` lists it:
+
+- the certificates of `lchameleon.src`, `lcrypto_tls.src` and `lsentience.src`, over 200 kB, not tried (516);
+- the tie between a term and its source: only `lcert --check-source` checks it, inside Lume (519);
+- the tie between the models and the compiler: the models are written by hand, and no proof says that `lumec` follows them (520). So
+  the rules of this document are checked by the compiler and its tests, not by the model;
+- the code of `lcert`: its rules are proven right, that `lcert.src` follows them is only tested (503);
+- contracts that stay `runtime_checked`, and a cycle budget beyond its comparison (521);
+- in the models: text beyond `LumeCore`, floats, closures, overflow, calls that take owners, owners inside records and lists, a
+  borrow that writes, tasks, the collector as a program (505);
+- the machine code that is generated (490).
+
+A contract whose `requires` can never hold is still certified by `lume certify` (482); `LumeCert.lean` reports such a contract as
+EMPTY, by its own page.
+
 ## 10. Lume and Rust, property by property
 
 Each row names what shows the Lume side in this repository: a file and, for a file of tests, the functions in it. The tests named were run
