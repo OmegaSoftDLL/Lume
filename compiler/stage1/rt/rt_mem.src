@@ -122,27 +122,51 @@ fn __lume_arena_secret(h) = let k = rta_k(h) in let b = rta_live(k) in let a = s
 fn __lume_arena_frozen(h) = let k = rta_k(h) in mkint(load64(rta_az(k) + 32))
 ## the bytes of a secret arena are zeroed when it is reset (destroy gives its pages back to the system)
 fn rta_wipe(p, e) = if p + 8 <= e then (let z = store64(p, 0) in rta_wipe(p + 8, e)) else if p < e then (let z = store8(p, 0) in rta_wipe(p + 1, e)) else 0
-## --- references: what `arena_take` gives, checked at every use (std/arena keeps the three numbers in a record) --------------
-## t = epoch * 4 + slot, off = where the reference begins in the arena, len = its bytes. The check and the access are one
+## --- references: what `arena_take` gives, checked at every use (std/arena keeps the three parts in a record) --------------
+## off = where the reference begins in the arena, len = its bytes, and the key is a SEAL: a cell of the heap that only arena_take
+## and arena_sub make (kind 19, header 6163; then epoch * 4 + slot, off and len, the three as Lume numbers). A use passes when the
+## key is such a cell and the off and the len beside it are the ones written in it: no program writes a cell of this kind, and a
+## cell is never changed, so a record made up by hand (another off, another len, a number or the seal of another reference in the
+## place of the key) stops, and so does one that reaches bytes its reference was not given. The check and the access are one
 ## routine, so nothing runs between them: no Lume code, no collection and no reset; the collector never moves an arena
 ## (all it may do is freeze it, and rta_at brings the pages back after the last allocation). Whoever makes the three
-## numbers up reaches the used part of a live arena or a stop, never other memory.
+## numbers up reaches a stop.
+fn rta_seal(c, t, off, len) =
+    let a = store64(c, 6163) in
+    let b = store64(c + 8, 2 * t + 1) in
+    let d = store64(c + 16, 2 * off + 1) in
+    let e = store64(c + 24, 2 * len + 1) in
+    c
+fn rta_isseal(s) = if bit_and(s, 7) != 0 or s == 0 then 0 else if load64(s) == 6163 then 1 else 0
+fn rta_forged() = rta_die("lume: arena error: this reference was not made by arena_take or arena_sub (its numbers were changed)\n")
+## the key (epoch * 4 + slot) of the seal s, when off and len (Lume numbers, as they were given) are the ones it was made with
+fn rta_open(s, off, len) =
+    if rta_isseal(s) == 0 then
+        rta_forged()
+    else if load64(s + 16) != off or load64(s + 24) != len then
+        rta_forged()
+    else
+        bit_shr(load64(s + 8), 1)
+## where a reference begins, read from its seal
+fn __lume_arena_off(s) = if rta_isseal(s) == 0 then rta_forged() else load64(s + 16)
 fn __lume_arena_take(h, sz) =
     let k = rta_k(h) in
     let n = rt_int(sz) in
     if n < 0 then
         rta_die("lume: arena error: the size of arena_take is negative\n")
     else
+        ## the seal first: its allocation may collect, and a collection may freeze an idle arena
+        let s = alloc(32) in
         let a = rta_live(k) in
         let c = load64(rta_tab(k) + 8) in
         let p = rta_bump(k, n) in
         let z = rta_fresh(c, p + n, load64(rta_tag(k) + 16)) in
-        mkint(p - load64(rta_tab(k)))
+        rta_seal(s, load64(rta_tag(k) + 8) * 4 + k, p - load64(rta_tab(k)), n)
 ## the bytes an earlier epoch wrote (below top) are zeroed; the system gives the others zeroed
 fn rta_fresh(p, e, top) = if p >= top then 0 else rta_wipe(p, if e < top then e else top)
 fn __lume_arena_key(h) = let k = rta_k(h) in mkint(load64(rta_tag(k) + 8) * 4 + k)
-fn __lume_arena_alive(t) =
-    let v = rt_int(t) in
+fn __lume_arena_alive(t) = if rta_isseal(t) == 0 then mkint(0) else rta_alive(bit_shr(load64(t + 8), 1))
+fn rta_alive(v) =
     let k = bit_and(v, 3) in
     mkint(if load64(rta_tab(k) + 16) != 0 and bit_shr(v, 2) == load64(rta_tag(k) + 8) then 1 else 0)
 ## the address of w bytes at i of the reference (t, off, len); plain numbers, every sum is made after its parts are known
@@ -167,7 +191,14 @@ fn rta_at(t, off, len, i, w) =
 fn rta_back(e, z, p, i, j) = if i > j then p else let a = __rt_az_in(e, z, i) in rta_back(e, z, p, i + 1, j)
 ## the same check in one piece for small numbers and an arena that is not frozen: the address, or 0 when rta_at has to look
 ## (it answers, or says what is wrong). A slot without an arena has 0 used bytes, so nothing passes here
-fn rta_quick(t, off, len, i, w) =
+fn rta_quick(s, off, len, i, w) =
+    if rta_isseal(s) == 0 then
+        0
+    else if load64(s + 16) != off or load64(s + 24) != len then
+        0
+    else
+        rta_quick2(load64(s + 8), off, len, i, w)
+fn rta_quick2(t, off, len, i, w) =
     let q = sym_addr("__rt_az_win") + bit_shl(bit_and(t, 6), 4) in
     if load64(q) != t or bit_and(bit_and(off, bit_and(len, i)), 1) == 0 or bit_or(off, bit_or(len, i)) < 0 then
         0
@@ -178,7 +209,7 @@ fn rta_quick(t, off, len, i, w) =
         load64(q + 8) + bit_shr(off + i, 1) - 1
 fn rta_place(t, off, len, i, w) =
     let p = rta_quick(t, off, len, i, w) in
-    if p != 0 then p else rta_at(rt_int(t), rt_int(off), rt_int(len), rt_int(i), w)
+    if p != 0 then p else rta_at(rta_open(t, off, len), rt_int(off), rt_int(len), rt_int(i), w)
 fn __lume_arena_get(t, off, len, i, w) =
     let n = rt_int(w) in
     if n < 1 then
@@ -220,36 +251,38 @@ fn rta_put(p, n, x, v) =
         let a = store8(p, bit_and(x, 255)) in
         let b = store8(p + 1, bit_shr(x, 8)) in
         v
-## where the n bytes at i of a reference begin: the offset of a reference to them alone
+## the n bytes at i of a reference: the seal of a reference to them alone
 fn __lume_arena_sub(t, off, len, i, n) =
-    let p = rta_at(rt_int(t), rt_int(off), rt_int(len), rt_int(i), rt_int(n)) in
-    mkint(rt_int(off) + rt_int(i))
-## n bytes at o of the buffer b into the reference (t, off), and out of it
+    let k = rta_open(t, off, len) in
+    let p = rta_at(k, rt_int(off), rt_int(len), rt_int(i), rt_int(n)) in
+    rta_seal(alloc(32), k, rt_int(off) + rt_int(i), rt_int(n))
+## n bytes at o of the buffer b into the reference (t, off) of n bytes, and out of it
 fn __lume_arena_in(t, off, b, ov, nv) =
     let n = rt_int(nv) in
     let o = rt_int(ov) in
     let r = rtb_rng(rtb_ck(b), o, n) in
-    let c = rt_copyn(rta_at(rt_int(t), rt_int(off), n, 0, n), b + 8 + o, 0, n) in
+    let c = rt_copyn(rta_at(rta_open(t, off, nv), rt_int(off), n, 0, n), b + 8 + o, 0, n) in
     b
 fn __lume_arena_out(t, off, b, ov, nv) =
     let n = rt_int(nv) in
     let o = rt_int(ov) in
     let r = rtb_rng(rtb_ck(b), o, n) in
-    let c = rt_copyn(b + 8 + o, rta_at(rt_int(t), rt_int(off), n, 0, n), 0, n) in
+    let c = rt_copyn(b + 8 + o, rta_at(rta_open(t, off, nv), rt_int(off), n, 0, n), 0, n) in
     b
 fn __lume_arena_put_text(t, off, s) =
     let n = rt_slen(s) in
-    let c = rt_copyn(rta_at(rt_int(t), rt_int(off), n, 0, n), rt_sptr(s, sym_addr("__rt_sb2")), 0, n) in
+    let c = rt_copyn(rta_at(rta_open(t, off, 2 * n + 1), rt_int(off), n, 0, n), rt_sptr(s, sym_addr("__rt_sb2")), 0, n) in
     s
 ## the text is allocated before the address is asked for the last time: a collection may freeze an idle arena
 fn __lume_arena_text(t, off, nv) =
     let n = rt_int(nv) in
-    let p = rta_at(rt_int(t), rt_int(off), n, 0, n) in
+    let k = rta_open(t, off, nv) in
+    let p = rta_at(k, rt_int(off), n, 0, n) in
     if n <= 7 then
         __rt_mkstrn(p, n)
     else
         let c = __rt_stralloc(n) in
-        let d = rt_copyn(c + 8, rta_at(rt_int(t), rt_int(off), n, 0, n), 0, n) in
+        let d = rt_copyn(c + 8, rta_at(k, rt_int(off), n, 0, n), 0, n) in
         c
 fn __lume_arena_fill(t, off, nv, v) =
     let n = rt_int(nv) in
@@ -257,7 +290,7 @@ fn __lume_arena_fill(t, off, nv, v) =
     if x < 0 or x > 255 then
         rta_die("lume: arena error: the value does not fit in the bytes it is written to\n")
     else
-        let p = rta_at(rt_int(t), rt_int(off), n, 0, n) in
+        let p = rta_at(rta_open(t, off, nv), rt_int(off), n, 0, n) in
         rta_fill(p, p + n, x)
 fn rta_fill(p, e, x) = if p >= e then 3 else let a = store8(p, x) in rta_fill(p + 1, e, x)
 
