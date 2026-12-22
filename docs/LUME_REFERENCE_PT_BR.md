@@ -372,6 +372,7 @@ pelo gate dos exemplos a cada versao.
 | `C0011` | o que um kernel de tempo constante (`@secret` + `@no_alloc`) nao traduz sem desvios | compilador | `C0011_secret_kernel_shift` |
 | `C0012` | deslocamento literal fora de 0..63 | compilador | `C0012_shift_count_literal` |
 | `C0013` | um `secret[T]` impresso, posto em texto, comparado com `==`, usado em calculo, em `if` / `match` / indice, ou guardado onde o tipo nao e `secret[T]` | compilador | `C0013_secret_printed`, `C0013_secret_compared`, `C0013_secret_branch` |
+| `C0014` | `--check-passes`: o resultado de um passo do otimizador e recusado pelo seu verificador (`--on-refused keep` mantem a forma anterior ao passo) | compilador | - |
 | `C0271` | `comptime embed`: caminho invalido, vazio, com `..` ou inexistente | compilador | - |
 | `C0430` | capsula aberta sem a permissao, ou adulterada | lume capsule | - |
 | `C1001` | erro na avaliacao comptime (overflow, `unquote` fora de `quote`...) | compilador | `C1001_comptime_overflow` |
@@ -405,6 +406,8 @@ pelo gate dos exemplos a cada versao.
 | `K0015` | fonte ilegivel como um todo | lcert | - |
 | `K0016` | tipo de obrigacao fora do fragmento | lcert | - |
 | `K0017` | declaracao ou entrada de certificado repetida | lcert | - |
+| `K0023` | contrato cujo `requires` nunca vale, ou lei que supoe o que nunca vale, dado como provado por um certificado | lcert | - |
+| `K0024` | um certificado cita, em `uses`, uma lei ou um contrato que nao esta provado antes da linha que o usa | lcert | - |
 | `K0400` | corpo de kernel GPU fora de aritmetica escalar, let e if | lume agent kernel | `K0400_kernel_outside_fragment` |
 | `L0001` | string nao terminada | compilador | `L0001_unterminated_string` |
 | `L0002` | outro erro lexico (escape desconhecido, caractere invalido) | compilador | `L0002_bad_escape` |
@@ -503,11 +506,18 @@ pelo gate dos exemplos a cada versao.
 | `V0003` | obrigacao mais fraca que na versao base | lume proof-diff | - |
 | `V0004` | contratos entre modulos ou leis relacionais que nao compoem | analisador | - |
 | `V0005` | lei temporal (`always`, `eventually`, `until`, `leads_to`) refutada | prove | `V0005_temporal_law_refuted` |
+| `V0006` | contrato cujo `requires` nunca vale (nenhuma chamada o cumpre), ou lei cujo antecedente nunca vale: nao prova nada e e recusado | prove, check, certify, verify | `V0006_empty_contract` |
+| `V0020` | `@model`: nao e `fn f(x: T) -> V` sobre um tipo do programa, ou segundo modelo do mesmo tipo | compilador | - |
+| `V0021` | modelo com efeito ou que le estado | compilador | - |
+| `V0022` | modelo cujo termino nao e mostrado | compilador | - |
+| `V0023` | modelo chamado por codigo que roda (so contratos, leis, modelos e testes o chamam) | compilador | - |
+| `V0024` | `model(e)` de um tipo sem modelo | compilador | - |
 | `W0001` | credencial literal na fonte (`sk-`, `ghp_`, `AKIA`, PEM) | compilador | `W0001_hardcoded_secret` |
 | `W0002` | segredo literal achado pela varredura de protecao | lume protect | - |
 | `W0003` | funcao do programa com nome de uma importada, ou um construtor que dois modulos visiveis declaram usado sem escolher um | compilador (erro) | `W0003_duplicate_name` |
 | `W0004` | f64 e int misturados numa expressao | compilador (aviso) | `W0004_f64_int_mix` |
 | `W0005` | chamada a funcao marcada `## Deprecated:` em outro modulo | compilador (aviso) | - |
+| `W0008` | um `ensures` que vale seja o que for que a funcao devolva (`result == result`, `1 == 1`): nao diz nada, e um contrato feito so dessas clausulas tem o estado `vacuous`, nao `proven` | prove, check (aviso) | `W0008_ensures_says_nothing` |
 | `W0020` | uma linha de `[permissions]` concede um tipo que o pacote nao usa | driver (aviso) | - |
 | `W0064` | programa sem a partida hospedada (imagem de kernel) para Windows | lumec --win64 | - |
 | `W0065` | programa sem a partida hospedada (imagem de kernel) para macOS | lumec --darwin | - |
@@ -582,7 +592,7 @@ roda cada teste dentro de um try assim.
 
 ```lume
 fn risky(x) = if x > 3 then ctfail("too big") else x * 2
-fn guarded(x) = if __lume_try_begin() == 0 then (let r = risky(x) in let e = __lume_try_end() in str(r)) else "failed: " + __lume_try_msg()
+fn guarded(x) = if (unsafe __lume_try_begin()) == 0 then (let r = risky(x) in let e = __lume_try_end() in str(r)) else "failed: " + __lume_try_msg()
 print guarded(2)
 print guarded(5)
 print ord("A")
@@ -1404,7 +1414,7 @@ de suporte longo: `docs/STABILITY.md`). `grad`,
 - O coletor le a pilha palavra por palavra (ainda sem mapas de pilha): uma palavra ali que parece um endereco mantem um objeto.
   O passo de uma coleta em pedacos que le as raizes nao e cortado, entao `LUME_GC_PAUSE_MS` pode ser ultrapassado.
 - Arquivos, sockets, conexoes e bancos de dados sao numeros, nao recursos: um que nunca e fechado nao e acusado.
-- A imagem UEFI de um kernel foi escrita e conferida como arquivo; nenhum firmware a iniciou nos testes de Lume.
+- A imagem UEFI de um kernel e iniciada pelo OVMF sob QEMU nos testes de Lume; hardware real e Secure Boot nao foram tentados.
 - `lume build --incremental` constroi inteiro, e avisa, quando um modulo tem limpezas ou dois modulos tem valores de funcao.
 - Nenhuma bateria rodou esta versao em nenhum sistema; cada texto acima diz onde os seus testes rodaram.
 - `std/sse`, `std/evloop` e as respostas de `std/http` lidas aos pedacos nao foram executados no macOS.
@@ -1424,6 +1434,16 @@ de suporte longo: `docs/STABILITY.md`). `grad`,
 
 Esta e a 2026.51.27. `docs/what-may-break.md` lista toda mudanca que pode recusar ou mudar um programa que funcionava; o CHANGELOG.md lista o resto.
 Entrou na 2026.51.27: o tipo `secret[T]` e seus nove builtins ([C0013]); arenas, guardas de lock e lugares de lane como recursos; a regra de regioes das arenas ([O0020]); coletas em pedacos (`LUME_GC_PAUSE_MS`, `gc_pause_limit`); `[permissions]` para o codigo nao seguro de uma dependencia ([E0220], [W0020]); verificacoes retiradas onde o nucleo de certificados as provou (`LUME_PF`, `--profile release|ship`); `@stack_bound` em AArch64 e RISC-V; registros e listas fixas no quadro de codigo `@no_alloc`; a imagem UEFI de um kernel (ainda nao iniciada por um firmware); `lume package user`, `lume self update --from <pacote>`; `lume verify <pasta>`; HTTP/2 e gzip / deflate nos fluxos, `inflate_stream`, `tls_alpn`; `win_com_start`; `buf_bgra_fill`, `buf_bgra_cover`, `buf_bgra_over`; `LUME_CHECK_KEEP`.
+Mais da 2026.51.27 (nomes, recursos, provas, certificados, builds):
+Nomes. Um nome que comeca com `__` e [P0002] em todo arquivo, fora os nomes que um modulo pode pedir ao compilador. `__lume_try_begin()`, `__lume_p_vpack`, `__lume_p_vunpack`, `__lume_p_cotop`, `os_fork()`, `cpu_cli`, `cpu_sti`, `cpu_hlt`, `cpu_read_cr3`, `cpu_trigger_irq32`, `cpu_wait_timer_irq` e `vga_set_cursor` pedem `unsafe` ([E0201]); `__lume_p_tbody(f)` e a forma segura de um try, e `lume fix --unsafe ARQUIVO` escreve a palavra. Uma funcao com o nome de um rotulo do runtime e [R0201] ja no `lume check`; `_start` so um kernel escreve.
+Recursos. `drop(x)` de um tipo recurso sem `impl Drop` e [O0004], e um uso depois de `drop(x)` e [O0001]. Um parametro `own` que recebe um recurso tem tipo recurso. Um recurso nunca e copiado nem guardado em rc, arc, cell, promise, lista, array ou mapa; um tipo com campo recurso e um tipo recurso. Um recurso so atravessa um canal com `ch.send(own h)` ([S0001]). Um emprestimo de um local e seguido por campos, padroes, indices, closures e handlers ([O0020]). O trabalhador de `lane_open`, `lane_all` e `par_pool` nao guarda rc, cell, signal nem endereco.
+Enderecos e C. Um endereco e um numero: nao mantem o buffer vivo, e uma funcao nao pode responder nem guardar o endereco de um buffer que so ela segura ([R0207]): mantenha o buffer no mesmo registro. Um texto que uma funcao exportada devolve ao C continua valido ate `extern_text_free(addr)` ou `extern_texts_free()`; `extern_text_keep(s)` da esse endereco e `extern_texts_held()` conta quantos ha.
+Contratos. Um contrato cujo `requires` nunca vale, ou uma lei que supoe o que nunca vale, e recusado ([V0006]; [K0023] num certificado); um `ensures` que nao diz nada e o aviso [W0008]. Uma funcao com `requires` e sem `ensures` nao tem obrigacao propria. `@model` acima de `fn f(x: T) -> V` faz de f o valor matematico de T, e `model(x)` em `requires`, `ensures` e `law` e esse valor ([V0020] a [V0024]); o build nao gera codigo para um modelo. Em um `ensures`, `fs_read_file(p)` e o arquivo no retorno e `old(fs_read_file(p))` o arquivo na chamada (axiomas FS1 a FS8).
+Provas. Uma lei provada, e o contrato provado de uma funcao, vira fato para as leis declaradas depois: declare o lema antes. O `lume certify` diz qual em `uses`, e o `lume verify-cert --check-source` refaz a prova ([K0024]); `LUME_LAW_USE=off` desliga. Uma `total fn` so e aceita quando toda chamada alcancavel e vista e termina ([A0002]); `@bound(cycles: N)` e recusado quando o custo nao tem limite, qualquer que seja o numero ([V0002]).
+Certificados. O `lume certify` lista em que o resultado se apoia: `assumed` e `assumed_count` (funcoes de C, `unsafe`, builtins, obrigacoes nao provadas, orcamentos de ciclos), e o selo e `Lume Verified (N assumed: see assumed)` com a marca; `lume certify --assumed ARQUIVO` imprime a lista em texto e o `lume verify` imprime `[N assumed]`. O `lume verify-cert --check-source` recusa um certificado que esconde um deles ([K0018] a [K0022]). Um certificado de versao anterior deve ser feito de novo.
+Builds. Um build release diz em uma linha em quantos lugares o otimizador deixou uma forma mais lenta; `--report` lista cada funcao, o lugar, o passo e o motivo, e `--report-json` escreve o mesmo em JSON. `--check-passes` confere o resultado de cada passo com um verificador que nao usa o passo ([C0014]; `--on-refused keep`); custa 4 a 5 vezes o tempo de compilacao. `--target x86_64-uefi-pe` escreve a imagem UEFI de um kernel com um carregador escrito em Lume; o OVMF sob QEMU a inicia nos testes da Lume (`scripts/uefi_boot_selftest.src`); hardware real e Secure Boot nao foram tentados, e sob UEFI nao ha tela de texto em 0xB8000.
+Textos e comandos. Um texto tem os escapes `\n \t \r \b \f \0 \xHH` e a barra invertida, as aspas, o cifrao e as chaves escapados; nao existe `\u`: escreva os bytes ou o proprio caractere; um escape errado e [L0002] com arquivo, linha e coluna. `lume run ARQUIVO [args] -- [args]`: depois de `--` toda palavra e do programa. `lume test ARQUIVO` do seu projeto roda os testes do ARQUIVO e dos seus modulos; os da biblioteca vem com a toolchain (`lume test <arquivo da biblioteca> --own`). O tipo de uma funcao aceita qualquer tipo no que ela recebe (`fn(list[int]) -> int`), e uma comparacao dentro de uma funcao sem nome e um bool.
+Aberto na 2026.51.27: um emprestimo ou um recurso que passa por uma funcao que a regra nao ve (ledger 542); tautologias aritmeticas em lei contam como provadas (563); o HMAC e os hashes de std/hash nao sao de tempo constante na chave (571).
 Mudou na 2026.51.27: `arena_destroy(own a)` e o tipo `Arena`; `lane_none(l)`; uma guarda de lock nao devolvida e [O0004]; buffers escolhidos quando o programa roda sao comparados na execucao ou recusados ([O0011], [O0013]); um numero dentro de lista, registro ou array nunca mantem memoria viva; `--target` decide o formato do arquivo em todo sistema; uma funcao com `requires` e sem `ensures` nao tem obrigacao; `lume test` de um kernel nao executa nada no host; std/vault guarda o token em um `secret[str]`.
 Na 2026.51.26:
 Entrou: blocos `unsafe` e `lume fix --unsafe`; o efeito `global`; `arena_take` e os leitores e escritores de arena; `with alloc = a in corpo`; `buf_wipe`, `text_wipe`; std/sharedmem (`shared_box`, `shared_words`); limpezas que rodam quando um `try` pega uma falha; `mem.turns` e `@stack_bound(N)` para kernels; `http_open` / `http_read`, std/sse, std/evloop; std/uikit, std/uidraw, std/uiraster; construtores que pertencem ao seu modulo (`modulo.Nome`); `MANIFEST.sha256` no pacote de um usuario.

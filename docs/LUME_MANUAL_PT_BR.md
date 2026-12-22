@@ -656,7 +656,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   no ultimo uso desse nome, em todos os caminhos, sem coleta; uma funcao que apenas le o argumento e chamada numa forma que o
   libera. Um valor com dois nomes, ou guardado em closure, celula ou global, fica inteiro e e do coletor, assim como objetos
   grandes, valores com mais de 1000 filhos de profundidade e as funcoes com `try`, lambdas, segredos ou decimais.
-  `heap_released()` (std/arena) conta os valores liberados assim. `LUME_VS=off` na compilacao desliga o passo; os resultados sao
+  `heap_released()` (std/arena) conta os valores liberados assim. O passo vem desligado nesta versao: `LUME_VS=on` na compilacao o liga; os resultados sao
   os mesmos. Os executaveis ficam cerca de 7 % maiores. Desligado em kernels, WebAssembly e com LUME_DEBUG. Executado so no Windows.
 - Pausas curtas. Por padrao uma coleta e uma pausa so. `LUME_GC_PAUSE_MS=5` (1 a 60000), ou `gc_pause_limit(5)` de std/arena,
   faz o coletor trabalhar em pedacos entre as alocacoes do programa, cada pedaco com cerca desse tempo; um pedaco nunca e
@@ -1059,8 +1059,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - Kernels e alvos.     `--target x86_64-none-ihex` de um programa `@target(freestanding)` grava a imagem de disco (a mesma de
                        `-o NOME.kernel`) em Intel HEX a partir do endereco 0. `--target x86_64-uefi-pe` e `lume package uefi`
                        escrevem uma imagem UEFI de um kernel com um carregador escrito em Lume; o arquivo e conferido como
-                       arquivo, e nenhum firmware a iniciou nos testes de Lume ainda (o build avisa; `package uefi` responde
-                       `"started_by_a_firmware_in_tests":false`). Os alvos de outras maquinas recusam um kernel pelo nome;
+                       arquivo, e o OVMF sob QEMU a inicia nos testes de Lume (`scripts/uefi_boot_selftest.src`; `package uefi` responde
+                       `"started_by_a_firmware_in_tests":true`); hardware real e Secure Boot nao foram tentados. Os alvos de outras maquinas recusam um kernel pelo nome;
                        `--target x86_64-none-raw|mbr` recusa um programa que nao e kernel. `--target` decide o formato do
                        arquivo em todo sistema e vale mais que o nome de saida: `-o x.exe --target x86_64-linux-elf` escreve
                        um ELF, e um nome de biblioteca que contradiz o alvo e recusado.
@@ -1582,8 +1582,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   `"verified-core-subset"`).
 - `lume mir <alvo> <arq.src>`                     Inspeciona a IR SSA universal `LumeMIR`.
 - `lume package apk|ipa|iso|uefi <src> -o <out>`  Gera pacotes prontos para Android/iOS/BIOS/UEFI. `uefi` de um kernel
-                                                  escreve uma imagem com um carregador escrito em Lume; nenhum firmware a
-                                                  iniciou nos testes de Lume ainda.
+                                                  escreve uma imagem com um carregador escrito em Lume; o OVMF sob QEMU a
+                                                  inicia nos testes de Lume.
 - `lume package user [--from <arvore>] -o <pasta | arquivo.tgz> [--delivery <texto>] [--level 1..9]`  A instalacao de quem
                                                   escreve programas: as ferramentas, a biblioteca (`use std/..`), stdlib, os
                                                   exemplos, o manual e DELIVERY.txt, com MANIFEST.sha256 e VERSION.sha256;
@@ -2358,9 +2358,9 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
-  lume build [--fn <value>] [--json] [--timings] [--report] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
+  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] [--replay] <source.src> [program-arguments]    [experimental]
-  lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments]    [stable]
+  lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
   lume check [--json] [--diagnostics] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
