@@ -1,0 +1,92 @@
+## may_cross_ok.src -- what goes to another task or to another process (audit M11). Every way a value reaches one goes through the same test of
+## the compiler ([S0001]): `s.spawn`, `spawn` in a scope, `par for`, `par_map`, `shard`, a channel, std/lane, std/par. A process of its own
+## (`os_fork`) is asked for by unsafe code only ([E0201]). Each row is a small program, built and checked by the driver, and run when it builds.
+##   lume test tests/runtime/may_cross_ok.src   (LUME_BIN names the driver, LUME_SELFTEST_DIR a scratch folder)
+##   "refused CODE": `lume build` AND `lume check` answer that error;  "prints TEXT": it builds, runs to its end and prints exactly that
+
+fn mc_driver() = let e = os_getenv("LUME_BIN") in if e != "" then e else if fs_path_exists("build/bin/lume_driver.exe") == 1 then "build/bin/lume_driver.exe" else "build/bin/lume_driver"
+fn mc_dir() = let e = os_getenv("LUME_SELFTEST_DIR") in let d = (if e != "" then e else if os_platform() == "windows" then "build/tmp_may_cross" else "/tmp/lume_may_cross") in let m = fs_mkdir(d) in d
+fn mc_find(s, w, i) = if i + count(w) > count(s) then 0 - 1 else if ord_at(s, i) == ord_at(w, 0) and slice(s, i, i + count(w)) == w then i else mc_find(s, w, i + 1)
+fn mc_has(s, w) = mc_find(s, w, 0) >= 0
+fn mc_after(s, w) = if count(s) > count(w) and slice(s, 0, count(w)) == w then slice(s, count(w), count(s)) else ""
+# without the ends of line at the end, and with those of Windows as one character
+fn mc_trim(s) = let n = count(s) in if n > 0 and (ord_at(s, n - 1) == 10 or ord_at(s, n - 1) == 13 or ord_at(s, n - 1) == 32) then mc_trim(slice(s, 0, n - 1)) else s
+fn mc_said(base) = fs_read_file(base + ".out") + fs_read_file(base + ".err")
+fn mc_run(prog, args, base) = os_run_capture(prog, args, base + ".out", base + ".err")
+
+# "" when the attack ends as it must, otherwise what happened
+fn mc_one(r) =
+    let base = mc_dir() + "/" + r.n in
+    let src = base + ".src" in
+    let exe = base + (if os_platform() == "windows" then ".exe" else ".bin") in
+    let del = fs_remove(exe) in
+    let w = fs_write_sync(src, r.s) in
+    let rc = mc_run(mc_driver(), ["build", src, "-o", exe], base) in
+    let said = mc_said(base) in
+    let code = mc_after(r.w, "refused ") in
+    if code != "" then mc_refused(src, exe, base, code, rc, said)
+    else if rc != 0 and (r.w == "fails" or r.w == "no harm") then (if mc_has(said, "error [") then "" else "it was not built, and no error says why: " + said)
+    else if rc != 0 then "it was not built: " + said
+    else mc_ran(exe, base, r.w)
+fn mc_one_of(said, codes, a, i) =
+    if i < count(codes) and ord_at(codes, i) != 47 then mc_one_of(said, codes, a, i + 1)
+    else if mc_has(said, slice(codes, a, i)) then true
+    else i < count(codes) and mc_one_of(said, codes, i + 1, i + 1)
+fn mc_refused(src, exe, base, code, rc, said) =
+    if rc == 0 or fs_path_exists(exe) == 1 then "it was built"
+    else if mc_one_of(said, code, 0, 0) == false then "`lume build` says something else: " + said
+    else let rk = mc_run(mc_driver(), ["check", src], base) in let k = mc_said(base) in
+    if rk == 0 then "`lume check` accepts it"
+    else if mc_one_of(k, code, 0, 0) == false then "`lume check` says something else: " + k
+    else ""
+fn mc_ran(exe, base, w) =
+    let stress = mc_after(w, "stress ") in
+    let z = (if stress != "" then os_setenv("LUME_GC_STRESS", "3") else 0) in
+    let rc = os_run_capture_timeout(exe, Nil, base + ".out", base + ".err", 60000) in
+    if os_last_timed_out() == 1 then "it never ended" else
+    let y = (if stress != "" then os_setenv("LUME_GC_STRESS", "4000000000") else 0) in
+    let said = mc_trim(mc_said(base)) in
+    let stop = mc_after(w, "stops ") in
+    let text = (if stress != "" then stress else mc_after(w, "prints ")) in
+    if mc_has(said, "invalid memory access") then "it touched memory that is not its own"
+    else if w == "no harm" then (if rc == 0 or mc_has(said, "lume") then "" else "it ended with " + str(rc) + " and said: " + said)
+    else if w == "fails" then (if rc != 0 and said != "" then "" else "it ended with " + str(rc) + " and said: " + said)
+    else if stop != "" then (if rc != 0 and mc_has(said, stop) then "" else "it ended with " + str(rc) + " and said: " + said)
+    else if rc == 0 and said == text then ""
+    else "it ended with " + str(rc) + " and said: " + said
+fn mc_go(rows, ok) = match rows
+    Nil        => ok
+    Cons(r, t) => let bad = mc_one(r) in let p = (if bad == "" then 0 else fs_append_sync("/dev/stdout", "  " + r.n + ": must be `" + r.w + "`, " + slice(bad, 0, if count(bad) > 600 then 600 else count(bad)) + "\n")) in mc_go(t, ok and bad == "")
+fn mc_all(rows) = mc_go(rows, true)
+
+## ---- a process of its own: the child has a copy of every cleanup and of every resource of its parent, so only unsafe code asks for one ----------
+fn test_a_fork_is_unsafe() = mc_all([
+    {n: "fork_plain", s: "fn run() -> int / \{io} = let pid = os_fork() in if pid == 0 then 0 else os_waitpid(pid)\nprint run()\n", w: "refused E0201"},
+    {n: "fork_runs_the_cleanup_of_its_parent", s: "fn run() -> int / \{io, fs}\n    let w = fs_write_sync(\"mc_fork.tmp\", \"x\")\n    defer fs_remove(\"mc_fork.tmp\")\n    let pid = os_fork()\n    if pid == 0\n        0\n    else\n        os_waitpid(pid)\nprint run()\n", w: "refused E0201"},
+    {n: "fork_in_a_closure", s: "fn run() -> int / \{io} = let f = fn() => os_fork() in let pid = f() in if pid == 0 then 0 else os_waitpid(pid)\nprint run()\n", w: "refused E0201"},
+    {n: "fork_unsafe_child_leaves", s: "fn run() -> int / \{io, panic} = let pid = (unsafe os_fork()) in if pid == 0 then os_exit(0) else (let z = os_waitpid(pid) in 7)\nprint run()\n", w: "prints 7"}])
+
+## ---- a resource goes to a task or through a channel only when it is given away ------------------------------------------------------------
+fn mc_h() = "resource type H = record fd: int\nfn close_h(own h: H) -> int = h.fd\nfn use_h(h: H) -> int = h.fd\n"
+fn test_a_resource_has_one_owner_among_the_tasks() = mc_all([
+    {n: "task_looks_owner_closes", s: mc_h() + "fn run() -> int\n    let h = H\{fd: 3}\n    var n = 0\n    scope s\n        let t = s.spawn use_h(h)\n        let z = close_h(own h)\n        n = t.await\n    n\nprint run()\n", w: "refused S0001"},
+    {n: "task_looks_owner_closes_in_a_defer", s: mc_h() + "fn run() -> int\n    let h = H\{fd: 3}\n    var n = 0\n    scope s\n        defer close_h(own h)\n        let t = s.spawn use_h(h)\n        n = 1\n    n\nprint run()\n", w: "refused S0001/O0001/O0004"},
+    {n: "task_looks_other_name_closes", s: mc_h() + "fn run() -> int\n    let h = H\{fd: 3}\n    var n = 0\n    scope s\n        let t = s.spawn use_h(h)\n        let g = h\n        let z = close_h(own g)\n        n = t.await\n    n\nprint run()\n", w: "refused S0001/O0001/O0004"},
+    {n: "task_looks_owner_closes_after", s: mc_h() + "fn run() -> int\n    let h = H\{fd: 3}\n    var n = 0\n    scope s\n        let t = s.spawn use_h(h)\n        n = t.await\n    n + close_h(own h)\nprint run()\n", w: "prints 6"},
+    {n: "task_is_given_the_resource", s: mc_h() + "fn run() -> int\n    let h = H\{fd: 3}\n    var n = 0\n    scope s\n        let t = s.spawn close_h(own h)\n        n = t.await\n    n\nprint run()\n", w: "prints 3"},
+    {n: "channel_sender_keeps_it", s: mc_h() + "fn worker(ch) -> int\n    let h = ch.recv()\n    0\nfn run() -> int\n    let ch = chan[any](4)\n    let h = H\{fd: 3}\n    scope s\n        s.spawn worker(ch)\n        ch.send(h)\n    close_h(own h)\nprint run()\n", w: "refused S0001"},
+    {n: "channel_sender_keeps_it_in_a_record", s: mc_h() + "fn worker(ch) -> int\n    let h = ch.recv()\n    0\nfn run() -> int\n    let ch = chan[any](4)\n    let h = H\{fd: 3}\n    scope s\n        s.spawn worker(ch)\n        ch.send(\{h: h, n: 1})\n    close_h(own h)\nprint run()\n", w: "refused S0001/O0004"},
+    {n: "channel_given_then_used", s: mc_h() + "fn worker(ch) -> int\n    let h = ch.recv()\n    0\nfn run() -> int\n    let ch = chan[any](4)\n    let h = H\{fd: 3}\n    scope s\n        s.spawn worker(ch)\n        ch.send(own h)\n    close_h(own h)\nprint run()\n", w: "refused O0001"}])
+
+## ---- an rc is of one task, a cell of one process: also through a weak reference, a list, a worker of the library ----------------------------
+fn test_what_holds_an_rc_or_a_cell() = mc_all([
+    {n: "weak_parameter_in_a_task", s: "fn use_w(w: weak[int]) -> int\n    var n = 0\n    scope s\n        let t = s.spawn w.upgrade(0)\n        n = t.await\n    n\nfn zero() -> int = 0\nprint zero()\n", w: "refused S0001"},
+    {n: "weak_out_of_a_list_in_a_task", s: "fn use_w(w) -> int\n    var n = 0\n    scope s\n        let t = s.spawn w.upgrade(0)\n        n = t.await\n    n\nfn hold(xs) -> int = use_w(lidx(xs, 0))\nfn run() -> int\n    let r = rc(42)\n    hold([r.downgrade()])\nprint run()\n", w: "refused S0001"},
+    {n: "rc_through_a_channel", s: "fn worker(ch) -> int\n    let r = ch.recv()\n    0\nfn run() -> int\n    let ch = chan[any](4)\n    let r = rc(42)\n    scope s\n        s.spawn worker(ch)\n        ch.send(r)\n    r.get()\nprint run()\n", w: "refused S0001"},
+    {n: "closure_with_rc_in_a_task", s: "fn run() -> int\n    let r = rc(42)\n    let f = fn() => r.get()\n    var n = 0\n    scope s\n        let t = s.spawn f()\n        n = t.await\n    n\nprint run()\n", w: "refused S0001"},
+    {n: "shard_takes_rc", s: "fn run() -> int\n    let r = rc(5)\n    let s = (shard i in 0..40 => r.get() + i)\n    s\nprint run()\n", w: "refused S0001"},
+    {n: "lane_all_worker_changes_a_cell", s: "use std/lane\nfn run() -> int\n    let c = cell(0)\n    let rs = lane_all([fn() => (let z = c.set(c.get() + 1) in \"a\"), fn() => (let z = c.set(c.get() + 1) in \"b\")])\n    c.get()\nprint run()\n", w: "refused S0001"},
+    {n: "lane_open_worker_takes_a_cell", s: "use std/lane\nfn run() -> int\n    let c = cell(0)\n    let l = lane_open(lane_options(64), fn(job, a, b) => (let z = c.set(job) in 0))\n    let z = lane_close(l)\n    c.get()\nprint run()\n", w: "refused S0001"},
+    {n: "par_pool_worker_takes_an_rc", s: "use std/par\nfn run() -> int\n    let r = rc(4)\n    let p = par_pool(2, fn(k, job) => r.get() + job)\n    let t = par_run(p, 1)\n    let d = par_close(p)\n    t\nprint run()\n", w: "refused S0001"},
+    {n: "lane_all_plain_work", s: "use std/lane\nfn mc_n(xs, n) = match xs\n    Nil => n\n    Cons(h, t) => mc_n(t, n + count(h.v) * h.ok)\nfn run() -> int\n    let k = 3\n    let rs = lane_all([fn() => str(k + 1), fn() => \"bb\"])\n    mc_n(rs, 0)\nprint run()\n", w: "prints 3"},
+    {n: "par_pool_plain_work", s: "use std/par\nfn run() -> int\n    let base = 10\n    let p = par_pool(2, fn(k, job) => base + job)\n    let t = par_run(p, 1)\n    let d = par_close(p)\n    t\nprint run()\n", w: "prints 22"}])
