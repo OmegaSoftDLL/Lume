@@ -234,15 +234,41 @@ fn wa_page(p) =
 fn wa_find(s, w, i) = if i + count(w) > count(s) then 0 - 1 else if slice(s, i, i + count(w)) == w then i else wa_find(s, w, i + 1)
 fn wa_digits(s, i, n) = let c = ord_at(s, i) in if c >= 48 and c <= 57 then wa_digits(s, i + 1, n * 10 + c - 48) else if c == 32 or c == 9 then wa_digits(s, i + 1, n) else n
 fn wa_vmlck() = let s = fs_read_file("/proc/self/status") in let i = wa_find(s, "VmLck:", 0) in if i < 0 then 0 - 1 else wa_digits(s, i + 6, 0)
-fn wa_asks(p) = if os_platform() == "windows" then wa_page(p) else wa_vmlck()
-## The two answers are asked inside the body, while the buffers live: the address of a buffer does not leave the function that holds it ([R0207]).
-## What the pages are after the body is asked on Linux, where the system counts the locked memory of the process and needs no address; on Windows
-## a page is asked by its address only, so that half waits for a question about an arena (ledger 572).
+## Windows has no count of the locked memory of a process, so the test makes it: every committed private range of the process (VirtualQuery,
+## from the first address a program may have to the last), each page asked in groups of 256 (QueryWorkingSetEx: bit 0 says the answer is of a
+## page that is there, bit 22 that it is locked). No address of a buffer of the program is needed, as on Linux.
+fn wa_wq(b, base, i, k) = if i >= k then 0 else let z = buf_set_u64le(b, i * 16, base + i * 4096) in wa_wq(b, base, i + 1, k)
+fn wa_wsum(b, i, k, acc) = if i >= k then acc else wa_wsum(b, i + 1, k, acc + (if bit_and(buf_get(b, i * 16 + 8), 1) == 1 and bit_and(buf_get(b, i * 16 + 10), 64) == 64 then 1 else 0))
+fn wa_wreg(b, base, pages, acc) =
+    if pages <= 0 then
+        acc
+    else
+        let k = (if pages > 256 then 256 else pages) in
+        let z = wa_wq(b, base, 0, k) in
+        let r = (unsafe ws_call("kernel32.dll", "K32QueryWorkingSetEx", [0 - 1, buf_addr(b), k * 16])) in
+        wa_wreg(b, base + k * 4096, pages - k, if r == 0 then acc else wa_wsum(b, 0, k, acc))
+fn wa_wwalk(m, b, p, acc) =
+    if p >= 140737488289792 then
+        acc
+    else
+        let r = (unsafe ws_call("kernel32.dll", "VirtualQuery", [p, buf_addr(m), 48])) in
+        if r == 0 then
+            acc
+        else
+            let base = buf_get_u64le(m, 0) in
+            let size = buf_get_u64le(m, 24) in
+            let st = bit_and(buf_get_u64le(m, 32), 4294967295) in
+            let ty = bit_and(buf_get_u64le(m, 40), 4294967295) in
+            wa_wwalk(m, b, base + size, if st == 4096 and ty == 131072 then wa_wreg(b, base, size / 4096, acc) else acc)
+fn wa_wlocked() = wa_wwalk(buf_new(48), buf_new(4096), 65536, 0)
+## the sum, and on Windows the page of each buffer too. After the body the arena, which still lives, keeps at most two pieces of 64 KiB
+## (32 pages) of the 1 MiB that was locked; the address of a buffer does not leave the function that holds it ([R0207])
+fn wa_lsum() = if os_platform() == "windows" then wa_wlocked() else wa_vmlck()
 fn wa_locked(a, n) = with alloc = a in
     let b = wa_buf(5, 40) in
     let big = buf_new(n) in
     let z = buf_set(big, n - 1, 1) in
-    [wa_asks((unsafe buf_addr(b))), wa_asks((unsafe buf_addr(big)) + n - 1)]
+    if os_platform() == "windows" then [wa_lsum(), wa_page((unsafe buf_addr(b))), wa_page((unsafe buf_addr(big)) + n - 1)] else [wa_lsum(), 0, 0]
 fn test_secret_memory_is_locked() =
     if os_platform() == "macos" then
         skip_test("macOS does not say which pages are locked")
@@ -250,13 +276,13 @@ fn test_secret_memory_is_locked() =
         let a = arena_new(8000000) in
         let sec_a = arena_mark_secret(a) in
         let c = arena_new(8000000) in
-        let before = wa_asks(0) in
+        let before = wa_lsum() in
         let s = wa_locked(a, 1000000) in
-        let small = wa_asks(0) in
+        let after = wa_lsum() in
         let o = wa_locked(c, 1000000) in
         let d = arena_destroy(own a) in
         let e = arena_destroy(own c) in
         if os_platform() == "windows" then
-            s[0] == 1 and s[1] == 1 and o[0] == 0 and o[1] == 0
+            s[0] - before >= 244 and s[1] == 1 and s[2] == 1 and after - before <= 32 and o[0] - after < 1 and o[1] == 0 and o[2] == 0
         else
-            s[0] - before >= 1000 and small - before < 128 and o[0] - small < 4
+            s[0] - before >= 1000 and after - before < 128 and o[0] - after < 4

@@ -27,6 +27,24 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-22, night (read this first; what is below is older)
+
+- 2026.51.27 IS THE JOIN IN L:\lume-j: every agent's work is in it (ledger 559 to 573 name what each left). It builds whole, twice (the second
+  time with its own tools). Not installed until the checks below pass; installed everywhere is still 2026.51.26 = 2d58656a.
+- OWNER'S ORDERS OF THIS DAY: an agent commits early and its tests run at the end, together, on the Acer; no agent is started or taken up again
+  before 2026.51.27 is installed; what the join shows wrong is corrected by the coordinator itself, in the compiler, never by making a test weaker.
+- FOUND BY THE TESTS OF THE JOIN, ALL FIXED IN IT (572, 573): the report of the optimizer stopped `--facts-ask` (`pvf_tell`); a call of a local name
+  took the type of the program's function of that name (`tinst_apply_scheme`: any program with a `Drop` and a `fn f` that answers a text was
+  refused, in 2026.51.26 too); the region pass of arenas saw no reference since the seal of 448; `spawn f(own h)` and `ch.send(own h)` were refused;
+  a record type written in an `own` parameter was followed by nobody.
+- BEFORE THE INSTALL: the 35 files of `%TEMP%\e2\j27\t1.sh` (all pass but what the log names), the 241 ownership fixtures (`j27\og.sh`), the whole
+  `lume check` sweep (`%TEMP%\e2\sweep1.sh`; expected refusals: the 13 of ledger 560), the seed (`seed0b.sh`), wasm_selftest, then a copy of
+  `chain539.sh` with the new hash and version.
+- SEVEN AGENTS ARE PAUSED, to take up after the install: 518/536/547a, the audit of the commands (550), 555/556, 557, 549, `lume test FILE -- args`,
+  548. A new agent for 542 (class C2) and 563 only after the install too.
+- OPEN AND NAMED: 572 (b) the driver says nothing when the question of proven checks fails; 572 (c) the Windows half of the test of locked pages
+  after `with alloc` needs a question about an arena (`arena_handle` is not the base of its memory).
+
 ## State on 2026-12-22, morning (read this first; what is below is older)
 
 - INSTALLED: still 2026.51.26 = 2d58656a everywhere (C:\Lume, the two homes of this PC, Dell G3 Windows and WSL). 2026.51.27 is NOT installed and NOT in L:\lume: it is the

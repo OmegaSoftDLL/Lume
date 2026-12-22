@@ -12,10 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Numbers in brackets are rows of `docs/47-request-ledger.md`. No battery has run this version on any system yet; each line names what its
 own tests covered. `docs/what-may-break.md` lists what can refuse or change a program that worked.
 
+Found by the tests of the join, fixed in it [572, 573]
+
+- A call of a local name whose type says nothing took the result type of the program's function with that name: with an `impl Drop` in the program (and `use std/arena` brings one), a `fn f` that answers a text or a list was refused with [T0001]. The defect is in 2026.51.26 too.
+- The report of the optimizer stopped `lumec --facts-ask` on a function with two checks: the removal of proven checks was off in silence. The driver now says on the error output when a step of that pass stops.
+- The regions of an arena ([O0020]) follow the references made by `arena_take` and `arena_sub`; `arena_destroy(own a)` ends the arena on every path.
+- A resource given with `own` to a task (`s.spawn f(own h)`) or to a channel (`ch.send(own h)`) is given: both were refused. A record type written in an `own` parameter is followed field by field.
+- `tests/runtime/with_alloc_ok.src` counts the locked pages of the whole process on Windows, as `VmLck` on Linux.
+
 Memory
 
 - Arenas are regions the compiler follows: a reference answered or used after its arena ended, an arena ended while a cell, a global or a running task keeps a reference into it, and a value of a `with alloc` body stored in an older cell or global are [O0020]; `lume check` says the same. docs/61 section 1.1, tests/runtime/arena_region_ok.src, two examples under examples/diagnostics (413).
-- The compiler releases a value held by one name at its last use (`heap_released()`, `LUME_VS=off`): loops over lists, trees and records run with no collection. The collector still runs for shared values, closures, cells, globals, large objects and the functions left as written; no reuse in place; run on Windows only (386 and 412, part).
+- The compiler releases a value held by one name at its last use when a build asks for it with `LUME_VS=on` (off by default; `heap_released()`): loops over lists, trees and records run with no collection. The collector still runs for shared values, closures, cells, globals, large objects and the functions left as written; no reuse in place; run on Windows only (386 and 412, part).
 - Arena references are sealed: a record written by hand is not a reference (448). The rule of one owner looks at run time at two buffers a program picks when it runs, refuses the forms it cannot follow, takes `buf_addr(b)` for a change, and refuses a circle of functions not settled after 200 rounds (447). A record given up whole or field by field is accepted (449).
 - Arenas, the guards of std/sync and the places of a lane are linear resources with a `Drop`; [O0004] for a resource without `Drop` held over code that may fail in a program that catches failures; `using`, `drop` and `pub resource type` work for resources, `defer drop` drops once, cleanups under a `let` run at a caught failure. Files, sockets, connections, databases and secrets are not resources yet (415, part).
 - The type `secret[T]` with nine builtins (`secret_seal`, `secret_take`, `secret_len`, `secret_eq`, `secret_live`, `secret_reveal`, `secret_declassify`, `secret_wipe`, `secrets_live`) and the diagnostic [C0013]; std/vault keeps its token in it; `keychain_get_secret` (388).
@@ -25,10 +33,24 @@ Memory
 - Checks the certificate kernel proved unnecessary are not made (`LUME_PF`, `--profile release|ship`): overflow tests in integer fast paths and range tests of buffer indexes; the certificate `<out>.facts` is checked again by `lume verify-cert`; `lumec --facts-ask`, lcert `@facts`, scripts/proven_facts_selftest.src. No gain in time was measured (399, part).
 - Docs: the memory-safety table Lume and Rust with the test of each row (README, docs/61), held by the claims gate; a text for the GitHub description. Not published (391, 417).
 
+Rules, proofs and certificates (the second half of the audit)
+
+- Names of the compiler are closed to every file: a name that begins with `__` is [P0002] outside the open list; `__lume_try_begin()`, the three `__lume_p_*` words of a module, `os_fork()`, the `cpu_*` instructions of a kernel and `vga_set_cursor` ask `unsafe`; a function named like a label of the runtime is [R0201] at `lume check` (M2, M4, M17f, class A).
+- Resources and borrows: `drop` of a type without `Drop`, a resource in an rc, cell, list or map, a copy of a resource, a borrow of a local that leaves through a field, a pattern, an index, a closure or a handler are refused (M9, M10, M13, classes B and C1). Class C2, a borrow or a resource through a function the rule cannot see, is OPEN (542).
+- What may cross to a task, a channel, a shard, a lane or a pool is one test; a resource crosses a channel with `own` ([S0001]); texts given to C are held until `extern_text_free` / `extern_texts_free`; [R0207] for an address that leaves without its buffer (M11, M15).
+- A contract nobody can call and a law that assumes what never holds are refused ([V0006], [K0023]); an `ensures` that says nothing is [W0008]; a function with `requires` only owes no row.
+- `total fn` and `@bound(cycles: N)` refuse what is not shown to end or to have a cost: closures, function values, effect operations, extern functions, loops without a proven number of turns ([A0002], [V0002]); structural certificates name the descent (517).
+- A proven law or contract is used in the proofs of the laws after it; the certificate names it in `uses` and lcert derives it again ([K0024]; `LUME_LAW_USE=off`) (485).
+- `@model` and `model(x)` ([V0020] to [V0024]); contracts over files with `old(fs_read_file(p))` and the axioms FS1 to FS8; std/deflate states its value with a reference decoder and 21 laws (493, 494).
+- `lume certify` lists what its result rests on (`assumed`, `assumed_count`, the badge with the count, `--assumed`), and `verify-cert --check-source` refuses a certificate that hides a function of C, an `unsafe`, a builtin, an obligation or a budget ([K0018] to [K0022]); docs/62 is the page of what is trusted (483, 484).
+- A release build says where the optimizer kept a slower form (`--report`, `--report-json`); `--check-passes` checks each pass with a checker that does not use it ([C0014], `--on-refused keep`); `lume tv` validates division and remainder by a literal (501, 491).
+- The type of a function is read with any type in what it is given, and a comparison inside a function with no name is a bool (530, 531). A bad escape in a text is [L0002] with its place; `lume run FILE -- args`; `lume test` of a user's file leaves the tests of the library out (527 to 529, 546).
+- Fixed at the join: the report of the optimizer stopped the question of proven checks in a release build of a function with two checks, silently (572).
+
 Kernels and code without a heap
 
 - `@stack_bound` on AArch64 and RISC-V (lstackw); lstack accepts the exits that run cleanups; records, tuples and fixed lists live in the frame of `@no_alloc` functions (390, 416).
-- `--target` decides the file format on every host (443). Functions called from no-heap code have no-heap twins; [E0210] knows the range of a mask and of a short read (444). The UEFI image of a kernel is written with a loader in Lume and checked as a file; no firmware has started it (442, part).
+- `--target` decides the file format on every host (443). Functions called from no-heap code have no-heap twins; [E0210] knows the range of a mask and of a short read (444). The UEFI image of a kernel is written with a loader in Lume, and OVMF under QEMU starts nine kernels from it with the serial output of the boot sector (`scripts/uefi_boot_selftest.src`; 442). Real hardware and Secure Boot were not tried; under UEFI there is no text screen at 0xB8000.
 - `lume verify` of a bare-metal kernel no longer fails at the test step with status 127; `lume test` of a kernel runs nothing on the host.
 
 Tools
