@@ -1,0 +1,90 @@
+## compiler/stage1/rt/rt_vs.src -- a value the compiler has shown to be held by one name is released where that name ends (ledger 386, 412).
+## Compiled by `lumec --raw` into rt_lume_os (every hosted program; a kernel has no such pass and no such routine).
+##
+## The compiler (06b_phase3.src, vs_) writes `__lume_vs_free(x)` where the last name of a cell ends and what is below the cell lives on
+## (the start of a match arm that took the cell apart, the end of the block of a record that was read by its fields), and
+## `__lume_vs_drop(x)` where nothing below it is held by anyone else either (a list or a tree nobody took apart). The next allocation of
+## that size takes the same place again (the free list of a class is last in, first out), so a loop that makes a value from the one
+## before it runs in the same cells and never reaches the collector's limit.
+##
+## The routines free only what they can show to be one whole small object of the collector's heap, and answer without doing anything for
+## every other word: a number, a short text, an address outside the heap (a constant of the program, memory of an arena that is not the
+## heap), a large object, the middle of an object, a text, a boxed number, a counted cell. What they free is a cell that begins with its
+## descriptor (a record, a constructor with fields, a closure) or a buffer. The slot is made what a sweep makes of a dead one (zero, or the
+## pattern of LUME_GC_STRESS: the allocator gives zeroed slots, and a dead value does not stay readable), put first in the free list of its class as the allocator keeps it (the next one's address with every
+## bit turned), and its bytes leave the count of bytes in use; __gc_acc takes them, so the bytes a `with alloc` body asked for stay what
+## they were (rt_region.src __gr_total).
+##
+## A word of the stack that still names the slot does no harm: a collection that reaches it keeps the slot out of the free lists it makes
+## again from the marks, and finds in it only zeroes and a word that is no address.
+fn __rt_vs_zero(p, e, w) = if p >= e then 0 else let z = store64(p, w) in __rt_vs_zero(p + 8, e, w)
+## The bytes that leave the count of bytes in use are the least the program can have asked for this slot (one word more than the slots of
+## the class before: the classes grow by 8, 16, 32 .. bytes), never the size of the slot: counting more than was asked would let what the
+## collector has to find grow without a collection ever being due. The first class (16 bytes) holds a head and one word, which is what a
+## cell with one field asks; a buffer says its own length below.
+fn __rt_vs_first(d) = if d >= 0 and d < 4128 then (if d % 2064 == 0 then 1 else 0) else 2
+fn __rt_vs_asked(cls, esz) =
+    let f = __rt_vs_first(cls - sym_addr("__gc_cls")) in
+    let g = (if f == 2 then __rt_vs_first(cls - sym_addr("__gc_cls2")) else f) in
+    if g == 1 then esz else if g == 2 then 8 else if load64(cls - 24) + 8 > esz then esz else load64(cls - 24) + 8
+## (a buffer says its length: it asked for its head and its bytes, rounded to whole words)
+fn __rt_vs_bask(h, esz, low) = if bit_and(h, 255) != 15 then low else let b = bit_and(bit_shr(h, 8) + 15, 0 - 8) in if b > esz then esz else b
+fn __rt_vs_put(p, c, esz, cls) =
+    let ask = __rt_vs_bask(load64(p), esz, __rt_vs_asked(cls, esz)) in
+    let z = __rt_vs_zero(p + 8, p + esz, load64(sym_addr("__gc_poison"))) in
+    let a = store64(p, bit_xor(load64(cls), 0 - 1)) in
+    let b = store64(cls, p) in
+    let u = load64(sym_addr(".Lrt_heap_used")) in
+    let n = if u < ask then u else ask in
+    let d = store64(sym_addr(".Lrt_heap_used"), u - n) in
+    let f = store64(sym_addr("__gc_acc"), load64(sym_addr("__gc_acc")) + n) in
+    let g = store64(sym_addr("__rt_vs_n"), load64(sym_addr("__rt_vs_n")) + 1) in
+    1
+fn __rt_vs_out(p, c) = __rt_vs_put(p, c, load64(c), __gc_home(load64(c + 32), load64(c + 16)))
+## the first word of what may be freed: the address of a descriptor, or the head of a buffer (kind 15 under a length that is not negative).
+## A slot that is free already begins with an address with every bit turned, which is neither: freeing it again does nothing
+fn __rt_vs_kind(h) = if h <= 0 then 0 else if bit_and(h, 7) == 0 then 1 else if bit_and(h, 255) == 15 then 1 else 0
+## is rel the start of a slot that was handed out, in a chunk of n slots of esz bytes
+fn __rt_vs_at(rel, esz, n) = if rel < 0 then 0 else if rel % esz != 0 then 0 else if rel / esz >= n then 0 else 1
+## A chunk of another kind (+16: the secret kind, rt_secret.src and rt_region.src) is never touched: what is in it ends by the collector or by
+## secret_wipe alone. A chunk that is free or was given back to the system (decommitted on Windows) has 0 in the table of the chunks and is
+## refused before any of its bytes is read (__rt_vs_ok).
+## A slot whose mark is still set lived through the last collection in a chunk that waits for its sweep: it is left to that sweep and to
+## the next collection (the lists of the allocator hold no slot of a chunk that is still to be swept, which LUME_GC_VERIFY looks at)
+fn __rt_vs_ok3(c, rel, esz) = if load64(c + 16) != 0 then 0 else if __rt_vs_at(rel, esz, load64(c + 8)) == 0 then 0 else if load8(c + 64 + rel / esz) != 0 then 0 else c
+fn __rt_vs_ok2(p, c) = if __rt_vs_kind(load64(p)) == 0 then 0 else __rt_vs_ok3(c, p - c - load64(c + 24), load64(c))
+## the chunk of p when p is one whole small object of the heap that may be freed, or 0
+fn __rt_vs_ok(p, lo) =
+    if p == 0 or bit_and(p, 7) != 0 then
+        0
+    else if p - lo < 0 then
+        0
+    else if p - lo >= load64(sym_addr("__gc_span")) then
+        0
+    else if load64(load64(sym_addr("__gc_tab")) + bit_shr(p - lo, 16) * 8) != 1 then
+        0
+    else
+        __rt_vs_ok2(p, bit_and(p - lo, 0 - 65536) + lo)
+fn __rt_vs_free2(p, c) = if c == 0 then 1 else __rt_vs_out(p, c)
+## Nothing is released while a collection in pieces is under way (__gc_ph, rt_gc.src): the marker may still look at the slot, and the free
+## lists were emptied at its beginning so that nothing new is put where it looks. The value is then the collector's, as if the pass were off
+fn __lume_vs_free(p) = if load64(sym_addr("__gc_ph")) != 0 then 1 else __rt_vs_free2(p, __rt_vs_ok(p, load64(sym_addr("__gc_lo"))))
+## the cell and everything below it. The fields of a cell are values: a field that is the address of another such object is released
+## the same way, the last one without a new frame (a list of any length), the others one frame deeper, up to 1000 deep: what is deeper
+## stays for the collector.
+fn __rt_vs_ptr(v) = if v == 0 then 0 else if bit_and(v, 7) != 0 then 0 else 1
+fn __rt_vs_lastk(p, off) = if off < 8 then 0 else if __rt_vs_ptr(load64(p + off)) == 1 then off else __rt_vs_lastk(p, off - 8)
+fn __rt_vs_each(p, off, end_, d) = if off >= end_ then 0 else let z = (if d >= 1000 then 0 else __rt_vs_deep(load64(p + off), d + 1)) in __rt_vs_each(p, off + 8, end_, d)
+fn __rt_vs_kids(p, c, d, lk) =
+    if lk == 0 then
+        __rt_vs_out(p, c)
+    else
+        let z = __rt_vs_each(p, 8, lk, d) in
+        let k = load64(p + lk) in
+        let y = __rt_vs_out(p, c) in
+        __rt_vs_deep(k, d)
+fn __rt_vs_deep2(p, c, d) = if c == 0 then 1 else if bit_and(load64(p), 7) != 0 then __rt_vs_out(p, c) else __rt_vs_kids(p, c, d, __rt_vs_lastk(p, load64(c) - 8))
+fn __rt_vs_deep(p, d) = __rt_vs_deep2(p, __rt_vs_ok(p, load64(sym_addr("__gc_lo"))), d)
+fn __lume_vs_drop(p) = if load64(sym_addr("__gc_ph")) != 0 then 1 else __rt_vs_deep(p, 0)
+## how many values the program has released this way (heap_released())
+fn __lume_vs_count() = mkint(load64(sym_addr("__rt_vs_n")))

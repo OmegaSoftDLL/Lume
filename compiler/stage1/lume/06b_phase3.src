@@ -7979,3 +7979,815 @@ fn gd_call1(nm, args, tenv, c) =
     else if len(args) == 2 and (w == "pow" or w == "atan2") then (let a = t4_resolve_e(ohd_e(args), tenv, c) in let b = t4_resolve_e(ohd_e(ptl(args)), tenv, c) in let y = Call("tensor_fn2", Cons(Str(w), Cons(Var("_gl"), s_one(Var("_gr"))))) in s_one(LetIn("_gl", a, LetIn("_gr", b, If(Call("tensor_is", s_one(Var("_gl"))), y, If(Call("tensor_is", s_one(Var("_gr"))), y, Call(nm, Cons(Var("_gl"), s_one(Var("_gr"))))))))))
     else if (nm == "str" or nm == "__lume_text") and len(args) == 1 and gd_flt(t4_expr_tyname(ohd_e(args), tenv, c)) then (let a = t4_resolve_e(ohd_e(args), tenv, c) in s_one(LetIn("_gl", a, If(Call("tensor_is", s_one(Var("_gl"))), Call("tensor_text", s_one(Var("_gl"))), Call(nm, s_one(Var("_gl")))))))
     else Nil
+
+## ==== vs_: a value held by one name is released where that name ends (ledger 386, 412; docs/61) ===================================
+## The pass runs last, on the program the code generator is about to write (after inlining and the record split), in a hosted program
+## only: never in a kernel, in a module of an incremental build, under LUME_DEBUG, nor in `lumec` alone (the seed's oracle). A build asks for
+## it with LUME_VS=on (the driver keeps the two kinds of build apart, ld_cache_tag); without it the program is written as before: the pass
+## reasons about who holds a value, and until the whole battery has run with it on the three systems it is not the default. It adds calls of __lume_vs_free (rt/rt_vs.src) and copies of functions (`__vsu_NAME`, `__vst_NAME`); it changes no other
+## instruction, and it writes into no value: a place that was released is simply the next one the allocator gives out.
+## A release is of the cell alone (__lume_vs_free) where something below it may live on: after a match took it apart, a field was read,
+## or a function that may keep a part read it (vs_lk). It is of the cell and all below it (__lume_vs_drop) for a level 2 value that was
+## at most compared, or read by functions that keep nothing of it (class 3, vs_dpr).
+##
+## WHAT IS KNOWN OF A VALUE (vs_lv): 2 = nothing else in the program reaches the cell nor anything below it (a constructor or a record
+## whose parts are all 2, the answer of a function shown to give such a value, a fresh buffer, a number, a text); 1 = nothing else reaches
+## the cell itself (a constructor or record just made, with parts that may be shared); 0 = unknown. A constant of the program counts as 2:
+## the runtime releases nothing that is outside the heap.
+## WHAT IS KNOWN OF A NAME bound to such a value (vs_ent):
+##   plain (4)   a number, a text or a truth value by the way it was made or used: shared freely, never released;
+##   one (1)     the uses of the name follow one another so that, on every path through its block, the value is handed on at most once
+##               (as an argument a function keeps, a part of a new value, the answer) and nothing names it after that (vs_ln). Until
+##               then it may be read any number of times (a field, the subject of a match, an operand, an argument a function only
+##               reads). Where a path ends without handing the value on, the cell is released (vs_tail5). The last read on a path
+##               may take the value instead: a match frees the cell at the start of each arm and the names of the pattern hold what
+##               was below it (level 2 only), and a function that only reads the parameter is called in the copy that releases it.
+##               A field read once, of a level 2 record that is only read by its fields, gives its value on at level 2.
+## Anything else is unknown (0): the collector keeps the value.
+## A FUNCTION has two copies, made only when called: `__vsu_F` takes level 2 values in every parameter that is `one` in its body, and
+## `__vst_F` level 1 values; F itself assumes nothing. A parameter is read by a function (vs_bor) when all its uses there read, calls of
+## itself included; class 2 = the answer may be that same parameter (buf_set gives its buffer back), which reads only where the answer
+## is dropped.
+## SOUND WITH THE COLLECTOR: every release is of a cell no live name reaches, so a collection before or after sees a consistent heap;
+## what the pass cannot show (shared values, values behind function values, cells and globals) is never released here and stays the
+## collector's. A function that catches errors (__lume_try_begin answers twice) is left as it is and its values are unknown to all.
+## The facts about functions grow from nothing in rounds (vs_rounds), so stopping early only loses releases.
+fn vs_args_mod(i) = if i >= os_arg_count() then 0 else if os_arg_at(i) == "--module" then 1 else vs_args_mod(i + 1)
+fn vs_on() = if os_getenv("LUME_SRC_MAP") == "" or os_getenv("LUME_VS") != "on" or os_getenv("LUME_DEBUG") != "" then 0 else if vs_args_mod(1) == 1 then 0 else 1
+fn vs_sat(n) = if n > 2 then 2 else n
+fn vs_max(a, b) = if a > b then a else b
+fn vs_min(a, b) = if a < b then a else b
+fn vs_nth(xs, i) = match xs
+    Nil        => 0
+    Cons(h, t) => if i == 0 then h else vs_nth(t, i - 1)
+fn vs_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vs_rev(t, Cons(h, acc))
+fn vs_but(xs, i) = match xs
+    Nil        => Nil
+    Cons(h, t) => if i == 0 then t else Cons(h, vs_but(t, i - 1))
+fn vs_pre(nm, p) = count(nm) >= count(p) and slice(nm, 0, count(p)) == p
+fn vs_isclone(nm) = vs_pre(nm, "__vsu_") or vs_pre(nm, "__vst_")
+fn vs_base(nm) = slice(nm, 6, count(nm))
+fn vs_vn(nm, h) = if h == 2 then "__vsu_" + nm else if h == 1 then "__vst_" + nm else nm
+fn vs_none(x) = {nm: x, k: 0, lv: 0, mf: Nil}
+fn vs_plain(x) = {nm: x, k: 4, lv: 2, mf: Nil}
+fn vs_look(x, env) = match env
+    Nil        => vs_none(x)
+    Cons(h, t) => if h.nm == x then h else vs_look(x, t)
+fn vs_shadow(names, env) = match names
+    Nil        => env
+    Cons(h, t) => Cons(vs_none(h), vs_shadow(t, env))
+## st: fm the functions the pass knows, bor what each does with its parameters, cand the parameters its copies own, tb what each
+## answers ({fr, fru, frt}: the function, the level 2 copy, the level 1 copy), dec the program has decimals, sn / sl the function
+## being looked at and the level assumed of its own answer
+fn vs_mk(fm, bor, cand, tb, dec) = {fm: fm, bor: bor, cand: cand, tb: tb, dec: dec, sn: "", sl: 0, bad: Nil}
+fn vs_with_bad(st, bad) = {fm: st.fm, bor: st.bor, cand: st.cand, tb: st.tb, dec: st.dec, sn: st.sn, sl: st.sl, bad: bad}
+fn vs_self(st, sn, sl) = {fm: st.fm, bor: st.bor, cand: st.cand, tb: st.tb, dec: st.dec, sn: sn, sl: sl, bad: st.bad}
+fn vs_flag(m, nm) = match sm_get(m, nm)
+    Nil        => 0
+    Cons(v, r) => v
+fn vs_put(m, k, v) = if v == 0 then m else sm_put(m, k, v)
+## builtins: the ones that give a new buffer, the ones that give a number or a text, the ones that only read an argument (1) or
+## give it back (2)
+fn vs_fresh_b(nm) = nm == "buf_new" or nm == "buf_from_str" or nm == "buf_slice"
+fn vs_scalar_b(nm) = nm == "count" or nm == "ord" or nm == "ord_at" or nm == "at" or nm == "toint" or nm == "slice" or nm == "slicen" or nm == "str" or nm == "chr" or nm == "buf_len" or nm == "buf_get" or nm == "buf_get_u64le" or nm == "buf_to_str"
+fn vs_cls_b(nm, i) = if i == 0 then (if nm == "buf_len" or nm == "buf_get" or nm == "buf_get_u64le" or nm == "buf_to_str" or nm == "buf_slice" then 1 else if nm == "buf_set" or nm == "buf_set_u64le" or nm == "buf_copy" or nm == "buf_wipe" then 2 else 0) else if i == 2 and nm == "buf_copy" then 1 else 0
+fn vs_cls_u(m, i) = match m
+    Nil        => 0
+    Cons(l, r) => vs_nth(l, i)
+fn vs_cand_nm(nm, st) = match sm_get(st.cand, nm)
+    Nil        => Nil
+    Cons(c, r) => c
+## a copy keeps the parameters it owns; the others are what the function does with them
+fn vs_cls(nm, i, st) = if sm_has(st.fm, nm) == 1 then vs_cls_u(sm_get(st.bor, nm), i) else if vs_isclone(nm) then (if vs_nth(vs_cand_nm(vs_base(nm), st), i) == 1 then 0 else vs_cls_u(sm_get(st.bor, vs_base(nm)), i)) else vs_cls_b(nm, i)
+fn vs_readop(op) = op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" or op == "+" or op == "-" or op == "*" or op == "/" or op == "%"
+fn vs_cmpop(op) = op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" or op == "and" or op == "or"
+fn vs_arop(op) = op == "+" or op == "-" or op == "*" or op == "/" or op == "%"
+fn vs_isvar(x, e) = match e
+    Var(nm) => if nm == x then 1 else 0
+    _       => 0
+fn vs_direct_l(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => vs_isvar(x, h) + vs_direct_l(x, t)
+fn vs_direct(x, v) = match v
+    Var(nm)        => if nm == x then 1 else 0
+    Call(nm, args) => vs_direct_l(x, args)
+    _              => 0
+## is the value of `let nm = v in b` dropped? Asked only where it matters: v names x directly
+fn vs_drop(x, nm, v, b) = if nm == x then 0 else if vs_direct(x, v) == 0 then 0 else if omentions_var(nm, b) == 0 then 1 else 0
+fn vs_arms_alias(arms) = match arms
+    Nil        => 0
+    Cons(h, t) => if vs_arm_alias(h.pat, h.body) == 1 then 1 else vs_arms_alias(t)
+fn vs_arm_alias(pat, body) = match pat
+    PBind(nm) => omentions_var(nm, body)
+    _         => 0
+fn vs_arms_bind(x, arms) = match arms
+    Nil        => 0
+    Cons(h, t) => if opat_binds(x, h.pat) == 1 then 1 else vs_arms_bind(x, t)
+fn vs_arms_use(x, arms) = match arms
+    Nil        => 0
+    Cons(h, t) => if opat_binds(x, h.pat) == 1 or omentions_var(x, h.body) == 1 then 1 else vs_arms_use(x, t)
+
+## ---- what a function does with a parameter (vs_own counts the uses that hand the value on; al = 1: the value of e is dropped or
+## is the answer of the function, so giving the parameter back there hands nothing on) ----
+fn vs_own(x, e, st, al) = match e
+    Var(nm)         => if nm == x and al == 0 then 1 else 0
+    Num(n)          => 0
+    Str(s)          => 0
+    Bin(op, l, r)   => if vs_readop(op) then vs_sat(vs_own_b(x, l, st) + vs_own_b(x, r, st)) else vs_sat(vs_own(x, l, st, 0) + vs_own(x, r, st, 0))
+    Field(o, f)     => vs_own_b(x, o, st)
+    If(c, t, e2)    => vs_sat(vs_own(x, c, st, 0) + vs_max(vs_own(x, t, st, al), vs_own(x, e2, st, al)))
+    LetIn(nm, v, b) => vs_sat(vs_own(x, v, st, vs_drop(x, nm, v, b)) + (if nm == x then 0 else vs_own(x, b, st, al)))
+    Match(sc, arms) => vs_sat(vs_own_scr(x, sc, arms, st) + vs_own_arms(x, arms, st, al))
+    Call(nm, args)  => if nm == x then 2 else vs_own_args(x, nm, args, 0, st, al)
+    Rec(items)      => vs_own_i(x, items, st)
+    RecT(tn, items) => vs_own_i(x, items, st)
+    _               => if omentions_var(x, e) == 1 then 2 else 0
+fn vs_own_b(x, e, st) = match e
+    Var(nm) => 0
+    _       => vs_own(x, e, st, 0)
+## the subject of a match is read, unless an arm binds the whole of it to a name it uses: that name is the value again
+fn vs_own_scr(x, sc, arms, st) = match sc
+    Var(nm) => if nm == x then vs_arms_alias(arms) else 0
+    _       => vs_own(x, sc, st, 0)
+fn vs_own_i(x, xs, st) = match xs
+    Nil        => 0
+    Cons(h, t) => vs_sat(vs_own(x, h.val, st, 0) + vs_own_i(x, t, st))
+fn vs_own_arms(x, xs, st, al) = match xs
+    Nil        => 0
+    Cons(h, t) => vs_max(if opat_binds(x, h.pat) == 1 then 0 else vs_own(x, h.body, st, al), vs_own_arms(x, t, st, al))
+fn vs_own_args(x, nm, args, i, st, al) = match args
+    Nil        => 0
+    Cons(h, t) => vs_sat(vs_own_arg(x, nm, h, i, st, al) + vs_own_args(x, nm, t, i + 1, st, al))
+fn vs_own_arg(x, nm, h, i, st, al) = match h
+    Var(v) => if v != x then 0 else vs_own_cls(vs_cls(nm, i, st), al)
+    _      => vs_own(x, h, st, 0)
+fn vs_own_cls(c, al) = if c == 1 or c == 3 then 0 else if c == 2 and al == 1 then 0 else 1
+
+## does e only read x, and keep nothing of what is below it: x is an operand, the subject of a match whose names are used the same
+## way, or the argument of a function of class 3
+fn vs_dpr(x, e, st) = match e
+    Var(nm)         => if nm == x then 0 else 1
+    Num(n)          => 1
+    Str(s)          => 1
+    Bin(op, l, r)   => if vs_readop(op) or op == "and" or op == "or" then vs_dpr_o(x, l, st) * vs_dpr_o(x, r, st) else vs_dpr(x, l, st) * vs_dpr(x, r, st)
+    Field(o, f)     => vs_dpr(x, o, st)
+    If(c, t, e2)    => if vs_dpr(x, c, st) == 0 then 0 else if vs_dpr(x, t, st) == 0 then 0 else vs_dpr(x, e2, st)
+    LetIn(nm, v, b) => if vs_dpr(x, v, st) == 0 then 0 else if nm == x then 1 else vs_dpr(x, b, st)
+    Match(sc, arms) => if vs_isvar(x, sc) == 1 then vs_dpr_arms(x, arms, st, 1) else if vs_dpr(x, sc, st) == 0 then 0 else vs_dpr_arms(x, arms, st, 0)
+    Call(nm, args)  => if nm == x then 0 else vs_dpr_args(x, nm, args, 0, st)
+    Rec(items)      => vs_dpr_i(x, items, st)
+    RecT(tn, items) => vs_dpr_i(x, items, st)
+    _               => if omentions_var(x, e) == 1 then 0 else 1
+fn vs_dpr_o(x, e, st) = match e
+    Var(nm) => 1
+    _       => vs_dpr(x, e, st)
+fn vs_dpr_arms(x, arms, st, sub) = match arms
+    Nil        => 1
+    Cons(h, t) => if vs_dpr_arm(x, h.pat, h.body, st, sub) == 0 then 0 else vs_dpr_arms(x, t, st, sub)
+fn vs_dpr_arm(x, pat, body, st, sub) = if sub == 1 and vs_dpr_names(oa_pat_names(pat), body, st) == 0 then 0 else if opat_binds(x, pat) == 1 then 1 else vs_dpr(x, body, st)
+fn vs_dpr_names(names, body, st) = match names
+    Nil        => 1
+    Cons(h, t) => if vs_dpr(h, body, st) == 0 then 0 else vs_dpr_names(t, body, st)
+fn vs_dpr_args(x, nm, args, i, st) = match args
+    Nil        => 1
+    Cons(h, t) => if vs_dpr_arg(x, nm, h, i, st) == 0 then 0 else vs_dpr_args(x, nm, t, i + 1, st)
+fn vs_dpr_arg(x, nm, h, i, st) = match h
+    Var(v) => if v != x then 1 else if vs_user(nm, st) == 1 then (if vs_cls(nm, i, st) == 3 then 1 else 0) else if vs_cls_b(nm, i) == 1 then 1 else 0
+    _      => vs_dpr(x, h, st)
+fn vs_dpr_i(x, xs, st) = match xs
+    Nil        => 1
+    Cons(h, t) => if vs_dpr(x, h.val, st) == 0 then 0 else vs_dpr_i(x, t, st)
+## may e have kept something of what is below x: x is the record of a field read, the subject of a match, or the argument of a
+## function that is not of class 3 (where x itself is handed on, no release of x follows on that path)
+fn vs_lk(x, e, st) = match e
+    Var(nm)         => 0
+    Num(n)          => 0
+    Str(s)          => 0
+    Bin(op, l, r)   => if vs_lk(x, l, st) == 1 then 1 else vs_lk(x, r, st)
+    Field(o, f)     => if vs_isvar(x, o) == 1 then 1 else vs_lk(x, o, st)
+    If(c, t, e2)    => if vs_lk(x, c, st) == 1 then 1 else if vs_lk(x, t, st) == 1 then 1 else vs_lk(x, e2, st)
+    LetIn(nm, v, b) => if vs_lk(x, v, st) == 1 then 1 else if nm == x then 0 else vs_lk(x, b, st)
+    Match(sc, arms) => if vs_isvar(x, sc) == 1 then 1 else if vs_lk(x, sc, st) == 1 then 1 else vs_lk_arms(x, arms, st)
+    Call(nm, args)  => if nm == x then 1 else vs_lk_args(x, nm, args, 0, st)
+    Rec(items)      => vs_lk_i(x, items, st)
+    RecT(tn, items) => vs_lk_i(x, items, st)
+    _               => omentions_var(x, e)
+fn vs_lk_arms(x, arms, st) = match arms
+    Nil        => 0
+    Cons(h, t) => if opat_binds(x, h.pat) == 0 and vs_lk(x, h.body, st) == 1 then 1 else vs_lk_arms(x, t, st)
+fn vs_lk_args(x, nm, args, i, st) = match args
+    Nil        => 0
+    Cons(h, t) => if vs_lk_arg(x, nm, h, i, st) == 1 then 1 else vs_lk_args(x, nm, t, i + 1, st)
+fn vs_lk_arg(x, nm, h, i, st) = match h
+    Var(v) => if v != x then 0 else if vs_user(nm, st) == 0 then 0 else if vs_cls(nm, i, st) == 1 or vs_cls(nm, i, st) == 2 then 1 else 0
+    _      => vs_lk(x, h, st)
+fn vs_lk_i(x, xs, st) = match xs
+    Nil        => 0
+    Cons(h, t) => if vs_lk(x, h.val, st) == 1 then 1 else vs_lk_i(x, t, st)
+## dp = 1 while everything below x may be released with it: x is of level 2 and nothing on the way kept a part of it
+fn vs_dpk(dp, x, e, st) = if dp == 0 then 0 else if vs_lk(x, e, st) == 1 then 0 else 1
+
+## ---- the uses of a name in the order they happen (vs_ln): 0 not named, 1 read, 2 handed on (on every path, and nothing after),
+## 3 handed on on some paths and not named after, 4 anything else. The name written as an operand or an argument is used when the
+## operation or the call happens, after everything else in it was computed.
+fn vs_sq(a, b) = if a == 4 or b == 4 then 4 else if a == 0 then b else if b == 0 then a else if a == 1 then b else 4
+fn vs_jn(a, b) = if a == 4 or b == 4 then 4 else if a == b then a else if a < 2 and b < 2 then 1 else 3
+fn vs_jn9(acc, s) = if acc == 9 then s else vs_jn(acc, s)
+fn vs_sx(a) = if a == 3 then 4 else a
+fn vs_ln(x, e, st, al) = match e
+    Var(nm)         => if nm == x then 2 else 0
+    Num(n)          => 0
+    Str(s)          => 0
+    Bin(op, l, r)   => vs_ln_bin(x, op, l, r, st)
+    Field(o, f)     => vs_ln_opnd(x, o, st)
+    If(c, t, e2)    => vs_sq(vs_sx(vs_ln(x, c, st, 0)), vs_jn(vs_ln(x, t, st, al), vs_ln(x, e2, st, al)))
+    LetIn(nm, v, b) => vs_sq(vs_ln(x, v, st, vs_drop(x, nm, v, b)), if nm == x then 0 else vs_ln(x, b, st, al))
+    Match(sc, arms) => vs_sq(vs_ln_scr(x, sc, arms, st), vs_ln_arms(x, arms, st, al, 9))
+    Call(nm, args)  => if nm == x then 4 else vs_sq(vs_ln_nd(x, args, st), vs_ln_dres(vs_ln_dc(x, nm, args, 0, st, al)))
+    Rec(items)      => vs_sq(vs_ln_ndi(x, items, st), vs_ln_dres(vs_ln_dci(x, items)))
+    RecT(tn, items) => vs_sq(vs_ln_ndi(x, items, st), vs_ln_dres(vs_ln_dci(x, items)))
+    _               => if omentions_var(x, e) == 1 then 4 else 0
+## the name itself where it is read
+fn vs_ln_opnd(x, e, st) = match e
+    Var(nm) => if nm == x then 1 else 0
+    _       => vs_sx(vs_ln(x, e, st, 0))
+fn vs_ln_cond(s) = if s == 0 or s == 1 then s else 4
+fn vs_ln_bin(x, op, l, r, st) = if op == "and" or op == "or" then vs_sq(vs_ln_opnd(x, l, st), vs_ln_cond(vs_ln_opnd(x, r, st))) else vs_sq(vs_sq(vs_ln_nd1(x, l, st), vs_ln_nd1(x, r, st)), vs_ln_ops(op, vs_isvar(x, l) + vs_isvar(x, r)))
+fn vs_ln_ops(op, n) = if n == 0 then 0 else if vs_readop(op) then 1 else if n == 1 then 2 else 4
+fn vs_ln_scr(x, sc, arms, st) = match sc
+    Var(nm) => if nm != x then 0 else if vs_arms_alias(arms) == 1 then 2 else 1
+    _       => vs_sx(vs_ln(x, sc, st, 0))
+fn vs_ln_arms(x, arms, st, al, acc) = match arms
+    Nil        => if acc == 9 then 0 else acc
+    Cons(h, t) => vs_ln_arms(x, t, st, al, vs_jn9(acc, if opat_binds(x, h.pat) == 1 then 0 else vs_ln(x, h.body, st, al)))
+## the parts of a call that are not the name itself, in their order
+fn vs_ln_nd1(x, e, st) = match e
+    Var(nm) => 0
+    _       => vs_sx(vs_ln(x, e, st, 0))
+fn vs_ln_nd(x, xs, st) = match xs
+    Nil        => 0
+    Cons(h, t) => vs_sq(vs_ln_nd1(x, h, st), vs_ln_nd(x, t, st))
+fn vs_ln_ndi(x, xs, st) = match xs
+    Nil        => 0
+    Cons(h, t) => vs_sq(vs_ln_nd1(x, h.val, st), vs_ln_ndi(x, t, st))
+## the name itself among the arguments: 100 for each time, 1 more when that argument is kept
+fn vs_ln_dc(x, nm, args, i, st, al) = match args
+    Nil        => 0
+    Cons(h, t) => (if vs_isvar(x, h) == 1 then 100 + vs_own_cls(vs_cls(nm, i, st), al) else 0) + vs_ln_dc(x, nm, t, i + 1, st, al)
+fn vs_ln_dci(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => (if vs_isvar(x, h.val) == 1 then 101 else 0) + vs_ln_dci(x, t)
+fn vs_ln_dres(c) = if c == 0 then 0 else if c % 100 == 0 then 1 else if c == 101 then 2 else 4
+
+## ---- a record that is only read by its fields: the fields, and how often one of them is read on the longest path ----
+fn vs_nonfld(x, e) = match e
+    Var(nm)         => if nm == x then 1 else 0
+    Num(n)          => 0
+    Str(s)          => 0
+    Field(o, f)     => vs_nonfld_o(x, o)
+    Bin(op, l, r)   => if vs_nonfld(x, l) == 1 then 1 else vs_nonfld(x, r)
+    If(c, t, e2)    => if vs_nonfld(x, c) == 1 then 1 else if vs_nonfld(x, t) == 1 then 1 else vs_nonfld(x, e2)
+    LetIn(nm, v, b) => if vs_nonfld(x, v) == 1 then 1 else if nm == x then 0 else vs_nonfld(x, b)
+    Match(sc, arms) => if vs_nonfld(x, sc) == 1 then 1 else vs_nonfld_arms(x, arms)
+    Call(nm, args)  => if nm == x then 1 else vs_nonfld_l(x, args)
+    Rec(items)      => vs_nonfld_i(x, items)
+    RecT(tn, items) => vs_nonfld_i(x, items)
+    _               => omentions_var(x, e)
+fn vs_nonfld_o(x, o) = match o
+    Var(nm) => 0
+    _       => vs_nonfld(x, o)
+fn vs_nonfld_l(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if vs_nonfld(x, h) == 1 then 1 else vs_nonfld_l(x, t)
+fn vs_nonfld_i(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if vs_nonfld(x, h.val) == 1 then 1 else vs_nonfld_i(x, t)
+fn vs_nonfld_arms(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if opat_binds(x, h.pat) == 0 and vs_nonfld(x, h.body) == 1 then 1 else vs_nonfld_arms(x, t)
+fn vs_flds(x, e, acc) = match e
+    Field(o, f)     => if vs_isvar(x, o) == 1 then (if omem(f, acc) == 1 then acc else Cons(f, acc)) else vs_flds(x, o, acc)
+    Bin(op, l, r)   => vs_flds(x, r, vs_flds(x, l, acc))
+    If(c, t, e2)    => vs_flds(x, e2, vs_flds(x, t, vs_flds(x, c, acc)))
+    LetIn(nm, v, b) => if nm == x then vs_flds(x, v, acc) else vs_flds(x, b, vs_flds(x, v, acc))
+    Match(sc, arms) => vs_flds_arms(x, arms, vs_flds(x, sc, acc))
+    Call(nm, args)  => vs_flds_l(x, args, acc)
+    Rec(items)      => vs_flds_i(x, items, acc)
+    RecT(tn, items) => vs_flds_i(x, items, acc)
+    _               => acc
+fn vs_flds_l(x, xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vs_flds_l(x, t, vs_flds(x, h, acc))
+fn vs_flds_i(x, xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vs_flds_i(x, t, vs_flds(x, h.val, acc))
+fn vs_flds_arms(x, xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vs_flds_arms(x, t, if opat_binds(x, h.pat) == 1 then acc else vs_flds(x, h.body, acc))
+fn vs_fcnt(x, f, e) = match e
+    Field(o, g)     => if vs_isvar(x, o) == 1 then (if g == f then 1 else 0) else vs_fcnt(x, f, o)
+    Bin(op, l, r)   => vs_sat(vs_fcnt(x, f, l) + vs_fcnt(x, f, r))
+    If(c, t, e2)    => vs_sat(vs_fcnt(x, f, c) + vs_max(vs_fcnt(x, f, t), vs_fcnt(x, f, e2)))
+    LetIn(nm, v, b) => vs_sat(vs_fcnt(x, f, v) + (if nm == x then 0 else vs_fcnt(x, f, b)))
+    Match(sc, arms) => vs_sat(vs_fcnt(x, f, sc) + vs_fcnt_arms(x, f, arms))
+    Call(nm, args)  => vs_fcnt_l(x, f, args)
+    Rec(items)      => vs_fcnt_i(x, f, items)
+    RecT(tn, items) => vs_fcnt_i(x, f, items)
+    _               => 0
+fn vs_fcnt_l(x, f, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => vs_sat(vs_fcnt(x, f, h) + vs_fcnt_l(x, f, t))
+fn vs_fcnt_i(x, f, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => vs_sat(vs_fcnt(x, f, h.val) + vs_fcnt_i(x, f, t))
+fn vs_fcnt_arms(x, f, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => vs_max(if opat_binds(x, h.pat) == 1 then 0 else vs_fcnt(x, f, h.body), vs_fcnt_arms(x, f, t))
+fn vs_movable(x, fs, blk) = match fs
+    Nil        => Nil
+    Cons(f, t) => if vs_fcnt(x, f, blk) <= 1 then Cons(f, vs_movable(x, t, blk)) else vs_movable(x, t, blk)
+
+## ---- a name shown to hold a number by its use: on every path, before the value is handed on anywhere, it was an operand of
+## arithmetic (which stops the program for anything but a number). vs_af: 0 nothing yet, 1 shown, 2 handed on first. Only in a
+## program without decimals (a decimal is a record, and arithmetic takes it).
+fn vs_seq(a, b) = if a != 0 then a else b
+fn vs_join(a, b) = if a == 2 or b == 2 then 2 else if a == 1 and b == 1 then 1 else 0
+fn vs_af(x, e) = match e
+    Var(nm)         => if nm == x then 2 else 0
+    Num(n)          => 0
+    Str(s)          => 0
+    Bin(op, l, r)   => vs_af_bin(op, vs_af_o(x, l, op), vs_af_o(x, r, op), vs_isvar(x, l) + vs_isvar(x, r))
+    Field(o, f)     => vs_af_o(x, o, "==")
+    If(c, t, e2)    => vs_seq(vs_af(x, c), vs_join(vs_af(x, t), vs_af(x, e2)))
+    LetIn(nm, v, b) => vs_seq(vs_af(x, v), if nm == x then 0 else vs_af(x, b))
+    Match(sc, arms) => vs_seq(vs_af_scr(x, sc, arms), vs_af_arms(x, arms, 1))
+    Call(nm, args)  => if nm == x then 2 else vs_af_l(x, args)
+    Rec(items)      => vs_af_i(x, items)
+    RecT(tn, items) => vs_af_i(x, items)
+    _               => if omentions_var(x, e) == 1 then 2 else 0
+## an operand: the name itself is read by an operator the pass knows, and handed on by any other
+fn vs_af_o(x, e, op) = match e
+    Var(nm) => if nm != x then 0 else if vs_readop(op) or op == "and" or op == "or" then 0 else 2
+    _       => vs_af(x, e)
+fn vs_af_bin(op, a, b, direct) = if op == "and" or op == "or" then vs_seq(a, vs_join(b, 0)) else if vs_seq(a, b) != 0 then vs_seq(a, b) else if vs_arop(op) and direct > 0 then 1 else 0
+fn vs_af_scr(x, sc, arms) = match sc
+    Var(nm) => if nm != x then 0 else if vs_arms_alias(arms) == 1 then 2 else 0
+    _       => vs_af(x, sc)
+fn vs_af_arms(x, arms, acc) = match arms
+    Nil        => acc
+    Cons(h, t) => vs_af_arms(x, t, vs_join(acc, if opat_binds(x, h.pat) == 1 then 0 else vs_af(x, h.body)))
+fn vs_af_l(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => vs_seq(vs_af(x, h), vs_af_l(x, t))
+fn vs_af_i(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => vs_seq(vs_af(x, h.val), vs_af_i(x, t))
+## is x an operand of arithmetic anywhere in e
+fn vs_ar(x, e) = match e
+    Bin(op, l, r)   => if vs_arop(op) and vs_isvar(x, l) + vs_isvar(x, r) > 0 then 1 else if vs_ar(x, l) == 1 then 1 else vs_ar(x, r)
+    Field(o, f)     => vs_ar(x, o)
+    If(c, t, e2)    => if vs_ar(x, c) == 1 then 1 else if vs_ar(x, t) == 1 then 1 else vs_ar(x, e2)
+    LetIn(nm, v, b) => if vs_ar(x, v) == 1 then 1 else if nm == x then 0 else vs_ar(x, b)
+    Match(sc, arms) => if vs_ar(x, sc) == 1 then 1 else vs_ar_arms(x, arms)
+    Call(nm, args)  => vs_ar_l(x, args)
+    Rec(items)      => vs_ar_i(x, items)
+    RecT(tn, items) => vs_ar_i(x, items)
+    _               => 0
+fn vs_ar_l(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if vs_ar(x, h) == 1 then 1 else vs_ar_l(x, t)
+fn vs_ar_i(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if vs_ar(x, h.val) == 1 then 1 else vs_ar_i(x, t)
+fn vs_ar_arms(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if opat_binds(x, h.pat) == 0 and vs_ar(x, h.body) == 1 then 1 else vs_ar_arms(x, t)
+fn vs_num(x, e, dec) = if dec != 0 then 0 else if vs_ar(x, e) == 0 then 0 else if vs_af(x, e) == 2 then 0 else 1
+
+## is x named again after a use that may have kept a part of it (vs_lz == 3): then something else may reach what is below x, and x
+## is of level 1 at most. 0 not named, 1 named, 2 the last use on some path may have kept a part, 3 named after such a use.
+fn vs_zq(a, b) = if a == 3 or b == 3 then 3 else if a == 0 then b else if b == 0 then a else if a == 2 then 3 else b
+fn vs_zj(a, b) = if a > b then a else b
+fn vs_lz(x, e, st) = match e
+    Var(nm)         => if nm == x then 1 else 0
+    Num(n)          => 0
+    Str(s)          => 0
+    Bin(op, l, r)   => vs_zq(vs_lz(x, l, st), vs_lz(x, r, st))
+    Field(o, f)     => if vs_isvar(x, o) == 1 then 2 else vs_lz(x, o, st)
+    If(c, t, e2)    => vs_zq(vs_lz(x, c, st), vs_zj(vs_lz(x, t, st), vs_lz(x, e2, st)))
+    LetIn(nm, v, b) => vs_zq(vs_lz(x, v, st), if nm == x then 0 else vs_lz(x, b, st))
+    Match(sc, arms) => vs_zq(if vs_isvar(x, sc) == 1 then 2 else vs_lz(x, sc, st), vs_lz_arms(x, arms, st, 0))
+    Call(nm, args)  => if nm == x then 3 else vs_lz_args(x, nm, args, 0, st)
+    Rec(items)      => vs_lz_i(x, items, st)
+    RecT(tn, items) => vs_lz_i(x, items, st)
+    _               => if omentions_var(x, e) == 1 then 3 else 0
+fn vs_lz_arms(x, arms, st, acc) = match arms
+    Nil        => acc
+    Cons(h, t) => vs_lz_arms(x, t, st, vs_zj(acc, if opat_binds(x, h.pat) == 1 then 0 else vs_lz(x, h.body, st)))
+fn vs_lz_args(x, nm, args, i, st) = match args
+    Nil        => 0
+    Cons(h, t) => vs_zq(vs_lz_arg(x, nm, h, i, st), vs_lz_args(x, nm, t, i + 1, st))
+fn vs_lz_arg(x, nm, h, i, st) = match h
+    Var(v) => if v != x then 0 else if vs_user(nm, st) == 0 then 1 else if vs_cls(nm, i, st) == 1 or vs_cls(nm, i, st) == 2 then 2 else 1
+    _      => vs_lz(x, h, st)
+fn vs_lz_i(x, xs, st) = match xs
+    Nil        => 0
+    Cons(h, t) => vs_zq(vs_lz(x, h.val, st), vs_lz_i(x, t, st))
+## the level a name keeps in its block
+fn vs_lvl(nm, lv, blk, st) = if lv != 2 then lv else if vs_nonfld(nm, blk) == 0 then 2 else if vs_lz(nm, blk, st) == 3 then 1 else 2
+
+## ---- what a name is in its block ----
+fn vs_ent(nm, lv, blk, st) = if vs_num(nm, blk, st.dec) == 1 then vs_plain(nm) else if lv == 0 then vs_none(nm) else if vs_ln(nm, blk, st, 0) == 4 then vs_none(nm) else {nm: nm, k: 1, lv: vs_lvl(nm, lv, blk, st), mf: (if lv == 2 and vs_nonfld(nm, blk) == 0 then vs_movable(nm, vs_flds(nm, blk, Nil), blk) else Nil)}
+## the names of dl that e does not name: they are still dead before e
+fn vs_dead(dl, e) = match dl
+    Nil        => Nil
+    Cons(h, t) => if omentions_var(h, e) == 1 then vs_dead(t, e) else Cons(h, vs_dead(t, e))
+fn vs_dead_l(dl, es) = match es
+    Nil        => dl
+    Cons(h, t) => if isnil(dl) == 1 then Nil else vs_dead_l(vs_dead(dl, h), t)
+fn vs_dead_arms(dl, arms) = match arms
+    Nil        => dl
+    Cons(h, t) => if isnil(dl) == 1 then Nil else vs_dead_arms(vs_dead(dl, h.body), t)
+## a new name in the block: it hides an older one of dl, and is dead after the block when it is `one`
+fn vs_dl_in(nm, ent, dl) = if ent.k == 1 then Cons(nm, orem(nm, dl)) else orem(nm, dl)
+fn vs_dl_names(names, env, dl) = match names
+    Nil        => dl
+    Cons(h, t) => vs_dl_in(h, vs_look(h, env), vs_dl_names(t, env, dl))
+fn vs_lin_names(names, env) = match names
+    Nil        => Nil
+    Cons(h, t) => if (vs_look(h, env)).k == 1 then Cons(h, vs_lin_names(t, env)) else vs_lin_names(t, env)
+fn vs_isself(nm, st) = st.sn == nm or (vs_isclone(st.sn) and vs_base(st.sn) == nm)
+## is the value of v a number, a text or a truth value by the way it is made
+fn vs_scalar(v, env, st, dl) = match v
+    Num(n)           => 1
+    Str(s)           => 1
+    Bin(op, l, r)    => if vs_cmpop(op) then 1 else if vs_arop(op) and st.dec == 0 then 1 else 0
+    Var(x)           => if (vs_look(x, env)).k == 4 then 1 else 0
+    If(c, t, e2)     => if vs_scalar(t, env, st, dl) == 1 then vs_scalar(e2, env, st, dl) else 0
+    LetIn(nm, v2, b) => vs_scalar_in(nm, b, vs_let_ent(nm, v2, b, env, st, vs_dead(dl, b)), {env: env, st: st, dl: dl})
+    Match(sc, arms)  => vs_scalar_arms(arms, vs_taken(sc, arms, env, dl), {env: env, st: st, dl: dl})
+    Call(nm, args)   => if sm_has(st.fm, nm) == 1 then (if vs_isself(nm, st) or vs_flag(st.tb.fr, nm) == 3 then 1 else 0) else if vs_scalar_b(nm) then 1 else 0
+    _                => 0
+fn vs_scalar_in(nm, b, ent, q) = vs_scalar(b, Cons(ent, q.env), q.st, vs_dl_in(nm, ent, q.dl))
+fn vs_scalar_arms(arms, tk, q) = match arms
+    Nil        => 1
+    Cons(h, t) => if vs_scalar_arm(h.pat, h.body, vs_arm_env(h.pat, h.body, tk, q.env, q.st), q) == 1 then vs_scalar_arms(t, tk, q) else 0
+fn vs_scalar_arm(pat, body, env2, q) = vs_scalar(body, env2, q.st, vs_dl_names(oa_pat_names(pat), env2, q.dl))
+fn vs_let_ent(nm, v, b, env, st, dv) = if vs_scalar(v, env, st, dv) == 1 then vs_plain(nm) else vs_ent(nm, vs_lv(v, env, st, dv), b, st)
+
+## ---- the level of the value of an expression; dl = the names that nothing uses after it ----
+fn vs_lv(e, env, st, dl) = match e
+    Num(n)          => 2
+    Str(s)          => 2
+    Bin(op, l, r)   => if vs_cmpop(op) then 2 else if vs_arop(op) and st.dec == 0 then 2 else 0
+    Var(x)          => if isctor(x) then 2 else vs_lv_var(vs_look(x, env))
+    Field(o, f)     => vs_lv_fld(o, f, env)
+    If(c, t, e2)    => vs_min(vs_lv(t, env, st, dl), vs_lv(e2, env, st, dl))
+    LetIn(nm, v, b) => vs_lv_in(nm, b, vs_let_ent(nm, v, b, env, st, vs_dead(dl, b)), {env: env, st: st, dl: dl})
+    Match(sc, arms) => vs_lv_arms(arms, vs_taken(sc, arms, env, dl), {env: env, st: st, dl: dl})
+    Rec(items)      => vs_lv_items(items, env, st, 2)
+    RecT(tn, items) => vs_lv_items(items, env, st, 2)
+    Call(nm, args)  => vs_lv_call(nm, args, env, st, dl)
+    _               => 0
+fn vs_lv_var(ent) = if ent.k == 1 then ent.lv else if ent.k == 4 then 2 else 0
+fn vs_lv_in(nm, b, ent, q) = vs_lv(b, Cons(ent, q.env), q.st, vs_dl_in(nm, ent, q.dl))
+fn vs_lv_fld(o, f, env) = match o
+    Var(x) => vs_lv_fld2(vs_look(x, env), f)
+    _      => 0
+fn vs_lv_fld2(ent, f) = if ent.k == 1 and omem(f, ent.mf) == 1 then 2 else 0
+fn vs_lv_items(xs, env, st, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vs_lv_items(t, env, st, if vs_lv(h.val, env, st, Nil) == 2 then acc else 1)
+fn vs_lv_args(rest, i, q, acc) = match rest
+    Nil        => acc
+    Cons(h, t) => vs_lv_args(t, i + 1, q, if vs_lv(h, q.env, q.st, vs_dead_l(q.dl, vs_but(q.all, i))) == 2 then acc else 1)
+## the subject of a match is taken when it is a `one` name that nothing uses afterwards, the arms included: the level it gives to
+## the names of the patterns (1 or 2), or -1 when it is not taken
+fn vs_taken(sc, arms, env, dl) = match sc
+    Var(x) => vs_taken2(x, vs_look(x, env), arms, dl)
+    _      => 0 - 1
+fn vs_taken2(x, ent, arms, dl) = if ent.k != 1 then 0 - 1 else if omem(x, dl) == 0 then 0 - 1 else if vs_arms_use(x, arms) == 1 then 0 - 1 else ent.lv
+fn vs_arm_env(pat, body, tk, env, st) = match pat
+    PBind(nm)        => Cons(vs_ent(nm, if tk > 0 then tk else 0, body, st), env)
+    PCons(tag, subs) => vs_binders(oa_pat_names(pat), body, if tk == 2 then 2 else 0, env, st)
+    _                => env
+fn vs_binders(names, body, cl, env, st) = match names
+    Nil        => env
+    Cons(h, t) => Cons(vs_ent(h, cl, body, st), vs_binders(t, body, cl, env, st))
+fn vs_lv_arms(arms, tk, q) = match arms
+    Nil        => 2
+    Cons(h, t) => vs_min(vs_lv_arm(h.pat, h.body, vs_arm_env(h.pat, h.body, tk, q.env, q.st), q), vs_lv_arms(t, tk, q))
+fn vs_lv_arm(pat, body, env2, q) = vs_lv(body, env2, q.st, vs_dl_names(oa_pat_names(pat), env2, q.dl))
+fn vs_lv_call(nm, args, env, st, dl) = if isctor(nm) or nm == "_tylist_" or nm == "_constlist_" then vs_lv_args(args, 0, {all: args, env: env, st: st, dl: dl}, 2) else if nm == "_rect_" and len(args) == 2 then vs_lv(ohd_e(ptl(args)), env, st, dl) else if sm_has(st.fm, nm) == 1 then vs_lv_user(nm, vs_site(nm, args, env, st, dl), st) else if vs_fresh_b(nm) or vs_scalar_b(nm) then 2 else 0
+fn vs_cap(v) = if v == 3 then 2 else v
+## what the function answers is the same value in each of its copies: what is shown of one holds for all
+fn vs_lv_user(nm, h, st) = vs_max(vs_cap(vs_flag(st.tb.fr, nm)), vs_max(if vs_vn(nm, h) == st.sn then st.sl else 0, if h == 2 then vs_flag(st.tb.fru, nm) else if h == 1 then vs_flag(st.tb.frt, nm) else 0))
+## which copy this call may use: 2 when every parameter the copies own gets a level 2 value, 1 when each gets level 1 at least
+fn vs_site(nm, args, env, st, dl) = match sm_get(st.cand, nm)
+    Nil        => 0
+    Cons(c, r) => if len(c) != len(args) then 0 else vs_site_l(c, args, 0, {nm: nm, all: args, env: env, st: st, dl: dl}, 2)
+fn vs_site_l(c, rest, i, q, acc) = if acc == 0 then 0 else match c
+    Nil        => acc
+    Cons(h, t) => vs_site_l(t, ptl(rest), i + 1, q, if h == 0 then acc else vs_min(acc, vs_arg_lv(ohd_e(rest), i, q)))
+fn vs_arg_lv(a, i, q) = match a
+    Var(x) => vs_arg_var(x, vs_look(x, q.env), i, q)
+    _      => vs_lv(a, q.env, q.st, vs_dead_l(q.dl, vs_but(q.all, i)))
+## a `one` name as the argument: the function keeps it (then this is where the value is handed on), or only reads it and nothing uses
+## the name afterwards
+fn vs_arg_var(x, ent, i, q) = if isctor(x) then 2 else if ent.k == 4 then 2 else if ent.k != 1 then 0 else if vs_direct_l(x, q.all) != 1 then 0 else if vs_cls(q.nm, i, q.st) == 0 then ent.lv else if omem(x, q.dl) == 1 then ent.lv else 0
+
+## ---- the program with its releases ----
+fn vs_free(x, dp) = Call(if dp == 1 then "__lume_vs_drop" else "__lume_vs_free", Cons(Var(x), Nil))
+fn vs_wrap(x, e, dp) = LetIn("vs~r", e, LetIn("vs~z", vs_free(x, dp), Var("vs~r")))
+fn vs_user(nm, st) = if sm_has(st.fm, nm) == 1 then 1 else if vs_isclone(nm) then 1 else 0
+## x is released where e ends, on every path that did not hand it on
+fn vs_tail5(x, e, st, dp) = vs_t5(x, e, st, vs_ln(x, e, st, 0), dp)
+fn vs_t5(x, e, st, s, dp) = if s == 2 or s == 4 then e else if s == 0 then LetIn("vs~z", vs_free(x, dp), e) else match e
+    If(c, t, e2)    => If(c, vs_tail5(x, t, st, vs_dpk(dp, x, c, st)), vs_tail5(x, e2, st, vs_dpk(dp, x, c, st)))
+    LetIn(nm, v, b) => vs_t5_let(x, e, st, vs_ln(x, v, st, vs_drop(x, nm, v, b)), s, dp)
+    Match(sc, arms) => if vs_arms_bind(x, arms) == 1 then vs_t5_end(x, e, s, vs_dpk(dp, x, e, st)) else Match(sc, vs_t5_arms(x, arms, st, if vs_isvar(x, sc) == 1 then 0 else vs_dpk(dp, x, sc, st)))
+    Call(nm, args)  => if s == 1 and vs_user(nm, st) == 1 and vs_direct_l(x, args) == 0 then vs_tcall({x: x, nm: nm, dp: vs_dpk(dp, x, e, st)}, args, 0, vs_last(x, args, 0, 0 - 1), Nil) else vs_t5_end(x, e, s, vs_dpk(dp, x, e, st))
+    _               => vs_t5_end(x, e, s, vs_dpk(dp, x, e, st))
+fn vs_t5_end(x, e, s, dp) = if s == 1 then vs_wrap(x, e, dp) else e
+fn vs_t5_let(x, e, st, sv, s, dp) = match e
+    LetIn(nm, v, b) => if sv == 2 or sv == 4 then e else if sv == 3 then LetIn(nm, vs_tail5(x, v, st, dp), b) else if nm == x then vs_t5_end(x, e, s, vs_dpk(dp, x, e, st)) else LetIn(nm, v, vs_tail5(x, b, st, vs_dpk(dp, x, v, st)))
+    _               => e
+fn vs_t5_arms(x, arms, st, dp) = match arms
+    Nil        => Nil
+    Cons(h, t) => Cons({pat: h.pat, body: vs_tail5(x, h.body, st, dp)}, vs_t5_arms(x, t, st, dp))
+fn vs_dp0(ent) = if ent.lv == 2 then 1 else 0
+fn vs_tails(names, e, st, env) = match names
+    Nil        => e
+    Cons(h, t) => vs_tails(t, vs_tail5(h, e, st, vs_dp0(vs_look(h, env))), st, env)
+fn vs_last(x, args, i, j) = match args
+    Nil        => j
+    Cons(h, t) => vs_last(x, t, i + 1, if omentions_var(x, h) == 1 then i else j)
+fn vs_atom(e) = match e
+    Var(nm) => 1
+    Num(n)  => 1
+    Str(s)  => 1
+    _       => 0
+## a call in tail position whose arguments read x: the arguments up to the last one that names x are computed first, in their
+## order; then x is released; then the call is made, still in tail position
+fn vs_tcall(q, rest, i, j, acc) = if i > j then LetIn("vs~z", vs_free(q.x, q.dp), Call(q.nm, app(vs_rev(acc, Nil), rest))) else match rest
+    Nil        => LetIn("vs~z", vs_free(q.x, q.dp), Call(q.nm, vs_rev(acc, Nil)))
+    Cons(h, t) => if vs_atom(h) == 1 then vs_tcall(q, t, i + 1, j, Cons(h, acc)) else LetIn("vs~a" + str(i), h, vs_tcall(q, t, i + 1, j, Cons(Var("vs~a" + str(i)), acc)))
+fn vs_e(e, env, st, dl) = match e
+    LetIn(nm, v, b) => vs_e_let(nm, vs_e(v, env, st, vs_dead(dl, b)), b, {ent: vs_let_ent(nm, v, b, env, st, vs_dead(dl, b)), env: env, st: st, dl: dl})
+    If(c, t, e2)    => If(vs_e(c, env, st, vs_dead(vs_dead(dl, t), e2)), vs_e(t, env, st, dl), vs_e(e2, env, st, dl))
+    Bin(op, l, r)   => Bin(op, vs_e(l, env, st, vs_dead(dl, r)), vs_e(r, env, st, vs_dead(dl, l)))
+    Field(o, f)     => Field(vs_e(o, env, st, dl), f)
+    Rec(items)      => Rec(vs_e_items(items, env, st))
+    RecT(tn, items) => RecT(tn, vs_e_items(items, env, st))
+    Call(nm, args)  => Call(if sm_has(st.fm, nm) == 1 then vs_vn(nm, vs_site(nm, args, env, st, dl)) else nm, vs_e_args(args, 0, {all: args, env: env, st: st, dl: dl}))
+    Match(sc, arms) => vs_e_match(sc, arms, vs_taken(sc, arms, env, dl), {env: env, st: st, dl: dl})
+    _               => e
+fn vs_e_let(nm, v2, b, q) = LetIn(nm, v2, vs_e_let2(nm, vs_e(b, Cons(q.ent, q.env), q.st, vs_dl_in(nm, q.ent, q.dl)), q))
+fn vs_e_let2(nm, b2, q) = if q.ent.k == 1 then vs_tail5(nm, b2, q.st, vs_dp0(q.ent)) else b2
+fn vs_e_args(rest, i, q) = match rest
+    Nil        => Nil
+    Cons(h, t) => Cons(vs_e(h, q.env, q.st, vs_dead_l(q.dl, vs_but(q.all, i))), vs_e_args(t, i + 1, q))
+fn vs_e_items(xs, env, st) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({key: h.key, val: vs_e(h.val, env, st, Nil)}, vs_e_items(t, env, st))
+fn vs_scr_name(sc) = match sc
+    Var(x) => x
+    _      => ""
+fn vs_e_match(sc, arms, tk, q) = if tk < 0 then Match(vs_e(sc, q.env, q.st, vs_dead_arms(q.dl, arms)), vs_e_arms(arms, "", tk, q)) else Match(sc, vs_e_arms(arms, vs_scr_name(sc), tk, q))
+fn vs_e_arms(arms, x, tk, q) = match arms
+    Nil        => Nil
+    Cons(h, t) => Cons({pat: h.pat, body: vs_e_arm(h.pat, h.body, x, {tk: tk, env2: vs_arm_env(h.pat, h.body, tk, q.env, q.st), st: q.st, dl: q.dl})}, vs_e_arms(t, x, tk, q))
+fn vs_e_arm(pat, body, x, a) = vs_e_arm2(pat, x, a.tk, vs_tails(vs_lin_names(oa_pat_names(pat), a.env2), vs_e(body, a.env2, a.st, vs_dl_names(oa_pat_names(pat), a.env2, a.dl)), a.st, a.env2))
+fn vs_e_arm2(pat, x, tk, b2) = if tk > 0 and vs_pat_cell(pat) == 1 then LetIn("vs~z", vs_free(x, 0), b2) else b2
+fn vs_pat_cell(pat) = match pat
+    PCons(tag, subs) => if isnil(subs) == 1 then 0 else if vs_pre(tag, "__") then 0 else 1
+    PWild            => 1
+    _                => 0
+
+## ---- the functions of the program: which may be copied, what each does with its parameters, what each answers ----
+fn vs_sc_ty(ty) = match ty
+    TyName(n) => if n == "int" or n == "bool" or n == "str" or n == "byte" or n == "char" or n == "float" then 1 else 0
+    _         => 0
+fn vs_sc_flags(ps, tys) = match ps
+    Nil        => Nil
+    Cons(p, r) => vs_sc_flags2(r, tys)
+fn vs_sc_flags2(r, tys) = match tys
+    Nil         => Cons(0, vs_sc_flags(r, Nil))
+    Cons(ty, t) => Cons(vs_sc_ty(ty), vs_sc_flags(r, t))
+fn vs_sig_sc(prev, ps) = match prev
+    Sig(nm, sps, tys, rt) => vs_sc_flags(ps, tys)
+    _                     => vs_sc_flags(ps, Nil)
+fn vs_sig_dec(prev) = match prev
+    Sig(nm, ps, tys, rt) => if isnil(ldecimal_params(ps, tys)) == 1 then 0 else 1
+    _                    => 0
+fn vs_sc_use(sc, ps, body, dec) = match ps
+    Nil        => Nil
+    Cons(p, r) => Cons(if vs_nth(sc, 0) == 1 then 1 else vs_num(p, body, dec), vs_sc_use(ptl(sc), r, body, dec))
+fn vs_tagged(nm, cts) = if lct_has(cts, nm) == 1 or lct_has(cts, "secret:" + nm) == 1 or lct_has(cts, "wipe:" + nm) == 1 or lct_has(cts, "noheap:" + nm) == 1 or lct_has(cts, "stack:" + nm) == 1 then 1 else 0
+fn vs_tries(e) = if gd_calls(e, "__lume_try_begin") >= 0 then 1 else 0
+## the functions with an attribute or made for another language (their code is not an ordinary function's), as a set
+fn vs_bad(prog, m) = match prog
+    Nil        => m
+    Cons(h, t) => vs_bad(t, vs_bad1(h, m))
+fn vs_bad1(s0, m) = match s0
+    OSig(nm, pubf, freef, pl, rty, fromp) => if freef != 0 or fromp != "" then sm_put(m, nm, 1) else m
+    Fn(nm, ps, body)                      => if vs_pre(nm, "__rsr_") then sm_put(sm_put(m, nm, 1), slice(nm, 6, count(nm)), 1) else m
+    _                                     => m
+fn vs_fns(prog, prev, cx, dec) = match prog
+    Nil        => Nil
+    Cons(h, t) => vs_fns1(h, prev, cx, dec, vs_fns(t, h, cx, dec))
+fn vs_fns1(s0, prev, cx, dec, rest) = match s0
+    Fn(nm, ps, body) => if vs_pre(nm, "__") or isctor(nm) or lwp_ct(nm) == 1 or sm_has(cx.bad, nm) == 1 or vs_tagged(nm, cx.cts) == 1 or vs_sig_dec(prev) == 1 or vs_tries(body) == 1 then rest else Cons({nm: nm, ps: ps, body: body, sc: vs_sc_use(vs_sig_sc(prev, ps), ps, body, dec)}, rest)
+    _                => rest
+fn vs_has_dec(prog) = match prog
+    Nil        => 0
+    Cons(h, t) => if vs_dec1(h) == 1 then 1 else vs_has_dec(t)
+fn vs_dec1(s0) = match s0
+    Fn(nm, ps, body)     => if vs_pre(nm, "decimal_") or vs_pre(nm, "__lume_dyn_") then 1 else 0
+    Sig(nm, ps, tys, rt) => if isnil(ldecimal_params(ps, tys)) == 1 then 0 else 1
+    _                    => 0
+## a program that has a function with the name of a copy is left alone
+fn vs_clash(prog) = match prog
+    Nil        => 0
+    Cons(h, t) => if vs_clash1(h) == 1 then 1 else vs_clash(t)
+fn vs_clash1(s0) = match s0
+    Fn(nm, ps, body) => if vs_isclone(nm) then 1 else 0
+    _                => 0
+## ---- the functions that may come back twice ----
+## A fork of Windows is a vfork: the code of the child runs first, in the memory of the parent, and then the parent goes on from the
+## same call with all its names. What the child released, the parent would read. So a function that may fork (os_fork, sys_call with
+## the number of fork, vfork or clone, or with a number that is not written), and every function from which a call reaches one, also
+## through a function value, is left as it was written, and is unknown to the others. The same is done, for the function alone, where
+## __lume_try_begin answers twice (vs_tries).
+## A piece of work that stops in the middle (a generator, a task, the handler of an effect: rt/rt_co.src) is kept as a copy of its stretch of
+## the stack, and the same stop can be taken up more than once: every function of the stretch then goes on twice from the same call, with
+## the same names. They are the functions from which a call reaches __lume_co_suspend (through the prelude: `give`, a call of an effect), and
+## the words that enter or leave a stretch count the same way.
+fn vs_cow(nm) = nm == "__lume_co_suspend" or nm == "__lume_co_back" or nm == "__lume_co_done" or nm == "__lume_co_open"
+fn vs_fkn(a) = match a
+    Cons(Num(k), t) => if k == 56 or k == 57 or k == 58 then 1 else 0
+    _               => 1
+## every name e calls, "~fork" for a call that may fork
+fn vs_cn(e, acc) = match e
+    Call(nm, args)  => vs_cn_l(args, if nm == "os_fork" or vs_cow(nm) then Cons("~fork", acc) else if nm == "sys_call" then (if vs_fkn(args) == 1 then Cons("~fork", acc) else acc) else Cons(nm, acc))
+    Bin(op, l, r)   => vs_cn(r, vs_cn(l, acc))
+    Field(o, f)     => vs_cn(o, acc)
+    If(c, t, e2)    => vs_cn(e2, vs_cn(t, vs_cn(c, acc)))
+    LetIn(nm, v, b) => vs_cn(b, vs_cn(v, acc))
+    Match(sc, arms) => vs_cn_arms(arms, vs_cn(sc, acc))
+    Rec(items)      => vs_cn_i(items, acc)
+    RecT(tn, items) => vs_cn_i(items, acc)
+    _               => acc
+fn vs_cn_l(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vs_cn_l(t, vs_cn(h, acc))
+fn vs_cn_i(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vs_cn_i(t, vs_cn(h.val, acc))
+fn vs_cn_arms(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vs_cn_arms(t, vs_cn(h.body, acc))
+## callee -> its callers, over every function of the program
+fn vs_rv(prog, m) = match prog
+    Nil        => m
+    Cons(h, t) => vs_rv(t, vs_rev1(h, m))
+fn vs_rev1(s0, m) = match s0
+    Fn(nm, ps, body) => vs_rev_put(nm, vs_cn(body, Nil), m)
+    _                => m
+fn vs_rev_put(nm, cs, m) = match cs
+    Nil        => m
+    Cons(h, t) => vs_rev_put(nm, t, sm_put(m, h, Cons(nm, vs_rev_get(m, h))))
+fn vs_rev_get(m, k) = match sm_get(m, k)
+    Nil        => Nil
+    Cons(v, r) => v
+fn vs_tw_go(work, rev, m) = match work
+    Nil        => m
+    Cons(h, t) => vs_tw_each(vs_rev_get(rev, h), t, rev, m)
+fn vs_tw_each(callers, work, rev, m) = match callers
+    Nil        => vs_tw_go(work, rev, m)
+    Cons(h, t) => if sm_has(m, "~" + h) == 1 then vs_tw_each(t, work, rev, m) else vs_tw_each(t, Cons(h, work), rev, sm_put(sm_put(m, h, 1), "~" + h, 1))
+## the set of the functions left alone: the names of vs_bad, and under "~NAME" those that may come back twice
+fn vs_bad_tw(prog, m) = vs_bad_tw2(vs_rv(prog, Nil), m)
+fn vs_bad_tw2(rev, m) = if sm_has(rev, "~fork") == 0 then m else vs_tw_go(Cons("~fork", Nil), rev, sm_put(m, "~~", 1))
+fn vs_twe(e, bad) = if sm_has(bad, "~~") == 0 then 0 else vs_twl(vs_cn(e, Nil), bad)
+fn vs_twl(cs, bad) = match cs
+    Nil        => 0
+    Cons(h, t) => if h == "~fork" or sm_has(bad, "~" + h) == 1 then 1 else vs_twl(t, bad)
+
+## what a function does with each parameter: 1 reads, 3 reads and keeps nothing of what is below it either (vs_dpr), 2 reads and may
+## answer it, 0 anything else. It starts from `reads` for the
+## function itself and goes down until nothing changes; the other functions are what the rounds before have shown.
+fn vs_ones(ps) = match ps
+    Nil        => Nil
+    Cons(h, t) => Cons(3, vs_ones(t))
+fn vs_zeros(ps) = match ps
+    Nil        => Nil
+    Cons(h, t) => Cons(0, vs_zeros(t))
+fn vs_bor_ps(ps, body, st) = match ps
+    Nil        => Nil
+    Cons(p, r) => Cons(if vs_own(p, body, st, 0) == 0 then (if vs_dpr(p, body, st) == 1 then 3 else 1) else if vs_own(p, body, st, 1) == 0 then 2 else 0, vs_bor_ps(r, body, st))
+fn vs_same(a, b) = match a
+    Nil        => 1
+    Cons(h, t) => if h == vs_nth(b, 0) then vs_same(t, ptl(b)) else 0
+fn vs_bor_fix(f, cur, st, k) = vs_bor_fix2(f, cur, st, k, vs_bor_ps(f.ps, f.body, vs_mk(st.fm, sm_put(st.bor, f.nm, cur), st.cand, st.tb, st.dec)))
+fn vs_bor_fix2(f, cur, st, k, nx) = if vs_same(nx, cur) == 1 then cur else if k <= 0 then vs_zeros(f.ps) else vs_bor_fix(f, nx, st, k - 1)
+fn vs_bor_all(fl, st) = match fl
+    Nil        => st
+    Cons(f, t) => vs_bor_all(t, if isnil(f.ps) == 1 then st else vs_mk(st.fm, sm_put(st.bor, f.nm, vs_bor_fix(f, vs_ones(f.ps), st, 2 * len(f.ps) + 2)), st.cand, st.tb, st.dec))
+## the parameters the copies of a function own
+fn vs_cand_ps(ps, sc, body, st) = match ps
+    Nil        => Nil
+    Cons(p, r) => Cons(if vs_nth(sc, 0) == 1 then 0 else if (vs_ent(p, 2, body, st)).k == 1 then 1 else 0, vs_cand_ps(r, ptl(sc), body, st))
+fn vs_any(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => if h != 0 then 1 else vs_any(t)
+fn vs_cand_all(fl, st, m) = match fl
+    Nil        => m
+    Cons(f, t) => vs_cand_all(t, st, vs_cand_put(f, vs_cand_ps(f.ps, f.sc, f.body, st), m))
+fn vs_cand_put(f, c, m) = if vs_any(c) == 1 then sm_put(m, f.nm, c) else m
+fn vs_env_plain(ps, sc) = match ps
+    Nil        => Nil
+    Cons(p, r) => Cons(if vs_nth(sc, 0) == 1 then vs_plain(p) else vs_none(p), vs_env_plain(r, ptl(sc)))
+fn vs_env_clone(ps, sc, c, f, st, h) = match ps
+    Nil        => Nil
+    Cons(p, r) => Cons(if vs_nth(sc, 0) == 1 then vs_plain(p) else if vs_nth(c, 0) == 1 then vs_ent(p, h, f.body, st) else vs_none(p), vs_env_clone(r, ptl(sc), ptl(c), f, st, h))
+fn vs_fn_env(f, h, st) = if h == 0 then vs_env_plain(f.ps, f.sc) else vs_env_clone(f.ps, f.sc, vs_cand_nm(f.nm, st), f, st, h)
+## what a function (h = 0) or one of its copies answers: first with its own calls taken as level 2, then as level 1
+fn vs_fn_try(f, h, st, sl) = vs_fn_try2(f, vs_fn_env(f, h, st), vs_self(st, vs_vn(f.nm, h), sl))
+fn vs_fn_try2(f, env, st2) = vs_lv(f.body, env, st2, vs_lin_names(f.ps, env))
+fn vs_fn_lv(f, h, st) = vs_fn_lv2(f, h, st, vs_fn_try(f, h, st, 2))
+fn vs_fn_lv2(f, h, st, r) = if r == 2 then 2 else if r == 0 then 0 else if vs_fn_try(f, h, st, 1) >= 1 then 1 else 0
+fn vs_fn_plain(f, st) = if vs_scalar(f.body, vs_env_plain(f.ps, f.sc), vs_self(st, f.nm, 0), Nil) == 1 then 3 else vs_fn_lv(f, 0, st)
+fn vs_tb(st, tb) = vs_mk(st.fm, st.bor, st.cand, tb, st.dec)
+fn vs_fr_all(fl, st) = match fl
+    Nil        => st
+    Cons(f, t) => vs_fr_all(t, if vs_flag(st.tb.fr, f.nm) >= 2 then st else vs_fr_two(f, st, vs_fn_plain(f, st)))
+fn vs_fr_two(f, st, p) = if p >= 2 or isnil(vs_cand_nm(f.nm, st)) == 1 then vs_tb(st, {fr: vs_put(st.tb.fr, f.nm, p), fru: st.tb.fru, frt: st.tb.frt}) else vs_tb(st, {fr: vs_put(st.tb.fr, f.nm, p), fru: vs_put(st.tb.fru, f.nm, vs_fn_lv(f, 2, st)), frt: vs_put(st.tb.frt, f.nm, vs_fn_lv(f, 1, st))})
+fn vs_rounds(fl, st, k) = if k <= 0 then st else vs_rounds(fl, vs_fr_all(fl, st), k - 1)
+
+## ---- the pass ----
+fn vs_calls(e, acc) = match e
+    Call(nm, args)  => vs_calls_l(args, if vs_isclone(nm) and omem(nm, acc) == 0 then Cons(nm, acc) else acc)
+    Bin(op, l, r)   => vs_calls(r, vs_calls(l, acc))
+    Field(o, f)     => vs_calls(o, acc)
+    If(c, t, e2)    => vs_calls(e2, vs_calls(t, vs_calls(c, acc)))
+    LetIn(nm, v, b) => vs_calls(b, vs_calls(v, acc))
+    Match(sc, arms) => vs_calls_arms(arms, vs_calls(sc, acc))
+    Rec(items)      => vs_calls_i(items, acc)
+    RecT(tn, items) => vs_calls_i(items, acc)
+    _               => acc
+fn vs_calls_l(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vs_calls_l(t, vs_calls(h, acc))
+fn vs_calls_i(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vs_calls_i(t, vs_calls(h.val, acc))
+fn vs_calls_arms(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => vs_calls_arms(t, vs_calls(h.body, acc))
+fn vs_body_ok(nm, body) = if vs_tries(body) == 1 then 0 else if vs_pre(nm, "__lambda_") or vs_pre(nm, "__fnval_") or vs_pre(nm, "__for_") then 1 else 0
+fn vs_stmt(s0, st) = match s0
+    Fn(nm, ps, body) => vs_stmt_fn(nm, ps, body, sm_get(st.fm, nm), st)
+    Print(v)         => if vs_tries(v) == 1 or vs_twe(v, st.bad) == 1 then s0 else Print(vs_e(v, Nil, st, Nil))
+    ExprS(v)         => if vs_tries(v) == 1 or vs_twe(v, st.bad) == 1 then s0 else ExprS(vs_e(v, Nil, st, Nil))
+    _                => s0
+fn vs_stmt_fn(nm, ps, body, m, st) = match m
+    Nil        => if vs_body_ok(nm, body) == 1 and sm_has(st.bad, "~" + nm) == 0 then Fn(nm, ps, vs_e(body, vs_shadow(ps, Nil), st, Nil)) else Fn(nm, ps, body)
+    Cons(f, r) => Fn(nm, ps, vs_e(body, vs_env_plain(f.ps, f.sc), st, Nil))
+fn vs_stmts(prog, st) = match prog
+    Nil        => Nil
+    Cons(h, t) => Cons(vs_stmt(h, st), vs_stmts(t, st))
+fn vs_need(prog, acc) = match prog
+    Nil        => acc
+    Cons(h, t) => vs_need(t, vs_need1(h, acc))
+fn vs_need1(s0, acc) = match s0
+    Fn(nm, ps, body) => vs_calls(body, acc)
+    Print(v)         => vs_calls(v, acc)
+    ExprS(v)         => vs_calls(v, acc)
+    _                => acc
+fn vs_clone_body(f, env, st) = vs_tails(vs_lin_names(f.ps, env), vs_e(f.body, env, st, vs_lin_names(f.ps, env)), st, env)
+## the copies that are called, and the ones those call: todo holds their names, made holds name -> body
+fn vs_clones(todo, made, st) = match todo
+    Nil        => made
+    Cons(h, t) => if sm_has(made, h) == 1 then vs_clones(t, made, st) else vs_clones1(sm_get(st.fm, vs_base(h)), h, t, made, st)
+fn vs_clones1(m, h, t, made, st) = match m
+    Nil        => vs_clones(t, made, st)
+    Cons(f, r) => vs_clones2(h, vs_clone_body(f, vs_fn_env(f, if vs_pre(h, "__vsu_") then 2 else 1, st), st), t, made, st)
+fn vs_clones2(h, b, t, made, st) = vs_clones(vs_calls(b, t), sm_put(made, h, b), st)
+fn vs_emit(prog, made) = match prog
+    Nil        => Nil
+    Cons(h, t) => vs_emit1(h, vs_emit(t, made), made)
+fn vs_emit1(s0, rest, made) = match s0
+    Fn(nm, ps, body) => Cons(s0, vs_emit2("__vsu_" + nm, ps, sm_get(made, "__vsu_" + nm), vs_emit2("__vst_" + nm, ps, sm_get(made, "__vst_" + nm), rest)))
+    _                => Cons(s0, rest)
+fn vs_emit2(cn, ps, m, rest) = match m
+    Nil        => rest
+    Cons(b, r) => Cons(Fn(cn, ps, b), rest)
+fn vs_tables(fl, prog) = vs_tables2(fl, vs_bor_all(fl, vs_bor_all(fl, vs_mk(sm_by_nm(fl), Nil, Nil, {fr: Nil, fru: Nil, frt: Nil}, vs_has_dec(prog)))))
+fn vs_tables2(fl, st1) = vs_rounds(fl, vs_mk(st1.fm, st1.bor, vs_cand_all(fl, st1, Nil), st1.tb, st1.dec), 2)
+fn vs_run(prog, st) = vs_run2(vs_stmts(prog, st), st)
+fn vs_run2(p2, st) = vs_emit(p2, vs_clones(vs_need(p2, Nil), Nil, st))
+fn vs_prog(prog, cts) = if vs_on() == 0 or vs_clash(prog) == 1 then prog else vs_prog2(prog, cts, vs_bad_tw(prog, vs_bad(prog, Nil)))
+fn vs_prog2(prog, cts, bad) = vs_run(prog, vs_with_bad(vs_tables(vs_fns(prog, ExprS(Num(0)), {cts: cts, bad: bad}, vs_has_dec(prog)), prog), bad))
