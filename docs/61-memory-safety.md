@@ -25,6 +25,33 @@ run on Linux, Windows and macOS before each delivery (`lume run scripts/memory_b
   its 1 TiB reservation each time (`tests/runtime/dll_unload_ok.src` on Windows, `tests/runtime/so_unload_ok.src` with
   `cabi_unload` on Linux and macOS: with the old defect the process ran out of addresses after about 120 loads).
 
+### 1.1 Arenas: a value does not leave its region
+
+A reference into an arena (`arena_take`, `arena_sub`) lives as long as its arena does not end: `arena_reset` and
+`arena_destroy` end it. What a `with alloc = a in body` body makes belongs to the body, and its result is the one way out.
+Both are safe at run time whatever the program does: every use of a reference is checked (status 12 when its arena ended,
+`tests/runtime/arena_ref_ok.src`), and a value of a body that is still reached when the body ends lives on
+(`tests/runtime/with_alloc_ok.src`). The compiler (`ax_gate`, own_flow.src, the same code in lumec and in lcaas) refuses
+with [O0020], before the program runs, what the text of the program shows:
+
+- a function that answers a reference, or a record, a list, a cell made there or a closure that holds one, after it reset or
+  destroyed the arena of that reference, itself or through a function it calls (a `defer arena_destroy(a)` counts);
+- a reference that is read or written through (`arena_u8` .. `arena_put_*`, `arena_text`, `arena_sub` ..) after its arena was
+  reset or destroyed; `arena_len` and `arena_alive` are allowed, they do not reach the memory;
+- an arena that is reset or destroyed while a reference into it is kept in a cell of who called, in a global or in a task
+  that was not awaited;
+- a value made inside a `with alloc` body (a record, a list, a closure, a new text or buffer) that is stored in a cell or a
+  global older than the body, in the body or in a function the body calls.
+
+The end of an arena counts when it happens on every way the code can come to that place; a function is known by what it
+does with its parameters (which arena it ends, which reference it answers or stores, which it reads through), through
+records, lists, `let`, `if`, `match` and calls, mutual recursion included. Left to the run time, which checks or keeps the
+value alive as before: an arena that ends on one side of an `if` only, a reference that goes through a function value, a
+method (`c.set(v)`), a map, an array, a table, a channel or a part more than four names deep, a reference a function takes
+from a global, and what another process does. Tests: `tests/runtime/arena_region_ok.src` (the programs refused, the ones
+that look alike and are right, and the ones left to the run time), `examples/diagnostics/O0020_arena_reference_escapes`,
+`examples/diagnostics/O0020_with_alloc_value_stored`.
+
 ## 2. Moves and exclusive borrows
 
 `own`, `mut` (or `&mut`) and `&` are checked by the compiler (lumec) and by the checker (lcaas), and the two must agree

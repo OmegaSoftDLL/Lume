@@ -1686,3 +1686,455 @@ fn bo_guard1(nm, ps, b, pl) = match pl
 fn bo_prog(prog) = let sg = bo_sigs(prog, Nil) in match sg
     Nil => prog
     _   => bo_guarded(prog, sg)
+
+## --- a value of an arena that leaves its region ([O0020]) ---
+## The run time keeps every such value safe: a reference into an arena is checked at each use (rt_arena.src) and what a
+## `with alloc` body made and is still reached lives on (rt_region.src). This pass tells, before the program runs, the cases the
+## text of the program shows:
+##   - a reference (`arena_take`, `arena_sub`, or a record, a list, a cell or a closure that holds one) that is answered by a
+##     function (in a closure too) or read or written through, after its arena was reset or destroyed;
+##   - an arena that is reset or destroyed while a reference into it is kept in a cell of who called, in a global or in a task;
+##   - a value made inside a `with alloc` body that is stored in a cell or a global older than the body. The result of the
+##     body is its one way out.
+## The end of an arena counts only when it happens on every way the code can come to that place.
+## A value: items {p: where in it, k: kind, a: which, e: number}. Kinds: "A" the handle of the arena a; "K" a reference into the
+## arena a taken at its epoch e (a reset or a destroy adds one to the epoch of the arena: a reference of an older epoch is dead);
+## "C" the cell a made here, at depth e of `with alloc`; "W" a value made here, inside the `with alloc` of depth e (0: outside all);
+## "S" what the parameter said in a holds ("2/key.": parameter 2, its part key); "G" a global.
+## An arena is "L.." when it is made in the function and "P" + parameter and part when it came from outside.
+## What is not seen (the run time answers for it): an arena ended on one side of an `if` only, values that go through a function
+## value, a method, a map, an array, a table or a channel, parts more than four names deep, and what another process does.
+fn ax_it(p, k, a, e) = {p: p, k: k, a: a, e: e}
+fn ax_r(v, s) = {v: v, s: s}
+## k: the next number; ep: the epochs; cl: what the cells made here hold; lk: references kept outside; er: the first error;
+## ac: {nm: the names of the arenas, nd: the references of who called that are read here, cs: what is stored in cells from outside}
+fn ax_s(k, ep, cl, lk, er, ac) = {k: k, ep: ep, cl: cl, lk: lk, er: er, ac: ac}
+fn ax_ac(nm, nd, cs) = {nm: nm, nd: nd, cs: cs}
+## tl: the value is the answer of the function; cd: this code may not run; wd: how many `with alloc` bodies are open
+fn ax_cx(c, tl, cd, wd) = {f: c.f, ps: c.ps, m: c.m, gl: c.gl, tl: tl, cd: cd, wd: wd}
+fn ax_c0(c) = if c.tl == 0 then c else ax_cx(c, 0, c.cd, c.wd)
+fn ax_cc(c) = if c.cd == 1 then c else ax_cx(c, c.tl, 1, c.wd)
+fn ax_err(s, m) = if s.er == "" then ax_s(s.k, s.ep, s.cl, s.lk, m, s.ac) else s
+fn ax_tick(s) = ax_s(s.k + 1, s.ep, s.cl, s.lk, s.er, s.ac)
+fn ax_in(c) = if c.f == "" then "" else "in '" + c.f + "': "
+fn ax_mem(x, v) = match v
+    Nil        => 0
+    Cons(h, t) => if h.k == x.k and h.a == x.a and h.e == x.e and h.p == x.p then 1 else ax_mem(x, t)
+fn ax_add(x, v) = if ax_mem(x, v) == 1 then v else Cons(x, v)
+fn ax_union(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => ax_union(t, ax_add(h, ys))
+fn ax_dots(p, i, n) = if i >= count(p) then n else ax_dots(p, i + 1, if ord_at(p, i) == 46 then n + 1 else n)
+## the items of a value as the part f of a larger one; "made here, outside every body" is said of a whole value only
+fn ax_pre(v, f, rest) = match v
+    Nil        => rest
+    Cons(h, t) => if h.k == "W" and h.e == 0 or ax_dots(f + h.p, 0, 0) > 4 then ax_pre(t, f, rest) else ax_pre(t, f, ax_add(ax_it(f + h.p, h.k, h.a, h.e), rest))
+## the part f of a value
+fn ax_sel(v, f) = match v
+    Nil        => Nil
+    Cons(h, t) => if of_starts(h.p, f) == 1 then Cons(ax_it(slice(h.p, count(f), count(h.p)), h.k, h.a, h.e), ax_sel(t, f)) else if h.p == "" and h.k == "S" and ax_dots(h.a + f, 0, 0) <= 5 then Cons(ax_it("", "S", h.a + f, 0), ax_sel(t, f)) else if h.p == "" and h.k == "G" then Cons(h, ax_sel(t, f)) else ax_sel(t, f)
+fn ax_sel0(v, f) = if f == "" then v else ax_sel(v, f)
+fn ax_sadd(x, xs) = if of_mem(x, xs) == 1 then xs else Cons(x, xs)
+## the arenas a value is the handle of
+fn ax_ids(v, acc) = match v
+    Nil        => acc
+    Cons(h, t) => ax_ids(t, if h.p != "" then acc else if h.k == "A" then ax_sadd(h.a, acc) else if h.k == "S" then ax_sadd("P" + h.a, acc) else acc)
+fn ax_ep(id, ep) = match ep
+    Nil        => 0
+    Cons(h, t) => if h.a == id then h.e else ax_ep(id, t)
+fn ax_ep_set(id, e, ep) = match ep
+    Nil        => Cons({a: id, e: e}, Nil)
+    Cons(h, t) => if h.a == id then Cons({a: id, e: e}, t) else Cons(h, ax_ep_set(id, e, t))
+## after an `if`: an arena is as dead as on the side where it is less so
+fn ax_ep_min(xs, ys) = match xs
+    Nil        => Nil
+    Cons(h, t) => let e = ax_ep(h.a, ys) in if e == 0 then ax_ep_min(t, ys) else Cons({a: h.a, e: if h.e < e then h.e else e}, ax_ep_min(t, ys))
+fn ax_cl(id, cl) = match cl
+    Nil        => Nil
+    Cons(h, t) => if h.c == id then h.v else ax_cl(id, t)
+fn ax_cl_join(xs, ys, seen, acc) = match xs
+    Nil        => ax_cl_rest(ys, seen, acc)
+    Cons(h, t) => if of_mem(h.c, seen) == 1 then ax_cl_join(t, ys, seen, acc) else ax_cl_join(t, ys, Cons(h.c, seen), Cons({c: h.c, v: ax_union(h.v, ax_cl(h.c, ys))}, acc))
+fn ax_cl_rest(ys, seen, acc) = match ys
+    Nil        => acc
+    Cons(h, t) => if of_mem(h.c, seen) == 1 then ax_cl_rest(t, seen, acc) else ax_cl_rest(t, Cons(h.c, seen), Cons(h, acc))
+fn ax_lk_has(x, lk) = match lk
+    Nil        => 0
+    Cons(h, t) => if h.a == x.a and h.e == x.e and h.w == x.w then 1 else ax_lk_has(x, t)
+fn ax_lk_join(xs, ys) = match xs
+    Nil        => ys
+    Cons(h, t) => ax_lk_join(t, if ax_lk_has(h, ys) == 1 then ys else Cons(h, ys))
+fn ax_lk_drop(w, lk) = match lk
+    Nil        => Nil
+    Cons(h, t) => if h.w == w then ax_lk_drop(w, t) else Cons(h, ax_lk_drop(w, t))
+## the else side begins where the test ended, with the numbers and the notes of the then side
+fn ax_fork(s0, x) = ax_s(x.k, s0.ep, s0.cl, s0.lk, x.er, x.ac)
+fn ax_merge(x, y) = ax_s(y.k, if of_nil(x.ep) == 1 or of_nil(y.ep) == 1 then Nil else ax_ep_min(x.ep, y.ep), if of_nil(x.cl) == 1 and of_nil(y.cl) == 1 then Nil else ax_cl_join(x.cl, y.cl, Nil, Nil), ax_lk_join(x.lk, y.lk), y.er, y.ac)
+## a value with what the cells in it hold
+fn ax_deep(v, s, n) = if n == 0 or of_nil(s.cl) == 1 then v else ax_deep1(v, v, s, n)
+fn ax_deep1(xs, acc, s, n) = match xs
+    Nil        => acc
+    Cons(h, t) => if h.k == "C" then ax_deep1(t, ax_union(ax_deep(ax_cl(h.a, s.cl), s, n - 1), acc), s, n) else ax_deep1(t, acc, s, n)
+## the arena of the first dead reference anywhere in a value, or "". A place of the value that may hold another, live or not known, does not count
+fn ax_dead1(v, s) = ax_dead2(v, v, s)
+fn ax_dead2(xs, v, s) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.k == "K" and h.e < ax_ep(h.a, s.ep) and ax_other(h.p, v, s) == 0 then h.a else ax_dead2(t, v, s)
+fn ax_other(p, v, s) = match v
+    Nil        => 0
+    Cons(h, t) => if h.p == p and (h.k == "S" or h.k == "K" and h.e >= ax_ep(h.a, s.ep)) then 1 else ax_other(p, t, s)
+## the only thing a place of a value may hold
+fn ax_only(x, v) = match v
+    Nil        => 1
+    Cons(h, t) => if h.p == x.p and (h.k == "S" or h.k == "K" and (h.a != x.a or h.e != x.e)) then 0 else ax_only(x, t)
+## a value that is read or written through: the arena when it is a dead reference whatever way the code came
+fn ax_use_dead(v, s, got) = match v
+    Nil        => got
+    Cons(h, t) => if h.p != "" then ax_use_dead(t, s, got) else if h.k == "K" and h.e < ax_ep(h.a, s.ep) then ax_use_dead(t, s, h.a) else if h.k == "K" or h.k == "S" then "" else ax_use_dead(t, s, got)
+fn ax_wmax(v, n) = match v
+    Nil        => n
+    Cons(h, t) => ax_wmax(t, if h.k == "W" and h.e > n then h.e else n)
+fn ax_nm(id, nm) = match nm
+    Nil        => ""
+    Cons(h, t) => if h.a == id then h.n else ax_nm(id, t)
+fn ax_slash(a, i) = if i >= count(a) then i else if ord_at(a, i) == 47 then i else ax_slash(a, i + 1)
+fn ax_nths(xs, i) = match xs
+    Nil        => "?"
+    Cons(h, t) => if i == 0 then h else ax_nths(t, i - 1)
+fn ax_show(id, s, c) = let n = ax_nm(id, (s.ac).nm) in if n != "" then "the arena '" + n + "'" else if of_starts(id, "P") == 1 then ax_show_p(slice(id, 1, count(id)), c) else "an arena"
+fn ax_show_p(a, c) = let i = ax_slash(a, 0) in let q = slice(a, i + 1, count(a)) in "the arena '" + ax_nths(c.ps, toint(slice(a, 0, i))) + (if q == "" then "" else "." + slice(q, 0, count(q) - 1)) + "'"
+fn ax_name(v, nm, s) = match v
+    Nil        => s
+    Cons(h, t) => if h.p == "" and h.k == "A" and ax_nm(h.a, (s.ac).nm) == "" then ax_name(t, nm, ax_s(s.k, s.ep, s.cl, s.lk, s.er, ax_ac(Cons({a: h.a, n: nm}, (s.ac).nm), (s.ac).nd, (s.ac).cs))) else ax_name(t, nm, s)
+
+## --- an arena is reset or destroyed: one arena for sure, or nothing is known ---
+fn ax_kill(ids, s, c) = match ids
+    Nil         => s
+    Cons(id, t) => if of_nil(t) == 1 then ax_kill1(id, ax_ep(id, s.ep), s, c) else s
+fn ax_kill1(id, e, s, c) = let w = ax_kept(id, e, s.lk) in let s1 = ax_s(s.k, ax_ep_set(id, e + 1, s.ep), s.cl, s.lk, s.er, s.ac) in if w == "" then s1 else ax_err(s1, "lume: region error [O0020]: " + ax_in(c) + ax_show(id, s, c) + " is reset or destroyed while a reference into it is kept in " + w + " (help: take the reference out of there first, or keep the arena for as long as what holds the reference)\n")
+fn ax_kept(id, e, lk) = match lk
+    Nil        => ""
+    Cons(h, t) => if h.a == id and h.e == e then h.h else ax_kept(id, e, t)
+
+## --- a value is stored in a cell ---
+fn ax_ncell(xv, n) = match xv
+    Nil        => n
+    Cons(h, t) => ax_ncell(t, if h.p == "" and (h.k == "C" or h.k == "S" or h.k == "G") then n + 1 else n)
+fn ax_store(xv, vv, s, c) = ax_store1(xv, ax_ncell(xv, 0), vv, s, c)
+fn ax_store1(xv, n, vv, s, c) = match xv
+    Nil        => s
+    Cons(h, t) => ax_store1(t, n, vv, if h.p != "" then s else if h.k == "C" then ax_put_cell(h, n, vv, s, c) else if h.k == "S" or h.k == "G" then ax_put_out(h, n, ax_deep(vv, s, 2), s, c) else s, c)
+fn ax_w_msg(place, c) = "lume: region error [O0020]: " + ax_in(c) + "a value made inside 'with alloc' is stored in " + place + ", which lives longer than the body (help: answer it as the result of the body, the one way out of the region, and store it after the body)\n"
+fn ax_put_cell(h, n, vv, s, c) = let s1 = ax_s(s.k, s.ep, Cons({c: h.a, v: if n == 1 then vv else ax_union(vv, ax_cl(h.a, s.cl))}, s.cl), s.lk, s.er, s.ac) in if ax_wmax(vv, 0) > h.e then ax_err(s1, ax_w_msg("a cell made before the body began", c)) else s1
+fn ax_put_out(h, n, dv, s, c) =
+    let w = h.k + h.a in
+    let how = (if h.k == "G" then "a global" else "a cell that lives on after the function") in
+    let lk = ax_lk_add(dv, {w: w, h: how, all: dv}, s, if n == 1 then ax_lk_drop(w, s.lk) else s.lk) in
+    let s1 = ax_s(s.k, s.ep, s.cl, lk, s.er, ax_ac((s.ac).nm, (s.ac).nd, ax_cs_add(h, ax_sym(dv, s, Nil), (s.ac).cs))) in
+    if ax_wmax(dv, 0) >= 1 then ax_err(s1, ax_w_msg(if h.k == "G" then "a global" else "a cell that came from outside the function", c)) else s1
+fn ax_lk_add(dv, x, s, lk) = match dv
+    Nil        => lk
+    Cons(h, t) => ax_lk_add(t, x, s, if h.k == "K" and h.e >= ax_ep(h.a, s.ep) and ax_only(h, x.all) == 1 and ax_lk_has({a: h.a, e: h.e, w: x.w}, lk) == 0 then Cons({a: h.a, e: h.e, w: x.w, h: x.h}, lk) else lk)
+## what who calls has to know of a stored value: what came from the parameters, live references into their arenas, and that it was made here
+fn ax_sym(dv, s, acc) = match dv
+    Nil        => acc
+    Cons(h, t) => ax_sym(t, s, if h.k == "S" or h.k == "W" and h.p == "" then ax_add(ax_it(h.p, h.k, h.a, 0), acc) else if h.k == "K" and of_starts(h.a, "P") == 1 and h.e >= ax_ep(h.a, s.ep) then ax_add(ax_it(h.p, "K", h.a, 0), acc) else acc)
+fn ax_cs_add(h, v, cs) = if of_nil(v) == 1 or of_len(cs) >= 8 then cs else Cons({c: h, v: v}, cs)
+
+## --- tasks ---
+fn ax_task(v, s) = ax_s(s.k, s.ep, s.cl, ax_task1(ax_deep(v, s, 2), s), s.er, s.ac)
+fn ax_task1(dv, s) = ax_lk_add(dv, {w: "T", h: "a task that may still run", all: dv}, s, s.lk)
+fn ax_untask(s) = if of_nil(s.lk) == 1 then s else ax_s(s.k, s.ep, s.cl, ax_lk_drop("T", s.lk), s.er, s.ac)
+
+## --- the answer of a function ---
+fn ax_out(v, s, c) = if c.f == "" or of_nil(v) == 1 or of_nil(s.ep) == 1 then s else ax_out1(ax_dead1(ax_deep(v, s, 2), s), s, c)
+fn ax_out1(d, s, c) = if d == "" then s else ax_err(s, "lume: region error [O0020]: " + ax_in(c) + "a reference into " + ax_show(d, s, c) + " leaves the function after that arena was reset or destroyed: it would name memory that is gone (help: copy the bytes out before, with arena_text or arena_get_buf, or leave the arena to who calls '" + c.f + "')\n")
+
+## --- a reference is read or written through ---
+fn ax_use(v, via, s, c) = let d = ax_use_dead(v, s, "") in ax_need(v, if d == "" then s else ax_err(s, "lume: region error [O0020]: " + ax_in(c) + "a reference into " + ax_show(d, s, c) + " is used after that arena was reset or destroyed" + via + " (help: read what is needed before, or take the reference again after the reset)\n"), c)
+fn ax_need(v, s, c) = if c.cd == 1 then s else ax_need1(v, s)
+fn ax_need1(v, s) = match v
+    Nil        => s
+    Cons(h, t) => ax_need1(t, if h.p == "" and h.k == "S" and of_mem(h.a, (s.ac).nd) == 0 and of_len((s.ac).nd) < 12 then ax_s(s.k, s.ep, s.cl, s.lk, s.er, ax_ac((s.ac).nm, Cons(h.a, (s.ac).nd), (s.ac).cs)) else s)
+
+## --- expressions ---
+fn ax_var(nm, env, c) = match bo_env(nm, env)
+    Cons(h, t) => h.v
+    Nil        => if sm_has(c.gl, nm) == 1 then ax_glob() else Nil
+fn ax_glob() = Cons(ax_it("", "G", "", 0), Nil)
+fn ax_made(c) = Cons(ax_it("", "W", "", c.wd), Nil)
+fn ax_e(e, env, s, c) = if c.tl == 0 then ax_e1(e, env, s, c) else ax_tl(e, env, s, c)
+## the forms the answer goes through; at every other one the answer is known, and is looked at
+fn ax_tl(e, env, s, c) = match e
+    LetIn(nm, v, b)  => ax_e1(e, env, s, c)
+    VarIn(nm, v, b)  => ax_e1(e, env, s, c)
+    If(q, t, e2)     => ax_e1(e, env, s, c)
+    Match(sc, arms)  => ax_e1(e, env, s, c)
+    WithAllocE(a, b) => ax_e1(e, env, s, c)
+    DeferE(a, b)     => ax_e1(e, env, s, c)
+    ErrDeferE(a, b)  => ax_e1(e, env, s, c)
+    ScopeE(sn, b)    => ax_e1(e, env, s, c)
+    OwnE(x)          => ax_e1(e, env, s, c)
+    MutE(x)          => ax_e1(e, env, s, c)
+    CT(x)            => ax_e1(e, env, s, c)
+    _                => let r = ax_e1(e, env, s, ax_c0(c)) in ax_r(r.v, ax_out(r.v, r.s, c))
+fn ax_e1(e, env, s, c) = match e
+    Num(n)           => ax_r(Nil, s)
+    Str(x)           => ax_r(Nil, s)
+    Var(nm)          => ax_r(ax_var(nm, env, c), s)
+    LetIn(nm, v, b)  => let a = ax_e(v, env, s, ax_c0(c)) in ax_e(b, bo_put(nm, a.v, env), ax_name(a.v, nm, a.s), c)
+    VarIn(nm, v, b)  => let a = ax_e(v, env, s, ax_c0(c)) in ax_e(b, bo_put(nm, a.v, env), ax_name(a.v, nm, a.s), c)
+    Bin(op, l, r)    => ax_bin(op, l, r, ax_e(l, env, s, c), env, c)
+    If(q, t, e2)     => let a = ax_e(q, env, s, ax_c0(c)) in let x = ax_e(t, env, a.s, ax_cc(c)) in let y = ax_e(e2, env, ax_fork(a.s, x.s), ax_cc(c)) in ax_r(ax_union(x.v, y.v), ax_merge(x.s, y.s))
+    Field(o, f)      => let a = ax_e(o, env, s, c) in ax_r(ax_sel(a.v, f + "."), a.s)
+    Rec(items)       => ax_items(items, env, s, c, ax_made(c))
+    RecT(tn, items)  => ax_items(items, env, s, c, ax_made(c))
+    Match(sc, arms)  => let a = ax_e(sc, env, s, ax_c0(c)) in ax_arms(arms, a.v, env, a.s, if of_len(arms) > 1 then ax_cc(c) else c)
+    Call(nm, args)   => ax_call(nm, args, env, s, c)
+    LambdaE(ps, tys, rt, body) => ax_lam(ps, body, env, s, c)
+    OwnE(x)          => ax_e(x, env, s, c)
+    MutE(x)          => ax_e(x, env, s, c)
+    CT(x)            => ax_e(x, env, s, c)
+    DeferE(a, b)     => let r = ax_e(b, env, s, ax_c0(c)) in let s2 = (ax_e(a, env, r.s, ax_c0(c))).s in ax_r(r.v, if c.tl == 1 then ax_out(r.v, s2, c) else s2)
+    ErrDeferE(a, b)  => ax_e(b, env, ax_quiet(Cons(a, Nil), env, s, c), c)
+    WithAllocE(a, b) => let h = ax_e(a, env, s, ax_c0(c)) in let r = ax_e(b, env, h.s, ax_cx(c, c.tl, c.cd, c.wd + 1)) in ax_r(ax_leave(r.v, c.wd + 1, Nil), r.s)
+    ScopeE(sn, b)    => let r = ax_e(b, bo_put(sn, Nil, env), s, c) in ax_r(r.v, ax_untask(r.s))
+    SpawnE(x)        => let f = ax_lam(Nil, x, env, s, c) in ax_r(Nil, ax_task(f.v, f.s))
+    AwaitE(x)        => let r = ax_e(x, env, s, c) in ax_r(Nil, ax_untask(r.s))
+    ShardE(v, lo, hi, b) => let a = ax_e(lo, env, s, c) in let h = ax_e(hi, env, a.s, c) in ax_r(Nil, (ax_lam(Cons(v, Nil), b, env, h.s, c)).s)
+    _                => ax_r(Nil, ax_quiet(ex_kids(e), env, s, c))
+## code that runs later, or perhaps not: its errors count, what it does to the arenas is not known here
+fn ax_quiet(xs, env, s, c) = match xs
+    Nil        => s
+    Cons(h, t) => let u = (ax_e(h, env, ax_s(s.k, s.ep, s.cl, Nil, s.er, s.ac), ax_cx(c, 0, 1, c.wd))).s in ax_quiet(t, env, ax_s(u.k, s.ep, s.cl, s.lk, u.er, s.ac), c)
+## `a and b`, `a or b`: b may not run. A text joined to a written text is a new text
+fn ax_bin(op, l, r, a, env, c) = if op == "and" or op == "or" then (let b = ax_e(r, env, a.s, ax_cc(c)) in ax_r(Nil, ax_merge(a.s, b.s))) else let b = ax_e(r, env, a.s, c) in ax_r(if op == "+" and (ax_is_str(l) == 1 or ax_is_str(r) == 1 or ax_whole(a.v) == 1 or ax_whole(b.v) == 1) then ax_made(c) else Nil, b.s)
+fn ax_is_str(e) = match e
+    Str(x) => 1
+    _      => 0
+fn ax_whole(v) = match v
+    Nil        => 0
+    Cons(h, t) => if h.k == "W" and h.p == "" then 1 else ax_whole(t)
+## the result of a body leaves it: it is a value of the code around
+fn ax_leave(v, d, acc) = match v
+    Nil        => acc
+    Cons(h, t) => ax_leave(t, d, if (h.k == "W" or h.k == "C") and h.e >= d then (if h.k == "W" and d == 1 and h.p != "" then acc else ax_add(ax_it(h.p, h.k, h.a, d - 1), acc)) else ax_add(h, acc))
+fn ax_items(xs, env, s, c, acc) = match xs
+    Nil        => ax_r(acc, s)
+    Cons(h, t) => let a = ax_e(h.val, env, s, c) in ax_items(t, env, a.s, c, ax_pre(a.v, h.key + ".", acc))
+fn ax_arms(arms, v, env, s, c) = match arms
+    Nil        => ax_r(Nil, s)
+    Cons(h, t) => let a = ax_e(h.body, ax_pat(h.pat, v, env), s, c) in if of_nil(t) == 1 then a else let r = ax_arms(t, v, env, ax_fork(s, a.s), c) in ax_r(ax_union(a.v, r.v), ax_merge(a.s, r.s))
+fn ax_pat(p, v, env) = match p
+    PBind(nm)        => bo_put(nm, v, env)
+    PCons(tag, subs) => if tag == "Cons" then ax_pat_cons(subs, v, env) else ax_pats(subs, v, 0, env)
+    PAs(nm, q)       => ax_pat(q, v, bo_put(nm, v, env))
+    PGuard(q, g)     => ax_pat(q, v, env)
+    PTup(subs)       => ax_pats(subs, v, 0, env)
+    _                => env
+fn ax_pat_cons(subs, v, env) = match subs
+    Nil        => env
+    Cons(h, t) => ax_pat_tail(t, v, ax_pat(h, ax_sel(v, "*."), env))
+fn ax_pat_tail(subs, v, env) = match subs
+    Nil        => env
+    Cons(h, t) => ax_pat(h, v, env)
+fn ax_pats(subs, v, i, env) = match subs
+    Nil        => env
+    Cons(h, t) => ax_pats(t, v, i + 1, ax_pat(h, ax_sel(v, str(i) + "."), env))
+
+## --- closures and tasks: what they hold of the names around ---
+fn ax_lps(ps, env) = match ps
+    Nil        => env
+    Cons(h, t) => ax_lps(t, bo_put(h, Nil, env))
+fn ax_caps(env, body, seen, acc) = match env
+    Nil        => acc
+    Cons(h, t) => if of_mem(h.nm, seen) == 1 then ax_caps(t, body, seen, acc) else ax_caps(t, body, Cons(h.nm, seen), if of_nil(h.v) == 0 and omentions_var(h.nm, body) == 1 then ax_pre(h.v, "^.", acc) else acc)
+fn ax_lam(ps, body, env, s, c) =
+    let caps = ax_caps(env, body, ps, Nil) in
+    let u = (ax_e(body, ax_lps(ps, env), ax_s(s.k, s.ep, s.cl, Nil, s.er, s.ac), ax_cx(c, 1, 1, 0))).s in
+    ax_r(ax_union(caps, ax_made(c)), ax_s(u.k, s.ep, s.cl, s.lk, u.er, s.ac))
+
+## --- calls ---
+fn ax_args(xs, env, s, c) = match xs
+    Nil        => {v: Nil, s: s}
+    Cons(h, t) => let a = ax_e(h, env, s, c) in let r = ax_args(t, env, a.s, c) in {v: Cons(a.v, r.v), s: r.s}
+fn ax_nthv(vs, i) = match vs
+    Nil        => Nil
+    Cons(h, t) => if i == 0 then h else ax_nthv(t, i - 1)
+## at the top level a global is a name as another: `let r = arena_take(a, 8)` there is followed as inside a function
+fn ax_call(nm, args, env, s, c) = if c.f == "" and nm == "__lume_global_get" then ax_r(ax_var(bo_slot(args), env, c), s) else ax_call1(nm, args, env, s, c)
+fn ax_call1(nm, args, env, s, c) = match bo_env(nm, env)
+    Cons(h, t) => ax_r(Nil, (ax_args(args, env, s, c)).s)
+    Nil        => let a = ax_args(args, env, s, c) in if of_starts(nm, "__lume_") == 1 then ax_word(nm, a.v, a.s, c) else if of_ctor(nm) == 1 then ax_r(if of_nil(a.v) == 1 then Nil else ax_ctor(nm, a.v, 0, ax_made(c)), a.s) else ax_user(nm, sm_get(c.m, nm), a, c)
+fn ax_ctor(nm, vs, i, acc) = match vs
+    Nil        => acc
+    Cons(h, t) => ax_ctor(nm, t, i + 1, ax_pre(h, if nm != "Cons" then str(i) + "." else if i == 0 then "*." else "", acc))
+fn ax_user(nm, z, a, c) = match z
+    Nil        => ax_r(if ax_fresh(nm) == 1 then ax_made(c) else Nil, a.s)
+    Cons(h, t) => ax_apply(nm, h, a.v, a.s, c)
+## builtins that answer a new text or a new buffer
+fn ax_fresh(nm) = if nm == "buf_new" or nm == "buf_from_str" or nm == "buf_slice" or nm == "buf_to_str" or nm == "str" or nm == "slice" or nm == "chr" then 1 else 0
+fn ax_reader(nm) = if nm == "__lume_arena_get" or nm == "__lume_arena_put" or nm == "__lume_arena_sub" or nm == "__lume_arena_in" or nm == "__lume_arena_out" or nm == "__lume_arena_text" or nm == "__lume_arena_put_text" or nm == "__lume_arena_fill" then 1 else 0
+fn ax_handle(v) = match v
+    Nil        => Nil
+    Cons(h, t) => if h.p == "" and (h.k == "A" or h.k == "S") then Cons(h, ax_handle(t)) else ax_handle(t)
+fn ax_keys(ids, p, s, acc) = match ids
+    Nil         => acc
+    Cons(id, t) => ax_keys(t, p, s, ax_add(ax_it(p, "K", id, ax_ep(id, s.ep)), acc))
+fn ax_read(v, s, acc) = match v
+    Nil        => acc
+    Cons(h, t) => ax_read(t, s, if h.p == "" and h.k == "C" then ax_union(ax_cl(h.a, s.cl), acc) else acc)
+## the words of the runtime that make, end and read arenas and cells
+fn ax_word(nm, vs, s, c) =
+    let a0 = ax_nthv(vs, 0) in
+    if nm == "__lume_arena_new" then ax_r(Cons(ax_it("", "A", "L" + str(s.k), 0), Nil), ax_tick(s))
+    else if nm == "__lume_arena_secret" then ax_r(ax_handle(a0), s)
+    else if nm == "__lume_arena_key" then ax_r(ax_keys(ax_ids(a0, Nil), "", s, Nil), s)
+    else if nm == "__lume_arena_reset" or nm == "__lume_arena_destroy" then ax_r(Nil, ax_kill(ax_ids(a0, Nil), s, c))
+    else if ax_reader(nm) == 1 then ax_r(Nil, ax_use(a0, "", s, c))
+    else if nm == "__lume_signal_new" or nm == "__lume_cell_new" then ax_r(Cons(ax_it("", "C", "L" + str(s.k), c.wd), Nil), ax_s(s.k + 1, s.ep, Cons({c: "L" + str(s.k), v: a0}, s.cl), s.lk, s.er, s.ac))
+    else if nm == "__lume_signal_set" or nm == "__lume_cell_set" then ax_r(Nil, ax_store(a0, ax_nthv(vs, 1), s, c))
+    else if nm == "__lume_rc_get" or nm == "__lume_cell_get" or nm == "__lume_signal_get" then ax_r(ax_read(a0, s, Nil), s)
+    else if nm == "__lume_global_get" then ax_r(ax_glob(), s)
+    else if nm == "__lume_global_set" then ax_r(Nil, ax_store(ax_glob(), ax_nthv(vs, 1), s, c))
+    else ax_r(Nil, s)
+
+## --- a function of the program is called: what it was found to do, said with the arguments of this call ---
+fn ax_arg(a, vs) = let i = ax_slash(a, 0) in ax_sel0(ax_nthv(vs, toint(slice(a, 0, i))), slice(a, i + 1, count(a)))
+## b: the first part of the name the arenas and the cells made by this call get
+fn ax_inst(xs, vs, b, s, c, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => ax_inst(t, vs, b, s, c, ax_inst1(h, vs, b, s, c, acc))
+fn ax_inst1(h, vs, b, s, c, acc) =
+    if h.k == "S" then ax_pre(ax_arg(h.a, vs), h.p, acc)
+    else if h.k == "W" then (if h.p != "" and c.wd == 0 then acc else ax_add(ax_it(h.p, "W", "", c.wd), acc))
+    else if h.k == "G" then ax_add(h, acc)
+    else if of_starts(h.a, "P") == 1 then (if h.k == "K" then ax_keys(ax_ids(ax_arg(slice(h.a, 1, count(h.a)), vs), Nil), h.p, s, acc) else acc)
+    else if count(h.a) > 40 then acc
+    else ax_add(ax_it(h.p, h.k, b + h.a, if h.k == "C" then c.wd else 0), acc)
+fn ax_apply(nm, z, vs, s, c) =
+    let s1 = ax_needs(z.nd, nm, vs, s, c) in
+    let s2 = ax_stores(z.cs, vs, s1, c) in
+    let s3 = ax_kills(z.kl, vs, s2, c) in
+    let b = "L" + str(s3.k) + "x" in
+    let s4 = ax_cells(z.cc, vs, b, ax_tick(s3), c) in
+    ax_r(ax_inst(z.rt, vs, b, s4, c, Nil), s4)
+fn ax_needs(nd, nm, vs, s, c) = match nd
+    Nil        => s
+    Cons(a, t) => ax_needs(t, nm, vs, ax_use(ax_arg(a, vs), ": it is given to '" + nm + "', which reads or writes through it", s, c), c)
+fn ax_stores(cs, vs, s, c) = match cs
+    Nil        => s
+    Cons(h, t) => ax_stores(t, vs, ax_store(if (h.c).k == "G" then ax_glob() else ax_arg((h.c).a, vs), ax_inst(h.v, vs, "", s, c, Nil), s, c), c)
+fn ax_kills(kl, vs, s, c) = match kl
+    Nil        => s
+    Cons(a, t) => ax_kills(t, vs, ax_kill(ax_ids(ax_arg(a, vs), Nil), s, c), c)
+fn ax_cells(cc, vs, b, s, c) = match cc
+    Nil        => s
+    Cons(h, t) => ax_cells(t, vs, b, ax_s(s.k, s.ep, Cons({c: b + h.c, v: ax_inst(h.v, vs, b, s, c, Nil)}, s.cl), s.lk, s.er, s.ac), c)
+
+## --- one function: what who calls it has to know ---
+fn ax_ps(ps, i, env) = match ps
+    Nil        => env
+    Cons(h, t) => ax_ps(t, i + 1, bo_put(h, Cons(ax_it("", "S", str(i) + "/", 0), Nil), env))
+fn ax_s0() = ax_s(2, Nil, Nil, Nil, "", ax_ac(Nil, Nil, Nil))
+fn ax_fn(f, c) =
+    let r = ax_e(f.body, ax_ps(f.ps, 0, Nil), ax_s0(), {f: f.nm, ps: f.ps, m: c.m, gl: c.gl, tl: 1, cd: 0, wd: 0}) in
+    let rt = ax_rt(r.v, r.s, 0, Nil) in
+    {rt: rt, kl: ax_kl((r.s).ep, Nil), nd: ((r.s).ac).nd, cs: ((r.s).ac).cs, cc: ax_ccs(rt, r.s, Nil), er: (r.s).er}
+fn ax_rt(v, s, n, acc) = match v
+    Nil        => acc
+    Cons(h, t) => if n >= 16 then acc else if h.k == "S" or h.k == "G" or h.k == "A" or h.k == "W" and h.p == "" then ax_rt(t, s, n + 1, ax_add(ax_it(h.p, h.k, h.a, 0), acc)) else if h.k == "C" or h.k == "K" and h.e >= ax_ep(h.a, s.ep) then ax_rt(t, s, n + 1, ax_add(ax_it(h.p, h.k, h.a, 0), acc)) else ax_rt(t, s, n, acc)
+fn ax_kl(ep, acc) = match ep
+    Nil        => acc
+    Cons(h, t) => ax_kl(t, if h.e > 0 and of_starts(h.a, "P") == 1 then Cons(slice(h.a, 1, count(h.a)), acc) else acc)
+fn ax_ccs(rt, s, acc) = match rt
+    Nil        => acc
+    Cons(h, t) => ax_ccs(t, s, if h.k == "C" then Cons({c: h.a, v: ax_rt(ax_cl(h.a, s.cl), s, 0, Nil)}, acc) else acc)
+fn ax_size(z) = of_len(z.rt) + 20 * of_len(z.kl) + 400 * of_len(z.nd) + 8000 * of_len(z.cs) + 160000 * of_len(z.cc)
+fn ax_differs(old, z) = match old
+    Nil        => if ax_size(z) > 0 then 1 else 0
+    Cons(h, t) => if ax_size(h) != ax_size(z) then 1 else 0
+
+## --- the functions, each after the ones it calls; the ones that call each other until nothing changes ---
+fn ax_round(fs, c, n) = match fs
+    Nil        => {m: c.m, gl: c.gl, n: n}
+    Cons(f, t) => if of_starts(f.nm, "__lume_") == 1 then ax_round(t, c, n) else ax_round1(f, t, ax_fn(f, c), sm_get(c.m, f.nm), {c: c, n: n})
+fn ax_round1(f, t, z, old, x) = if of_nil(old) == 1 and ax_size(z) == 0 and z.er == "" then ax_round(t, x.c, x.n) else ax_round(t, {m: sm_put((x.c).m, f.nm, z), gl: (x.c).gl}, x.n + ax_differs(old, z))
+fn ax_alone(fs, us) = match fs
+    Nil        => 1
+    Cons(f, t) => if of_nil(t) == 1 and of_mem(f.nm, bo_one(sm_get(us, f.nm))) == 0 then 1 else 0
+fn ax_group(fs, us, c, left) = let r = ax_round(fs, c, 0) in if r.n == 0 or left == 0 or ax_alone(fs, us) == 1 then {m: r.m, gl: r.gl} else ax_group(fs, us, {m: r.m, gl: r.gl}, left - 1)
+fn ax_solve(n, gs, us, c) = if n < 0 then c.m else ax_solve(n - 1, gs, us, ax_group(bo_one(sm_get(gs, str(n))), us, c, 5))
+fn ax_first_er(fs, m) = match fs
+    Nil        => ""
+    Cons(f, t) => let e = ax_er(sm_get(m, f.nm)) in if e != "" then e else ax_first_er(t, m)
+fn ax_er(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h.er
+fn ax_top(prog, env, s, c) = match prog
+    Nil        => s.er
+    Cons(h, t) => match h
+        Print(v)         => ax_top(t, env, (ax_e(v, env, s, c)).s, c)
+        ExprS(v)         => ax_top_s(v, t, env, s, c)
+        ConstDecl(nm, v) => let a = ax_e(v, env, s, c) in ax_top(t, bo_put(nm, a.v, env), ax_name(a.v, nm, a.s), c)
+        _                => ax_top(t, env, s, c)
+fn ax_top_s(v, t, env, s, c) = match v
+    Call(nm, args) => if nm == "__lume_global_set" then (let a = ax_e(ax_second(args), env, s, c) in ax_top(t, bo_put(bo_slot(args), a.v, env), a.s, c)) else ax_top(t, env, (ax_e(v, env, s, c)).s, c)
+    _              => ax_top(t, env, (ax_e(v, env, s, c)).s, c)
+fn ax_second(args) = match args
+    Nil        => Num(0)
+    Cons(h, t) => of_hd(t)
+fn ax_gls(prog, m) = match prog
+    Nil        => m
+    Cons(h, t) => match h
+        ConstDecl(nm, v) => ax_gls(t, sm_put(m, nm, 1))
+        _                => ax_gls(t, m)
+
+## --- is there anything to look at: a `with alloc`, or a function other than the ones of std/arena that names one of them ---
+## w: the names looked for (Nil: the words of the runtime that take a reference or end an arena)
+fn ax_scan(e, w) = match e
+    Num(n)           => 0
+    Str(x)           => 0
+    Var(nm)          => if of_nil(w) == 0 and of_mem(nm, w) == 1 then 1 else 0
+    Call(nm, args)   => if ax_scan_nm(nm, w) == 1 then 1 else ax_scan_l(args, w)
+    LetIn(nm, v, b)  => if ax_scan(v, w) == 1 then 1 else ax_scan(b, w)
+    Bin(op, l, r)    => if ax_scan(l, w) == 1 then 1 else ax_scan(r, w)
+    If(q, t, e2)     => if ax_scan(q, w) == 1 or ax_scan(t, w) == 1 then 1 else ax_scan(e2, w)
+    Field(o, f)      => ax_scan(o, w)
+    Rec(items)       => ax_scan_r(items, w)
+    RecT(tn, items)  => ax_scan_r(items, w)
+    Match(sc, arms)  => if ax_scan(sc, w) == 1 then 1 else ax_scan_a(arms, w)
+    WithAllocE(a, b) => if of_nil(w) == 0 then 1 else if ax_scan(a, w) == 1 then 1 else ax_scan(b, w)
+    _                => ax_scan_l(ex_kids(e), w)
+fn ax_scan_nm(nm, w) = if of_nil(w) == 1 then (if nm == "__lume_arena_key" or nm == "__lume_arena_reset" or nm == "__lume_arena_destroy" then 1 else 0) else of_mem(nm, w)
+fn ax_scan_l(xs, w) = match xs
+    Nil        => 0
+    Cons(h, t) => if ax_scan(h, w) == 1 then 1 else ax_scan_l(t, w)
+fn ax_scan_r(xs, w) = match xs
+    Nil        => 0
+    Cons(h, t) => if ax_scan(h.val, w) == 1 then 1 else ax_scan_r(t, w)
+fn ax_scan_a(xs, w) = match xs
+    Nil        => 0
+    Cons(h, t) => if ax_scan(h.body, w) == 1 then 1 else ax_scan_a(t, w)
+## the functions that call those words themselves: arena_take, arena_reset and arena_destroy of std/arena
+fn ax_takers(prog, acc) = match prog
+    Nil        => acc
+    Cons(h, t) => match h
+        Fn(nm, ps, b) => ax_takers(t, if ax_scan(b, Nil) == 1 then Cons(nm, acc) else acc)
+        _             => ax_takers(t, acc)
+fn ax_wanted(prog, w) = match prog
+    Nil        => 0
+    Cons(h, t) => match h
+        Fn(nm, ps, b)    => if of_mem(nm, w) == 0 and ax_scan(b, w) == 1 then 1 else ax_wanted(t, w)
+        Print(v)         => if ax_scan(v, w) == 1 then 1 else ax_wanted(t, w)
+        ExprS(v)         => if ax_scan(v, w) == 1 then 1 else ax_wanted(t, w)
+        ConstDecl(nm, v) => if ax_scan(v, w) == 1 then 1 else ax_wanted(t, w)
+        _                => ax_wanted(t, w)
+fn ax_check(prog) = if ax_wanted(prog, Cons("with alloc", ax_takers(prog, Nil))) == 0 then "" else ax_check1(prog, bo_fns(prog, Nil, Nil), ax_gls(prog, Nil))
+fn ax_check1(prog, fns, gl) =
+    let z = bo_order(prog, fns, {seen: Nil, us: Nil, ord: Nil}) in
+    let g = bo_groups(z.ord, bo_turn(z.ord, z.us, Nil), Nil, 0) in
+    let m = ax_solve(g.n - 1, bo_gather(z.ord, g.ids, Nil), z.us, {m: Nil, gl: gl}) in
+    let e = ax_first_er(bo_rev(z.ord, Nil), m) in
+    if e != "" then e else ax_top(prog, Nil, ax_s0(), {f: "", ps: Nil, m: m, gl: gl, tl: 0, cd: 0, wd: 0})
+fn ax_gate(prog) = let e = ax_check(prog) in if e == "" then 0 else ctfail(e)
