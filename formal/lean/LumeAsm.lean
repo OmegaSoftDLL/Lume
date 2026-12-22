@@ -24,11 +24,21 @@ namespace LumeAsm
 inductive E where
   | num (n : Int) | var (s : String) | tru (b : Bool)
   | bin (o : String) (a b : E) | not (a : E) | ite (c a b : E) | let_ (v : String) (a b : E) | call (f : String) (l : List E)
+  | str (s : String) | field (e : E) (f : String) | rec_ (l : List (String × E)) | upd (e : E) (l : List (String × E)) | list (l : List E)
+  /-- a pattern is a name with what it takes apart, `_`, or a written number or text -/
+  | mtch (e : E) (arms : List (String × List String × E))
   deriving Inhabited, Repr
+
+/-- A type, as it is written: a name and what stands in its brackets. Of `fn(..) -> ..` and of a tuple only that they are. -/
+inductive Ty where
+  | mk (n : String) (l : List Ty)
+  deriving Inhabited, Repr, BEq
 
 structure Fun where
   name : String
   params : List String
+  types : List Ty := []
+  ret : Ty := .mk "int" []
   body : E
   /-- `requires` and `ensures`, as they are written -/
   req : List E := []
@@ -42,6 +52,8 @@ partial def words (s : List Char) (w : String) (a : Array String) : Array String
   match s with
   | [] => push
   | '#' :: r => words (r.dropWhile (· ≠ '\n')) "" push
+  | '"' :: '"' :: '"' :: r => long r "\"" push
+  | '"' :: r => text r "\"" push
   | '\n' :: ' ' :: r => words r "" push
   | '\n' :: '=' :: r => words ('=' :: r) "" push
   | '\n' :: r => words r "" (push.push "\n")
@@ -52,23 +64,98 @@ partial def words (s : List Char) (w : String) (a : Array String) : Array String
       | '-', '>' :: r | '=', '=' :: r | '!', '=' :: r | '<', '=' :: r | '>', '=' :: r | '=', '>' :: r =>
         words r "" (push.push (String.mk [c, s.tail.head!]))
       | _, _ => words r "" (push.push c.toString)
+where
+  /-- a text in quotes is one word -/
+  text (s : List Char) (w : String) (a : Array String) : Array String :=
+    match s with
+    | [] => a
+    | '\\' :: c :: r => text r ((w.push '\\').push c) a
+    | '"' :: r => words r "" (a.push (w.push '"'))
+    | c :: r => text r (w.push c) a
+  long (s : List Char) (w : String) (a : Array String) : Array String :=
+    match s with
+    | [] => a
+    | '"' :: '"' :: '"' :: r => words r "" (a.push (w.push '"'))
+    | c :: r => long r (w.push c) a
 
 abbrev P := StateT (List String) (Except String)
 def peek : P String := return (← get).headD "\n"
 def next : P String := do let t ← peek; modify List.tail; return t
 def want (s : String) : P Unit := do let t ← next; if t ≠ s then throw s!"expected '{s}', found '{t}'"
 def isName (s : String) : Bool := !s.isEmpty && ((s.get 0).isAlpha || s.get 0 == '_') &&
-  !["if", "then", "else", "let", "in", "and", "or", "not", "match", "requires", "ensures", "measure", "fn", "true", "false", "mut", "for", "while"].contains s
+  !["if", "then", "else", "let", "in", "and", "or", "not", "match", "requires", "ensures", "measure", "fn", "true", "false", "mut", "for", "while", "type"].contains s
+
+/-- `int`, `list[int]`, `Pair[a, b]`, `(int, str)`, `fn(int) -> int` -/
+partial def type_ : P Ty := do
+  let t ← next
+  if t == "(" || t == "fn" then
+    if t == "fn" then want "("
+    let mut l := []
+    while (← peek) ≠ ")" do
+      l := l ++ [← type_]
+      if (← peek) == "," then let _ ← next
+    want ")"
+    if t == "fn" then
+      if (← peek) == "->" then let _ ← next; l := l ++ [← type_]
+      return .mk "fn" l
+    return .mk "tuple" l
+  if t == "own" || t == "mut" then return ← type_
+  unless isName t do throw s!"the type '{t}'"
+  let mut t := t
+  while (← peek) == "." do let _ ← next; t := t ++ "." ++ (← next)
+  if (← peek) == "[" then
+    let _ ← next
+    let mut l := []
+    while (← peek) ≠ "]" do
+      l := l ++ [← type_]
+      if (← peek) == "," then let _ ← next
+    want "]"; return .mk t l
+  return .mk t []
 
 mutual
+partial def fields : P (List (String × E)) := do
+  let mut l := []
+  while (← peek) ≠ "}" do
+    let f ← next
+    unless isName f do throw s!"the field '{f}'"
+    want ":"; l := l ++ [(f, ← expr)]
+    if (← peek) == "," then let _ ← next
+  want "}"; return l
+/-- The arms of a `match`: `Name(a, b) => e`, `Name => e`, `_ => e`, `3 => e`. A `match` in an arm has to be in parentheses, or be the last one. -/
+partial def arms : P (List (String × List String × E)) := do
+  let mut l := []
+  while true do
+    if (← peek) == "|" then let _ ← next
+    let st ← get
+    let p ← next
+    let ok := isName p || p == "_" || p.toNat?.isSome || p.startsWith "\"" || p == "true" || p == "false"
+    if !ok then set st; break
+    let mut xs := []
+    if (← peek) == "(" then
+      let _ ← next
+      let mut bad := false
+      while (← peek) ≠ ")" && !bad do
+        let x ← next
+        if !(isName x || x == "_") then bad := true
+        xs := xs ++ [x]
+        if (← peek) == "," then let _ ← next
+      if bad then throw "a pattern inside a pattern"
+      let _ ← next
+    if (← peek) ≠ "=>" then set st; break
+    let _ ← next
+    if (← peek) == "match" then throw "a match inside an arm"
+    l := l ++ [(p, xs, ← expr)]
+  if l.isEmpty then throw "a match with no arm that is read"
+  return l
 partial def expr : P E := do
   match ← peek with
   | "if" => let _ ← next; let c ← expr; want "then"; let a ← expr; want "else"; return .ite c a (← expr)
   | "let" =>
     let _ ← next; let v ← next
     unless isName v do throw s!"a let of '{v}'"
-    if (← peek) == ":" then let _ ← next; let t ← next; if t ≠ "int" && t ≠ "bool" then throw s!"a let of type {t}"
+    if (← peek) == ":" then let _ ← next; let _ ← type_
     want "="; let a ← expr; want "in"; return .let_ v a (← expr)
+  | "match" => let _ ← next; let e ← orE; return .mtch e (← arms)
   | _ => orE
 partial def orE : P E := do
   let mut a ← andE
@@ -93,13 +180,45 @@ partial def mulE : P E := do
   while ["*", "/", "%"].contains (← peek) do let o ← next; a := .bin o a (← atom)
   return a
 partial def atom : P E := do
+  let mut a ← head
+  while true do
+    if (← peek) == "." then
+      let _ ← next; let f ← next
+      unless isName f do throw s!"not read: '.{f}'"
+      if (← peek) == "(" then throw s!"the method '{f}'"
+      a := .field a f
+    else break
+  if ["["].contains (← peek) then throw "a place in brackets"
+  return a
+partial def head : P E := do
   let t ← next
-  if t == "(" then let a ← expr; want ")"; return a
+  if t == "(" then
+    let a ← expr
+    if (← peek) == "," then throw "a tuple"
+    want ")"; return a
   if t == "-" then return .bin "-" (.num 0) (← atom)
   if t == "true" then return .tru true
   if t == "false" then return .tru false
-  if let some n := t.toNat? then return .num n
-  if t == "if" || t == "let" then modify (t :: ·); return ← expr
+  if let some n := t.toNat? then
+    if (← peek) == "." then throw "a number with a point"
+    return .num n
+  if t.startsWith "\"" then return .str t
+  if t == "if" || t == "let" || t == "match" then modify (t :: ·); return ← expr
+  if t == "[" then
+    let mut l := []
+    while (← peek) ≠ "]" do
+      l := l ++ [← expr]
+      if (← peek) == "," then let _ ← next
+    want "]"; return .list l
+  if t == "{" then
+    let st ← get
+    let f ← next
+    if (← peek) == ":" then set st; return .rec_ (← fields)
+    set st
+    let e ← expr
+    unless ["|", "with"].contains (← peek) do throw s!"not read: '\{{f}'"
+    let _ ← next
+    return .upd e (← fields)
   unless isName t do throw s!"not read: '{t}'"
   if (← peek) == "(" then
     let _ ← next
@@ -108,7 +227,6 @@ partial def atom : P E := do
       l := l ++ [← expr]
       if (← peek) == "," then let _ ← next
     want ")"; return .call t l
-  if ["[", ".", "{"].contains (← peek) then throw s!"not read: '{t}{← peek}'"
   return .var t
 end
 
@@ -116,20 +234,26 @@ end
 def fun_ : P Fun := do
   let law := (← peek) == "law"
   let _ ← next; let n ← next; want "("
-  let mut ps := []
+  let mut ps := []; let mut ts := []
   while (← peek) ≠ ")" do
-    let p ← next
+    let mut p ← next
+    if p == "own" || p == "mut" then p ← next
     unless isName p do throw s!"the parameter '{p}'"
-    -- with no type written, what is proven is about whole numbers
-    if (← peek) == ":" then let _ ← next; want "int"
-    ps := ps ++ [p]
+    -- with no type written it is `?`
+    let t ← if (← peek) == ":" then let _ ← next; type_ else pure (.mk "?" [])
+    ps := ps ++ [p]; ts := ts ++ [t]
     if (← peek) == "," then let _ ← next
   want ")"
+  let mut ret : Ty := .mk "?" []
   if (← peek) == "->" then
     let _ ← next
-    let r ← next
-    if r ≠ "int" && r ≠ "bool" then throw s!"it gives {r}"
-  if (← peek) == "/" then throw "effects"
+    ret ← type_
+  if (← peek) == "/" then
+    let _ ← next
+    let e ← next
+    if e == "{" then
+      if (← next) ≠ "}" then throw "effects"
+    else if e ≠ "pure" then throw "effects"
   let mut req := []; let mut ens := []
   while ["requires", "ensures", "measure"].contains (← peek) do
     let w ← next; let e ← expr
@@ -138,7 +262,7 @@ def fun_ : P Fun := do
   let b ← expr
   let t ← peek
   if t ≠ "\n" then throw s!"more after the body: '{t}'"
-  return ⟨n, ps, b, req, ens, law⟩
+  return { name := n, params := ps, types := ts, ret, body := b, req, ens, law }
 
 /-- The functions of a file: each one read, or the reason why not. -/
 def funs (src : String) (laws := false) : Array (String × Except String Fun) := Id.run do
@@ -182,7 +306,12 @@ def mul (x y : Sum) : Sum :=
   let base := ((x.scale y.k).add (y.scale x.k)).add (ofInt (-(x.k * y.k)))
   x.ts.foldl (init := base) fun s (a, c) => y.ts.foldl (init := s) fun s (b, d) => s.add ⟨[(prod a b, c * d)], 0⟩
 def lit? (x : Sum) : Option Int := if x.ts.isEmpty then some x.k else none
-def text (x : Sum) : T := s!"({String.join (x.ts.map fun (a, c) => if c = 1 then s!"{a} + " else s!"({c}) * {a} + ")}({x.k} : Int))"
+def text (x : Sum) : T :=
+  match x.ts, x.k with
+  | [(a, 1)], 0 => a
+  | ts, k =>
+    let l := ts.map fun (a, c) => if c = 1 then a else s!"({c}) * {a}"
+    s!"({" + ".intercalate (if k = 0 && !l.isEmpty then l else l ++ [s!"({k} : Int)"])})"
 def subst (x : Sum) (a : T) (y : Sum) : Sum := match x.ts.lookup a with | some c => (⟨x.ts.filter (·.1 ≠ a), x.k⟩ : Sum).add (y.scale c) | none => x
 /-- the floor of the half, when it is plain -/
 def shift? (x : Sum) (n : Int) : Option Sum := if x.ts.all (fun (_, c) => c % n = 0) then some ⟨x.ts.map fun (a, c) => (a, c / n), x.k.fdiv n⟩ else none
@@ -222,6 +351,7 @@ def smallT (e : T) : T := s!"((-4611686018427387904 : Int) ≤ {e} ∧ {e} < 461
 /-- Every way through the source: what holds on it, and the value. -/
 -- `open_`: functions whose body takes the place of a call, and how deep that may go
 partial def value (env : List (String × Sum)) (open_ : List Fun × Nat := ([], 0)) : E → Except String (List (List T × Sum))
+  | .str _ | .field _ _ | .rec_ _ | .upd _ _ | .list _ | .mtch _ _ => throw "it is not only of whole numbers"
   | .num n => return [([], .ofInt n)]
   | .tru b => return [([], .ofInt (if b then 1 else 0))]
   | .var v => match env.lookup v with | some t => return [([], t)] | none => throw s!"the name {v}"
@@ -681,7 +811,9 @@ partial def callsIn (t : String) : List (T × List T) := Id.run do
 
 def judge (f : Fun) (arity : List (String × Nat)) (c : Array Line) : CommandElabM (Except String Nat) := do
   let regs := ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
-  if f.params.length > 6 then return .error "more than six parameters"
+  if f.params.length > 6 then return .error "not read: more than six parameters"
+  let whole (t : Ty) := t == .mk "int" [] || t == .mk "?" []
+  if !f.types.all whole || !(whole f.ret || f.ret == .mk "bool" []) then return .error "not read: its types are not only whole numbers"
   -- each parameter on its own: a small number, whose word is `2n+1`, or one on the heap, whose word is even
   let kept := ["rbx", "r12", "r13", "r14", "r15"]
   let first : Path := { regs := kept.map fun r => (r, .name s!"old_{r}"), vars := kept.map (s!"old_{·}"),

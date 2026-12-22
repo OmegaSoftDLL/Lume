@@ -18,7 +18,7 @@ could repeat its mistakes. No build, installation or program needs it, and nothi
 | --- | --- |
 | `lume_core.lume` | The core of the language, stated in Lume: 8 laws, checked by `lume certify formal/lume_core.lume`. |
 | `lean/LumeCert.lean` | Reads the certificate of a program and has Lean prove every term of it from nothing, with no piece of Lume running. |
-| `lean/LumeSource.lean` | Needs no certificate: reads the source, works out what each contract and law says, and proves it. It reports a `requires` that can never hold (`EMPTY`). |
+| `lean/LumeSource.lean` | Needs no certificate: reads the source, works out what each contract and law says, and proves it: whole numbers, truth values, text, lists, records, enums, `match`, and by induction laws over a type that contains itself. It reports a `requires` that can never hold (`EMPTY`). |
 | `lean/LumeAsm.lean` | The machine code: reads the source and the x86-64 code of `lumec`, follows every path, and proves that the answer is the one of the source. |
 | `lean/LumeRules.lean` | The rules `lcert` uses are right: induction, termination, transition systems, arithmetic, reading and writing a store. |
 | `lean/LumeCore.lean` | Numbers, texts, booleans, `let`, `if`, move, verify and effects: five theorems. |
@@ -43,6 +43,7 @@ One line for each step, in `formal/lean`, with Lean 4.14.0. Nothing is downloade
     LUME_SRC=tests/machine.src LUME_ASM=tests/machine_bad.s lean LumeAsm.lean    # exit 1, 6 not proven
     lean -o LumeCert.olean LumeCert.lean;  lean -o LumeAsm.olean LumeAsm.lean;  lean -o LumeLang.olean LumeLang.lean
     LUME_SRC=tests/source.src LEAN_PATH=. lean LumeSource.lean                   # exit 1: 5 proven, 2 not proven, 1 EMPTY
+    LUME_SRC=tests/source_types.src LEAN_PATH=. lean LumeSource.lean             # exit 1: 10 proven, 14 not proven (the `no_`), 4 left out (`next`, the `out_`)
 
     # 3. a program
     lume certify app.src > app.cert.json;   LUME_CERT=app.cert.json lean LumeCert.lean
@@ -68,6 +69,8 @@ The `.olean` files are made, not kept: they do not go in the repository. A progr
 | the machine code of 8 functions | 7 proven, 1 left out; the same with a mistake put in six of them: the six refused |
 | the machine code of real modules | tried on two of them; it reads few functions of each (14 of 99 in `los.src`), and their proofs were not run to the end |
 | contracts from the source, `tests/source.src` | the five true ones proven, the two false ones refused, the empty one reported |
+| contracts from the source, `tests/source_types.src`: text, lists, records, enums, induction, products, functions that read state | the 10 true ones proven, the 14 false ones refused, the 3 laws over a function that reads state left out |
+| contracts from the source, 12 modules of Lume with what they import (`gc_proof`, `gfx`, `lconcurrency`, `los`, `lsafety_envelope`, `net`, `tensor` and five engines) | **361 contracts and laws proven, none not proven**; the functions of a module that are not read are named: 81, of them 75 in `tensor`, that hold floats, tensors and tuples |
 | the proofs | accepted, no `sorry`, only the three axioms of Lean |
 
 Two mistakes of the compiler came out of `LumeRun.lean`; they are in section 1 of the next steps.
@@ -78,12 +81,17 @@ The goal is that the certifier from outside covers all that Lume does and certif
 
 - the tie between the models and the code of the compiler by proof: `LumeRun.lean` ties `LumeLang` to it by test; `LumeCore`, `LumeMem` and `LumeTasks` are tied to nothing;
 - machine code beyond functions over whole numbers: text, lists, records, `match`, memory, floats, more than six parameters; other targets than x86-64; the runtime itself, that `LumeAsm.lean` takes as given; the bytes the assembler writes;
-- contracts over text, lists and records from the source: `LumeSource.lean` reads whole numbers and truth values;
+- in the source: floats, tuples, the names of constants (two contracts of `lume_quantum_nexus_engine` are left out for it), a pattern inside a pattern, `for`, parameters with a value of their own, functions as values, and functions that read or write state: a contract over one of these is left out by name;
+- what a text operation does (that `slice` or `contains` gives the right text): `LumeSource.lean` uses only that the same call gives the same answer;
+- in a contract: a way on which a sum overflows or a division by zero happens stops the program, so nothing is promised of it, and nothing is said of whether it can happen;
 - that a function ends: `LumeSource.lean` and `LumeAsm.lean` say nothing of it; the terms `terminates` of a certificate do;
 - the code of `lcert`: its rules are proven right, that `lcert.src` follows them is only tested;
 - contracts that stay `runtime_checked`, and a cycle budget beyond its comparison;
 - in the models: owners inside records and lists, calls that take owners, a borrow that writes, the collector as a program.
 
 What to do about each one: `build/windows-native/audit/CLAUDE_CODE_NEXT_STEPS_2026-12-22.md`, section 3.
+
+Corrected on 2026-12-22, second version of `LumeSource.lean`: the first one could take a function that calls a function with state, itself not read, for a function of its
+parameters, and so accept a false law about it. Now such a law is left out (`out_wrap`, `out_loops` in the tests). Use only the version that comes with this page.
 
 This page changes with each step. What is not covered is written here, never implied.

@@ -397,7 +397,7 @@ theorem mul_mono (x t y : Int) :
   ⟨fun h => Int.mul_le_mul_of_nonneg_right h.1 h.2, fun h => Int.mul_le_mul_of_nonneg_right h.1 h.2⟩
 
 theorem vdiv_facts (a b : Int) : 0 ≤ a ∧ 0 < b →
-    0 ≤ vdiv a b ∧ vdiv a b ≤ a ∧ vdiv a b * b ≤ a ∧ a < vdiv a b * b + b := by
+    0 ≤ vdiv a b ∧ vdiv a b ≤ a ∧ vdiv a b * b ≤ a ∧ a < vdiv a b * b + b ∧ (a < b → vdiv a b = 0) := by
   intro ⟨ha, hb⟩
   have e : vdiv a b = a / b := Int.tdiv_eq_ediv ha (Int.le_of_lt hb)
   have h1 := Int.ediv_add_emod a b
@@ -407,7 +407,7 @@ theorem vdiv_facts (a b : Int) : 0 ≤ a ∧ 0 < b →
   have h5 := Int.ediv_le_self b ha
   rw [e]
   have h6 := Int.mul_comm b (a / b)
-  exact ⟨h4, h5, by omega, by omega⟩
+  exact ⟨h4, h5, by omega, by omega, fun h => Int.ediv_eq_zero_of_lt ha h⟩
 
 /-- A quotient against a written number `k`: `a` against `k` times the divisor. -/
 theorem vdiv_most (a b k : Int) : 0 ≤ a ∧ 0 < b → (a ≤ k * b → vdiv a b ≤ k) ∧ (k * b ≤ a → k ≤ vdiv a b) := by
