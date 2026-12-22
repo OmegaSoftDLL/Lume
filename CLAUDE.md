@@ -27,6 +27,34 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-22, morning (read this first; what is below is older)
+
+- INSTALLED: still 2026.51.26 = 2d58656a everywhere (C:\Lume, the two homes of this PC, Dell G3 Windows and WSL). 2026.51.27 is NOT installed and NOT in L:\lume: it is the
+  join in L:\lume-j (50 commits on eb020de1; HEAD c445603a when this was written). L:\lume gets it by `git merge --ff-only` only when it is installed (parity).
+- IN THE JOIN (18 agents of round 2 + corrections): arenas, lock guards and lane places as resources (415 part), arena regions [O0020] (413), the arena seal and the owner rule
+  between functions with its run-time look (447 to 449), `secret[T]` (388), precise cells and collections in pieces (387 part, 414, 398), package permissions [E0220] (389),
+  facts for release builds (399 part), @stack_bound on AArch64 / RISC-V and frame records (416, 390), no-heap twins and `--target` deciding the form (444, 443), the UEFI image
+  (442: written, not yet started by a firmware), HTTP/2 in streams (454), uikit / uidraw (455, 446), `lume package user` (394, 410), `lume verify <folder>` (453, 456), the 9
+  failures of the Linux battery of 55c446cb and the 62 of the Mac round (450), the tests lists (451, 452), the manuals EN / PT, CHANGELOG, what-may-break 2026.51.27, the ledger
+  up to 529, `formal/` (the certifier in Lean: the ONLY non-Lume piece, only to check; AGENTS.md says it).
+- CHECKED ON THE JOIN (Windows, this PC): every tool builds; builtins gate 468; wasm selftest; the seed assembles stage 0 (`%TEMP%\e2\seed0b.sh`); the kernel gates (62 + 9 + 19
+  kernels under QEMU). NO battery on any system. The sweep of `lume check` must be run WHOLE after every change of the owner rule (a partial one let 526 through).
+- OPEN IN THE JOIN, each with an agent (2026-12-22 08:30): 526 std/uikit refused by a false [O0011] since 688ec622 (blocks the install); the auditor's live bypasses in safe
+  code (`%TEMP%\e2\AGY3.md`: M2 crash, M10, M9, M7, M8, M4, M11, M13, M15, M17f: rows 367, 369, 372 to 376, 378, 380, 382 reopened); 482 a contract that can never hold gets
+  `Lume Verified`; 508 to 511 the battery finds its tests by folder (owner order: ACER_TESTS_NOT_RUN_2026-12-22.md); 527 to 529 the three LumeClaw reports; 442 the boot under
+  OVMF (installed in the WSL of this PC with the owner's yes); the pass of values of one name (386, 412: commit 10272b14 in L:\lume-m2, NOT joined; it ships off by default if
+  it cannot be shown right against the collector in pieces, secrets, arenas and addresses taken; its texts are commit 0afd56a3 of L:\lume-doc).
+- ORDERS OF THE OWNER, 2026-12-22: correct everything the auditor found; `build/windows-native/audit/CLAUDE_CODE_NEXT_STEPS_2026-12-22.md` and `formal/README.md` in order from
+  section 1; check each item in the code before touching it; never write that something is covered without having run it; do not wait for the battery; Lean on a machine of
+  the owner needs his yes; agy audits only.
+- HOW THE JOIN IS MADE: `%TEMP%\e2\pk1.sh COMMIT..` (cherry-pick, line merge, then word merge; what is left is resolved by hand keeping both sides), `%TEMP%\e2\ag.sh TREE
+  [tool..]` (generated files and tools; lmod BEFORE the driver), the reports and the texts of every agent in `%TEMP%\e2\texts2\`. An agent whose commits conflict in many
+  places rebases them itself on the join HEAD in its own worktree.
+- TO INSTALL 2026.51.27: all of the open list closed and joined, the three checks again (seed, the whole sweep, wasm), a copy of `%TEMP%\e2\chain539.sh` with the new hash and
+  version, parity, the user package for the Dell G3 (now `lume package user`), the homes command to the owner, the messages to LumeDesk and LumeClaw with the DELIVERY hash;
+  then ONE battery on the Acer and a round on the Mac.
+- WORKTREES: L:\lume-m2 .. L:\lume-mn, L:\lume-doc, L:\lume-j: remove when 2026.51.27 is installed and its battery is done.
+
 ## State on 2026-12-21, night (read this first; what is below is older)
 
 - INSTALLED: C:\Lume at 2026.51.26 = 2d58656a (51 tools, 0 differ, channel `daily`). The Dell G3 has it as the package of a user: `C:\Lume` and its WSL
