@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026.51.27
+
+Numbers in brackets are rows of `docs/47-request-ledger.md`. No battery has run this version on any system yet; each line names what its
+own tests covered. `docs/what-may-break.md` lists what can refuse or change a program that worked.
+
+Memory
+
+- Arenas are regions the compiler follows: a reference answered or used after its arena ended, an arena ended while a cell, a global or a running task keeps a reference into it, and a value of a `with alloc` body stored in an older cell or global are [O0020]; `lume check` says the same. docs/61 section 1.1, tests/runtime/arena_region_ok.src, two examples under examples/diagnostics (413).
+- Arena references are sealed: a record written by hand is not a reference (448). The rule of one owner looks at run time at two buffers a program picks when it runs, refuses the forms it cannot follow, takes `buf_addr(b)` for a change, and refuses a circle of functions not settled after 200 rounds (447). A record given up whole or field by field is accepted (449).
+- Arenas, the guards of std/sync and the places of a lane are linear resources with a `Drop`; [O0004] for a resource without `Drop` held over code that may fail in a program that catches failures; `using`, `drop` and `pub resource type` work for resources, `defer drop` drops once, cleanups under a `let` run at a caught failure. Files, sockets, connections, databases and secrets are not resources yet (415, part).
+- The type `secret[T]` with nine builtins (`secret_seal`, `secret_take`, `secret_len`, `secret_eq`, `secret_live`, `secret_reveal`, `secret_declassify`, `secret_wipe`, `secrets_live`) and the diagnostic [C0013]; std/vault keeps its token in it; `keychain_get_secret` (388).
+- The collector reads cells as values: a number inside a list, record or array never keeps memory alive; a false word of the stack keeps one leaf object at most. Stack maps made by the compiler are not done (387, part).
+- Collections in pieces with a time limit: `LUME_GC_PAUSE_MS`, `gc_pause_limit`, `gc_pause_longest`, `gc_pause_total`, `gc_pause_count`; with 95 MB alive the longest pause was 2.2 ms on Windows and 10.8 ms on Linux, against 160 to 195 ms for a whole collection. The step that reads the roots is not cut. Windows gives freed chunks back to the system (398, 414). Not run on macOS.
+- `[permissions]` in lume.toml: a package under `lume_modules` uses unsafe code only when the project grants it ([E0220]; [W0020] for a permission nothing uses); `lume audit unsafe` lists the dependencies and their permissions; std/depperm, scripts/depperm_selftest.src (389).
+- Checks the certificate kernel proved unnecessary are not made (`LUME_PF`, `--profile release|ship`): overflow tests in integer fast paths and range tests of buffer indexes; the certificate `<out>.facts` is checked again by `lume verify-cert`; `lumec --facts-ask`, lcert `@facts`, scripts/proven_facts_selftest.src. No gain in time was measured (399, part).
+- Docs: the memory-safety table Lume and Rust with the test of each row (README, docs/61), held by the claims gate; a text for the GitHub description. Not published (391, 417).
+
+Kernels and code without a heap
+
+- `@stack_bound` on AArch64 and RISC-V (lstackw); lstack accepts the exits that run cleanups; records, tuples and fixed lists live in the frame of `@no_alloc` functions (390, 416).
+- `--target` decides the file format on every host (443). Functions called from no-heap code have no-heap twins; [E0210] knows the range of a mask and of a short read (444). The UEFI image of a kernel is written with a loader in Lume and checked as a file; no firmware has started it (442, part).
+- `lume verify` of a bare-metal kernel no longer fails at the test step with status 127; `lume test` of a kernel runs nothing on the host.
+
+Tools
+
+- `lume package user`, `lume self update --from <package>`, `native_installer --user`, std/userpkg: a package carries MANIFEST.sha256 and VERSION.sha256 and is checked before and after it is put in place; the version before goes to `previous` (394, 410). The package is not signed.
+- `lume check` keeps what it read of the imports per set of imports: parsing a second file with the same imports takes half the time (1.7 s to 0.9 s inside lcaas) and its first check looks at its own functions only; certify uses it too (422). A whole check under 2 s was not shown.
+- `lume verify <folder>` (456). `unsafe fn` may be written under `when` (452). run.sh runs 46 test files more (451).
+
+Library
+
+- Streams: HTTP/2 by ALPN with flow control, gzip and deflate opened as they arrive with a bound, `inflate_stream`, `inflate_stream_step`, `inflate_stream_done`, `tls_alpn`, `http_protocol`, `sse_protocol`; on Windows a child sees the variables set with `os_setenv`. Tested against the httpd of Lume, Node and, with LUME_TEST_NET=1, public servers; not on macOS (454).
+- std/uikit: Markdown reference links and footnotes; shortest differences in linear space with keys n and p; a terminal with OSC 52, reflow and a size that follows its box; marked text across virtual rows; the accent of the system in the default theme; sources with a period; test functions that drive real windows; the gallery tested tab by tab on Windows and Linux (455).
+- std/uidraw: the software painter on Linux is 5 times faster and paints only what changed; colour emoji (std/uiemoji); IBus and AT-SPI on X11 (std/dbus); the macOS back end was reviewed and has not run on a Mac; three paint builtins `buf_bgra_fill`, `buf_bgra_cover`, `buf_bgra_over` (446).
+- std/winsys: `win_com_start`, one form of COM for every module; drops and drags work after WinRT and audio calls.
+- macOS: a confined program starts again (the box may read the folder `/`, the tools of Xcode and the Ruby, Perl and Python libraries of the system); `qt_save_dir` writes its files on macOS; seven tests that 2026.51.26 left wrong are right again.
+
+Fixed
+
+- `lume build --incremental` failed at the link in 2026.51.26; it builds whole, and says so, for a module with cleanups or for function values in two modules.
+- `@stack_bound` on a function with `requires` was always [E0211] in 2026.51.26; `@stack_bound` accepts functions that can fail.
+- "constructor 'X' is not declared" after `use` of a library module with types (392).
+- `lume check` after an edit failed with [R0200] `_tyann_` in a program with a typed `let`; `lume check` of a program with `shard` stopped with E0002; `lume check` and `lume build` disagreed on the effects of a function of std/tensor in a program with an `impl IntoIter` that reads a file.
+- An `async fn` with a declared type that makes, resolves and awaits its own promise was refused with [E0200]; a function `/ {net}` may call `http_get`, `http_post` and `http_open` again.
+- certify with `LUME_CHECK_STATE=off` wrote files named `off` and `off.1`; a false [T2001] in tests/language/dbtable_cases.src (445).
+- A compile-time `buf_copy` inside one buffer gives what the run-time one gives. tests/memory/library_memory_ok.src did not compile ([E0200]); README counted 26 gates of 30.
+- std `vex_simd_hardware_add4_sum` is certified again; the lock of examples/apps/lume_os agrees with its sources.
+- The manual: 10 sentences that were not true were corrected (453, part).
+
 ### Added
 
 - std/uikit: native desktop screens written in Lume, the same on every system: declared views with keyed updates, layout in integers, widgets, text editing, virtual lists and tables, code in colours, Markdown, differences, a terminal, a canvas, charts, a board, themes, an accessibility tree and tests without a window; `uikit_run`; examples/ui/gallery. std/uidraw opens the windows: Direct2D, WARP or GDI on Windows, the X11 protocol written in Lume on Linux, AppKit on macOS (not yet run on a Mac); std/uiraster paints without help of the system (ledger 420).

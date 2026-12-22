@@ -224,7 +224,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   - `mem_pack(s)` / `mem_unpack(b)`   Compress cold data (LZ4 block format, corrupt input stops)
   - `arena_freeze(a)` / `arena_thaw(a)`   Compress an arena; a frozen page returns on first touch
   - `arena_mark_secret(a)`, `@secret fn`   Secrets never reach the compactor ([C0009])
-  - `arena_reset(a)` / `arena_destroy(a)`
+  - `arena_reset(a)` / `arena_destroy(own a)`
   - `heap_stats()`               Query live heap allocations and bytes
   - `lume run --memory <file.src>` Measure peak RSS memory in KB
 

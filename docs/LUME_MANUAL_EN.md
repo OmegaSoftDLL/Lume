@@ -364,8 +364,15 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
   `&`, [O0001] used after `own`. Take a copy with `buf_slice(b, 0, buf_len(b))`, or use one name. A connection kept in a record and used
   by its own name as well (`let s = {db: db}`, then `db` and `s.db`) is the usual case: use one name (`s.db`), not a copy, because a copy
   of the state of a connection is another connection.
-  Not seen by the rule: an element chosen by a number and what an unknown function value answers, in code without annotations; places
-  deeper than three names; a function with more than 12 parts (only the first name is kept); `buf_addr` under `unsafe`; `buf_shared`,
+  Buffers the program picks when it runs. `xs[i]`, what a function value answers and a part more than three names deep may be the
+  same buffer as another one. Give each a name with `let`: the program compares the two when it runs and stops with
+  `'a' and 'b' of 'f' are the same buffer` before anything is changed. Without a name the compiler refuses the change it can see
+  ([O0013], [O0011]): `buf_set(xs[i], 0, 1)` while `let b = xs[j]` is used after it, two elements of a list written straight into a
+  record or a call that changes one while it uses the other, a top-level record with two fields holding one buffer given to a
+  function that copies between them. `buf_addr(b)` counts as a change of `b`. Functions that call each other are worked out
+  together; a circle not settled after 200 rounds is refused with [O0013].
+  Not seen by the rule: two places without names, both inside larger values, given to a function that changes a buffer deep in one
+  parameter and uses one deep in another; a function with more than 12 parts (only the first name is kept); `buf_shared`,
   signals, cells and arrays, which are shared by design.
 - Borrows, resources and tasks are followed through helpers, closures and containers. The origin of a borrow goes through functions,
   constructors and containers; it cannot be kept in an rc, arc, cell, signal, a value of the top level or a channel, also when a helper
@@ -374,13 +381,20 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
   with `own`. A task of the same process (`scope s` / `s.spawn`) may use arc, cell, signal, mutex and chan, but not rc ([S0001]: use arc);
   `par for` and other processes also refuse cell, signal, weak and ptr. The locks and linear sends are followed through named closures
   and methods ([E0305], [E0306]).
+- Resources of the library. Arenas (`Arena`), the guards of std/sync (`Guard`, `ReadGuard`) and the places of a lane (`LaneSlot`) are
+  resource types with `Drop`: losing one is [O0004], and a failure releases it. Take a lock with `using g = m.lock()` (also
+  `l.read()`, `l.write()`), or give it back with `drop(g)`. `using x = <resource>`, `drop(x)` and `pub resource type` work for every
+  resource type; `defer drop(x)` drops once. A resource type of yours without `impl Drop`, in a program that catches failures, must
+  be released by a `defer` before code that may fail ([O0004]). Files, sockets, pipes, connections of tls / http / httpd, databases
+  and the lane itself are still plain numbers: the compiler does not report one that is never closed.
 - A weak reference never keeps the value alive. When the last owner is dropped, or when no rc or arc is reachable any more and a
   collection has run, `w.upgrade(d)` answers `d`, and it stays that way. `downgrade`, `set` of a signal and `resolve` of a promise that are
   given another kind of value stop with a message; `get` then answers the value itself and `upgrade(d)` answers `d`. An array has 0 to 2^40 places.
 - When a `try` takes a failure, every block between the two is left as if it had ended: its `defer`, `errdefer`, `using` and `drop`
   run, the last one first, each once. A cleanup that fails does not stop the others, and the message is that of the first failure. When
   nobody takes the failure its message is written, they run the same way, and the program ends with status 3; an abandoned generator and
-  `@freestanding` code have none.
+  `@freestanding` code have none. Cleanups written under a `let`, `if` or `match` run too. After a failure that no `try` takes, the
+  cleanups run under the frame that failed; `@stack_bound` does not count their stack.
 - `spawn(e)` in a `scope` is a task, waited for where its value is used. `shard i in a..b => e` is the sum of e for a <= i < b, in
   processes; without a range it is [P0002].
 
@@ -410,6 +424,7 @@ fn twice(a: int) -> int
 - `ptr[T]`: `p.read()`, `p.write(v)`, `p[i]`, `p + n` (n values), `p - q`, `p.is_null()`, `p as ptr[U]`, `p as int`, `b.as_ptr()` of a buffer, `p.text()`. `rawptr` points to anything, `cstr` is a text of C,
   `null` points nowhere, `size_of[T]()` is the size. A field is read and written through the pointer.
 - Reading, writing, moving a pointer, an `asm` and a call of an `unsafe fn` are [E0201] outside of `unsafe`. `/ {unsafe}` in the row of a function says the same of the whole of it.
+  `unsafe fn` is accepted under `when`, `elif` and `else`: it belongs to the branch that is kept. Inside `impl` it is not accepted yet.
 - `unsafe` is required for whatever reads or writes at an address, calls the system or calls a function of C: `mmio_volatile_*`, `port_*`,
   `mem_copy` / `mem_set`, `sys_call`, `buf_shared`, `atomic_xadd64`, `cmem_*`, `arena_alloc`, `text_wipe`, `vga_puts` / `vga_fill_row` /
   `vga_scroll_up`, a function of C and a `pub extern` function without a body. The error [E0201] is at the call. Write `(unsafe f(..))`
@@ -486,7 +501,21 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             budget (default 120 s, or 600 s for a large bundle) for a slow prove/certify. A file whose unproven
             obligations all belong to IMPORTED modules passes its certify step (the line names them: `[not proven
             in imported modules: ...]`); the imported module fails on its own line. A contract or law the prover
-            leaves open is put to the certificate kernel before it is reported `runtime_checked`.
+            leaves open is put to the certificate kernel before it is reported `runtime_checked`. A folder stands for the
+            sources under it. `lume test` of a bare-metal kernel (`@target(freestanding)`) runs nothing on the host: 0 tests
+            when it has none, a refusal with status 3 when it has, so `lume verify` of a kernel no longer fails at the test step.
+- A function with `requires` and no `ensures` has no obligation of its own: its precondition is checked at each call, and
+            `total_obligations` does not count it. A certificate of an older version that carries such a row is [K0012].
+- Checks the kernel proved unnecessary. With `LUME_PF=on`, and for `lume build --profile release|ship`, the compiler asks the
+            certificate kernel (lcert) about every `+ - *` and every `buf_get` / `buf_set` / `buf_get_u64le`: given the tests,
+            the `requires` and the sized parameters on the way, can the result overflow, can the index leave the buffer?
+            Where the kernel proves it cannot, the overflow test is left out of the integer fast path and the range test of
+            the index is left out; everywhere else the check stays. `<out>.facts` lists each removed check with its proof
+            term, and `lume verify-cert <out>.facts` proves them again. `LUME_PF=off`, `--critical` and
+            `--keep-proven-checks` turn it off. Such a build takes one more compiler pass and one lcert run and does not use
+            the build cache. The program prints the same with and without it. No gain in speed was measured (27 of 98 places
+            proven in the test programs; the times were within noise). Not used by `--incremental`. The check of the facts is
+            in the driver: `lumec` run by hand believes the facts file it is given.
 - `lume pkg publish|add|resolve|install [--store=DIR | --registry=URL|DIR|git+URL] [--cache=DIR] [--offline] [--allow-http] [--locked|--update] [--allow-failing]`, `lume pkg add NAME --git=URL [--rev=REV]`, `lume pkg keygen|pubkey [FILE]` package versions: remote registries (HTTPS index, archives SHA-256-checked before extraction, git dependencies pinned in lume.lock, offline installs from the cache), store with tests and proofs, `^`/`~`/`>=`/`<` requirements, transitive resolution, lume_modules/, lume.lock honoured on later installs, refused when a package's own tests or proofs fail;
   `lume pkg audit [dir]` checks the lock file hashes and the package proof certificate.
 - `use std/hash|csv|utf8|datetime|regex|deflate|zstd|http|tls`  standard library: digests, CSV, UTF-8, dates and zones, regex, gzip / zlib, Zstandard, HTTP and HTTPS.
@@ -561,6 +590,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   fields, a record 8 bytes plus its values, and a constructor without fields is one static cell.
 - Builtins & `use arena`:
   - `let a = arena_new(65536)`   Create a scoped region arena
+  - An arena is a resource (type `Arena`): the compiler refuses a program that loses one ([O0004]), and a failure releases it.
+    End it with `arena_destroy(own a)`, `drop(a)` or `using a = arena_new(n)`; a use after the destroy is [O0001].
+    `arena_handle(a)` gives its number; `(unsafe arena_adopt(h))` and `(unsafe arena_release(own a))` are for a handle that C owns.
+    A parameter that receives an arena is typed `a: Arena`.
   - `mem_pack(s)` / `mem_unpack(b)`   Compress cold data (LZ4 block format, corrupt input stops)
   - `arena_freeze(a)` / `arena_thaw(a)`   Compress an arena; a frozen page returns on first touch
   - `arena_mark_secret(a)`, `@secret fn`   Secrets never reach the compactor ([C0009]); a secret arena is zeroed by `arena_reset`
@@ -573,14 +606,33 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     `arena_put_text(r, i, s)`, `arena_text(r, i, n)`, `arena_fill(r, i, n, v)`; `arena_sub(r, i, n)` is a part
     of it. Every use is checked: after `arena_reset` or `arena_destroy`, or past an end, the program stops with
     status 12. `arena_alive(r)` says 1 or 0 without a stop. `arena_u64` and `arena_i64` give the same 64 bits.
-    `arena_alloc` answers a raw address and is called inside `unsafe`.
+    `arena_alloc` answers a raw address and is called inside `unsafe`. The key of a reference is a seal only the arena makes:
+    a record written by hand in its place stops with status 12.
   - `with alloc = a in body` (a from std/arena `arena_new`): what the body creates belongs to the arena until
-    the body ends. The result, and anything stored outside, stays valid; the rest is freed and zeroed at once,
+    the body ends. The result of the body is its way out: it stays valid, the rest is freed and zeroed at once,
     also when a try outside catches an error. All the bytes the body asks for count in the capacity; past it the
     program stops with exit 12. With `arena_mark_secret` its memory is also locked, so it does not go to the swap
     file (Linux, Windows, macOS), and is left out of core dumps on Linux and of Windows Error Reporting. A system
     may refuse; the program goes on. The end looks at the whole live heap: use it around a piece of work, not in a
     tight loop. The value given must be a live arena of std/arena: any other stops with 'invalid arena handle', exit 12.
+  - Regions. The compiler refuses with [O0020] what the text shows leaving a region: a reference into an arena (`arena_take`,
+    `arena_sub`) that a function answers, reads or writes through after it reset or destroyed that arena; an arena ended while a
+    cell of the caller, a global or a task not awaited holds a reference into it; a value made inside a `with alloc` body stored in
+    a cell or a global older than the body. Copy the bytes out first (`arena_text`, `arena_get_buf`), leave the arena to the caller,
+    or answer the value as the result of the body and store it after. What the text does not show (an arena ended on one side of
+    an `if`, a reference through a function value, a method, a map, an array, a channel) is checked when the program runs: a dead
+    reference stops it with status 12, a value of a body that is still reached lives on.
+  - `secret[T]` (T: `buf`, `str`, `int`) is a value that cannot leak by accident. `secret_seal(v)` copies v into locked memory;
+    `secret_take(b)` also zeroes the buffer b. It cannot be printed, put in a text, compared with `==`, computed with, used in
+    `if` / `match` / an index, or stored anywhere not declared `secret[T]` ([C0013]). Read it with `secret_len(s)`,
+    `secret_eq(a, b)` (constant time) and `secret_live(s)`; open it only with `(unsafe secret_reveal(s))` (the bytes in place, still
+    under the constant-time rules [C0009]) or `(unsafe secret_declassify(s))` (a plain value); `lume audit unsafe` lists every
+    such place. It is zeroed by `secret_wipe(s)`, at the end of the scope that made it, when its last name goes, and before the
+    handler of a failure caught by `try`. `secrets_live()` counts the live ones. `LUME_WIPE=off` at the compilation turns off only
+    the wipe at the end of the scope. Not covered: a value of unknown type is stopped only when the program runs; a secret sealed
+    before a `try` whose last name was in the frames that failed waits for the next collection; a `secret[int]` and a text of at
+    most 7 bytes are plain machine words once revealed. Of the library, std/vault keeps its token in a `secret[str]` and
+    `keychain_get_secret` answers one; the keys of tls, jwt, session, cookie, kms and password are still plain values.
   - Keys. After every `crypto_` builtin and after the outermost function that handles a secret (a parameter `secret` or
     `secret_*`, `@secret`, `ct_*`), also when it stops with an error, the stack it used and the registers are zeroed.
     `let secret_k = ..` zeroes a new text or buffer at the end of its scope when nothing else has it. `buf_wipe(b)` zeroes a
@@ -589,7 +641,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     yet read included.
   - The memory of a frozen arena may be given to the system or to C: its page comes back first. What a frozen arena stores
     counts in `LUME_HEAP_CAP`, and `arena_freeze` answers 0 when it does not fit.
-  - `arena_reset(a)` / `arena_destroy(a)`
+  - `arena_reset(a)` / `arena_destroy(own a)`
   - `heap_stats()`               Query live heap allocations and bytes
   - `lume run --memory <file.src>` Measure peak RSS memory in KB
   - `LUME_CPU=plain` in the environment of a program keeps the crypto_ and colour builtins from the AES, SHA and
@@ -606,6 +658,15 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     with exit 12. A number from 16 to 4194304 also makes the mark stack that many bytes, so that it runs full. Any other
     value stops the program with exit 12; an empty value is a variable that is not set. A collection takes about four times as long
     (3.5 to 5.3 times, measured on Windows over heaps of lists of numbers and of texts).
+  - Short pauses. By default a collection is one pause. `LUME_GC_PAUSE_MS=5` (1 to 60000), or `gc_pause_limit(5)` from std/arena,
+    makes the collector work in pieces between the allocations of the program, each piece about that long; a piece is never cut
+    inside one step, and the step that reads the stack grows with the depth of the calls, so the limit can be passed.
+    `gc_pause_limit(0)` goes back to whole collections; it answers the old limit. `gc_pause_longest()` and `gc_pause_total()`
+    answer nanoseconds, `gc_pause_count()` the pauses since the limit was last set. Measured with 95 MB alive and a limit of 2 ms:
+    a whole collection 162 to 195 ms; in pieces the longest was 2.2 ms on Windows and 10.8 ms on Linux. Not run on macOS.
+  - A number or a short text inside a list, record or array never keeps memory alive, whatever its value. The stack is still
+    read word by word: a word there that looks like an address keeps one object at most, and nothing that object points to.
+    On Windows freed memory past the reserve leaves the commit charge of the process.
 
 ## 5.3 Tamper-Evident E-Capsules (`std.capsule` & `lume capsule`)
 - Seal execution traces, inputs, outputs, and SHA-256 digests into reproducible capsules:
@@ -867,9 +928,17 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     `mem.ring(n)` takes 1 to 8188 numbers. The stack of a kernel is 64 KiB and its BSS at most 172032 bytes.
   - `@stack_bound(N)` before a function: with everything it calls, the function needs at most N bytes of stack, or the build
     fails with the measured number ([E0211]). The function is `@no_alloc` as well, and so is everything it calls ([E0210]): a
-    collection would use stack nobody counted, so a number parameter has its range in a `requires`. x86-64 Linux, Windows,
-    macOS and kernels; refused on other targets and with `--protect` ([E0212]). Signals, interrupts and the path of a program
-    that is ending (its message, its cleanups) are not counted.
+    collection would use stack nobody counted, so a number parameter has its range in a `requires`. Checked on x86-64 (Linux,
+    Windows, macOS, kernels), AArch64 and RISC-V: the build reads the code it wrote. On AArch64 and RISC-V a self call is a
+    call, so a recursive function has no bound there. Other targets and `--protect` answer [E0212] by name. Signals,
+    interrupts and the path of a program that is ending (its message, its cleanups) are not counted. Functions with
+    contracts and functions that can fail are measured (2026.51.26 refused them). `lume stack` reports x86-64 only.
+  - Inside `@no_alloc`, a record, tuple or list of fixed size held by `let` / `var` lives in the frame (one slot per field or
+    item, counted by `lume stack`); a computed index is checked; using it as a whole value (passing, returning, matching it)
+    is [E0210]. [E0210] knows that `bit_and(x, MASK)` is 0..MASK and that a read of 8, 16 or 32 bits has the range of its width.
+  - Functions called from an interrupt handler are compiled a second time as no-heap code; `lume stack` bounds the handler
+    with them. Inside them a result past 63 bits, or a text made by `str`, stops the program with a message.
+    `buf_get_u64le` in a handler is still refused ([E0200], `alloc`).
 - Failure:  `ctfail(msg)` (prints message to stderr and exits with non-zero code)
 
 ## 6.2 Standard Library Modules (`use <module>`)
@@ -922,10 +991,19 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
 - `use std/http`       An answer read by pieces: `http_open(method, url, headers, body, ms)` answers when the headers came,
                        `{ok, status, headers, why, err}`; `http_read(s, ms)` gives the next piece, `{k, data, why, err}` with k
                        "data", "none" (nothing came in that time; ms 0 does not wait), "end" or "error"; `http_close(s)` at
-                       any time. Plain and TLS, HTTP/1.1. The request says `Accept-Encoding: identity`: an answer that comes in gzip
-                       or another encoding is refused (why "encoding"); with an Accept-Encoding header of the program the pieces
-                       are the bytes as the server sent them. The head of an answer has at most 262144 bytes, at most 5 redirects
-                       are followed, and the body has no limit. Not run on macOS.
+                       any time. Plain and TLS. A stream (`http_open`, `sse_open`, `loop_http`, `loop_sse`) uses HTTP/2 when the
+                       server chooses it (ALPN, one stream per connection, no h2c, no trailers) and opens gzip and deflate bodies
+                       as they come; br and zstd are refused. Options (`http_open_with(method, url, headers, body, o)`, start
+                       from `http_options()`): `protocols` ("h2,http/1.1"; "http/1.1" for the old behaviour), `encoding`
+                       ("gzip, deflate"; "identity" for none). `http_protocol(s)` / `sse_protocol(s)` say "h2" or
+                       "http/1.1". Over HTTP/2 header names come in lower case and there is no reason phrase;
+                       `http_header(s, "content-encoding")` still says gzip. A slow reader holds the server: memory does not
+                       grow. The head of an answer has at most 262144 bytes, at most 5 redirects are followed, and the body
+                       has no limit. Tested against the server of Lume, Node and, with LUME_TEST_NET=1, public servers; not
+                       run on macOS. `use std/deflate`: `inflate_stream(kind)`, `inflate_stream_step(z, data, max_out)` ->
+                       `{z, out, k, err}` (k: need, more, end, error), `inflate_stream_done(z)`. `tls_alpn(conn)`: the protocol
+                       the server chose. On Windows `os_setenv` / `os_unsetenv` also change the environment of the system, so
+                       every child sees the variable.
 - `use std/sse`        A stream of events (Server-Sent Events): `sse_open(method, url, headers, body, sse_options())`,
                        `sse_next(s, ms)` gives `{k, event, data, id, err, why}` with k "event", "none", "end" or "error",
                        `sse_close(s)`. `again` in `sse_options()` makes the connection again with the header Last-Event-ID
@@ -946,10 +1024,34 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                        Only what changed is laid out and drawn again. Modules by theme: `uiparts` (buttons, menus, tabs, dialogs),
                        `uitext` (fields, an editor), `uilist` (virtual lists, tables, trees), `uicode`, `uimd` (Markdown, by
                        pieces), `uidiff`, `uiterm` (with `std/pty`), `uicanvas`, `uichart`, `uiboard`. Tests run without a window:
-                       `ui_test`, `ui_click_at`, `ui_keys`, `ui_said`. See examples/ui/gallery. Run on Windows only.
+                       `ui_test`, `ui_click_at`, `ui_keys`, `ui_said`; `ui_press`, `ui_keys` and `ui_type` also drive an app
+                       opened with `ui_open` on a real window. std/uimd reads links by reference and footnotes. std/uidiff gives
+                       the shortest difference up to 4000 changes; keys n and p go to the next and previous change. std/uiterm:
+                       OSC 52 writes the clipboard (reading only after `ui_term_clip_read`), lines flow again on a new width,
+                       `ui_term_follow(t, fn(cols, rows))` makes the terminal take the size of its box. Marked text may cross the
+                       rows of a long list. The default theme takes the accent colour of the system (`ui_theme_accent`,
+                       `ui_system_accent`). `ui_source` without handles is asked every 16 ms; `ui_source_every` sets the time.
+                       See examples/ui/gallery. Run on Windows and on Linux (WSL, Xvfb); nothing run on macOS. Not tried: a
+                       real input method, a screen reader, dragging with a mouse, the accent of a real GNOME / KDE / macOS
+                       desktop (only the parsers are tested), OSC 52 against the real Windows clipboard.
 - `use std/uidraw`     Opens windows on Windows (Direct2D, WARP or GDI), on Linux through X11 written in Lume (also under Wayland
                        via XWayland) and on macOS through AppKit (not yet run on a Mac). Outside Windows the picture is painted
-                       by `std/uiraster` and `way()` answers `soft`; `drag_start`, `a11y` and `ime_at` answer 0 there.
+                       by `std/uiraster` and `way()` answers `soft`. On Linux and macOS a draw of everything paints only where
+                       the list differs from the last one, when both begin with an opaque box over the window (a whole repaint
+                       took 81.6 ms before and 13.2 to 15.4 ms now; nothing changed: 0.4 to 0.6 ms). Emoji are drawn in colours
+                       from a system font with COLR version 0 layers or CBDT / sbix pictures (std/uiemoji; COLR version 1, SVG
+                       and joined sequences are not done). On X11 keys go first to IBus (`LUME_IME=off` turns it off), `a11y`
+                       publishes the tree through AT-SPI (std/uidraw_a11y, std/dbus) and `theme()` answers accent 0;
+                       `drag_start` answers 0 on X11 and macOS, `a11y` and `ime_at` answer 0 on macOS. No real ibus-daemon,
+                       Fcitx or Orca was tried.
+                       `buf_bgra_fill(dst, doff, n, color, rows, stride)`, `buf_bgra_cover(dst, doff, mask, moff, n, color, rows,
+                       dstride, mstride)` and `buf_bgra_over(dst, doff, src, soff, n, opacity)` paint rows of BGRA pixels; each
+                       answers the pixels it went over, or -1 for a wrong argument.
+- `use std/winsys`     `win_com_start()` starts COM on the thread in the single-threaded form and answers 1, 0 when the thread
+                       was already put in the multithreaded form by somebody else, or -1. Every module of the library that
+                       needs COM or WinRT (winsys, audio, webauthn_plugin) starts it this way, so windows take drops and start
+                       drags whatever the program used before opening them. A program that calls CoInitializeEx itself should
+                       call `win_com_start()` instead.
 - Failures and cleanups. A failure runs every `defer`, `errdefer` and Drop of the blocks it leaves, last first, once each. When
                        a try takes it, they run before the code after the try. When nobody takes it, the message is written
                        first, then they run, and the program ends with status 3; a cleanup that fails changes neither. They do
@@ -958,9 +1060,14 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                        `H ! E`, `?`, `??`, `catch` and names of the whole program; an `rc` inside an enum or a global may not
                        reach a task.
 - Kernels and targets. `--target x86_64-none-ihex` of a `@target(freestanding)` program writes its disk image (the one of
-                       `-o NAME.kernel`) as Intel HEX from address 0. `x86_64-uefi-pe` and `lume package uefi` refuse a kernel
-                       by name, and so do the targets of other machines; `--target x86_64-none-raw|mbr` refuses a program that
-                       is no kernel. In `@interrupt` and `@no_alloc` functions and in the handlers of a kernel a number never
+                       `-o NAME.kernel`) as Intel HEX from address 0. `--target x86_64-uefi-pe` and `lume package uefi` write a
+                       UEFI image of a kernel with a loader written in Lume; the file is checked as a file, and no firmware
+                       has started it in Lume's tests yet (the build says so; `package uefi` answers
+                       `"started_by_a_firmware_in_tests":false`). The targets of other machines refuse a kernel by name;
+                       `--target x86_64-none-raw|mbr` refuses a program that is no kernel. `--target` decides the file format
+                       on every system and wins over the output name: `-o x.exe --target x86_64-linux-elf` writes an ELF, and
+                       a library name that contradicts the target is refused.
+                       In `@interrupt` and `@no_alloc` functions and in the handlers of a kernel a number never
                        becomes a heap cell: a 64-bit register read, or a result of `+ - *`, that needs more than 63 bits stops
                        the program with a message (read such a register in two halves with `mmio_volatile_read32`). `@no_alloc`
                        code may call `mmio_volatile_read64`. A handler may say `/ {interrupt, unsafe}`.
@@ -1472,7 +1579,14 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   reports explicit `subset` classifications (`"full-core"`, `"pe64-gui-template"`,
   `"verified-core-subset"`).
 - `lume mir <target> <source.src>`                  Inspect target-independent SSA `LumeMIR`.
-- `lume package apk|ipa|iso|uefi <src> -o <out>`    Build store/bootable images in one command.
+- `lume package apk|ipa|iso|uefi <src> -o <out>`    Build store/bootable images in one command. `uefi` of a kernel writes
+                                                    an image with a loader written in Lume; no firmware has started it in
+                                                    Lume's tests yet.
+- `lume package user [--from <tree>] -o <folder | file.tgz> [--delivery <text>] [--level 1..9]`  The installation of a person
+                                                    who writes programs: the tools, the library (`use std/..`), stdlib, the
+                                                    examples, the manual and DELIVERY.txt, with MANIFEST.sha256 and
+                                                    VERSION.sha256; no test, no seed, no maintenance script. The package
+                                                    is not signed: give its SHA-256 to `lume self update` with `--sha256`.
 - `lume package docker <src> -o <image.tar>`        A container image with the program, compiled for Linux on any system; no
                                                     Docker is needed to make it. `docker load -i image.tar`, `podman load` and
                                                     `skopeo copy oci-archive:image.tar ...` read it. `--name shop:1.0`,
@@ -1649,6 +1763,14 @@ named by LUME_TEST_BROWSERS.
                                          them, are checked again; a changed type, constant or attribute checks
                                          everything. The answer is the one of a full check. `--full` and `--json`
                                          check everything, and so does LUME_CHECK_STATE=off in the environment.
+                                         `lume check` and `lume certify` also keep, per set of imported modules, what
+                                         reading those modules gave (build/cache/check, files imp-*, at most 12 sets): a
+                                         second file with the same imports, or the same file after an edit, reads them
+                                         from there and checks only its own functions. LUME_CHECK_KEEP=<folder> names
+                                         another folder; LUME_CHECK_KEEP=off or LUME_CHECK_STATE=off keeps nothing;
+                                         LUME_CHECK_KEEP_PROOF=1 reads the program both ways and stops if they differ.
+                                         Imports under 100 KB are not kept. Measured inside lcaas on Windows: reading
+                                         1.7 s -> 0.9 s; the whole command was not shown under 2 s.
                                          A large program is checked by up to three processes, as many as the free memory
                                          allows; LUME_CHECK_PROCS=1, 2 or 3 decides instead. --timings says why when
                                          everything had to be checked again.
@@ -1697,6 +1819,18 @@ named by LUME_TEST_BROWSERS.
                                          that version without a failure (--linux=FILE --windows=FILE), once a week
                                          (--urgent=REASON for a correction); --back returns to one that was stable.
   lume channel check | breaks | remove <name>   Every file against its SHA-256; what may break in it; takes it away.
+                                         An installation that has VERSION.sha256 and MANIFEST.sha256 keeps its versions in
+                                         `<installation>/versions`.
+  lume self update --from <package> [--prefix <dir>] [--sha256 <hex>]   Puts a package of `lume package user` (a folder with
+                                         MANIFEST.sha256, or a .tgz / .tar.gz) on a machine: it is opened beside the
+                                         installation and every file checked against the list; the version before goes
+                                         whole to `<prefix>/previous` and a tool that runs keeps running; when anything
+                                         fails nothing is changed. Without a package the update still needs
+                                         scripts/install.src of a checkout. LUME_INSTALL_WAIT: seconds to wait for
+                                         commands that run from the folder (600), or `no`.
+  lume self verify                       Checks an installation against its MANIFEST.sha256, with no outside program.
+                                         In a source checkout it answers `sha256 mismatch` for the driver: not looked into.
+                                         `native_installer --user --prefix <dir>` makes the package and puts it in place.
   lume db new <name>                     Writes the next file of the folder `migrations` (--dir=): NNNN_name.sql
                                          with the parts `-- up` and `-- down` (`-- down: none`: no way back).
   lume db up [N] | down [N] | status     Applies what is missing, undoes the last one (or N), shows the state. The
@@ -1730,7 +1864,20 @@ named by LUME_TEST_BROWSERS.
   lume expand <source.src>               The program after its macros, its `when` and its `comptime` blocks (`--target <target>`)
   lume audit unsafe <source.src> [--all] [--json] [--deny]  Every line of the program with unsafe code (`unsafe`, `asm`,
                                          functions of C, calls of the system, addresses, the chameleon, memory at an
-                                         address), and how many each module of the library has; --deny: status 1 if any
+                                         address), and how many each module of the library has; --deny: status 1 if any.
+                                         It also lists each dependency under `lume_modules`, what it uses and what the
+                                         project grants it (three more keys with --json).
+  [permissions] in lume.toml             A package under `lume_modules` that uses `unsafe`, assembly, a function of C, memory
+                                         shared with other processes, memory at an address, a call of the system or foreign
+                                         code builds, checks and tests only when the lume.toml of the PROJECT grants it, by
+                                         name and kind, in one line: `fastbuf = ["unsafe", "raw"]` under `[permissions]`.
+                                         Kinds: `unsafe`, `asm`, `c`, `shared`, `raw`, `system`, `foreign`. A missing kind
+                                         is [E0220] at the place in the package, with the line to write; a kind nothing
+                                         uses is the warning [W0020]. A package reached through another needs its own
+                                         line, and a package may not `use` a file outside its folder. `lume pkg install`
+                                         runs the tests of a package only when its permissions are granted. Not covered:
+                                         foreign code named as a value (`let f = chameleon_run`); links out of
+                                         `lume_modules` are not followed.
   lume exports <source.src>              The functions another module can call in that file (not `priv`, not a
                                          test): the signature as written and the `##` comment above each one.
   lume manual ai for [<word>]             For each need, the module to use and what goes along in the deployment
@@ -2170,8 +2317,13 @@ print run_lumeputer_demo()
 | `[E0200]` | Algebraic Effects    | Impure operation (`io`, `fs`, `net`, `arena_new`, `embed`) called inside a `/ pure` function. Remove `/ pure` or add the required effect to the function signature. |
 | `[O0001]` | Ownership / Borrow   | Use-after-move, double-close of file handle, or conflicting mutable borrow (`mut`). Clone or restructure ownership scope. |
 | `[E0201]` | Unsafe               | Memory at an address, a call of the system or a function of C used outside `unsafe`. Write `(unsafe f(..))`, or `/ {unsafe}` after the parameters; `lume fix --unsafe FILE` writes the word, then review each line. |
-| `[O0011]` `[O0013]` `[O0014]` | Buffers, one writer | A buffer given twice to a call that changes it, used after a change through another name, or changed through `&`. Use one name, or copy plain data with `buf_slice(b, 0, buf_len(b))`. |
-| `[E0211]` `[E0212]` | Stack Bound | The function needs more stack than its `@stack_bound(N)` (the message has the number), or there is no x86-64 code to measure. Raise N or cut the calls; remove the attribute for other targets and `--protect`. |
+| `[O0011]` `[O0013]` `[O0014]` | Buffers, one writer | A buffer given twice to a call that changes it, used after a change through another name, or changed through `&`. Also: two elements a program picks when it runs (`xs[i]`, `xs[j]`) written without names into a call or a record that changes one while it uses the other ([O0011]); a change of `xs[i]`, or `buf_addr(b)`, while another name of the same buffer is used after it ([O0013]); a circle of functions not settled after 200 rounds ([O0013]). Use one name, give each pick a name with `let` (the program then compares them when it runs), or copy plain data with `buf_slice(b, 0, buf_len(b))`. |
+| `[O0004]` | Resources | A resource is lost: forgotten on a path, moved to `_`, hidden in a container. Arenas, the guards of std/sync and the places of a lane are resources: `using a = arena_new(n)`, `arena_destroy(own a)`, `using g = m.lock()`, `drop(x)`. Also a resource type without `impl Drop` held over code that may fail, in a program that catches failures: write `defer close(own h)` right after it is bound, or give the type a `Drop`. |
+| `[O0020]` | Borrows and regions | A borrow of a local escapes its function. Also a value of an arena that leaves its region: a reference answered or used after `arena_reset` / `arena_destroy` of its arena, an arena ended while a cell of the caller, a global or a running task holds a reference into it, a value made in a `with alloc` body stored in a cell or a global older than the body. Copy the bytes out first (`arena_text`, `arena_get_buf`), leave the arena to the caller, or answer the value as the result of the body. |
+| `[C0013]` | Secret Type | A `secret[T]` is printed, put in a text, compared with `==`, computed with, used in `if` / `match` / an index, or stored where the type is not `secret[T]`. Use `secret_eq`, `secret_len`, or open it with `(unsafe secret_reveal(s))` / `(unsafe secret_declassify(s))`. |
+| `[E0210]` | No Allocation | `@no_alloc` code may allocate: a number without a range, a call that allocates, or a record, tuple or fixed list of the frame used as a whole value. Give the range in a `requires` or with `bit_and(x, MASK)`; use the fields one by one. |
+| `[E0211]` `[E0212]` | Stack Bound | [E0211]: the function needs more stack than its `@stack_bound(N)` (the message has the number), or its stack cannot be told (a recursive function on AArch64 or RISC-V). Raise N or cut the calls. [E0212]: the target has no code the build can measure (x86-64, AArch64 and RISC-V are measured), or `--protect` is on: remove the attribute there. |
+| `[E0220]` `[W0020]` | Package Permissions | [E0220]: a package under `lume_modules` uses `unsafe`, assembly, C, shared memory, memory at an address, the system or foreign code and the project's lume.toml does not grant it, or a line of `[permissions]` cannot be read. Write the line the message shows, for example `fastbuf = ["unsafe", "raw"]`. [W0020] (a warning): a permission nothing uses. |
 | `[V0001]` | Contract / Law Proof | `requires`/`ensures` contract or `law` refuted by `QF_LIA` solver. Inspect the printed counterexample or run `lume heal <file.src>`. |
 | `[V0002]` | WCET Cycle Bound     | Function exceeds `@bound(cycles: N)` budget or uses unbounded recursion in `@interrupt`. |
 | `[I0003]` | Polyglot / C Interop | Unsafe or unsupported foreign declaration in `lume adapt c` or `lchameleon` (`unverified[T] -> verified[T]`). Add explicit `QF_LIA` bounds or `@repr(c)`. |
@@ -2244,12 +2396,12 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume mesh [--json] <request.mesh>    [research]
   lume economy [--output <value>] [--artifacts <value>] [--self-test]    [research]
   lume evolve <list|goals|budgets|propose|apply|grow|verify|status|check|approve> [--json] [--domain <value>] [--by <value>] [--sig <value>] [--target <value>] [--root <value>] [goal-or-proposal]    [research]
-  lume self <status|verify|update|prove|prove-all> [--json] [--prefix <value>] [--from <value>]    [research]
+  lume self <status|verify|update|prove|prove-all> [--json] [--prefix <value>] [--from <value>] [--sha256 <value>]    [research]
   lume self-prove|prove-all|verify-all [--json]    [research]
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [experimental]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [experimental]
   lume pack|unpack [-o <value>] <in>    [experimental]
-  lume package <apk|ipa|iso|uefi|docker> [-o <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] <source.src>    [experimental]
+  lume package <apk|ipa|iso|uefi|docker|user> [-o <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--from <value>] [--delivery <value>] [--level <value>] <source.src>    [experimental]
   lume mir <target> <source.src>    [experimental]
   lume genesis <app-name> [domain]    [research]
   lume neural-kernel [--json] <source.src>    [research]

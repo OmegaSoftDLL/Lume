@@ -11,7 +11,8 @@ rules about who may use a value and when (see "Ownership and memory" below). Rec
 the runtime's job, and it does not depend on those annotations: a program with no annotation at all runs in
 bounded memory.
 
-The collector is **non-moving mark-sweep**, conservative for roots and for scanned objects.
+The collector is **non-moving mark-sweep**. Since 2026.51.27 it reads the cells of the heap as values: a number or a short text inside a
+list, a record or an array is never taken for an address. The stack is still read word by word (no stack maps yet, ledger 387).
 
 | Part | What it does |
 | --- | --- |
@@ -32,11 +33,15 @@ runtime keep working unchanged, and also why no register is ever a hidden root.
 
 These are real, and a production user should know them.
 
-- **The pause is proportional to the live heap.** There is no generational or concurrent mode. Measured on this
+- **A whole collection pauses in proportion to the live heap.** `LUME_GC_PAUSE_MS=<ms>` (or `gc_pause_limit(ms)` of `use std/arena`) makes
+  the collector work in pieces of about that long between the allocations of the program: with 95 MB alive and a limit of 2 ms the
+  longest pause was 2.2 ms on Windows and 10.8 ms on Linux, against 162 to 195 ms whole (`tests/runtime/gc_pause_ok.src`; not run on
+  macOS). The step that reads the roots is not cut, so the limit can be passed. There is no generational or concurrent mode. Measured on this
   compiler's workloads the mark phase is tens of milliseconds at 60 MiB live; expect roughly a second per
   several GiB of live data. A latency-sensitive service with a large heap will see that.
-- **The collector is conservative**, so an integer that happens to look like a heap address keeps an object
-  alive. That can delay reclaiming memory; it can never free a live object.
+- **The stack is read conservatively**, so a word of the stack that happens to look like a heap address keeps that one object alive
+  (not what it points to). That can delay reclaiming memory; it can never free a live object. Inside the heap no number is taken for
+  an address (`tests/runtime/gc_precise_ok.src`).
 - **Objects never move, so the heap can fragment.** A large object needs a contiguous run of free chunks. Under a
   tight `LUME_HEAP_CAP` such an allocation can fail closed while enough memory is free in total but scattered. A
   chunk with one live small object stays in its size class until that object dies.
@@ -53,6 +58,7 @@ These are real, and a production user should know them.
 | Variable | Meaning |
 | --- | --- |
 | `LUME_GC=on\|off` | `off` never collects. |
+| `LUME_GC_PAUSE_MS=<ms>` | 1 to 60000: collections in pieces of about that long; 0 or unset: whole collections. `gc_pause_longest()`, `gc_pause_total()` (nanoseconds) and `gc_pause_count()` of `use std/arena` say what happened. |
 | `LUME_GC_HEADROOM=<bytes>` | The next collection is never due further than this past what is alive (K/M/G suffixes). |
 | `LUME_GC_VERIFY=on\|off\|<n>` | A second program looks at every collection (see Evidence). `<n>`, 16 to 4194304, is the size in bytes of a small mark stack, so that it runs full. The program is slower and needs 4 KiB more for each 64 KiB of heap while a collection runs; without the variable a collection loads two words more. |
 | `LUME_GC_STRESS=<n>` | Collect on every n-th allocation and poison freed objects. This is how the collector itself is tested. |
@@ -66,7 +72,11 @@ size.
 
 ## Arenas
 
-`arena_new(cap_hint)`, `arena_take(arena, n)`, `arena_reset(arena)` and `arena_destroy(arena)` remain: up to
+An arena is a resource of type `Arena` since 2026.51.27: `using a = arena_new(n)`, `arena_destroy(own a)` or `drop(a)`, and one that is
+never destroyed is [O0004]; `arena_handle(a)` gives its number. The compiler refuses with [O0020] a value that leaves its arena where the
+text shows it (docs/61 section 1.1).
+
+`arena_new(cap_hint)`, `arena_take(arena, n)`, `arena_reset(arena)` and `arena_destroy(own arena)` remain: up to
 4 concurrent regions, O(1) bump allocation, `cap_hint` a hard budget. Each arena is now its own `mmap` region,
 so a live arena no longer limits how far the heap can grow, and `arena_destroy` returns the memory to the OS.
 Arena contents are roots, so a heap object referenced only from an arena stays alive.

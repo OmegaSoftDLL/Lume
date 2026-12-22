@@ -21,11 +21,11 @@ What keeps the values of a Lume program correct is its collector and the checks 
 reference into an arena and an addition that does not fit 64 bits stop the program with a message. On top of that the compiler refuses a
 buffer with two writers, a `resource type` that is not released, an rc given to a task, an address outside `unsafe`, and a branch on a
 secret. Against Rust, row by row and with the test of each row (docs/61, section 10): Rust is stronger in 9 rows, because it decides when
-it compiles what Lume decides when the program runs and because it needs no collector; the two are equal in 10; Lume is stronger in 5
+it compiles what Lume decides when the program runs and because it needs no collector; the two are equal in 9; Lume is stronger in 6
 (overflow checked in every build, resources that cannot be forgotten, secrets wiped from the heap, the stack and the registers, no time
-that depends on a secret, memory shared between processes); one is mixed. Kernels, WebAssembly and the bound of the stack proved by
-the compiler were not shown in that run. Not there yet: programs without the collector, a precise collector, a type for secrets, a permission for the
-unsafe code of a dependency.
+that depends on a secret, the unsafe code of a dependency refused unless the project grants it, memory shared between processes); one is
+mixed. Kernels and WebAssembly were not shown in that run. Not there yet: programs without the collector, maps of the stack for the
+collector, files and sockets as resources, a UEFI kernel started by a firmware.
 
 ## What the description must not say
 

@@ -1759,6 +1759,14 @@ EOF
         (cd ../.. && LUME_BIN_DIR="$ntmp" ./lume test --own "$_mt.src") >"$_mo" 2>&1
         if [ $? = 0 ] && grep -q " passed, 0 failed" "$_mo"; then ok "2026.51.26: $_mt.src ($(grep ' passed, 0 failed' "$_mo" | tail -n 1))"; else bad "2026.51.26: $_mt.src"; tail -8 "$_mo" | cut -c1-400; fi
     done
+    ## the tests written for 2026.51.27 that need no server, no window and no driver named by LUME_BIN: regions and the owner rule, the collector
+    ## (cells read as values, pieces, memory given back), secrets, frame records and the stack bound of other machines, streams, the paint
+    ## builtins, emoji, the permissions of dependencies and the package of a user. Same rule as the loop above
+    for _mt in tests/runtime/promise_local_ok tests/runtime/owner_rounds_ok tests/runtime/buf_may_alias_ok tests/runtime/gc_secret_ok tests/runtime/gc_precise_ok tests/runtime/gc_pause_ok tests/runtime/gc_giveback_ok tests/runtime/secret_type_ok tests/runtime/secret_contract_ok tests/runtime/frame_records_ok compiler/stage1/stack_isa_ok compiler/stage1/inflate_stream_ok compiler/stage1/setenv_child_ok compiler/stage1/uikit_more_ok compiler/stage1/uiraster_fast_ok compiler/stage1/uiemoji_ok tests/runtime/bgra_paint_ok compiler/stage1/uiaccent compiler/stage1/depperm compiler/stage1/userpkg; do
+        _mo="$ntmp/mu_$(basename "$_mt").out"
+        (cd ../.. && LUME_BIN_DIR="$ntmp" ./lume test --own "$_mt.src") >"$_mo" 2>&1
+        if [ $? = 0 ] && grep -q " passed, 0 failed" "$_mo"; then ok "2026.51.27: $_mt.src ($(grep ' passed, 0 failed' "$_mo" | tail -n 1))"; else bad "2026.51.27: $_mt.src"; tail -8 "$_mo" | cut -c1-400; fi
+    done
     ## what is proven about the collector: every obligation of gc_proof.src is proven and checked by the independent kernel, none is left to run time
     (cd ../.. && LUME_BIN_DIR="$ntmp" ./lume certify compiler/stage1/gc_proof.src) >"$ntmp/gc_proof.out" 2>&1
     _gp=$(sed -n 's/.*"proven_count":\([0-9]*\),"budget_checked_count":0,"total_obligations":\([0-9]*\).*/\1 \2/p' "$ntmp/gc_proof.out" | head -n 1)

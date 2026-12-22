@@ -352,9 +352,16 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
   alterado atraves de `&`, [O0001] usado depois de `own`. Faca uma copia com `buf_slice(b, 0, buf_len(b))`, ou use um so nome. Uma
   conexao guardada num registro e usada tambem pelo proprio nome (`let s = {db: db}`, depois `db` e `s.db`) e o caso comum: use um
   so nome (`s.db`), nao uma copia, porque a copia do estado de uma conexao e outra conexao.
-  O que a regra nao ve: um elemento escolhido por um numero e o que um valor de funcao desconhecido responde, em codigo sem
-  anotacoes; lugares com mais de tres nomes de profundidade; uma funcao com mais de 12 partes (so o primeiro nome e guardado);
-  `buf_addr` sob `unsafe`; `buf_shared`, signals, cells e arrays, que sao divididos de proposito.
+  Buffers que o programa escolhe ao rodar. `xs[i]`, o que um valor de funcao responde e uma parte com mais de tres nomes de
+  profundidade podem ser o mesmo buffer que outro. De um nome a cada um com `let`: o programa compara os dois ao rodar e para com
+  `'a' and 'b' of 'f' are the same buffer` antes de qualquer mudanca. Sem nome, o compilador recusa a mudanca que ele ve
+  ([O0013], [O0011]): `buf_set(xs[i], 0, 1)` enquanto `let b = xs[j]` e usado depois, dois elementos de uma lista escritos direto
+  num registro ou numa chamada que altera um enquanto usa o outro, um registro do nivel de cima com dois campos no mesmo buffer
+  dado a uma funcao que copia entre eles. `buf_addr(b)` conta como mudanca de `b`. Funcoes que se chamam sao resolvidas juntas;
+  um ciclo nao resolvido depois de 200 rodadas e recusado com [O0013].
+  O que a regra nao ve: dois lugares sem nome, ambos dentro de valores maiores, dados a uma funcao que altera um buffer no fundo
+  de um parametro e usa outro no fundo de outro; uma funcao com mais de 12 partes (so o primeiro nome e guardado);
+  `buf_shared`, signals, cells e arrays, que sao divididos de proposito.
 - Emprestimos, recursos e tarefas sao seguidos atraves de funcoes auxiliares, closures e conteineres. A origem de um emprestimo passa
   por funcoes, construtores e conteineres; ela nao pode ser guardada em rc, arc, cell, signal, valor do nivel de cima ou canal, nem
   quando uma funcao auxiliar a guarda ([O0020], [O0021]): guarde o valor ou faca um clone. Um recurso dado a um parametro que so
@@ -362,13 +369,20 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
   caminho e [O0004]: libere-o, ou passe-o com `own`. Uma tarefa do mesmo processo (`scope s` / `s.spawn`) pode usar arc, cell,
   signal, mutex e chan, mas nao rc ([S0001]: use arc); `par for` e outros processos recusam tambem cell, signal, weak e ptr. As
   travas e os envios lineares sao seguidos atraves de closures com nome e de metodos ([E0305], [E0306]).
+- Recursos da biblioteca. Arenas (`Arena`), as guardas de std/sync (`Guard`, `ReadGuard`) e os lugares de uma lane (`LaneSlot`) sao
+  tipos de recurso com `Drop`: perder um e [O0004], e uma falha o libera. Pegue um lock com `using g = m.lock()` (tambem
+  `l.read()`, `l.write()`), ou devolva com `drop(g)`. `using x = <recurso>`, `drop(x)` e `pub resource type` valem para todo tipo
+  de recurso; `defer drop(x)` libera uma vez. Um tipo de recurso seu sem `impl Drop`, num programa que captura falhas, deve ser
+  liberado por um `defer` antes do codigo que pode falhar ([O0004]). Arquivos, sockets, pipes, conexoes de tls / http / httpd,
+  bancos de dados e a propria lane ainda sao numeros comuns: o compilador nao acusa um que nunca e fechado.
 - Uma referencia fraca nunca mantem o valor vivo. Quando o ultimo dono e solto com drop, ou quando nenhum rc ou arc e mais
   alcancavel e houve uma coleta, `w.upgrade(d)` responde `d`, e continua assim. `downgrade`, `set` de um signal e `resolve` de uma promise que recebem
   outro tipo de valor param com uma mensagem; `get` responde entao o proprio valor e `upgrade(d)` responde `d`. Um array tem de 0 a 2^40 posicoes.
 - Quando um `try` pega uma falha, cada bloco entre os dois e deixado como se tivesse terminado: seus `defer`, `errdefer`, `using` e
   `drop` rodam, do ultimo para o primeiro, uma vez cada. Uma limpeza que falha nao impede as outras, e a mensagem e a da primeira
   falha. Quando ninguem pega a falha, a mensagem dela sai, elas rodam do mesmo modo e o programa termina com status 3; um gerador
-  abandonado e codigo `@freestanding` nao tem limpezas.
+  abandonado e codigo `@freestanding` nao tem limpezas. Limpezas escritas sob um `let`, `if` ou `match` tambem rodam. Depois de uma
+  falha que nenhum `try` trata, as limpezas rodam sob o quadro que falhou; `@stack_bound` nao conta a pilha delas.
 - `spawn(e)` num `scope` e uma tarefa, esperada onde o valor e usado. `shard i in a..b => e` e a soma de e para a <= i < b, em
   processos; sem uma faixa e [P0002].
 
@@ -398,6 +412,7 @@ fn twice(a: int) -> int
 - `ptr[T]`: `p.read()`, `p.write(v)`, `p[i]`, `p + n` (n valores), `p - q`, `p.is_null()`, `p as ptr[U]`, `p as int`, `b.as_ptr()` de um buffer, `p.text()`. `rawptr` aponta para qualquer coisa, `cstr` e um texto de C,
   `null` nao aponta para nada, `size_of[T]()` e o tamanho. Um campo e lido e escrito pelo ponteiro.
 - Ler, escrever, mover um ponteiro, um `asm` e chamar uma `unsafe fn` sao [E0201] fora de `unsafe`. `/ {unsafe}` na linha de efeitos diz o mesmo da funcao inteira.
+  `unsafe fn` e aceito sob `when`, `elif` e `else`: pertence ao ramo que fica. Dentro de `impl` ainda nao e aceito.
 - `unsafe` e obrigatorio para tudo que le ou escreve em um endereco, chama o sistema ou chama uma funcao de C: `mmio_volatile_*`, `port_*`,
   `mem_copy` / `mem_set`, `sys_call`, `buf_shared`, `atomic_xadd64`, `cmem_*`, `arena_alloc`, `text_wipe`, `vga_puts` / `vga_fill_row` /
   `vga_scroll_up`, uma funcao de C e uma funcao `pub extern` sem corpo. O erro [E0201] aparece na chamada. Escreva `(unsafe f(..))` onde
@@ -477,7 +492,22 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
                   cujas obrigacoes nao provadas pertencem todas a modulos IMPORTADOS passa na etapa certify (a
                   linha as nomeia: `[not proven in imported modules: ...]`); o modulo importado falha na propria
                   linha. Um contrato ou lei que o provador deixa em aberto vai ao kernel de certificados antes
-                  de sair como `runtime_checked`.
+                  de sair como `runtime_checked`. Uma pasta vale pelos fontes dentro dela. `lume test` de um kernel
+                  bare-metal (`@target(freestanding)`) nao executa nada no host: 0 testes quando nao tem nenhum, recusa
+                  com status 3 quando tem; assim `lume verify` de um kernel nao falha mais na etapa de teste.
+- Uma funcao com `requires` e sem `ensures` nao tem obrigacao propria: a pre-condicao e verificada em cada chamada, e
+                  `total_obligations` nao a conta. Um certificado de versao anterior que traz essa linha e [K0012].
+- Verificacoes que o nucleo provou desnecessarias. Com `LUME_PF=on`, e em `lume build --profile release|ship`, o compilador
+                  pergunta ao nucleo de certificados (lcert) sobre cada `+ - *` e cada `buf_get` / `buf_set` /
+                  `buf_get_u64le`: dados os testes, o `requires` e os parametros com tamanho no caminho, o resultado pode
+                  estourar, o indice pode sair do buffer? Onde o nucleo prova que nao, o teste de estouro sai do caminho
+                  rapido de inteiros e o teste de faixa do indice sai; no resto a verificacao fica. `<out>.facts` lista
+                  cada verificacao removida com o termo da prova, e `lume verify-cert <out>.facts` prova de novo.
+                  `LUME_PF=off`, `--critical` e `--keep-proven-checks` desligam. Esse build leva um passo a mais do
+                  compilador e uma execucao do lcert, e nao usa o cache de build. O programa imprime o mesmo com e sem.
+                  Nenhum ganho de velocidade foi medido (27 de 98 lugares provados nos programas de teste; os tempos
+                  ficaram dentro do ruido). Nao vale para `--incremental`. A conferencia dos fatos fica no driver: o
+                  `lumec` chamado a mao acredita no arquivo de fatos que recebe.
 - `lume pkg publish|add|resolve|install [--store=DIR | --registry=URL|DIR|git+URL] [--cache=DIR] [--offline] [--allow-http] [--locked|--update] [--allow-failing]`, `lume pkg add NOME --git=URL [--rev=REV]`, `lume pkg keygen|pubkey [FILE]` versoes de pacotes: registros remotos (indice HTTPS, arquivos conferidos por SHA-256 antes da extracao, dependencias git fixadas no lume.lock, instalacao offline pelo cache), store com testes e provas, requisitos `^`/`~`/`>=`/`<`, resolucao transitiva, lume_modules/, lume.lock respeitado nas instalacoes seguintes, recusa quando os testes ou provas do pacote falham;
   `lume pkg audit [dir]` confere os hashes do lock e o certificado de prova do pacote.
 - `use std/hash|csv|utf8|datetime|regex|deflate|zstd|http|tls`  biblioteca padrao: hashes, CSV, UTF-8, datas e fusos, regex, gzip / zlib, Zstandard, HTTP e HTTPS.
@@ -539,6 +569,10 @@ alocados diretamente em slots de pilha `%rbp` `_sra_<r>_<k>` com 0 alocacoes de 
 palavras de valor (inteiro de 63 bits e string de ate 7 bytes dentro da palavra, sem heap; `int`
 continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - `let a = arena_new(65536)`   Cria uma arena de 64 KB
+- Uma arena e um recurso (tipo `Arena`): o compilador recusa o programa que perde uma ([O0004]), e uma falha a libera.
+  Termine com `arena_destroy(own a)`, `drop(a)` ou `using a = arena_new(n)`; um uso depois do destroy e [O0001].
+  `arena_handle(a)` da o numero; `(unsafe arena_adopt(h))` e `(unsafe arena_release(own a))` servem para um handle que
+  pertence ao C. Um parametro que recebe uma arena e escrito `a: Arena`.
 - `mem_pack(s)` / `mem_unpack(b)`   Comprime dados frios (formato de bloco LZ4; dado corrompido para)
 - `arena_freeze(a)` / `arena_thaw(a)`   Comprime uma arena; a pagina volta no primeiro toque
 - `arena_mark_secret(a)`, `@secret fn`   Segredos nunca chegam ao compactador ([C0009]); uma arena secreta e zerada por `arena_reset`
@@ -551,14 +585,33 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   `arena_sub(r, i, n)` e uma parte dela. Todo uso e verificado: depois de `arena_reset` ou `arena_destroy`, ou
   alem de uma ponta, o programa para com status 12. `arena_alive(r)` responde 1 ou 0 sem parar. `arena_u64` e
   `arena_i64` dao os mesmos 64 bits. `arena_alloc` responde um endereco cru e e chamada dentro de `unsafe`.
+  A chave de uma referencia e um selo que so a arena faz: um registro escrito a mao no lugar dela para com status 12.
 - `with alloc = a in corpo` (a vem de `arena_new`, std/arena): o que o corpo cria pertence a arena ate o corpo
-  terminar. O resultado, e o que foi guardado fora, continua valido; o resto e liberado e zerado na hora,
+  terminar. O resultado do corpo e a saida dele: continua valido, o resto e liberado e zerado na hora,
   tambem quando um try de fora captura um erro. Todos os bytes pedidos pelo corpo contam na capacidade; acima
   dela o programa para com saida 12. Com `arena_mark_secret` a memoria tambem fica travada, para nao ir ao
   arquivo de troca (Linux, Windows, macOS), e fora dos core dumps no Linux e do Relatorio de Erros do Windows. O
   sistema pode recusar; o programa continua. O fim percorre todo o heap vivo: use em volta de um trabalho, nao em
   um laco apertado. O valor dado tem de ser uma arena viva de std/arena: qualquer outro para com 'invalid arena
   handle', saida 12.
+- Regioes. O compilador recusa com [O0020] o que o texto mostra saindo de uma regiao: uma referencia para uma arena
+  (`arena_take`, `arena_sub`) que a funcao devolve, le ou escreve depois de ter dado reset ou destroy nessa arena; uma arena
+  encerrada enquanto uma celula de quem chamou, um global ou uma tarefa nao aguardada guarda uma referencia para ela; um valor
+  criado dentro de um corpo `with alloc` guardado em uma celula ou global mais antigo que o corpo. Copie os bytes antes
+  (`arena_text`, `arena_get_buf`), deixe a arena com quem chamou, ou devolva o valor como resultado do corpo e guarde depois.
+  O que o texto nao mostra (arena encerrada em um lado so de um `if`, referencia por valor de funcao, metodo, mapa, array,
+  canal) e verificado na execucao: referencia morta para com status 12, valor do corpo ainda alcancado continua vivo.
+- `secret[T]` (T: `buf`, `str`, `int`) e um valor que nao vaza por acidente. `secret_seal(v)` copia v para memoria travada;
+  `secret_take(b)` tambem zera o buffer b. Nao pode ser impresso, posto em texto, comparado com `==`, usado em calculo, em
+  `if` / `match` / indice, nem guardado onde nao esteja declarado `secret[T]` ([C0013]). Leia com `secret_len(s)`,
+  `secret_eq(a, b)` (tempo constante) e `secret_live(s)`; abra so com `(unsafe secret_reveal(s))` (os bytes no lugar, ainda
+  sob as regras de tempo constante [C0009]) ou `(unsafe secret_declassify(s))` (valor comum); `lume audit unsafe` lista cada
+  lugar. E zerado por `secret_wipe(s)`, no fim do escopo que o criou, quando o ultimo nome some, e antes do tratador de uma
+  falha pega por `try`. `secrets_live()` conta os vivos. `LUME_WIPE=off` na compilacao desliga so a limpeza do fim do escopo.
+  Nao coberto: um valor de tipo desconhecido so e barrado na execucao; um segredo selado antes de um `try` cujo ultimo nome
+  estava nos quadros que falharam espera a proxima coleta; um `secret[int]` e um texto de ate 7 bytes sao palavras comuns
+  da maquina depois de revelados. Na biblioteca, std/vault guarda o token em um `secret[str]` e `keychain_get_secret`
+  responde um; as chaves de tls, jwt, session, cookie, kms e password ainda sao valores comuns.
 - Chaves. Depois de cada builtin `crypto_` e da funcao mais externa que lida com um segredo (parametro `secret` ou
   `secret_*`, `@secret`, `ct_*`), tambem quando ela para com erro, a pilha usada e os registradores sao zerados.
   `let secret_k = ..` zera um texto ou buffer novo no fim do escopo quando nada mais o tem. `buf_wipe(b)` zera um buffer;
@@ -567,7 +620,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   ainda nao lidos.
 - A memoria de uma arena congelada pode ser dada ao sistema ou a C: a pagina volta antes. O que uma arena congelada
   guarda conta em `LUME_HEAP_CAP`, e `arena_freeze` responde 0 quando nao cabe.
-- `arena_reset(a)` / `arena_destroy(a)`
+- `arena_reset(a)` / `arena_destroy(own a)`
 - `heap_stats()`               Retorna estatisticas do heap em tempo real
 - `gc_collect()` / `gc_count()` Forca uma coleta / conta as coletas
 - `lume run --memory <arq.src>` Mede o pico de memoria fisica (RSS em KB)
@@ -587,6 +640,17 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   Um numero de 16 a 4194304 tambem da esse tamanho, em bytes, a pilha de marcacao, para que ela encha. Qualquer outro
   valor para o programa com status 12; um valor vazio e uma variavel que nao existe. Uma coleta leva cerca de quatro vezes mais tempo
   (3,5 a 5,3 vezes, medido no Windows em heaps de listas de numeros e de textos).
+- Pausas curtas. Por padrao uma coleta e uma pausa so. `LUME_GC_PAUSE_MS=5` (1 a 60000), ou `gc_pause_limit(5)` de std/arena,
+  faz o coletor trabalhar em pedacos entre as alocacoes do programa, cada pedaco com cerca desse tempo; um pedaco nunca e
+  cortado dentro de um passo, e o passo que le a pilha cresce com a profundidade das chamadas, entao o limite pode ser
+  ultrapassado. `gc_pause_limit(0)` volta a coleta inteira; responde o limite anterior. `gc_pause_longest()` e
+  `gc_pause_total()` respondem nanossegundos, `gc_pause_count()` as pausas desde que o limite foi definido. Medido com 95 MB
+  vivos e limite de 2 ms: coleta inteira 162 a 195 ms; em pedacos a maior foi 2,2 ms no Windows e 10,8 ms no Linux. Nao
+  rodou no macOS.
+- Um numero ou um texto curto dentro de uma lista, registro ou array nunca mantem memoria viva, seja qual for o seu valor.
+  A pilha ainda e lida palavra por palavra: uma palavra ali que parece um endereco mantem no maximo um objeto, e nada do
+  que esse objeto aponta.
+  No Windows a memoria liberada alem da reserva sai do commit do processo.
 
 ## 5.3 E-Capsules Reprodutiveis (`std.capsule`)
 - `lume capsule seal <arq.src> -o <saida.lcaps>` Sela codigo, entradas, saidas e SHA-256.
@@ -848,9 +912,18 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     `mem.ring(n)` aceita de 1 a 8188 numeros. A pilha de um kernel tem 64 KiB e o BSS no maximo 172032 bytes.
   - `@stack_bound(N)` antes de uma funcao: com tudo o que chama, a funcao precisa de no maximo N bytes de pilha, ou o build
     falha com o numero medido ([E0211]). A funcao e `@no_alloc` tambem, e tudo o que ela chama ([E0210]): uma coleta usaria
-    pilha que ninguem contou, entao um parametro numerico tem a sua faixa num `requires`. x86-64 Linux, Windows, macOS e
-    kernels; recusado nos outros alvos e com `--protect` ([E0212]). Sinais, interrupcoes e o caminho de um programa que esta
-    terminando (a mensagem, as limpezas) nao entram na conta.
+    pilha que ninguem contou, entao um parametro numerico tem a sua faixa num `requires`. Verificado em x86-64 (Linux,
+    Windows, macOS, kernels), AArch64 e RISC-V: o build le o codigo que escreveu. Em AArch64 e RISC-V uma chamada a si mesma
+    e uma chamada, entao funcao recursiva nao tem limite ali. Outros alvos e `--protect` respondem [E0212] com o nome.
+    Sinais, interrupcoes e o caminho de um programa que esta terminando (a mensagem, as limpezas) nao entram na conta.
+    Funcoes com contratos e funcoes que podem falhar sao medidas (a 2026.51.26 as recusava). `lume stack` so relata x86-64.
+  - Dentro de `@no_alloc`, registro, tupla ou lista de tamanho fixo guardado por `let` / `var` fica no quadro (uma posicao
+    por campo ou item, contada por `lume stack`); indice calculado e verificado; usar o valor inteiro (passar, devolver,
+    casar com `match`) e [E0210]. [E0210] sabe que `bit_and(x, MASCARA)` vale 0..MASCARA e que uma leitura de 8, 16 ou 32
+    bits tem a faixa da sua largura.
+  - Funcoes chamadas de um tratador de interrupcao sao compiladas uma segunda vez como codigo sem heap; `lume stack` limita
+    o tratador com elas. Nelas um resultado acima de 63 bits, ou um texto feito por `str`, para o programa com uma
+    mensagem. `buf_get_u64le` num tratador continua recusado ([E0200], `alloc`).
 - Falha Segura:   `ctfail(msg)` (imprime erro no `stderr` e encerra com codigo != 0)
 
 ## 6.2 Modulos da Biblioteca Padrao (`use <modulo>`)
@@ -897,10 +970,19 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - `use std/http`       Uma resposta lida aos pedacos: `http_open(metodo, url, cabecalhos, corpo, ms)` responde quando chegam os
                        cabecalhos, `{ok, status, headers, why, err}`; `http_read(s, ms)` da o proximo pedaco, `{k, data, why, err}`
                        com k "data", "none" (nada chegou nesse tempo; ms 0 nao espera), "end" ou "error"; `http_close(s)` a
-                       qualquer momento. Com e sem TLS, HTTP/1.1. O pedido diz `Accept-Encoding: identity`: uma resposta que vem em
-                       gzip ou outra codificacao e recusada (why "encoding"); com um cabecalho Accept-Encoding do programa os
-                       pedacos sao os bytes como o servidor mandou. O inicio de uma resposta tem no maximo 262144 bytes, no maximo
-                       5 redirecionamentos sao seguidos, e o corpo nao tem limite. Nao foi executado no macOS.
+                       qualquer momento. Com e sem TLS. Um fluxo (`http_open`, `sse_open`, `loop_http`, `loop_sse`) usa HTTP/2
+                       quando o servidor escolhe (ALPN, um fluxo por conexao, sem h2c, sem trailers) e abre corpos gzip e deflate
+                       conforme chegam; br e zstd sao recusados. Opcoes (`http_open_with(metodo, url, cabecalhos, corpo, o)`,
+                       comece de `http_options()`): `protocols` ("h2,http/1.1"; "http/1.1" para o comportamento antigo),
+                       `encoding` ("gzip, deflate"; "identity" para nenhum). `http_protocol(s)` / `sse_protocol(s)` dizem
+                       "h2" ou "http/1.1". Em HTTP/2 os nomes dos cabecalhos vem em minusculas e nao ha frase de status;
+                       `http_header(s, "content-encoding")` continua dizendo gzip. Um leitor lento segura o servidor: a
+                       memoria nao cresce. O inicio de uma resposta tem no maximo 262144 bytes, no maximo 5 redirecionamentos
+                       sao seguidos, e o corpo nao tem limite. Testado contra o servidor de Lume, Node e, com LUME_TEST_NET=1,
+                       servidores publicos; nao foi executado no macOS. `use std/deflate`: `inflate_stream(tipo)`,
+                       `inflate_stream_step(z, dados, max)` -> `{z, out, k, err}` (k: need, more, end, error),
+                       `inflate_stream_done(z)`. `tls_alpn(conn)`: o protocolo que o servidor escolheu. No Windows `os_setenv` /
+                       `os_unsetenv` mudam tambem o ambiente do sistema, e todo filho ve a variavel.
 - `use std/sse`        Um fluxo de eventos (Server-Sent Events): `sse_open(metodo, url, cabecalhos, corpo, sse_options())`,
                        `sse_next(s, ms)` da `{k, event, data, id, err, why}` com k "event", "none", "end" ou "error",
                        `sse_close(s)`. `again` em `sse_options()` refaz a conexao com o cabecalho Last-Event-ID (deixe em 0 para
@@ -920,11 +1002,35 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                        janela (`use std/uidraw`). So o que mudou e refeito e desenhado de novo. Modulos por tema: `uiparts`
                        (botoes, menus, abas, dialogos), `uitext` (campos, editor), `uilist` (listas virtuais, tabelas, arvores),
                        `uicode`, `uimd` (Markdown em partes), `uidiff`, `uiterm` (com `std/pty`), `uicanvas`, `uichart`,
-                       `uiboard`. Testes rodam sem janela: `ui_test`, `ui_click_at`, `ui_keys`, `ui_said`. Veja
-                       examples/ui/gallery. Executado so no Windows.
+                       `uiboard`. Testes rodam sem janela: `ui_test`, `ui_click_at`, `ui_keys`, `ui_said`; `ui_press`, `ui_keys`
+                       e `ui_type` tambem dirigem um app aberto com `ui_open` em uma janela real. std/uimd le links por
+                       referencia e notas de rodape. std/uidiff da a menor diferenca ate 4000 mudancas; as teclas n e p vao para
+                       a proxima mudanca e a anterior. std/uiterm: OSC 52 escreve na area de transferencia (ler so depois de
+                       `ui_term_clip_read`), as linhas sao refeitas na nova largura, `ui_term_follow(t, fn(cols, rows))` faz o
+                       terminal tomar o tamanho da sua caixa. O texto marcado pode atravessar as linhas de uma lista longa. O
+                       tema padrao usa a cor de destaque do sistema (`ui_theme_accent`, `ui_system_accent`). `ui_source` sem
+                       handles e consultado a cada 16 ms; `ui_source_every` define o tempo. Veja examples/ui/gallery.
+                       Executado no Windows e no Linux (WSL, Xvfb); nada rodou no macOS. Nao experimentado: um metodo de
+                       entrada real, um leitor de tela, arrastar com o mouse, a cor de destaque de um desktop GNOME / KDE /
+                       macOS real (so os leitores do formato sao testados), OSC 52 contra a area de transferencia real do
+                       Windows.
 - `use std/uidraw`     Abre janelas no Windows (Direct2D, WARP ou GDI), no Linux por X11 escrito em Lume (tambem no Wayland via
                        XWayland) e no macOS por AppKit (ainda nao executado num Mac). Fora do Windows a imagem e pintada por
-                       `std/uiraster` e `way()` responde `soft`; `drag_start`, `a11y` e `ime_at` respondem 0 la.
+                       `std/uiraster` e `way()` responde `soft`. No Linux e no macOS um desenho de tudo pinta so onde a lista
+                       difere da ultima, quando as duas comecam com uma caixa opaca sobre a janela (pintar tudo levava 81,6 ms
+                       e leva 13,2 a 15,4 ms; nada mudou: 0,4 a 0,6 ms). Emoji saem em cores de uma fonte do sistema com
+                       camadas COLR versao 0 ou figuras CBDT / sbix (std/uiemoji; COLR versao 1, SVG e sequencias unidas nao
+                       foram feitos). No X11 as teclas vao primeiro ao IBus (`LUME_IME=off` desliga), `a11y` publica a arvore
+                       via AT-SPI (std/uidraw_a11y, std/dbus) e `theme()` responde accent 0; `drag_start` responde 0 no X11 e
+                       no macOS, `a11y` e `ime_at` respondem 0 no macOS. Nenhum ibus-daemon, Fcitx ou Orca real foi usado.
+                       `buf_bgra_fill(dst, doff, n, color, rows, stride)`, `buf_bgra_cover(dst, doff, mask, moff, n, color, rows,
+                       dstride, mstride)` e `buf_bgra_over(dst, doff, src, soff, n, opacity)` pintam linhas de pixels BGRA; cada
+                       uma responde os pixels percorridos, ou -1 para argumento errado.
+- `use std/winsys`     `win_com_start()` inicia o COM na thread na forma de uma thread so e responde 1, 0 quando a thread ja
+                       foi posta na forma multithread por outro, ou -1. Todo modulo da biblioteca que precisa de COM ou WinRT
+                       (winsys, audio, webauthn_plugin) inicia assim, entao as janelas recebem arrastos e iniciam arrastos seja
+                       o que for que o programa usou antes de abri-las. Um programa que chama CoInitializeEx por conta propria
+                       deve chamar `win_com_start()` no lugar.
 - Falhas e limpezas.   Uma falha executa todo `defer`, `errdefer` e Drop dos blocos que deixa, do ultimo para o primeiro, uma vez
                        cada. Quando um try a pega, eles rodam antes do codigo depois do try. Quando ninguem a pega, a mensagem
                        sai primeiro, depois eles rodam, e o programa termina com status 3; uma limpeza que falha nao muda nenhum
@@ -933,9 +1039,14 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                        `H ! E`, `?`, `??`, `catch` e nomes do programa inteiro; um `rc` dentro de enum ou global nao pode chegar
                        a uma tarefa.
 - Kernels e alvos.     `--target x86_64-none-ihex` de um programa `@target(freestanding)` grava a imagem de disco (a mesma de
-                       `-o NOME.kernel`) em Intel HEX a partir do endereco 0. `x86_64-uefi-pe` e `lume package uefi` recusam um
-                       kernel pelo nome, e os alvos de outras maquinas tambem; `--target x86_64-none-raw|mbr` recusa um programa
-                       que nao e kernel. Em funcoes `@interrupt` e `@no_alloc` e nos tratadores de um kernel um numero nunca
+                       `-o NOME.kernel`) em Intel HEX a partir do endereco 0. `--target x86_64-uefi-pe` e `lume package uefi`
+                       escrevem uma imagem UEFI de um kernel com um carregador escrito em Lume; o arquivo e conferido como
+                       arquivo, e nenhum firmware a iniciou nos testes de Lume ainda (o build avisa; `package uefi` responde
+                       `"started_by_a_firmware_in_tests":false`). Os alvos de outras maquinas recusam um kernel pelo nome;
+                       `--target x86_64-none-raw|mbr` recusa um programa que nao e kernel. `--target` decide o formato do
+                       arquivo em todo sistema e vale mais que o nome de saida: `-o x.exe --target x86_64-linux-elf` escreve
+                       um ELF, e um nome de biblioteca que contradiz o alvo e recusado.
+                       Em funcoes `@interrupt` e `@no_alloc` e nos tratadores de um kernel um numero nunca
                        vira celula do heap: uma leitura de registrador de 64 bits, ou um resultado de `+ - *`, que precise de
                        mais de 63 bits para o programa com uma mensagem (leia esse registrador em duas metades com
                        `mmio_volatile_read32`). Codigo `@no_alloc` pode chamar `mmio_volatile_read64`. Um tratador pode dizer
@@ -1452,7 +1563,14 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   a classificacao explicita `subset` (`"full-core"`, `"pe64-gui-template"`,
   `"verified-core-subset"`).
 - `lume mir <alvo> <arq.src>`                     Inspeciona a IR SSA universal `LumeMIR`.
-- `lume package apk|ipa|iso|uefi <src> -o <out>`  Gera pacotes prontos para Android/iOS/BIOS/UEFI.
+- `lume package apk|ipa|iso|uefi <src> -o <out>`  Gera pacotes prontos para Android/iOS/BIOS/UEFI. `uefi` de um kernel
+                                                  escreve uma imagem com um carregador escrito em Lume; nenhum firmware a
+                                                  iniciou nos testes de Lume ainda.
+- `lume package user [--from <arvore>] -o <pasta | arquivo.tgz> [--delivery <texto>] [--level 1..9]`  A instalacao de quem
+                                                  escreve programas: as ferramentas, a biblioteca (`use std/..`), stdlib, os
+                                                  exemplos, o manual e DELIVERY.txt, com MANIFEST.sha256 e VERSION.sha256;
+                                                  sem testes, sem semente, sem scripts de manutencao. O pacote nao e
+                                                  assinado: de o SHA-256 dele a `lume self update` com `--sha256`.
 - `lume package docker <src> -o <image.tar>`      Uma imagem de container com o programa, compilado para Linux em qualquer
                                                   sistema; nao e preciso ter Docker para gera-la. `docker load -i image.tar`,
                                                   `podman load` e `skopeo copy oci-archive:image.tar ...` leem. `--name shop:1.0`,
@@ -1632,6 +1750,15 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          nelas, sao checadas de novo; um tipo, constante ou atributo que mudou
                                          checa tudo. A resposta e a de uma checagem completa. `--full` e `--json`
                                          checam tudo, e LUME_CHECK_STATE=off no ambiente tambem.
+                                         `lume check` e `lume certify` tambem guardam, por conjunto de modulos importados,
+                                         o que a leitura desses modulos deu (build/cache/check, arquivos imp-*, no maximo
+                                         12 conjuntos): um segundo arquivo com os mesmos imports, ou o mesmo arquivo
+                                         depois de uma edicao, le dali e verifica so as proprias funcoes.
+                                         LUME_CHECK_KEEP=<pasta> indica outra pasta; LUME_CHECK_KEEP=off ou
+                                         LUME_CHECK_STATE=off nao guarda nada; LUME_CHECK_KEEP_PROOF=1 le o programa das
+                                         duas formas e para se diferirem. Imports abaixo de 100 KB nao sao guardados.
+                                         Medido dentro do lcaas no Windows: leitura 1,7 s -> 0,9 s; o comando inteiro
+                                         nao foi mostrado abaixo de 2 s.
                                          Um programa grande e checado por ate tres processos, conforme a memoria livre;
                                          LUME_CHECK_PROCS=1, 2 ou 3 decide no lugar. --timings diz o motivo quando tudo
                                          precisou ser checado de novo.
@@ -1680,6 +1807,18 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          daquela versao sem falha (--linux=ARQ --windows=ARQ), uma vez por semana
                                          (--urgent=MOTIVO para uma correcao); --back volta a uma que ja foi stable.
   lume channel check | breaks | remove <nome>   Cada arquivo contra seu SHA-256; o que pode quebrar; remove.
+                                         Uma instalacao que tem VERSION.sha256 e MANIFEST.sha256 guarda as versoes em
+                                         `<instalacao>/versions`.
+  lume self update --from <pacote> [--prefix <pasta>] [--sha256 <hex>]   Coloca um pacote de `lume package user` (uma pasta
+                                         com MANIFEST.sha256, ou um .tgz / .tar.gz) na maquina: ele e aberto ao lado da
+                                         instalacao e cada arquivo conferido com a lista; a versao anterior vai inteira
+                                         para `<prefix>/previous` e uma ferramenta em uso continua rodando; se algo falha
+                                         nada muda. Sem pacote, a atualizacao ainda precisa de scripts/install.src de um
+                                         checkout. LUME_INSTALL_WAIT: segundos de espera pelos comandos que rodam da
+                                         pasta (600), ou `no`.
+  lume self verify                       Confere uma instalacao com o MANIFEST.sha256 dela, sem programa de fora.
+                                         Num checkout de fontes responde `sha256 mismatch` para o driver: nao investigado.
+                                         `native_installer --user --prefix <pasta>` faz o pacote e o coloca no lugar.
   lume db new <nome>                     Grava o proximo arquivo da pasta `migrations` (--dir=): NNNN_nome.sql com
                                          as partes `-- up` e `-- down` (`-- down: none`: sem volta).
   lume db up [N] | down [N] | status     Aplica o que falta, desfaz a ultima (ou N), mostra o estado. O banco
@@ -1713,7 +1852,20 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume expand <fonte.src>                O programa depois das macros, dos `when` e dos blocos `comptime` (`--target <alvo>`)
   lume audit unsafe <fonte.src> [--all] [--json] [--deny]  Cada linha do programa com codigo nao seguro (`unsafe`,
                                          `asm`, funcoes de C, chamadas do sistema, enderecos, o camaleao, memoria num
-                                         endereco), e quantas cada modulo da biblioteca tem; --deny: status 1 se houver
+                                         endereco), e quantas cada modulo da biblioteca tem; --deny: status 1 se houver.
+                                         Lista tambem cada dependencia em `lume_modules`, o que ela usa e o que o projeto
+                                         concede (tres chaves a mais com --json).
+  [permissions] no lume.toml             Um pacote em `lume_modules` que usa `unsafe`, assembly, funcao de C, memoria
+                                         compartilhada com outros processos, memoria num endereco, chamada do sistema ou
+                                         codigo estrangeiro so compila, checa e testa quando o lume.toml do PROJETO concede,
+                                         por nome e por tipo, em uma linha: `fastbuf = ["unsafe", "raw"]` sob
+                                         `[permissions]`. Tipos: `unsafe`, `asm`, `c`, `shared`, `raw`, `system`, `foreign`.
+                                         O que falta e [E0220] no lugar dentro do pacote, com a linha a escrever; um tipo
+                                         que nada usa e o aviso [W0020]. Um pacote alcancado por outro precisa da sua
+                                         linha, e um pacote nao pode dar `use` em arquivo fora da sua pasta. `lume pkg
+                                         install` so roda os testes de um pacote com as permissoes concedidas. Nao coberto:
+                                         codigo estrangeiro nomeado como valor (`let f = chameleon_run`); links para fora
+                                         de `lume_modules` nao sao seguidos.
   lume exports <fonte.src>               As funcoes que outro modulo pode chamar naquele arquivo (nao `priv`, nao
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
   lume manual ai for [<palavra>]          Para cada necessidade, o modulo a usar e o que vai junto na implantacao
@@ -2141,8 +2293,13 @@ print run_lumeputer_demo()
 | `[E0200]` | Efeitos Algebricos   | Funcao marcada com `/ pure` tentou fazer I/O, rede, `arena_new` ou `embed`. Remova `/ pure` ou declare o efeito. |
 | `[O0001]` | Ownership / Borrow   | Uso de valor apos transferencia de posse (`move`) ou uso de arquivo ja fechado. |
 | `[E0201]` | Unsafe               | Memoria num endereco, chamada do sistema ou funcao de C usada fora de `unsafe`. Escreva `(unsafe f(..))`, ou `/ {unsafe}` depois dos parametros; `lume fix --unsafe ARQ` escreve a palavra; depois revise cada linha. |
-| `[O0011]` `[O0013]` `[O0014]` | Buffers, um so escritor | Um buffer dado duas vezes a uma chamada que o altera, usado depois de alterado por outro nome, ou alterado atraves de `&`. Use um so nome, ou copie dados simples com `buf_slice(b, 0, buf_len(b))`. |
-| `[E0211]` `[E0212]` | Limite de Pilha | A funcao precisa de mais pilha que o seu `@stack_bound(N)` (a mensagem traz o numero), ou nao ha codigo x86-64 para medir. Aumente N ou corte as chamadas; tire o atributo nos outros alvos e com `--protect`. |
+| `[O0011]` `[O0013]` `[O0014]` | Buffers, um so escritor | Um buffer dado duas vezes a uma chamada que o altera, usado depois de alterado por outro nome, ou alterado atraves de `&`. Tambem: dois elementos que o programa escolhe ao rodar (`xs[i]`, `xs[j]`) escritos sem nome numa chamada ou num registro que altera um enquanto usa o outro ([O0011]); uma mudanca de `xs[i]`, ou `buf_addr(b)`, enquanto outro nome do mesmo buffer e usado depois ([O0013]); um ciclo de funcoes nao resolvido depois de 200 rodadas ([O0013]). Use um so nome, de um nome a cada escolha com `let` (o programa entao compara os dois ao rodar), ou copie dados simples com `buf_slice(b, 0, buf_len(b))`. |
+| `[O0004]` | Recursos | Um recurso e perdido: esquecido em um caminho, movido para `_`, escondido num conteiner. Arenas, as guardas de std/sync e os lugares de uma lane sao recursos: `using a = arena_new(n)`, `arena_destroy(own a)`, `using g = m.lock()`, `drop(x)`. Tambem um tipo de recurso sem `impl Drop` mantido sobre codigo que pode falhar, num programa que captura falhas: escreva `defer close(own h)` logo depois de cria-lo, ou de um `Drop` ao tipo. |
+| `[O0020]` | Emprestimos e regioes | Um emprestimo de um local escapa da funcao. Tambem um valor de uma arena que sai da regiao: uma referencia devolvida ou usada depois de `arena_reset` / `arena_destroy` da arena, uma arena encerrada enquanto uma celula de quem chamou, um global ou uma tarefa em andamento guarda uma referencia para ela, um valor criado num corpo `with alloc` guardado em celula ou global mais antigo que o corpo. Copie os bytes antes (`arena_text`, `arena_get_buf`), deixe a arena com quem chamou, ou devolva o valor como resultado do corpo. |
+| `[C0013]` | Tipo Secreto | Um `secret[T]` e impresso, posto em texto, comparado com `==`, usado em calculo, em `if` / `match` / indice, ou guardado onde o tipo nao e `secret[T]`. Use `secret_eq`, `secret_len`, ou abra com `(unsafe secret_reveal(s))` / `(unsafe secret_declassify(s))`. |
+| `[E0210]` | Sem Alocacao | Codigo `@no_alloc` pode alocar: um numero sem faixa, uma chamada que aloca, ou um registro, tupla ou lista fixa do quadro usado como valor inteiro. De a faixa num `requires` ou com `bit_and(x, MASCARA)`; use os campos um a um. |
+| `[E0211]` `[E0212]` | Limite de Pilha | [E0211]: a funcao precisa de mais pilha que o seu `@stack_bound(N)` (a mensagem traz o numero), ou a pilha nao pode ser dita (funcao recursiva em AArch64 ou RISC-V). Aumente N ou corte as chamadas. [E0212]: o alvo nao tem codigo que o build consiga medir (x86-64, AArch64 e RISC-V sao medidos), ou `--protect` esta ligado: tire o atributo ali. |
+| `[E0220]` `[W0020]` | Permissoes de Pacotes | [E0220]: um pacote em `lume_modules` usa `unsafe`, assembly, C, memoria compartilhada, memoria num endereco, o sistema ou codigo estrangeiro e o lume.toml do projeto nao concede, ou uma linha de `[permissions]` nao pode ser lida. Escreva a linha que a mensagem mostra, por exemplo `fastbuf = ["unsafe", "raw"]`. [W0020] (aviso): uma permissao que nada usa. |
 | `[V0001]` | Prova de Contrato    | Contrato `requires`/`ensures` ou `law` refutado pelo solver `QF_LIA`. Veja o contraexemplo impresso ou rode `lume heal <arq.src>`. |
 | `[V0002]` | Limite de Ciclos     | Funcao excedeu o orcamento `@bound(cycles: N)` ou possui recursao ilimitada em `@interrupt`. |
 | `[I0003]` | Interop Poliglota/C  | Declaracao C/poliglota insegura sem guarda explicita (`lume adapt c` / `lchameleon`). Promova `unverified[T] -> verified[T]` com limites `QF_LIA` ou `@repr(c)`. |
@@ -2215,12 +2372,12 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume mesh [--json] <request.mesh>    [research]
   lume economy [--output <value>] [--artifacts <value>] [--self-test]    [research]
   lume evolve <list|goals|budgets|propose|apply|grow|verify|status|check|approve> [--json] [--domain <value>] [--by <value>] [--sig <value>] [--target <value>] [--root <value>] [goal-or-proposal]    [research]
-  lume self <status|verify|update|prove|prove-all> [--json] [--prefix <value>] [--from <value>]    [research]
+  lume self <status|verify|update|prove|prove-all> [--json] [--prefix <value>] [--from <value>] [--sha256 <value>]    [research]
   lume self-prove|prove-all|verify-all [--json]    [research]
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [experimental]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [experimental]
   lume pack|unpack [-o <value>] <in>    [experimental]
-  lume package <apk|ipa|iso|uefi|docker> [-o <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] <source.src>    [experimental]
+  lume package <apk|ipa|iso|uefi|docker|user> [-o <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--from <value>] [--delivery <value>] [--level <value>] <source.src>    [experimental]
   lume mir <target> <source.src>    [experimental]
   lume genesis <app-name> [domain]    [research]
   lume neural-kernel [--json] <source.src>    [research]
