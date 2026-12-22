@@ -522,6 +522,18 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   de um build `--incremental`) e a linha do `fn`. Um contrato que nao vale tambem mostra as chamadas. `LUME_LINES=off
   lume build ...` deixa os comandos de fora (arquivo um pouco menor).
 - `lume certify <arquivo.src> --json`  Gera certificado criptografico de prova.
+  EM QUE O RESULTADO SE APOIA (`assumed`): o certificado lista, calculado do programa a cada vez, tudo o que ninguem provou e de que
+  o resultado depende: cada funcao de C (`extern`) e cada chamada `chameleon_` / `cabi_` que uma funcao com obrigacao alcanca, cada
+  `unsafe` alcancado (arquivo e linha, a lista do `lume audit unsafe`), cada builtin chamado (efeito, se o codigo e Lume ou o piso
+  do runtime, se tem teste, se o `lume tv-rt` validou), cada obrigacao que ficou como cheque em tempo de execucao (com
+  `imported: yes` quando e de um modulo importado), cada orcamento de ciclos, e as ferramentas que o fizeram (hashes de lcaas,
+  lcert, lumec, lmod; o kernel lcert e testado, nao provado). O selo nunca vem sozinho: `Lume Verified ✓ (N assumed: see
+  `assumed`)`, e a resposta traz `assumed_count`. `lume certify --assumed <arquivo.src>` imprime a lista em texto.
+  `lume verify-cert --check-source` calcula a lista de novo a partir da fonte e recusa um certificado que esconde um item: [K0018]
+  funcao de C ou chamada externa, [K0019] `unsafe`, [K0020] builtin, [K0021] obrigacao nao provada ou orcamento, [K0022] contagem
+  errada. Sem `--check-source` so as obrigacoes sao comparadas, e a resposta diz isso. O alcance e por nomes (pode listar a mais,
+  nunca a menos do que o texto nomeia); chamadas que o compilador insere sozinho nao sao seguidas. O que e sempre confiado, os
+  furos conhecidos e cada afirmacao falsa que as ferramentas ja aceitaram: docs/62-trust-and-false-statements.md.
 - `lume heal <arquivo.src>`            Repara automaticamente contratos violados!
 - `lume equiv <spec.src> <rapido.src>` Prova que duas funcoes fazem a mesma coisa.
 - `lume agent cegis <arquivo.src>`     Sintetiza lacunas `??` usando CEGIS.
@@ -2351,7 +2363,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume doc [--json] [--html] [-o <value>] <source.src|folder>    [experimental]
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]    [experimental]
   lume prove [--json] [--lean] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
-  lume certify [--json] [--watch] <source.src>    [stable]
+  lume certify [--json] [--assumed] [--watch] [--assumed] <source.src>    [stable]
   lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--watch] <source.src>...    [stable]
   lume verify-cert [--json] [--check-source] [source.src] <certificate.json>    [experimental]
   lume verify-binary [--rebuild] [--rebuild] <binary>    [stable]

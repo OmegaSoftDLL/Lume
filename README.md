@@ -318,7 +318,7 @@ Lume's native runtime ([`compiler/stage1/runtime_core.lume`](compiler/stage1/run
 
 ## Memory Safety: Lume and Rust, Test by Test
 
-📄 **[What Lume guarantees, how, and the test of each](docs/61-memory-safety.md)** · ⚙️ **[Runtime & Collector Specification](docs/38-memory-management.md)**
+📄 **[What Lume guarantees, how, and the test of each](docs/61-memory-safety.md)** · 🔎 **[What is trusted, the known holes, and every false statement the tools accepted](docs/62-trust-and-false-statements.md)** · ⚙️ **[Runtime & Collector Specification](docs/38-memory-management.md)**
 
 What keeps the values of a Lume program correct is its collector and the checks of its runtime: an index, the kind of a value, a reference
 into an arena, an addition that does not fit 64 bits. They stop the program with a message when it runs. The rules of `own`, `&` and `mut`

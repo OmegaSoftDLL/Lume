@@ -534,6 +534,18 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   appends every stop to that file as well (readable by its owner only): the program, the process, the time in UTC, the memory, the message
   and the calls, also for the text of `ctfail`. It is for a service, which has no terminal to write to.
 - `lume certify <file.src> --json`     Emit standalone cryptographic proof certificate.
+  WHAT THE RESULT RESTS ON (`assumed`): the certificate lists, worked out from the program each time, all that nobody proved and
+  the result depends on: every function of C (`extern`) and every `chameleon_` / `cabi_` call that a function with an obligation
+  reaches, every `unsafe` reached (file and line, the list of `lume audit unsafe`), every builtin they call (its effect, whether its
+  code is Lume or the runtime floor, whether it is tested, whether `lume tv-rt` validated it), every obligation that stayed a check
+  at run time (with `imported: yes` when it belongs to a module the file uses), every cycle budget, and the tools that made it
+  (hashes of lcaas, lcert, lumec, lmod; the kernel lcert is tested, not proven). The badge is never alone: it reads
+  `Lume Verified ✓ (N assumed: see `assumed`)`, and the reply has `assumed_count`. `lume certify --assumed <file.src>` prints the
+  list as text. `lume verify-cert --check-source` works the list out again from the source and refuses a certificate that hides an
+  entry: [K0018] a function of C or a foreign call, [K0019] an `unsafe`, [K0020] a builtin, [K0021] an obligation not proven or a
+  budget, [K0022] a wrong count. Without `--check-source` only the obligations are compared, and the reply says so. Reaching is by
+  names (it may list more than is used, never less for what the text names); calls the compiler adds by itself are not followed.
+  What is always trusted, the known holes and every false statement the tools once accepted: docs/62-trust-and-false-statements.md.
 - `lume verify-cert <file.src>`        Replay proof certificate in standalone `lcert` kernel.
 - `lume build --cert <file.src>`       Proof-carrying binary: write `<out>.lcert` beside the binary (binary sha256 + certificate + embedded self-contained source).
 - `lume verify-binary [--rebuild] <bin>` Verify a proof-carrying binary: kernel re-binds every obligation to the embedded source; cert bound to the exact bytes; reports toolchain_match, constant_time_verified (ct_ fns), and with --rebuild source_binary_match.
@@ -2375,7 +2387,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume doc [--json] [--html] [-o <value>] <source.src|folder>    [experimental]
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]    [experimental]
   lume prove [--json] [--lean] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
-  lume certify [--json] [--watch] <source.src>    [stable]
+  lume certify [--json] [--assumed] [--watch] [--assumed] <source.src>    [stable]
   lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--watch] <source.src>...    [stable]
   lume verify-cert [--json] [--check-source] [source.src] <certificate.json>    [experimental]
   lume verify-binary [--rebuild] [--rebuild] <binary>    [stable]

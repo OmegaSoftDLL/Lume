@@ -261,6 +261,10 @@ outside this project's battery: it is not in the CI and not in the battery, and 
 A contract whose `requires` can never hold is still certified by `lume certify` (482); `LumeCert.lean` reports such a contract as
 EMPTY, by its own page.
 
+What is always trusted, every hole known today and every false statement the tools once accepted, with the version that had it and
+the test that guards the correction: [docs/62](62-trust-and-false-statements.md). What one program rests on is in its certificate
+(`assumed`), and `lume certify --assumed FILE` prints it.
+
 ## 10. Lume and Rust, property by property
 
 Each row names what shows the Lume side in this repository: a file and, for a file of tests, the functions in it. The tests named were run
