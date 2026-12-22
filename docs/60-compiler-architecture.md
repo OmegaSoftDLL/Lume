@@ -78,7 +78,7 @@ generations are equal byte for byte (*stage 2 == stage 3*). Three rules follow:
 | the prover | `lcaas`, and `lcert` when the proof terms change | `prover_fuzz_gate.src`, `cert_source_gate.src` |
 | anything the user sees | `lmanual.src` in English and Portuguese, then `lume manual --export` | `lume test --own compiler/stage1/lmanual.src` |
 
-`bootstrap/lume0/tests/run.sh` is the whole battery. A version is called stable only after it passed whole on Linux and on Windows ([58](58-channels.md)).
+`bootstrap/lume0/tests/run.sh` is the whole battery. It has parts: `run.sh base` is its older sections (the seed, the bootstrap, the gates and programs it names itself), and after them the battery finds its tests by folder: `tests/harness/discover.src` runs every source with a `fn test_`, every `*_selftest.src`, `*_gate.src` and `*_ok.src` of the repository, in the parts `trust`, `memory`, `code`, `library`, then `outside` and `outside-programs` (the certifier in Lean of `formal/`, when `LUME_TEST_LEAN` names it). `run.sh PART` runs one part, `run.sh list` says what would run. Nothing is a list of tests: `tests/EXCEPTIONS.txt` is the one file that says what is not run, on which system and why, and what is skipped is told as skipped and counted. A test that nothing runs, or an exception that names no file, fails the battery. The same program runs the same tests on macOS and Windows: `LUME_BATTERY="@root DIR;@part NAME" lume run tests/harness/discover.src`. A version is called stable only after it passed whole on Linux and on Windows ([58](58-channels.md)).
 
 What has to be in the commit: the test that fails without the change, the line of `CHANGELOG.md`, and, when a program that worked could stop, the line of
 `docs/what-may-break.md`.

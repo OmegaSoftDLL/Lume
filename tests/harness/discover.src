@@ -1,0 +1,591 @@
+## discover.src -- the battery finds its tests by itself, on Linux, macOS and Windows. Nothing here is a list of tests: the tests are
+## what the folders hold, and tests/EXCEPTIONS.txt is the one tracked file that says what is not run, where, and why.
+##
+##   What is found, from the root of the repository (folders whose name starts with a dot and the `@prune` folders are not entered):
+##     tests     a `.src` / `.lume` file with a line that starts with `fn test_`      -> `lume test --own FILE`, from the root
+##     program   `*_selftest.src`                                                     -> `lume run FILE`, from the root, `@root ROOT` on its
+##               standard input, LUME_BIN = the driver, LUME_SELFTEST_DIR = a scratch folder of its own
+##               `*_gate.src`, `gate.src`                                             -> `lume build FILE -o ROOT/build/bin/NAME`, then that
+##               program with `@root ROOT` on its standard input and LUME_BIN_DIR = ROOT/build/bin, as run.sh starts a gate
+##     output    `*_ok.src` without a test function: a program whose output another check compares; it cannot be run alone, so it must
+##               be named by the older sections of run.sh, by a `@covered` line or by an exception
+##     command   a file with a `@run` line: `lume ARGS`, from the root
+##   A file with tests whose name is a program's is both: `FILE` (its tests) and `FILE#program`.
+##
+##   What each one is, in this order: a `@fixture` (not a test, and counted as such); skipped by an exception on this system; run by a
+##   `@run` line; skipped while the variable of its `@needs` line is not set; run by the older sections of run.sh (when they run: `@base yes`), which is read from the text of run.sh itself -- a path
+##   after `lume test` covers the tests, a path elsewhere covers the program, a line `#@covers PATH...` / `#@covers-tests PATH...` says it
+##   for a loop over names; run through another test (`@covered`, which must name it); run here; or LEFT OUT, which fails the battery, as does a line of
+##   tests/EXCEPTIONS.txt that names no file.
+##
+##   Request: lines on standard input, or the same lines in the variable LUME_BATTERY with `;` between them (then standard input is not
+##   read; `lume run FILE -- args` gives a program no arguments today):
+##     @root DIR       the repository (default: the current folder)
+##     @part NAME      trust | memory | code | library | outside | outside-programs | all (default: all)
+##     @mode run|list  `list` runs nothing: what was found, per kind, per part and per reason (default: run)
+##     @system NAME    linux | macos | windows (default: this system)
+##     @base yes|no    the older sections of run.sh run on this machine, so what they name is not run a second time (default: no)
+##     @out DIR        where the output of each test is kept, one file per test (default: ROOT/build/battery)
+##     @only GLOB      only the tests whose path matches
+##     @detail yes     `list` names every file with what it is
+##     @lume PATH      the driver to use (default: ROOT/lume, on Windows the lume.exe of LUME_BIN_DIR or ROOT/build/bin)
+##     @rules FILE     the file of exceptions (default: ROOT/tests/EXCEPTIONS.txt)
+##     @limit SECONDS  the time of one test when no `@limit` line names it (default: 1200)
+##   Exit status: 0 when nothing failed and nothing was left out, 1 otherwise. A test passes by its exit status AND its last line
+##   (`N passed, 0 failed`); a program by its exit status and no line of failure; one that passes its time limit has failed.
+use std/hostio
+use std/text
+
+fn dv_starts(s, p) = count(s) >= count(p) and slice(s, 0, count(p)) == p
+fn dv_ends(s, p) = count(s) >= count(p) and slice(s, count(s) - count(p), count(s)) == p
+fn dv_has(s, sub) = str_find(s, sub, 0) >= 0
+fn dv_say(s) = os_fd_write(1, s)
+fn dv_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => dv_rev(t, Cons(h, acc))
+fn dv_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => dv_len(t, n + 1)
+fn dv_pad(n, w) = let s = str(n) in if count(s) >= w then s else dv_pad_go(s, w - count(s))
+fn dv_pad_go(s, k) = if k <= 0 then s else dv_pad_go("0" + s, k - 1)
+
+## a pattern: `*` is any run of characters, the slash among them; every other character is itself
+fn dv_star(p, i) = if i >= count(p) then 0 - 1 else if at(p, i) == "*" then i else dv_star(p, i + 1)
+fn dv_glob(p, i, s, j) =
+    if i >= count(p) then j >= count(s)
+    else if at(p, i) == "*" then (if dv_glob(p, i + 1, s, j) then true else if j >= count(s) then false else dv_glob(p, i, s, j + 1))
+    else if j >= count(s) then false
+    else if at(p, i) == at(s, j) then dv_glob(p, i + 1, s, j + 1)
+    else false
+fn dv_match(pat, path) = let k = dv_star(pat, 0) in if k < 0 then pat == path else if k == count(pat) - 1 then dv_starts(path, slice(pat, 0, k)) else dv_glob(pat, 0, path, 0)
+
+## ---- tests/EXCEPTIONS.txt: one rule per line, {kind, a, b, c, n} with n the number of the line
+fn dv_nth(xs, i) = match xs
+    Nil        => ""
+    Cons(h, t) => if i == 0 then str_trim(h) else dv_nth(t, i - 1)
+fn dv_sp(s, i) = if i >= count(s) then i else if at(s, i) == " " or at(s, i) == "\t" then i else dv_sp(s, i + 1)
+fn dv_mk(kind, a, b, c, n) = {kind: kind, a: a, b: b, c: c, n: n}
+fn dv_none() = dv_mk("", "", "", "", 0)
+fn dv_cut(s, k) = str_trim(slice(s, k, count(s)))
+## `@fixture GLOB | reason`, `@covered GLOB | RUNNER`, `@run PATH | arguments`
+fn dv_two(kind, s, n) = let f = str_split(s, "|") in if dv_nth(f, 0) == "" or dv_nth(f, 1) == "" then dv_mk("bad", "@" + kind + " " + s, "", "", n) else dv_mk(kind, dv_nth(f, 0), dv_nth(f, 1), "", n)
+## `@covered GLOB | RUNNER [| LIST]`: the runner runs the files, and LIST (the runner itself when there is none) names each of them;
+## `@needs GLOB | VARIABLE | what it needs`: without the variable the test is skipped, with that reason
+fn dv_three(kind, s, n) = let f = str_split(s, "|") in if dv_nth(f, 0) == "" or dv_nth(f, 1) == "" or ((kind == "needs" or kind == "finding") and dv_nth(f, 2) == "") then dv_mk("bad", "@" + kind + " " + s, "", "", n) else dv_mk(kind, dv_nth(f, 0), dv_nth(f, 1), dv_nth(f, 2), n)
+## `@part NAME GLOB`, `@limit SECONDS GLOB`: a is the pattern, b the word before it
+fn dv_word2(kind, s, n) = let e = dv_sp(s, 0) in let g = dv_cut(s, e) in if g == "" then dv_mk("bad", "@" + kind + " " + s, "", "", n) else dv_mk(kind, g, slice(s, 0, e), "", n)
+fn dv_exc(s, n) = let f = str_split(s, "|") in if dv_nth(f, 0) == "" or dv_nth(f, 1) == "" or dv_nth(f, 2) == "" then dv_mk("bad", s, "", "", n) else dv_mk("exc", dv_nth(f, 0), dv_nth(f, 1), dv_nth(f, 2), n)
+fn dv_rule(line, n) =
+    let s = str_trim(line) in
+    if s == "" then dv_none()
+    else if at(s, 0) == "#" then dv_none()
+    else if dv_starts(s, "@prune ") then dv_mk("prune", dv_cut(s, 7), "", "", n)
+    else if dv_starts(s, "@fixture ") then dv_two("fixture", dv_cut(s, 9), n)
+    else if dv_starts(s, "@covered ") then dv_three("covered", dv_cut(s, 9), n)
+    else if dv_starts(s, "@finding ") then dv_three("finding", dv_cut(s, 9), n)
+    else if dv_starts(s, "@needs ") then dv_three("needs", dv_cut(s, 7), n)
+    else if dv_starts(s, "@run ") then dv_two("run", dv_cut(s, 5), n)
+    else if dv_starts(s, "@part ") then dv_word2("part", dv_cut(s, 6), n)
+    else if dv_starts(s, "@limit ") then dv_word2("limit", dv_cut(s, 7), n)
+    else if dv_starts(s, "@last ") then dv_mk("last", dv_cut(s, 6), "", "", n)
+    else if at(s, 0) == "@" then dv_mk("bad", s, "", "", n)
+    else dv_exc(s, n)
+fn dv_rules(lines, n, acc) = match lines
+    Nil        => dv_rev(acc, Nil)
+    Cons(h, t) => let r = dv_rule(h, n) in dv_rules(t, n + 1, if r.kind == "" then acc else Cons(r, acc))
+## the first rule of a kind whose pattern takes the path
+fn dv_find(rules, kind, path) = match rules
+    Nil        => dv_none()
+    Cons(r, t) => if r.kind == kind and dv_match(r.a, path) then r else dv_find(t, kind, path)
+fn dv_sys_word(w) = w == "all" or w == "linux" or w == "macos" or w == "windows"
+fn dv_sys_all(ws) = match ws
+    Nil        => true
+    Cons(h, t) => if dv_sys_word(str_trim(h)) then dv_sys_all(t) else false
+fn dv_sys_has(ws, sys) = match ws
+    Nil        => false
+    Cons(h, t) => if str_trim(h) == "all" or str_trim(h) == sys then true else dv_sys_has(t, sys)
+fn dv_on(systems, sys) = dv_sys_has(str_split(systems, ","), sys)
+## the path an exception names, without `#tests` / `#program`
+fn dv_plain(a) = let k = str_find(a, "#", 0) in if k < 0 then a else slice(a, 0, k)
+## the reason an exception gives for this test on this system, "" when none does
+fn dv_exc_for(rules, path, form, sys) = match rules
+    Nil        => ""
+    Cons(r, t) => if r.kind == "exc" and (r.a == path or r.a == path + "#" + form) and dv_on(r.b, sys) then r.c else dv_exc_for(t, path, form, sys)
+
+## ---- the tree
+fn dv_src_name(h) = dv_ends(h, ".src") or dv_ends(h, ".lume")
+fn dv_pruned(rules, p) = match rules
+    Nil        => false
+    Cons(r, t) => if r.kind == "prune" and r.a == p then true else dv_pruned(t, p)
+fn dv_walk(root, rel, rules, acc) = dv_walk_names(root, rel, hio_entries(if rel == "" then root else root + "/" + rel), rules, acc)
+fn dv_walk_names(root, rel, names, rules, acc) = match names
+    Nil        => acc
+    Cons(h, t) =>
+        let p = if rel == "" then h else rel + "/" + h in
+        let more = if dv_src_name(h) then Cons(p, acc) else if dv_starts(h, ".") then acc else if dv_pruned(rules, p) then acc else if hio_is_dir(root + "/" + p) then dv_walk(root, p, rules, acc) else acc in
+        dv_walk_names(root, rel, t, rules, more)
+fn dv_prog_name(p) = dv_ends(p, "_selftest.src") or dv_ends(p, "_gate.src") or dv_ends(p, "/gate.src")
+fn dv_tests_in(t) = str_count_of(t, "\nfn test_") + (if dv_starts(t, "fn test_") then 1 else 0)
+## what a source is: {path, tests, form}; form "" for a file that is nothing to the battery, "fixture" for one a rule takes out
+fn dv_look(root, rules, p) =
+    let fx = dv_find(rules, "fixture", p) in
+    let named = dv_prog_name(p) or dv_ends(p, "_ok.src") or dv_find(rules, "run", p).kind != "" or dv_find(rules, "covered", p).kind != "" in
+    let n = dv_tests_in(fs_read_file(root + "/" + p)) in
+    if n == 0 and not named then {path: p, tests: 0, form: ""}
+    else if fx.kind != "" then {path: p, tests: n, form: "fixture"}
+    else if dv_find(rules, "run", p).kind != "" then {path: p, tests: n, form: "command"}
+    else if n > 0 and dv_prog_name(p) then {path: p, tests: n, form: "both"}
+    else if n > 0 then {path: p, tests: n, form: "tests"}
+    else if dv_prog_name(p) then {path: p, tests: 0, form: "program"}
+    else {path: p, tests: 0, form: "output"}
+fn dv_cands(root, rules, paths, acc) = match paths
+    Nil        => dv_rev(acc, Nil)
+    Cons(p, t) => let c = dv_look(root, rules, p) in dv_cands(root, rules, t, if c.form == "" then acc else Cons(c, acc))
+
+## ---- what the older sections of run.sh name: {p, k} with k "tests" (after `lume test`) or "program"
+fn dv_tok_stop(c) = c == " " or c == "\t" or c == "\"" or c == "'" or c == "(" or c == "=" or c == "<" or c == ">" or c == ";"
+fn dv_tok_start(s, i) = if i <= 0 then 0 else if dv_tok_stop(at(s, i - 1)) then i else dv_tok_start(s, i - 1)
+fn dv_updirs(p) = if dv_starts(p, "../") then dv_updirs(slice(p, 3, count(p))) else if dv_starts(p, "./") then dv_updirs(slice(p, 2, count(p))) else p
+fn dv_tok_kind(s, a) = let lo = if a > 48 then a - 48 else 0 in if dv_has(slice(s, lo, a), "lume test") then "tests" else "program"
+fn dv_toks_ext(s, ext, from, acc) =
+    let k = str_find(s, ext, from) in
+    if k < 0 then acc
+    else (let a = dv_tok_start(s, k) in let p = dv_updirs(slice(s, a, k + count(ext))) in dv_toks_ext(s, ext, k + count(ext), if dv_has(p, "$") or not dv_has(p, "/") then acc else Cons({p: p, k: dv_tok_kind(s, a)}, acc)))
+fn dv_toks_words(ws, k, acc) = match ws
+    Nil        => acc
+    Cons(h, t) => dv_toks_words(t, k, if str_trim(h) == "" then acc else Cons({p: str_trim(h), k: k}, acc))
+fn dv_toks_line(line, acc) =
+    let s = str_trim(line) in
+    if dv_starts(s, "#@covers-tests ") then dv_toks_words(str_split(dv_cut(s, 15), " "), "tests", acc)
+    else if dv_starts(s, "#@covers ") then dv_toks_words(str_split(dv_cut(s, 9), " "), "program", acc)
+    else if dv_starts(s, "#") then acc
+    else dv_toks_ext(s, ".lume", 0, dv_toks_ext(s, ".src", 0, acc))
+fn dv_toks(lines, acc) = match lines
+    Nil        => acc
+    Cons(h, t) => dv_toks(t, dv_toks_line(h, acc))
+## form "tests": named after `lume test`; "program": named elsewhere; "output": named at all
+fn dv_in_base(toks, path, form) = match toks
+    Nil        => false
+    Cons(k, t) => if k.p == path and (form == "output" or k.k == form) then true else dv_in_base(t, path, form)
+
+## ---- what each test is on this system: {id, path, form, tests, part, rank, st, note}
+##   st: "run" here, "base" by the older sections of run.sh, "through" another test, "skip" with its reason, "leftout"
+fn dv_part_of(rules, path) = let r = dv_find(rules, "part", path) in if r.kind == "" then {name: "library", rank: 99999} else {name: r.b, rank: r.n}
+## the name a list knows a file by: without its folders and without `.fixed.src`, `.src`, `.lume`
+fn dv_stem(p) = let b = hio_base(p) in if dv_ends(b, ".fixed.src") then slice(b, 0, count(b) - 10) else if dv_ends(b, ".src") then slice(b, 0, count(b) - 4) else if dv_ends(b, ".lume") then slice(b, 0, count(b) - 5) else b
+fn dv_covered(cx, cv, path) = let list = if cv.c == "" then cv.b else cv.c in if dv_has(fs_read_file(cx.root + "/" + list), dv_stem(path)) then dv_through(cx, cv.b) else {st: "leftout", note: list + " does not name it, so " + cv.b + " does not run it"}
+fn dv_through(cx, by) =
+    if fs_path_exists(cx.root + "/" + by) == 0 then {st: "leftout", note: "its runner " + by + " is not there"}
+    else (let e = dv_exc_for(cx.rules, by, "program", cx.sys) in
+        if e != "" then {st: "skip", note: "its runner " + by + " is skipped: " + e}
+        else if cx.base and dv_in_base(cx.toks, by, "output") then {st: "through", note: by}
+        else if dv_prog_name(by) or dv_tests_in(fs_read_file(cx.root + "/" + by)) > 0 then {st: "through", note: by}
+        else if dv_in_base(cx.toks, by, "output") then {st: "skip", note: "its runner " + by + " is run only by the older sections of run.sh, which do not run on this system"}
+        else {st: "leftout", note: "its runner " + by + " is no test of the battery"})
+fn dv_state(cx, path, form) =
+    let ex = dv_exc_for(cx.rules, path, form, cx.sys) in
+    if ex != "" then {st: "skip", note: ex}
+    else if dv_find(cx.rules, "needs", path).kind != "" and os_getenv(dv_find(cx.rules, "needs", path).b) == "" then {st: "skip", note: dv_find(cx.rules, "needs", path).c + " (" + dv_find(cx.rules, "needs", path).b + " is not set)"}
+    else if form == "command" then {st: "run", note: ""}
+    else if cx.base and dv_in_base(cx.toks, path, form) then {st: "base", note: ""}
+    else (let cv = dv_find(cx.rules, "covered", path) in
+        if cv.kind != "" then dv_covered(cx, cv, path)
+        else if form != "output" then {st: "run", note: ""}
+        else if dv_in_base(cx.toks, path, form) then {st: "skip", note: "run only by the older sections of run.sh, which do not run on this system"}
+        else {st: "leftout", note: "a program with no test function that nothing runs: name it in run.sh, in a @covered line or in an exception"})
+fn dv_item(cx, c, form, id) = let s = dv_state(cx, c.path, form) in let p = dv_part_of(cx.rules, c.path) in {id: id, path: c.path, form: form, tests: if form == "program" then 0 else c.tests, part: p.name, rank: p.rank, st: s.st, note: s.note}
+fn dv_items(cx, cands, acc) = match cands
+    Nil        => dv_rev(acc, Nil)
+    Cons(c, t) =>
+        if c.form == "fixture" then dv_items(cx, t, acc)
+        else if c.form == "both" then dv_items(cx, t, Cons(dv_item(cx, c, "program", c.path + "#program"), Cons(dv_item(cx, c, "tests", c.path), acc)))
+        else dv_items(cx, t, Cons(dv_item(cx, c, c.form, c.path), acc))
+
+## ---- what is wrong with the lists themselves: every line is an error that fails the battery
+fn dv_any_path(paths, pat) = match paths
+    Nil        => false
+    Cons(p, t) => if dv_match(pat, p) then true else dv_any_path(t, pat)
+fn dv_cand_at(cands, path) = match cands
+    Nil        => false
+    Cons(c, t) => if c.path == path then true else dv_cand_at(t, path)
+fn dv_twice(rules, a, n) = match rules
+    Nil        => false
+    Cons(r, t) => if r.kind == "exc" and r.a == a and r.n < n then true else dv_twice(t, a, n)
+fn dv_at_line(cx, r) = cx.rulesname + ":" + str(r.n) + ": "
+fn dv_rule_err(cx, r, paths, cands) =
+    if r.kind == "bad" then dv_at_line(cx, r) + "not a rule: " + r.a + "\n"
+    else if r.kind == "exc" then (
+        if not dv_sys_all(str_split(r.b, ",")) then dv_at_line(cx, r) + "the systems of " + r.a + " are `all` or some of linux, macos, windows; found: " + r.b + "\n"
+        else if fs_path_exists(cx.root + "/" + dv_plain(r.a)) == 0 then dv_at_line(cx, r) + "the exception names a file that is not there: " + dv_plain(r.a) + "\n"
+        else if not dv_cand_at(cands, dv_plain(r.a)) then dv_at_line(cx, r) + "the exception names a file that is no test (no `fn test_`, not a gate, a self-test or an `_ok` program) or that a @fixture line already takes out: " + dv_plain(r.a) + "\n"
+        else if dv_twice(cx.rules, r.a, r.n) then dv_at_line(cx, r) + "a second exception for " + r.a + "\n"
+        else "")
+    else if r.kind == "prune" then (if hio_is_dir(cx.root + "/" + r.a) then "" else dv_at_line(cx, r) + "@prune names a folder that is not there: " + r.a + "\n")
+    else if r.kind == "finding" then (if fs_path_exists(cx.root + "/" + r.a) == 1 then "" else dv_at_line(cx, r) + "@finding names a file that is not there: " + r.a + "\n")
+    else if r.kind == "run" then (if fs_path_exists(cx.root + "/" + r.a) == 1 then "" else dv_at_line(cx, r) + "@run names a file that is not there: " + r.a + "\n")
+    else if r.kind == "covered" then (if not dv_any_path(paths, r.a) then dv_at_line(cx, r) + "@covered takes no file: " + r.a + "\n" else if fs_path_exists(cx.root + "/" + r.b) == 0 then dv_at_line(cx, r) + "@covered names a runner that is not there: " + r.b + "\n" else if r.c != "" and fs_path_exists(cx.root + "/" + r.c) == 0 then dv_at_line(cx, r) + "@covered names a list that is not there: " + r.c + "\n" else "")
+    else if r.kind == "part" then (if dv_part_word(r.b) then (if dv_any_path(paths, r.a) then "" else dv_at_line(cx, r) + "@part takes no file: " + r.a + "\n") else dv_at_line(cx, r) + "@part names no part (trust, memory, code, library): " + r.b + "\n")
+    else if dv_any_path(paths, r.a) then ""
+    else dv_at_line(cx, r) + "@" + r.kind + " takes no file: " + r.a + "\n"
+fn dv_part_word(w) = w == "trust" or w == "memory" or w == "code" or w == "library"
+fn dv_rule_errs(cx, rules, paths, cands, acc) = match rules
+    Nil        => acc
+    Cons(r, t) => dv_rule_errs(cx, t, paths, cands, acc + dv_rule_err(cx, r, paths, cands))
+fn dv_left_errs(items, acc) = match items
+    Nil        => acc
+    Cons(i, t) => dv_left_errs(t, if i.st == "leftout" then acc + "LEFT OUT " + i.id + ": " + i.note + "\n" else acc)
+
+## ---- running one test
+fn dv_exit(st) = if st % 256 == 0 then st / 256 else st
+fn dv_digit(c) = c >= "0" and c <= "9"
+fn dv_int_end(s, i) = if i < count(s) and dv_digit(at(s, i)) then dv_int_end(s, i + 1) else i
+fn dv_int(s, i, acc) = if i < count(s) and dv_digit(at(s, i)) then dv_int(s, i + 1, acc * 10 + ord(at(s, i)) - 48) else acc
+## the last line `N passed, M failed[, K skipped]` of what `lume test` wrote: {found, p, f, k}
+fn dv_sum_of(h, e) =
+    let a = e + 9 in
+    let fe = dv_int_end(h, a) in
+    let rest = slice(h, fe, count(h)) in
+    {found: fe > a and dv_starts(rest, " failed"), p: dv_int(h, 0, 0), f: dv_int(h, a, 0), k: if dv_starts(rest, " failed, ") then dv_int(rest, 9, 0) else 0}
+fn dv_sum(lines, best) = match lines
+    Nil        => best
+    Cons(h, t) => let e = dv_int_end(h, 0) in dv_sum(t, if e > 0 and dv_starts(slice(h, e, count(h)), " passed, ") then dv_sum_of(h, e) else best)
+fn dv_take(xs, n, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => if n <= 0 then acc else dv_take(t, n - 1, Cons(h, acc))
+fn dv_show(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => dv_show(t, acc + "      " + slice(h, 0, if count(h) > 300 then 300 else count(h)) + "\n")
+## the last lines of what a test wrote, for the one that failed
+fn dv_tail(text, n) = dv_show(dv_take(dv_rev(str_lines(text), Nil), n, Nil), "")
+## why the first test that a file skipped by itself was skipped: the line `  skip NAME (WHY)` of `lume test`
+fn dv_skip_why(lines) = match lines
+    Nil        => "every test of the file skipped itself"
+    Cons(h, t) => if dv_starts(h, "  skip ") and str_find(h, " (", 7) > 0 then slice(h, str_find(h, " (", 7) + 2, dv_paren_end(h)) else dv_skip_why(t)
+fn dv_paren_end(h) = let k = str_find_last(h, ")") in if k < 0 then count(h) else k
+fn dv_fail_mark(text) = dv_has(text, "  FAILED  ") or dv_has(text, "SELFTEST: FAILED") or dv_has(text, "selftest: FAILED") or dv_has(text, "GATE: FAILED") or dv_has("\n" + text, "\nFAIL ") or dv_has("\n" + text, "\n  FAIL ") or dv_has("\n" + text, "\nFAILED")
+fn dv_file_name(id) = str_replace(str_replace(id, "/", "__"), "#", "_")
+fn dv_limit(cx, path) = let r = dv_find(cx.rules, "limit", path) in if r.kind == "" then cx.limit else dv_int(r.b, 0, 0)
+fn dv_args_words(ws, path, acc) = match ws
+    Nil        => dv_rev(acc, Nil)
+    Cons(h, t) => dv_args_words(t, path, if str_trim(h) == "" then acc else Cons(str_replace(str_trim(h), "\{file}", path), acc))
+fn dv_args(cx, it) =
+    if it.form == "tests" then Cons("test", Cons("--own", Cons(it.path, Nil)))
+    else if it.form == "command" then dv_args_words(str_split(dv_find(cx.rules, "run", it.path).b, " "), it.path, Nil)
+    else Cons("run", Cons(it.path, Nil))
+## a gate is built into ROOT/build/bin under its own name and started there with LUME_BIN_DIR naming that folder, as run.sh does it:
+## it reads `@root` and starts the tools of the folder (some read the bundle `lume build` leaves beside the program)
+fn dv_gate_name(path) = let s = dv_stem(path) in if s == "gate" then hio_base(slice(path, 0, count(path) - 9)) + "_gate" else s
+fn dv_gate_run(cx, exe, o, secs) =
+    let old = os_getenv("LUME_BIN_DIR") in
+    let e1 = os_setenv("LUME_BIN_DIR", cx.root + "/build/bin") in
+    let st = hio_osrun_ict(exe, Nil, cx.req, o, o + ".err", secs * 1000) in
+    let late = os_last_timed_out() in
+    let e2 = if old == "" then os_unsetenv("LUME_BIN_DIR") else os_setenv("LUME_BIN_DIR", old) in
+    if late == 1 then 0 - 1 else st
+## {ok, p, k, secs, why, text}: p tests passed and k skipped inside the file (0 and 0 for a program)
+fn dv_run(cx, it) =
+    let dir = cx.out + "/" + it.part in
+    let o = dir + "/" + dv_file_name(it.id) + ".out" in
+    let sd = dir + "/" + dv_file_name(it.id) + ".dir" in
+    let m1 = if it.form == "tests" then 1 else hio_mkdir_p(sd) + hio_mkdir_p(cx.root + "/build/bin") in
+    let e1 = os_setenv("LUME_SELFTEST_DIR", sd) in
+    let secs = dv_limit(cx, it.path) in
+    let t0 = os_monotonic_ns() in
+    let gate = it.form == "program" and not dv_ends(it.path, "_selftest.src") in
+    let exe = cx.root + "/build/bin/" + dv_gate_name(it.path) + (if os_platform() == "windows" then ".exe" else "") in
+    let built = if gate then dv_exit(hio_osrun_ict(cx.lume, Cons("build", Cons(it.path, Cons("-o", Cons(exe, Nil)))), cx.req, o + ".build", o + ".build.err", secs * 1000)) else 0 in
+    let st = if not gate then hio_osrun_ict(cx.lume, dv_args(cx, it), cx.req, o, o + ".err", secs * 1000) else if built != 0 then 0 else dv_gate_run(cx, exe, o, secs) in
+    let late = if st == 0 - 1 then 1 else os_last_timed_out() in
+    let took = (os_monotonic_ns() - t0) / 1000000000 in
+    let text = if built != 0 then fs_read_file(o + ".build") + fs_read_file(o + ".build.err") else fs_read_file(o) + fs_read_file(o + ".err") in
+    let rc = dv_exit(st) in
+    if built != 0 and late == 0 then {ok: false, p: 0, k: 0, secs: took, why: "it does not build (exit status " + str(built) + ")", text: text}
+    else if late == 1 then {ok: false, p: 0, k: 0, secs: took, why: "stopped at its time limit of " + str(secs) + " s", text: text}
+    else if it.form == "tests" then (
+        let s = dv_sum(str_lines(text), {found: false, p: 0, f: 0, k: 0}) in
+        if rc != 0 then {ok: false, p: s.p, k: s.k, secs: took, why: "exit status " + str(rc) + (if s.found then ", " + str(s.p) + " passed, " + str(s.f) + " failed" else ""), text: text}
+        else if not s.found then {ok: false, p: 0, k: 0, secs: took, why: "no line `N passed, M failed`", text: text}
+        else if s.f > 0 then {ok: false, p: s.p, k: s.k, secs: took, why: str(s.f) + " failed", text: text}
+        else if s.p + s.k == 0 then {ok: false, p: 0, k: 0, secs: took, why: "no test ran", text: text}
+        else {ok: true, p: s.p, k: s.k, secs: took, why: if s.p == 0 then dv_skip_why(str_lines(text)) else "", text: text})
+    else if rc != 0 then {ok: false, p: 0, k: 0, secs: took, why: "exit status " + str(rc), text: text}
+    else if dv_fail_mark(text) then {ok: false, p: 0, k: 0, secs: took, why: "it says FAILED", text: text}
+    else {ok: true, p: 0, k: 0, secs: took, why: "", text: text}
+
+## ---- one part
+fn dv_key(cx, it) = (if dv_find(cx.rules, "last", it.path).kind != "" then "1" else "0") + dv_pad(it.rank, 5) + " " + it.id
+fn dv_keys(cx, items, part, acc) = match items
+    Nil        => acc
+    Cons(i, t) => dv_keys(cx, t, part, if i.part == part and (cx.only == "" or dv_match(cx.only, i.path)) then Cons(dv_key(cx, i), acc) else acc)
+fn dv_by_id(items, id) = match items
+    Nil        => {id: "", path: "", form: "", tests: 0, part: "", rank: 0, st: "", note: ""}
+    Cons(i, t) => if i.id == id then i else dv_by_id(t, id)
+fn dv_zero() = {pass: 0, fail: 0, skip: 0, inner: 0, innerf: 0, tests: 0, base: 0, through: 0, secs: 0, rows: ""}
+fn dv_row(it, st, r) = it.id + "\t" + st + "\t" + str(r.secs) + "\t" + str(r.p) + "\t" + str(r.k) + "\t" + r.why + "\n"
+fn dv_one(cx, it, a) =
+    if it.st == "skip" then (let w = dv_say("  SKIP " + it.id + " (" + it.note + ")\n") in {a with skip: a.skip + 1, rows: a.rows + it.id + "\tskipped\t0\t0\t0\t" + it.note + "\n"})
+    else if it.st == "base" then {a with base: a.base + 1}
+    else if it.st == "through" then {a with through: a.through + 1}
+    else if it.st != "run" then a
+    else (
+        let r = dv_run(cx, it) in
+        if r.ok and it.form == "tests" and r.p == 0 then (let w = dv_say("  SKIP " + it.id + " (all its " + str(r.k) + " tests skipped inside: " + r.why + ") " + str(r.secs) + " s\n") in {a with skip: a.skip + 1, inner: a.inner + r.k, innerf: a.innerf + 1, secs: a.secs + r.secs, rows: a.rows + dv_row(it, "skipped", r)}) else
+        let inside = if r.k > 0 then ", " + str(r.k) + " skipped inside" else "" in
+        let w = if r.ok then dv_say("  ok   " + it.id + (if it.form == "tests" then " (" + str(r.p) + " passed" + inside + ")" else "") + " " + str(r.secs) + " s\n") else dv_say("  FAIL " + it.id + ": " + r.why + ", " + str(r.secs) + " s\n" + dv_tail(r.text, 12)) in
+        {a with pass: a.pass + (if r.ok then 1 else 0), fail: a.fail + (if r.ok then 0 else 1), inner: a.inner + r.k, innerf: a.innerf + (if r.k > 0 then 1 else 0), tests: a.tests + r.p, secs: a.secs + r.secs, rows: a.rows + dv_row(it, if r.ok then "passed" else "failed", r)})
+fn dv_each(cx, items, keys, a) = match keys
+    Nil        => a
+    Cons(k, t) => dv_each(cx, items, t, dv_one(cx, dv_by_id(items, slice(k, 7, count(k))), a))
+fn dv_summary(part, a, errs) =
+    "part " + part + ": " + str(a.pass) + " passed, " + str(a.fail + errs) + " failed, " + str(a.skip) + " skipped" +
+    " (" + str(a.tests) + " test functions passed, " + str(a.inner) + " skipped inside " + str(a.innerf) + " files; " + str(a.base) + " files run by the older sections of run.sh, " + str(a.through) + " through another test; " + str(a.secs) + " s)\n"
+## ---- the certifier from outside (formal/lean; this battery never changes those files): the parts `outside` and `outside-programs`.
+##   It is Lean, the one piece that is not Lume, and it only judges. LUME_TEST_LEAN names the `lean` program; without it both parts are
+##   skipped, told and counted. The files of formal/lean are copied to OUT/outside/lean and Lean works there, so that what it makes
+##   (`.olean`, run1.*) never lands in the repository. What is run is formal/README.md, "How to run":
+##     outside            1 the proofs (exit 0, no `sorry`), 2 the tests of the judges, 4 the model against Lume (LumeRun)
+##     outside-programs   3 every program of the battery that has a contract or a law and that `lume certify` accepts: its certificate
+##                        through LumeCert, its source through LumeSource, the code `lumec` writes for it through LumeAsm. A line
+##                        NOT CONFIRMED / NOT PROVEN / EMPTY is a finding, named, and fails the part unless a `@finding` line knows it
+fn dv_e(k, v) = {k: k, v: v}
+fn dv_env_set(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => os_setenv(h.k, h.v) + dv_env_set(t)
+fn dv_env_clear(xs) = match xs
+    Nil        => 0
+    Cons(h, t) => os_unsetenv(h.k) + dv_env_clear(t)
+fn dv_lean_dir(cx) = cx.out + "/outside/lean"
+## a program started in the scratch copy of formal/lean with some variables: {rc, late, text, secs}
+fn dv_in_lean(cx, prog, name, envs, args, inp, secs) =
+    let o = cx.out + "/outside/" + name + ".out" in
+    let a = dv_env_set(envs) in
+    let cd = fs_chdir(dv_lean_dir(cx)) in
+    let t0 = os_monotonic_ns() in
+    let st = hio_osrun_ict(prog, args, inp, o, o + ".err", secs * 1000) in
+    let late = os_last_timed_out() in
+    let took = (os_monotonic_ns() - t0) / 1000000000 in
+    let back = fs_chdir(cx.root) in
+    let b = dv_env_clear(envs) in
+    {rc: dv_exit(st), late: late, text: fs_read_file(o) + fs_read_file(o + ".err"), out: fs_read_file(o), secs: took}
+fn dv_all_in(text, subs) = match subs
+    Nil        => true
+    Cons(h, t) => if dv_has(text, h) then dv_all_in(text, t) else false
+fn dv_words(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => dv_words(t, acc + " `" + h + "`")
+## one step of Lean: its exit status is the one wanted, it says every text of `subs`, and (the proofs) it says no `sorry`. 0 when so
+fn dv_step(cx, name, envs, args, want, subs, proofs) =
+    let r = dv_in_lean(cx, cx.lean, name, envs, args, cx.req, cx.limit) in
+    let ok = r.late == 0 and r.rc == want and dv_all_in(r.text, subs) and not (proofs and dv_has(r.text, "sorry")) in
+    let w = if ok then dv_say("  ok   outside: " + name + " " + str(r.secs) + " s\n") else dv_say("  FAIL outside: " + name + ": " + (if r.late == 1 then "stopped at its time limit" else "exit status " + str(r.rc)) + ", wanted " + str(want) + (if proofs then " and no `sorry`" else "") + dv_words(subs, "") + ", " + str(r.secs) + " s\n" + dv_tail(r.text, 8)) in
+    if ok then 0 else 1
+fn dv_proofs(cx, names, bad) = match names
+    Nil        => bad
+    Cons(h, t) => dv_proofs(cx, t, bad + dv_step(cx, "proof " + h, Nil, Cons(h + ".lean", Nil), 0, Nil, true))
+fn dv_oleans(cx, names, bad) = match names
+    Nil        => bad
+    Cons(h, t) => dv_oleans(cx, t, bad + dv_step(cx, "olean " + h, Nil, Cons("-o", Cons(h + ".olean", Cons(h + ".lean", Nil))), 0, Nil, false))
+## step 4: the programs LumeRun writes give under Lume what the model says, and each of its trap programs stops
+fn dv_traps(cx, names, bad) = match names
+    Nil        => bad
+    Cons(h, t) =>
+        if not (dv_starts(h, "run1.trap") and dv_ends(h, ".src")) then dv_traps(cx, t, bad)
+        else (let r = dv_in_lean(cx, cx.lume, "model " + h, Nil, Cons("run", Cons(h, Nil)), cx.req, cx.limit) in
+            let ok = r.late == 0 and r.rc != 0 in
+            let w = if ok then dv_say("  ok   outside: " + h + " stops with status " + str(r.rc) + "\n") else dv_say("  FAIL outside: " + h + " has to stop with a status other than 0: " + (if r.late == 1 then "it passed its time limit" else "status 0") + "\n" + dv_tail(r.text, 6)) in
+            dv_traps(cx, t, bad + (if ok then 0 else 1)))
+fn dv_model(cx) =
+    let made = dv_step(cx, "model LumeRun", Cons(dv_e("LUME_RUN_SEED", "1"), Cons(dv_e("LUME_RUN_COUNT", "300"), Cons(dv_e("LUME_RUN_OUT", "run1"), Cons(dv_e("LEAN_PATH", "."), Nil)))), Cons("LumeRun.lean", Nil), 0, Nil, false) in
+    if made != 0 then 1
+    else (let r = dv_in_lean(cx, cx.lume, "model run1", Nil, Cons("run", Cons("run1.src", Nil)), cx.req, cx.limit) in
+        let want = fs_read_file(dv_lean_dir(cx) + "/run1.expected") in
+        let ok = r.late == 0 and r.rc == 0 and want != "" and r.out == want in
+        let w = if ok then dv_say("  ok   outside: `lume run run1.src` prints what the model says " + str(r.secs) + " s\n") else dv_say("  FAIL outside: `lume run run1.src` (exit status " + str(r.rc) + ") does not print run1.expected\n" + dv_tail(r.text, 8)) in
+        dv_traps(cx, hio_sort(hio_entries(dv_lean_dir(cx))), if ok then 0 else 1))
+fn dv_trap_count(names, n) = match names
+    Nil        => n
+    Cons(h, t) => dv_trap_count(t, if dv_starts(h, "run1.trap") and dv_ends(h, ".src") then n + 1 else n)
+fn dv_lean_copy(cx) = let gone = hio_remove_tree(dv_lean_dir(cx)) in let m = hio_mkdir_p(cx.out + "/outside") in hio_copy_tree(cx.root + "/formal/lean", dv_lean_dir(cx))
+fn dv_no_lean(cx, part, n) = let w = dv_say("== part " + part + ": the certifier from outside (formal/lean)\n  SKIP " + part + " (Lean is not installed (LUME_TEST_LEAN); " + str(n) + (if part == "outside" then " steps" else " programs") + " wait for it)\npart " + part + ": 0 passed, 0 failed, " + str(n) + " skipped\n") in 0
+fn dv_outside(cx) =
+    if cx.lean == "" then dv_no_lean(cx, "outside", 15)
+    else if dv_lean_copy(cx) != 1 then (let w = dv_say("== part outside\n  FAIL outside: formal/lean could not be copied to " + dv_lean_dir(cx) + "\npart outside: 0 passed, 1 failed, 0 skipped\n") in 1)
+    else (
+        let w = dv_say("== part outside: the certifier from outside (formal/lean), steps 1, 2 and 4 of formal/README.md\n") in
+        let p = dv_proofs(cx, Cons("LumeRules", Cons("LumeCore", Cons("LumeLang", Cons("LumeMem", Cons("LumeTasks", Nil))))), 0) in
+        let c1 = dv_step(cx, "judge LumeCert accept", Cons(dv_e("LUME_CERT", "tests/accept.json"), Nil), Cons("LumeCert.lean", Nil), 0, Cons("42 of 42 confirmed", Nil), false) in
+        let c2 = dv_step(cx, "judge LumeCert refuse", Cons(dv_e("LUME_CERT", "tests/refuse.json"), Nil), Cons("LumeCert.lean", Nil), 1, Cons("0 of 15 confirmed", Nil), false) in
+        let c3 = dv_step(cx, "judge LumeCert empty", Cons(dv_e("LUME_CERT", "tests/empty.json"), Nil), Cons("LumeCert.lean", Nil), 1, Cons("EMPTY", Nil), false) in
+        let a1 = dv_step(cx, "judge LumeAsm machine", Cons(dv_e("LUME_SRC", "tests/machine.src"), Cons(dv_e("LUME_ASM", "tests/machine.s"), Nil)), Cons("LumeAsm.lean", Nil), 0, Cons("7 functions proven", Cons("1 left out", Nil)), false) in
+        let a2 = dv_step(cx, "judge LumeAsm machine_bad", Cons(dv_e("LUME_SRC", "tests/machine.src"), Cons(dv_e("LUME_ASM", "tests/machine_bad.s"), Nil)), Cons("LumeAsm.lean", Nil), 1, Cons("6 not proven", Nil), false) in
+        let o = dv_oleans(cx, Cons("LumeCert", Cons("LumeAsm", Cons("LumeLang", Nil))), 0) in
+        let s1 = dv_step(cx, "judge LumeSource source", Cons(dv_e("LUME_SRC", "tests/source.src"), Cons(dv_e("LEAN_PATH", "."), Nil)), Cons("LumeSource.lean", Nil), 1, Cons("5 contracts and laws proven", Cons("2 not proven", Cons("1 empty", Nil))), false) in
+        let m = if o == 0 then dv_model(cx) else (let w3 = dv_say("  FAIL outside: the model against Lume (LumeRun) needs the .olean files, which were not made\n") in 1) in
+        let bad = p + c1 + c2 + c3 + a1 + a2 + o + s1 + m in
+        let all = 14 + (if o == 0 then 2 + dv_trap_count(hio_entries(dv_lean_dir(cx)), 0) else 1) in
+        let w2 = dv_say("part outside: " + str(all - bad) + " passed, " + str(bad) + " failed, 0 skipped\n") in
+        if bad == 0 then 0 else 1)
+## step 3, one program. The lines of a judge that refuse something, without those a `@finding` line knows: "" when there is none
+fn dv_known(rules, path, line) = match rules
+    Nil        => false
+    Cons(r, t) => if r.kind == "finding" and r.a == path and dv_has(line, r.b) then true else dv_known(t, path, line)
+fn dv_refused(line) = dv_has(line, "NOT CONFIRMED") or dv_has(line, "NOT PROVEN") or dv_has(line, "EMPTY ")
+fn dv_findings(cx, path, lines, acc) = match lines
+    Nil        => acc
+    Cons(h, t) => dv_findings(cx, path, t, if dv_refused(h) and not dv_known(cx.rules, path, h) then acc + "      FINDING " + path + ": " + slice(h, 0, if count(h) > 400 then 400 else count(h)) + "\n" else acc)
+fn dv_known_count(cx, path, lines, n) = match lines
+    Nil        => n
+    Cons(h, t) => dv_known_count(cx, path, t, if dv_refused(h) and dv_known(cx.rules, path, h) then n + 1 else n)
+## one judge over one program: {bad, known, secs}; a judge that does not end with its last line has judged nothing, which is a finding too
+fn dv_judge(cx, path, name, envs, file, last) =
+    let r = dv_in_lean(cx, cx.lean, name, envs, Cons(file, Nil), cx.req, dv_limit(cx, path)) in
+    let ls = str_lines(r.text) in
+    let f = dv_findings(cx, path, ls, "") + (if r.late == 1 then "      FINDING " + path + ": " + file + " passed its time limit\n" else if (r.rc != 0 and r.rc != 1) or not dv_has(r.text, last) then "      FINDING " + path + ": " + file + " did not judge it (exit status " + str(r.rc) + ")\n" + dv_tail(r.text, 4) else "") in
+    {bad: f, known: dv_known_count(cx, path, ls, 0), secs: r.secs}
+fn dv_uses(text) = dv_starts(text, "use ") or dv_has(text, "\nuse ")
+fn dv_has_contract(text) = dv_has(text, "requires ") or dv_has(text, "ensures ") or dv_starts(text, "law ") or dv_has(text, "\nlaw ")
+## the text lumec gets: the file, or for a program of several modules the bundle `lume build` leaves beside its output ("" when it does not build)
+fn dv_one_text(cx, path, base) =
+    if not dv_uses(fs_read_file(cx.root + "/" + path)) then cx.root + "/" + path
+    else (let exe = base + (if os_platform() == "windows" then ".exe" else ".elf") in
+        let st = hio_osrun_ict(cx.lume, Cons("build", Cons(path, Cons("-o", Cons(exe, Nil)))), cx.req, base + ".build.out", base + ".build.err", cx.limit * 1000) in
+        if dv_exit(st) == 0 and fs_path_exists(exe + ".bundled.src") == 1 then exe + ".bundled.src" else "")
+## {st: "ok" | "fail" | "skip", note, secs}
+fn dv_program(cx, path) =
+    let base = cx.out + "/outside/programs/" + dv_file_name(path) in
+    let cert = base + ".cert.json" in
+    let st = hio_osrun_ict(cx.lume, Cons("certify", Cons(path, Nil)), cx.req, cert, base + ".certify.err", dv_limit(cx, path) * 1000) in
+    let late = os_last_timed_out() in
+    if late == 1 then {st: "fail", note: "      FINDING " + path + ": `lume certify` passed its time limit\n", secs: 0}
+    else if dv_exit(st) != 0 then {st: "skip", note: "`lume certify` does not accept it (exit status " + str(dv_exit(st)) + ")", secs: 0}
+    else if not dv_has(fs_read_file(cert), "\"term\"") then {st: "skip", note: "its certificate has no proof term", secs: 0}
+    else (
+        let c = dv_judge(cx, path, "programs/" + dv_file_name(path) + ".cert", Cons(dv_e("LUME_CERT", cert), Nil), "LumeCert.lean", " confirmed by Lean") in
+        let s = dv_judge(cx, path, "programs/" + dv_file_name(path) + ".source", Cons(dv_e("LUME_SRC", cx.root + "/" + path), Cons(dv_e("LEAN_PATH", "."), Nil)), "LumeSource.lean", " proven from the source") in
+        let text = dv_one_text(cx, path, base) in
+        let made = if text == "" then 1 else dv_exit(hio_osrun_ict(hio_exe_path(hio_bin_dir(cx.root) + "/lumec"), Nil, text, base + ".s", base + ".lumec.err", cx.limit * 1000)) in
+        let a = if made != 0 then {bad: "      FINDING " + path + ": lumec does not write its code (" + (if text == "" then "`lume build` leaves no bundle" else "exit status " + str(made)) + ")\n", known: 0, secs: 0} else dv_judge(cx, path, "programs/" + dv_file_name(path) + ".asm", Cons(dv_e("LUME_SRC", text), Cons(dv_e("LUME_ASM", base + ".s"), Nil)), "LumeAsm.lean", " functions proven on ") in
+        let bad = c.bad + s.bad + a.bad in
+        {st: if bad == "" then "ok" else "fail", note: if bad == "" then (if c.known + s.known + a.known > 0 then str(c.known + s.known + a.known) + " known findings" else "") else bad, secs: c.secs + s.secs + a.secs})
+fn dv_programs(cx, cands, a) = match cands
+    Nil        => a
+    Cons(c, t) =>
+        if c.form == "fixture" or not (cx.only == "" or dv_match(cx.only, c.path)) or not dv_has_contract(fs_read_file(cx.root + "/" + c.path)) then dv_programs(cx, t, a)
+        else (let r = dv_program(cx, c.path) in
+            let w = if r.st == "ok" then dv_say("  ok   " + c.path + (if r.note == "" then "" else " (" + r.note + ")") + " " + str(r.secs) + " s\n") else if r.st == "skip" then dv_say("  SKIP " + c.path + " (" + r.note + ")\n") else dv_say("  FAIL " + c.path + ", " + str(r.secs) + " s\n" + r.note) in
+            dv_programs(cx, t, {a with pass: a.pass + (if r.st == "ok" then 1 else 0), fail: a.fail + (if r.st == "fail" then 1 else 0), skip: a.skip + (if r.st == "skip" then 1 else 0), secs: a.secs + r.secs, rows: a.rows + c.path + "\t" + r.st + "\t" + str(r.secs) + "\t0\t0\t" + (if r.st == "skip" then r.note else "") + "\n"}))
+fn dv_outside_programs(cx, cands) =
+    if cx.lean == "" then dv_no_lean(cx, "outside-programs", dv_contract_count(cx, cands, 0))
+    else if dv_lean_copy(cx) != 1 then (let w = dv_say("== part outside-programs\n  FAIL outside-programs: formal/lean could not be copied to " + dv_lean_dir(cx) + "\npart outside-programs: 0 passed, 1 failed, 0 skipped\n") in 1)
+    else (
+        let w = dv_say("== part outside-programs: every program with a contract or a law, through LumeCert, LumeSource and LumeAsm (step 3 of formal/README.md)\n") in
+        let m = hio_mkdir_p(cx.out + "/outside/programs") in
+        let o = dv_oleans(cx, Cons("LumeCert", Cons("LumeAsm", Cons("LumeLang", Nil))), 0) in
+        let z = dv_zero() in
+        let a = if o != 0 then {z with fail: 1} else dv_programs(cx, cands, z) in
+        let s = "part outside-programs: " + str(a.pass) + " passed, " + str(a.fail) + " failed, " + str(a.skip) + " skipped (" + str(a.secs) + " s in Lean)\n" in
+        let f = fs_write_sync(cx.out + "/outside-programs.summary.txt", s + "file\tresult\tseconds\tpassed\tskipped inside\tnote\n" + a.rows) in
+        let w2 = dv_say(s) in
+        if a.fail == 0 then 0 else 1)
+fn dv_contract_count(cx, cands, n) = match cands
+    Nil        => n
+    Cons(c, t) => dv_contract_count(cx, t, if c.form != "fixture" and dv_has_contract(fs_read_file(cx.root + "/" + c.path)) then n + 1 else n)
+## 0 when the part passed
+fn dv_part(cx, cands, items, errs, part) =
+    if part == "outside" then dv_outside(cx)
+    else if part == "outside-programs" then dv_outside_programs(cx, cands)
+    else (
+        let m = hio_mkdir_p(cx.out + "/" + part) in
+        let w = dv_say("== part " + part + "\n" + errs) in
+        let a = dv_each(cx, items, hio_sort(dv_keys(cx, items, part, Nil)), dv_zero()) in
+        let ne = if errs == "" then 0 else str_count_of(errs, "\n") in
+        let s = dv_summary(part, a, ne) in
+        let f = fs_write_sync(cx.out + "/" + part + ".summary.txt", s + "file\tresult\tseconds\tpassed\tskipped inside\tnote\n" + a.rows) in
+        let w2 = dv_say(s) in
+        if a.fail + ne == 0 then 0 else 1)
+fn dv_parts(cx, cands, items, errs, names, bad) = match names
+    Nil        => bad
+    Cons(h, t) => dv_parts(cx, cands, items, "", t, bad + dv_part(cx, cands, items, errs, h))
+
+## ---- list: what was found, nothing is run
+fn dv_count(items, part, st, n) = match items
+    Nil        => n
+    Cons(i, t) => dv_count(t, part, st, if (part == "" or i.part == part) and (st == "" or i.st == st) then n + 1 else n)
+fn dv_count_form(cands, form, n, tests) = match cands
+    Nil        => {n: n, tests: tests}
+    Cons(c, t) => if c.form == form then dv_count_form(t, form, n + 1, tests + c.tests) else dv_count_form(t, form, n, tests)
+fn dv_part_line(items, part) = "  " + part + ": " + str(dv_count(items, part, "run", 0)) + " run here, " + str(dv_count(items, part, "base", 0)) + " run by the older sections of run.sh, " + str(dv_count(items, part, "through", 0)) + " through another test, " + str(dv_count(items, part, "skip", 0)) + " skipped, " + str(dv_count(items, part, "leftout", 0)) + " left out\n"
+## the reasons of the skipped, each with its number: the notes are sorted, equal ones are counted
+fn dv_notes(items, st, acc) = match items
+    Nil        => acc
+    Cons(i, t) => dv_notes(t, st, if i.st == st then Cons(i.note, acc) else acc)
+fn dv_tally(xs, cur, n, acc) = match xs
+    Nil        => if n > 0 then acc + "  " + dv_pad(n, 4) + "  " + cur + "\n" else acc
+    Cons(h, t) => if h == cur then dv_tally(t, cur, n + 1, acc) else dv_tally(t, h, 1, if n > 0 then acc + "  " + dv_pad(n, 4) + "  " + cur + "\n" else acc)
+fn dv_fix_count(cands, rules, r, n) = match cands
+    Nil        => n
+    Cons(c, t) => dv_fix_count(t, rules, r, if c.form == "fixture" and dv_find(rules, "fixture", c.path).n == r.n then n + 1 else n)
+fn dv_fix_lines(cands, rules, rs, acc) = match rs
+    Nil        => acc
+    Cons(r, t) => dv_fix_lines(cands, rules, t, if r.kind == "fixture" then acc + "  " + dv_pad(dv_fix_count(cands, rules, r, 0), 4) + "  " + r.a + ": " + r.b + "\n" else acc)
+fn dv_detail(items, acc) = match items
+    Nil        => acc
+    Cons(i, t) => dv_detail(t, acc + i.st + "\t" + i.part + "\t" + i.id + "\t" + i.note + "\n")
+fn dv_fix_detail(cands, rules, acc) = match cands
+    Nil        => acc
+    Cons(c, t) => dv_fix_detail(t, rules, if c.form == "fixture" then acc + "fixture\t-\t" + c.path + "\t" + dv_find(rules, "fixture", c.path).b + "\n" else acc)
+fn dv_list(cx, cands, items, errs) =
+    let ts = dv_count_form(cands, "tests", 0, 0) in
+    let bo = dv_count_form(cands, "both", 0, 0) in
+    let pr = dv_count_form(cands, "program", 0, 0) in
+    let ou = dv_count_form(cands, "output", 0, 0) in
+    let cm = dv_count_form(cands, "command", 0, 0) in
+    let fx = dv_count_form(cands, "fixture", 0, 0) in
+    let w = dv_say("battery discovery: system " + cx.sys + ", the older sections of run.sh " + (if cx.base then "run" else "do not run") + " here\n" +
+        "found: " + str(ts.n + bo.n) + " files with tests (" + str(ts.tests + bo.tests) + " test functions), " + str(pr.n + bo.n) + " gates and self-tests, " + str(ou.n) + " programs with an output to compare, " + str(cm.n) + " with a command of their own; " + str(fx.n) + " fixtures (" + str(fx.tests) + " test functions in them)\n" +
+        "of " + str(dv_len(items, 0)) + " tests: " + str(dv_count(items, "", "run", 0)) + " run here, " + str(dv_count(items, "", "base", 0)) + " run by the older sections of run.sh, " + str(dv_count(items, "", "through", 0)) + " through another test, " + str(dv_count(items, "", "skip", 0)) + " skipped, " + str(dv_count(items, "", "leftout", 0)) + " left out\n" +
+        "per part:\n" + dv_part_line(items, "trust") + dv_part_line(items, "memory") + dv_part_line(items, "code") + dv_part_line(items, "library") +
+        "skipped, per reason:\n" + dv_tally(hio_sort(dv_notes(items, "skip", Nil)), "", 0, "") +
+        "fixtures, per rule:\n" + dv_fix_lines(cands, cx.rules, cx.rules, "") +
+        (if cx.detail then dv_detail(items, "") + dv_fix_detail(cands, cx.rules, "") else "") +
+        errs + (if errs == "" then "DISCOVERY: OK\n" else "DISCOVERY: FAILED\n")) in
+    if errs == "" then 0 else 1
+
+## ---- the request
+fn dv_req_lines(text) = if os_getenv("LUME_BATTERY") != "" then str_split(os_getenv("LUME_BATTERY"), ";") else str_lines(text)
+fn dv_req(lines, name, dflt) = match lines
+    Nil        => dflt
+    Cons(h, t) => let s = str_trim(h) in if dv_starts(s, "@" + name + " ") then dv_cut(s, count(name) + 2) else dv_req(t, name, dflt)
+fn dv_slashes(p) = str_replace(p, "\\", "/")
+fn dv_all_parts() = Cons("trust", Cons("memory", Cons("code", Cons("library", Cons("outside", Cons("outside-programs", Nil))))))
+fn dv_main() =
+    let lines = dv_req_lines(if os_getenv("LUME_BATTERY") != "" then "" else readall()) in
+    let root = hio_trim_end(dv_slashes(dv_req(lines, "root", fs_current_dir()))) in
+    let rulesname = dv_req(lines, "rules", "tests/EXCEPTIONS.txt") in
+    let rulesfile = if dv_starts(rulesname, "/") or dv_has(rulesname, ":") then rulesname else root + "/" + rulesname in
+    let part = dv_req(lines, "part", "all") in
+    let mode = dv_req(lines, "mode", "run") in
+    let out0 = dv_slashes(dv_req(lines, "out", root + "/build/battery")) in
+    let out = if dv_starts(out0, "/") or dv_has(out0, ":") then out0 else root + "/" + out0 in
+    let lume = dv_req(lines, "lume", hio_lume_cmd(root)) in
+    if not (dv_part_word(part) or part == "outside" or part == "outside-programs" or part == "all") then (let w = dv_say("discover: @part is trust, memory, code, library, outside, outside-programs or all; found: " + part + "\n") in 2)
+    else if mode != "run" and mode != "list" then (let w = dv_say("discover: @mode is run or list; found: " + mode + "\n") in 2)
+    else if fs_path_exists(rulesfile) == 0 then (let w = dv_say("discover: the file of exceptions is not there: " + rulesfile + "\nDISCOVERY: FAILED\n") in 1)
+    else (
+        let cd = fs_chdir(root) in
+        let rules = dv_rules(str_lines(fs_read_file(rulesfile)), 1, Nil) in
+        let cx = {root: root, rules: rules, rulesname: rulesname, sys: dv_req(lines, "system", os_platform()), base: dv_req(lines, "base", "no") == "yes", toks: dv_toks(str_lines(fs_read_file(root + "/bootstrap/lume0/tests/run.sh")), Nil), out: out, lume: lume, req: out + "/request.in", only: dv_req(lines, "only", ""), detail: dv_req(lines, "detail", "no") == "yes", limit: dv_int(dv_req(lines, "limit", "1200"), 0, 0), lean: dv_slashes(os_getenv("LUME_TEST_LEAN"))} in
+        let paths = hio_sort(dv_walk(root, "", rules, Nil)) in
+        let cands = dv_cands(root, rules, paths, Nil) in
+        let items = dv_items(cx, cands, Nil) in
+        let errs = dv_rule_errs(cx, rules, paths, cands, "") + dv_left_errs(items, "") in
+        if mode == "list" then dv_list(cx, cands, items, errs)
+        else (
+            let m = hio_mkdir_p(out) in
+            let q = fs_write_sync(cx.req, "@root " + root + "\n") in
+            let e1 = if os_getenv("LUME_BIN") == "" then os_setenv("LUME_BIN", hio_exe_path(root + "/build/bin/lume_driver")) else 0 in
+            let bad = dv_parts(cx, cands, items, errs, if part == "all" then dv_all_parts() else Cons(part, Nil), 0) in
+            if bad == 0 then 0 else 1))
+
+let dv_status = dv_main()
+let dv_end = os_exit(dv_status)

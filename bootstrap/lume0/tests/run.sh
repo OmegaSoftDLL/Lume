@@ -8,6 +8,24 @@ cd "$(dirname "$0")/.."
 # overflow the default 8 MB stack (a SIGSEGV when the compiler source grows).
 ulimit -s unlimited 2>/dev/null || ulimit -s 524288 2>/dev/null || ulimit -s 65520 2>/dev/null || ulimit -s 32768 2>/dev/null || true
 
+# The battery has parts. `run.sh` and `run.sh all`: the older sections below (`base`), then the tests the battery finds by itself by folder
+# (tests/harness/discover.src, with tests/EXCEPTIONS.txt for what is not run), in the parts trust, memory, code, library, outside and
+# outside-programs, in that order. `run.sh base`: the older sections, and the check that no test is left out. `run.sh PART`: that part
+# alone, with the tools of LUME_BIN_DIR or build/bin, which a run of `base` or a build leaves there. `run.sh list`: what would run, per
+# part, nothing is run. Each part prints its own summary and the exit status is its own. LUME_BATTERY_MORE adds request lines of
+# discover.src (`@only GLOB`, `@limit SECONDS`, `@out DIR`), with `;` between them.
+part=${1:-all}
+battery() {
+    # battery PART MODE BASE: the discovery over the whole repository; its lines go to standard output, its exit status is the answer
+    (cd ../.. && LUME_BATTERY="@root $(pwd);@part $1;@mode $2;@base $3${LUME_BATTERY_MORE:+;$LUME_BATTERY_MORE}" ./lume run tests/harness/discover.src </dev/null)
+}
+case "$part" in
+    all|base) ;;
+    list) battery all list no; exit $? ;;
+    trust|memory|code|library|outside|outside-programs) battery "$part" run no; exit $? ;;
+    *) echo "usage: run.sh [all|base|trust|memory|code|library|outside|outside-programs|list]" >&2; exit 2 ;;
+esac
+
 BIN=./lume0
 EX=../../examples
 caller_bin_dir=${LUME_BIN_DIR:-}
@@ -22,7 +40,8 @@ have_py() { command -v python3 >/dev/null 2>&1; }
 
 if [ "${LUME_MESH_ONLY:-0}" = "1" ]; then
     ulimit -s unlimited 2>/dev/null || ulimit -s 524288 2>/dev/null || ulimit -s 65520 2>/dev/null || true
-    ../../lume build ../../tests/conformance/stage1/semantic_mesh/gate.src -o "${LUME_BIN_DIR:-../../build/bin}/lmesh_gate" && printf '@root %s\n' "$(CDPATH= cd -- ../.. && pwd)" | "${LUME_BIN_DIR:-../../build/bin}/lmesh_gate"
+    _mesh=tests/conformance/stage1/semantic_mesh
+    ../../lume build "../../$_mesh/gate.src" -o "${LUME_BIN_DIR:-../../build/bin}/lmesh_gate" && printf '@root %s\n' "$(CDPATH= cd -- ../.. && pwd)" | "${LUME_BIN_DIR:-../../build/bin}/lmesh_gate"
     exit $?
 fi
 
@@ -506,6 +525,7 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     # #404: real memory management -- heap observability, scoped arenas, heap cap.
     # the guarantees that span several front-ends have their own Lume gates
     # the gates start build/bin/lumec themselves: LUME_BIN_DIR (exported above for the probes) must name that directory
+    #@covers tests/harness/ownership_gate.src tests/harness/runtime_sync_gate.src tests/harness/gc_gate.src tests/harness/raw_abi_gate.src tests/harness/builtins_gate.src tests/harness/seed_safe_gate.src tests/harness/trust_root_gate.src
     for gate in ownership_gate runtime_sync_gate gc_gate raw_abi_gate builtins_gate seed_safe_gate trust_root_gate; do
         if LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/harness/$gate.src -o ../../build/bin/$gate 2>"$ntmp/$gate.err" && printf '@root %s\n' "$(cd ../.. && pwd)" | LUME_BIN_DIR="$(cd ../.. && pwd)/build/bin" ../../build/bin/$gate >"$ntmp/$gate.out" 2>>"$ntmp/$gate.err"; then ok "$(cat "$ntmp/$gate.out")"; else bad "$gate"; tail -n 3 "$ntmp/$gate.err"; fi
     done
@@ -631,6 +651,7 @@ DEPMAIN
     if LUME_BIN_DIR="$ntmp" ../../lume test ../../tests/registry/pkg_resolve_ok.src 2>&1 | grep -q " passed, 0 failed"; then ok "packages: transitive resolution, lume.lock honoured, --locked / --update, failing tests or proofs refuse the install"; else bad "packages: tests/registry/pkg_resolve_ok.src"; fi
     # standard library modules of item 19: hash, csv, utf8, datetime, regex, deflate, zstd, http (local server), tlspki (openssl vectors)
     stdl_bad=""
+    #@covers-tests compiler/stage1/hash_ok.src compiler/stage1/csv_utf8_ok.src compiler/stage1/datetime_ok.src compiler/stage1/regex_ok.src compiler/stage1/deflate_ok.src compiler/stage1/zstd_ok.src compiler/stage1/http_ok.src compiler/stage1/tlspki_ok.src
     for m in hash_ok csv_utf8_ok datetime_ok regex_ok deflate_ok zstd_ok http_ok tlspki_ok; do LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/$m.src > "$ntmp/stdl.out" 2>&1; grep -q " passed, 0 failed" "$ntmp/stdl.out" || stdl_bad="$stdl_bad $m"; done
     if [ -z "$stdl_bad" ]; then ok "standard library: hash, csv, utf8, datetime, regex, deflate, zstd, http, tlspki"; else bad "standard library:$stdl_bad"; fi
     # builtin contracts known to the prover: buf_bits_write (p + n or -1), buf_get, buf_len, after a let or as the result
@@ -747,6 +768,7 @@ DEPMAIN
         if [ "$dt_rc" != 3 ] || ! grep -q "$dt_want" "$ntmp/dt.err"; then memno "$LINENO"; fi
         dt_args="$dt_args x"
     done
+    #@covers tests/memory/bool_ok.src tests/memory/handler_lowering_ok.src tests/memory/hof_only_ok.src tests/memory/slicen_ok.src tests/memory/rec_update_ok.src tests/memory/shadow_call_ok.src tests/memory/pattern_int_ok.src tests/memory/comptime_limits_ok.src tests/memory/toint_ok.src
     for ok_t in bool_ok handler_lowering_ok hof_only_ok slicen_ok rec_update_ok shadow_call_ok pattern_int_ok comptime_limits_ok toint_ok; do
         LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/$ok_t.src -o "$ntmp/$ok_t.elf" 2>"$ntmp/$ok_t.berr" || memno "$LINENO"
         "$ntmp/$ok_t.elf" 2>&1 | diff -u ../../tests/memory/$ok_t.expected - >/dev/null || memno "$LINENO"
@@ -1742,42 +1764,26 @@ EOF
 
     # what is called proven is true: random and fixed false theorems against lumec, lcaas and the lcert kernel, and the
     # obligations of a certificate against the source they speak about
+    #@covers tests/harness/prover_fuzz_gate.src tests/harness/cert_source_gate.src
     for gate in prover_fuzz_gate cert_source_gate; do
         if LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/harness/$gate.src -o ../../build/bin/$gate 2>"$ntmp/$gate.err" && printf '@root %s\n' "$(cd ../.. && pwd)" | LUME_BIN_DIR="$(cd ../.. && pwd)/build/bin" ../../build/bin/$gate >"$ntmp/$gate.out" 2>>"$ntmp/$gate.err"; then ok "$(tail -n 1 "$ntmp/$gate.out" | cut -c1-200)"; else bad "$gate"; tail -n 5 "$ntmp/$gate.out" "$ntmp/$gate.err"; fi
     done
     if LUME_BIN_DIR="$ntmp" ../../lume test ../../tests/runtime/format_ok.src 2>&1 | passed_least 1; then ok "the format of a hole of a text: precision, width, fill, sign, base (format_ok.src)"; else bad "the format of a hole of a text (format_ok.src)"; fi
-    ## the language as it is written since 2026.51.19: each file has its own tests, and a file that cannot run on this system says so
-    for _lg in language_ok compile_time_ok rules_persistent_ok sharing_ok pipeline_ok dates_ok data_query_ok data_index_ok report_form_ok tensor_ok secret_operators_ok data_database_ok; do
-        LUME_BIN_DIR="$ntmp" ../../lume test --own "../../tests/language/$_lg.src" >"$ntmp/lg_$_lg.out" 2>&1
-        if [ $? = 0 ] && grep -q " passed, 0 failed" "$ntmp/lg_$_lg.out"; then ok "language: tests/language/$_lg.src"; else bad "language: tests/language/$_lg.src"; tail -8 "$ntmp/lg_$_lg.out" | cut -c1-400; fi
-    done
-    ## the tests written for 2026.51.26 (ledger 451): the memory model, the loop of events, the user interface, the prover and the sizes. Each file has
-    ## its own tests and says which of them cannot run on this system; they run from the root of the repository, where they find the driver
-    ## (build/bin/lume_driver) and the folders they name
-    for _mt in compiler/stage1/sharedmem_ok tests/runtime/arena_ref_ok tests/runtime/with_alloc_ok tests/runtime/gc_verify_ok tests/runtime/buf_owner_ok tests/runtime/key_traces_ok tests/runtime/unwind_cleanup_ok tests/runtime/uncaught_cleanup_ok tests/runtime/unwind_interp_ok tests/runtime/unwind_region_ok compiler/stage1/memory_attacks_ok tests/runtime/library_memory_ok tests/runtime/library_unload_ok compiler/stage1/runtime_guard_ok tests/runtime/global_state_ok tests/runtime/unsafe_when_ok tests/runtime/http_effect_ok tests/cli/check_again_ok tests/cli/check_build_agree_ok compiler/stage1/embed_enum_ok compiler/stage1/evloop compiler/stage1/evloop_ok compiler/stage1/http_stream_ok compiler/stage1/sse compiler/stage1/uidraw_ok compiler/stage1/uiraster_ok compiler/stage1/uidraw_x11_ok compiler/stage1/uidraw_mac_ok compiler/stage1/uikit_ok compiler/stage1/uibase compiler/stage1/uiboard compiler/stage1/uicanvas compiler/stage1/uichart compiler/stage1/uicode compiler/stage1/uidiff compiler/stage1/uikit compiler/stage1/uilayout compiler/stage1/uilist compiler/stage1/uimd compiler/stage1/uiparts compiler/stage1/uirows compiler/stage1/uisoft compiler/stage1/uiterm compiler/stage1/uitext compiler/stage1/prover_paths_ok compiler/stage1/parser_scale_ok compiler/stage1/check_scale_ok; do
-        _mo="$ntmp/mt_$(basename "$_mt").out"
-        (cd ../.. && LUME_BIN_DIR="$ntmp" ./lume test --own "$_mt.src") >"$_mo" 2>&1
-        if [ $? = 0 ] && grep -q " passed, 0 failed" "$_mo"; then ok "2026.51.26: $_mt.src ($(grep ' passed, 0 failed' "$_mo" | tail -n 1))"; else bad "2026.51.26: $_mt.src"; tail -8 "$_mo" | cut -c1-400; fi
-    done
-    ## the tests written for 2026.51.27 that need no server, no window and no driver named by LUME_BIN: regions and the owner rule, the collector
-    ## (cells read as values, pieces, memory given back), secrets, frame records and the stack bound of other machines, streams, the paint
-    ## builtins, emoji, the permissions of dependencies and the package of a user. Same rule as the loop above
-    for _mt in tests/runtime/promise_local_ok tests/runtime/owner_rounds_ok tests/runtime/buf_may_alias_ok tests/runtime/gc_secret_ok tests/runtime/gc_precise_ok tests/runtime/gc_pause_ok tests/runtime/gc_giveback_ok tests/runtime/secret_type_ok tests/runtime/secret_contract_ok tests/runtime/frame_records_ok compiler/stage1/stack_isa_ok compiler/stage1/inflate_stream_ok compiler/stage1/setenv_child_ok compiler/stage1/uikit_more_ok compiler/stage1/uiraster_fast_ok compiler/stage1/uiemoji_ok tests/runtime/bgra_paint_ok compiler/stage1/uiaccent compiler/stage1/depperm compiler/stage1/userpkg; do
-        _mo="$ntmp/mu_$(basename "$_mt").out"
-        (cd ../.. && LUME_BIN_DIR="$ntmp" ./lume test --own "$_mt.src") >"$_mo" 2>&1
-        if [ $? = 0 ] && grep -q " passed, 0 failed" "$_mo"; then ok "2026.51.27: $_mt.src ($(grep ' passed, 0 failed' "$_mo" | tail -n 1))"; else bad "2026.51.27: $_mt.src"; tail -8 "$_mo" | cut -c1-400; fi
-    done
+    ## the files of tests that three loops named here until 2026.51.26 (the language, the memory model, 2026.51.27) are found by folder now:
+    ## tests/harness/discover.src runs them in their parts, at the end of this script
     ## what is proven about the collector: every obligation of gc_proof.src is proven and checked by the independent kernel, none is left to run time
     (cd ../.. && LUME_BIN_DIR="$ntmp" ./lume certify compiler/stage1/gc_proof.src) >"$ntmp/gc_proof.out" 2>&1
     _gp=$(sed -n 's/.*"proven_count":\([0-9]*\),"budget_checked_count":0,"total_obligations":\([0-9]*\).*/\1 \2/p' "$ntmp/gc_proof.out" | head -n 1)
     if grep -q '"ok":true' "$ntmp/gc_proof.out" && grep -q '"kernel_verified":true' "$ntmp/gc_proof.out" && [ -n "$_gp" ] && [ "${_gp% *}" = "${_gp#* }" ] && [ "${_gp% *}" -ge 110 ]; then ok "the collector: ${_gp% *} obligations of gc_proof.src proven and checked by the kernel (lume certify)"; else bad "the collector: lume certify compiler/stage1/gc_proof.src"; tail -c 600 "$ntmp/gc_proof.out"; fi
     ## the memory of a kernel on the machine (QEMU starts each kernel when there is one, the images are built and checked without it), the bound
     ## of a stack that lstack proves, and the image of a kernel for each of its targets: each gate builds its programs and ends with its verdict
+    #@covers tests/harness/kernel_memory_gate.src tests/harness/stack_bound_gate.src tests/harness/kernel_targets_gate.src
     for gate in kernel_memory_gate stack_bound_gate kernel_targets_gate; do
         (cd ../.. && LUME_BIN_DIR="$ntmp" LUME_BIN="$(pwd)/build/bin/lume_driver" LUME_LSTACK="$(pwd)/build/bin/lstack" ./lume run tests/harness/$gate.src) >"$ntmp/$gate.out" 2>&1
         if [ $? = 0 ] && tail -n 1 "$ntmp/$gate.out" | grep -q "GATE: OK$"; then ok "$gate: $(grep -c '^  ok ' "$ntmp/$gate.out") cases$(grep 'kernels started\|no kernel was started' "$ntmp/$gate.out" | head -n 1 | sed 's/^ */, /')"; else bad "$gate"; grep -v '^  ok ' "$ntmp/$gate.out" | tail -n 12 | cut -c1-600; fi
     done
     ## a constructor belongs to the module that declares it (each module compiled apart too), and `lume verify` over several files
+    #@covers scripts/ctorname_selftest.src scripts/verify_selftest.src
     for _st in ctorname_selftest verify_selftest; do
         mkdir -p "$ntmp/$_st"
         (cd ../.. && LUME_BIN_DIR="$ntmp" LUME_BIN="$(pwd)/build/bin/lume_driver" LUME_SELFTEST_DIR="$ntmp/$_st" ./lume run scripts/$_st.src) >"$ntmp/$_st.out" 2>&1
@@ -2481,6 +2487,26 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     if printf '%s' "$_e1ok" | grep -q '"ok":true' && printf '%s' "$_e1ok" | grep -q '"ran":true' && printf '%s' "$_e1ok" | grep -q '"run_exit":0' && printf '%s' "$_e1ok" | grep -q 'stdout":"42' && printf '%s' "$_e1bad" | grep -q '"ok":false' && printf '%s' "$_e1bad" | grep -q 'assertion failed'; then ok "phase-2 E1: lume compile --json emits a structured {ok, asm_lines, stdout} result and reports errors"; else bad "phase-2 E1: compile-as-a-service (lume compile --json)"; fi
 else
     skip "phase-2 E1: compile-as-a-service (not x86_64 Linux/macOS, or under ASan)"
+fi
+# The tests the battery finds by itself (tests/harness/discover.src): every file with `fn test_`, every self-test, gate and `_ok` program
+# of the repository runs here, in its part, unless a section above already ran it (the discovery reads this script to know) or
+# tests/EXCEPTIONS.txt says why not. A test that nothing runs, or an exception that names no file, fails the battery. With `base` only
+# that check is made and nothing more runs.
+if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
+    echo "== the tests found by folder (tests/harness/discover.src, tests/EXCEPTIONS.txt)"
+    if [ "$part" = base ]; then
+        battery all list yes >"$ntmp/battery.out" 2>&1; _brc=$?
+        if [ "$_brc" = 0 ] && grep -q '^DISCOVERY: OK$' "$ntmp/battery.out"; then ok "no test is left out: $(grep '^of [0-9]* tests' "$ntmp/battery.out")"; else bad "tests left out, or tests/EXCEPTIONS.txt names what is not there"; grep -v '^  ' "$ntmp/battery.out" | tail -n 60 | cut -c1-400; fi
+    else
+        { LUME_BIN="$(cd ../.. && pwd)/build/bin/lume_driver" battery all run yes 2>&1; echo "$?" >"$ntmp/battery.rc"; } | tee "$ntmp/battery.out"
+        _brc=$(cat "$ntmp/battery.rc" 2>/dev/null || echo 1)
+        _bp=$(awk '/^part [a-z-]+: [0-9]+ passed, [0-9]+ failed, [0-9]+ skipped/ { p += $3; f += $5; s += $7 } END { printf "%d %d %d", p, f, s }' "$ntmp/battery.out")
+        _bf=${_bp#* }; _bs=${_bf#* }; _bf=${_bf% *}; _bp=${_bp%% *}
+        pass=$((pass+_bp)); fail=$((fail+_bf)); skip=$((skip+_bs))
+        if [ "$_brc" != 0 ] && [ "$_bf" = 0 ]; then bad "the tests found by folder: exit status $_brc with no failure counted"; fi
+    fi
+else
+    skip "the tests found by folder (tests/harness/discover.src): the native tools are not built here"
 fi
 if [ -n "$caller_bin_dir" ]; then
     if [ -d "$caller_bin_dir" ]; then ok "caller-provided LUME_BIN_DIR is preserved (#316)"; else bad "caller-provided LUME_BIN_DIR was removed (#316)"; fi
