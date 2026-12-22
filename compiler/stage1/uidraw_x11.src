@@ -1,14 +1,18 @@
 ## uidraw_x11.src -- the windows of std/uidraw on Linux: the X11 protocol spoken on its socket (an X server or the XWayland of a Wayland desktop), with no library
 ## of the system. The pictures are painted by std/uiraster and sent with PutImage; only the part that changed goes.
 ##
-## What it does not have, and says: input methods that compose (dead keys and AltGr work, IBus and Fcitx do not), dragging out of the window (drag_start answers 0),
-## a tree for screen readers (a11y answers 0), pictures on the clipboard. A screen of 24 or 32 bits is needed. Without an X server open answers 0 and err says why;
+## Input methods: the keys go first to IBus when the session has one (std/uidraw_ime: its protocol over D-Bus; LUME_IME=off leaves it out), and what it composes
+## comes as "ime", "imeend" and "char"; without one dead keys and AltGr work as before. XIM is not spoken. Screen readers: a11y gives the tree to AT-SPI
+## (std/uidraw_a11y), and what a reader asks to be done comes as "a11y"; the place of the window on the screen is the one it had when a11y was last called.
+## What it does not have, and says: dragging out of the window (drag_start answers 0), pictures on the clipboard. A screen of 24 or 32 bits is needed. Without an X server open answers 0 and err says why;
 ## offscreen, pixels and the measures work without one.
 ##
 ## One connection for all the windows; a window is found by its number, which is never used again. Every address given to the system is that of a buffer whose
 ## length was looked at in the same function (xl_out, xl_in, xl_poll).
 use netctl
 use uiraster
+use uidraw_ime
+use uidraw_a11y
 
 ## --- bytes -------------------------------------------------------------------------------------------------------------------------------------
 fn xl_p8(b, o, v) = buf_set(b, o, bit_and(v, 255))
@@ -32,8 +36,9 @@ fn xl_append(a, b) = match a
 ## --- the socket ----------------------------------------------------------------------------------------------------------------------------------
 ## x: n = numbers: 0 the socket + 1 (0 = none), 1 requests sent, 2 base of the names, 3 how many were given, 4 the longest request in bytes, 5 root window, 6 dots per inch,
 ## 7 first key code, 8 last, 9 names for a key, 10 the time of the last event, 11 the last window number, 12 the pipe to wake: reading end + 1, 13 writing end + 1,
-## 14 the font of the cursors, 15 the connection was lost, 16 the bits in a pixel are 32, 17 the window that owns the clipboard, 18 height of the screen, 19 width
-fn xl_state() = {n: buf_new(256), er: cell(""), inq: cell([]), wins: cell([]), out: cell([]), atoms: cell([]), keys: cell(buf_new(0)), r: ur_state(), clip: cell({t: "", h: ""}), imgs: cell([]), curs: cell([]), held: buf_new(256), dead: cell(0), drop: cell({src: 0, ty: 0, win: 0, x: 0, y: 0, files: 0}), extra: cell(buf_new(0))}
+## 14 the font of the cursors, 15 the connection was lost, 16 the bits in a pixel are 32, 17 the window that owns the clipboard, 18 height of the screen, 19 width,
+## 20 the window that had the keyboard last, 21 it has it now, 22 when the theme was last looked at (ms), 23 what it was: dark + 1
+fn xl_state() = {n: buf_new(256), er: cell(""), inq: cell([]), wins: cell([]), out: cell([]), atoms: cell([]), keys: cell(buf_new(0)), r: ur_state(), clip: cell({t: "", h: ""}), imgs: cell([]), curs: cell([]), held: buf_new(256), dead: cell(0), drop: cell({src: 0, ty: 0, win: 0, x: 0, y: 0, files: 0}), extra: cell(buf_new(0)), im: xi_state(), ax: xa_state(), imk: buf_new(256)}
 fn xl_g(x, i) = buf_get_u64le(x.n, 8 * i)
 fn xl_s(x, i, v) = let z = buf_set_u64le(x.n, 8 * i, v) in v
 fn xl_fail(x, why) = let z = x.er.set(why) in 0
@@ -276,21 +281,24 @@ fn xl_open(x, title, w, h) =
             let t = xl_retitle(x, i, title) in
             ## the server says now whether the window is there
             let q = xl_reply(x, xl_req(x, 14, 0, [i])) in
+            let m = (if os_getenv("LUME_IME") == "off" then 0 else xi_open(x.im, (xl_display(os_getenv("DISPLAY"))).n)) in
             if buf_len(q) < 32 then xl_fail(x, "the X server did not make the window") else xl_add(x, i, gc, pw, ph, d)
 fn xl_retitle(x, i, t) = let a = xl_prop8(x, i, 39, xl_atom(x, "UTF8_STRING"), t) in xl_prop8(x, i, xl_atom(x, "_NET_WM_NAME"), xl_atom(x, "UTF8_STRING"), t)
 fn xl_without(ws, id, acc) = match ws
     Nil        => ur_rev(acc, Nil)
     Cons(h, t) => if h.id == id then xl_without(t, id, acc) else xl_without(t, id, Cons(h, acc))
 fn xl_close(x, id) =
+    let fg = ur_forget_win(x.r, id) in
     let w = xl_win(x, id) in
     if w.id == 0 then 0
     else
         let z = (if w.xid == 0 or xl_g(x, 0) == 0 then 0 else let g = xl_req(x, 60, 0, [w.gc]) in xl_req(x, 4, 0, [w.xid])) in
         let o = (if xl_g(x, 17) == w.xid then xl_s(x, 17, 0) else 0) in
+        let r = xa_drop(x.ax, id) in
         let a = x.wins.set(xl_without(x.wins.get(), id, Nil)) in
         let b = x.out.set(xl_not(x.out.get(), id, Nil)) in
         1
-fn xl_end(x) = let z = xl_close_all(x, x.wins.get()) in let c = (if xl_g(x, 0) == 0 then 0 else net_close(xl_s(x, 0, xl_g(x, 0)) - 1)) in let p = (if xl_g(x, 12) == 0 then 0 else net_close(xl_g(x, 12) - 1) + net_close(xl_g(x, 13) - 1)) in let e = [xl_s(x, 0, 0), xl_s(x, 12, 0), xl_s(x, 13, 0)] in let i = x.imgs.set([]) in 1
+fn xl_end(x) = let z = xl_close_all(x, x.wins.get()) in let im = xi_close(x.im) + xa_close(x.ax) in let c = (if xl_g(x, 0) == 0 then 0 else net_close(xl_s(x, 0, xl_g(x, 0)) - 1)) in let p = (if xl_g(x, 12) == 0 then 0 else net_close(xl_g(x, 12) - 1) + net_close(xl_g(x, 13) - 1)) in let e = [xl_s(x, 0, 0), xl_s(x, 12, 0), xl_s(x, 13, 0)] in let i = x.imgs.set([]) in 1
 fn xl_close_all(x, ws) = match ws
     Nil        => 0
     Cons(h, t) => let z = xl_close(x, h.id) in xl_close_all(x, t)
@@ -341,12 +349,15 @@ fn xl_draw(x, id, list, dirty) =
         let c = w.cv.get() in
         let d = xl_wg(w, 0) in
         let k = xl_box(dirty, d, c) in
-        let r = ur_draw(x.r, c, list, d, k, fn(h) => xl_image_of(x.imgs.get(), h)) in
+        ## only where this list differs from the last one of this window is painted (ur_draw_win), and only that goes to the server; the same list again
+        ## sends no pixels
+        let first = xl_wg(w, 2) != 1 in
+        let q = ur_draw_win(x.r, id, c, list, d, k, fn(h) => xl_image_of(x.imgs.get(), h), xl_wg(w, 1)) in
         let f = xl_ws(w, 1, 0) in
         if w.xid == 0 then 1
         else
-            let m = (if xl_wg(w, 2) == 1 then 0 else xl_map(x, w)) in
-            let s = xl_show(x, w, k) in
+            let m = (if first then xl_map(x, w) else 0) in
+            let s = (if first then xl_show(x, w, k) else if q.l >= q.r or q.t >= q.b then 0 else xl_show(x, w, q)) in
             let q = xl_ws(w, 8, xl_req(x, 43, 0, Nil)) in
             let t = xl_ws(w, 9, os_monotonic_ns() / 1000000) in
             if xl_g(x, 0) == 0 then 0 else 1
@@ -365,7 +376,7 @@ fn xl_image_of(xs, h) = match xs
 fn xl_image(x, b, w, h) =
     if not xl_fits(w, h) or buf_len(b) < 4 * w * h then xl_fail(x, "an image needs 4 bytes a pixel and at most 16384 pixels a side")
     else let id = xl_s(x, 11, xl_g(x, 11) + 1) in let z = x.imgs.set(Cons({id: id, b: buf_copy(buf_new(4 * w * h), 0, b, 0, 4 * w * h), w: w, h: h}, x.imgs.get())) in id
-fn xl_image_set(x, h, b) = let i = xl_image_of(x.imgs.get(), h) in if i.id == 0 or buf_len(b) < 4 * i.w * i.h then 0 else let z = buf_copy(i.b, 0, b, 0, 4 * i.w * i.h) in 1
+fn xl_image_set(x, h, b) = let i = xl_image_of(x.imgs.get(), h) in if i.id == 0 or buf_len(b) < 4 * i.w * i.h then 0 else let z = buf_copy(i.b, 0, b, 0, 4 * i.w * i.h) in let g = ur_images_changed(x.r) in 1
 fn xl_image_free(x, h) = let i = xl_image_of(x.imgs.get(), h) in if i.id == 0 then 0 else let z = x.imgs.set(xl_without(x.imgs.get(), h, Nil)) in 1
 
 ## --- the keyboard ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -448,7 +459,13 @@ fn xl_not(xs, id, acc) = match xs
 fn xl_of(xs, id, acc) = match xs
     Nil        => acc
     Cons(h, t) => xl_of(t, id, if h.id == id then Cons(h.e, acc) else acc)
-fn xl_key(x, w, b, again) =
+## a key goes first to the input method: 1 when it took it, and the window does nothing with it
+fn xl_ime_key(x, b, up) =
+    if not xi_on(x.im) then 0
+    else let code = buf_get(b, 1) in let st = xl_g16(b, 28) in xi_key(x.im, xl_key_sym(x, code, st), code - 8, st + (if up == 1 then 1073741824 else 0))
+## imk: the keys whose press the input method took; the window does not hear them being let go either
+fn xl_key(x, w, b, again) = let took = xl_ime_key(x, b, 0) in let z = buf_set(x.imk, buf_get(b, 1), took) in if took == 1 then 0 else xl_key_own(x, w, b, again)
+fn xl_key_own(x, w, b, again) =
     let code = buf_get(b, 1) in
     let st = xl_g16(b, 28) in
     let s = xl_key_sym(x, code, st) in
@@ -513,7 +530,7 @@ fn xl_event(x, b, next) =
         else if k == 3 then
             ## a key that repeats is let go and pressed again at the same moment
             if buf_len(next) >= 32 and bit_and(buf_get(next, 0), 127) == 2 and buf_get(next, 1) == code and xl_g32(next, 4) == xl_g32(b, 4) then 0
-            else let h = buf_set(x.held, code, 0) in let n = xl_keyname(xl_sym(x, code, 0)) in if n == "" then 0 else xl_tell(x, w.id, xl_ev("keyup", 0, 0, 0, 0, xl_mods(xl_g16(b, 28)), n))
+            else let h = buf_set(x.held, code, 0) in let n = xl_keyname(xl_sym(x, code, 0)) in let took = buf_get(x.imk, code) in let c = buf_set(x.imk, code, 0) in if xl_ime_key(x, b, 1) + took >= 1 or n == "" then 0 else xl_tell(x, w.id, xl_ev("keyup", 0, 0, 0, 0, xl_mods(xl_g16(b, 28)), n))
         else if k == 4 or k == 5 then xl_button(x, w, b, 5 - k)
         else if k == 6 then
             ## only the last place counts when another move of the same window is next
@@ -526,7 +543,7 @@ fn xl_event(x, b, next) =
         let w = xl_by_xid(ws, xl_g32(b, 4)) in
         ## while a key is grabbed by the desktop (modes 1 and 2) the window keeps its place
         if w.id == 0 or buf_get(b, 8) == 1 or buf_get(b, 8) == 2 then 0
-        else let h = (if k == 10 then xl_let_go(x.held, 0) else 0) in let d = x.dead.set(0) in xl_tell(x, w.id, xl_ev(if k == 9 then "focus" else "blur", 0, 0, 0, 0, 0, ""))
+        else let h = (if k == 10 then xl_let_go(x.held, 0) else 0) in let d = x.dead.set(0) in let f = xl_focused(x, w, 10 - k) in xl_tell(x, w.id, xl_ev(if k == 9 then "focus" else "blur", 0, 0, 0, 0, 0, ""))
     else if k == 12 then
         let w = xl_by_xid(ws, xl_g32(b, 4)) in
         if w.id == 0 or xl_wg(w, 1) == 1 then 0 else let l = xl_g16(b, 8) in let t = xl_g16(b, 10) in xl_show(x, w, {l: l, t: t, r: l + xl_g16(b, 12), b: t + xl_g16(b, 14)})
@@ -542,6 +559,59 @@ fn xl_event(x, b, next) =
     else if k == 33 then xl_message_in(x, b)
     else if k == 34 then xl_keymap(x)
     else 0
+## the keyboard came to a window or left it: the input method and the screen reader are told
+fn xl_focused(x, w, on) =
+    let z = [xl_s(x, 20, w.id), xl_s(x, 21, on)] in
+    let i = xi_focus(x.im, on == 1) in
+    xa_active(x.ax, w.id, on == 1)
+## what the input method wrote and what screen readers asked for, as events
+fn xl_ime_in(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) =>
+        let id = xl_g(x, 20) in
+        let z = (if (xl_win(x, id)).id == 0 then 0
+            else if h.k == "commit" then xl_tell(x, id, xl_ev("char", 0, 0, 0, 0, 0, h.t))
+            else if h.k == "preedit" then xl_tell(x, id, xl_ev("ime", 0, 0, h.a, 0, 0, h.t))
+            else if h.k == "hide" then xl_tell(x, id, xl_ev("imeend", 0, 0, 0, 0, 0, ""))
+            else xl_forward(x, id, h.a, h.c)) in
+        xl_ime_in(x, t)
+## a key the input method gives back: s its name in X, st what is held (2^30: it was let go)
+fn xl_forward(x, id, s, st) =
+    let m = xl_mods(st) in
+    let name = xl_keyname(s) in
+    let c = xl_char(s) in
+    if name == "" then 0
+    else if bit_and(st, 1073741824) != 0 then xl_tell(x, id, xl_ev("keyup", 0, 0, 0, 0, m, name))
+    else
+        let cp = (if (ur_cp(name, 0)).n == count(name) then (ur_cp(name, 0)).cp else 0) in
+        let z = xl_tell(x, id, xl_ev("key", 0, 0, cp, 0, m, name)) in
+        if c < 32 or s >= 65280 and s < 16777216 or bit_and(m, 14) != 0 then 0 else xl_tell(x, id, xl_ev("char", 0, 0, 0, 0, m, utf8_chr(c)))
+fn xl_a11y_in(x, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let z = (if (xl_win(x, h.win)).id == 0 then 0 else xl_tell(x, h.win, xl_ev("a11y", 0, 0, h.a, h.b, 0, h.t))) in xl_a11y_in(x, t)
+## where a point of a window (in pixels) is on the screen
+fn xl_on_screen(x, w, px, py) =
+    let r = xl_reply(x, xl_req(x, 40, 0, [w.xid, xl_g(x, 5), bit_and(px, 65535) + 65536 * bit_and(py, 65535)])) in
+    if buf_len(r) < 32 then {ok: 0, x: 0, y: 0} else {ok: 1, x: xl_s16(r, 12), y: xl_s16(r, 14)}
+## the caret is at (px, py) of the window and is h high: the input method puts its window of candidates beside it
+fn xl_ime_at(x, id, px, py, h) =
+    let w = xl_win(x, id) in
+    if w.xid == 0 or xl_g(x, 0) == 0 or not xi_on(x.im) then 0
+    else
+        let d = xl_wg(w, 0) in
+        let p = xl_on_screen(x, w, xl_to(px, d), xl_to(py, d)) in
+        if p.ok == 0 then 0 else xi_at(x.im, p.x, p.y, 1, ur_max(1, xl_to(h, d)))
+## the tree of a window for screen readers
+fn xl_a11y(x, id, nodes) =
+    let w = xl_win(x, id) in
+    if w.xid == 0 or xl_g(x, 0) == 0 then xl_fail(x, "a tree for screen readers needs a window on the screen")
+    else
+        let p = xl_on_screen(x, w, 0, 0) in
+        let c = w.cv.get() in
+        let t = xl_ptext(xl_getprop(x, w.xid, xl_atom(x, "_NET_WM_NAME"), 0)) in
+        let alt = (if xa_on(x.ax) then "" else xl_ptext(xl_getprop(x, xl_g(x, 5), xl_atom(x, "AT_SPI_BUS"), 0))) in
+        if xa_set(x.ax, {win: id, title: t, ox: p.x, oy: p.y, pw: c.w, ph: c.h, dpi: xl_wg(w, 0)}, nodes, alt) == 0 then xl_fail(x, xa_err(x.ax))
+        else let a = (if xl_g(x, 20) == id and xl_g(x, 21) == 1 then xa_active(x.ax, id, true) else 0) in 1
 fn xl_let_go(b, i) = if i >= 256 then 0 else let z = buf_set(b, i, 0) in xl_let_go(b, i + 1)
 fn xl_message_in(x, b) =
     let w = xl_by_xid(x.wins.get(), xl_g32(b, 4)) in
@@ -577,6 +647,9 @@ fn xl_events(x, id) =
         let d = (if xl_g(x, 0) == 0 then 0 else xl_digest(x, 8)) in
         let k = xl_woken(x) in
         let t = xl_ticks(x, w) in
+        let im = xl_ime_in(x, xi_take(x.im)) in
+        let ax = xl_a11y_in(x, xa_serve(x.ax)) in
+        let th = xl_theme_tick(x) in
         let r = xl_of(x.out.get(), id, Nil) in
         let z = x.out.set(xl_not(x.out.get(), id, Nil)) in
         r
@@ -605,14 +678,18 @@ fn xl_soon(xs, now, best) = match xs
 fn xl_soonest(ws, now, best) = match ws
     Nil        => best
     Cons(w, t) => xl_soonest(t, now, xl_soon(w.t.get(), now, best))
+## with the sockets of the input method and of the screen readers, when they are open
+fn xl_buses(x, fds) = let a = (if xi_fd(x.im) < 0 then fds else Cons(xi_fd(x.im), fds)) in if xa_fd(x.ax) < 0 then a else Cons(xa_fd(x.ax), a)
 fn xl_wait(x, id, handles, ms) =
-    if ur_len(x.out.get(), 0) > 0 or ur_len(x.inq.get(), 0) > 0 then 1
+    if ur_len(x.out.get(), 0) > 0 or ur_len(x.inq.get(), 0) > 0 or xi_waiting(x.im) or xa_waiting(x.ax) then 1
     else
         let t = xl_soonest(x.wins.get(), os_monotonic_ns() / 1000000, 0 - 1) in
         let m = (if t < 0 then ms else if ms < 0 then t else ur_min(t, ms)) in
         let a = (if xl_g(x, 12) == 0 then handles else Cons(xl_g(x, 12) - 1, handles)) in
-        let fds = (if xl_g(x, 0) == 0 then a else Cons(xl_g(x, 0) - 1, a)) in
+        let fds = xl_buses(x, if xl_g(x, 0) == 0 then a else Cons(xl_g(x, 0) - 1, a)) in
         if ur_len(fds, 0) == 0 and m < 0 then 0
+        ## nothing to wait on but the time (windows nobody sees, no handles): the time is slept, on every system
+        else if ur_len(fds, 0) == 0 then (let z = os_sleep_ms(m) in if t >= 0 and m == t then 1 else 0)
         else let r = xl_poll(fds, 1, m) in if r != 0 or (t >= 0 and m == t) then 1 else 0
 
 ## --- the clipboard: whoever copied keeps the text and gives it to who asks -----------------------------------------------------------------------------------------------
@@ -759,11 +836,23 @@ fn xl_state_set(x, id, what) =
 ## WM_NORMAL_HINTS with only the smallest size
 fn xl_least(x, id, w, h) = let v = xl_win(x, id) in let d = xl_wg(v, 0) in if v.xid == 0 then 0 else if xl_prop32(x, v.xid, 40, 41, [16, 0, 0, 0, 0, xl_to(w, d), xl_to(h, d), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == 0 then 0 else 1
 ## dark when the desktop asks GTK programs for it
+## no one tells an X11 program that the theme changed: it is looked at every two seconds, and every window is told when dark became light or the other way
+fn xl_theme_tick(x) =
+    let now = os_monotonic_ns() / 1000000 + 1 in
+    if xl_g(x, 22) != 0 and now - xl_g(x, 22) < 2000 then 0
+    else
+        let d = (xl_theme()).dark in
+        let was = xl_g(x, 23) in
+        let z = xl_s(x, 22, now) + xl_s(x, 23, d + 1) in
+        if was == 0 or was == d + 1 then 0 else xl_theme_tell(x, x.wins.get(), d)
+fn xl_theme_tell(x, ws, d) = match ws
+    Nil        => 1
+    Cons(w, t) => let z = (if w.xid == 0 then 0 else xl_tell(x, w.id, xl_ev("theme", 0, 0, d, 0, 0, ""))) in xl_theme_tell(x, t, d)
 fn xl_theme() =
     let e = os_getenv("GTK_THEME") in
     let s = fs_read_file((if os_getenv("XDG_CONFIG_HOME") != "" then os_getenv("XDG_CONFIG_HOME") else os_getenv("HOME") + "/.config") + "/gtk-3.0/settings.ini") in
     let dark = xl_find(e, "dark", 0) >= 0 or xl_find(s, "gtk-application-prefer-dark-theme=1", 0) >= 0 or xl_find(s, "gtk-application-prefer-dark-theme=true", 0) >= 0 or xl_find(s, "-dark" + chr(10), 0) >= 0 in
-    {dark: if dark then 1 else 0, accent: 4278221012}
+    {dark: if dark then 1 else 0, accent: 0}
 
 fn uidraw_x11_record(x) =
     {name: "x11",
@@ -778,7 +867,7 @@ fn uidraw_x11_record(x) =
      hit2: fn(font, text, w, px, py) => ur_hit(x.r, font, text, w, px, py),
      caret2: fn(font, text, w, off) => ur_caret(x.r, font, text, w, off),
      draw: fn(win, list, dirty) => xl_draw(x, win, list, dirty),
-     wait_handles: fn(win) => if xl_g(x, 0) == 0 then Nil else [xl_g(x, 0) - 1],
+     wait_handles: fn(win) => xl_buses(x, if xl_g(x, 0) == 0 then Nil else [xl_g(x, 0) - 1]),
      events: fn(win) => xl_events(x, win),
      wait: fn(win, handles, ms) => xl_wait(x, win, handles, ms),
      now: fn() => os_monotonic_ns() / 1000000,
@@ -791,7 +880,7 @@ fn uidraw_x11_record(x) =
      clip_set_image: fn(bgra, w, h) => xl_fail(x, "std/uidraw puts no pictures on the clipboard of X11"),
      clip_files: fn() => let w = xl_seen(x.wins.get()) in if w.id == 0 or xl_g(x, 0) == 0 then Nil else xl_paths((xl_convert(x, w, xl_atom(x, "CLIPBOARD"), xl_atom(x, "text/uri-list"), xl_g(x, 10))).t, 0, Nil),
      cursor: fn(win, kind) => xl_cursor(x, win, kind),
-     ime_at: fn(win, px, py, h) => 0,
+     ime_at: fn(win, px, py, h) => xl_ime_at(x, win, px, py, h),
      title: fn(win, t) => xl_title(x, win, t),
      state: fn(win, what) => xl_state_set(x, win, what),
      least: fn(win, w, h) => xl_least(x, win, w, h),
@@ -799,7 +888,7 @@ fn uidraw_x11_record(x) =
      image_set: fn(h, bgra) => xl_image_set(x, h, bgra),
      image_free: fn(h) => xl_image_free(x, h),
      drag_start: fn(win, data) => xl_fail(x, "std/uidraw does not drag out of a window on X11"),
-     a11y: fn(win, tree) => 0,
+     a11y: fn(win, tree) => xl_a11y(x, win, tree),
      theme: fn() => xl_theme(),
      wake: fn(win) => xl_wake(x, win),
      timer: fn(win, id, ms) => xl_timer(x, win, id, ms),

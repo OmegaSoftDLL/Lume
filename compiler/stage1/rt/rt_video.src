@@ -194,3 +194,151 @@ fn rtv_i2b(src, ww, hh, dst, s) =
         let y = src + 8 in
         let z = rtv_i(y, y + ww * hh, cw * ch, dst + 8, s, ww * 65536 + hh) in
         mkint(s * (hh - 1) + 4 * ww)
+
+## --- painting on BGRA pixels (std/uiraster: the windows drawn without a GPU) ------------------------------------------
+## A colour is 0xAARRGGBB, a pixel is the bytes B G R A. Painting changes B, G and R as `(c * a + old * (255 - a) + 127) / 255` and leaves the fourth byte
+## alone, except where a whole opaque pixel is written by buf_bgra_fill (255 there).
+##   buf_bgra_fill(dst, doff, n, color, rows, stride)   rows rows of n pixels, the first from byte doff and each one stride bytes after the one before, of the
+##       colour at its own strength
+##   buf_bgra_cover(dst, doff, mask, moff, n, color, rows, dstride, mstride)   rows rows of n pixels, the colour at the strength of each byte of mask (0..255)
+##       times its own; a row of the mask begins mstride bytes after the one before, a row of dst dstride bytes
+##   buf_bgra_over(dst, doff, src, soff, n, opacity)    n pixels of src (BGRA, the colours as they came, not multiplied) over dst; opacity 0..256
+## Each answers the pixels it went over (n * rows, n), or -1 when an argument is wrong (not a buffer, a negative number, a piece outside its buffer):
+## nothing is read or written out of bounds.
+## x / 255 for 0 <= x < 65535, exact
+fn rtv_d255(x) = bit_shr(x + 1 + bit_shr(x, 8), 8)
+## A pixel is mixed as one word of 32 bits: blue and red together, each in 16 bits of its own (0xFF00FF = 16711935; the sum of a channel is under 65536,
+## so nothing goes from one to the other, and `/ 255` is done on both at once), green by itself, and the fourth byte of the pixel put back as it was.
+## one pixel at dp: the colour c (its low 24 bits) at the strength a (1..255)
+fn rtv_px(dp, c, a) =
+    let p = load32(dp) in
+    if a >= 255 then
+        store32(dp, bit_or(bit_and(p, 4278190080), bit_and(c, 16777215)))
+    else
+        let q = 255 - a in
+        let x = bit_and(c, 16711935) * a + bit_and(p, 16711935) * q + 8323199 in
+        let y = bit_and(bit_shr(c, 8), 255) * a + bit_and(bit_shr(p, 8), 255) * q + 127 in
+        let br = bit_and(bit_shr(x + 65537 + bit_and(bit_shr(x, 8), 16711935), 8), 16711935) in
+        store32(dp, bit_or(bit_and(p, 4278190080), bit_or(br, bit_shl(bit_shr(y + 1 + bit_shr(y, 8), 8), 8))))
+fn rtv_fill32(dp, de, v) =
+    if dp >= de then
+        0
+    else
+        let z = store32(dp, v) in
+        rtv_fill32(dp + 4, de, v)
+## whole opaque pixels, eight at a time; v2 is the pixel twice
+fn rtv_fill64(dp, de, v, v2) =
+    if dp + 32 > de then
+        rtv_fill32(dp, de, v)
+    else
+        let z0 = store64(dp, v2) in
+        let z1 = store64(dp + 8, v2) in
+        let z2 = store64(dp + 16, v2) in
+        let z3 = store64(dp + 24, v2) in
+        rtv_fill64(dp + 32, de, v, v2)
+## pixels of one colour at one strength under 255: xc and yc are what the colour adds to each sum (blue and red, green), q = 255 - strength
+fn rtv_fillpx(dp, de, xc, yc, q) =
+    if dp >= de then
+        0
+    else
+        let p = load32(dp) in
+        let x = xc + bit_and(p, 16711935) * q in
+        let y = yc + bit_and(bit_shr(p, 8), 255) * q in
+        let br = bit_and(bit_shr(x + 65537 + bit_and(bit_shr(x, 8), 16711935), 8), 16711935) in
+        let z = store32(dp, bit_or(bit_and(p, 4278190080), bit_or(br, bit_shl(bit_shr(y + 1 + bit_shr(y, 8), 8), 8)))) in
+        rtv_fillpx(dp + 4, de, xc, yc, q)
+## a row of a mask: cb = blue and red of the colour, cg = its green, ca = its strength
+fn rtv_cov(dp, mp, me, cb, cg, ca) =
+    if mp >= me then
+        0
+    else
+        let v = load8(mp) in
+        if v == 0 then
+            rtv_cov(dp + 4, mp + 1, me, cb, cg, ca)
+        else
+            let a = if ca == 255 then v else rtv_d255(v * ca + 127) in
+            let p = load32(dp) in
+            if a >= 255 then
+                let z = store32(dp, bit_or(bit_and(p, 4278190080), bit_or(cb, bit_shl(cg, 8)))) in
+                rtv_cov(dp + 4, mp + 1, me, cb, cg, ca)
+            else
+                let q = 255 - a in
+                let x = cb * a + bit_and(p, 16711935) * q + 8323199 in
+                let y = cg * a + bit_and(bit_shr(p, 8), 255) * q + 127 in
+                let br = bit_and(bit_shr(x + 65537 + bit_and(bit_shr(x, 8), 16711935), 8), 16711935) in
+                let z = store32(dp, bit_or(bit_and(p, 4278190080), bit_or(br, bit_shl(bit_shr(y + 1 + bit_shr(y, 8), 8), 8)))) in
+                rtv_cov(dp + 4, mp + 1, me, cb, cg, ca)
+fn rtv_ovr(dp, sp, se, op) =
+    if sp >= se then
+        0
+    else
+        let s = load32(sp) in
+        let a = bit_shr(bit_shr(s, 24) * op, 8) in
+        let z = if a == 0 then 0 else rtv_px(dp, s, a) in
+        rtv_ovr(dp + 4, sp + 4, se, op)
+## the piece of n units of `unit` bytes from offset o lies inside buffer b: 1
+fn rtv_in(b, o, n, unit) = if rtv_isbuf(b) == 0 or o < 0 or n < 0 or n > 268435456 or o > rtv_len(b) then 0 else if unit * n > rtv_len(b) - o then 0 else 1
+## rows rows of n units of `unit` bytes, the first from offset o and each one st bytes after the one before, lie inside buffer b: 1
+fn rtv_inrows(b, o, g, unit, rows, st) =
+    if rows < 0 or rows > 268435456 or st < 0 or st > 2147483648 then
+        0
+    else if rows == 0 then
+        rtv_in(b, o, 0, unit)
+    else if rtv_in(b, o, g, unit) == 0 then
+        0
+    else if (rows - 1) * st > rtv_len(b) - o - unit * g then
+        0
+    else
+        1
+fn rtv_fillrows(dp, w, c, a, rows, st) =
+    if rows <= 0 then
+        0
+    else
+        let z = if a == 255 then rtv_fill64(dp, dp + w, c, bit_or(c, bit_shl(c, 32))) else rtv_fillpx(dp, dp + w, bit_and(c, 16711935) * a + 8323199, bit_and(bit_shr(c, 8), 255) * a + 127, 255 - a) in
+        rtv_fillrows(dp + st, w, c, a, rows - 1, st)
+fn rtv_covrows(dp, mp, g, c, rows, dst, mst) =
+    if rows <= 0 then
+        0
+    else
+        let z = rtv_cov(dp, mp, mp + g, bit_and(c, 16711935), bit_and(bit_shr(c, 8), 255), bit_shr(c, 24)) in
+        rtv_covrows(dp + dst, mp + mst, g, c, rows - 1, dst, mst)
+fn buf_bgra_fill(dst, doff, nv, color, rowsv, stride) =
+    let n = rt_int(nv) in
+    let d = rt_int(doff) in
+    let rows = rt_int(rowsv) in
+    let st = rt_int(stride) in
+    let c = bit_and(rt_int(color), 4294967295) in
+    let a = bit_shr(c, 24) in
+    if rtv_inrows(dst, d, n, 4, rows, st) == 0 then
+        mkint(0 - 1)
+    else if a == 0 then
+        mkint(n * rows)
+    else
+        let z = rtv_fillrows(dst + 8 + d, 4 * n, c, a, rows, st) in
+        mkint(n * rows)
+fn buf_bgra_cover(dst, doff, mask, moff, nv, color, rowsv, dstride, mstride) =
+    let n = rt_int(nv) in
+    let d = rt_int(doff) in
+    let m = rt_int(moff) in
+    let rows = rt_int(rowsv) in
+    let ds = rt_int(dstride) in
+    let ms = rt_int(mstride) in
+    let c = bit_and(rt_int(color), 4294967295) in
+    if rtv_inrows(dst, d, n, 4, rows, ds) == 0 or rtv_inrows(mask, m, n, 1, rows, ms) == 0 then
+        mkint(0 - 1)
+    else if bit_shr(c, 24) == 0 then
+        mkint(n * rows)
+    else
+        let z = rtv_covrows(dst + 8 + d, mask + 8 + m, n, c, rows, ds, ms) in
+        mkint(n * rows)
+fn buf_bgra_over(dst, doff, src, soff, nv, opacity) =
+    let n = rt_int(nv) in
+    let d = rt_int(doff) in
+    let s = rt_int(soff) in
+    let op = rt_int(opacity) in
+    if rtv_in(dst, d, n, 4) == 0 or rtv_in(src, s, n, 4) == 0 or op < 0 or op > 256 then
+        mkint(0 - 1)
+    else
+        let sp = src + 8 + s in
+        let z = rtv_ovr(dst + 8 + d, sp, sp + 4 * n, op) in
+        mkint(n)

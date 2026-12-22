@@ -1,0 +1,284 @@
+## uiemoji.src -- the colour forms of the glyphs of an OpenType font (`use std/uiemoji`), read from the bytes of the file: what std/uiraster needs to draw an
+## emoji in its colours instead of a box. Nothing here calls the system.
+##
+##   ue_face(b, o) -> {colr, cpal, cblc, cbdt, sbix, np, ng, any}    b: the file, o: where its table directory is (0, or the place of a font in a .ttc).
+##       The places of the tables in the file (0 = the font has none, or it has nothing this module draws), np: the colours of a palette, ng: the glyphs of
+##       the font (maxp), any = 1 when a glyph of this font may have a colour form
+##   ue_layers(b, f, g) -> [{g, c, fg}]    COLR version 0: the glyphs to paint one over the other, the lowest first, each in one colour 0xAARRGGBB of the
+##       first palette of CPAL; fg = 1: the layer takes the colour of the text. Nil when the glyph has no layers
+##   ue_bitmap(b, f, g, ppem) -> {ok, w, h, b, left, top, ppem, adv}    a picture of the glyph from CBLC / CBDT or from sbix: b = BGRA bytes with alpha not
+##       multiplied in, 4 * w * h; left: from the origin to its left side, top: from the baseline up to its first row, in pixels of the strike; ppem: the size
+##       the strike was drawn for (the smallest one that is at least the size asked for, else the largest); adv: how far the next glyph is (0 in sbix: hmtx has it)
+##   ue_png(b, off, n) -> {ok, w, h, b}    a PNG of n bytes at off as BGRA with alpha not multiplied in
+##   ue_scale(img, w2, h2) -> {w, h, b}    {w, h, b} made w2 x h2: each new pixel is the average of what it covers, weighted by alpha
+##
+## Every number of a file is read with its place looked at (ue_u8 .. ue_u32 answer 0 past the end) and every count has a limit: a broken file gives ok = 0 or
+## Nil. A PNG has at most 1024 x 1024 pixels and is opened with the limit of its own size.
+##
+## What is not drawn: the gradients of COLR version 1 (a font that has only those, as the newest Noto Color Emoji, gives Nil), the SVG table, pictures of
+## CBDT that are not PNG (formats 1 to 9) and of sbix that are JPEG, TIFF or PDF, interlaced PNG. Index tables of CBLC: formats 1 to 5; pictures: 17, 18, 19.
+use deflate
+
+fn ue_min(a, b) = if a < b then a else b
+fn ue_max(a, b) = if a > b then a else b
+fn ue_u8(b, o) = if o < 0 or o >= buf_len(b) then 0 else buf_get(b, o)
+fn ue_u16(b, o) = if o < 0 or o + 2 > buf_len(b) then 0 else buf_get(b, o) * 256 + buf_get(b, o + 1)
+fn ue_s16(b, o) = let v = ue_u16(b, o) in if v >= 32768 then v - 65536 else v
+fn ue_s8(b, o) = let v = ue_u8(b, o) in if v >= 128 then v - 256 else v
+fn ue_u32(b, o) = ue_u16(b, o) * 65536 + ue_u16(b, o + 2)
+fn ue_tag(s) = ((ord_at(s, 0) * 256 + ord_at(s, 1)) * 256 + ord_at(s, 2)) * 256 + ord_at(s, 3)
+## where a table begins; 0 when the font has none or it would begin past the end
+fn ue_table(b, o, tag, i, n) = if i >= n then 0 else let e = o + 12 + 16 * i in if ue_u32(b, e) == tag then (let t = ue_u32(b, e + 8) in if t >= buf_len(b) then 0 else t) else ue_table(b, o, tag, i + 1, n)
+
+fn ue_face(b, o) =
+    let n = ue_min(512, ue_u16(b, o + 4)) in
+    let tb = (fn(t) => ue_table(b, o, ue_tag(t), 0, n)) in
+    let colr = tb("COLR") in
+    let cpal = tb("CPAL") in
+    let cblc = tb("CBLC") in
+    let cbdt = tb("CBDT") in
+    let sbix = tb("sbix") in
+    let maxp = tb("maxp") in
+    let v0 = colr > 0 and cpal > 0 and ue_u16(b, colr + 2) > 0 in
+    let bm = cblc > 0 and cbdt > 0 and ue_u32(b, cblc + 4) > 0 in
+    let sb = sbix > 0 and maxp > 0 and ue_u32(b, sbix + 4) > 0 in
+    {colr: if v0 then colr else 0, cpal: if v0 then cpal else 0, cblc: if bm then cblc else 0, cbdt: if bm then cbdt else 0, sbix: if sb then sbix else 0, np: if v0 then ue_u16(b, cpal + 2) else 0, ng: if maxp > 0 then ue_u16(b, maxp + 4) else 0, any: if v0 or bm or sb then 1 else 0}
+
+## --- COLR version 0 and CPAL ----------------------------------------------------------------------------------------------------------------------------
+## the base glyphs are in the order of their numbers, 6 bytes each: glyph, first layer, layers
+fn ue_base(b, bo, g, lo, hi) = if lo >= hi then 0 - 1 else let m = (lo + hi) / 2 in let v = ue_u16(b, bo + 6 * m) in if v == g then m else if v < g then ue_base(b, bo, g, m + 1, hi) else ue_base(b, bo, g, lo, m)
+fn ue_layers(b, f, g) =
+    if f.colr == 0 or f.cpal == 0 then Nil
+    else
+        let c = f.colr in
+        let nb = ue_u16(b, c + 2) in
+        let bo = c + ue_u32(b, c + 4) in
+        let lo = c + ue_u32(b, c + 8) in
+        let nl = ue_u16(b, c + 12) in
+        let i = (if bo + 6 * nb > buf_len(b) then 0 - 1 else ue_base(b, bo, g, 0, nb)) in
+        if i < 0 then Nil
+        else
+            let first = ue_u16(b, bo + 6 * i + 2) in
+            let n = ue_u16(b, bo + 6 * i + 4) in
+            if n == 0 or first + n > nl or lo + 4 * (first + n) > buf_len(b) then Nil else ue_lay_go(b, f, lo + 4 * first, n - 1, Nil)
+## from the last layer to the first, so the list begins with the lowest
+fn ue_lay_go(b, f, at0, i, acc) =
+    if i < 0 then acc
+    else
+        let pi = ue_u16(b, at0 + 4 * i + 2) in
+        let p = f.cpal in
+        let k = ue_u16(b, p + 12) + pi in
+        let e = p + ue_u32(b, p + 8) + 4 * k in
+        ## an entry the palette does not have is painted as the text is
+        let mine = pi < f.np and k < ue_u16(b, p + 6) and e + 4 <= buf_len(b) in
+        let c = (if mine then ((ue_u8(b, e + 3) * 256 + ue_u8(b, e + 2)) * 256 + ue_u8(b, e + 1)) * 256 + ue_u8(b, e) else 4278190080) in
+        ue_lay_go(b, f, at0, i - 1, Cons({g: ue_u16(b, at0 + 4 * i), c: c, fg: if mine then 0 else 1}, acc))
+
+## --- pictures: CBLC / CBDT and sbix -----------------------------------------------------------------------------------------------------------------------
+fn ue_none() = {ok: 0, w: 0, h: 0, b: buf_new(0), left: 0, top: 0, ppem: 0, adv: 0}
+## is a strike of size pp better for the size asked than the best so far (0 = none yet)?
+fn ue_better(want, pp, best) = if best == 0 then true else if pp >= want then best < want or pp < best else best < want and pp > best
+fn ue_bitmap(b, f, g, ppem) =
+    let r = (if f.cblc > 0 and f.cbdt > 0 then ue_cb(b, f, g, ppem) else ue_none()) in
+    if r.ok == 1 then r else if f.sbix > 0 then ue_sb(b, f, g, ppem, 0) else r
+## where the picture of a glyph is in a strike of CBLC (s: its record of 48 bytes): {ok, fmt, at: its place in the file, n: its bytes, mo: where the measures
+## all the glyphs of the index table share are (0 = each has its own)}
+fn ue_noloc() = {ok: 0, fmt: 0, at: 0, n: 0, mo: 0, pp: 0}
+fn ue_cb_find(b, f, s, g) =
+    let arr = f.cblc + ue_u32(b, s) in
+    if g < ue_u16(b, s + 40) or g > ue_u16(b, s + 42) then ue_noloc() else ue_cb_sub(b, f, arr, g, 0, ue_min(4096, ue_u32(b, s + 8)), ue_u8(b, s + 45))
+fn ue_cb_sub(b, f, arr, g, i, n, pp) =
+    if i >= n then ue_noloc()
+    else
+        let e = arr + 8 * i in
+        let first = ue_u16(b, e) in
+        if e + 8 > buf_len(b) then ue_noloc()
+        else if g < first or g > ue_u16(b, e + 2) then ue_cb_sub(b, f, arr, g, i + 1, n, pp)
+        else
+            let st = arr + ue_u32(b, e + 4) in
+            let k = ue_u16(b, st) in
+            let ido = f.cbdt + ue_u32(b, st + 4) in
+            let j = g - first in
+            let r = (if k == 1 then {a: ue_u32(b, st + 8 + 4 * j), z: ue_u32(b, st + 12 + 4 * j), mo: 0}
+                else if k == 3 then {a: ue_u16(b, st + 8 + 2 * j), z: ue_u16(b, st + 10 + 2 * j), mo: 0}
+                else if k == 2 then (let sz = ue_u32(b, st + 8) in {a: sz * j, z: sz * j + sz, mo: st + 12})
+                else if k == 4 then (let q = ue_cb_pair(b, st + 12, g, 0, ue_min(65536, ue_u32(b, st + 8))) in if q < 0 then {a: 0, z: 0, mo: 0} else {a: ue_u16(b, st + 12 + 4 * q + 2), z: ue_u16(b, st + 12 + 4 * q + 6), mo: 0})
+                else if k == 5 then (let sz = ue_u32(b, st + 8) in let q = ue_cb_id(b, st + 24, g, 0, ue_min(65536, ue_u32(b, st + 20))) in if q < 0 then {a: 0, z: 0, mo: 0} else {a: sz * q, z: sz * q + sz, mo: st + 12})
+                else {a: 0, z: 0, mo: 0}) in
+            if r.z <= r.a or ido + r.z > buf_len(b) or r.z - r.a > 16777216 then ue_noloc() else {ok: 1, fmt: ue_u16(b, st + 2), at: ido + r.a, n: r.z - r.a, mo: r.mo, pp: pp}
+fn ue_cb_pair(b, o, g, i, n) = if i >= n or o + 4 * i + 8 > buf_len(b) then 0 - 1 else if ue_u16(b, o + 4 * i) == g then i else ue_cb_pair(b, o, g, i + 1, n)
+fn ue_cb_id(b, o, g, i, n) = if i >= n or o + 2 * i + 2 > buf_len(b) then 0 - 1 else if ue_u16(b, o + 2 * i) == g then i else ue_cb_id(b, o, g, i + 1, n)
+## the best strike that has the glyph
+fn ue_cb_pick(b, f, g, want, i, n, best) =
+    if i >= n then best
+    else
+        let s = f.cblc + 8 + 48 * i in
+        let l = (if s + 48 > buf_len(b) then ue_noloc() else ue_cb_find(b, f, s, g)) in
+        ue_cb_pick(b, f, g, want, i + 1, n, if l.ok == 1 and l.pp > 0 and ue_better(want, l.pp, best.pp) then l else best)
+fn ue_cb(b, f, g, ppem) =
+    let l = ue_cb_pick(b, f, g, ue_max(1, ppem), 0, ue_min(64, ue_u32(b, f.cblc + 4)), ue_noloc()) in
+    if l.ok == 0 then ue_none()
+    else
+        ## the measures: height, width, left, top, advance; then the length of the PNG and the PNG
+        let hd = (if l.fmt == 17 then 9 else if l.fmt == 18 then 12 else if l.fmt == 19 then 4 else 0) in
+        let m = (if l.fmt == 19 then l.mo else l.at) in
+        let pn = ue_min(ue_u32(b, l.at + hd - 4), l.n - hd) in
+        if hd == 0 or pn <= 0 then ue_none()
+        else
+            let p = ue_png(b, l.at + hd, pn) in
+            if p.ok == 0 then ue_none() else {ok: 1, w: p.w, h: p.h, b: p.b, left: if m == 0 then 0 else ue_s8(b, m + 2), top: if m == 0 then p.h else ue_s8(b, m + 3), ppem: l.pp, adv: if m == 0 then p.w else ue_u8(b, m + 4)}
+## sbix: strikes of {ppem, ppi, where each glyph begins}; a glyph: where its lower left corner is, the kind of picture, the picture
+fn ue_sb_pick(b, f, g, want, i, n, best) =
+    if i >= n then best
+    else
+        let so = f.sbix + ue_u32(b, f.sbix + 8 + 4 * i) in
+        let a = ue_u32(b, so + 4 + 4 * g) in
+        let z = ue_u32(b, so + 8 + 4 * g) in
+        let pp = ue_u16(b, so) in
+        let good = so + 8 + 4 * g + 4 <= buf_len(b) and z > a + 8 and so + z <= buf_len(b) and z - a <= 16777216 and pp > 0 in
+        ue_sb_pick(b, f, g, want, i + 1, n, if good and ue_better(want, pp, best.pp) then {ok: 1, fmt: 0, at: so + a, n: z - a, mo: 0, pp: pp} else best)
+fn ue_sb(b, f, g, ppem, depth) =
+    let l = (if g < 0 or g >= f.ng then ue_noloc() else ue_sb_pick(b, f, g, ue_max(1, ppem), 0, ue_min(64, ue_u32(b, f.sbix + 4)), ue_noloc())) in
+    let ty = ue_u32(b, l.at + 4) in
+    if l.ok == 0 then ue_none()
+    else if ty == ue_tag("dupe") then (if depth >= 4 then ue_none() else ue_sb(b, f, ue_u16(b, l.at + 8), ppem, depth + 1))
+    else if ty != ue_tag("png ") then ue_none()
+    else
+        let p = ue_png(b, l.at + 8, l.n - 8) in
+        if p.ok == 0 then ue_none() else {ok: 1, w: p.w, h: p.h, b: p.b, left: ue_s16(b, l.at), top: ue_s16(b, l.at + 2) + p.h, ppem: l.pp, adv: 0}
+
+## --- PNG ------------------------------------------------------------------------------------------------------------------------------------------------------
+fn ue_nopng() = {ok: 0, w: 0, h: 0, b: buf_new(0)}
+fn ue_chan(ct) = if ct == 0 or ct == 3 then 1 else if ct == 2 then 3 else if ct == 4 then 2 else if ct == 6 then 4 else 0
+fn ue_depth_ok(ct, d) = if ct == 0 then d == 1 or d == 2 or d == 4 or d == 8 or d == 16 else if ct == 3 then d == 1 or d == 2 or d == 4 or d == 8 else d == 8 or d == 16
+## the chunks from p to e: the IDAT bytes are joined in z; st: 0 how many, 1 PLTE at, 2 its length, 3 tRNS at, 4 its length
+fn ue_chunks(b, p, e, z, st) =
+    if p + 12 > e then 0
+    else
+        let n = ue_u32(b, p) in
+        let ty = ue_u32(b, p + 4) in
+        if n > e - p - 12 then 0
+        else if ty == 1229278788 then 0
+        else
+            let had = buf_get_u64le(st, 0) in
+            let a = (if ty == 1229209940 and had + n <= buf_len(z) then (let c = buf_copy(z, had, b, p + 8, n) in buf_set_u64le(st, 0, had + n))
+                else if ty == 1347179589 then buf_set_u64le(buf_set_u64le(st, 8, p + 8), 16, n)
+                else if ty == 1951551059 then buf_set_u64le(buf_set_u64le(st, 24, p + 8), 32, n)
+                else st) in
+            ue_chunks(b, p + 12 + n, e, z, st)
+fn ue_png(b, off, n) =
+    let e = ue_min(buf_len(b), off + n) in
+    if off < 0 or n < 45 or off + 33 > e or ue_u32(b, off) != 2303741511 or ue_u32(b, off + 4) != 218765834 or ue_u32(b, off + 12) != 1229472850 then ue_nopng()
+    else
+        let w = ue_u32(b, off + 16) in
+        let h = ue_u32(b, off + 20) in
+        let d = ue_u8(b, off + 24) in
+        let ct = ue_u8(b, off + 25) in
+        let ch = ue_chan(ct) in
+        if w < 1 or h < 1 or w > 1024 or h > 1024 or ch == 0 or not ue_depth_ok(ct, d) or ue_u8(b, off + 26) != 0 or ue_u8(b, off + 27) != 0 or ue_u8(b, off + 28) != 0 then ue_nopng()
+        else
+            let z = buf_new(e - off) in
+            let st = buf_new(40) in
+            let c = ue_chunks(b, off + 8, e, z, st) in
+            let rb = (w * ch * d + 7) / 8 in
+            let need = h * (rb + 1) in
+            let r = zlib_decompress_max(z, buf_get_u64le(st, 0), need) in
+            if r.ok == 0 or r.n < need or buf_len(r.buf) < need then ue_nopng()
+            else if ue_unf(r.buf, 0, h, rb, ue_max(1, ch * d / 8)) == 0 then ue_nopng()
+            else if ct == 3 and buf_get_u64le(st, 16) < 3 then ue_nopng()
+            else
+                let o = buf_new(4 * w * h) in
+                let q = {b: b, w: w, h: h, d: d, ct: ct, ch: ch, rb: rb, plte: buf_get_u64le(st, 8), pn: buf_get_u64le(st, 16), trns: buf_get_u64le(st, 24), tn: buf_get_u64le(st, 32)} in
+                let v = ue_cv(r.buf, o, q, 0, 0) in
+                {ok: 1, w: w, h: h, b: o}
+## the filters of the rows taken away, in place; 0 when a row names a filter there is not
+fn ue_unf(d, y, h, rb, bpp) =
+    if y >= h then 1
+    else
+        let s = y * (rb + 1) in
+        let ft = buf_get(d, s) in
+        let up = rb + 1 in
+        let m = ue_min(s + 1 + bpp, s + 1 + rb) in
+        if ft > 4 then 0
+        else
+            let z = (if ft == 0 then 0
+                else if ft == 1 or (ft == 4 and y == 0) then ue_f_sub(d, m, s + 1 + rb, bpp)
+                else if ft == 2 then (if y == 0 then 0 else ue_f_up(d, s + 1, s + 1 + rb, up))
+                else if ft == 3 then (if y == 0 then ue_f_half(d, m, s + 1 + rb, bpp) else let a = ue_f_avg0(d, s + 1, m, up) in ue_f_avg(d, m, s + 1 + rb, bpp, up))
+                else let a = ue_f_up(d, s + 1, m, up) in ue_f_paeth(d, m, s + 1 + rb, bpp, up)) in
+            ue_unf(d, y + 1, h, rb, bpp)
+fn ue_f_sub(d, i, e, bpp) = if i >= e then 0 else let z = buf_set(d, i, (buf_get(d, i) + buf_get(d, i - bpp)) % 256) in ue_f_sub(d, i + 1, e, bpp)
+fn ue_f_up(d, i, e, up) = if i >= e then 0 else let z = buf_set(d, i, (buf_get(d, i) + buf_get(d, i - up)) % 256) in ue_f_up(d, i + 1, e, up)
+fn ue_f_half(d, i, e, bpp) = if i >= e then 0 else let z = buf_set(d, i, (buf_get(d, i) + buf_get(d, i - bpp) / 2) % 256) in ue_f_half(d, i + 1, e, bpp)
+fn ue_f_avg0(d, i, e, up) = if i >= e then 0 else let z = buf_set(d, i, (buf_get(d, i) + buf_get(d, i - up) / 2) % 256) in ue_f_avg0(d, i + 1, e, up)
+fn ue_f_avg(d, i, e, bpp, up) = if i >= e then 0 else let z = buf_set(d, i, (buf_get(d, i) + (buf_get(d, i - bpp) + buf_get(d, i - up)) / 2) % 256) in ue_f_avg(d, i + 1, e, bpp, up)
+fn ue_f_paeth(d, i, e, bpp, up) =
+    if i >= e then 0
+    else
+        let a = buf_get(d, i - bpp) in
+        let b = buf_get(d, i - up) in
+        let c = buf_get(d, i - up - bpp) in
+        let pa = (if b >= c then b - c else c - b) in
+        let pb = (if a >= c then a - c else c - a) in
+        let pc = (if a + b >= 2 * c then a + b - 2 * c else 2 * c - a - b) in
+        let p = (if pa <= pb and pa <= pc then a else if pb <= pc then b else c) in
+        let z = buf_set(d, i, (buf_get(d, i) + p) % 256) in
+        ue_f_paeth(d, i + 1, e, bpp, up)
+## sample i of the row that begins at rs, as the file has it (0 .. 2^depth - 1)
+fn ue_smp(d, rs, i, depth) =
+    if depth == 8 then buf_get(d, rs + i)
+    else if depth == 16 then 256 * buf_get(d, rs + 2 * i) + buf_get(d, rs + 2 * i + 1)
+    else let bit = i * depth in bit_and(bit_shr(buf_get(d, rs + bit / 8), 8 - depth - bit % 8), bit_shl(1, depth) - 1)
+fn ue_to8(v, depth) = if depth == 8 then v else if depth == 16 then v / 256 else if depth == 4 then v * 17 else if depth == 2 then v * 85 else v * 255
+fn ue_put(o, at0, r, g, b, a) = buf_set(buf_set(buf_set(buf_set(o, at0, b), at0 + 1, g), at0 + 2, r), at0 + 3, a)
+fn ue_cv(d, o, q, y, x) =
+    if y >= q.h then 0
+    else if x >= q.w then ue_cv(d, o, q, y + 1, 0)
+    else
+        let rs = y * (q.rb + 1) + 1 in
+        let at0 = 4 * (y * q.w + x) in
+        let i = x * q.ch in
+        let v = ue_smp(d, rs, i, q.d) in
+        let z = (if q.ct == 0 then (let g = ue_to8(v, q.d) in ue_put(o, at0, g, g, g, if q.tn >= 2 and v == ue_u16(q.b, q.trns) then 0 else 255))
+            else if q.ct == 3 then (if 3 * v + 3 > q.pn then ue_put(o, at0, 0, 0, 0, 255) else ue_put(o, at0, ue_u8(q.b, q.plte + 3 * v), ue_u8(q.b, q.plte + 3 * v + 1), ue_u8(q.b, q.plte + 3 * v + 2), if v < q.tn then ue_u8(q.b, q.trns + v) else 255))
+            else if q.ct == 4 then (let g = ue_to8(v, q.d) in ue_put(o, at0, g, g, g, ue_to8(ue_smp(d, rs, i + 1, q.d), q.d)))
+            else
+                let g = ue_smp(d, rs, i + 1, q.d) in
+                let bl = ue_smp(d, rs, i + 2, q.d) in
+                let a = (if q.ct == 6 then ue_to8(ue_smp(d, rs, i + 3, q.d), q.d) else if q.tn >= 6 and v == ue_u16(q.b, q.trns) and g == ue_u16(q.b, q.trns + 2) and bl == ue_u16(q.b, q.trns + 4) then 0 else 255) in
+                ue_put(o, at0, ue_to8(v, q.d), ue_to8(g, q.d), ue_to8(bl, q.d), a)) in
+        ue_cv(d, o, q, y, x + 1)
+
+## --- another size ----------------------------------------------------------------------------------------------------------------------------------------------
+## Across, a pixel of the picture is w2 long and a new pixel img.w long (down the same with the heights), so what a new pixel covers of each is a whole number.
+## q: {w2, h2, o, acc: the sums of the weights times alpha, and of that times blue, green, red}
+fn ue_scale(img, w2, h2) =
+    if img.w < 1 or img.h < 1 or w2 < 1 or h2 < 1 or w2 > 4096 or h2 > 4096 or img.w > 4096 or img.h > 4096 or buf_len(img.b) < 4 * img.w * img.h then {w: 0, h: 0, b: buf_new(0)}
+    else if w2 == img.w and h2 == img.h then {w: w2, h: h2, b: buf_copy(buf_new(4 * w2 * h2), 0, img.b, 0, 4 * w2 * h2)}
+    else let o = buf_new(4 * w2 * h2) in let z = ue_sc_go(img, {w2: w2, h2: h2, o: o, acc: buf_new(32)}, 0, 0) in {w: w2, h: h2, b: o}
+fn ue_sc_go(img, q, y, x) =
+    if y >= q.h2 then 0
+    else if x >= q.w2 then ue_sc_go(img, q, y + 1, 0)
+    else
+        let c = buf_set_u64le(buf_set_u64le(buf_set_u64le(buf_set_u64le(q.acc, 0, 0), 8, 0), 16, 0), 24, 0) in
+        let r = ue_sc_rows(img, q, x, y, y * img.h / q.h2) in
+        let sa = buf_get_u64le(q.acc, 0) in
+        let all = img.w * img.h in
+        let at0 = 4 * (y * q.w2 + x) in
+        let z = (if sa == 0 then 0 else buf_len(ue_put(q.o, at0, (buf_get_u64le(q.acc, 24) + sa / 2) / sa, (buf_get_u64le(q.acc, 16) + sa / 2) / sa, (buf_get_u64le(q.acc, 8) + sa / 2) / sa, ue_min(255, (sa + all / 2) / all)))) in
+        ue_sc_go(img, q, y, x + 1)
+fn ue_sc_rows(img, q, x, y, sy) =
+    if sy >= img.h or sy * q.h2 >= (y + 1) * img.h then 0
+    else
+        let wy = ue_min((y + 1) * img.h, (sy + 1) * q.h2) - ue_max(y * img.h, sy * q.h2) in
+        let z = ue_sc_cols(img, q, x, wy, 4 * sy * img.w, x * img.w / q.w2) in
+        ue_sc_rows(img, q, x, y, sy + 1)
+fn ue_sc_cols(img, q, x, wy, row, sx) =
+    if sx >= img.w or sx * q.w2 >= (x + 1) * img.w then 0
+    else
+        let wx = ue_min((x + 1) * img.w, (sx + 1) * q.w2) - ue_max(x * img.w, sx * q.w2) in
+        let p = row + 4 * sx in
+        let wa = wx * wy * buf_get(img.b, p + 3) in
+        let a = q.acc in
+        let z = (if wa == 0 then a else buf_set_u64le(buf_set_u64le(buf_set_u64le(buf_set_u64le(a, 0, buf_get_u64le(a, 0) + wa), 8, buf_get_u64le(a, 8) + wa * buf_get(img.b, p)), 16, buf_get_u64le(a, 16) + wa * buf_get(img.b, p + 1)), 24, buf_get_u64le(a, 24) + wa * buf_get(img.b, p + 2))) in
+        ue_sc_cols(img, q, x, wy, row, sx + 1)
