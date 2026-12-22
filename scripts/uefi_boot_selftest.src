@@ -1,0 +1,122 @@
+## uefi_boot_selftest.src -- a kernel started by a UEFI firmware (ledger 442): each kernel is built twice, as a disk image with its boot
+## sector and as a UEFI image (`lume build --target x86_64-uefi-pe`), and both are started under QEMU, the second by the OVMF firmware
+## from EFI/BOOT/BOOTX64.EFI of a FAT folder. What the kernel writes on its serial port and the status QEMU ends with must be the same
+## both ways, and the kernel must have written something.
+##   lume run scripts/uefi_boot_selftest.src            from the root of the repository
+## LUME_BIN names the driver. LUME_TEST_OVMF names the firmware file (default /usr/share/OVMF/OVMF_CODE_4M.fd); LUME_TEST_OVMF_VARS the
+## file of its variables (default: the same name with VARS for CODE), which is copied for each start and never written. LUME_UEFI_IMAGES
+## is a folder for the images: those that are there are not built again, so a machine that has the compiler can build them and one
+## that has QEMU and OVMF can start them. Where QEMU or OVMF is missing the images are built, NO KERNEL IS STARTED, and the test says so.
+use std/process
+
+fn driver() -> str = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn folder() -> str = let e = os_getenv("LUME_UEFI_IMAGES") in if e == "" then "build/uefi_boot_selftest.{os_getpid()}" else e
+fn ovmf() -> str = let e = os_getenv("LUME_TEST_OVMF") in if e == "" then "/usr/share/OVMF/OVMF_CODE_4M.fd" else e
+fn ovmf_vars() -> str = let e = os_getenv("LUME_TEST_OVMF_VARS") in if e == "" then ovmf().replace("CODE", "VARS") else e
+fn qemu() -> str
+    for d in ["/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/"]
+        if fs_path_exists(d + "qemu-system-x86_64") == 1
+            return d + "qemu-system-x86_64"
+    ""
+## why no kernel can be started here, "" when one can
+fn absent() -> str =
+    if qemu() == "" then "no qemu-system-x86_64 on this machine"
+    else if fs_path_exists(ovmf()) == 0 then "no OVMF firmware at {ovmf()} (LUME_TEST_OVMF names the file)"
+    else if fs_path_exists(ovmf_vars()) == 0 then "no file of firmware variables at {ovmf_vars()} (LUME_TEST_OVMF_VARS names the file)"
+    else ""
+fn told(name: str, ok: bool, said: str) -> int
+    print (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + said)
+    if ok then 0 else 1
+
+type Case = record
+    name: str
+    src: str
+    which: str
+## `which` is the value of `const WHICH` of a test kernel, "" for the file as written (built where it is, beside its modules). Between them: a text and numbers written, the
+## collector of a kernel at 8 .. 12 MiB (settle_*, turns_long: memory the OVMF firmware keeps a part of), interrupts of the timer
+## (settle_irq, lume_os), an error that stops the kernel (stops, heap_full), page tables changed by the kernel (lume_os).
+## NOT here: tests/kernel/irq_wide.lume keeps its counter in the memory of the VGA text screen (0xB8FA0). A UEFI firmware leaves the
+## display in a graphics mode, where those addresses are not that memory: under OVMF its handler reads other numbers and the kernel
+## never stops (seen). A kernel started by a firmware has no text screen at 0xB8000; that is the firmware's machine, not the loader
+fn cases() -> any = [
+    Case(name: "heap_full", src: "tests/kernel/heap_full.lume", which: ""),
+    Case(name: "stops", src: "tests/kernel/stops.lume", which: ""),
+    Case(name: "stops_2", src: "tests/kernel/stops.lume", which: "2"),
+    Case(name: "settle_values", src: "tests/kernel/settle_values.lume", which: ""),
+    Case(name: "settle_weak", src: "tests/kernel/settle_weak.lume", which: ""),
+    Case(name: "settle_irq", src: "tests/kernel/settle_irq.lume", which: ""),
+    Case(name: "turns_long", src: "tests/kernel/turns_long.lume", which: ""),
+    Case(name: "stack_bound", src: "tests/kernel/stack_bound.lume", which: ""),
+    Case(name: "lume_os", src: "examples/apps/lume_os/kernel_qemu.src", which: "")
+]
+fn built(c: Case, ext: str, target: str) -> str
+    let img = folder() + "/" + c.name + ext
+    if fs_path_exists(img) == 1
+        return ""
+    let src = if c.which == "" then c.src else folder() + "/" + c.name + ".lume"
+    if c.which != ""
+        fs_write_sync(src, fs_read_file(c.src).replace("const WHICH = 1\n", "const WHICH = {c.which}\n"))
+    let args = if target == "" then ["build", src, "-o", img] else ["build", src, "--target", target, "-o", img]
+    let rc = os_run_capture(driver(), args, folder() + "/out", folder() + "/err")
+    if rc == 0 and fs_path_exists(img) == 1 then "" else "{ext} not built: " + fs_read_file(folder() + "/out") + fs_read_file(folder() + "/err")
+## both starts have the same machine: the serial port is the standard output, and the device a kernel ends the machine with
+fn status(rc: int) -> int = if rc >= 256 then rc / 256 else rc
+fn by_sector(c: Case) -> any
+    let out = folder() + "/" + c.name + ".sector.serial"
+    let rc = os_run_capture_timeout(qemu(), ["-drive", "format=raw,file=" + folder() + "/" + c.name + ".kernel", "-serial", "stdio", "-display", "none", "-no-reboot", "-monitor", "none", "-net", "none", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"], out, folder() + "/qerr", 120000)
+    (status(rc), fs_read_file(out))
+## the firmware's own folder of the start: EFI/BOOT/BOOTX64.EFI is what it starts from a disk nobody told it about
+fn by_firmware(c: Case) -> any
+    let esp = folder() + "/" + c.name + ".esp"
+    fs_mkdir(esp)
+    fs_mkdir(esp + "/EFI")
+    fs_mkdir(esp + "/EFI/BOOT")
+    fs_copy(folder() + "/" + c.name + ".efi", esp + "/EFI/BOOT/BOOTX64.EFI")
+    let vars = folder() + "/" + c.name + ".vars.fd"
+    fs_copy(ovmf_vars(), vars)
+    let out = folder() + "/" + c.name + ".uefi.serial"
+    let rc = os_run_capture_timeout(qemu(), ["-drive", "if=pflash,format=raw,readonly=on,file=" + ovmf(), "-drive", "if=pflash,format=raw,file=" + vars, "-drive", "format=raw,file=fat:rw:" + esp, "-serial", "stdio", "-display", "none", "-no-reboot", "-monitor", "none", "-net", "none", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"], out, folder() + "/qerr", 180000)
+    (status(rc), fs_read_file(out))
+## what the kernel wrote: the firmware writes on the same port before it starts the image, and its last line is the one that names
+## the start ("BdsDxe: starting ..."). Without such a line everything is the kernel's
+fn after_firmware(s: str) -> str
+    let mark = "BdsDxe: starting"
+    let i = last_of(s, mark, 0, 0 - 1)
+    if i < 0 then s else rest_of_line(s, i)
+fn last_of(s: str, mark: str, i: int, found: int) -> int =
+    if i + count(mark) > count(s) then found
+    else if slice(s, i, i + count(mark)) == mark then last_of(s, mark, i + 1, i)
+    else last_of(s, mark, i + 1, found)
+fn rest_of_line(s: str, i: int) -> str =
+    if i >= count(s) then ""
+    else if ord_at(s, i) == 10 then slice(s, i + 1, count(s))
+    else rest_of_line(s, i + 1)
+## carriage returns are the firmware's way with lines; the kernel writes none
+fn plain(s: str) -> str = s.replace("\r", "")
+fn started(c: Case) -> int
+    let (r1, s1) = by_sector(c)
+    let (r2, all) = by_firmware(c)
+    let s2 = after_firmware(all)
+    let same = plain(s1) == plain(s2) and r1 == r2
+    told(c.name, same and count(s1) > 0 and all.contains("BdsDxe: starting"), "from the boot sector, status {r1}:\n{s1}\nfrom the firmware, status {r2}:\n{all}\n{fs_read_file(folder() + "/qerr")}")
+
+fn main()
+    fs_mkdir(folder())
+    let why = absent()
+    var bad = 0
+    var ran = 0
+    for c in cases()
+        let e1 = built(c, ".kernel", "")
+        let e2 = if e1 == "" then built(c, ".efi", "x86_64-uefi-pe") else e1
+        if e2 != ""
+            bad += told(c.name, false, e2)
+        else if why == ""
+            bad += started(c)
+            ran += 1
+    if why != ""
+        print "  SKIPPED: {why}: the images were built, no kernel was started by a firmware"
+    else
+        print "  {ran} kernels started by the firmware {ovmf()} and by their boot sector, the same output"
+    print (if bad != 0 then "UEFI BOOT SELFTEST: FAILED" else if why != "" then "UEFI BOOT SELFTEST: SKIPPED" else "UEFI BOOT SELFTEST: OK")
+    os_exit(if bad == 0 then 0 else 1)
+main()
