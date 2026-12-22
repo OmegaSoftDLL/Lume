@@ -110,3 +110,102 @@ modules it uses, that is unsafe: `unsafe`, `asm`, `extern "c"` (functions of C a
 system calls, `buf_addr`, the chameleon (`chameleon_*`, `cabi_*`), memory shared with other processes (`buf_shared`),
 memory at an address (`cmem_*`, `mmio_*`, `load*` / `store*`) and `sym_addr`. `--json` gives the rows, `--deny` ends
 with status 1 when the program itself has one: a CI step that keeps unsafe code inside the modules meant for it.
+
+## 6. Arenas
+
+- `arena_take(a, n)` gives a reference to n zero bytes of the arena a; `arena_u8` .. `arena_i64`, `arena_put_*`, `arena_fill`, `arena_sub` read
+  and write through it. Every use is checked when it runs: past an end, or after `arena_reset` / `arena_destroy`, the program stops with a
+  message and status 12. The handle of a destroyed arena never names the arena made after it. `arena_alloc`, which answers a raw address, is
+  called inside `unsafe` (`tests/runtime/arena_ref_ok.src`).
+- `with alloc = a` puts what its body allocates in the arena a. What is still reached when the body ends (its result, a value put in a cell
+  outside) is kept; the rest is given back, and ten thousand bodies do not grow the program (`tests/runtime/with_alloc_ok.src`).
+- The compiler does not refuse a reference that leaves its arena: the error comes when the reference is used. That check at compile time is
+  ledger 413, open.
+
+## 7. Resources and cleanups
+
+- A value of a `resource type` must be released on every path. One that is forgotten, moved to `_`, given to a parameter that only looks,
+  or put in an rc, a cell, a list that is given away, a global or a closure is [O0004]
+  (`tests/conformance/stage1/ownership/resource_*.src`). The handles of the library (files, sockets, locks) are not resource types yet
+  (ledger 415, open): a file that is never closed is not an error of the compiler.
+- `defer`, `errdefer`, `using` and `drop` run on every way out of their block, the last one first and each once: the normal end, a failure
+  that a `try` takes, and a failure that ends the program (`tests/runtime/unwind_cleanup_ok.src`, `tests/runtime/uncaught_cleanup_ok.src`,
+  `tests/runtime/unwind_region_ok.src`). `os_exit` runs none.
+- After the last `drop` of an rc its value is released, also while a weak reference exists; a use of a dropped rc stops the program.
+
+## 8. The stack, and kernels
+
+- A recursion that is too deep stops the program with the message `stack overflow`; it is never a write below the stack. The wiping of secrets still
+  runs (`tests/runtime/key_traces_ok.src`, `test_after_a_stack_overflow`).
+- `@stack_bound(N)` on a function makes the compiler measure, in the instructions it wrote, the deepest stack the function and what it calls
+  can use, and refuse the program when it is more than N bytes, or when the depth cannot be told ([E0211]). Another machine, or `--protect`,
+  is [E0212]. `tests/harness/stack_bound_gate.src` is its gate. Run on Windows x64 on 2026-12-21, 23 of its 30 cases passed: in a program
+  built for Windows the compiler cannot tell the stack of a function that may stop with a failure, and refuses it. So on Windows the
+  attribute refuses more than it should and accepts nothing it should not; the bound itself is shown on Linux only (ledger 416).
+- A kernel (`@freestanding`) has no collector. Its heap stops the kernel with a message when it is full, and `mem.turns` / `mem.settle` give
+  memory back between turns. The programs in tests/kernel show it when they are started in QEMU by `tests/harness/kernel_memory_gate.src`;
+  on a machine without QEMU the gate builds and checks the images and starts none.
+
+## 9. What is decided when the program runs, and what is not there
+
+What keeps the values of a Lume program correct is the collector and the checks of the runtime: an index, the kind of a value, a reference
+into an arena, an addition that does not fit 64 bits. They stop the program with a message; they do not refuse it when it is compiled. The
+rules of `own`, `&` and `mut` are errors of the compiler that find mistakes early, and for buffers and resources they are the guarantee
+itself; for the other values, which do not change, a rule the checker missed is not a memory error.
+
+Not there today, each with its number in [the ledger](47-request-ledger.md):
+
+- ordinary programs without the collector, with values released at a point the compiler decides (386, 412);
+- a precise collector: the one of today takes a number that looks like an address for one, and keeps that value (387, 414);
+- a type for secrets (388); the wiping of section 4 goes by names and by `@secret`;
+- a permission in lume.toml for the unsafe code of a dependency (389); `lume audit unsafe --all` lists it;
+- a check removed because it is proven (399): a proven `ensures` has no check when it runs; an index and an addition always have theirs;
+- the refusal, at compile time, of a value that leaves its arena (413);
+- files, sockets and locks as linear values (415);
+- `@stack_bound` on ARM64, RISC-V and Windows x64 (416).
+
+## 10. Lume and Rust, property by property
+
+Each row names what shows the Lume side in this repository: a file and, for a file of tests, the functions in it. The tests named were run
+one by one on Windows 11 x64 with the tools of 2026.51.26 (2d58656a) on 2026-12-21 and passed; the fixtures of
+`tests/conformance/stage1/ownership/` were given to `lumec` and refused with the code of the row. The battery of the three systems is
+another run. "Not shown" means that no test of this repository was run for it here. The column of Rust is about safe Rust, stable, as
+its reference describes it; no Rust program was run for this table. `tests/docs/claims_gate.src` holds the table to the files: every file
+and function named is there.
+
+<!-- memory-table -->
+| Property | How Lume holds it, and when | Shown by | Lume and Rust |
+|---|---|---|---|
+| Use after free: values of the heap | When it runs, by construction: no operation frees a value, and the collector frees only what nothing reaches. | `tests/runtime/gc_verify_ok.src` `test_every_kind_of_object_with_the_second_look`, `test_a_collection_every_few_allocations`; `compiler/stage1/memory_attacks_ok.src` `test_what_is_live_stays_and_what_is_dead_goes` | Same result. Rust decides it when it compiles, with no collector and no pause: Rust is stronger in cost and in knowing when memory is released. |
+| Use after free: memory of an arena | When it runs: a reference is checked at every use, and after a reset or a destroy the program stops with status 12. The compiler does not refuse it (413). | `tests/runtime/arena_ref_ok.src` `test_a_reference_after_a_reset_or_a_destroy_stops`, `test_every_operation_refuses_a_dead_reference` | Rust is stronger: a lifetime refuses it when it compiles. |
+| Double free | By construction and when it runs: nothing frees by hand; an rc dropped twice stops; the handle of a destroyed arena never names the next one; a value given away is dropped once. | `compiler/stage1/memory_attacks_ok.src` `test_a_shared_cell_is_what_it_is`; `tests/runtime/arena_ref_ok.src` `test_the_handle_of_a_destroyed_arena_never_reaches_the_next_one`; `tests/runtime/unwind_cleanup_ok.src` `test_a_value_given_away_is_dropped_once` | Same result. In Rust it cannot be written; in Lume the rc and the arena are checked when the program runs. |
+| Use after move | When it compiles, [O0001]: a value given to an `own` parameter, a resource, a buffer. A value without `own` is shared and does not change. | `compiler/stage1/memory_attacks_ok.src` `test_what_was_given_away_is_not_used`; `tests/conformance/stage1/ownership/gc_buffer_used_after_move.src` ([O0001]) | Equal where the rule is asked for. Rust applies it to every value; in Lume it is asked for with `own`. |
+| A reference that outlives its value | When it compiles, [O0020], for a borrow that a function keeps, answers or stores. When it runs, the collector keeps the value while anything reaches it, so a borrow the checker missed is not a dangling pointer. | `tests/conformance/stage1/ownership/borrow_escapes_by_helper.src` and `tests/conformance/stage1/ownership/borrow_kept_in_rc.src` ([O0020]); `compiler/stage1/memory_attacks_ok.src` `test_the_audit_what_the_checker_must_refuse` | Rust is stronger: every reference has a lifetime the compiler proves. In Lume the check finds mistakes; the collector is the guarantee. |
+| One writer or many readers | When it compiles, for buffers, with or without annotations: [O0011], [O0013], [O0014]. Not reported when the buffer is chosen at run time (an element taken by a number, what a function value answers) or lies more than three names deep in a record. Two `&mut buf` parameters are compared when the call runs. | `tests/runtime/buf_owner_ok.src` `test_a_mut_loan_ends_with_the_call`, `test_the_same_buffer_is_found_when_it_runs`; `tests/conformance/stage1/ownership/buf_given_twice.src` ([O0011]), `tests/conformance/stage1/ownership/buf_two_names_change.src` ([O0013]), `tests/conformance/stage1/ownership/buf_ref_changed.src` ([O0014]) | Rust is stronger: its rule has no such exceptions. In Lume a second writer that is not reported is a surprise and not a memory error, because every access is checked. |
+| Data race | By construction: one thread at a time runs Lume code, work in parallel runs in processes, and memory shared between them is reached only through the types of `std/sync`. An rc that a task takes is [S0001]. | `compiler/stage1/sharedmem_ok.src` `test_three_processes_add_200000_each`, `test_the_memory_is_not_a_buffer`, `test_shared_memory_is_not_sent`; `tests/runtime/library_memory_ok.src` `test_callbacks_of_other_threads_while_the_main_thread_runs`; `tests/conformance/stage1/ownership/task_takes_rc.src` ([S0001]) | No race in either. Rust has threads in one memory, checked when it compiles (`Send`, `Sync`); Lume has none: Rust is stronger in what it lets a program do. |
+| Read of memory that was never written | By construction: every name has a value; a new buffer, a block of an arena and memory the heap uses again are zero. | `compiler/stage1/buf_ok.src` `test_new_is_zeroed_with_its_length`; `compiler/stage1/gc_ok.src` `test_reused_memory_is_zero`; `tests/runtime/arena_ref_ok.src` `test_what_is_taken_is_zero_after_a_reset_too` | Equal. |
+| Out of bounds | When it runs: every index of a buffer, a list, a text and an arena reference is checked, and the program stops with a message. | `compiler/stage1/memory_attacks_ok.src` `test_a_buffer_ends_where_it_ends`, `test_a_text_and_a_list_end_where_they_end`; `tests/runtime/arena_ref_ok.src` `test_off_by_one_at_both_ends` | Equal: Rust checks an index when the program runs too. A check removed by a proof (399): not shown. |
+| Integer overflow | When it runs, in every build: `+`, `-` and `*` that do not fit 64 bits stop the program. | `compiler/stage1/memory_attacks_ok.src` `test_a_text_and_a_list_end_where_they_end` | Lume is stronger as each is delivered: a release build of Rust wraps unless `overflow-checks` is turned on. |
+| An address that the program invents | When it compiles: the words of the compiler are refused to programs ([P0002]) and an address asks `unsafe` ([E0201]). When it runs: the routines for signals, promises, weak references and arrays check what they are given. There is no null. | `compiler/stage1/memory_attacks_ok.src` `test_the_words_of_the_compiler_are_not_for_programs`, `test_the_audit_what_the_machine_is_asked` | Equal. |
+| A value taken for another kind | When it runs: every value says its kind, and a wrong one stops the program with a message. Types are checked when it compiles where they are written or inferred. | `compiler/stage1/memory_attacks_ok.src` `test_a_shared_cell_is_what_it_is`; `tests/runtime/gc_verify_ok.src` `test_a_value_that_means_nothing_stops_the_program`; `tests/runtime/arena_ref_ok.src` `test_a_forged_record_never_leaves_the_used_part` | Rust is stronger: every value has its type when it compiles. |
+| A resource that is never released | When it compiles, [O0004], for a `resource type`: forgotten on a path, moved to `_`, hidden in an rc, a cell, a list, a global or a closure. Files, sockets and locks of the library are not resource types yet (415). | `tests/conformance/stage1/ownership/resource_dropped_silently.src`, `tests/conformance/stage1/ownership/resource_consumed_on_one_path.src` and `tests/conformance/stage1/ownership/resource_in_rc.src` ([O0004]); `compiler/stage1/memory_attacks_ok.src` `test_the_audit_what_the_checker_must_refuse` | Lume is stronger for a `resource type`: safe Rust may forget any value (`mem::forget`, a cycle of `Rc`). For the handles of the library Rust is stronger today: it closes them when they go out of scope. |
+| Cleanup when a failure passes | When it runs: `defer`, `errdefer`, `using` and `drop` run on every way out, the last first, each once, also when the failure ends the program. | `tests/runtime/unwind_cleanup_ok.src` `test_defers_run_last_first`, `test_every_way_out_once`, `test_drop`; `tests/runtime/uncaught_cleanup_ok.src` `test_defers_and_drops_run_after_the_message`; `tests/runtime/unwind_region_ok.src` `test_the_arena_goes_last` | Equal: Rust runs `Drop` when a panic unwinds. |
+| Memory that is never given back | When it runs: the collector frees cycles; a weak reference holds nothing after the last drop; the memory of a `with alloc` body goes back at its end. The collector may keep a dead value that a number seems to point to (387). | `compiler/stage1/memory_attacks_ok.src` `test_the_audit_what_must_be_given_back`; `tests/runtime/with_alloc_ok.src` `test_ten_thousand_bodies_do_not_grow` | Mixed. A cycle of `Rc` leaks in safe Rust and is freed in Lume. Rust releases at a known point; Lume at the next collection. |
+| Secrets left in memory | When it runs, placed by the compiler: dead slots of the heap are zeroed; the stack and the registers are wiped after every `crypto_` builtin and every function with a secret; a `let secret_x` is wiped at the end of its scope; a secret arena is zeroed and kept out of the swap file. What is not covered is in section 4. | `tests/runtime/key_traces_ok.src` `test_a_function_with_a_secret_leaves_none`, `test_after_a_stack_overflow`, `test_x25519`; `tests/runtime/secret_wipe_ok.src` `test_no_copy_of_a_key_after_its_last_use_and_a_collection`; `tests/runtime/with_alloc_ok.src` `test_secret_leaves_no_copy`, `test_secret_memory_is_locked` | Lume is stronger: the Rust language has nothing for it (the crates `zeroize` and `secrecy` zero a value, not the stack or the registers). A type for secrets (388): not shown. |
+| Time that depends on a secret | When it compiles, [C0009]: a branch, a division or an index of a table on a secret is refused. | `compiler/stage1/check_scale_ok.src` `test_the_branch_on_a_secret_is_found` | Lume is stronger: Rust has no such rule in the language. |
+| The line around unsafe code | When it compiles, [E0201]: an address, a system call, a function of C, shared raw memory and the ports are refused outside `unsafe`, through an alias, a record, a closure or a text too. | `compiler/stage1/memory_attacks_ok.src` `test_an_address_needs_unsafe` | Equal. |
+| The audit of unsafe code | `lume audit unsafe` lists every unsafe line of a program and, with `--all`, of the modules it uses; `lume fix --unsafe` writes the marks. A permission for each dependency (389) is not there. | `compiler/stage1/lunsafe.src` `test_what_asks_unsafe_is_listed`, `test_a_call_of_a_raw_builtin_gets_unsafe` | Equal in what is known: Rust has it in a tool apart (`cargo geiger`), Lume in the toolchain. Neither refuses the unsafe code of a dependency. |
+| Functions of C | Unsafe by rule ([E0201]). When it runs: a C thread takes the entry lock before Lume code; a failure that leaves a call of C gives the lock back; a text given to C stays valid for the next 64 texts; the address of a buffer that a helper made is [R0207]. | `tests/runtime/library_memory_ok.src` `test_a_failure_that_leaves_a_call_of_c_gives_the_lock_back`, `test_the_last_64_texts_given_to_c_stay_valid`; `tests/runtime/callback_gc_ok.src` `test_a_callback_collects_and_the_caller_keeps_its_list` | Equal on the line itself: what C does with memory is outside both. Rust is stronger on what crosses it: the compiler checks how long a value given to C lives, and C may call from several threads at once. |
+| A library loaded and unloaded | When it runs: a Lume library with callbacks of other threads, frozen arenas and shared memory is loaded and unloaded 60 times and the process ends as large as it was; one loaded 200 times gives its reservation of addresses back each time. | `tests/runtime/library_unload_ok.src` `test_an_unloaded_library_gives_back_all_it_took`; `tests/runtime/dll_unload_ok.src` `test_a_lume_library_loaded_and_unloaded_200_times` | Equal. |
+| A value that leaves its arena | When it runs: `with alloc = a` keeps what is still reached at the end of its body and gives the rest back; the body is held to the capacity of the arena. | `tests/runtime/with_alloc_ok.src` `test_result_lives_and_its_neighbours_do_not`, `test_value_in_an_outer_cell_lives_on`, `test_budget` | Rust is stronger in when: it refuses the escape when it compiles. In Lume nothing dangles, and the cost is paid when the body ends. |
+| Memory shared between processes | When it runs: `shared_words`, `atomic` and `shared_box` are the only ways in; an index is checked; a holder killed in the middle leaves the old value or the new one, whole; a closed guard stops. | `compiler/stage1/sharedmem_ok.src` `test_a_holder_killed_in_the_middle`, `test_a_reader_has_a_whole_value`, `test_a_place_outside_is_refused`, `test_a_closed_guard` | Lume is stronger: the standard library of Rust has no memory shared between processes, and the crates for it are unsafe code. |
+| Stack overflow | When it runs: the program stops with a message, and a million levels of plain recursion run. A bound proved when it compiles (`@stack_bound(N)`, [E0211]) was not shown in this run: on Windows its gate fails 7 of 30 cases, all of them refusals of a program that keeps its bound (416). | `compiler/stage1/memory_attacks_ok.src` `test_a_text_and_a_list_end_where_they_end`; `tests/runtime/deep_recursion_ok.src` `test_a_million_levels_of_plain_recursion` | Equal when it runs: both stop. Rust has no bound of the stack in the language; the one of Lume is not shown here. |
+| The collector itself | A second program looks at every collection: marks, free lists, wiping, sums, also with a mark stack that runs full and across a fork. | `tests/runtime/gc_verify_ok.src` `test_a_mark_stack_that_runs_full`, `test_parent_and_child_of_a_fork`, `test_the_bytes_in_use_hold_the_allocation_that_collected` | Rust is stronger: it has no collector that could be wrong. |
+| Kernels on the bare machine | The images of the programs in tests/kernel are built and checked by the gate; started in QEMU they show a full heap that stops, `mem.settle` under interrupts and the bound of the stack. No QEMU on the machine of this run: no kernel was started. | not shown: `tests/harness/kernel_memory_gate.src` built the images here and started none | Not compared. |
+| Programs for WebAssembly | The checks of the runtime are compiled in; the wiping of secrets is not. | not shown | Not compared. |
+| Programs without a collector | Not there: every ordinary program has the collector (386, 412). | not shown | Rust is stronger. |
+<!-- /memory-table -->
+
+Counted over the 25 rows that are shown: Rust is stronger in 9 (where Lume decides when the program runs what Rust decides when it
+compiles, where Lume has a collector, and in what crosses to C), the two are equal in 10, Lume is stronger in 5 (overflow in every
+build, resources that cannot be forgotten, secrets, time on a secret, memory shared between processes), and one is mixed.
