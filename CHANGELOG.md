@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- std/uikit: native desktop screens written in Lume, the same on every system: declared views with keyed updates, layout in integers, widgets, text editing, virtual lists and tables, code in colours, Markdown, differences, a terminal, a canvas, charts, a board, themes, an accessibility tree and tests without a window; `uikit_run`; examples/ui/gallery. std/uidraw opens the windows: Direct2D, WARP or GDI on Windows, the X11 protocol written in Lume on Linux, AppKit on macOS (not yet run on a Mac); std/uiraster paints without help of the system (ledger 420).
+- Cleanups cost a few writes in the frame of the function (1M calls with a Drop and a defer under a try: 247 ms -> about 18 ms) and run at a failure nobody takes, after the message, with status 3 kept. Ownership follows resources through declared types, `?`, `??`, `catch`, globals and closure calls; an `rc` in an enum or a global is checked for tasks; [E0305] through functions passed as arguments (M9 to M11, M17).
+- Kernels: `--target x86_64-none-ihex` writes the disk image as Intel HEX; code that may not use the heap (`@interrupt`, `@no_alloc`, the handlers of a kernel) never makes a heap cell, so `lume stack` bounds a handler that reads `mmio_volatile_read64`; a handler may say `/ {interrupt, unsafe}` (ledger 438 to 440).
+- The prover: a contract or law over a chain of tests is proved in work that grows with the number of tests, not of paths (a module of the LUMECLAW: 77 s -> 0.5 s); a clause with a `match` ends. `lume check` of large programs: the parser passes and the constant-time walks grow with the size of the program (three sources of the repository that never ended now end; a module with std/sqlite and std/lchameleon 15 s -> 3 s) (ledger 418, 422 in part, 440).
 - `unsafe` is required for every access at an address, for a call of the system and for a function of C, with the error at the call ([E0201]); `lume fix --unsafe` writes the word and
   `lume audit unsafe` lists what the compiler asks it for. In a kernel, `@mmio` and `@port` variables need none. Known memory attacks are fixed tests (memory_attacks_ok.src).
 - Buffers: one writer or any number of readers, checked in all code, with and without annotations; `&b`, `&mut b`, `&buf`, `&mut buf`; [O0011], [O0013], and the new [O0014].
@@ -86,6 +90,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `lume build --target x86_64-none-raw`, `lume package iso` and `lume package uefi` on Windows answered [W0064] for a kernel: a program with `@target(freestanding)` is a kernel for every target and command (ledger 438).
+- `lume check` placed the [R0200] of a hole of a text at a comment of a library module (ledger 441).
+- The stage 0 that the seed assembles took the shared words, whose `lock` instructions its assembler does not know: they are a runtime group of their own.
 - A weak reference kept its value in memory for ever when the rc or arc went out of scope with no drop, and after the last drop while the weak reference existed. In a kernel,
   `mem.settle` lost the value of an rc, an arc and a signal.
 - The prover and the certificate kernel accepted false laws about functions of state (`next() == next()`) and about f64 (`x - x == 0`).
