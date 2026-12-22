@@ -1782,9 +1782,28 @@ EOF
         (cd ../.. && LUME_BIN_DIR="$ntmp" LUME_BIN="$(pwd)/build/bin/lume_driver" LUME_LSTACK="$(pwd)/build/bin/lstack" ./lume run tests/harness/$gate.src) >"$ntmp/$gate.out" 2>&1
         if [ $? = 0 ] && tail -n 1 "$ntmp/$gate.out" | grep -q "GATE: OK$"; then ok "$gate: $(grep -c '^  ok ' "$ntmp/$gate.out") cases$(grep 'kernels started\|no kernel was started' "$ntmp/$gate.out" | head -n 1 | sed 's/^ */, /')"; else bad "$gate"; grep -v '^  ok ' "$ntmp/$gate.out" | tail -n 12 | cut -c1-600; fi
     done
-    ## a constructor belongs to the module that declares it (each module compiled apart too), and `lume verify` over several files
-    #@covers scripts/ctorname_selftest.src scripts/verify_selftest.src
-    for _st in ctorname_selftest verify_selftest; do
+    ## a contract nobody can call is no proof (R1): `requires x > 0` with `requires x < 0` made any `ensures` proven and the file `Lume Verified`.
+    ## (a) it is refused by `lume prove` ([V0006]), by `lume certify`, and by the kernel against a certificate made by hand that calls it proven
+    ## ([K0018]: every hash of that certificate is right and its term is a theorem); (b) a requires that is narrow but possible passes and is
+    ## verified; (c) an `ensures` that says nothing is a warning ([W0008]) and is not counted as proven
+    printf 'fn f(x: int) -> int\n  requires x > 0\n  requires x < 0\n  ensures result == 99\n  = 1\n' >"$ntmp/ec_empty.src"
+    printf 'fn f(x: int) -> int\n  requires x > 0\n  requires x < 2\n  ensures result == x\n  = 1\n' >"$ntmp/ec_narrow.src"
+    printf 'fn f(x: int) -> int\n  ensures result == result\n  = x\n' >"$ntmp/ec_vac.src"
+    printf '%s' '{"ok":true,"kernel_verified":true,"kernel_id":"lume-minimal-kernel-v1","source_hash":"sha256:d9bfb0badb37aadedcf9c29117f4eaf64b026da2536523abbb0b6c3635bcf1b8","certificate_hash":"sha256:a88ae0592115d0a6d0b87946b4f0569ef3afe37fad8ab419d60f108709f21490","proven_count":1,"budget_checked_count":0,"total_obligations":1,"proof_terms":[{"name":"f","kind":"contract","term":"(implies (and (> x 0) (< x 0)) (== 1 99))","params":"x","checked":true}],"obligations":[{"name":"f","kind":"contract","status":"proven","obligation":"(> x 0) (< x 0) => (== result 99)","counterexample":""}]}' >"$ntmp/ec_forged.cert"
+    LUME_BIN_DIR="$ntmp" ../../lume prove "$ntmp/ec_empty.src" >"$ntmp/ec_p.out" 2>&1; _ecp=$?
+    LUME_BIN_DIR="$ntmp" ../../lume certify "$ntmp/ec_empty.src" >"$ntmp/ec_c.out" 2>&1; _ecc=$?
+    LUME_BIN_DIR="$ntmp" ../../lume verify-cert "$ntmp/ec_forged.cert" >"$ntmp/ec_k.out" 2>&1
+    LUME_BIN_DIR="$ntmp" ../../lume verify-cert --check-source "$ntmp/ec_empty.src" "$ntmp/ec_forged.cert" >"$ntmp/ec_ks.out" 2>&1
+    if [ "$_ecp" != 0 ] && grep -q '"code":"V0006"' "$ntmp/ec_p.out" && grep -q '"status":"refused_empty"' "$ntmp/ec_p.out" && ! grep -q '"status":"proven"' "$ntmp/ec_p.out" && [ "$_ecc" != 0 ] && grep -q '"ok":false' "$ntmp/ec_c.out" && ! grep -q 'Lume Verified' "$ntmp/ec_c.out" && grep -q '"hash_verified":true' "$ntmp/ec_k.out" && grep -q '"kernel_verified":false' "$ntmp/ec_k.out" && grep -q 'K0018' "$ntmp/ec_k.out" && grep -q '"ok":false' "$ntmp/ec_ks.out" && grep -q 'K0018' "$ntmp/ec_ks.out"; then ok "empty contract (R1): refused by lume prove [V0006], by lume certify, and by lcert against a forged certificate [K0018]"; else bad "empty contract (R1): a contract nobody can call is accepted"; tail -c 400 "$ntmp/ec_p.out" "$ntmp/ec_c.out" "$ntmp/ec_k.out" "$ntmp/ec_ks.out"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume certify "$ntmp/ec_narrow.src" >"$ntmp/ec_n.out" 2>&1; _ecn=$?
+    if [ "$_ecn" = 0 ] && grep -q '"ok":true' "$ntmp/ec_n.out" && grep -q 'Lume Verified' "$ntmp/ec_n.out" && grep -q '"proven_count":1,"budget_checked_count":0,"total_obligations":1' "$ntmp/ec_n.out" && LUME_BIN_DIR="$ntmp" ../../lume verify-cert --check-source "$ntmp/ec_narrow.src" "$ntmp/ec_n.out" 2>/dev/null | grep -q '"ok":true'; then ok "empty contract (R1): a narrow requires that can hold (x > 0, x < 2) is proven and Lume Verified"; else bad "empty contract (R1): a narrow requires that can hold is refused"; tail -c 600 "$ntmp/ec_n.out"; fi
+    LUME_BIN_DIR="$ntmp" ../../lume prove "$ntmp/ec_vac.src" >"$ntmp/ec_v.out" 2>&1; _ecv=$?
+    LUME_BIN_DIR="$ntmp" ../../lume certify "$ntmp/ec_vac.src" >"$ntmp/ec_vc.out" 2>&1
+    if [ "$_ecv" = 0 ] && grep -q '"code":"W0008","severity":"warning"' "$ntmp/ec_v.out" && grep -q '"status":"vacuous"' "$ntmp/ec_v.out" && grep -q '"proven_count":0,"budget_checked_count":1,"total_obligations":1' "$ntmp/ec_vc.out"; then ok "empty contract (R1): ensures result == result is the warning [W0008] and is not counted as proven"; else bad "empty contract (R1): an ensures that says nothing"; tail -c 400 "$ntmp/ec_v.out" "$ntmp/ec_vc.out"; fi
+    ## a constructor belongs to the module that declares it (each module compiled apart too), `lume verify` over several files, and a law about
+    ## a function that changes state is never proven by reading it as a pure one (ledger 355)
+    #@covers scripts/ctorname_selftest.src scripts/verify_selftest.src scripts/global_state_selftest.src
+    for _st in ctorname_selftest verify_selftest global_state_selftest; do
         mkdir -p "$ntmp/$_st"
         (cd ../.. && LUME_BIN_DIR="$ntmp" LUME_BIN="$(pwd)/build/bin/lume_driver" LUME_SELFTEST_DIR="$ntmp/$_st" ./lume run scripts/$_st.src) >"$ntmp/$_st.out" 2>&1
         if [ $? = 0 ] && grep -q "SELFTEST: OK" "$ntmp/$_st.out"; then ok "$_st: $(grep -c '^  ok ' "$ntmp/$_st.out") steps"; else bad "$_st"; grep -v '^  ok ' "$ntmp/$_st.out" | tail -n 12 | cut -c1-600; fi
