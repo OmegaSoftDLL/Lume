@@ -106,7 +106,7 @@ verify), 125 to 127 (the web target), then the rest by impact.
 | 54 | 39 model-only and 10 mixed domains into real computation | open |
 | 55 | Gate: the documentation cannot claim what the code does not do | part (2026-12-19): `tests/docs/claims_gate.src`, in the battery: every command, function, module, variable, code and file named in the 23 documents in use is there (and `lume channel add` refuses a version that lost one); the examples of the reference are run since before. What a sentence says in words is still read by a person |
 | 56 | False claims of the plan, section 6: build what is missing | open |
-| 57 | `.lume` extension everywhere; a `.src` file must not exist in Lume (owner, golden rule of 2026-12-09, said again 2026-12-21) | part: the driver takes `.lume` first and `.src` still (1b99fd1c). On 2026-12-21 the repository has 1282 `.src` files and 190 `.lume`. Next item after the memory work is joined, because it renames the files that every branch of that work changes. Steps in section Y.4 |
+| 57 | `.lume` extension everywhere; a `.src` file must not exist in Lume (owner, golden rule of 2026-12-09, said again 2026-12-21) | part: the driver takes `.lume` first and `.src` still (1b99fd1c). On 2026-12-21 the repository has 1282 `.src` files and 190 `.lume`. Next item after the memory work is joined, because it renames the files that every branch of that work changes. Steps in section Y.4 CHANGED 2026-12-22 by the owner: the target is `.lme`, and the `.lume` files change too (section Y.4) |
 | 58 | Development scripts in Lume | open |
 | 59 | Orphan lcaas processes | done: confirmed by the developer |
 | 60 | `unix_ms` in `term_bcast.src` | done: confirmed by the developer |
@@ -585,7 +585,9 @@ Counted on 2026-12-21 from this file: 354 items before this section, 258 done wi
 
 Order after the memory work: 57 (the `.lume` extension), then the stable channel, then the speed of the compiler, then the domains of 54.
 
-### Y.4 The `.lume` extension (57), how it ends
+### Y.4 The extension of a Lume file (57), how it ends
+**Changed by the owner on 2026-12-22: the extension is `.lme`.** Every `.src` AND every `.lume` file becomes `.lme` (`lumec.src` -> `lumec.lme`, `runtime_core.lume` -> `runtime_core.lme`, the seed's sources too); where the steps below say `.lume` as the target, read `.lme`, and `.lume` joins `.src` as an extension that must not be left. The driver takes `.lme` first and the two old ones for one version with a warning; `lume fix --extension` renames both. A name that would exist twice (`x.src` and `x.lume`) is resolved by hand.
+
 No `.src` file in the repository, in an installation, or written by a tool. It is one work, made when all branches are joined:
 1. A list of the places that write or look for `.src`: the driver, lmod, amalgamate, gen_runtime, the installers, `run.sh`, the seed's list of files, the editors, the packages, the documents.
 2. `git mv` of all files, the 570 of compiler/stage1 with the generated `lumec.src` -> `lumec.lume` first; the names inside sources, tests and documents follow. The 190 files that are `.lume` already include
