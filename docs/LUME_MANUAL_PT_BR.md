@@ -901,6 +901,31 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                        `loop_run(l, estado)`; `loop_turn`, `loop_due`, `loop_handles` para um laco seu. Um erro de uma fonte nao
                        para as outras (`loop_errors(l)`). Trabalho pesado vai para `std/lane`. `loop_new()` inicia um ou dois
                        processos auxiliares. Nao foi executado no macOS.
+- `use std/uikit`      Telas nativas de desktop escritas em Lume, iguais em todo sistema. Um programa e um estado,
+                       `update(estado, msg)` e `view(estado) -> arvore`; `uikit_run(titulo, w, h, init, update, view)` abre a
+                       janela (`use std/uidraw`). So o que mudou e refeito e desenhado de novo. Modulos por tema: `uiparts`
+                       (botoes, menus, abas, dialogos), `uitext` (campos, editor), `uilist` (listas virtuais, tabelas, arvores),
+                       `uicode`, `uimd` (Markdown em partes), `uidiff`, `uiterm` (com `std/pty`), `uicanvas`, `uichart`,
+                       `uiboard`. Testes rodam sem janela: `ui_test`, `ui_click_at`, `ui_keys`, `ui_said`. Veja
+                       examples/ui/gallery. Executado so no Windows.
+- `use std/uidraw`     Abre janelas no Windows (Direct2D, WARP ou GDI), no Linux por X11 escrito em Lume (tambem no Wayland via
+                       XWayland) e no macOS por AppKit (ainda nao executado num Mac). Fora do Windows a imagem e pintada por
+                       `std/uiraster` e `way()` responde `soft`; `drag_start`, `a11y` e `ime_at` respondem 0 la.
+- Falhas e limpezas.   Uma falha executa todo `defer`, `errdefer` e Drop dos blocos que deixa, do ultimo para o primeiro, uma vez
+                       cada. Quando um try a pega, eles rodam antes do codigo depois do try. Quando ninguem a pega, a mensagem
+                       sai primeiro, depois eles rodam, e o programa termina com status 3; uma limpeza que falha nao muda nenhum
+                       dos dois. Nao rodam em falta de memoria, estouro de pilha nao pego, falha de memoria, `os_exit`, nem num
+                       kernel. Uma limpeza custa poucas escritas no quadro da funcao. Recursos sao seguidos por `[H]`, `H?`,
+                       `H ! E`, `?`, `??`, `catch` e nomes do programa inteiro; um `rc` dentro de enum ou global nao pode chegar
+                       a uma tarefa.
+- Kernels e alvos.     `--target x86_64-none-ihex` de um programa `@target(freestanding)` grava a imagem de disco (a mesma de
+                       `-o NOME.kernel`) em Intel HEX a partir do endereco 0. `x86_64-uefi-pe` e `lume package uefi` recusam um
+                       kernel pelo nome, e os alvos de outras maquinas tambem; `--target x86_64-none-raw|mbr` recusa um programa
+                       que nao e kernel. Em funcoes `@interrupt` e `@no_alloc` e nos tratadores de um kernel um numero nunca
+                       vira celula do heap: uma leitura de registrador de 64 bits, ou um resultado de `+ - *`, que precise de
+                       mais de 63 bits para o programa com uma mensagem (leia esse registrador em duas metades com
+                       `mmio_volatile_read32`). Codigo `@no_alloc` pode chamar `mmio_volatile_read64`. Um tratador pode dizer
+                       `/ {interrupt, unsafe}`.
 - `use net`            Especialista em Redes TCP/IP, Dissecador Wireshark (`wireshark_dissect_frame`,
                        `wireshark_filter_match`, leitor/gravador `.pcap`), Firmware de Switch/Roteador
                        L2/L3/P4 (admissao VLAN 802.1Q corrigida, RSTP 802.1w, tabela CAM/MAC, MPLS,

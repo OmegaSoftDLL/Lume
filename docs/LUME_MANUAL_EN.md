@@ -926,6 +926,29 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                        `loop_turn`, `loop_due`, `loop_handles` for a loop of your own. An error of one source does not stop the
                        others (`loop_errors(l)`). Work for the processor goes to `std/lane`. `loop_new()` starts one or two
                        helper processes. Not run on macOS.
+- `use std/uikit`      Native desktop screens written in Lume, the same on every system. A program is a state, `update(state, msg)`
+                       and `view(state) -> tree`; `uikit_run(title, w, h, init, update, view)` opens the window (`use std/uidraw`).
+                       Only what changed is laid out and drawn again. Modules by theme: `uiparts` (buttons, menus, tabs, dialogs),
+                       `uitext` (fields, an editor), `uilist` (virtual lists, tables, trees), `uicode`, `uimd` (Markdown, by
+                       pieces), `uidiff`, `uiterm` (with `std/pty`), `uicanvas`, `uichart`, `uiboard`. Tests run without a window:
+                       `ui_test`, `ui_click_at`, `ui_keys`, `ui_said`. See examples/ui/gallery. Run on Windows only.
+- `use std/uidraw`     Opens windows on Windows (Direct2D, WARP or GDI), on Linux through X11 written in Lume (also under Wayland
+                       via XWayland) and on macOS through AppKit (not yet run on a Mac). Outside Windows the picture is painted
+                       by `std/uiraster` and `way()` answers `soft`; `drag_start`, `a11y` and `ime_at` answer 0 there.
+- Failures and cleanups. A failure runs every `defer`, `errdefer` and Drop of the blocks it leaves, last first, once each. When
+                       a try takes it, they run before the code after the try. When nobody takes it, the message is written
+                       first, then they run, and the program ends with status 3; a cleanup that fails changes neither. They do
+                       not run for out of memory, an uncaught stack overflow, a memory fault, `os_exit`, or in a kernel. A
+                       cleanup costs a few writes in the frame of the function. Resources are followed through `[H]`, `H?`,
+                       `H ! E`, `?`, `??`, `catch` and names of the whole program; an `rc` inside an enum or a global may not
+                       reach a task.
+- Kernels and targets. `--target x86_64-none-ihex` of a `@target(freestanding)` program writes its disk image (the one of
+                       `-o NAME.kernel`) as Intel HEX from address 0. `x86_64-uefi-pe` and `lume package uefi` refuse a kernel
+                       by name, and so do the targets of other machines; `--target x86_64-none-raw|mbr` refuses a program that
+                       is no kernel. In `@interrupt` and `@no_alloc` functions and in the handlers of a kernel a number never
+                       becomes a heap cell: a 64-bit register read, or a result of `+ - *`, that needs more than 63 bits stops
+                       the program with a message (read such a register in two halves with `mmio_volatile_read32`). `@no_alloc`
+                       code may call `mmio_volatile_read64`. A handler may say `/ {interrupt, unsafe}`.
 - `use net`            Full TCP/IP, Wireshark Multi-Layer Dissector (`wireshark_dissect_frame`,
                        `wireshark_filter_match`, `.pcap` reader/writer), L2/L3/P4 Switch Firmware
                        Engine (IEEE 802.1Q VLAN admission fix, 802.1w RSTP, CAM/MAC learning, MPLS,
