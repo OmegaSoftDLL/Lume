@@ -22,6 +22,9 @@
 ##
 ##   vault_forget(v) -> 1                                 the token is zeroed: after the last call
 ##
+## v is a Vault: {base, token, ns}. Its token is a secret[str]: it is kept in locked memory, no print or log shows it, and it is zeroed by
+## vault_forget, or when the last name of the client goes. secret_len(v.token) == 0: the client has no token.
+##
 ## The token goes only over https, or plain http to this machine. Redirects are not followed.
 use http
 use json
@@ -30,16 +33,18 @@ use encoding
 use s3
 use config
 
+type Vault = {base: str, token: secret[str], ns: str}
+
 fn vu_err(j, i, n, acc) = if i >= n then acc else vu_err(j, i + 1, n, acc + (if acc == "" then "" else "; ") + str_trim(json_str(json_at(j, i))))
 fn vu_bad(status, err) = {ok: false, status: status, j: jv_null(), err: err}
-fn vu_call(v, method, path, body) =
+fn vu_call(v: Vault, method, path, body) =
     let u = http_parse_url(v.base) in
     if u.ok != 1 then
         vu_bad(0, "bad address: " + v.base)
     else if not ht_allowed(u, http_policy(0, 0, "https+loopback")) then
         vu_bad(0, "the token goes only over https")
     else
-        let h1 = (if v.token == "" then Nil else [{k: "X-Vault-Token", v: v.token}]) in
+        let h1 = (if secret_len(v.token) == 0 then Nil else [{k: "X-Vault-Token", v: (unsafe secret_declassify(v.token))}]) in
         let h2 = Cons({k: "X-Vault-Request", v: "true"}, if v.ns == "" then h1 else Cons({k: "X-Vault-Namespace", v: v.ns}, h1)) in
         let hs = (if body == "" then h2 else Cons({k: "Content-Type", v: "application/json"}, h2)) in
         let r = ht_go(method, v.base + "/v1/" + s3_enc(path, 0, true, ""), hs, body, http_policy(15000, 16777216, "https+loopback"), 5) in
@@ -54,9 +59,10 @@ fn vu_call(v, method, path, body) =
                 {ok: false, status: r.status, j: p.value, err: "status " + str(r.status) + (if said != "" then ": " + said else if r.status == 503 then ": it is sealed, or it is being maintained" else if r.status == 404 then ": there is nothing there" else "")}
 
 fn vu_bare(a) = if count(a) > 0 and at(a, count(a) - 1) == "/" then vu_bare(slice(a, 0, count(a) - 1)) else a
-fn vault_open(address, token) = {base: vu_bare(address), token: token, ns: ""}
-## the client is done: the bytes of its token are zeroed (the text given to vault_open too, when it is the same one)
-fn vault_forget(v) = let z = (unsafe text_wipe(v.token)) in 1
+fn vault_open(address, token) -> Vault = Vault{base: vu_bare(address), token: secret_seal(token), ns: ""}
+## the client is done: its token is zeroed (the text that was given to vault_open is the caller's: text_wipe, inside `unsafe`, zeroes that one)
+fn vault_forget(v: Vault) = let z = secret_wipe(v.token) in 1
+fn vu_with(v: Vault, t: str) -> Vault = Vault{base: v.base, token: secret_seal(t), ns: v.ns}
 fn vault_login(address, path, body) =
     let v = vault_open(address, "") in
     let r = vu_call(v, "POST", path, json_write(body)) in
@@ -67,7 +73,7 @@ fn vault_login(address, path, body) =
     else if t == "" then
         {ok: false, v: v, seconds: 0, renewable: false, err: "the answer has no token: a second step is asked for"}
     else
-        {ok: true, v: {v with token: t}, seconds: json_int(json_get(a, "lease_duration")), renewable: json_bool(json_get(a, "renewable")), err: ""}
+        {ok: true, v: vu_with(v, t), seconds: json_int(json_get(a, "lease_duration")), renewable: json_bool(json_get(a, "renewable")), err: ""}
 fn vault_approle(address, id, pass) = vault_login(address, "auth/approle/login", jv_obj([jv_field("role_id", jv_str(id)), jv_field("secret_id", jv_str(pass))]))
 fn vu_kubefile() = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 fn vault_kubernetes(address, role) = vu_kube(address, role, vu_kubefile())
@@ -110,6 +116,13 @@ fn vault_decrypt(v, key, text) =
     let r = vu_call(v, "POST", "transit/decrypt/" + key, json_write(jv_obj([jv_field("ciphertext", jv_str(text))]))) in
     let d = base64_decode(json_str(json_get(json_get(r.j, "data"), "plaintext"))) in
     {ok: r.ok and d.ok, text: if r.ok and d.ok then d.bytes else "", err: if r.ok and not d.ok then "the answer is not base64" else r.err}
+
+fn test_the_token_of_a_client_is_a_secret() =
+    let v = vault_open("https://vault.example:8200", "hvs.a-token-of-the-test") in
+    let n = secret_len(v.token) in
+    let same = secret_eq(v.token, secret_seal("hvs.a-token-of-the-test")) in
+    let f = vault_forget(v) in
+    n == 23 and same == 1 and f == 1 and secret_live(v.token) == 0 and secret_len((vault_open("https://v", "")).token) == 0
 
 fn test_vault_stays_home() =
     let v = vault_open("http://vault.example:8200/", "t") in
