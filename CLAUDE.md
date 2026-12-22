@@ -37,13 +37,18 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   took the type of the program's function of that name (`tinst_apply_scheme`: any program with a `Drop` and a `fn f` that answers a text was
   refused, in 2026.51.26 too); the region pass of arenas saw no reference since the seal of 448; `spawn f(own h)` and `ch.send(own h)` were refused;
   a record type written in an `own` parameter was followed by nobody.
-- BEFORE THE INSTALL: the 35 files of `%TEMP%\e2\j27\t1.sh` (all pass but what the log names), the 241 ownership fixtures (`j27\og.sh`), the whole
-  `lume check` sweep (`%TEMP%\e2\sweep1.sh`; expected refusals: the 13 of ledger 560), the seed (`seed0b.sh`), wasm_selftest, then a copy of
-  `chain539.sh` with the new hash and version.
+- ALSO FOUND BY THE WHOLE SWEEP (582): the ownership check looked at each argument of a call twice at every level (`oh_org` after `ochkargs`): a
+  file that imports lcaas and std/arena did not end its check. Each argument is looked at once now (`ochkargs_os`, `oh_*_os` in 06b_phase3).
+  A value read through a guard is a part of it; with a written plain type it is a copy (`of_ann_plain`).
+- CHECKED BEFORE THE INSTALL: the 32 files of `%TEMP%\e2\j27\t1.sh` pass, the 242 ownership fixtures (`j27\og.sh`), the whole `lume check` sweep
+  (`%TEMP%\e2\sweep1.sh`: only the 13 of ledger 560, ai_authoring_ok and track_l_domains_ok are refused), the seed (`build/_seed0c.sh` in WSL). The
+  install is `%TEMP%\e2\chain540.sh` (it moves the owner's untracked `formal` of L:\lume aside when it is the same bytes, then merges).
+- THE EXTERNAL CERTIFIER of 2026-12-22 16:50 is in `formal/` and on the Acer (`/root/lume-langs/lean/run`, results in `p8`); LumeBytes runs on the
+  Acer's Windows (`C:\lume-langs\lean`, `lean --tstack=2000000`).
+- THE EXTENSION OF A LUME FILE IS `.lme` by the owner's order of 2026-12-22: `.src` and `.lume` both change (ledger 57, section Y.4). Not started.
+- THE LUMECLAW DEVELOPER'S LIST of what still hurts is ledger 574 to 581 (576, sqlite parameters bound as text, is priority 0).
 - SEVEN AGENTS ARE PAUSED, to take up after the install: 518/536/547a, the audit of the commands (550), 555/556, 557, 549, `lume test FILE -- args`,
   548. A new agent for 542 (class C2) and 563 only after the install too.
-- OPEN AND NAMED: 572 (b) the driver says nothing when the question of proven checks fails; 572 (c) the Windows half of the test of locked pages
-  after `with alloc` needs a question about an arena (`arena_handle` is not the base of its memory).
 
 ## State on 2026-12-22, morning (read this first; what is below is older)
 
