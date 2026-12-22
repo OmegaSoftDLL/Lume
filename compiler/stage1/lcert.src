@@ -773,7 +773,33 @@ fn lk_dup_key(json, key, open) = if lk_count_sub(json, "\"" + key + "\":" + open
 fn lk_top_dups(json) = if lk_dup_key(json, "proof_terms", "") == 1 or lk_dup_key(json, "obligations", "") == 1 or lk_dup_key(json, "source_hash", "") == 1 or lk_dup_key(json, "certificate_hash", "") == 1 then 1 else 0
 fn lk_obj_dups(tm, ob) = if lk_dup_key(tm, "name", "") == 1 or lk_dup_key(tm, "kind", "") == 1 or lk_dup_key(tm, "term", "") == 1 or lk_dup_key(tm, "params", "") == 1 or lk_dup_key(ob, "name", "") == 1 or lk_dup_key(ob, "kind", "") == 1 or lk_dup_key(ob, "status", "") == 1 or lk_dup_key(ob, "obligation", "") == 1 or lk_dup_key(ob, "counterexample", "") == 1 then 1 else 0
 
-fn lk_check_structural_term(term_str, nm) = if nm != "" and (term_str == "structural_recursion(" + nm + ")" or term_str == "nonrecursive(" + nm + ")") then 1 else 0
+## `(structural f (measure (size p0) .. (size pn)) (call (and (sub V Pk)) (size a0) .. (size an)) ..)`: with `(sub V P)`
+## read as "V is a proper subterm of P" and `size` as the number of constructors of a value, every `call` must be a
+## lexicographic descent of the measure: the sizes before some place k are the measure's own, the size at k is V's, and
+## the hypothesis is that V is a subterm of the parameter of place k. This is what is checked without the source; with
+## `--check-source` the calls and the hypotheses are re-derived from the source (sb_bind_struct). A bare
+## `structural_recursion(f)`, which gave nothing to check, is no longer a term.
+fn lk_sr_size(sx) = match sx
+    SList(xs) => if lk_len(xs) == 2 and lk_svar_name(lk_shd(xs)) == "size" then lk_svar_name(sb_a2(xs)) else ""
+    _         => ""
+fn lk_sr_names(ms) = match ms
+    Nil        => Nil
+    Cons(h, t) => Cons(lk_sr_size(h), lk_sr_names(t))
+fn lk_sr_desc(avs, ps, v, p) = match avs
+    Nil         => 0
+    Cons(a, ar) => lk_sr_desc1(a, ar, ps, {v: v, p: p})
+fn lk_sr_desc1(a, ar, ps, vp) = match ps
+    Nil         => 0
+    Cons(q, qr) => if a == "" then 0 else if a == vp.v and q == vp.p then 1 else if a == q then lk_sr_desc(ar, qr, vp.v, vp.p) else 0
+fn lk_sr_call(c, ps) = let xs = lk_slist_items(c) in if lk_len(xs) != lk_len(ps) + 2 or lk_svar_name(lk_shd(xs)) != "call" then 0 else let h = lk_slist_items(sb_a2(xs)) in if lk_len(h) != 2 or lk_svar_name(lk_shd(h)) != "and" then 0 else let s = lk_slist_items(sb_a2(h)) in if lk_len(s) != 3 or lk_svar_name(lk_shd(s)) != "sub" then 0 else let v = lk_svar_name(sb_a2(s)) in if v == "" or lk_omem(v, ps) == 1 then 0 else lk_sr_desc(lk_sr_names(lk_stl(lk_stl(xs))), ps, v, lk_svar_name(sb_a3(s)))
+fn lk_sr_calls(cs, ps) = match cs
+    Nil        => 1
+    Cons(c, r) => if lk_sr_call(c, ps) == 1 then lk_sr_calls(r, ps) else 0
+fn lk_sr_distinct(ps) = match ps
+    Nil        => 1
+    Cons(p, r) => if p == "" or lk_omem(p, r) == 1 then 0 else lk_sr_distinct(r)
+fn lk_sr_term(xs, nm) = if lk_len(xs) < 4 or lk_svar_name(lk_shd(xs)) != "structural" or lk_svar_name(sb_a2(xs)) != nm then 0 else let m = lk_slist_items(sb_a3(xs)) in if lk_svar_name(lk_shd(m)) != "measure" then 0 else let ps = lk_sr_names(lk_stl(m)) in if lk_isnil(ps) == 1 or lk_sr_distinct(ps) == 0 then 0 else lk_sr_calls(lk_stl(lk_stl(lk_stl(xs))), ps)
+fn lk_check_structural_term(term_str, nm) = if nm == "" then 0 else if term_str == "nonrecursive(" + nm + ")" then 1 else let n = count(term_str) in let r = lk_parse_sexpr(term_str, 0, n) in if r.ok == 0 or lk_skip_ws(term_str, r.next, n) != n then 0 else lk_sr_term(lk_slist_items(r.node), nm)
 
 ## --- 3b. Contracts used by induction ---------------------------------------------------------------------------------
 ## A proven contract of the certificate (its obligation "REQ => ENS" and its "params") lets a term use a call of that
@@ -1668,21 +1694,34 @@ fn sb_calls_name(e, nm) = match e
 fn sb_calls_name_l(xs, nm) = match xs
     Nil        => 0
     Cons(h, t) => if sb_calls_name(h, nm) == 1 then 1 else sb_calls_name_l(t, nm)
-fn sb_max(a, b) = if a >= b then a else b
-fn sb_w(e, ctx, d) = if d <= 0 then 100000 else sb_w1(e, ctx, d)
+## The estimate is a sum: KwB(n), n cycles, or KwU(why), no bound the kernel can recompute. No number stands for
+## "unknown" and no comparison takes a KwU: sb_bind_wcet2 refuses it. (It was a number, 100000 for a recursion, a task or
+## a call chain deeper than 4, and `wcet_budget(100000 <= 100000)` of an endless recursion was bound to its source.)
+fn sb_wadd(a, b) = match a
+    KwU(w) => a
+    KwB(x) => match b
+        KwU(w2) => b
+        KwB(y)  => KwB(x + y)
+fn sb_wmax(a, b) = match a
+    KwU(w) => a
+    KwB(x) => match b
+        KwU(w2) => b
+        KwB(y)  => KwB(if x >= y then x else y)
+fn sb_wk(k, a) = sb_wadd(KwB(k), a)
+fn sb_w(e, ctx, d) = if d <= 0 then KwU("its calls go deeper than the 4 levels of functions the estimate follows (a recursion through other functions never ends them)") else sb_w1(e, ctx, d)
 fn sb_w1(e, ctx, d) = match e
     SList(xs) => sb_w_l(lk_svar_name(lk_shd(xs)), lk_stl(xs), ctx, d)
-    _         => 1
+    _         => KwB(1)
 fn sb_w_arms(arms, ctx, d) = match arms
-    Nil        => 0
-    Cons(h, t) => sb_max(sb_w(sb_a3(lk_slist_items(h)), ctx, d), sb_w_arms(t, ctx, d))
-fn sb_w_l(op, args, ctx, d) = if op == "if" then 2 + sb_w(sb_a1(args), ctx, d) + sb_max(sb_w(sb_a2(args), ctx, d), sb_w(sb_a3(args), ctx, d)) else if op == "let" then 1 + sb_w(sb_a2(args), ctx, d) + sb_w(sb_a3(args), ctx, d) else if op == "match" then 2 + sb_w(lk_shd(args), ctx, d) + sb_w_arms(lk_stl(args), ctx, d) else if op == "field" then 2 + sb_w(sb_a1(args), ctx, d) else if op == "rec" or op == "rect" then 2 + sb_w_args(args, ctx, d) else if op == "defer" or op == "errdefer" then 1 + sb_w(sb_a1(args), ctx, d) + sb_w(sb_a2(args), ctx, d) else if op == "with-alloc" then 2 + sb_w(sb_a1(args), ctx, d) + sb_w(sb_a2(args), ctx, d) else if op == "await" or op == "spawn" or op == "scope" or op == "with-handler" or op == "shard" then 100000 else if sb_is_binop(op) == 1 then (if op == "*" or op == "/" or op == "%" then 4 else 1) + sb_w(sb_a1(args), ctx, d) + sb_w(sb_a2(args), ctx, d) else 4 + sb_w_args(args, ctx, d) + sb_w_call(op, sb_decls_named(op, "fn", ctx.decls), ctx, d)
+    Nil        => KwB(0)
+    Cons(h, t) => sb_wmax(sb_w(sb_a3(lk_slist_items(h)), ctx, d), sb_w_arms(t, ctx, d))
+fn sb_w_l(op, args, ctx, d) = if op == "if" then sb_wk(2, sb_wadd(sb_w(sb_a1(args), ctx, d), sb_wmax(sb_w(sb_a2(args), ctx, d), sb_w(sb_a3(args), ctx, d)))) else if op == "let" then sb_wk(1, sb_wadd(sb_w(sb_a2(args), ctx, d), sb_w(sb_a3(args), ctx, d))) else if op == "match" then sb_wk(2, sb_wadd(sb_w(lk_shd(args), ctx, d), sb_w_arms(lk_stl(args), ctx, d))) else if op == "field" then sb_wk(2, sb_w(sb_a1(args), ctx, d)) else if op == "rec" or op == "rect" then sb_wk(2, sb_w_args(args, ctx, d)) else if op == "defer" or op == "errdefer" then sb_wk(1, sb_wadd(sb_w(sb_a1(args), ctx, d), sb_w(sb_a2(args), ctx, d))) else if op == "with-alloc" then sb_wk(2, sb_wadd(sb_w(sb_a1(args), ctx, d), sb_w(sb_a2(args), ctx, d))) else if op == "await" or op == "spawn" or op == "scope" or op == "with-handler" or op == "shard" then KwU("'" + op + "' runs for a time nothing bounds") else if sb_is_binop(op) == 1 then sb_wk(if op == "*" or op == "/" or op == "%" then 4 else 1, sb_wadd(sb_w(sb_a1(args), ctx, d), sb_w(sb_a2(args), ctx, d))) else sb_wk(4, sb_wadd(sb_w_args(args, ctx, d), sb_w_call(op, sb_decls_named(op, "fn", ctx.decls), ctx, d)))
 fn sb_w_args(xs, ctx, d) = match xs
-    Nil        => 0
-    Cons(h, t) => sb_w(h, ctx, d) + sb_w_args(t, ctx, d)
+    Nil        => KwB(0)
+    Cons(h, t) => sb_wadd(sb_w(h, ctx, d), sb_w_args(t, ctx, d))
 fn sb_w_call(nm, ds, ctx, d) = match ds
-    Nil        => if nm == "_call" or lk_startswith(nm, "__closure_call_") == 1 or lk_startswith(nm, "zip_") == 1 then 100000 else 0
-    Cons(f, r) => if sb_calls_name(f.body, nm) == 1 then 100000 else sb_w(f.body, ctx, d - 1)
+    Nil        => if nm == "_call" or lk_startswith(nm, "__closure_call_") == 1 or lk_startswith(nm, "zip_") == 1 then KwU("'" + nm + "' is a call through a value, or runs in a time that depends on the data") else KwB(0)
+    Cons(f, r) => if sb_calls_name(f.body, nm) == 1 then KwU("'" + nm + "' is recursive, and no bound on its depth is proven") else sb_w(f.body, ctx, d - 1)
 ## 1 when every call the estimate walks through resolves to exactly one readable function
 fn sb_w_res_arms(arms, ctx, d) = match arms
     Nil        => 1
@@ -1881,10 +1920,89 @@ fn sb_ia_fs(ds) = match ds
     Cons(h, t) => if h.kind == "fn" and h.ri == 1 then Cons(h.nm, sb_ia_fs(t)) else sb_ia_fs(t)
 fn sb_ints(mine, d, ctx, r) = if r.ok == 0 then r else if lk_ia_term(mine, sb_ia_sus(d.us), {fs: ctx.fs, real: ctx.real}) == 1 then r else sb_r(0, "K0017", "it computes with a name or a call that the source does not show to be an integer (write `: int`)")
 fn sb_bind_law(p, d, ctx) = if sb_names_ok(d.ps, ctx) == 0 or sb_scope(d.body, d.ps, ctx) == 0 then sb_bad_scope() else let mt = sb_law_term(d, ctx) in let r0 = sb_ints(mt, d, ctx, sb_bind_sx(mt, p.tm)) in let r = (if r0.ok == 1 or r0.code == "K0017" then r0 else sb_bind_old(sb_law_term(d, sb_ctx_old(ctx)), p, d, ctx, r0)) in if r.ok == 1 or r.code == "K0017" then r else if sb_ind_proves(d, ctx) == 1 then sb_r(1, "", "") else r
-fn sb_bind_wcet(p, d, ctx) = if sb_fn_ok(d, ctx) == 0 then sb_bad_scope() else if d.bound <= 0 then sb_r(0, "K0014", "its '@bound' value is not a positive literal the kernel reader understands") else if sb_w_res(d.body, ctx, 4) == 0 then sb_r(0, "K0014", "it calls a function the kernel reader cannot follow, so the cycle estimate cannot be recomputed") else let want = "wcet_budget(" + str(if sb_calls_name(d.body, d.nm) == 1 then 100000 else sb_w(d.body, ctx, 4)) + " <= " + str(d.bound) + ")" in if p.tm == want then sb_r(1, "", "") else sb_r(0, "K0013", "the budget term is not the one the source states, which is " + want)
+fn sb_bind_wcet2(p, d, w) = match w
+    KwU(why) => sb_r(0, "K0014", "the cycle cost of the source has no bound the kernel can recompute: " + why)
+    KwB(n)   => if n > d.bound then sb_r(0, "K0013", "the source costs " + str(n) + " cycles, more than the " + str(d.bound) + " of its '@bound'") else let want = "wcet_budget(" + str(n) + " <= " + str(d.bound) + ")" in if p.tm == want then sb_r(1, "", "") else sb_r(0, "K0013", "the budget term is not the one the source states, which is " + want)
+fn sb_bind_wcet(p, d, ctx) = if sb_fn_ok(d, ctx) == 0 then sb_bad_scope() else if d.bound <= 0 then sb_r(0, "K0014", "its '@bound' value is not a positive literal the kernel reader understands") else if sb_w_res(d.body, ctx, 4) == 0 then sb_r(0, "K0014", "it calls a function the kernel reader cannot follow, so the cycle estimate cannot be recomputed") else sb_bind_wcet2(p, d, if sb_calls_name(d.body, d.nm) == 1 then KwU("it calls itself, and the kernel does not re-derive a bound on the depth of a recursion or the turns of a loop") else sb_w(d.body, ctx, 4))
 fn sb_measures_ok(cms, d, ctx) = if lk_isnil(cms) == 1 then 0 else if lk_isnil(d.terms) == 1 then sb_all_arith(cms, d.ps) else sb_same_measures(d.terms, cms, ctx)
 fn sb_bind_term_sx(xs, d, ctx) = if lk_len(xs) < 4 or lk_svar_name(lk_shd(xs)) != "terminates" or lk_svar_name(sb_a2(xs)) != d.nm then sb_r(0, "K0013", "the termination term is not a measure descent of this function (structural recursion is outside the fragment)") else let cms = lk_term_measures(sb_a3(xs)) in if sb_measures_ok(cms, d, ctx) == 0 then sb_r(0, "K0013", "the measure is not the one the source states (an inferred measure must be + - * over the parameters)") else let calls = lk_stl(lk_stl(lk_stl(xs))) in let sites = sb_sites(d.body, d.nm, Nil, Nil) in let tx = {ms: if lk_isnil(d.terms) == 1 then cms else d.terms, ra: sb_flat_l(sb_clean_args(d.reqs, ctx, 0), "and", Nil), d: d, ctx: ctx} in if sb_sites_covered(sites, calls, tx) == 0 then sb_r(0, "K0013", "a recursive call of the source has no descent entry whose arguments are its own and whose hypotheses are source facts") else if sb_calls_used(calls, sites, tx) == 0 then sb_r(0, "K0013", "a descent entry matches no recursive call of the source") else sb_r(1, "", "")
-fn sb_bind_term(p, d, ctx) = if sb_fn_ok(d, ctx) == 0 then sb_bad_scope() else let ce = sb_tot_callees(d, ctx) in if ce != "" then sb_r(0, "K0014", ce) else if sb_calls_name(d.body, d.nm) == 0 then (if p.tm == "nonrecursive(" + d.nm + ")" then sb_r(1, "", "") else sb_r(0, "K0013", "the source function does not call itself: the entry must be nonrecursive(" + d.nm + ")")) else let n = count(p.tm) in let r = lk_parse_sexpr(p.tm, 0, n) in if r.ok == 0 or lk_skip_ws(p.tm, r.next, n) != n then sb_r(0, "K0013", "the termination term is not a measure descent of this function (structural recursion is outside the fragment)") else sb_bind_term_sx(lk_slist_items(r.node), d, ctx)
+## -- 6.7b strict structural recursion, re-derived from the source ------------------------------------------------------
+## The walk reads `if`, `let`, `match` with constructor patterns, operators, constructors and calls, and nothing else.
+## ls = {vars: the names in scope, live: the parameters not bound again, subs: {v, p}: v is a pattern variable under a
+## `match` on the parameter p or on a subterm of p}. st = {ok, calls: one entry text for each recursive call, names: the
+## other functions called}. A recursive call descends when its arguments before some place k are the parameters
+## themselves and the argument at k is a variable v with {v, p_k} in subs (the rule of the compiler, sr_dec).
+fn sb_sr_st(ok, calls, names) = {ok: ok, calls: calls, names: names}
+fn sb_sr_bad(st) = sb_sr_st(0, st.calls, st.names)
+fn sb_sr_sub(v, subs) = match subs
+    Nil        => ""
+    Cons(h, t) => if h.v == v then h.p else sb_sr_sub(v, t)
+fn sb_sr_drop(names, subs) = match subs
+    Nil        => Nil
+    Cons(h, t) => if lk_omem(h.v, names) == 1 or lk_omem(h.p, names) == 1 then sb_sr_drop(names, t) else Cons(h, sb_sr_drop(names, t))
+fn sb_sr_rem(names, live) = match live
+    Nil        => Nil
+    Cons(h, t) => if lk_omem(h, names) == 1 then sb_sr_rem(names, t) else Cons(h, sb_sr_rem(names, t))
+fn sb_sr_mk(vs, p, subs) = match vs
+    Nil        => subs
+    Cons(v, r) => Cons({v: v, p: p}, sb_sr_mk(r, p, subs))
+fn sb_pat_names(pat, acc) = let xs = lk_slist_items(pat) in let tag = lk_svar_name(lk_shd(xs)) in if tag == "pbind" then Cons(lk_svar_name(lk_shd(lk_stl(xs))), acc) else if tag == "pcons" then sb_pat_names_l(lk_stl(lk_stl(xs)), acc) else acc
+fn sb_pat_names_l(ps, acc) = match ps
+    Nil        => acc
+    Cons(p, r) => sb_pat_names_l(r, sb_pat_names(p, acc))
+fn sb_sr_dec(args, ps, ls, k) = match args
+    Nil         => 0 - 1
+    Cons(a, ar) => sb_sr_dec1(lk_svar_name(a), ar, ps, ls, k)
+fn sb_sr_dec1(v, ar, ps, ls, k) = match ps
+    Nil         => 0 - 1
+    Cons(p, pr) => if v == "" or lk_omem(p, ls.live) == 0 then 0 - 1 else if sb_sr_sub(v, ls.subs) == p then k else if v == p then sb_sr_dec(ar, pr, ls, k + 1) else 0 - 1
+fn sb_sr_sizes(ps, k, v, i) = match ps
+    Nil        => ""
+    Cons(p, r) => " (size " + (if i < k then p else if i == k then v else "?a" + str(i)) + ")" + sb_sr_sizes(r, k, v, i + 1)
+fn sb_sr_nth(xs, k) = match xs
+    Nil        => ""
+    Cons(h, t) => if k <= 0 then h else sb_sr_nth(t, k - 1)
+fn sb_sr_argname(args, k) = match args
+    Nil        => ""
+    Cons(h, t) => if k <= 0 then lk_svar_name(h) else sb_sr_argname(t, k - 1)
+fn sb_sr_entry(ps, k, v) = "(call (and (sub " + v + " " + sb_sr_nth(ps, k) + "))" + sb_sr_sizes(ps, k, v, 0) + ")"
+fn sb_sr_site(args, cx, ls, st) = let k = sb_sr_dec(args, cx.ps, ls, 0) in if k < 0 then sb_sr_bad(st) else sb_sr_st(1, Cons(sb_sr_entry(cx.ps, k, sb_sr_argname(args, k)), st.calls), st.names)
+fn sb_sr_root(sc, ls) = let x = lk_svar_name(sc) in if x == "" then "" else if lk_omem(x, ls.live) == 1 then x else sb_sr_sub(x, ls.subs)
+fn sb_sr_iscons(pat) = if lk_svar_name(lk_shd(lk_slist_items(pat))) == "pcons" then 1 else 0
+fn sb_sr_all(xs, cx, ls, st) = match xs
+    Nil        => st
+    Cons(h, t) => sb_sr_all(t, cx, ls, sb_sr(h, cx, ls, st))
+fn sb_sr_let(args, cx, ls, st) = let nm = lk_svar_name(sb_a1(args)) in if lk_len(args) != 3 or sb_name_ok(nm, cx.ctx) == 0 then sb_sr_bad(st) else sb_sr(sb_a3(args), cx, {vars: Cons(nm, ls.vars), live: sb_sr_rem(Cons(nm, Nil), ls.live), subs: sb_sr_drop(Cons(nm, Nil), ls.subs)}, sb_sr(sb_a2(args), cx, ls, st))
+fn sb_sr_arm(xs, root, cx, ls, st) = if st.ok == 0 then st else if lk_len(xs) != 3 or lk_svar_name(lk_shd(xs)) != "arm" then sb_sr_bad(st) else let pat = sb_a2(xs) in let names = sb_pat_names(pat, Nil) in if sb_names_ok(names, cx.ctx) == 0 then sb_sr_bad(st) else let subs1 = sb_sr_drop(names, ls.subs) in sb_sr(sb_a3(xs), cx, {vars: lk_app(names, ls.vars), live: sb_sr_rem(names, ls.live), subs: if root != "" and lk_omem(root, names) == 0 and sb_sr_iscons(pat) == 1 then sb_sr_mk(names, root, subs1) else subs1}, st)
+fn sb_sr_arms(arms, root, cx, ls, st) = match arms
+    Nil        => st
+    Cons(a, r) => sb_sr_arms(r, root, cx, ls, sb_sr_arm(lk_slist_items(a), root, cx, ls, st))
+fn sb_sr_patword(op) = if op == "arm" or op == "pcons" or op == "pbind" or op == "pint" or op == "pwild" then 1 else 0
+fn sb_sr_l(op, args, cx, ls, st) = if op == "" or sb_sr_patword(op) == 1 then sb_sr_bad(st) else if op == "if" then (if lk_len(args) == 3 then sb_sr_all(args, cx, ls, st) else sb_sr_bad(st)) else if op == "let" then sb_sr_let(args, cx, ls, st) else if op == "match" then (if lk_isnil(args) == 1 then sb_sr_bad(st) else sb_sr_arms(lk_stl(args), sb_sr_root(lk_shd(args), ls), cx, ls, sb_sr(lk_shd(args), cx, ls, st))) else if sb_is_binop(op) == 1 or sb_isupper1(op) == 1 then sb_sr_all(args, cx, ls, st) else if lk_omem(op, ls.vars) == 1 then sb_sr_bad(st) else let st1 = sb_sr_all(args, cx, ls, st) in if st1.ok == 0 then st1 else if op == cx.nm then sb_sr_site(args, cx, ls, st1) else sb_sr_st(1, st1.calls, if lk_omem(op, st1.names) == 1 then st1.names else Cons(op, st1.names))
+fn sb_sr(e, cx, ls, st) = if st.ok == 0 then st else match e
+    SNum(n)   => st
+    SVar(nm)  => if nm == cx.nm then sb_sr_bad(st) else if lk_omem(nm, ls.vars) == 1 or nm == "true" or nm == "false" or sb_isupper1(nm) == 1 then st else sb_sr_bad(st)
+    SList(xs) => sb_sr_l(lk_svar_name(lk_shd(xs)), lk_stl(xs), cx, ls, st)
+fn sb_sr_is(tm) = lk_startswith(tm, "(structural ")
+fn sb_sr_parse(s) = (lk_parse_sexpr(s, 0, count(s))).node
+fn sb_sr_hasc(dn, cs) = match cs
+    Nil        => 0
+    Cons(c, r) => if lk_sx_eq(dn, c) == 1 then 1 else sb_sr_hasc(dn, r)
+fn sb_sr_cover(ds, cs) = match ds
+    Nil        => 1
+    Cons(d, r) => if sb_sr_hasc(sb_sr_parse(d), cs) == 1 then sb_sr_cover(r, cs) else 0
+fn sb_sr_hasd(c, ds) = match ds
+    Nil        => 0
+    Cons(d, r) => if lk_sx_eq(c, sb_sr_parse(d)) == 1 then 1 else sb_sr_hasd(c, r)
+fn sb_sr_used(cs, ds) = match cs
+    Nil        => 1
+    Cons(c, r) => if sb_sr_hasd(c, ds) == 1 then sb_sr_used(r, ds) else 0
+fn sb_sr_same(xs, ys) = match xs
+    Nil        => lk_isnil(ys)
+    Cons(x, r) => if lk_isnil(ys) == 1 then 0 else if x == lk_shd(ys) then sb_sr_same(r, lk_stl(ys)) else 0
+fn sb_bind_struct2(d, ctx, st, xs) = let cl = sb_closure(st.names, Nil, ctx) in if cl.ok == 0 then sb_r(0, "K0014", "it reaches a function the kernel reader cannot follow") else let ce = sb_tot_each(cl.names, d.nm, ctx) in if ce != "" then sb_r(0, "K0014", ce) else if sb_sr_same(lk_sr_names(lk_stl(lk_slist_items(sb_a3(xs)))), d.ps) == 0 then sb_r(0, "K0013", "the measure is not the sizes of the parameters of the source, in their order") else let cs = lk_stl(lk_stl(lk_stl(xs))) in if lk_isnil(st.calls) == 1 then sb_r(0, "K0013", "the source function does not call itself: the entry must be nonrecursive(" + d.nm + ")") else if sb_sr_cover(st.calls, cs) == 0 then sb_r(0, "K0013", "a recursive call of the source has no descent entry with its place and its pattern variable") else if sb_sr_used(cs, st.calls) == 0 then sb_r(0, "K0013", "a descent entry matches no recursive call of the source") else sb_r(1, "", "")
+fn sb_bind_struct(p, d, ctx) = if sb_names_ok(d.ps, ctx) == 0 then sb_bad_scope() else let n = count(p.tm) in let r = lk_parse_sexpr(p.tm, 0, n) in if r.ok == 0 or lk_skip_ws(p.tm, r.next, n) != n or lk_sr_term(lk_slist_items(r.node), d.nm) == 0 then sb_r(0, "K0013", "the term is not a structural descent of this function") else let st = sb_sr(d.body, {nm: d.nm, ps: d.ps, ctx: ctx}, {vars: d.ps, live: d.ps, subs: Nil}, sb_sr_st(1, Nil, Nil)) in if st.ok == 0 then sb_r(0, "K0014", "a recursive call of the source is not a strict structural descent the kernel can re-derive (an argument must be a pattern variable under a 'match' on its own parameter, with the earlier arguments unchanged), or its body is outside the fragment") else sb_bind_struct2(d, ctx, st, lk_slist_items(r.node))
+fn sb_bind_term(p, d, ctx) = if sb_sr_is(p.tm) == 1 then sb_bind_struct(p, d, ctx) else if sb_fn_ok(d, ctx) == 0 then sb_bad_scope() else let ce = sb_tot_callees(d, ctx) in if ce != "" then sb_r(0, "K0014", ce) else if sb_calls_name(d.body, d.nm) == 0 then (if p.tm == "nonrecursive(" + d.nm + ")" then sb_r(1, "", "") else sb_r(0, "K0013", "the source function does not call itself: the entry must be nonrecursive(" + d.nm + ")")) else let n = count(p.tm) in let r = lk_parse_sexpr(p.tm, 0, n) in if r.ok == 0 or lk_skip_ws(p.tm, r.next, n) != n then sb_r(0, "K0013", "the termination term is not a measure descent of this function (structural recursion is outside the fragment)") else sb_bind_term_sx(lk_slist_items(r.node), d, ctx)
 ## which obligations a declaration states. A function with an explicit measure and no recursive call states none.
 ## a declaration that was read and has `requires` only states no postcondition: the certificate owes no row for it (lcaas writes none); one
 ## that could not be read still owes its row
@@ -2500,3 +2618,22 @@ fn test_lcert_facts_dead_place_is_no_fact() = let r = lkf_main(lkft_ask(0, "", "
 ## a law that DENIES its antecedent (`if P then 0 == 1 else 1 == 1`: P never holds) states something, and is kept
 fn test_lcert_sb_a_law_that_denies_is_kept() = let ctx = sbt_ctx("law farkas(x: int, b1: int, b2: int) = if x - b1 <= 0 and 0 - x - b2 <= 0 and b1 + b2 < 0 then 0 == 1 else 1 == 1\nlaw no(x: int) = if x > 5 then (if x < 3 then false else true) else true\nlaw hole(x: int) = if x > 5 then (if x < 3 then x == 9 else true) else true\n") in sb_ec_law(sbt_ec_d("farkas", "law", ctx), ctx) == 0 and sb_ec_law(sbt_ec_d("no", "law", ctx), ctx) == 0 and sb_ec_law(sbt_ec_d("hole", "law", ctx), ctx) == 1
 fn test_lcert_sb_a_denial_written_another_way_is_kept() = let ctx = sbt_ctx("law odd(low: int) = if low == 1 or low == 3 then (if low == 2 then 1 == 0 else 1 == 1) else 1 == 1\nlaw two(x: int) = if x > 5 and x < 3 then 1 == 2 else 1 == 1\n") in sb_ec_law(sbt_ec_d("odd", "law", ctx), ctx) == 0 and sb_ec_law(sbt_ec_d("two", "law", ctx), ctx) == 0
+## A budget is a number of cycles or a refusal: a recursion, a recursion through other functions and a call chain the
+## estimate does not follow to its end have no bound, whatever number the certificate writes (100000 was the old one).
+fn sbt_wsrc() = "@bound(cycles: 100000)\nfn inf(x: int) -> int = inf(x)\nfn ma(x: int) -> int = mb(x)\nfn mb(x: int) -> int = ma(x)\n@bound(cycles: 200000)\nfn mu(x: int) -> int = ma(x)\n@bound(cycles: 40)\nfn fine(x: int) -> int = if x > 0 then x * 2 else x + 1\n@bound(cycles: 10)\nfn tight(x: int) -> int = if x > 0 then x * 2 else x + 1\n"
+fn test_lcert_wcet_without_a_bound_is_refused() = let s = sbt_wsrc() in sbt_code(s, "inf", "wcet", "wcet_budget(100000 <= 100000)") == "K0014" and sbt_code(s, "inf", "wcet", "wcet_budget(5 <= 100000)") == "K0014" and sbt_code(s, "mu", "wcet", "wcet_budget(100008 <= 200000)") == "K0014" and sbt_code(s, "mu", "wcet", "wcet_budget(20 <= 200000)") == "K0014"
+fn test_lcert_wcet_of_a_bounded_body_is_recomputed() = let s = sbt_wsrc() in sbt_code(s, "fine", "wcet", "wcet_budget(11 <= 40)") == "ok" and sbt_code(s, "fine", "wcet", "wcet_budget(10 <= 40)") == "K0013" and sbt_code(s, "tight", "wcet", "wcet_budget(11 <= 10)") == "K0013" and sbt_code(s, "tight", "wcet", "wcet_budget(9 <= 10)") == "K0013"
+## Structural recursion: the term carries the measure and one descent for each call; without the source its descents are
+## checked, with the source they are re-derived. The bare claim `structural_recursion(f)` is no longer a term.
+fn sbt_ssrc() = "total fn len2(xs) = match xs { Nil => 0, Cons(h, t) => 1 + len2(t) }\ntotal fn same(xs) = match xs { Nil => 0, Cons(h, t) => 1 + same(xs) }\ntotal fn two(n: int, xs) = match xs { Nil => n, Cons(h, t) => two(n, t) }\ntotal fn swap(xs, ys) = match xs { Nil => 0, Cons(h, t) => swap(ys, t) }\n"
+fn test_lcert_structural_term_is_checked_alone() = lk_check_structural_term("(structural f (measure (size xs)) (call (and (sub t xs)) (size t)))", "f") == 1 and lk_check_structural_term("(structural f (measure (size n) (size xs)) (call (and (sub t xs)) (size n) (size t)) (call (and (sub m n)) (size m) (size ?a1)))", "f") == 1 and lk_check_structural_term("nonrecursive(f)", "f") == 1 and lk_check_structural_term("structural_recursion(f)", "f") == 0 and lk_check_structural_term("(structural f (measure (size xs)) (call (and (sub t xs)) (size xs)))", "f") == 0 and lk_check_structural_term("(structural f (measure (size xs) (size ys)) (call (and (sub t ys)) (size t) (size ys)))", "f") == 0 and lk_check_structural_term("(structural f (measure (size xs)) (call (and (sub xs xs)) (size xs)))", "f") == 0 and lk_check_structural_term("(structural f (measure (size xs)))", "f") == 0 and lk_check_structural_term("(structural g (measure (size xs)) (call (and (sub t xs)) (size t)))", "f") == 0
+fn test_lcert_structural_descent_is_rederived_from_the_source() = let s = sbt_ssrc() in sbt_code(s, "len2", "termination", "(structural len2 (measure (size xs)) (call (and (sub t xs)) (size t)))") == "ok" and sbt_code(s, "two", "termination", "(structural two (measure (size n) (size xs)) (call (and (sub t xs)) (size n) (size t)))") == "ok"
+fn test_lcert_structural_claims_the_source_does_not_make_are_refused() = let s = sbt_ssrc() in sbt_code(s, "same", "termination", "(structural same (measure (size xs)) (call (and (sub t xs)) (size t)))") == "K0014" and sbt_code(s, "swap", "termination", "(structural swap (measure (size xs) (size ys)) (call (and (sub t xs)) (size t) (size ?a1)))") == "K0014" and sbt_code(s, "len2", "termination", "(structural len2 (measure (size xs)) (call (and (sub h xs)) (size h)))") == "K0013" and sbt_code(s, "len2", "termination", "structural_recursion(len2)") != "ok" and sbt_code(s, "len2", "termination", "nonrecursive(len2)") != "ok" and sbt_code(s, "two", "termination", "(structural two (measure (size xs) (size n)) (call (and (sub t xs)) (size t) (size ?a1)))") == "K0013"
+## whole certificates made by hand, with their hashes right: what they claim is judged against the source
+fn sbt_cert_k(src, nm, kd, st, term) = let tr = "{\"name\":\"" + nm + "\",\"kind\":\"" + kd + "\",\"term\":\"" + term + "\",\"checked\":true}" in let ob = "{\"name\":\"" + nm + "\",\"kind\":\"" + kd + "\",\"status\":\"" + st + "\",\"obligation\":\"o\",\"counterexample\":\"\"}" in let sh = lc_sha256(src) in "{\"ok\":true,\"source_hash\":\"" + sh + "\",\"certificate_hash\":\"" + lc_sha256(sh + "|" + tr + "|" + ob) + "\",\"proven_count\":0,\"budget_checked_count\":1,\"total_obligations\":1,\"proof_terms\":[" + tr + "],\"obligations\":[" + ob + "]}"
+fn sbt_inf_src() = "@bound(cycles: 100000)\nfn inf(x: int) -> int = inf(x)\n"
+fn sbt_len_src() = "total fn len2(xs) = match xs { Nil => 0, Cons(h, t) => 1 + len2(t) }\n"
+fn sbt_same_src() = "total fn same(xs) = match xs { Nil => 0, Cons(h, t) => 1 + same(xs) }\n"
+fn test_lcert_handmade_budget_of_an_endless_recursion_is_refused() = let s = sbt_inf_src() in let r1 = sbt_run(sbt_cert_k(s, "inf", "wcet", "budget_checked", "wcet_budget(100000 <= 100000)"), s) in let r2 = sbt_run(sbt_cert_k(s, "inf", "wcet", "budget_checked", "wcet_budget(7 <= 100000)"), s) in sbt_has(r1, "\"ok\":true") == 0 and sbt_has(r1, "[K0014] wcet 'inf'") == 1 and sbt_has(r2, "\"ok\":true") == 0 and sbt_has(r2, "[K0014] wcet 'inf'") == 1
+## (the list `assumed` of a certificate is another check, [K0018] on: here only the binding of the term is read)
+fn test_lcert_handmade_structural_certificates() = let g = sbt_len_src() in let b = sbt_same_src() in let good = sbt_run(sbt_cert_k(g, "len2", "termination", "structural_checked", "(structural len2 (measure (size xs)) (call (and (sub t xs)) (size t)))"), g) in let bad = sbt_run(sbt_cert_k(b, "same", "termination", "structural_checked", "(structural same (measure (size xs)) (call (and (sub t xs)) (size t)))"), b) in let old = sbt_run(sbt_cert_k(g, "len2", "termination", "structural_checked", "structural_recursion(len2)"), g) in sbt_has(good, "\"unbound\":[]") == 1 and sbt_has(good, "\"obligations_bound\":1") == 1 and sbt_has(bad, "\"unbound\":[]") == 0 and sbt_has(bad, "[K0014] termination 'same'") == 1 and sbt_has(bad, "\"ok\":true") == 0 and sbt_has(old, "\"unbound\":[]") == 0 and sbt_has(old, "\"ok\":true") == 0 and sbt_has(lcert_verify_artifact(sbt_cert_k(g, "len2", "termination", "structural_checked", "structural_recursion(len2)")), "\"ok\":true") == 0
