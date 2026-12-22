@@ -4,17 +4,24 @@
 ##   ui_term_feed(t, bytes)                       what the program wrote (from std/pty): it may stop in the middle of a sequence or of a character
 ##   ui_term_answer(t)                            what the terminal answers to the program (where the cursor is, what it is): write it to the pty
 ##   ui_term_view(attrs, t, f)                    the grid; f(bytes) is the message of what the person types or pastes, to write to the pty
-##   ui_term_fit(t)                               {cols, rows} that fit the box where it was drawn last: give them to pty_resize and ui_term_resize
+##   ui_term_follow(t, fn(cols, rows) => ..)      the terminal takes the size of the box it is drawn in by itself, and tells it: give it to pty_resize
+##   ui_term_fit(t)                               {cols, rows} that fit the box where it was drawn last (for a program that resizes by itself)
+##   ui_term_size(t) {cols, rows}
 ##   ui_term_resize(t, cols, rows)   ui_term_text(t)  ui_term_line(t, row)  ui_term_title(t)  ui_term_cursor(t) {x, y, shown}
+##   ui_term_copied(t)                            what a program put in the clipboard with OSC 52 and the view did not take yet ("" none); ui_term_clip_read(t, on):
+##                                                a program may also READ the clipboard with OSC 52 (off until asked: any program in the terminal would see it)
 ## KNOWN: UTF-8 (wide and joining characters), colours 16, 256 and of 24 bits, bold, faint, italic, underline, blink, inverse, hidden, struck; the cursor moves, the region
 ##   that scrolls, inserting and deleting characters and lines, tab stops, the second screen (1049, 1047, 47), keys of the application, bracketed paste, saving the cursor,
 ##   the lines of DEC drawing, the title (OSC 0 and 2), answers to DSR 5 and 6 and to DA, the mouse of xterm (1000, 1002, 1003 with 1006) for a program that asks for it.
-##   OSC 52 (the clipboard) and every other OSC, DCS, APC and PM are read and left out. Lines are not joined again when the width changes.
+##   OSC 52: a program writes the clipboard (base64, 1 MiB of it at most; the view puts it there when it is drawn next) and, only after ui_term_clip_read(t, true),
+##   reads it. Every other OSC, DCS, APC and PM is read and left out. On a new width the lines that went on in the next row are joined and cut again
+##   (those that went up too; the second screen is only cut), and the cursor stays on its character.
 ## The mouse selects (double click: a word, triple: a line), the wheel goes up into what went up, ctrl+shift+c copies and ctrl+shift+v pastes.
 use std/uikit
+use std/encoding
 
 ## --- rows: {ch, fg, bg, at, w}; colours 0 = the terminal's, 1..256 = palette n - 1, else 0xFFRRGGBB; at: 1 bold 2 faint 4 italic 8 underline 16 blink 32 inverse 64 hidden
-## 128 struck, 256 a wide character, 512 the second half of one. w[0] = 1: the line goes on in the next one
+## 128 struck, 256 a wide character, 512 the second half of one, 1024 the last column left empty because a wide character went to the next row. w[0] = 1: the line goes on in the next one
 fn vt_row(cols: int, fg: int, bg: int) -> any = {ch: vt_fill(ub_arr(cols), 0, cols, " "), fg: vt_fill(ub_arr(cols), 0, cols, fg), bg: vt_fill(ub_arr(cols), 0, cols, bg), at: ub_arr(cols), w: ub_arr(1)}
 fn vt_set(a: any, i: int, v: any) -> int = let z = ub_set(a, i, v) in 0
 fn vt_z(v: any) -> int = 0
@@ -32,7 +39,7 @@ fn ui_term_with(cols0: int, rows0: int, keep: int) -> any
     {cols: cell(cols), rows: cell(rows), scr: cell(vt_rows(rows, cols)), other: cell(vt_rows(rows, cols)), alt: cell(0), hist: ub_arr(ui_max(hm, 1)), hmax: hm, hn: cell(0), hs: cell(0), base: cell(0),
      x: cell(0), y: cell(0), pend: cell(0), fg: cell(0), bg: cell(0), at: cell(0), saved: cell({x: 0, y: 0, fg: 0, bg: 0, at: 0, g: 0, o: 0}), top: cell(0), bot: cell(rows - 1),
      md: ub_of([1, 1, 0, 0, 0, 0, 0, 0, 0]), tabs: cell(vt_tabs(cols)), ps: cell(0), par: ub_arr(32), pn: cell(0), pv: cell(0 - 1), lead: cell(0), mid: cell(0), osc: cell(""), part: cell(""),
-     title: cell(""), out: cell(""), rev: cell(0), back: cell(0), sel: cell(0), want: cell({cols: cols, rows: rows}), bell: cell(0), last: cell(" ")}
+     title: cell(""), out: cell(""), rev: cell(0), back: cell(0), sel: cell(0), want: cell({cols: cols, rows: rows}), bell: cell(0), last: cell(" "), clip: cell(0), clipread: cell(0), clipask: cell(0), follow: cell(0)}
 ## the modes in md: 0 autowrap, 1 cursor shown, 2 keys of the application, 3 bracketed paste, 4 insert, 5 origin, 6 mouse (1000, 1002, 1003; 0 none), 7 mouse as SGR, 8 drawing lines
 fn vt_cols(t: any) -> int = t.cols.get()
 fn vt_rowsof(t: any) -> int = t.rows.get()
@@ -102,7 +109,7 @@ fn vt_goto(t: any, x: int, y: int) -> int
 fn vt_put(t: any, ch: str, wide: int) -> int
     let cols = vt_cols(t)
     let z0 = if t.pend.get() == 1 and t.md[0] == 1 then vt_wrap(t) else 0
-    let z1 = if wide == 2 and t.x.get() == cols - 1 and t.md[0] == 1 then vt_wrap(t) else 0
+    let z1 = if wide == 2 and t.x.get() == cols - 1 and t.md[0] == 1 then vt_set((vt_line(t, t.y.get())).at, cols - 1, 1024) + vt_wrap(t) else 0
     let x = t.x.get()
     let r = vt_line(t, t.y.get())
     let z2 = if t.md[4] == 1 then vt_ins(t, r, x, wide) else 0
@@ -183,6 +190,8 @@ fn vt_feed(t: any, s: str, i: int, n: int) -> int
         return vt_feed(t, s, vt_ascii(t, s, i, n), n)
     if ps == 0 and c >= 128
         return vt_feed(t, s, vt_utf8(t, s, i, n), n)
+    if ps == 3 and c >= 32
+        return vt_feed(t, s, vt_oscrun(t, s, i, i, n), n)
     let z = vt_byte(t, c, ps)
     vt_feed(t, s, i + 1, n)
 fn vt_ascii(t: any, s: str, i: int, n: int) -> int
@@ -246,11 +255,49 @@ fn vt_instr(t: any, c: int, ps: int) -> int
         let y = vt_z(t.mid.set(ps))
         return vt_z(t.ps.set(5))
     if ps == 3 and count(t.osc.get()) < 4096 then vt_z(t.osc.set(t.osc.get() + chr(c))) else 0
+## the bytes of an OSC up to the one that may end it, added at once: 4096 of them are kept, 1400000 when it is the clipboard (52)
+fn vt_oscrun(t: any, s: str, a: int, i: int, n: int) -> int
+    if i < n and ord_at(s, i) >= 32
+        return vt_oscrun(t, s, a, i + 1, n)
+    let o = t.osc.get()
+    let lim = if count(o) >= 3 and slice(o, 0, 3) == "52;" or count(o) < 3 and i - a >= 3 - count(o) and o + slice(s, a, a + 3 - count(o)) == "52;" then 1400000 else 4096
+    let z = if count(o) + i - a <= lim then vt_z(t.osc.set(o + slice(s, a, i))) else vt_z(t.osc.set(if lim > 4096 then "52;!" else slice(o + slice(s, a, ui_min(i, a + 4096)), 0, 4096)))
+    i
 fn vt_osc(t: any) -> int
     let s = t.osc.get()
     let z = vt_z(t.osc.set(""))
     let k = str_before(s, ";")
+    if k == "52"
+        return vt_osc52(t, str_after(s, ";"))
     if (k == "0" or k == "2") and str_find(s, ";", 0) >= 0 then vt_z(t.title.set(vt_clean(str_after(s, ";"), 0, ""))) else 0
+## OSC 52 ; which ; data: "?" asks for the clipboard, base64 sets it (nothing that is not base64 does anything; an empty text empties it)
+fn vt_osc52(t: any, r: str) -> int
+    if str_find(r, ";", 0) < 0
+        return 0
+    let d = str_after(r, ";")
+    if d == "?"
+        return if t.clipread.get() == 1 then vt_z(t.clipask.set({sel: str_before(r, ";")})) else 0
+    let b = base64_decode(d)
+    if not b.ok or count(b.bytes) > 1048576 then 0 else vt_z(t.clip.set({t: str_replace(b.bytes, chr(0), "")}))
+fn ui_term_copied(t: any) -> str
+    let c = t.clip.get()
+    if c == 0
+        return ""
+    let z = vt_z(t.clip.set(0))
+    c.t
+fn ui_term_clip_read(t: any, on: any) -> any = let z = vt_z(t.clipread.set(if on == true or on == 1 then 1 else 0)) in t
+fn ui_term_follow(t: any, f: any) -> any = let z = vt_z(t.follow.set({f: f})) in t
+## what waits for the clipboard of the system: a text to put there, a question to answer
+fn vt_clipwork(cx: any, t: any) -> int
+    let c = t.clip.get()
+    let s = cx.be.clip_set
+    let a = if c == 0 then 0 else vt_z(s(c.t)) + vt_z(t.clip.set(0))
+    let q = t.clipask.get()
+    if q == 0
+        return 0
+    let g = cx.be.clip_get
+    let z = vt_z(t.clipask.set(0))
+    vt_say(t, "\x1b]52;" + q.sel + ";" + base64_encode(slice(g(), 0, 1048576)) + "\x1b\\")
 fn vt_clean(s: str, i: int, acc: str) -> str = if i >= count(s) or count(acc) > 256 then acc else vt_clean(s, i + 1, if ord_at(s, i) < 32 then acc else acc + slice(s, i, i + 1))
 fn vt_ctl(t: any, c: int) -> int
     if c == 13
@@ -482,6 +529,7 @@ fn ui_term_answer(t: any) -> str = let s = t.out.get() in let z = vt_z(t.out.set
 fn ui_term_title(t: any) -> str = t.title.get()
 fn ui_term_cursor(t: any) -> any = {x: t.x.get(), y: t.y.get(), shown: t.md[1]}
 fn ui_term_fit(t: any) -> any = t.want.get()
+fn ui_term_size(t: any) -> any = {cols: vt_cols(t), rows: vt_rowsof(t)}
 fn vt_rowtext(r: any, a: int, b: int) -> str = str_join(vt_chs(r.ch, a, ui_min(b, count(r.ch)), Nil), "")
 fn vt_chs(a: any, i: int, n: int, acc: any) -> any = if i >= n then ub_rev(acc, Nil) else vt_chs(a, i + 1, n, Cons(a[i], acc))
 fn vt_trimr(s: str) -> str = let e = vt_trimend(s, count(s)) in slice(s, 0, e)
@@ -489,23 +537,117 @@ fn vt_trimend(s: str, e: int) -> int = if e > 0 and ord_at(s, e - 1) == 32 then 
 fn ui_term_line(t: any, y: int) -> str = vt_trimr(vt_rowtext(vt_line(t, ui_clamp(y, 0, vt_rowsof(t) - 1)), 0, vt_cols(t)))
 fn ui_term_text(t: any) -> str = str_join([ui_term_line(t, y) for y in vt_ints(0, vt_rowsof(t))], "\n")
 fn vt_ints(a: int, b: int) -> any = if a >= b then Nil else Cons(a, vt_ints(a + 1, b))
-## a new size: the rows are kept from the top; when there are fewer, what was above the cursor goes up
+## a new size. The first screen: a line that went on in the next row is joined and cut again at the new width, with what went up; the last rows stay on the
+## screen and the cursor on its character. The second screen (and the first, while it has no room kept) is cut or filled
 fn ui_term_resize(t: any, cols0: int, rows0: int) -> any
     let cols = ui_clamp(cols0, 2, 1000)
     let rows = ui_clamp(rows0, 1, 500)
     if cols == vt_cols(t) and rows == vt_rowsof(t)
         return t
+    let alt = t.alt.get() == 1
+    let old = vt_rowsof(t)
+    let sv = t.saved.get()
+    let main = if alt then t.other.get() else t.scr.get()
+    let cx = if alt then ui_clamp(sv.x, 0, vt_cols(t) - 1) else t.x.get()
+    let cy = if alt then ui_clamp(sv.y, 0, old - 1) else t.y.get()
+    let f = vt_reflow(t, main, old, cx, cy, cols, rows)
     let off = ui_max(0, t.y.get() - (rows - 1))
-    let z = if t.alt.get() == 0 then vt_keepn(t, t.scr.get(), 0, off) else 0
-    let a = vt_z(t.scr.set(vt_moved(t.scr.get(), vt_rowsof(t), off, rows, cols)))
-    let b = vt_z(t.other.set(vt_moved(t.other.get(), vt_rowsof(t), 0, rows, cols)))
+    let a = if alt then vt_z(t.other.set(f.scr)) + vt_z(t.scr.set(vt_moved(t.scr.get(), old, off, rows, cols))) else vt_z(t.scr.set(f.scr)) + vt_z(t.other.set(vt_moved(t.other.get(), old, 0, rows, cols)))
     let c = vt_z(t.cols.set(cols)) + vt_z(t.rows.set(rows))
     let d = vt_z(t.top.set(0)) + vt_z(t.bot.set(rows - 1))
     let e = vt_z(t.tabs.set(vt_tabs(cols)))
-    let f = vt_z(t.x.set(ui_min(t.x.get(), cols - 1))) + vt_z(t.y.set(t.y.get() - off)) + vt_z(t.pend.set(0))
-    let g = vt_z(t.sel.set(0))
-    let h = vt_touch(t)
+    let g = if alt then vt_z(t.saved.set({sv with x: f.x, y: f.y})) + vt_z(t.x.set(ui_min(t.x.get(), cols - 1))) + vt_z(t.y.set(ui_clamp(t.y.get() - off, 0, rows - 1))) else vt_z(t.x.set(f.x)) + vt_z(t.y.set(f.y))
+    let h = vt_z(t.pend.set(0)) + vt_z(t.sel.set(0)) + vt_z(t.back.set(0))
+    let i = vt_touch(t)
     t
+## where what is written in a row ends: after its last cell that is not a blank of the terminal's ground
+fn vt_clen(r: any, i: int) -> int = if i > 0 and r.ch[i - 1] == " " and r.bg[i - 1] == 0 and bit_and(r.at[i - 1], 40) == 0 then vt_clen(r, i - 1) else i
+fn vt_lastused(s: any, i: int) -> int = if i > 0 and vt_clen(s[i], count(s[i].ch)) == 0 and s[i].w[0] == 0 then vt_lastused(s, i - 1) else i
+fn vt_src(t: any, main: any, n: int) -> any
+    let hn = t.hn.get()
+    let a = ub_arr(hn + n)
+    let z = vt_srch(t, a, 0, hn)
+    vt_srcs(main, a, hn, 0, n)
+fn vt_srch(t: any, a: any, i: int, hn: int) -> int = if i >= hn then 0 else let z = vt_set(a, i, vt_hist(t, i)) in vt_srch(t, a, i + 1, hn)
+fn vt_srcs(main: any, a: any, hn: int, i: int, n: int) -> any = if i >= n then a else let z = vt_set(a, hn + i, main[i]) in vt_srcs(main, a, hn, i + 1, n)
+fn vt_reflow(t: any, main: any, old: int, cx: int, cy: int, cols: int, rows: int) -> any
+    let n = ui_max(cy, vt_lastused(main, old - 1)) + 1
+    let src = vt_src(t, main, n)
+    let hn = t.hn.get()
+    let f = vt_flow(src, count(src), 0, cols, {y: hn + cy, x: cx, oy: 0, ox: 0}, 0, Nil)
+    let out = ub_of(ub_rev(f.out, Nil))
+    let total = count(out)
+    let oy = ui_clamp(f.cur.oy, 0, total - 1)
+    let first = ui_clamp(total - rows, 0, oy)
+    let keep = if t.hmax == 0 then 0 else ui_min(first, t.hmax)
+    let z = vt_rehist(t, out, first - keep, 0, keep)
+    let y = vt_z(t.hn.set(keep)) + vt_z(t.hs.set(0)) + vt_z(t.base.set(ui_max(t.base.get(), keep)))
+    {scr: vt_screen(out, first, total, ub_arr(rows), 0, rows, cols), x: ui_clamp(f.cur.ox, 0, cols - 1), y: ui_clamp(oy - first, 0, rows - 1)}
+fn vt_rehist(t: any, out: any, a: int, i: int, n: int) -> int = if i >= n then 0 else let z = vt_set(t.hist, i, out[a + i]) in vt_rehist(t, out, a, i + 1, n)
+fn vt_screen(out: any, first: int, total: int, d: any, i: int, rows: int, cols: int) -> any
+    if i >= rows
+        return d
+    let z = vt_set(d, i, if first + i < total then vt_fitw(out[first + i], cols) else vt_row(cols, 0, 0))
+    vt_screen(out, first, total, d, i + 1, rows, cols)
+## a row of the screen is as wide as the screen
+fn vt_fitw(r: any, cols: int) -> any = if count(r.ch) == cols then r else let q = vt_cut(r, cols) in let z = vt_set(q.w, 0, r.w[0]) in q
+## rows i.. of src, cut again: a row alone that fits stays the row it is; rows that go on in the next are joined first. cur {y, x} of src becomes {oy, ox}; k rows are out
+fn vt_flow(src: any, n: int, i: int, cols: int, cur: any, k: int, acc: any) -> any
+    if i >= n
+        return {out: acc, cur: cur}
+    let r = src[i]
+    let j = vt_grpend(src, i, n, 4000)
+    if j == i and vt_clen(r, count(r.ch)) <= cols
+        let q = if count(r.ch) <= cols then (if r.w[0] == 0 then r else vt_fitw0(r)) else vt_cut(r, cols)
+        return vt_flow(src, n, i + 1, cols, if cur.y == i then {cur with oy: k, ox: ui_min(cur.x, cols - 1)} else cur, k + 1, Cons(q, acc))
+    let last = vt_clen(src[j], count(src[j].ch))
+    let room = vt_grplen(src, i, j, 0) + last
+    let cs = {ch: ub_arr(room), fg: ub_arr(room), bg: ub_arr(room), at: ub_arr(room)}
+    let tot = vt_gather(src, i, j, last, cs, 0)
+    let co = if cur.y >= i and cur.y <= j then vt_curcell(src, i, j, last, cur) else 0 - 1
+    let s = vt_split(cs, tot, cols, {p: 0, c: 0, row: vt_row(cols, 0, 0), k: k, acc: acc, co: co, oy: 0 - 1, ox: 0})
+    let cur2 = if co < 0 then cur else if s.oy >= 0 then {cur with oy: s.oy, ox: s.ox} else {cur with oy: s.k, ox: ui_min(s.c + co - tot, cols - 1)}
+    vt_flow(src, n, j + 1, cols, cur2, s.k + 1, Cons(s.row, s.acc))
+fn vt_fitw0(r: any) -> any = let q = vt_cut(r, count(r.ch)) in q
+## the last row of the line that begins at row i (at most lim rows are one line)
+fn vt_grpend(src: any, i: int, n: int, lim: int) -> int = if i + 1 < n and lim > 0 and src[i].w[0] == 1 then vt_grpend(src, i + 1, n, lim - 1) else i
+fn vt_grplen(src: any, i: int, j: int, s: int) -> int = if i >= j then s else vt_grplen(src, i + 1, j, s + count(src[i].ch))
+## the cells of rows i to j one after the other (of the last one only what is written), without the columns left empty for a wide character: how many
+fn vt_gather(src: any, i: int, j: int, last: int, cs: any, o: int) -> int
+    if i > j
+        return o
+    let r = src[i]
+    vt_gather(src, i + 1, j, last, cs, vt_gcopy(r, cs, o, 0, if i == j then last else count(r.ch)))
+fn vt_gcopy(r: any, cs: any, o: int, i: int, m: int) -> int
+    if i >= m
+        return o
+    if bit_and(r.at[i], 1024) > 0
+        return vt_gcopy(r, cs, o, i + 1, m)
+    let z = vt_set(cs.ch, o, r.ch[i]) + vt_set(cs.fg, o, r.fg[i]) + vt_set(cs.bg, o, r.bg[i]) + vt_set(cs.at, o, r.at[i])
+    vt_gcopy(r, cs, o + 1, i + 1, m)
+## which of those cells the cursor is on (past the last one when it is after what is written)
+fn vt_curcell(src: any, i: int, j: int, last: int, cur: any) -> int
+    let r = src[cur.y]
+    let m = if cur.y == j then last else count(r.ch)
+    vt_cellsin(src, i, cur.y, 0) + vt_cells(r, 0, ui_min(cur.x, m), 0) + ui_max(cur.x - m, 0)
+fn vt_cellsin(src: any, i: int, e: int, k: int) -> int = if i >= e then k else vt_cellsin(src, i + 1, e, vt_cells(src[i], 0, count(src[i].ch), k))
+fn vt_cells(r: any, i: int, m: int, k: int) -> int = if i >= m then k else vt_cells(r, i + 1, m, if bit_and(r.at[i], 1024) > 0 then k else k + 1)
+## the cells of a line into rows of cols: s {p: the cell, c: the column, row, k: rows out before this one, acc, co: the cell of the cursor, oy ox: where it went}.
+## A wide character that does not fit in the last column goes to the next row; every row but the last says that it goes on
+fn vt_split(cs: any, tot: int, cols: int, s: any) -> any
+    if s.p >= tot
+        return s
+    let a = cs.at[s.p]
+    if bit_and(a, 512) > 0
+        return vt_split(cs, tot, cols, {s with p: s.p + 1, oy: if s.co == s.p then s.k else s.oy, ox: if s.co == s.p then ui_max(s.c - 1, 0) else s.ox})
+    let w = if bit_and(a, 256) > 0 then 2 else 1
+    if s.c + w > cols
+        let z = vt_set(s.row.w, 0, 1) + (if s.c < cols then vt_set(s.row.at, s.c, 1024) else 0)
+        return vt_split(cs, tot, cols, {s with c: 0, row: vt_row(cols, 0, 0), k: s.k + 1, acc: Cons(s.row, s.acc)})
+    let r = s.row
+    let z = vt_set(r.ch, s.c, cs.ch[s.p]) + vt_set(r.fg, s.c, cs.fg[s.p]) + vt_set(r.bg, s.c, cs.bg[s.p]) + vt_set(r.at, s.c, a)
+    let y = if w == 2 then vt_set(r.ch, s.c + 1, "") + vt_set(r.fg, s.c + 1, cs.fg[s.p]) + vt_set(r.bg, s.c + 1, cs.bg[s.p]) + vt_set(r.at, s.c + 1, bit_or(bit_and(a, 4095 - 256), 512)) else 0
+    vt_split(cs, tot, cols, {s with p: s.p + 1, c: s.c + w, oy: if s.co == s.p then s.k else s.oy, ox: if s.co == s.p then s.c else s.ox})
 fn vt_moved(s: any, n: int, off: int, rows: int, cols: int) -> any = vt_movego(s, n, off, ub_arr(rows), 0, rows, cols)
 fn vt_movego(s: any, n: int, off: int, d: any, i: int, rows: int, cols: int) -> any
     if i >= rows
@@ -552,7 +694,8 @@ fn vt_measure(cx: any, p: any, st: any, w: int, h: int) -> any
 fn vt_draw(cx: any, p: any, st: any) -> any
     let t = p.t
     let c = vt_csize(cx)
-    let z = vt_z(t.want.set({cols: ui_clamp(cx.w / c.w, 2, 1000), rows: ui_clamp(cx.h / c.h, 1, 500)}))
+    let want = {cols: ui_clamp(cx.w / c.w, 2, 1000), rows: ui_clamp(cx.h / c.h, 1, 500)}
+    let z = vt_z(t.want.set(want)) + vt_clipwork(cx, t) + vt_followit(t, want)
     let rows = vt_rowsof(t)
     let first = t.hn.get() - t.back.get()
     let sel = vt_selof(t)
@@ -561,6 +704,15 @@ fn vt_draw(cx: any, p: any, st: any) -> any
     let bg = ui_color(cx.th, tk_sunken())
     let cur = if t.md[1] == 1 and t.back.get() == 0 then [dl_rect(t.x.get() * c.w, t.y.get() * c.h, if cx.focus then c.w else 128, c.h, ui_alpha(tk_accent(), if cx.focus then 200 else 255), 0)] else Nil
     Cons(dl_rect(0, 0, cx.w, cx.h, bg, 0), ub_app(ub_rev(vt_drawrows(t, c, font, fg, bg, sel, first, 0, ui_min(rows, cx.h / c.h + 1), Nil), Nil), cur))
+## a terminal that follows its box takes the size that fits and tells who asked (the pty)
+fn vt_followit(t: any, want: any) -> int
+    let fo = t.follow.get()
+    if fo == 0 or want.cols == vt_cols(t) and want.rows == vt_rowsof(t)
+        return 0
+    let z = ui_term_resize(t, want.cols, want.rows)
+    let g = fo.f
+    let y = g(vt_cols(t), vt_rowsof(t))
+    0
 fn vt_drawrows(t: any, c: any, font: any, fg: int, bg: int, sel: any, first: int, y: int, n: int, acc: any) -> any
     if y >= n
         return acc
@@ -810,3 +962,54 @@ fn test_speed_of_bytes()
     let ms = (os_monotonic_ns() - t0) / 1000000
     let y = emit("    20 screens of 80 x 24 (" + str(20 * count(screen)) + " bytes): " + str(ms) + " ms\n")
     ui_term_line(t, 23) == vt_t_rep("x", 70)
+## the clipboard by OSC 52: a text a program wrote goes to the clipboard when the terminal is drawn; reading is refused until it is allowed
+fn test_clipboard_of_a_program()
+    let t = vt_t(20, 3, "a\x1b]52;c;aGVsbG8gw6dh\x07b\x1b]52;c;?\x07")
+    let app = vt_t_app(t)
+    let got = ui_soft_clip(app.be)
+    let none = ui_term_answer(t)
+    let u = ui_term_feed(ui_term_clip_read(t, true), "\x1b]52;p;?\x1b\\\x1b]52;c;!!notbase64\x07")
+    let z = ui_turn(uk_give(app, [ui_ev("paint")]))
+    let ans = ui_term_answer(t)
+    let big = ui_term_feed(ui_term(10, 2), "\x1b]52;c;" + vt_t_rep("QUJD", 300000) + "\x07")
+    let part = ui_term_feed(ui_term_feed(ui_term_feed(ui_term(10, 2), "\x1b]5"), "2;c;SGk"), "=\x07")
+    (got == "hello ça" or vt_t_note(got)) and none == "" and (ans == "\x1b]52;p;aGVsbG8gw6dh\x1b\\" or vt_t_note(ans)) and ui_term_line(t, 0) == "ab" and count(ui_term_copied(big)) == 900000 and ui_term_copied(big) == "" and ui_term_copied(part) == "Hi" and ui_term_copied(ui_term_feed(ui_term(10, 2), "\x1b]52;c;" + vt_t_rep("QUJD", 400000) + "\x07x")) == ""
+## a new width joins the lines that went on and cuts them again; the cursor stays on its character; what went up comes back when there is room
+fn test_lines_flow_again()
+    let t = vt_t(10, 4, "one\r\nabcdefghijKLMNOPQRSTuvw\r\nlast")
+    let a = ui_term_text(t)
+    let n = ui_term_text(ui_term_resize(t, 5, 4))
+    let cn = ui_term_cursor(t)
+    let hn = t.hn.get()
+    let w = ui_term_text(ui_term_resize(t, 30, 4))
+    let cw = ui_term_cursor(t)
+    let hw = t.hn.get()
+    let back = ui_term_text(ui_term_resize(t, 10, 4))
+    (a == "abcdefghij\nKLMNOPQRST\nuvw\nlast" or vt_t_note(a)) and (n == "KLMNO\nPQRST\nuvw\nlast" or vt_t_note(n)) and cn.x == 4 and cn.y == 3 and hn == 3 and (w == "one\nabcdefghijKLMNOPQRSTuvw\nlast\n" or vt_t_note(w)) and cw.x == 4 and cw.y == 2 and hw == 0 and (back == "abcdefghij\nKLMNOPQRST\nuvw\nlast" or vt_t_note(back)) and t.hn.get() == 1 and (ui_term_line(ui_term_feed(t, "!"), 3) == "last!" or vt_t_note(ui_term_text(t))) or vt_t_note(str(cn.x) + "," + str(cn.y) + " " + str(hn) + " " + str(cw.x) + "," + str(cw.y))
+fn test_flow_with_wide_characters_and_the_second_screen()
+    let t = vt_t(6, 2, "ab中文cd\x1b[31mEF")
+    let a = ui_term_text(ui_term_resize(t, 5, 3))
+    let r = vt_line(t, 1)
+    let u = vt_t(8, 3, "main line that is long\x1b[?1049h\x1b[HALT")
+    let b = ui_term_text(ui_term_resize(u, 4, 3))
+    let c = ui_term_text(ui_term_feed(u, "\x1b[?1049l"))
+    (a == "ab中\n文cdE\nF" or vt_t_note(a)) and bit_and(r.at[0], 256) > 0 and r.fg[4] == 2 and (b == "ALT\n\n" or vt_t_note(b)) and (c == "at i\ns lo\nng" or vt_t_note(c)) and u.hn.get() == 3
+## the terminal takes the size of its box and says it
+fn test_the_box_gives_the_size()
+    let told = cell("")
+    let t = ui_term_follow(vt_t(80, 24, "prompt> "), fn(c, r) => told.set(told.get() + str(c) + "x" + str(r) + " "))
+    let app = ui_test(400, 200, "", fn(s, m) => s + m, fn(s) => ui_term_view([ui_grow(1), ui_autofocus()], t, fn(b) => b))
+    let first = told.get()
+    let f = ui_term_fit(t)
+    let z = ui_soft_size(app.be, 240, 120)
+    let y = ui_turn(app)
+    let g = ui_term_fit(t)
+    (first == str(f.cols) + "x" + str(f.rows) + " " or vt_t_note(first)) and f.cols < 80 and vt_cols(t) == g.cols and vt_rowsof(t) == g.rows and g.cols < f.cols and (told.get() == first + str(g.cols) + "x" + str(g.rows) + " " or vt_t_note(told.get())) and ui_term_line(t, 0) == "prompt>"
+fn test_hostile_sizes()
+    let t0 = os_monotonic_ns()
+    let t = ui_term_with(80, 24, 3000)
+    let a = ui_term_feed(t, vt_t_rep(vt_t_rep("x", 200) + "\r\n", 3000) + vt_t_rep("中", 500) + vt_t_rep("e" + chr(204) + chr(129), 100))
+    let b = [ui_term_resize(t, c, 7 + c % 30) for c in [2, 1000, 3, 79, 80, 81, 2, 500, 40, 80]]
+    let ms = (os_monotonic_ns() - t0) / 1000000
+    let z = emit("    10 new sizes of 3000 long lines: " + str(ms) + " ms\n")
+    (vt_cols(t) == 80 and t.hn.get() <= 3000 and str_find(ui_term_text(t), "中中中", 0) >= 0) or vt_t_note(str(vt_cols(t)) + " " + str(t.hn.get()) + " " + ui_term_text(t))
