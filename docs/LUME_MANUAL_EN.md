@@ -218,6 +218,9 @@ fn area(s) = match s
 - A constructor belongs to the module that declares it. Two modules may declare `Failed`; inside each module `Failed` is its own.
   Elsewhere write `http.Failed(..)`, `sh.ShError.Failed(..)`, or list the one you use in `use m (Failed)`. A use that sees two and
   chooses none is [W0003]. `Cons`, `Nil`, `Some`, `None`, `Ok` and `Err` stay of the language. Printing a value shows the name as written.
+- A program that declares a type declares every constructor it writes: one that no type declares is [T1001]. A program without a type
+  of its own writes constructors freely (`Node(Leaf, Leaf)`), and so it stays when it uses modules of the library that declare types
+  (`use std/http`): only the types of the program, in its file and in its own modules, count.
 
 ## 3.3 Financial & Tabular Types (`decimal`, `money`, `table`, `query`)
 - `decimal(p, s)`     Exact fixed-point decimal with precision `p` and scale `s`. A whole number given to a
@@ -355,7 +358,8 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
 - Buffers have one owner that changes them. `b: &buf` only reads, `b: &mut buf` is the only one that uses the buffer during the call,
   `own b` takes it; `&b` and `&mut b` are written before an argument. Without annotations the compiler works out what each function
   changes, reads, keeps and answers, through `let`, `if`, `match`, records, lists, closures, tasks, `par for` and values of the top level.
-  While one name changes a buffer no other name of it may be used after: [O0011] one buffer given twice to a call that changes it (or
+  After a change through one name the other names of the buffer are not used any more, except the names it was made from (after
+  `let c = b` a change through `c` leaves `b` usable, and a change through `b` ends `c`): [O0011] one buffer given twice to a call that changes it (or
   changed by a task or a `par for` while something uses it), [O0013] used after a change through another name, [O0014] changed through
   `&`, [O0001] used after `own`. Take a copy with `buf_slice(b, 0, buf_len(b))`, or use one name. A connection kept in a record and used
   by its own name as well (`let s = {db: db}`, then `db` and `s.db`) is the usual case: use one name (`s.db`), not a copy, because a copy
@@ -371,11 +375,12 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
   `par for` and other processes also refuse cell, signal, weak and ptr. The locks and linear sends are followed through named closures
   and methods ([E0305], [E0306]).
 - A weak reference never keeps the value alive. When the last owner is dropped, or when no rc or arc is reachable any more and a
-  collection has run, `w.upgrade(d)` answers `d`, and it stays that way. A routine for signals, promises or weak references that is
-  given another kind of value stops with a message. An array has 0 to 2^40 places.
+  collection has run, `w.upgrade(d)` answers `d`, and it stays that way. `downgrade`, `set` of a signal and `resolve` of a promise that are
+  given another kind of value stop with a message; `get` then answers the value itself and `upgrade(d)` answers `d`. An array has 0 to 2^40 places.
 - When a `try` takes a failure, every block between the two is left as if it had ended: its `defer`, `errdefer`, `using` and `drop`
-  run, the last one first, each once. A cleanup that fails does not stop the others, and the message is that of the first failure. A
-  failure nobody takes ends the program without them; an abandoned generator and `@freestanding` code have none.
+  run, the last one first, each once. A cleanup that fails does not stop the others, and the message is that of the first failure. When
+  nobody takes the failure its message is written, they run the same way, and the program ends with status 3; an abandoned generator and
+  `@freestanding` code have none.
 - `spawn(e)` in a `scope` is a task, waited for where its value is used. `shard i in a..b => e` is the sum of e for a <= i < b, in
   processes; without a range it is [P0002].
 
@@ -476,7 +481,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 
 ## 4.4 Autonomous Verification & Self-Healing Commands
 - `lume prove <file.src>`              Prove all contracts and laws (`QF_LIA` / `QF_ALIA`).
-- `lume verify [--jobs=N] [--build-timeout-ms <ms>] <file.src>...`  check, test, prove, the format check and certify
+- `lume verify [--jobs=N] [--build-timeout-ms <ms>] <file.src | folder>...`  check, test, prove, the format check and certify
             many files; per-file cache by bundle hash; each step timed. `--build-timeout-ms` raises the per-step tool
             budget (default 120 s, or 600 s for a large bundle) for a slow prove/certify. A file whose unproven
             obligations all belong to IMPORTED modules passes its certify step (the line names them: `[not proven
@@ -592,13 +597,15 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   - Environment of the program: `LUME_HEAP_CAP=<bytes>` (or `512M`, `6G`, `6GB`) stops it with exit 12
     once the heap would pass that size; `LUME_GC_HEADROOM=<bytes>` (same suffixes) bounds how far the
     heap grows past the live bytes before the next collection (by default the next one comes at three
-    times the live bytes, never under 8 MiB: a smaller headroom trades time for memory; under 64 KiB
+    times the live bytes while those are under 512 MiB, at the live bytes plus 768 MiB plus half of them
+    from there on, never under 8 MiB: a smaller headroom trades time for memory; under 64 KiB
     counts as 64 KiB); `LUME_GC=on|off`; `LUME_GC_STRESS=<n>` collects on every n-th allocation;
     `LUME_CRASH_FILE=<path>` keeps each stop on an error, with its calls, in that file.
   - `LUME_GC_VERIFY=on` makes a second program look at every collection: what is reachable is worked out again by
     another algorithm, and the free lists, the wiping and the sums are checked; the first difference stops the program
     with exit 12. A number from 16 to 4194304 also makes the mark stack that many bytes, so that it runs full. Any other
-    value stops the program with exit 12. A collection takes about three times as long.
+    value stops the program with exit 12; an empty value is a variable that is not set. A collection takes about four times as long
+    (3.5 to 5.3 times, measured on Windows over heaps of lists of numbers and of texts).
 
 ## 5.3 Tamper-Evident E-Capsules (`std.capsule` & `lume capsule`)
 - Seal execution traces, inputs, outputs, and SHA-256 digests into reproducible capsules:
@@ -859,8 +866,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     `Some(next)` or `None`; what a turn made and did not leave in the state is given back. `unsafe mem.settle(v)` keeps only v.
     `mem.ring(n)` takes 1 to 8188 numbers. The stack of a kernel is 64 KiB and its BSS at most 172032 bytes.
   - `@stack_bound(N)` before a function: with everything it calls, the function needs at most N bytes of stack, or the build
-    fails with the measured number ([E0211]). x86-64 Linux, Windows, macOS and kernels; refused on other targets and with
-    `--protect` ([E0212]). Signals, interrupts and the path of a program that is ending are not counted.
+    fails with the measured number ([E0211]). The function is `@no_alloc` as well, and so is everything it calls ([E0210]): a
+    collection would use stack nobody counted, so a number parameter has its range in a `requires`. x86-64 Linux, Windows,
+    macOS and kernels; refused on other targets and with `--protect` ([E0212]). Signals, interrupts and the path of a program
+    that is ending (its message, its cleanups) are not counted.
 - Failure:  `ctfail(msg)` (prints message to stderr and exits with non-zero code)
 
 ## 6.2 Standard Library Modules (`use <module>`)
@@ -913,19 +922,25 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
 - `use std/http`       An answer read by pieces: `http_open(method, url, headers, body, ms)` answers when the headers came,
                        `{ok, status, headers, why, err}`; `http_read(s, ms)` gives the next piece, `{k, data, why, err}` with k
                        "data", "none" (nothing came in that time; ms 0 does not wait), "end" or "error"; `http_close(s)` at
-                       any time. Plain and TLS, HTTP/1.1; an answer in gzip is refused. Not run on macOS.
+                       any time. Plain and TLS, HTTP/1.1. The request says `Accept-Encoding: identity`: an answer that comes in gzip
+                       or another encoding is refused (why "encoding"); with an Accept-Encoding header of the program the pieces
+                       are the bytes as the server sent them. The head of an answer has at most 262144 bytes, at most 5 redirects
+                       are followed, and the body has no limit. Not run on macOS.
 - `use std/sse`        A stream of events (Server-Sent Events): `sse_open(method, url, headers, body, sse_options())`,
                        `sse_next(s, ms)` gives `{k, event, data, id, err, why}` with k "event", "none", "end" or "error",
                        `sse_close(s)`. `again` in `sse_options()` makes the connection again with the header Last-Event-ID
                        (leave it at 0 for a request that costs or changes something). JSON in lines: `lines_new`, `lines_in`,
-                       `json_lines_in`. Tested against local servers, no real provider; not run on macOS.
+                       `json_lines_in`. An event, and a line, has at most `max` bytes (1048576 in `sse_options()` and for a max
+                       of 0): a longer one is k "error" with why "limit". Tested against local servers, no real provider; not
+                       run on macOS.
 - `use std/evloop`     One loop for streams of HTTP and TLS, child programs, terminals, sockets, lanes, timers and a window, in
                        one wait: `loop_new()`, then `loop_sse`, `loop_http`, `loop_child`, `loop_pty`, `loop_every`, `loop_after`,
                        `loop_lane`, `loop_window`, `loop_door`, `loop_listen`, `loop_conn`, `loop_fd`, `loop_aside`, each with
                        `f(state, event) -> state`; `loop_write`, `loop_shut`, `loop_cancel`, `loop_stop`, `loop_run(l, state)`;
                        `loop_turn`, `loop_due`, `loop_handles` for a loop of your own. An error of one source does not stop the
                        others (`loop_errors(l)`). Work for the processor goes to `std/lane`. `loop_new()` starts one or two
-                       helper processes. Not run on macOS.
+                       helper processes. A stream may be 262144 bytes ahead of the program, then it waits; a turn gives at most
+                       16384 bytes of each source. Not run on macOS.
 - `use std/uikit`      Native desktop screens written in Lume, the same on every system. A program is a state, `update(state, msg)`
                        and `view(state) -> tree`; `uikit_run(title, w, h, init, update, view)` opens the window (`use std/uidraw`).
                        Only what changed is laid out and drawn again. Modules by theme: `uiparts` (buttons, menus, tabs, dialogs),

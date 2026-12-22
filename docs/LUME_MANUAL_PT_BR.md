@@ -214,6 +214,9 @@ fn taxa(p) = match p
 - Um construtor pertence ao modulo que o declara. Dois modulos podem declarar `Failed`; dentro de cada um, `Failed` e o seu.
   Fora deles escreva `http.Failed(..)`, `sh.ShError.Failed(..)` ou liste o que usa em `use m (Failed)`. Um uso que ve dois e nao
   escolhe e [W0003]. `Cons`, `Nil`, `Some`, `None`, `Ok` e `Err` continuam da linguagem. Imprimir um valor mostra o nome como foi escrito.
+- Um programa que declara um tipo declara todo construtor que escreve: um que nenhum tipo declara e [T1001]. Um programa sem tipo
+  proprio escreve construtores livremente (`Node(Leaf, Leaf)`), e continua assim quando usa modulos da biblioteca que declaram tipos
+  (`use std/http`): so contam os tipos do programa, no seu arquivo e nos seus proprios modulos.
 
 ## 3.3 Tipos Financeiros e de Dados (`decimal`, `money`, `table`)
 - `decimal(p, s)`     Decimal exato de ponto fixo (sem erros de ponto flutuante IEEE 754). Um numero inteiro dado a
@@ -343,7 +346,8 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
 - Um buffer tem um so dono que o altera. `b: &buf` so le, `b: &mut buf` e o unico que usa o buffer durante a chamada, `own b` fica
   com ele; `&b` e `&mut b` sao escritos antes de um argumento. Sem anotacoes, o compilador descobre o que cada funcao altera, le,
   guarda e responde, atraves de `let`, `if`, `match`, registros, listas, closures, tarefas, `par for` e valores do nivel de cima.
-  Se um nome altera o buffer, nenhum outro nome dele pode ser usado depois: [O0011] um buffer dado duas vezes a uma chamada que o
+  Depois de uma alteracao por um nome, os outros nomes do buffer nao sao mais usados, menos os nomes de que ele veio (depois de
+  `let c = b`, alterar por `c` deixa `b` em uso, e alterar por `b` encerra `c`): [O0011] um buffer dado duas vezes a uma chamada que o
   altera (ou alterado por uma tarefa ou um `par for` enquanto algo o usa), [O0013] usado depois de alterado por outro nome, [O0014]
   alterado atraves de `&`, [O0001] usado depois de `own`. Faca uma copia com `buf_slice(b, 0, buf_len(b))`, ou use um so nome. Uma
   conexao guardada num registro e usada tambem pelo proprio nome (`let s = {db: db}`, depois `db` e `s.db`) e o caso comum: use um
@@ -359,11 +363,12 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
   signal, mutex e chan, mas nao rc ([S0001]: use arc); `par for` e outros processos recusam tambem cell, signal, weak e ptr. As
   travas e os envios lineares sao seguidos atraves de closures com nome e de metodos ([E0305], [E0306]).
 - Uma referencia fraca nunca mantem o valor vivo. Quando o ultimo dono e solto com drop, ou quando nenhum rc ou arc e mais
-  alcancavel e houve uma coleta, `w.upgrade(d)` responde `d`, e continua assim. Uma rotina de signal, promise ou weak que recebe
-  outro tipo de valor para com uma mensagem. Um array tem de 0 a 2^40 posicoes.
+  alcancavel e houve uma coleta, `w.upgrade(d)` responde `d`, e continua assim. `downgrade`, `set` de um signal e `resolve` de uma promise que recebem
+  outro tipo de valor param com uma mensagem; `get` responde entao o proprio valor e `upgrade(d)` responde `d`. Um array tem de 0 a 2^40 posicoes.
 - Quando um `try` pega uma falha, cada bloco entre os dois e deixado como se tivesse terminado: seus `defer`, `errdefer`, `using` e
   `drop` rodam, do ultimo para o primeiro, uma vez cada. Uma limpeza que falha nao impede as outras, e a mensagem e a da primeira
-  falha. Uma falha que ninguem pega encerra o programa sem elas; um gerador abandonado e codigo `@freestanding` nao tem limpezas.
+  falha. Quando ninguem pega a falha, a mensagem dela sai, elas rodam do mesmo modo e o programa termina com status 3; um gerador
+  abandonado e codigo `@freestanding` nao tem limpezas.
 - `spawn(e)` num `scope` e uma tarefa, esperada onde o valor e usado. `shard i in a..b => e` e a soma de e para a <= i < b, em
   processos; sem uma faixa e [P0002].
 
@@ -466,7 +471,7 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
 
 ## 4.4 Comandos de Prova e Autocura
 - `lume prove <arquivo.src>`           Prova todos os contratos e leis.
-- `lume verify [--jobs=N] [--build-timeout-ms <ms>] <arquivo.src>...`  check, test, prove, a checagem de formato e
+- `lume verify [--jobs=N] [--build-timeout-ms <ms>] <arquivo.src | pasta>...`  check, test, prove, a checagem de formato e
                   certify em muitos arquivos; cache por arquivo; cada etapa cronometrada. `--build-timeout-ms` eleva
                   o teto por etapa (padrao 120 s, ou 600 s para bundle grande) para um prove/certify lento. Um arquivo
                   cujas obrigacoes nao provadas pertencem todas a modulos IMPORTADOS passa na etapa certify (a
@@ -570,7 +575,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   vetoriais do processador (mesmos resultados, mais lento; para testes e comparacoes).
 - Ambiente do programa: `LUME_HEAP_CAP=<bytes>` (ou `512M`, `6G`, `6GB`) para o programa com saida 12
   quando o heap passaria desse tamanho; `LUME_GC_HEADROOM=<bytes>` (mesmos sufixos) limita quanto o heap
-  cresce alem dos bytes vivos antes da proxima coleta (por padrao ela vem em tres vezes os bytes vivos,
+  cresce alem dos bytes vivos antes da proxima coleta (por padrao ela vem em tres vezes os bytes vivos
+  enquanto eles sao menos de 512 MiB, e dai em diante nos bytes vivos mais 768 MiB mais a metade deles,
   nunca abaixo de 8 MiB: uma folga menor troca tempo por memoria; abaixo de 64 KiB conta como 64 KiB);
   `LUME_GC=on|off`; `LUME_GC_STRESS=<n>` coleta a cada n alocacoes; `LUME_CRASH_FILE=<caminho>` guarda cada
   parada por erro nesse arquivo (so o dono le): programa, processo, hora UTC, memoria, mensagem e a pilha de
@@ -579,7 +585,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - `LUME_GC_VERIFY=on` faz um segundo programa conferir cada coleta: o que e alcancavel e calculado de novo por outro
   algoritmo, e as listas livres, a limpeza e as somas sao conferidas; a primeira diferenca para o programa com status 12.
   Um numero de 16 a 4194304 tambem da esse tamanho, em bytes, a pilha de marcacao, para que ela encha. Qualquer outro
-  valor para o programa com status 12. Uma coleta leva cerca de tres vezes mais tempo.
+  valor para o programa com status 12; um valor vazio e uma variavel que nao existe. Uma coleta leva cerca de quatro vezes mais tempo
+  (3,5 a 5,3 vezes, medido no Windows em heaps de listas de numeros e de textos).
 
 ## 5.3 E-Capsules Reprodutiveis (`std.capsule`)
 - `lume capsule seal <arq.src> -o <saida.lcaps>` Sela codigo, entradas, saidas e SHA-256.
@@ -840,8 +847,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     `Some(next)` ou `None`; o que uma volta criou e nao deixou no estado e devolvido. `unsafe mem.settle(v)` guarda so v.
     `mem.ring(n)` aceita de 1 a 8188 numeros. A pilha de um kernel tem 64 KiB e o BSS no maximo 172032 bytes.
   - `@stack_bound(N)` antes de uma funcao: com tudo o que chama, a funcao precisa de no maximo N bytes de pilha, ou o build
-    falha com o numero medido ([E0211]). x86-64 Linux, Windows, macOS e kernels; recusado nos outros alvos e com `--protect`
-    ([E0212]). Sinais, interrupcoes e o caminho de um programa que esta terminando nao entram na conta.
+    falha com o numero medido ([E0211]). A funcao e `@no_alloc` tambem, e tudo o que ela chama ([E0210]): uma coleta usaria
+    pilha que ninguem contou, entao um parametro numerico tem a sua faixa num `requires`. x86-64 Linux, Windows, macOS e
+    kernels; recusado nos outros alvos e com `--protect` ([E0212]). Sinais, interrupcoes e o caminho de um programa que esta
+    terminando (a mensagem, as limpezas) nao entram na conta.
 - Falha Segura:   `ctfail(msg)` (imprime erro no `stderr` e encerra com codigo != 0)
 
 ## 6.2 Modulos da Biblioteca Padrao (`use <modulo>`)
@@ -888,19 +897,24 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - `use std/http`       Uma resposta lida aos pedacos: `http_open(metodo, url, cabecalhos, corpo, ms)` responde quando chegam os
                        cabecalhos, `{ok, status, headers, why, err}`; `http_read(s, ms)` da o proximo pedaco, `{k, data, why, err}`
                        com k "data", "none" (nada chegou nesse tempo; ms 0 nao espera), "end" ou "error"; `http_close(s)` a
-                       qualquer momento. Com e sem TLS, HTTP/1.1; uma resposta em gzip e recusada. Nao foi executado no macOS.
+                       qualquer momento. Com e sem TLS, HTTP/1.1. O pedido diz `Accept-Encoding: identity`: uma resposta que vem em
+                       gzip ou outra codificacao e recusada (why "encoding"); com um cabecalho Accept-Encoding do programa os
+                       pedacos sao os bytes como o servidor mandou. O inicio de uma resposta tem no maximo 262144 bytes, no maximo
+                       5 redirecionamentos sao seguidos, e o corpo nao tem limite. Nao foi executado no macOS.
 - `use std/sse`        Um fluxo de eventos (Server-Sent Events): `sse_open(metodo, url, cabecalhos, corpo, sse_options())`,
                        `sse_next(s, ms)` da `{k, event, data, id, err, why}` com k "event", "none", "end" ou "error",
                        `sse_close(s)`. `again` em `sse_options()` refaz a conexao com o cabecalho Last-Event-ID (deixe em 0 para
                        um pedido que custa ou muda alguma coisa). JSON em linhas: `lines_new`, `lines_in`, `json_lines_in`.
-                       Testado contra servidores locais, sem provedor real; nao foi executado no macOS.
+                       Um evento, e uma linha, tem no maximo `max` bytes (1048576 em `sse_options()` e para max 0): um maior e
+                       k "error" com why "limit". Testado contra servidores locais, sem provedor real; nao foi executado no macOS.
 - `use std/evloop`     Um laco so para fluxos HTTP e TLS, programas filhos, terminais, sockets, lanes, temporizadores e a janela,
                        numa espera so: `loop_new()`, depois `loop_sse`, `loop_http`, `loop_child`, `loop_pty`, `loop_every`,
                        `loop_after`, `loop_lane`, `loop_window`, `loop_door`, `loop_listen`, `loop_conn`, `loop_fd`, `loop_aside`,
                        cada um com `f(estado, evento) -> estado`; `loop_write`, `loop_shut`, `loop_cancel`, `loop_stop`,
                        `loop_run(l, estado)`; `loop_turn`, `loop_due`, `loop_handles` para um laco seu. Um erro de uma fonte nao
                        para as outras (`loop_errors(l)`). Trabalho pesado vai para `std/lane`. `loop_new()` inicia um ou dois
-                       processos auxiliares. Nao foi executado no macOS.
+                       processos auxiliares. Um fluxo pode ficar 262144 bytes a frente do programa, depois espera; uma volta da
+                       no maximo 16384 bytes de cada fonte. Nao foi executado no macOS.
 - `use std/uikit`      Telas nativas de desktop escritas em Lume, iguais em todo sistema. Um programa e um estado,
                        `update(estado, msg)` e `view(estado) -> arvore`; `uikit_run(titulo, w, h, init, update, view)` abre a
                        janela (`use std/uidraw`). So o que mudou e refeito e desenhado de novo. Modulos por tema: `uiparts`
