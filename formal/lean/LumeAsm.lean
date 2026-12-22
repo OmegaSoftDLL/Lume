@@ -334,6 +334,22 @@ structure Path where
   cmp : Option (Sum × Sum) := none
   exact_ : Option (Sum × Option T) := none
   bit : Option Sum := none
+  /-- for LumeData.lean: the objects made here (tag, words in its places), the constructor of a word, the type of a value, the constructor asked for -/
+  objs : List (T × String × List (Int × Sum)) := []
+  tags : List (T × String) := []
+  tys : List (T × Ty) := []
+  cmpTag : Option (T × String) := none
+  shut : List T := []
+  /-- what `cmpv` gave: the sign of a difference -/
+  signs : List (T × Sum × Sum) := []
+  /-- what is known of how the values are written in words, apart from what is known of the values -/
+  rep : List T := []
+  /-- claims to prove, each with what was known where it was made -/
+  owed : List (List T × T) := []
+  /-- whether the last comparison was of equal things, when it is known -/
+  zero : Option Bool := none
+  /-- sums with bounds closer than the ones of their names -/
+  sums : List (Sum × Int × Int) := []
   deriving Inhabited
 
 abbrev R := StateT Nat (Except String)
@@ -439,9 +455,18 @@ def odd? (p : Path) (x : Sum) : Option Bool :=
   x.ts.foldl (init := some (x.k % 2 ≠ 0)) fun o (a, c) => if c % 2 = 0 then o else do return (← o) != (← p.par.lookup a)
 /-- Between what numbers it lies, from the bounds of its names. -/
 def range (p : Path) (x : Sum) : Int × Int :=
-  x.ts.foldl (init := (x.k, x.k)) fun (l, h) (a, c) =>
+  let own := x.ts.foldl (init := (x.k, x.k)) fun (l, h) (a, c) =>
     let (l', h') := (p.bound.lookup a).getD (-(half * half), half * half)
     if c > 0 then (l + c * l', h + c * h') else (l + c * h', h + c * l')
+  p.sums.foldl (init := own) fun (l, h) (y, l', h') =>
+    -- `x` is `c * y + k`
+    match x.ts, y.ts with
+    | (a, m) :: _, (b, n) :: _ => if a != b || n = 0 || m % n ≠ 0 then (l, h) else
+      let c := m / n
+      match (x.sub (y.scale c)).lit? with
+      | some k => if c > 0 then (max l (c * l' + k), min h (c * h' + k)) else (max l (c * h' + k), min h (c * l' + k))
+      | none => (l, h)
+    | _, _ => (l, h)
 
 /-- The word of an exact result: itself when it is seen to fit (and that is one more claim to prove), else a new name, that goes round when it does not fit. -/
 def wrap (p : Path) (e : Sum) (times : Bool) : R (Path × Sum) := do
@@ -482,6 +507,8 @@ inductive Next where
   | fork (l : String) (yes no : Path)
   /-- two cases of what is known, both on the same way -/
   | cases (p q : Path)
+  /-- two cases of what is known before the instruction, that is then done on each -/
+  | again (p q : Path)
   | ret (p : Path)
   /-- the program stops here -/
   | stop
@@ -726,6 +753,7 @@ partial def follow (f : Fun) (arity : List (String × Nat)) (c : Array Line) (i 
     match ← instr arity op a p with
     | .go p => follow f arity c (i + 1) p (n - 1)
     | .jump l p => to l p
+    | .again _ _ => throw "a case that is not made here"
     | .cases p q => return (← follow f arity c (i + 1) p (n - 1)) ++ (← follow f arity c (i + 1) q (n - 1))
     | .fork l y m => return (← to l y) ++ (← follow f arity c (i + 1) m (n - 1))
     | .ret p => let (p, v) := ghost p (← read p "%rax"); return [(p, v)]
@@ -743,10 +771,10 @@ macro "asm_auto" : tactic => `(tactic| first
 
 def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
-def prove (i : Nat) (fs : List (String × Nat)) (vars : List String) (stmt : T) : CommandElabM (Except String Unit) := do
+def prove (i : Nat) (fs : List (String × Nat)) (vars : List String) (stmt : T) (by_ : String := "asm_auto") (beats : Nat := 400000) : CommandElabM (Except String Unit) := do
   let id := s!"path{i}"
   let fb := " ".intercalate (fs.map fun (f, n) => s!"(F_{f} : {String.join (List.replicate n "Int → ")}Int)")
-  let text := s!"set_option maxHeartbeats 400000 in\ntheorem {id} {fb} : ∀ {" ".intercalate (vars.map fun v => s!"({v} : Int)")}, {stmt} := by asm_auto"
+  let text := s!"set_option maxHeartbeats {beats} in\ntheorem {id} {fb} : ∀ {" ".intercalate (vars.map fun v => s!"({v} : Int)")}, {stmt} := by {by_}"
   let text := if vars.isEmpty then text.replace "∀ , " "" else text
   match Parser.runParserCategory (← getEnv) `command text with
   | .error e => return .error s!"a statement Lean does not read: {e}"

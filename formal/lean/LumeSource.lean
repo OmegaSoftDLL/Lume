@@ -139,6 +139,8 @@ structure Ctx where
   fns : List Fun
   /-- the ones whose body takes the place of a call -/
   plain : List Fun
+  /-- whether a call on a value with its constructor in plain sight is opened -/
+  onCon : Bool := true
 
 def unknown : Ty := .mk "?" []
 def intT : Ty := .mk "int" []
@@ -154,12 +156,41 @@ partial def valueOf (cx : Ctx) (t : Ty) (c : T) : V :=
     | none => .code c t
 
 /-- A text as a number: another text, another number. -/
-def textCode (s : String) : T := s!"({s.toUTF8.toList.foldl (fun n b => n * 256 + b.toNat) 1} : Int)"
+partial def bytes : List Char → List Nat
+  | '\\' :: 'x' :: a :: b :: r => (hex a * 16 + hex b) :: bytes r
+  | '\\' :: a :: b :: c :: r =>
+    if a.isDigit && b.isDigit && c.isDigit then ((a.toNat - 48) * 64 + (b.toNat - 48) * 8 + (c.toNat - 48)) :: bytes r else one a :: bytes (b :: c :: r)
+  | '\\' :: a :: r => one a :: bytes r
+  | c :: r => (String.toUTF8 c.toString).toList.map (·.toNat) ++ bytes r
+  | [] => []
+where
+  one (a : Char) : Nat := match a with | 'n' => 10 | 't' => 9 | 'r' => 13 | '0' => 0 | 'e' => 27 | 'b' => 8 | 'f' => 12 | a => a.toNat
+  hex (a : Char) : Nat := if a.isDigit then a.toNat - 48 else (a.toLower.toNat - 87)
+/-- The numbers of texts are past the ones of 64 bits. -/
+def bytesCode (l : List Nat) : T := s!"({l.foldl (fun n b => n * 256 + b) 1 + 18446744073709551616} : Int)"
+def textCode (s : String) : T := bytesCode (bytes ((s.drop 1).dropRight 1).toList)
+
+/-- One text after another. It is the same however the parts are put together, so it is written from the right, and texts that are known become one. -/
+partial def catT (a b : T) : T :=
+  let lit (t : T) : Option Nat := if t.startsWith "(" && t.endsWith " : Int)" then ((t.drop 1).dropRight 7).toNat? else none
+  let two (t : T) : Option (T × T) := if t.startsWith "(F_cat " then match (callsIn t).getLast? with | some (_, [x, y]) => some (x, y) | _ => none else none
+  let base := 18446744073709551616
+  -- the bytes of a known text are the digits after a first 1
+  let rec size (n : Nat) : Nat := if n < 256 then 0 else 1 + size (n / 256)
+  let join (x y : Nat) : T := let y := y - base; s!"({(x - base) * 256 ^ size y + (y - 256 ^ size y) + base} : Int)"
+  match two a with
+  | some (x, y) => catT x (catT y b)
+  | none => match lit a, lit b, two b with
+    | some x, some y, _ => join x y
+    | some x, none, some (y, z) => if x == base + 1 then b else match lit y with | some y => s!"(F_cat {join x y} {z})" | none => s!"(F_cat {a} {b})"
+    | some x, none, none => if x == base + 1 then b else s!"(F_cat {a} {b})"
+    | none, some y, _ => if y == base + 1 then a else s!"(F_cat {a} {b})"
+    | _, _, _ => s!"(F_cat {a} {b})"
 
 partial def codeOf : V → T
   | .num s => s.text
   | .code c _ => c
-  | .recd l _ => s!"(F_mk_{"_".intercalate (l.map (·.1))} {" ".intercalate (l.map fun (_, v) => codeOf v)})"
+  | .recd l _ => let l := l.toArray.qsort (fun a b => a.1 < b.1) |>.toList; s!"(F_mk_{"_".intercalate (l.map (·.1))} {" ".intercalate (l.map fun (_, v) => codeOf v)})"
   | .con n l _ => s!"(F_con_{n} {" ".intercalate (if l.isEmpty then ["0"] else l.map codeOf)})"
 
 def isNum : V → Bool | .num _ => true | _ => false
@@ -178,14 +209,15 @@ def each (l : Ways α) (f : α → Except String (Ways β)) : Except String (Way
 
 /-- Builtins with no effect, and what they give. -/
 def builtins : List (String × Ty) := [("count", intT), ("str", .mk "str" []), ("bit_and", intT), ("bit_or", intT), ("bit_xor", intT), ("bit_shl", intT),
-  ("bit_shr", intT), ("slice", unknown), ("at", unknown), ("contains", .mk "bool" []), ("starts_with", .mk "bool" []), ("ends_with", .mk "bool" [])]
+  ("bit_shr", intT), ("slice", unknown), ("at", unknown), ("contains", .mk "bool" []), ("starts_with", .mk "bool" []), ("ends_with", .mk "bool" []),
+  ("chr", .mk "str" []), ("ord", intT)]
 
 def consOf (cx : Ctx) (c : String) : Option (String × Decl) := cx.types.find? fun (_, d) => d.cons.any (·.1 == c)
 
 partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Except String (Ways V)
   | .num n => return [([], .num (.ofInt n))]
   | .tru b => return [([], .num (.ofInt (if b then 1 else 0)))]
-  | .str s => return [([], .code (textCode s) (.mk "str" []))]
+  | .str s => if s.contains '{' then throw "a text with a value in it" else return [([], .code (textCode s) (.mk "str" []))]
   | .var v => match env.lookup v with
     | some t => return [([], t)]
     | none => match consOf cx v with
@@ -218,8 +250,9 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
         return if o == "==" then two e n else two n e
       if o == "+" && !(isNum x || isNum y) then
         let t := match x, y with | .code _ (.mk "str" []), _ | _, .code _ (.mk "str" []) => Ty.mk "str" [] | _, _ => .mk "" []
-        if t == .mk "" [] then throw "a sum of two values whose type is not known"
-        return [([], .code s!"(F_cat {codeOf x} {codeOf y})" t)]
+        -- the sum of two numbers, or one text after the other: which of the two is not known
+        if t == .mk "" [] then return [([], .code s!"(F_plus {codeOf x} {codeOf y})" unknown)]
+        return [([], .code (catT (codeOf x) (codeOf y)) t)]
       let x ← asNum x; let y ← asNum y
       let sum (r : Sum) : Ways V := [([fits r], .num r)]
       let cmp (s n : T) := two s!"({x.text} {s} {y.text})" s!"({x.text} {n} {y.text})"
@@ -265,7 +298,7 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
       | some g =>
         if g.params.length ≠ xs.length then throw s!"{f} with another number of things"
         -- a function that calls itself is opened only on a value whose constructor is in plain sight
-        if deep > 0 && (cx.plain.any (·.name == f) || xs.any fun x => match x with | .con .. => true | _ => false) then return ← eval cx (deep - 1) (g.params.zip xs) g.body
+        if deep > 0 && (cx.plain.any (·.name == f) || cx.onCon && xs.any fun x => match x with | .con .. => true | _ => false) then return ← eval cx (deep - 1) (g.params.zip xs) g.body
         return [([], made f g.ret)]
       | none => match f, xs with
         | "count", [.con n l _] =>
@@ -290,9 +323,9 @@ where
     match t with
     | .mk n l => match cx.types.lookup n with
       | some d => match d.fields.lookup f with
-        | some u => .ok (valueOf cx (Ty.put (d.params.zip l) u) s!"(F_fld_{n}_{f} {c})")
+        | some u => .ok (valueOf cx (Ty.put (d.params.zip l) u) s!"(F_fld_{f} {c})")
         | none => .error s!"the field {f}"
-      | none => .error s!"the field {f} of a value whose type is not known"
+      | none => .ok (.code s!"(F_fld_{f} {c})" unknown)
   /-- The arms one after the other; `no` says that the ones before were not taken. -/
   arms (env : List (String × V)) (l : List (String × List String × E)) (x : V) (no : List T) : Except String (Ways V) := do
     let (p, xs, e) :: rest := l | return []
