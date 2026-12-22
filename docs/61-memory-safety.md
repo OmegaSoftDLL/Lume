@@ -72,13 +72,28 @@ changes, which it reads and which it answers (`bo_*`, own_flow.src; the builtins
 - [O0001]: a use of a buffer that went to an `own` parameter.
 
 The answer of a change is the same owner, not a second one (`let b = buf_set(a, 0, 1)`), and `buf_copy(b, 0, b, 2, 4)` inside
-one buffer is defined. Where the program chooses the buffer when it runs (an element of a list taken by a number, what a
-function value answers), or where the buffer is a part more than three names deep in a record, code without annotations is
-accepted as it is: such an alias is not reported. A function that changes or answers more than 12 different parts of its
-parameters is known by the first name of each part, and its parts are then not told apart either. A function with a
+one buffer is defined. Taking the address of a buffer (`buf_addr`) counts as a change of it: anything may be written through
+an address.
+
+Where the program chooses the buffer when it runs (an element of a list taken by a number, what a function value answers,
+a part more than three names deep in a record) two places may hold one buffer and the compiler cannot know. It then asks
+the running program: when each of the two has a name of its own, made by one `let` or one parameter of the function, the
+function compares the two when the second name is made and stops with the message `'a' and 'b' of 'f' are the same buffer`
+before anything is changed (`bo_all`, `bo_gw`; a value that is no buffer passes). When one of the two has no name, it is
+refused with [O0013] or [O0011] where the change is plain to see: a builtin changes the buffer in that function
+(`buf_set(xs[i], 0, 1)` while `let b = xs[j]` is used after it), or two such places go to a function that changes its
+parameter itself (`cp(xs[i], xs[j])`); a task that changes such a place, and a `&mut` or `own` parameter that gets it, are
+refused in every case. What a function value answers is taken to hold the buffers of its arguments and of what the closure
+keeps. NOT covered: two places without names, both inside larger values, that go to a function which changes a buffer deep
+inside one parameter and uses a buffer deep inside another (the compile-time evaluator of the compiler itself keeps the
+buffers of the program it runs inside its values and shares them between its environments on purpose); a name bound more
+than once in a function (`var`, a `match` arm that binds it again) cannot carry the look and is refused instead. A function
+that changes or answers more than 12 different parts of its parameters is known by the first name of each part: its parts
+are then one place: two names that reach it get the look, and places without names fall under the case not covered. Functions that call each other are
+worked out together until nothing changes; a circle that is not settled after 200 rounds is refused with [O0013]. A function with a
 `b: &mut buf` parameter compares it with its other buffers when it is called and stops with a message when two are the
 same. `buf_shared` is made to be shared and is left out, as are `signal`, `cell` and arrays, whose purpose is a value several names change.
-Tests: `tests/conformance/stage1/ownership/buf_*.src`, `tests/runtime/buf_owner_ok.src`.
+Tests: `tests/conformance/stage1/ownership/buf_*.src`, `tests/runtime/buf_owner_ok.src`, `tests/runtime/buf_may_alias_ok.src`.
 
 ## 3. Data races
 
