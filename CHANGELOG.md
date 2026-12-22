@@ -18,6 +18,8 @@ Found by the tests of the join, fixed in it [572, 573]
 - The report of the optimizer stopped `lumec --facts-ask` on a function with two checks: the removal of proven checks was off in silence. The driver now says on the error output when a step of that pass stops.
 - The regions of an arena ([O0020]) follow the references made by `arena_take` and `arena_sub`; `arena_destroy(own a)` ends the arena on every path.
 - A resource given with `own` to a task (`s.spawn f(own h)`) or to a channel (`ch.send(own h)`) is given: both were refused. A record type written in an `own` parameter is followed field by field.
+- The ownership check looked at each argument of a call twice, and again at each level of a call inside a call: a large program with a resource type (std/arena brings one) and calls 40 deep did not end its check. Each argument is looked at once [582].
+- A value read through a guard with a written plain type (`let v: int = g.get()`) is a copy and may be used after the guard is dropped [582].
 - `tests/runtime/with_alloc_ok.src` counts the locked pages of the whole process on Windows, as `VmLck` on Linux.
 
 Memory
