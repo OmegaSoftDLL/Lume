@@ -92,8 +92,702 @@ fn dfe_nfn(prog, n) = match prog
     Nil        => n
     Cons(h, t) => dfe_nfn(t, n + dfe_nfn1(h))
 fn dfe_note(prog, out) = if os_getenv("LUME_TIMINGS") == "" or os_getenv("LUME_TIMINGS") == "0" then out else let z = fs_append_sync("/dev/stderr", "lume: timing:   functions compiled: " + str(dfe_nfn(out, 0)) + " of " + str(dfe_nfn(prog, 0)) + " (the others are reached by nothing)\n") in out
-fn dfe_prog(prog) = if dfe_on() == false then prog else let live = dfe_reach(dfe_roots(prog, dfe_attr(prog, Nil), Nil), dfe_fns(prog, Nil), Nil) in dfe_note(prog, dfe_keep(prog, live))
+fn dfe_prog(prog) = if dfe_on() == false then prog else let live = dfe_reach(dfe_roots(prog, dfe_attr(prog, Nil), Nil), dfe_fns(prog, Nil), Nil) in let out = dfe_note(prog, dfe_keep(prog, live)) in let z = (if opr_on() == 0 then 0 else dfe_tell(out, pck_refs_prog(out, Nil), dfe_texts(out, Nil))) in pck_ast("dead-functions", prog, out)
+## for the report: a function kept though no call and no use of its name reaches it, only a text of the program that is its name
+## (a form that names a function by a text keeps it; a text that happens to be the name of a function keeps it too)
+fn dfe_tx(e, acc) = match e
+    Str(v)          => if count(v) > 0 and count(v) <= 96 then sm_put(acc, v, 1) else acc
+    Call(nm, args)  => dfe_txs(args, acc)
+    Bin(op, l, r)   => dfe_tx(l, dfe_tx(r, acc))
+    If(c, t, x)     => dfe_tx(x, dfe_tx(t, dfe_tx(c, acc)))
+    LetIn(nm, v, b) => dfe_tx(b, dfe_tx(v, acc))
+    Rec(items)      => dfe_txi(items, acc)
+    RecT(tn, items) => dfe_txi(items, acc)
+    Field(o, k)     => dfe_tx(o, acc)
+    Match(sc, arms) => dfe_txa(arms, dfe_tx(sc, acc))
+    _               => acc
+fn dfe_txs(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => dfe_txs(t, dfe_tx(h, acc))
+fn dfe_txi(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => dfe_txi(t, dfe_tx(h.val, acc))
+fn dfe_txa(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => dfe_txa(t, dfe_tx(h.body, acc))
+fn dfe_texts1(st, acc) = match st
+    Fn(nm, ps, body) => if dfe_disp(nm) then acc else dfe_tx(body, acc)
+    Print(v)         => dfe_tx(v, acc)
+    ExprS(v)         => dfe_tx(v, acc)
+    _                => acc
+fn dfe_texts(prog, acc) = match prog
+    Nil        => acc
+    Cons(h, t) => dfe_texts(t, dfe_texts1(h, acc))
+fn dfe_tell1(st, refs, texts) = match st
+    Fn(nm, ps, body) => if sm_has(texts, nm) == 1 and sm_has(refs, nm) == 0 and dfe_pre(nm, "__") == false then opr_say("dead-functions", nm, "kept only because a text of the program is its name (nothing calls it and nothing uses its name)") else 0
+    _                => 0
+fn dfe_tell(prog, refs, texts) = match prog
+    Nil        => 0
+    Cons(h, t) => let z = dfe_tell1(h, refs, texts) in dfe_tell(t, refs, texts)
+
 fn lumec_compile(src) / {io, fs} = lgen_src(dfe_prog(nf_late(lumec_expand(src))), src)
+## --- a check after each pass (ledger 491, R18) ------------------------------------------------------------------------------
+## With LUME_CHECK_PASSES=on (the driver sets it for `lume build --check-passes`) the result of every pass that rewrites the program is
+## compared with what the pass was given, by code that shares nothing with the pass:
+##   dead-functions  every function that is gone is named by nothing that is left (names read again by pck_refs, a walk of its own);
+##                   a function that stays has the body it had (a dispatcher may lose arms: it is run as below);
+##   dispatcher      the tree of `<` and `==` is run for every closure number written in the chain it replaces, and for one below and
+##                   one above them: it must reach the same call with the same arguments;
+##   inline, record-split   every function whose body changed is run in both forms, in the program before and in the program after,
+##                   on inputs made from its own numbers and texts and from the limits of a small integer and of 64 bits; a parameter
+##                   whose fields are read gets a record of those fields;
+## Half of the inputs are values nobody knows (a parameter as it is): then a field read, an operator and a question (`if`, `match`)
+## give values written as what was done, a question is answered by a number made of the value asked about (pck_vh), and two runs
+## agree when they did the same things to the same values in the same order.
+##   fold            (the constant folding, the renaming and the names kept in a function's own frame, done for each function before
+##                   its code is made) the body before and after is run with every call left as an unknown value.
+## To run a form is pck_ev below: integers that stop at 64 bits as the runtime does, texts, records, constructors and `match`. A call
+## it does not know (a builtin, the runtime) gives a value nobody knows and is written in the trace of the run with its arguments: two
+## runs agree when they give the same value, stop the same way AND made the same calls with the same arguments in the same order.
+## A run that needs to look inside such a value, or that takes more than its number of steps, says nothing (neither same nor different).
+## So the answer for a function is one of: `ok N` (N inputs ran to the end in both forms and agreed), `not-checked <why>` (no input
+## did: the reason of the first one), `refused` (one input gave two answers). A refusal stops the compilation ([C0014]: the pass, the
+## function, the input and the two answers); with LUME_CHECK_PASSES=keep the function keeps the form it had before the pass (the whole
+## program for dead-functions) and the compilation goes on. Each answer is a line of the file LUME_CHECK_REPORT names.
+## This is a test on chosen inputs, not a proof: it is what can be had for every function of every program; the proof for the functions
+## of the integer fragment is `ltv` over the code that is assembled (the driver runs it after this, on the same build).
+## LUME_PCK_BREAK=<pass> (tests only, heard only while the check is on) spoils the result of that pass before it is checked.
+fn pck_on() = if os_getenv("LUME_CHECK_PASSES") == "" then 0 else 1
+fn pck_keep() = if os_getenv("LUME_CHECK_PASSES") == "keep" then 1 else 0
+fn pck_break(pass) = if os_getenv("LUME_PCK_BREAK") == pass then 1 else 0
+## (the run that only asks the questions of the proven checks makes the same checks, so that both runs keep the same forms, and writes no line)
+fn pck_log(pass, nm, verdict, detail) = let f = os_getenv("LUME_CHECK_REPORT") in if f == "" or (os_arg_count() >= 2 and os_arg_at(1) == "--facts-ask") then 0 else fs_append_sync(f, pass + "\t" + nm + "\t" + verdict + "\t" + detail + "\n")
+fn pck_stop(pass, nm, diff) = let z = pck_log(pass, nm, "refused", diff) in if pck_keep() == 1 then 0 else ctfail("lumec: [C0014] the check after the pass `" + pass + "` refuses `" + nm + "`: " + diff + "\n")
+
+## --- a form as a text: two forms are the same exactly when their texts are (a node this does not know is written `(?)`, and a body
+##     with one is never called unchanged)
+fn pck_ser(e, acc) = match e
+    Num(n)          => Cons("(n " + str(n) + ")", acc)
+    Str(v)          => Cons("(s " + lcs_atom(v) + ")", acc)
+    Var(x)          => Cons("(v " + lcs_atom(x) + ")", acc)
+    Bin(op, l, r)   => Cons(")", pck_ser(r, pck_ser(l, Cons("(b " + lcs_atom(op) + " ", acc))))
+    If(c, t, e2)    => Cons(")", pck_ser(e2, pck_ser(t, pck_ser(c, Cons("(i ", acc)))))
+    LetIn(nm, v, b) => Cons(")", pck_ser(b, pck_ser(v, Cons("(l " + lcs_atom(nm) + " ", acc))))
+    Call(nm, args)  => Cons(")", pck_sers(args, Cons("(c " + lcs_atom(nm) + " ", acc)))
+    Rec(items)      => Cons(")", pck_seri(items, Cons("(r ", acc)))
+    RecT(tn, items) => Cons(")", pck_seri(items, Cons("(rt " + lcs_atom(tn) + " ", acc)))
+    Field(o, k)     => Cons(" " + lcs_atom(k) + ")", pck_ser(o, Cons("(f ", acc)))
+    Match(sc, arms) => Cons(")", pck_sera(arms, pck_ser(sc, Cons("(m ", acc))))
+    OwnE(i)         => Cons(")", pck_ser(i, Cons("(own ", acc)))
+    MutE(i)         => Cons(")", pck_ser(i, Cons("(mut ", acc)))
+    _               => Cons("(?)", acc)
+fn pck_sers(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pck_sers(t, pck_ser(h, acc))
+fn pck_seri(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pck_seri(t, pck_ser(h.val, Cons(lcs_atom(h.key) + " ", acc)))
+fn pck_sera(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pck_sera(t, pck_ser(h.body, Cons(pck_pat(h.pat) + " ", acc)))
+fn pck_pat(p) = match p
+    PBind(nm)      => "(pb " + lcs_atom(nm) + ")"
+    PCons(tag, xs) => "(pc " + lcs_atom(tag) + pck_pats(xs) + ")"
+    PInt(n)        => "(pi " + str(n) + ")"
+    PStr(v)        => "(ps " + lcs_atom(v) + ")"
+    PWild          => "(pw)"
+    _              => "(?)"
+fn pck_pats(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => " " + pck_pat(h) + pck_pats(t)
+fn pck_hasq(s, i, n) = if i + 3 > n then 0 else if ord_at(s, i) == 40 and ord_at(s, i + 1) == 63 and ord_at(s, i + 2) == 41 then 1 else pck_hasq(s, i + 1, n)
+fn pck_text(e) = joinall(own rev(pck_ser(e, Nil)))
+fn pck_ptext(ps) = lcs_strs(ps)
+
+## --- the names a form uses: a call, a name read, a closure made, a cleanup pushed (what must still be defined after a pass)
+fn pck_refs(e, acc) = match e
+    Var(x)          => sm_put(acc, x, 1)
+    Call(nm, args)  => pck_refsl(args, pck_refs_push(nm, args, sm_put(acc, nm, 1)))
+    Bin(op, l, r)   => pck_refs(r, pck_refs(l, acc))
+    If(c, t, e2)    => pck_refs(e2, pck_refs(t, pck_refs(c, acc)))
+    LetIn(nm, v, b) => pck_refs(b, pck_refs(v, acc))
+    Rec(items)      => pck_refsi(items, pck_refs_cl(items, acc))
+    RecT(tn, items) => pck_refsi(items, pck_refs_cl(items, acc))
+    Field(o, k)     => pck_refs(o, acc)
+    Match(sc, arms) => pck_refsa(arms, pck_refs(sc, acc))
+    OwnE(i)         => pck_refs(i, acc)
+    MutE(i)         => pck_refs(i, acc)
+    _               => acc
+fn pck_refs_push(nm, args, acc) = if nm != "__lume_cu_push" then acc else pck_refs_push2(args, acc)
+fn pck_refs_push2(args, acc) = match args
+    Cons(Num(id), t) => sm_put(sm_put(acc, "__cleanup_" + str(id), 1), "__lume_p_cu_end", 1)
+    _                => acc
+fn pck_refs_cl(items, acc) = let fid = afn_rec_fnid(items) in if fid >= 0 then sm_put(sm_put(acc, "__fnval_" + str(fid), 1), "__lambda_" + str(fid), 1) else acc
+fn pck_refsl(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pck_refsl(t, pck_refs(h, acc))
+fn pck_refsi(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pck_refsi(t, pck_refs(h.val, acc))
+fn pck_refsa(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pck_refsa(t, pck_refs(h.body, acc))
+fn pck_refs_st(st, acc) = match st
+    Fn(nm, ps, body) => pck_refs(body, acc)
+    Print(v)         => pck_refs(v, acc)
+    ExprS(v)         => pck_refs(v, acc)
+    _                => acc
+fn pck_refs_prog(prog, acc) = match prog
+    Nil        => acc
+    Cons(h, t) => pck_refs_prog(t, pck_refs_st(h, acc))
+
+## --- values and runs. A value: {t: 1 integer / 2 text / 3 record / 4 constructor / 5 unknown (the answer of a call nobody looked
+##     into) / 6 an operator over such answers (s the operator, fs its two sides), i, s, fs: the fields {key, val}, or the arguments with the key ""}. A run: {st: 0 a value / 1 the program stops /
+##     2 this cannot be told (v.s says why) / 3 too many steps, v, f: steps left, tr: the calls made, last first}
+fn pck_vi(n) = {t: 1, i: n, s: "", fs: Nil}
+fn pck_vs(s) = {t: 2, i: 0, s: s, fs: Nil}
+fn pck_vr(fs) = {t: 3, i: pck_hrec(fs, 3), s: "", fs: fs}
+fn pck_vc(tag, fs) = {t: 4, i: pck_vh_l(fs, count(tag) * 131 + pck_c0(tag) + 4), s: tag, fs: fs}
+fn pck_v6(s, fs) = {t: 6, i: pck_vh_l(fs, count(s) * 131 + pck_c0(s) + 6), s: s, fs: fs}
+## the number of a record does not depend on the order of its fields
+fn pck_hrec(fs, h) = match fs
+    Nil        => h
+    Cons(f, t) => pck_hrec(t, (h + (count(f.key) * 131 + pck_c0(f.key)) * 31 + pck_vh(f.val)) % 1000000007)
+fn pck_vu(k) = {t: 5, i: k, s: "", fs: Nil}
+fn pck_r(st, v, f, tr) = {st: st, v: v, f: f, tr: tr}
+fn pck_unk(why, r) = {st: 2, v: pck_vs(why), f: r.f, tr: r.tr}
+fn pck_trap(why, r) = {st: 1, v: pck_vs(why), f: r.f, tr: r.tr}
+fn pck_val(v, r) = {st: 0, v: v, f: r.f, tr: r.tr}
+fn pck_fget(fs, k) = match fs
+    Nil        => Nil
+    Cons(h, t) => if h.key == k then Cons(h.val, Nil) else pck_fget(t, k)
+## two values are the same: their numbers first (a value keeps the number made of its parts, so this costs nothing), then their
+## parts ten levels down; below that the numbers alone are believed (a value nobody knows may hold the same part many times over,
+## and to walk every copy would never end)
+fn pck_veq(a, b) = pck_veqd(a, b, 10)
+fn pck_veqd(a, b, d) = if a.t != b.t then 0 else if a.t == 1 or a.t == 5 then (if a.i == b.i then 1 else 0) else if a.t == 2 then (if a.s == b.s then 1 else 0) else if a.i != b.i then 0 else if d <= 0 then 1 else if a.t == 3 then (if len(a.fs) == len(b.fs) then pck_veq_rec(a.fs, b.fs, d - 1) else 0) else if a.s != b.s then 0 else pck_veq_l(a.fs, b.fs, d - 1)
+fn pck_veq_rec(xs, bs, d) = match xs
+    Nil        => 1
+    Cons(h, t) => if pck_veq_one(h.val, pck_fget(bs, h.key), d) == 0 then 0 else pck_veq_rec(t, bs, d)
+fn pck_veq_one(v, got, d) = match got
+    Nil        => 0
+    Cons(w, r) => pck_veqd(v, w, d)
+fn pck_veq_l(xs, ys, d) = match xs
+    Nil        => if isnil(ys) == 1 then 1 else 0
+    Cons(h, t) => pck_veq_l2(h, t, ys, d)
+fn pck_veq_l2(h, t, ys, d) = match ys
+    Nil        => 0
+    Cons(g, u) => if pck_veqd(h.val, g.val, d) == 0 then 0 else pck_veq_l(t, u, d)
+fn pck_vshow(v, d) = if v.t == 1 then str(v.i) else if v.t == 5 and v.i < 0 then "<parameter " + str(0 - v.i) + ">" else if v.t == 2 then "\"" + (if count(v.s) > 40 then slice(v.s, 0, 40) + ".." else v.s) + "\"" else if v.t == 5 then "<the answer of call " + str(v.i) + ">" else if d <= 0 then ".." else if v.t == 3 then "{" + pck_vshow_l(v.fs, d - 1, "") + "}" else v.s + (if isnil(v.fs) == 1 then "" else "(" + pck_vshow_l(v.fs, d - 1, "") + ")")
+fn pck_vshow_l(fs, d, sep) = match fs
+    Nil        => ""
+    Cons(h, t) => sep + (if h.key == "" then "" else h.key + ": ") + pck_vshow(h.val, d) + pck_vshow_l(t, d, ", ")
+fn pck_lookup(env, x) = match env
+    Nil        => Nil
+    Cons(h, t) => if h.k == x then Cons(h.v, Nil) else pck_lookup(t, x)
+fn pck_truth(v, sd) = if v.t == 1 then (if v.i != 0 then 1 else 0) else if v.t >= 5 then (pck_vh(v) + sd) % 2 else 0 - 1
+## a number made of a value: the answer of a question about a value nobody knows is taken from it, so the same question about the
+## same value has the same answer in both forms
+fn pck_vh(v) = if v.t == 1 then (if v.i < 0 then 0 - (v.i % 1000003) else v.i % 1000003) + 1 else if v.t == 2 then count(v.s) * 31 + 2 else if v.t == 5 then (v.i + 1000) * 7919 % 1000003 + 3 else v.i
+fn pck_c0(s) = if count(s) > 0 then ord_at(s, count(s) - 1) else 0
+fn pck_vh_l(fs, h) = match fs
+    Nil        => h
+    Cons(f, t) => pck_vh_l(t, (h * 31 + pck_vh(f.val)) % 1000000007)
+fn pck_sym1(op, x) = pck_v6(op, Cons({key: "", val: x}, Nil))
+
+## c = {env, fm: the functions of the program by name ({ps, body}), sym: 1 every call is left unknown, d: how many calls deep it may still go}
+fn pck_ev(e, c, r) = if r.st != 0 then r else if r.f <= 0 then {st: 3, v: pck_vi(0), f: 0, tr: r.tr} else pck_ev1(e, c, {st: 0, v: r.v, f: r.f - 1, tr: r.tr})
+fn pck_ev1(e, c, r) = match e
+    Num(n)          => pck_val(pck_vi(n), r)
+    Str(s)          => pck_val(pck_vs(s), r)
+    Var(x)          => pck_var(x, pck_lookup(c.env, x), r)
+    Bin(op, l, x)   => if op == "and" or op == "or" then pck_sc(op, pck_ev(l, c, r), x, c) else pck_bin(op, pck_ev(l, c, r), x, c)
+    If(k, t, e2)    => pck_if(pck_ev(k, c, r), t, e2, c)
+    LetIn(nm, v, b) => pck_let(nm, pck_ev(v, c, r), b, c)
+    Rec(items)      => pck_rec(items, c, r, Nil)
+    RecT(tn, items) => pck_rec(items, c, r, Nil)
+    Field(o, k)     => pck_fld(pck_ev(o, c, r), k)
+    Call(nm, args)  => pck_call(nm, args, c, r)
+    Match(sc, arms) => pck_match(pck_ev(sc, c, r), arms, c)
+    OwnE(i)         => pck_ev(i, c, r)
+    MutE(i)         => pck_ev(i, c, r)
+    _               => pck_unk("it has " + opr_kind(e), r)
+fn pck_var(x, got, r) = match got
+    Cons(v, t) => pck_val(v, r)
+    Nil        => if x == "true" then pck_val(pck_vi(1), r) else if x == "false" then pck_val(pck_vi(0), r) else if isctor(x) then pck_val(pck_vc(x, Nil), r) else pck_val(pck_v6("@" + x, Nil), r)
+fn pck_sc(op, a, x, c) = if a.st != 0 then a else let t = pck_truth(a.v, c.sd) in if t < 0 then pck_unk("a condition is not a number", a) else if (op == "and") == (t == 0) then pck_val(pck_vi(t), a) else pck_sc2(pck_ev(x, c, a), c.sd)
+fn pck_sc2(b, sd) = if b.st != 0 then b else let t = pck_truth(b.v, sd) in if t < 0 then pck_unk("a condition is not a number", b) else pck_val(pck_vi(t), b)
+fn pck_bin(op, a, x, c) = if a.st != 0 then a else pck_bin2(op, a.v, pck_ev(x, c, a))
+fn pck_b(x) = if x then 1 else 0
+fn pck_bin2(op, x, b) = if b.st != 0 then b else let y = b.v in if x.t == 1 and y.t == 1 then pck_arith(op, x.i, y.i, b) else if x.t == 2 and y.t == 2 then (if op == "+" then pck_val(pck_vs(x.s + y.s), b) else if op == "==" then pck_val(pck_vi(pck_b(x.s == y.s)), b) else if op == "!=" then pck_val(pck_vi(pck_b(x.s != y.s)), b) else pck_unk("the operator " + op + " on texts", b)) else if (x.t >= 5 or y.t >= 5) and pck_veq(x, y) == 1 and (op == "==" or op == "<=" or op == ">=" or op == "!=" or op == "<" or op == ">") then pck_val(pck_vi(pck_b(op == "==" or op == "<=" or op == ">=")), b) else if x.t >= 5 or y.t >= 5 then pck_val(pck_v6(op, Cons({key: "", val: x}, Cons({key: "", val: y}, Nil))), b) else if (op == "==" or op == "!=") and x.t == y.t then pck_val(pck_vi(pck_b((pck_veq(x, y) == 1) == (op == "=="))), b) else pck_unk("the operator " + op + " on values that are not two numbers or two texts", b)
+fn pck_arith(op, x, y, b) = if op == "+" then (if vlin_add_ovf(x, y) == 1 then pck_trap("overflow", b) else pck_val(pck_vi(x + y), b)) else if op == "-" then (if vlin_sub_ovf(x, y) == 1 then pck_trap("overflow", b) else pck_val(pck_vi(x - y), b)) else if op == "*" then (if vlin_mul_ovf(x, y) == 1 then pck_trap("overflow", b) else pck_val(pck_vi(x * y), b)) else if op == "/" or op == "%" then (if y == 0 then pck_trap("division by zero", b) else if x == vlin_min_int() and y == 0 - 1 then pck_trap("overflow", b) else pck_val(pck_vi(if op == "/" then x / y else x % y), b)) else if op == "==" then pck_val(pck_vi(pck_b(x == y)), b) else if op == "!=" then pck_val(pck_vi(pck_b(x != y)), b) else if op == "<" then pck_val(pck_vi(pck_b(x < y)), b) else if op == "<=" then pck_val(pck_vi(pck_b(x <= y)), b) else if op == ">" then pck_val(pck_vi(pck_b(x > y)), b) else if op == ">=" then pck_val(pck_vi(pck_b(x >= y)), b) else pck_unk("the operator " + op, b)
+fn pck_if(k, t, e2, c) = if k.st != 0 then k else let v = pck_truth(k.v, c.sd) in if v < 0 then pck_unk("a condition is not a number", k) else if v == 1 then pck_ev(t, c, k) else pck_ev(e2, c, k)
+fn pck_let(nm, v, b, c) = if v.st != 0 then v else pck_ev(b, {env: Cons({k: nm, v: v.v}, c.env), fm: c.fm, sym: c.sym, d: c.d, sd: c.sd, ex: c.ex}, v)
+fn pck_rec(items, c, r, acc) = match items
+    Nil        => pck_val(pck_vr(rev(acc)), r)
+    Cons(h, t) => let v = pck_ev(h.val, c, r) in if v.st != 0 then v else pck_rec(t, c, v, Cons({key: h.key, val: v.v}, acc))
+fn pck_fld(o, k) = if o.st != 0 then o else if o.v.t >= 5 then pck_val(pck_sym1("." + k, o.v), o) else if o.v.t != 3 then pck_unk("it reads the field " + k + " of a value that is not a record", o) else pck_fld2(o, k, pck_fget(o.v.fs, k))
+fn pck_fld2(o, k, got) = match got
+    Nil        => pck_unk("it reads the field " + k + " of a record without it", o)
+    Cons(v, t) => pck_val(v, o)
+## the arguments, left to right: {r, vs (last first)}
+fn pck_args(xs, c, r, acc) = match xs
+    Nil        => {r: r, vs: acc}
+    Cons(h, t) => let v = pck_ev(h, c, r) in if v.st != 0 then {r: v, vs: acc} else pck_args(t, c, v, Cons({key: "", val: v.v}, acc))
+fn pck_call(nm, args, c, r) = let a = pck_args(args, c, r, Nil) in if a.r.st != 0 then a.r else pck_call1(nm, rev(a.vs), c, a.r, pck_lookup(c.env, nm))
+## a function held in a name is called: nobody looks into it, and the trace has the value that was called
+fn pck_call1(nm, vs, c, r, got) = match got
+    Nil        => pck_call2(nm, vs, c, r)
+    Cons(f, t) => pck_ext("(call)", Cons({key: "", val: f}, vs), r)
+fn pck_call2(nm, vs, c, r) = if isctor(nm) then pck_val(pck_vc(nm, vs), r) else if nm == "_tylist_" or nm == "_constlist_" then pck_val(pck_mklist(vs), r) else if nm == "_rshape_" or nm == "_rlshape_" then pck_val(pck_vi(pck_shape(nm, vs)), r) else if nm == "ctfail" then pck_trap("ctfail", r) else if nm == "__lume_rec_update" or nm == "lidx" then pck_pure(nm, vs, c, r, pck_pure1(nm, vs)) else pck_call2b(nm, vs, c, r)
+fn pck_call2b(nm, vs, c, r) = if c.sym == 1 then pck_ext(nm, vs, r) else pck_call3(nm, vs, c, r, sm_get(c.fm, nm))
+fn pck_call3(nm, vs, c, r, got) = match got
+    Nil        => pck_ext(nm, vs, r)
+    Cons(f, t) => if sm_has(c.ex, nm) == 0 then pck_ext(nm, vs, r) else if len(f.ps) != len(vs) then pck_unk("it calls " + nm + " with another number of arguments", r) else if c.d <= 0 then pck_unk("its calls go deeper than the check follows", r) else pck_ev(f.body, {env: pck_bindps(f.ps, vs), fm: c.fm, sym: 0, d: c.d - 1, sd: c.sd, ex: c.ex}, r)
+## `{r with k: v}` and `xs[i]` have no effect, and the inliner works them out when it knows the record or the list: so they are
+## worked out here too when their operands are known, and are a value written as what was done when the record is not known.
+## p = {ok, v}; when it cannot be told (a list nobody knows, an index outside it) the call is left as any other call
+fn pck_pure(nm, vs, c, r, p) = if p.ok == 1 then pck_val(p.v, r) else pck_call2b(nm, vs, c, r)
+fn pck_pure1(nm, vs) = match vs
+    Cons(a, Cons(b, Nil)) => if nm == "__lume_rec_update" then (if a.val.t == 3 and b.val.t == 3 then {ok: 1, v: pck_vr(pck_upd(a.val.fs, b.val.fs))} else if a.val.t >= 5 and b.val.t == 3 then {ok: 1, v: pck_v6("with", vs)} else {ok: 0, v: pck_vi(0)}) else if b.val.t == 1 and b.val.i >= 0 and b.val.i < pck_cells(a.val, 0) then {ok: 1, v: pck_cell(a.val, b.val.i)} else {ok: 0, v: pck_vi(0)}
+    _                     => {ok: 0, v: pck_vi(0)}
+fn pck_upd(fs, us) = match fs
+    Nil        => pck_upd_new(us)
+    Cons(h, t) => Cons({key: h.key, val: pck_upd1(h.val, pck_fget(us, h.key))}, pck_upd(t, pck_upd_drop(us, h.key)))
+fn pck_upd1(v, got) = match got
+    Nil        => v
+    Cons(w, t) => w
+fn pck_upd_drop(us, k) = match us
+    Nil        => Nil
+    Cons(h, t) => if h.key == k then pck_upd_drop(t, k) else Cons(h, pck_upd_drop(t, k))
+fn pck_upd_new(us) = match us
+    Nil        => Nil
+    Cons(h, t) => Cons(h, pck_upd_new(t))
+fn pck_cell(v, i) = if i <= 0 then pck_first(v.fs) else pck_cell(pck_second(v.fs), i - 1)
+fn pck_first(fs) = match fs
+    Cons(a, t) => a.val
+    _          => pck_vi(0)
+## a list written in the program is its cells
+fn pck_mklist(vs) = match vs
+    Nil        => pck_vc("Nil", Nil)
+    Cons(h, t) => pck_vc("Cons", Cons(h, Cons({key: "", val: pck_mklist(t)}, Nil)))
+## the question the record split asks before it takes its own path: is this a record of these fields, a list of this many cells?
+## A value nobody knows is taken not to be one: it goes the way of the function as it was written.
+fn pck_shape(nm, vs) = match vs
+    Cons(a, Cons(b, Nil)) => if nm == "_rshape_" then (if a.val.t == 3 and b.val.t == 3 and len(a.val.fs) == len(b.val.fs) and pck_keys_in(b.val.fs, a.val.fs) == 1 then 1 else 0) else if b.val.t == 1 and pck_cells(a.val, 0) == b.val.i then 1 else 0
+    _                     => 0
+fn pck_keys_in(ks, fs) = match ks
+    Nil        => 1
+    Cons(h, t) => if isnil(pck_fget(fs, h.key)) == 1 then 0 else pck_keys_in(t, fs)
+fn pck_cells(v, n) = if v.t != 4 then 0 - 1 else if v.s == "Nil" and isnil(v.fs) == 1 then n else if v.s == "Cons" and len(v.fs) == 2 then pck_cells(pck_second(v.fs), n + 1) else 0 - 1
+fn pck_second(fs) = match fs
+    Cons(a, Cons(b, t)) => b.val
+    _                   => pck_vi(0)
+## a call nobody looks into: it is written in the trace, and its answer is a value of its own
+fn pck_ext(nm, vs, r) = let k = len(r.tr) in {st: 0, v: pck_vu(k), f: r.f, tr: Cons(pck_vc(nm, vs), r.tr)}
+fn pck_bindps(ps, vs) = match ps
+    Nil        => Nil
+    Cons(p, t) => pck_bindps2(p, t, vs)
+fn pck_bindps2(p, t, vs) = match vs
+    Nil        => Nil
+    Cons(v, u) => Cons({k: p, v: v.val}, pck_bindps(t, u))
+fn pck_match(s, arms, c) = if s.st != 0 then s else if s.v.t >= 5 then pck_arm_sym(s.v, arms, (pck_vh(s.v) + c.sd) % (if len(arms) > 0 then len(arms) else 1), c, s) else pck_arms(s.v, arms, c, s)
+## a match on a value nobody knows takes the arm its number says, and the names of the pattern are the parts of that value
+fn pck_arm_sym(v, arms, k, c, r) = match arms
+    Nil        => pck_trap("no match arm", r)
+    Cons(h, t) => if k > 0 then pck_arm_sym(v, t, k - 1, c, r) else pck_ev(h.body, {env: pck_psym(h.pat, v, c.env), fm: c.fm, sym: c.sym, d: c.d, sd: c.sd, ex: c.ex}, r)
+fn pck_psym(p, v, env) = match p
+    PBind(nm)      => Cons({k: nm, v: v}, env)
+    PCons(tag, xs) => pck_psyms(xs, tag, 0, v, env)
+    _              => env
+fn pck_psyms(xs, tag, i, v, env) = match xs
+    Nil        => env
+    Cons(p, t) => pck_psyms(t, tag, i + 1, v, pck_psym(p, pck_sym1("#" + tag + "." + str(i), v), env))
+fn pck_arms(v, arms, c, r) = match arms
+    Nil        => pck_trap("no match arm", r)
+    Cons(h, t) => let m = pck_pm(h.pat, v, {ok: 1, env: c.env}) in if m.ok == 2 then pck_unk("a pattern the check does not read", r) else if m.ok == 1 then pck_ev(h.body, {env: m.env, fm: c.fm, sym: c.sym, d: c.d, sd: c.sd, ex: c.ex}, r) else pck_arms(v, t, c, r)
+## m = {ok: 1 it matches so far / 0 it does not / 2 cannot be told, env}
+fn pck_pm(p, v, m) = if m.ok != 1 then m else pck_pm1(p, v, m)
+fn pck_pm1(p, v, m) = match p
+    PBind(nm)      => {ok: 1, env: Cons({k: nm, v: v}, m.env)}
+    PWild          => m
+    PInt(n)        => if v.t == 1 then {ok: pck_b(v.i == n), env: m.env} else {ok: 2, env: m.env}
+    PStr(s)        => if v.t == 2 then {ok: pck_b(v.s == s), env: m.env} else {ok: 2, env: m.env}
+    PCons(tag, xs) => if v.t != 4 then {ok: 2, env: m.env} else if v.s != tag or len(xs) != len(v.fs) then {ok: 0, env: m.env} else pck_pms(xs, v.fs, m)
+    _              => {ok: 2, env: m.env}
+fn pck_pms(xs, fs, m) = match xs
+    Nil        => m
+    Cons(p, t) => pck_pms2(p, t, fs, m)
+fn pck_pms2(p, t, fs, m) = match fs
+    Nil        => {ok: 0, env: m.env}
+    Cons(f, u) => pck_pms(t, u, pck_pm(p, f.val, m))
+
+## --- inputs: the numbers and the texts a body writes, those numbers one up and one down, and the limits
+fn pck_lits(e, a) = match e
+    Num(n)          => {ns: pck_addn(n, a.ns), ss: a.ss}
+    Str(s)          => {ns: a.ns, ss: (if len(a.ss) >= 3 or count(s) > 24 or omem(s, a.ss) == 1 then a.ss else Cons(s, a.ss))}
+    Bin(op, l, r)   => pck_lits(r, pck_lits(l, a))
+    If(c, t, e2)    => pck_lits(e2, pck_lits(t, pck_lits(c, a)))
+    LetIn(nm, v, b) => pck_lits(b, pck_lits(v, a))
+    Call(nm, args)  => pck_litsl(args, a)
+    Rec(items)      => pck_litsi(items, a)
+    RecT(tn, items) => pck_litsi(items, a)
+    Field(o, k)     => pck_lits(o, a)
+    Match(sc, arms) => pck_litsa(arms, pck_lits(sc, a))
+    _               => a
+fn pck_addn(n, ns) = if pck_hasn(ns, n) == 1 then ns else Cons(n, ns)
+fn pck_hasn(ns, n) = match ns
+    Nil        => 0
+    Cons(h, t) => if h == n then 1 else pck_hasn(t, n)
+fn pck_litsl(xs, a) = match xs
+    Nil        => a
+    Cons(h, t) => pck_litsl(t, pck_lits(h, a))
+fn pck_litsi(xs, a) = match xs
+    Nil        => a
+    Cons(h, t) => pck_litsi(t, pck_lits(h.val, a))
+fn pck_litsa(xs, a) = match xs
+    Nil        => a
+    Cons(h, t) => pck_litsa(t, pck_lits(h.body, a))
+## the fields read of the name p
+fn pck_flds(e, p, acc) = match e
+    Field(o, k)     => pck_flds(o, p, pck_fld1(o, k, p, acc))
+    Bin(op, l, r)   => pck_flds(r, p, pck_flds(l, p, acc))
+    If(c, t, e2)    => pck_flds(e2, p, pck_flds(t, p, pck_flds(c, p, acc)))
+    LetIn(nm, v, b) => pck_flds(b, p, pck_flds(v, p, acc))
+    Call(nm, args)  => pck_fldsl(args, p, acc)
+    Rec(items)      => pck_fldsi(items, p, acc)
+    RecT(tn, items) => pck_fldsi(items, p, acc)
+    Match(sc, arms) => pck_fldsa(arms, p, pck_flds(sc, p, acc))
+    _               => acc
+fn pck_fld1(o, k, p, acc) = match o
+    Var(x) => if x == p and omem(k, acc) == 0 then Cons(k, acc) else acc
+    _      => acc
+fn pck_fldsl(xs, p, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pck_fldsl(t, p, pck_flds(h, p, acc))
+fn pck_fldsi(xs, p, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pck_fldsi(t, p, pck_flds(h.val, p, acc))
+fn pck_fldsa(xs, p, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => pck_fldsa(t, p, pck_flds(h.body, p, acc))
+fn pck_near(ns, acc, k) = match ns
+    Nil        => acc
+    Cons(h, t) => if k <= 0 then acc else pck_near(t, pck_addn(h + 1, pck_addn(h - 1, pck_addn(h, acc))), k - 1)
+fn pck_small(n) = if n > 0 - 4000000000000000000 and n < 4000000000000000000 then 1 else 0
+fn pck_smalls(ns) = match ns
+    Nil        => Nil
+    Cons(h, t) => if pck_small(h) == 1 then Cons(h, pck_smalls(t)) else pck_smalls(t)
+## the numbers tried: 0, 1, -1 and 2 first, then the numbers of the body with their neighbours (the first `all` of them), then the limits
+fn pck_pool(ns, all) = app(Cons(0, Cons(1, Cons(0 - 1, Cons(2, Nil)))), app(rev(pck_near(pck_smalls(ns), Nil, all)), Cons(255, Cons(256, Cons(2147483647, Cons(4611686018427387903, Cons(4611686018427387904, Cons(0 - 4611686018427387904, Cons(0 - 4611686018427387905, Cons(9223372036854775807, Cons(vlin_min_int(), Nil)))))))))))
+fn pck_nth(xs, k) = match xs
+    Nil        => 0
+    Cons(h, t) => if k <= 0 then h else pck_nth(t, k - 1)
+fn pck_snth(xs, k) = match xs
+    Nil        => ""
+    Cons(h, t) => if k <= 0 then h else pck_snth(t, k - 1)
+## the value of parameter i in input j. g = {pool, n, strs, ns, body, nj}
+fn pck_arg(p, i, j, g) = let fl = pck_flds(g.body, p, Nil) in if g.all == 1 then (if isnil(fl) == 0 then pck_vr(pck_argall(fl, pck_nth(g.pool, j % g.n))) else pck_vi(pck_nth(g.pool, j % g.n))) else if j % 2 == 1 then pck_vu(0 - i - 1) else if isnil(fl) == 0 then pck_vr(pck_argf(fl, i, j, g, 0)) else if j >= g.nj - 4 and g.ns > 0 then pck_vs(pck_snth(g.strs, (j + i) % g.ns)) else pck_vi(pck_nth(g.pool, (j * (i + 1) + i * 3) % g.n))
+fn pck_argall(fl, n) = match fl
+    Nil        => Nil
+    Cons(k, t) => Cons({key: k, val: pck_vi(n)}, pck_argall(t, n))
+fn pck_argf(fl, i, j, g, q) = match fl
+    Nil        => Nil
+    Cons(k, t) => Cons({key: k, val: pck_vi(pck_nth(g.pool, (j * (i + q + 1) + i * 3 + q * 5) % g.n))}, pck_argf(t, i, j, g, q + 1))
+fn pck_env(ps, i, j, g) = match ps
+    Nil        => Nil
+    Cons(p, t) => Cons({k: p, v: pck_arg(p, i, j, g)}, pck_env(t, i + 1, j, g))
+fn pck_envshow(env) = match env
+    Nil        => ""
+    Cons(h, t) => h.k + " = " + pck_vshow(h.v, 2) + (if isnil(t) == 1 then "" else ", " + pck_envshow(t))
+fn pck_rshow(r) = if r.st == 1 then "stops (" + r.v.s + ")" else pck_vshow(r.v, 3)
+fn pck_trshow(tr, k) = match tr
+    Nil        => ""
+    Cons(h, t) => if k <= 0 then ".." else pck_trshow(t, k - 1) + " " + pck_vshow(h, 2)
+
+## --- one function in two forms. x = {pass, nm, ps, a: the body before, b: the body after, fa, fb: the functions of the two programs,
+##     sym, all: 1 every number of the body is tried (a dispatcher)}. The answer: 1 the same as far as was run, 0 refused.
+fn pck_fn(x) = let l = pck_lits(x.b, pck_lits(x.a, {ns: Nil, ss: Cons("", Cons("a", Nil))})) in let pool = pck_pool(l.ns, (if x.all == 1 then 100000 else 6)) in let nj = (if x.all == 1 then len(pool) else if isnil(x.ps) == 1 then 1 else 24) in pck_fn_go(x, {pool: pool, n: len(pool), strs: l.ss, ns: len(l.ss), body: x.a, nj: nj, all: x.all}, 0, {ok: 0, why: ""})
+fn pck_fuel(x) = if x.all == 1 then 4000000 else 20000
+fn pck_fn_go(x, g, j, st) = if j >= g.nj or (x.all == 0 and (st.ok >= 8 or (j >= 10 and st.ok == 0))) then pck_fn_end(x, st) else let env = pck_env(x.ps, 0, j, g) in let ra = pck_ev(x.a, {env: env, fm: x.fa, sym: x.sym, d: 80, sd: j / 2, ex: x.ex}, pck_r(0, pck_vi(0), pck_fuel(x), Nil)) in if ra.st >= 2 then pck_fn_go(x, g, j + 1, pck_fn_why(st, ra)) else let rb = pck_ev(x.b, {env: env, fm: x.fb, sym: x.sym, d: 80, sd: j / 2, ex: x.ex}, pck_r(0, pck_vi(0), pck_fuel(x), Nil)) in if rb.st >= 2 then pck_fn_go(x, g, j + 1, pck_fn_why(st, rb)) else if ra.st == rb.st and (ra.st == 1 or pck_veq(ra.v, rb.v) == 1) and len(ra.tr) == len(rb.tr) and pck_veq_l(pck_trl(ra.tr), pck_trl(rb.tr), 10) == 1 then pck_fn_go(x, g, j + 1, {ok: st.ok + 1, why: st.why}) else pck_fn_bad(x, env, ra, rb)
+fn pck_trl(tr) = match tr
+    Nil        => Nil
+    Cons(h, t) => Cons({key: "", val: h}, pck_trl(t))
+fn pck_fn_why(st, r) = if st.why != "" then st else {ok: st.ok, why: (if r.st == 3 then "a run takes more steps than the check gives it" else r.v.s)}
+fn pck_fn_end(x, st) = let z = (if st.ok > 0 then pck_log(x.pass, x.nm, "ok", str(st.ok) + " inputs") else pck_log(x.pass, x.nm, "not-checked", st.why)) in 1
+fn pck_fn_bad(x, env, ra, rb) = let z = pck_stop(x.pass, x.nm, "with " + (if isnil(env) == 1 then "no input" else pck_envshow(env)) + " the form before the pass gives " + pck_rshow(ra) + (if isnil(ra.tr) == 1 then "" else " after the calls" + pck_trshow(ra.tr, 6)) + ", the form after it gives " + pck_rshow(rb) + (if isnil(rb.tr) == 1 then "" else " after the calls" + pck_trshow(rb.tr, 6))) in 0
+
+## --- a whole program before and after a pass
+fn pck_fmap(prog, m) = match prog
+    Nil        => m
+    Cons(h, t) => pck_fmap(t, pck_fmap1(h, m))
+fn pck_fmap1(st, m) = match st
+    Fn(nm, ps, body) => sm_put(m, nm, {ps: ps, body: body})
+    _                => m
+fn pck_tops(prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => pck_tops1(h, pck_tops(t))
+fn pck_tops1(st, rest) = match st
+    Print(v) => Cons(v, rest)
+    ExprS(v) => Cons(v, rest)
+    _        => rest
+## w = {pass, fa, fb, refs: the names the program after the pass uses}; the answer is the list of the names refused
+fn pck_gone(prog, w, bad) = match prog
+    Nil        => bad
+    Cons(h, t) => pck_gone(t, w, pck_gone1(h, w, bad))
+fn pck_gone1(st, w, bad) = match st
+    Fn(nm, ps, body) => if sm_has(w.fb, nm) == 1 then bad else if w.pass != "dead-functions" then (let z = pck_stop(w.pass, nm, "the function is gone after the pass") in Cons(nm, bad)) else if sm_has(w.refs, nm) == 1 then (let z = pck_stop(w.pass, nm, "the function is left out, and what is left still names it") in Cons(nm, bad)) else bad
+    _                => bad
+fn pck_isdisp(nm) = if count(nm) > 15 and slice(nm, 0, 15) == "__closure_call_" then 1 else 0
+fn pck_changed(prog, w, c) = match prog
+    Nil        => c
+    Cons(h, t) => pck_changed(t, w, pck_changed1(h, w, c))
+## c = {bad, n: bodies that changed, new: functions that were not there}
+fn pck_changed1(st, w, c) = match st
+    Fn(nm, ps, body) => pck_changed2(nm, ps, body, sm_get(w.fa, nm), w, c)
+    _                => c
+fn pck_changed2(nm, ps, body, got, w, c) = match got
+    Nil        => if w.pass == "dead-functions" or w.pass == "dispatcher" then (let z = pck_stop(w.pass, nm, "a function that was not there before the pass") in {bad: Cons(nm, c.bad), n: c.n, new: c.new + 1}) else (let z = pck_log(w.pass, nm, "new", "made by the pass: it is run through the functions that call it") in {bad: c.bad, n: c.n, new: c.new + 1})
+    Cons(f, t) => let ta = pck_text(f.body) in let tb = pck_text(body) in if ta == tb and pck_ptext(f.ps) == pck_ptext(ps) and pck_hasq(ta, 0, count(ta)) == 0 then c else if pck_ptext(f.ps) != pck_ptext(ps) then (let z = pck_stop(w.pass, nm, "its parameters changed") in {bad: Cons(nm, c.bad), n: c.n + 1, new: c.new}) else if ta == tb then (let z = pck_log(w.pass, nm, "not-checked", "its body has a form the check does not read, so it cannot be told unchanged") in {bad: c.bad, n: c.n + 1, new: c.new}) else if w.pass == "dead-functions" and pck_isdisp(nm) == 1 then (if pck_text(pck_cutarms(f.body, w.fb)) == tb then (let z = pck_log(w.pass, nm, "ok", "it lost only the arms of closures that are gone") in {bad: c.bad, n: c.n + 1, new: c.new}) else (let z = pck_stop(w.pass, nm, "the dispatcher lost more than the arms of the closures that are gone") in {bad: Cons(nm, c.bad), n: c.n + 1, new: c.new})) else if pck_fn({pass: w.pass, nm: nm, ps: ps, a: f.body, b: body, fa: w.fa, fb: w.fb, ex: w.ex, sym: pck_isdisp(nm), all: pck_isdisp(nm)}) == 1 then {bad: c.bad, n: c.n + 1, new: c.new} else {bad: Cons(nm, c.bad), n: c.n + 1, new: c.new}
+fn pck_cutarms(e, fb) = match e
+    If(c, t, x) => if pck_calls_gone(t, fb) == 1 then pck_cutarms(x, fb) else If(c, t, pck_cutarms(x, fb))
+    _           => e
+fn pck_calls_gone(t, fb) = match t
+    Call(nm, args) => if sm_has(fb, nm) == 1 then 0 else 1
+    _              => 0
+fn pck_toplv(xs, ys, w, k, bad) = match xs
+    Nil        => if isnil(ys) == 1 then bad else (let z = pck_stop(w.pass, "<top level>", "the program has more statements after the pass") in Cons("<top level>", bad))
+    Cons(a, t) => pck_toplv2(a, t, ys, w, {k: k, bad: bad})
+fn pck_toplv2(a, t, ys, w, s) = match ys
+    Nil        => let z = pck_stop(w.pass, "<top level>", "a statement of the program is gone after the pass") in Cons("<top level>", s.bad)
+    Cons(b, u) => if pck_text(a) == pck_text(b) then pck_toplv(t, u, w, s.k + 1, s.bad) else if pck_fn({pass: w.pass, nm: "<top level " + str(s.k) + ">", ps: Nil, a: a, b: b, fa: w.fa, fb: w.fb, ex: w.ex, sym: 0, all: 0}) == 1 then pck_toplv(t, u, w, s.k + 1, s.bad) else pck_toplv(t, u, w, s.k + 1, Cons("<top level>", s.bad))
+fn pck_nfn(prog, n) = match prog
+    Nil        => n
+    Cons(h, t) => pck_nfn(t, n + dfe_nfn1(h))
+## the functions a run looks into: those of at most 200 nodes before the pass (what the inliner may put in place), those the pass
+## changed and those it made. Every other function is a call nobody looks into, the same one in both forms.
+fn pck_exset(prog, fa, acc) = match prog
+    Nil        => acc
+    Cons(h, t) => pck_exset(t, fa, pck_exset1(h, fa, acc))
+fn pck_exset1(st, fa, acc) = match st
+    Fn(nm, ps, body) => pck_exset2(nm, body, sm_get(fa, nm), acc)
+    _                => acc
+## a function the pass made as `__rsr_NAME` is looked into, so NAME is looked into too: one form calls the first and the other
+## form the second, and a call nobody looks into on one side only would be a difference of the check, not of the program
+fn pck_exset2(nm, body, got, acc) = match got
+    Nil        => sm_put(if count(nm) > 6 and slice(nm, 0, 6) == "__rsr_" then sm_put(acc, slice(nm, 6, count(nm)), 1) else acc, nm, 1)
+    Cons(f, t) => if rxq_size(f.body) <= 200 then sm_put(acc, nm, 1) else if pck_text(f.body) != pck_text(body) then sm_put(acc, nm, 1) else acc
+fn pck_cmp(pass, before, after) = let fa0 = pck_fmap(before, Nil) in let w = {pass: pass, fa: fa0, fb: pck_fmap(after, Nil), refs: pck_refs_prog(after, Nil), ex: pck_exset(after, fa0, Nil)} in let g = pck_gone(before, w, Nil) in let c = pck_changed(after, w, {bad: g, n: 0, new: 0}) in let bad = pck_toplv(pck_tops(before), pck_tops(after), w, 1, c.bad) in let z = pck_log(pass, "*", "summary", str(pck_nfn(before, 0)) + " functions before, " + str(pck_nfn(after, 0)) + " after, " + str(c.n) + " bodies changed, " + str(c.new) + " made by the pass, " + str(len(bad)) + " refused") in bad
+## the program that goes on when something was refused and the mode is `keep`: every refused function as it was before the pass; the whole
+## program as it was when a function is gone or a statement of the top level is refused
+fn pck_back(pass, before, after, bad) = if pass == "dead-functions" or omem("<top level>", bad) == 1 then before else pck_back_all(bad, sm_set(pck_fnames(after)), before, pck_back_l(after, bad, pck_fmap(before, Nil)))
+fn pck_fnames(prog) = match prog
+    Nil        => Nil
+    Cons(h, t) => pck_fnames1(h, pck_fnames(t))
+fn pck_fnames1(st, rest) = match st
+    Fn(nm, ps, body) => Cons(nm, rest)
+    _                => rest
+fn pck_back_all(bad, names, before, out) = match bad
+    Nil        => out
+    Cons(h, t) => if sm_has(names, h) == 1 then pck_back_all(t, names, before, out) else before
+fn pck_back_l(prog, bad, fa) = match prog
+    Nil        => Nil
+    Cons(h, t) => Cons(pck_back1(h, bad, fa), pck_back_l(t, bad, fa))
+fn pck_back1(st, bad, fa) = match st
+    Fn(nm, ps, body) => if omem(nm, bad) == 0 then st else pck_back2(st, nm, sm_get(fa, nm))
+    _                => st
+fn pck_back2(st, nm, got) = match got
+    Nil        => st
+    Cons(f, t) => Fn(nm, f.ps, f.body)
+fn pck_ast(pass, before, after0) = if pck_on() == 0 then after0 else let after = (if pck_break(pass) == 1 then pck_spoil(pass, after0, pck_fmap(before, Nil), pck_refs_prog(after0, Nil)) else after0) in let bad = pck_cmp(pass, before, after) in if isnil(bad) == 1 then after else pck_back(pass, before, after, bad)
+## --- tests only: a wrong result, to see the check refuse it. dead-functions: the first function something still names is left out.
+##     The others: the first number of the first body the pass changed is one more (or the body is 0 when it writes no number).
+fn pck_spoil(pass, prog, fa, refs) = match prog
+    Nil        => Nil
+    Cons(h, t) => pck_spoil1(pass, h, t, {fa: fa, refs: refs})
+fn pck_spoil1(pass, st, t, w) = match st
+    Fn(nm, ps, body) => if pass == "dead-functions" then (if sm_has(w.refs, nm) == 1 and dfe_pre(nm, "__") == false then t else Cons(st, pck_spoil(pass, t, w.fa, w.refs))) else if pck_spoil_is(body, sm_get(w.fa, nm)) == 1 then Cons(Fn(nm, ps, pck_bump_top(body)), t) else Cons(st, pck_spoil(pass, t, w.fa, w.refs))
+    _                => Cons(st, pck_spoil(pass, t, w.fa, w.refs))
+fn pck_spoil_is(body, got) = match got
+    Nil        => 0
+    Cons(f, t) => if pck_text(f.body) == pck_text(body) then 0 else 1
+fn pck_bump_top(e) = let r = pck_bump(e, 0) in if r.k == 1 then r.e else Num(0)
+## r = {e, k: 1 a number was changed}
+fn pck_bump(e, k) = if k == 1 then {e: e, k: 1} else pck_bump1(e)
+fn pck_bump1(e) = match e
+    Num(n)          => {e: Num(n + 1), k: 1}
+    Bin(op, l, r)   => let a = pck_bump(l, 0) in let b = pck_bump(r, a.k) in {e: Bin(op, a.e, b.e), k: b.k}
+    If(c, t, e2)    => let a = pck_bump(t, 0) in let b = pck_bump(e2, a.k) in {e: If(c, a.e, b.e), k: b.k}
+    LetIn(nm, v, b) => let a = pck_bump(v, 0) in let d = pck_bump(b, a.k) in {e: LetIn(nm, a.e, d.e), k: d.k}
+    Call(nm, args)  => let a = pck_bumpl(args, 0) in {e: Call(nm, a.e), k: a.k}
+    _               => {e: e, k: 0}
+fn pck_bumpl(xs, k) = match xs
+    Nil        => {e: Nil, k: k}
+    Cons(h, t) => let a = pck_bump(h, k) in let b = pck_bumpl(t, a.k) in {e: Cons(a.e, b.e), k: b.k}
+## the tier of loops in registers makes code of its own for a body, it rewrites nothing: there is no text before it to compare with
+fn pck_tl(nm, text) = if pck_on() == 0 or text == "" then text else let z = pck_log("tight-loop", nm, "not-checked", "no validator reads a loop whose values live in registers (ltv follows no function that calls itself): its general body is the form that is checked") in text
+## the three hooks of the code generator, and the passes made for one function before its code
+fn pck_cdt(prog) = pck_ast("dispatcher", prog, cdt_prog(prog))
+fn pck_rxq(prog, cts) = pck_ast("inline", prog, rxq_prog(prog, cts))
+fn pck_rsr(prog, cts) = pck_ast("record-split", prog, rsr_prog(prog, cts))
+fn pck_fold(nm, ps, a, b0) = if pck_on() == 0 then b0 else let b = (if pck_break("fold") == 1 then pck_bump_top(b0) else b0) in let ta = pck_text(a) in if ta == pck_text(b) and pck_hasq(ta, 0, count(ta)) == 0 then b else if pck_fn({pass: "fold", nm: nm, ps: ps, a: a, b: b, fa: Nil, fb: Nil, ex: Nil, sym: 1, all: 0}) == 1 then b else lalpha(a, ps)
+
+## --- the passes over the text of the code ---------------------------------------------------------------------------------------
+## peephole (lpeep): a line that is not `pushq %R`, `popq %R` or `movq S, %R` is a wall, and the pass may neither move nor change one.
+## Between two walls both texts are run as moves of unknown values: after the stretch every register must hold the same thing in both,
+## and the stack must hold the same words at the same depth. A value read from memory is the text of its place with the values of the
+## registers in it, and with the depth of the stack when it names %rsp, so a read that moved past a change of what it reads is another
+## value. (What is assumed: nothing reads a word below %rsp, which is where a push that went away would have left one.)
+fn pck_isreg(s, i, n) = if i >= n then 1 else let c = ord_at(s, i) in if c >= 97 and c <= 122 or c >= 48 and c <= 57 then pck_isreg(s, i + 1, n) else 0
+## 1 `pushq %R`, 2 `popq %R`, 3 `movq S, %R`, 0 a wall
+fn pck_kind(h) = let n = count(h) in if n < 10 or ord_at(h, 0) != 32 then 0 else let c = ord_at(h, 4) in if c == 112 then (if n > 11 and slice(h, 0, 11) == "    pushq %" and pck_isreg(h, 11, n) == 1 then 1 else if slice(h, 0, 10) == "    popq %" and pck_isreg(h, 10, n) == 1 then 2 else 0) else if c == 109 and n > 12 and slice(h, 0, 9) == "    movq " then (let p = pck_lastcomma(h, n - 1) in if p > 9 and p + 3 < n and ord_at(h, p + 1) == 32 and ord_at(h, p + 2) == 37 and pck_isreg(h, p + 3, n) == 1 then 3 else 0) else 0
+fn pck_lastcomma(h, i) = if i < 9 then 0 - 1 else if ord_at(h, i) == 44 then i else pck_lastcomma(h, i - 1)
+fn pck_rget(regs, r) = match regs
+    Nil        => r
+    Cons(h, t) => if h.k == r then h.v else pck_rget(t, r)
+fn pck_rset(regs, r, v) = match regs
+    Nil        => Cons({k: r, v: v}, Nil)
+    Cons(h, t) => if h.k == r then Cons({k: r, v: v}, t) else Cons(h, pck_rset(t, r, v))
+fn pck_regend(s, i, n) = if i < n and (ord_at(s, i) >= 97 and ord_at(s, i) <= 122 or ord_at(s, i) >= 48 and ord_at(s, i) <= 57) then pck_regend(s, i + 1, n) else i
+## the value of a source: a register's value, or the text with `<value>` for each register (and the depth for %rsp)
+fn pck_src(s, m) = let n = count(s) in if n > 1 and ord_at(s, 0) == 37 and pck_isreg(s, 1, n) == 1 then pck_rget(m.regs, s) else pck_src_go(s, 0, 0, n, {m: m, acc: Nil})
+fn pck_src_go(s, i, k, n, x) = if i >= n then joinall(own rev(Cons(slice(s, k, n), x.acc))) else if ord_at(s, i) != 37 then pck_src_go(s, i + 1, k, n, x) else let e = pck_regend(s, i + 1, n) in let r = slice(s, i, e) in pck_src_go(s, e, e, n, {m: x.m, acc: Cons((if r == "%rsp" then "<sp" + str(len(x.m.stk) - x.m.under) + ">" else "<" + pck_rget(x.m.regs, r) + ">"), Cons(slice(s, k, i), x.acc))})
+## m = {regs, stk: the words pushed in this stretch (last first), under: how many words below its start were popped}
+fn pck_step(h, k, m) = if k == 1 then {regs: m.regs, stk: Cons(pck_rget(m.regs, slice(h, 10, count(h))), m.stk), under: m.under} else if k == 2 then pck_pop(slice(h, 9, count(h)), m) else let p = pck_lastcomma(h, count(h) - 1) in {regs: pck_rset(m.regs, slice(h, p + 2, count(h)), pck_src(slice(h, 9, p), m)), stk: m.stk, under: m.under}
+fn pck_pop(r, m) = pck_pop2(r, m, m.stk)
+fn pck_pop2(r, m, stk) = match stk
+    Nil        => {regs: pck_rset(m.regs, r, "<below " + str(m.under) + ">"), stk: Nil, under: m.under + 1}
+    Cons(v, t) => {regs: pck_rset(m.regs, r, v), stk: t, under: m.under}
+## a stretch run to its wall: {m, rest: the lines from the wall on}
+fn pck_run(ls, m) = match ls
+    Nil        => {m: m, rest: Nil}
+    Cons(h, t) => let k = pck_kind(h) in if k == 0 then {m: m, rest: ls} else pck_run(t, pck_step(h, k, m))
+fn pck_m0() = {regs: Nil, stk: Nil, under: 0}
+fn pck_regs_in(xs, ys) = match xs
+    Nil        => ""
+    Cons(h, t) => if pck_rget(ys, h.k) == h.v then pck_regs_in(t, ys) else h.k
+fn pck_strs_eq(xs, ys) = match xs
+    Nil        => if isnil(ys) == 1 then 1 else 0
+    Cons(h, t) => pck_strs_eq2(h, t, ys)
+fn pck_strs_eq2(h, t, ys) = match ys
+    Nil        => 0
+    Cons(g, u) => if h == g then pck_strs_eq(t, u) else 0
+fn pck_mdiff(a, b) = let r1 = pck_regs_in(a.regs, b.regs) in let r = (if r1 != "" then r1 else pck_regs_in(b.regs, a.regs)) in if r != "" then r + " holds " + pck_rget(a.regs, r) + " before the pass and " + pck_rget(b.regs, r) + " after it" else if a.under != b.under or pck_strs_eq(a.stk, b.stk) == 0 then "the stack does not hold the same words (" + str(len(a.stk) - a.under) + " and " + str(len(b.stk) - b.under) + " more than at the start of the stretch)" else ""
+fn pck_wall(ls) = match ls
+    Nil        => "<the end of the text>"
+    Cons(h, t) => h
+fn pck_fnlabel(h, cur) = let n = count(h) in if n > 1 and ord_at(h, n - 1) == 58 and ord_at(h, 0) != 32 and ord_at(h, 0) != 46 then slice(h, 0, n - 1) else cur
+## s = {a0, b0: the lines of the two texts from the last wall on, fn: the function, n: stretches that were run, err}
+fn pck_peep_go(a, b, s) = match a
+    Nil        => if isnil(b) == 1 then s else pck_peep_seg(s)
+    Cons(h, t) => pck_peep_go2(h, t, b, s)
+fn pck_peep_go2(h, t, b, s) = match b
+    Nil        => pck_peep_seg(s)
+    Cons(g, u) => if h != g then pck_peep_seg(s) else if pck_kind(h) == 0 then pck_peep_go(t, u, {a0: t, b0: u, fn: pck_fnlabel(h, s.fn), n: s.n, err: ""}) else pck_peep_go(t, u, s)
+fn pck_peep_seg(s) = let ra = pck_run(s.a0, pck_m0()) in let rb = pck_run(s.b0, pck_m0()) in let d = pck_mdiff(ra.m, rb.m) in if d != "" then {a0: Nil, b0: Nil, fn: s.fn, n: s.n, err: d + ", in the stretch before `" + pck_wall(ra.rest) + "`"} else if pck_wall(ra.rest) != pck_wall(rb.rest) then {a0: Nil, b0: Nil, fn: s.fn, n: s.n, err: "the line `" + pck_wall(ra.rest) + "` became `" + pck_wall(rb.rest) + "`"} else pck_peep_next(ra.rest, rb.rest, s)
+fn pck_peep_next(a, b, s) = match a
+    Nil        => {a0: Nil, b0: Nil, fn: s.fn, n: s.n + 1, err: ""}
+    Cons(h, t) => pck_peep_go(t, ptl(b), {a0: t, b0: ptl(b), fn: pck_fnlabel(h, s.fn), n: s.n + 1, err: ""})
+fn pck_peep(what, before, after0) = if pck_on() == 0 or before == "" then after0 else let after = (if pck_break("peephole") == 1 then pck_cut1(after0, "    movq %rax, %rcx\n", "    movq %rax, %rdx\n") else after0) in let a = lp_lines(before, 0, count(before), Nil) in let s = pck_peep_go(a, lp_lines(after, 0, count(after), Nil), {a0: a, b0: lp_lines(after, 0, count(after), Nil), fn: what, n: 0, err: ""}) in if s.err == "" then (let z = pck_log("peephole", what, "ok", str(s.n) + " stretches the pass changed give the same registers and the same stack") in after) else let z = pck_stop("peephole", s.fn, s.err) in before
+fn pck_cut1(s, w, r) = let p = lp_find(s, w, 0) in if p < 0 then s else slice(s, 0, p) + r + slice(s, p + count(w), count(s))
+
+## registers for the parameters of a loop (lrp_fn2). The text after the pass must be the text before it with four things added and one
+## changed, and each is looked for by itself here: the frame is longer; the registers are kept in the new places and put back before
+## every `movq %rbp, %rsp` of both bodies; in the specialized body a load of a parameter's place may read a register instead, always
+## the same one for a place; every store into such a place is followed by the same value moved into that register; and when the
+## parameters are in their places before the guard, the registers are loaded after it. Then a register always holds what its place
+## holds wherever the specialized body reads it, provided nothing else writes it and nothing enters that body from elsewhere: no line
+## of the two bodies before the pass names one of the registers, and no jump of the general body or of what stands before the guard
+## goes to a label of the specialized body. `calls` in the answer counts the calls of the specialized body: it is assumed that what
+## they call gives the five registers back as it found them (every function of Lume that uses them keeps them; the runtime's
+## routines are compiled the same way).
+fn pck_kslot(h) = if count(h) > 18 and slice(h, 0, 10) == "    movq -" then (let e = lp_find(h, "(%rbp), %", 10) in if e > 10 and pck_digits(h, 10, e) == 1 and pck_isreg(h, e + 9, count(h)) == 1 then toint(slice(h, 10, e)) else 0) else 0
+fn pck_kdst(h) = slice(h, lp_find(h, "(%rbp), %", 10) + 8, count(h))
+fn pck_digits(h, i, e) = if i >= e then 1 else if ord_at(h, i) >= 48 and ord_at(h, i) <= 57 then pck_digits(h, i + 1, e) else 0
+## `    movq SRC, -K(%rbp)`: {k, src} (k = 0: not that)
+fn pck_sslot(h) = let n = count(h) in if n < 18 or slice(h, 0, 9) != "    movq " or slice(h, n - 6, n) != "(%rbp)" then {k: 0, src: ""} else let p = pck_lastcomma(h, n - 1) in if p < 10 or p + 3 >= n - 6 or slice(h, p, p + 3) != ", -" or pck_digits(h, p + 3, n - 6) == 0 then {k: 0, src: ""} else {k: toint(slice(h, p + 3, n - 6)), src: slice(h, 9, p)}
+fn pck_mfind(m, k) = match m
+    Nil        => ""
+    Cons(h, t) => if h.k == k then h.r else pck_mfind(t, k)
+fn pck_mfindr(m, r) = match m
+    Nil        => 0
+    Cons(h, t) => if h.r == r then h.k else pck_mfindr(t, r)
+## st = {m: place -> register, un: the places stored without the move after, ini: the places stored with it before the first label,
+##       lab: 1 a label was met, calls, err}
+fn pck_madd(st, k, r, ini) = let r0 = pck_mfind(st.m, k) in let k0 = pck_mfindr(st.m, r) in if r0 != "" and r0 != r or k0 != 0 and k0 != k then {m: st.m, un: st.un, ini: st.ini, lab: st.lab, calls: st.calls, err: "the place -" + str(k) + "(%rbp) and the register " + r + " do not go together everywhere"} else {m: (if r0 == "" then Cons({k: k, r: r}, st.m) else st.m), un: st.un, ini: (if ini == 1 and st.lab == 0 then Cons(k, st.ini) else st.ini), lab: st.lab, calls: st.calls, err: ""}
+fn pck_serr(st, e) = {m: st.m, un: st.un, ini: st.ini, lab: st.lab, calls: st.calls, err: e}
+fn pck_islabel(h) = let n = count(h) in if n > 1 and ord_at(h, n - 1) == 58 and ord_at(h, 0) != 32 then 1 else 0
+fn pck_note(h, st) = if pck_islabel(h) == 1 and st.lab == 0 then {m: st.m, un: st.un, ini: st.ini, lab: 1, calls: st.calls, err: st.err} else if count(h) > 9 and slice(h, 0, 9) == "    call " then {m: st.m, un: st.un, ini: st.ini, lab: st.lab, calls: st.calls + 1, err: st.err} else st
+fn pck_takes(ol, bk) = match bk
+    Nil        => {ok: 1, rest: ol}
+    Cons(h, t) => pck_takes2(ol, h, t)
+fn pck_takes2(ol, h, t) = match ol
+    Nil        => {ok: 0, rest: Nil}
+    Cons(o, u) => if o == h then pck_takes(u, t) else {ok: 0, rest: Nil}
+## x = {regs, bk: the lines that put the registers back, sp: 1 the specialized body}
+fn pck_lw(il, ol, x, st) = if st.err != "" then st else pck_lw0(il, ol, x, st)
+fn pck_lw0(il, ol, x, st) = match il
+    Nil        => if isnil(ol) == 1 then st else pck_serr(st, "the text after the pass has lines the text before does not have, from `" + pck_wall(ol) + "`")
+    Cons(h, t) => if h == "    movq %rbp, %rsp" then (let k = pck_takes(ol, x.bk) in if k.ok == 0 then pck_serr(st, "the registers are not put back before a `movq %rbp, %rsp`") else pck_lw1(h, t, k.rest, x, st)) else pck_lw1(h, t, ol, x, st)
+fn pck_lw1(h, t, ol, x, st) = match ol
+    Nil        => pck_serr(st, "the text after the pass ends before the line `" + h + "`")
+    Cons(o, u) => if o == h then pck_lw_same(h, t, u, x, pck_note(h, st)) else if x.sp == 1 and pck_kslot(h) > 0 and count(o) > 14 and slice(o, 0, 9) == "    movq " and omem(slice(o, 9, lp_find(o, ",", 9)), x.regs) == 1 and slice(o, lp_find(o, ",", 9), count(o)) == ", " + pck_kdst(h) then pck_lw(t, u, x, pck_madd(st, pck_kslot(h), slice(o, 9, lp_find(o, ",", 9)), 0)) else pck_serr(st, "the line `" + h + "` became `" + o + "`")
+fn pck_lw_same(h, t, u, x, st) = let s = pck_sslot(h) in if s.k == 0 then pck_lw(t, u, x, st) else let r = pck_mirror(u, s.src, x.regs) in if r == "" or x.sp == 0 then pck_lw(t, u, x, {m: st.m, un: Cons(s.k, st.un), ini: st.ini, lab: st.lab, calls: st.calls, err: st.err}) else pck_lw(t, ptl(u), x, pck_madd(st, s.k, r, 1))
+## the register of a line `    movq SRC, %R` with R one of the kept registers, when that is the next line
+fn pck_mirror(u, src, regs) = match u
+    Nil        => ""
+    Cons(o, r) => let pre = "    movq " + src + ", " in if count(o) > count(pre) and slice(o, 0, count(pre)) == pre and omem(slice(o, count(pre), count(o)), regs) == 1 then slice(o, count(pre), count(o)) else ""
+fn pck_named(ls, regs) = match ls
+    Nil        => ""
+    Cons(h, t) => let r = pck_named1(h, regs) in if r != "" then r else pck_named(t, regs)
+fn pck_named1(h, regs) = match regs
+    Nil        => ""
+    Cons(r, t) => if lp_find(h, r, 0) >= 0 then r else pck_named1(h, t)
+fn pck_labels(ls, acc) = match ls
+    Nil        => acc
+    Cons(h, t) => pck_labels(t, if pck_islabel(h) == 1 then sm_put(acc, slice(h, 0, count(h) - 1), 1) else acc)
+## a jump of these lines to one of the labels: the line, or ""
+fn pck_jumps(ls, labs) = match ls
+    Nil        => ""
+    Cons(h, t) => if count(h) > 6 and ord_at(h, 0) == 32 and ord_at(h, 4) == 106 and sm_has(labs, slice(h, lp_find(h, " ", 5) + 1, count(h))) == 1 then h else pck_jumps(t, labs)
+## the kept registers: the lines `    movq %R, -(frame + 8(j + 1))(%rbp)` after the longer frame: {regs, rest}
+fn pck_saves(ls, frame, j, acc) = match ls
+    Nil        => {regs: rev(acc), rest: Nil}
+    Cons(h, t) => let s = pck_sslot(h) in if s.k == frame + 8 * (j + 1) and j < 5 and (s.src == "%rbx" or s.src == "%r12" or s.src == "%r13" or s.src == "%r14" or s.src == "%r15") and omem(s.src, acc) == 0 then pck_saves(t, frame, j + 1, Cons(s.src, acc)) else {regs: rev(acc), rest: ls}
+fn pck_bklines(regs, frame, j) = match regs
+    Nil        => Nil
+    Cons(r, t) => Cons("    movq -" + str(frame + 8 * (j + 1)) + "(%rbp), " + r, pck_bklines(t, frame, j + 1))
+## the loads after the guard: {m, rest}
+fn pck_eloads(ls, regs, m) = match ls
+    Nil        => {m: m, rest: Nil}
+    Cons(h, t) => if pck_kslot(h) > 0 and omem(pck_kdst(h), regs) == 1 then pck_eloads(t, regs, Cons({k: pck_kslot(h), r: pck_kdst(h)}, m)) else {m: m, rest: ls}
+fn pck_unmirrored(un, m) = match un
+    Nil        => 0
+    Cons(k, t) => if pck_mfind(m, k) != "" then k else pck_unmirrored(t, m)
+fn pck_noinit(m, ini, em) = match m
+    Nil        => 0
+    Cons(h, t) => if pck_hasn(ini, h.k) == 1 or pck_mfind(em, h.k) == h.r then pck_noinit(t, ini, em) else h.k
+fn pck_lrp_why(v, p, out) = let np = count(p.pre) in if count(out) < np or slice(out, 0, np) != p.pre then "the text before the guard changed" else pck_lrp1(v, p, lp_lines(out, np, count(out), Nil))
+fn pck_lrp1(v, p, l1) = match l1
+    Nil        => "the text ends after the frame"
+    Cons(h, t) => if count(h) < 17 or slice(h, 0, 10) != "    subq $" or slice(h, count(h) - 6, count(h)) != ", %rsp" then "the frame is not made longer first" else pck_lrp2(v, p, toint(slice(h, 10, count(h) - 6)), pck_saves(t, v.frame, 0, Nil))
+fn pck_lrp2(v, p, area, sv) = let n = len(sv.regs) in if n < 1 or area < 8 * n or area % 16 != 0 then "the frame is longer by " + str(area) + " bytes for " + str(n) + " registers" else let gl = lp_lines(p.grd, 0, count(p.grd), Nil) in let g = pck_takes(sv.rest, gl) in if g.ok == 0 then "the guard changed" else let el = pck_eloads(g.rest, sv.regs, Nil) in pck_lrp3(v, p, {regs: sv.regs, em: el.m, bk: pck_bklines(sv.regs, v.frame, 0)}, pck_split(el.rest, v.pfx + ".Lgen_" + v.nm + ":", Nil))
+## the lines up to the label of the general body, and from it on (the lines of alignment before a label are left out of both)
+fn pck_split(ls, lab, acc) = match ls
+    Nil        => {a: rev(acc), b: Nil, ok: 0}
+    Cons(h, t) => if h == lab then {a: rev(acc), b: t, ok: 1} else pck_split(t, lab, Cons(h, acc))
+fn pck_noal(ls) = match ls
+    Nil        => Nil
+    Cons(h, t) => if h + "\n" == lcode_al() and lcode_al() != "" then pck_noal(t) else Cons(h, pck_noal(t))
+fn pck_lrp3(v, p, x, sp) = if sp.ok == 0 then "the general body is not there" else pck_lrp3b(v, p, x, {fa: pck_noal(sp.a), b: sp.b})
+fn pck_lrp3b(v, p, x, sp) = pck_lrp3c(v, p, x, sp, sp.fa)
+fn pck_lrp3c(v, p, x, sp, fa) = match fa
+    Nil        => "the specialized body is not there"
+    Cons(h, t) => if h != v.tlbl + ":" then "the specialized body does not start at its label" else pck_lrp4(v, p, x, {fl: pck_noal(lp_lines(p.fast, 0, count(p.fast), Nil)), gl: pck_noal(lp_lines(p.gen, 0, count(p.gen), Nil)), fo: t, go: pck_noal(sp.b)})
+fn pck_lrp4(v, p, x, q) = let nm = pck_named(q.fl, x.regs) in let nm2 = (if nm != "" then nm else pck_named(q.gl, x.regs)) in if nm2 != "" then "the function names " + nm2 + " itself" else let st = pck_lw(q.fl, q.fo, {regs: x.regs, bk: x.bk, sp: 1}, {m: Nil, un: Nil, ini: Nil, lab: 0, calls: 0, err: ""}) in if st.err != "" then "in the specialized body, " + st.err else let sg = pck_lw(q.gl, q.go, {regs: x.regs, bk: x.bk, sp: 0}, {m: Nil, un: Nil, ini: Nil, lab: 0, calls: 0, err: ""}) in if sg.err != "" then "in the general body, " + sg.err else pck_lrp5(v, p, x, q, st)
+fn pck_lrp5(v, p, x, q, st) = let u = pck_unmirrored(st.un, st.m) in if u != 0 then "a store into -" + str(u) + "(%rbp) of the specialized body is not followed by the move into its register" else let ni = pck_noinit(st.m, st.ini, x.em) in if ni != 0 then "the register of -" + str(ni) + "(%rbp) is read in the loop and nothing gives it its value where the loop is entered" else let labs = sm_put(pck_labels(q.fl, Nil), v.tlbl, 1) in let j = pck_jumps(q.gl, labs) in let j2 = (if j != "" then j else pck_jumps(lp_lines(p.pre, 0, count(p.pre), Nil), labs)) in if j2 != "" then "`" + j2 + "` enters the specialized body from outside it" else "=" + str(len(st.m)) + " registers, " + str(st.calls) + " calls in the specialized body"
+## v, p = {pre, grd, fast, gen}: what lrp_fn was given; out0: what lrp_fn2 made. The answer is the text of the function.
+fn pck_lrp(v, p, out0) = if pck_on() == 0 then out0 else let out = (if pck_break("loop-registers") == 1 then pck_cut1(out0, "    movq -" + str(v.frame + 8) + "(%rbp), ", "    movq -" + str(v.frame + 16) + "(%rbp), ") else out0) in let w = pck_lrp_why(v, p, out) in if count(w) > 0 and ord_at(w, 0) == 61 then (let z = pck_log("loop-registers", v.nm, "ok", slice(w, 1, count(w))) in out) else let z = pck_stop("loop-registers", v.nm, w) in lrp_plain(v, p.pre, p.grd, p.fast, p.gen)
 ## --- the questions of the optimizer (ledger 399): `lumec --facts-ask < bundle` ------------------------------------------------
 ## For every function, as the code generator will see it (lgen_final, then the same lcf / lalpha / lsra_expr as lafn_ord), every
 ## sum, difference and product and every inline buf_get / buf_set / buf_get_u64le is a place where a check could go. For a place
@@ -269,7 +963,17 @@ fn pvf_oline(k, got, out) = match got
 fn pvf_penv(ps) = match ps
     Nil        => Nil
     Cons(h, t) => Cons({k: h, v: (if pvf_okname(h) == 1 then h else "")}, pvf_penv(t))
-fn pvf_fn2(nm, ps, body, g) = let acc = pvf_w(body, {fr: Nil, env: pvf_penv(ps), k: 0}, Nil) in if pvf_any(acc) == 0 or pvf_bad(acc) == 1 or len(acc) > 600 then "" else let bt = pvf_text(body) in if vpc_has(bt, vpc_bad(), 0) then "" else let ks = pvf_keyed(acc, Nil) in let ol = pvf_olines(ks, pvf_grp(ks, Nil), Nil, Nil) in if isnil(ol) == 1 then "" else "F\t" + nm + "\t" + pvf_psus(nm, ps, g) + "\t" + pvf_esc(bt) + "\n" + joinall(own ol)
+fn pvf_fn2(nm, ps, body, g) = let acc = pvf_w(body, {fr: Nil, env: pvf_penv(ps), k: 0}, Nil) in if pvf_any(acc) == 0 or pvf_bad(acc) == 1 or len(acc) > 600 then pvf_gave(nm, acc, 0) else let bt = pvf_text(body) in if vpc_has(bt, vpc_bad(), 0) then pvf_gave(nm, acc, 1) else let ks = pvf_keyed(acc, Nil) in let z = (if opr_on() == 0 then 0 else pvf_tell(nm, acc, pvf_grp(ks, Nil), Nil)) in let ol = pvf_olines(ks, pvf_grp(ks, Nil), Nil, Nil) in if isnil(ol) == 1 then "" else "F\t" + nm + "\t" + pvf_psus(nm, ps, g) + "\t" + pvf_esc(bt) + "\n" + joinall(own ol)
+## for the report (LUME_OPT_REPORT, during `--facts-ask`): a function of which no check is asked, a place with no question, and the text of
+## every place that is asked (`proven-asked`, with its key: the driver says which of them the kernel did not prove)
+fn pvf_gave(nm, acc, txt) = let z = (if opr_on() == 0 then 0 else if txt == 1 then opr_say("proven-checks", nm, "the text of its body cannot be written in a certificate: its checks stay") else if pvf_bad(acc) == 1 then opr_say("proven-checks", nm, "a part of its body is not followed (a quantifier over a range, or a form the pass does not read): its checks stay") else if len(acc) > 600 then opr_say("proven-checks", nm, "it has " + str(len(acc)) + " places with a check (600 at most): its checks stay") else if isnil(acc) == 0 then opr_say("proven-checks", nm, "none of its " + str(len(acc)) + " places with a check has a question: no operand has a known range there (a parameter without a bound, the answer of a call, a field, a name bound by a match)") else 0) in ""
+fn pvf_what(k) = if k == "a" then "the overflow test of" else "the range test of"
+fn pvf_tell(nm, acc, m, seen) = match acc
+    Nil        => 0
+    Cons(h, t) => let k = h.k + pvf_text(h.e) in if sm_has(seen, k) == 1 then pvf_tell(t, nm, m, seen) else let z = pvf_tell1(nm, h, k, sm_get(m, k)) in pvf_tell(t, nm, m, sm_put(seen, k, 1))
+fn pvf_tell1(nm, h, k, got) = match got
+    Cons(q, r) => if q == "" then opr_say("proven-checks", nm, pvf_what(h.k) + " `" + opr_show(h.e, 3) + "` is not asked: an operand has no known range here (a parameter without a bound, the answer of a call, a field, a name bound by a match)") else opr_say("proven-asked", nm, k + "\t" + pvf_what(h.k) + " `" + opr_show(h.e, 3) + "`")
+    _          => 0
 fn pvf_fn(nm, ps, body0, g) = if lct_has(g.cts, nm) == 1 or pvf_esc(nm) != nm then "" else pvf_fn2(nm, ps, lsra_expr(lalpha(lcf(body0), ps)), g)
 fn pvf_st(st, g) = match st
     Fn(nm, ps, body) => pvf_fn(nm, ps, body, g)
