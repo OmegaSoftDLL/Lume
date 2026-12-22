@@ -27,7 +27,29 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-21 (read this first; what is below is older)
+## State on 2026-12-21, night (read this first; what is below is older)
+
+- INSTALLED: C:\Lume at 2026.51.26 = 2d58656a (51 tools, 0 differ, channel `daily`). The Dell G3 has it as the package of a user: `C:\Lume` and its WSL
+  `/root/.lume`, each with `MANIFEST.sha256` (`lume self verify` passes). The two homes of THIS PC are at 2026.51.25 until the owner runs `_reinstall_homes2.sh`.
+  HEAD 0816057d = 2d58656a + the exported manuals. Not `stable`: NO battery has run on this version, on any system.
+- IN IT: the 8 memory items and M1 to M17 of the audit, the effect `global` and the prover without state (355 to 357), the 38 failures of the battery, constructors
+  by module (419), streams and the event loop (421), std/uikit and std/uidraw (420), kernels (438 to 440), the prover by tests (418, 422 part), 424, 437, 441.
+- EVERYTHING OPEN IS IN docs/47-request-ledger.md: 442 to 456 are what this work left (never run, not covered, facts of the manual not confirmed: 453), section Y the
+  rest. A new finding gets its number there the same day.
+- ORDER OF THE OWNER NOW: (1) ONE battery on each system (Acer, Mac) and its corrections; (2) `.src` disappears from Lume (57); (3) only then the phases 2 to 4 of
+  the agy (386 to 389, 391, 399, 412 to 417) and 426 to 436. agy only audits an exact hash, it corrects nothing.
+- HOW IT WAS JOINED: every agent's commits by cherry-pick in L:\lume-j (generated files made again, never merged by hand), then `%TEMP%\e2\chain539.sh`. BEFORE an
+  install: (a) the seed must assemble stage 0 (`%TEMP%\e2\seed0.sh`: an instruction the seed does not know, like `lock`, belongs in a runtime group the seed does not
+  get, `rt_lume_lock`); (b) `lume check` over every library module (`%TEMP%\e2\sweep1.sh` with xargs -P 4): it found std/replay, std/embed_c and std/sharedmem broken
+  by the join, which no tool imports; (c) `scripts/wasm_selftest.src`.
+- A WORD OF THE COMPILER (`__lume_pack`, `__lume_co_*`) is refused to every file ([P0002], `uf_ownw`): a library module that needs one asks the prelude for a function
+  (`__lume_p_vpack`, `__lume_p_vunpack`, `__lume_p_cotop` in 04_parser_decls `pre_names`). A value packed as bytes has a head of 16 bytes more since 2026.51.26.
+- THE PACKAGE OF A USER (Dell G3): `%TEMP%\e2\userpkg.pl FROM TO EXE` from an installed tree, then MANIFEST.sha256 = VERSION.sha256 over its files; Linux from
+  `native_installer --prefix /tmp/..` (`mem/_ulin26.sh`). On the G3: new tree beside, checked, then renamed over the old one; nothing old is kept; D: is never touched.
+- WORKTREES TO REMOVE when the battery is done: L:\lume-m2 .. L:\lume-mk, L:\lume-doc, L:\lume-j.
+
+## State on 2026-12-21, morning
+
 
 - INSTALLED: C:\Lume and the two homes at 2026.51.25 = 36922f4e. Not `stable`: its Linux battery (7480805e) ended with 602 passed, 38 failed (ledger 385).
 - EVERYTHING OPEN IS IN docs/47-request-ledger.md, section Y: the memory items 355 to 392, the map of the other open items by subject (Y.3), the plan of the
