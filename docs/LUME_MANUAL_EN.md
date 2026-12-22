@@ -670,6 +670,12 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
     with exit 12. A number from 16 to 4194304 also makes the mark stack that many bytes, so that it runs full. Any other
     value stops the program with exit 12; an empty value is a variable that is not set. A collection takes about four times as long
     (3.5 to 5.3 times, measured on Windows over heaps of lists of numbers and of texts).
+  - Values of one name. When a list, a record, a constructor or a buffer is held by a single name, the compiler releases it at the
+    last use of that name, on every path, with no collection; a function that only reads its argument is called in a form that
+    releases it. A value held by two names, or kept in a closure, a cell or a global, is left whole and belongs to the collector,
+    as do large objects, values more than 1000 children deep and the functions with `try`, lambdas, secrets or decimals.
+    `heap_released()` (std/arena) counts the values released this way. `LUME_VS=off` at build time turns the pass off; results are
+    the same either way. Executables are about 7 % larger. Off in kernels, WebAssembly and under LUME_DEBUG. Run on Windows only.
   - Short pauses. By default a collection is one pause. `LUME_GC_PAUSE_MS=5` (1 to 60000), or `gc_pause_limit(5)` from std/arena,
     makes the collector work in pieces between the allocations of the program, each piece about that long; a piece is never cut
     inside one step, and the step that reads the stack grows with the depth of the calls, so the limit can be passed.

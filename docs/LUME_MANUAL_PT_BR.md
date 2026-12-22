@@ -652,6 +652,12 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   Um numero de 16 a 4194304 tambem da esse tamanho, em bytes, a pilha de marcacao, para que ela encha. Qualquer outro
   valor para o programa com status 12; um valor vazio e uma variavel que nao existe. Uma coleta leva cerca de quatro vezes mais tempo
   (3,5 a 5,3 vezes, medido no Windows em heaps de listas de numeros e de textos).
+- Valores de um nome so. Quando uma lista, um registro, um construtor ou um buffer pertence a um unico nome, o compilador o libera
+  no ultimo uso desse nome, em todos os caminhos, sem coleta; uma funcao que apenas le o argumento e chamada numa forma que o
+  libera. Um valor com dois nomes, ou guardado em closure, celula ou global, fica inteiro e e do coletor, assim como objetos
+  grandes, valores com mais de 1000 filhos de profundidade e as funcoes com `try`, lambdas, segredos ou decimais.
+  `heap_released()` (std/arena) conta os valores liberados assim. `LUME_VS=off` na compilacao desliga o passo; os resultados sao
+  os mesmos. Os executaveis ficam cerca de 7 % maiores. Desligado em kernels, WebAssembly e com LUME_DEBUG. Executado so no Windows.
 - Pausas curtas. Por padrao uma coleta e uma pausa so. `LUME_GC_PAUSE_MS=5` (1 a 60000), ou `gc_pause_limit(5)` de std/arena,
   faz o coletor trabalhar em pedacos entre as alocacoes do programa, cada pedaco com cerca desse tempo; um pedaco nunca e
   cortado dentro de um passo, e o passo que le a pilha cresce com a profundidade das chamadas, entao o limite pode ser

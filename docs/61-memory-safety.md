@@ -221,7 +221,8 @@ itself; for the other values, which do not change, a rule the checker missed is 
 
 Not there today, each with its number in [the ledger](47-request-ledger.md):
 
-- ordinary programs without the collector, with values released at a point the compiler decides (386, 412);
+- ordinary programs without the collector (386, 412): the compiler releases a value held by one name at its last use, and the collector
+  still runs for every value two names hold, for closures, cells, globals and large objects;
 - maps of the stack written by the compiler (387): inside the heap a number is never taken for an address (the cells are read as
   values, `tests/runtime/gc_precise_ok.src`), but the stack is read word by word, and a word there that looks like an address keeps one
   object without what it points to;
@@ -304,7 +305,7 @@ and function named is there.
 | The collector itself | A second program looks at every collection: marks, free lists, wiping, sums, also with a mark stack that runs full and across a fork. | `tests/runtime/gc_verify_ok.src` `test_a_mark_stack_that_runs_full`, `test_parent_and_child_of_a_fork`, `test_the_bytes_in_use_hold_the_allocation_that_collected` | Rust is stronger: it has no collector that could be wrong. |
 | Kernels on the bare machine | The images of the programs in tests/kernel are built and checked by the gate; started in QEMU they show a full heap that stops, `mem.settle` under interrupts and the bound of the stack. No QEMU on the machine of this run: no kernel was started. | not shown: `tests/harness/kernel_memory_gate.src` built the images here and started none | Not compared. |
 | Programs for WebAssembly | The checks of the runtime are compiled in; the wiping of secrets is not. | not shown | Not compared. |
-| Programs without a collector | Not there: every ordinary program has the collector (386, 412). | not shown | Rust is stronger. |
+| Programs without a collector | In part: a list, a record, a constructor or a buffer held by one name is released at its last use with no collection; every other value is the collector's, and every ordinary program still has the collector (386, 412). | not shown | Rust is stronger. |
 <!-- /memory-table -->
 
 Counted over the 25 rows that are shown: Rust is stronger in 9 (where Lume decides when the program runs what Rust decides when it
