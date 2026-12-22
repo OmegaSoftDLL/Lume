@@ -169,6 +169,52 @@ write), and warn of a permission nothing uses ([W0020]). A package reached throu
 `use` a file outside its folder. `compiler/stage1/depperm.src`, `scripts/depperm_selftest.src`. Not covered: foreign code named as a
 value (`let f = chameleon_run`), and links that lead out of `lume_modules` (ledger 460).
 
+### 5.1 The names of the compiler
+
+A name that begins with two underscores is the compiler's: the marks it leaves between its passes (`__lume_unsafe`, `__uf_F`, `__lay_T`), the
+functions it writes (`__lume_fmt`, `__closure_call_N`, `__lambda_N`, `__impl_T_op`, `__tr_op`), the library of the methods (`__lume_p_*`) and the
+routines of the runtime (`__rt_*`, `__gc_*`). Several passes take such a name as written by the compiler: a function `__lume_*` is not looked into
+for `unsafe`, a helper of the formats may share its name with the runtime, a constant `__uf_F` says that F asks `unsafe`. So no file writes one,
+as a function, a constant, a variable, a field, a type or a call, in the code or in the hole of a text ([P0002], `uf_own` in 04_parser_decls,
+on the tokens of the file before any pass adds its own), and a `splice` may not build one (`cunq` in 03_comptime: the nodes `quote` makes are
+marked, the ones a program builds are not). The rule knows no file that is exempt: the library is written under it too.
+
+The same holds for the four kinds of name the compiler makes where a program said `unsafe`: `c__asm_HEX` (the machine code of an `asm`), `c__out_K`,
+`c__adr_F` and `c__va_..`. A file that declared one would have the code without the word.
+
+What a file may write is a short list: the routines the table of builtins opens (`opn` in `compiler/stage1/builtins_table.src`: the tries, the cells,
+arrays, arenas, counted values and shared words the library modules are made of, the counters of the collector), four functions a module asks the
+library of the compiler for (`__lume_p_tbody`, `__lume_p_vpack`, `__lume_p_vunpack`, `__lume_p_cotop`), `__lume_dotl`, `x.__m_name(..)`, and
+`__lay_C_T`, the layout `import c` writes for a record of C (it is read through a pointer, inside `unsafe`). No file is known by where it comes
+from: a module of the library and a program are one text when the compiler reads them, so what the library needs is either safe for everyone or asks
+`unsafe` of everyone. `__lume_p_vpack`, `__lume_p_vunpack` and `__lume_p_cotop` ask it. So does `__lume_try_begin()`: a function that opens a try and
+ends without closing it leaves a place to come back to in a frame that is gone, and the runtime can tell that only while no other call has taken the
+same place on the stack. `__lume_p_tbody(f)` is the form that needs no `unsafe`: it runs `f(0)` inside a try it closes itself.
+An open routine is called by any program, so it answers for any argument: it takes the number of arguments the table says ([R0202]), looks at what
+each one is, and stops with a message when it is not what it needs; or it asks `unsafe` ([E0201]). `compiler/stage1/compiler_words_ok.src` reads the
+table: every row that is not open must be refused, every open row that asks `unsafe` must be refused outside it, and one program calls every other
+open row with each mix of hostile values (numbers out of range, texts, lists, records, buffers, cells, arrays, arenas alive and destroyed, bytes of a
+packed value cut and changed) and must end without an access to memory that is not its own.
+
+A function of a program becomes a label of the assembly under its own name, and so does every routine of the runtime. `gen_runtime` writes the list
+of the labels of the runtime a program could spell (`rt_lume_labels`, from the assembly of the runtime itself and from `runtime_core.lume`), and a
+function with one of those names is [R0201] (`nf_labs` in name_flow), in `lume check` as in `lume build`: before, it passed the check and stopped at
+the assembler, and only when the program got that part of the runtime. `_start` is where a program begins: only a kernel writes it.
+
+What a `splice` puts in the program is checked when it is there (`ug_code`): the functions that ask `unsafe` are still known then, and so are the
+methods that say `/ {unsafe}` (`ug_kimp` keeps their names).
+
+### 5.2 Which builtins ask `unsafe`, and why `buf_addr` does not
+
+A builtin asks `unsafe` when it reads or writes at an address, calls the system or a function of C, gives memory that others change, or is an
+instruction only a kernel gives (the ports, the registers of the processor, `cpu_cli`, `cpu_sti`, `cpu_hlt`, `cpu_read_cr3`, `cpu_trigger_irq32`,
+`cpu_wait_timer_irq`, `vga_set_cursor`: in a program of an operating system they are [K0007] as before). `buf_addr(b)`, `hw_scratch_addr()`,
+`static_arena_addr()` and `cpu_pf14_addr()` do not: each answers a number, and a number does nothing to memory. Every builtin that takes an address
+asks `unsafe` (`sys_call`, `mem_copy`, `mem_set`, `mem_crc64`, `mmio_volatile_*`, the ports, `cmem_*`, a function of C), so the line that can go
+wrong carries the word, and `lume audit unsafe` lists `buf_addr` too. What `buf_addr` does change is kept by other rules: the buffer counts as
+changed (section 2), and the address of a buffer nothing holds is [R0207]. Asking `unsafe` at `buf_addr` would add the word to about a thousand
+lines of the library (975 calls in 102 files) that already have it at the call that uses the address, and take nothing away from what safe code can do.
+
 ## 6. Arenas
 
 - `arena_take(a, n)` gives a reference to n zero bytes of the arena a; `arena_u8` .. `arena_i64`, `arena_put_*`, `arena_fill`, `arena_sub` read
