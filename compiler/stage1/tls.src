@@ -17,6 +17,7 @@
 ##                                      (alpn "none", here and above: no protocol is named, as mail servers expect)
 ##   tls_drop(conn)                     as tls_close without ever waiting: for a loop, and to give up a connection
 ##   tls_certs(pem) / tls_system_certs(), tls_upgrade_certs(fd, host, ms, alpn, certs)     the roots read once for many connections
+##   alpn may name several protocols, the preferred one first: "h2,http/1.1"; tls_alpn(conn) says which one the server chose ("": none named)
 ##   tls_server_binding(conn)           the hash of the server's certificate (RFC 5929, tls-server-end-point), for a
 ##                                      login that is tied to this connection (SCRAM-SHA-256-PLUS)
 ##   tls_identity(cert, key) / tls_open_id(host, port, ms, alpn, roots, id) / tls_upgrade_id(fd, host, ms, alpn, roots, id)
@@ -85,7 +86,7 @@ fn tl_sendgo(fd, data, tries) =
 ## --- ClientHello ------------------------------------------------------------------------------------------------------
 ## kx: {g, pub}, the group and the public key of this hello: 29 X25519, 23 P-256; cookie: what a HelloRetryRequest gave
 fn tl_hello(host, rnd, sid, kx, alpn, cookie) =
-    let exts = (if pki_host_ip(host) != "" then "" else tl_ext(0, tl_vec16(tl_byte(0) + tl_vec16(host)))) + tl_ext(10, tl_vec16(tl_u16(29) + tl_u16(23))) + tl_ext(13, tl_vec16(tl_u16(1027) + tl_u16(1283) + tl_u16(2052) + tl_u16(2053) + tl_u16(2054) + tl_u16(1025) + tl_u16(1281) + tl_u16(1537))) + tl_ext(43, tl_vec8(tl_u16(772))) + tl_ext(45, tl_vec8(tl_byte(1))) + (if cookie == "" then "" else tl_ext(44, cookie)) + tl_ext(51, tl_vec16(tl_u16(kx.g) + tl_vec16(kx.pub))) + (if alpn == "" or alpn == "none" then "" else tl_ext(16, tl_vec16(tl_vec8(alpn)))) in
+    let exts = (if pki_host_ip(host) != "" then "" else tl_ext(0, tl_vec16(tl_byte(0) + tl_vec16(host)))) + tl_ext(10, tl_vec16(tl_u16(29) + tl_u16(23))) + tl_ext(13, tl_vec16(tl_u16(1027) + tl_u16(1283) + tl_u16(2052) + tl_u16(2053) + tl_u16(2054) + tl_u16(1025) + tl_u16(1281) + tl_u16(1537))) + tl_ext(43, tl_vec8(tl_u16(772))) + tl_ext(45, tl_vec8(tl_byte(1))) + (if cookie == "" then "" else tl_ext(44, cookie)) + tl_ext(51, tl_vec16(tl_u16(kx.g) + tl_vec16(kx.pub))) + (if alpn == "" or alpn == "none" then "" else tl_ext(16, tl_vec16(tl_alpn_wire(alpn, 0, 0)))) in
     let body = tl_u16(771) + rnd + tl_vec8(sid) + tl_vec16(tl_u16(4865) + tl_u16(4867)) + tl_vec8(tl_byte(0)) + tl_vec16(exts) in
     tl_byte(1) + tl_u24(count(body)) + body
 
@@ -331,19 +332,27 @@ fn tl_run2(c, host, data, roots, hi, tr, ch, shm) =
 ## the application protocol (ALPN, RFC 7301): the one this ClientHello offers and the one EncryptedExtensions names
 fn tl_ext_body(s, i, end, want) = if i + 4 > end then "" else let n = tl_g16(s, i + 2) in if i + 4 + n > end then "" else if tl_g16(s, i) == want then slice(s, i + 4, i + 4 + n) else tl_ext_body(s, i + 4 + n, end, want)
 fn tl_alpn_first(b) = if count(b) < 3 or count(b) < 3 + ord_at(b, 2) then "" else slice(b, 3, 3 + ord_at(b, 2))
+## the protocols asked for: one name, or several with commas between them, the one preferred first ("h2,http/1.1")
+fn tl_alpn_wire(a, i, j) = if j >= count(a) then tl_vec8(slice(a, i, j)) else if ord_at(a, j) == 44 then tl_vec8(slice(a, i, j)) + tl_alpn_wire(a, j + 1, j + 1) else tl_alpn_wire(a, i, j + 1)
+fn tl_alpn_names(b, i, acc) = if i >= count(b) or i + 1 + ord_at(b, i) > count(b) then acc else tl_alpn_names(b, i + 1 + ord_at(b, i), (if acc == "" then "" else acc + ",") + slice(b, i + 1, i + 1 + ord_at(b, i)))
+fn tl_alpn_in(a, p, i, j) = if j >= count(a) then slice(a, i, j) == p else if ord_at(a, j) == 44 then slice(a, i, j) == p or tl_alpn_in(a, p, j + 1, j + 1) else tl_alpn_in(a, p, i, j + 1)
+## what the server may answer to what was asked: the one name asked (http/1.1 takes any answer, as servers of the web that name none or another are
+## read all the same; postgresql takes none); of several, one of them, and none when http/1.1 is among them
+fn tl_alpn_ok(asked, got) = asked == "http/1.1" or got == asked or (got != "" and tl_alpn_in(asked, got, 0, 0)) or (got == "" and (asked == "postgresql" or tl_alpn_in(asked, "http/1.1", 0, 0)))
 fn tl_ch_alpn(ch) =
     let a = 38 in
     let b = a + 1 + ord_at(ch, a) in
     let d = b + 2 + tl_g16(ch, b) in
     let e = d + 1 + ord_at(ch, d) in
-    if count(ch) < e + 2 then "" else tl_alpn_first(tl_ext_body(ch, e + 2, count(ch), 16))
+    let b = (if count(ch) < e + 2 then "" else tl_ext_body(ch, e + 2, count(ch), 16)) in
+    if count(b) < 3 then "" else tl_alpn_names(b, 2, "")
 fn tl_ee_alpn(m) = if count(m) < 6 then "" else tl_alpn_first(tl_ext_body(m, 6, count(m), 16))
 ## EncryptedExtensions, Certificate, CertificateVerify, Finished
 fn tl_run3(st, host, data, roots, ks, tr) =
     let ee = tl_nextmsg(st) in
     if ee.ok == 0 or ord_at(ee.m, 0) != 8 then
         tl_fail("expected EncryptedExtensions" + tl_why(ee.m))
-    else if ks.alpn != "http/1.1" and tl_ee_alpn(ee.m) != ks.alpn and (ks.alpn != "postgresql" or tl_ee_alpn(ee.m) != "") then
+    else if not tl_alpn_ok(ks.alpn, tl_ee_alpn(ee.m)) then
         tl_fail("the server did not accept the protocol " + ks.alpn + (if tl_ee_alpn(ee.m) == "" then " (it named none)" else " (it chose " + tl_ee_alpn(ee.m) + ")"))
     else
         let cq = tl_nextmsg(ee.st) in
@@ -360,7 +369,7 @@ fn tl_run3(st, host, data, roots, ks, tr) =
                 tl_fail("certificate: " + verr)
             else
                 let tr2 = tr + ee.m + (if asked == 1 then cq.m else "") + ce.m in
-                let ks2 = {hs: ks.hs, chs: ks.chs, shs: ks.shs, keylen: ks.keylen, asked: asked, ctx: (if asked == 1 then slice(cq.m, 5, 5 + ord_at(cq.m, 4)) else ""), sg: (if asked == 1 then tl_crsigs(cq.m) else 0), bind: tl_bind(tl_first(chain))} in
+                let ks2 = {hs: ks.hs, chs: ks.chs, shs: ks.shs, keylen: ks.keylen, asked: asked, ctx: (if asked == 1 then slice(cq.m, 5, 5 + ord_at(cq.m, 4)) else ""), sg: (if asked == 1 then tl_crsigs(cq.m) else 0), bind: tl_bind(tl_first(chain)), proto: tl_ee_alpn(ee.m)} in
                 let cv = tl_nextmsg(ce.st) in
                 if cv.ok == 0 or ord_at(cv.m, 0) != 15 then
                     tl_fail("expected CertificateVerify" + tl_why(cv.m))
@@ -427,7 +436,7 @@ fn tl_run4(st, host, data, ks, tr) =
             let z0 = tl_kwipe(hk) in
             let ccs = tl_byte(20) + tl_u16(771) + tl_u16(1) + tl_byte(1) in
             if fi.st.c.max < 0 then
-                (if tl_send(fi.st.c, ccs + fm.rec) != 1 then tl_fail("send failed") else {ok: 1, data: "", err: "", live: {c: fi.st.c, suite: st.suite, keylen: ks.keylen, cap: cap, sap: sap, bind: ks.bind}})
+                (if tl_send(fi.st.c, ccs + fm.rec) != 1 then tl_fail("send failed") else {ok: 1, data: "", err: "", live: {c: fi.st.c, suite: st.suite, keylen: ks.keylen, cap: cap, sap: sap, bind: ks.bind, proto: ks.proto}})
             else
                 let ck = tl_keys(cap, ks.keylen) in
                 let sk = tl_keys(sap, ks.keylen) in
@@ -472,10 +481,10 @@ fn tl_read_go(c, suite, k, acc, skips) =
 ##   0 fd   8 epoll   16 suite   24 records sent   32 records received   40 open (1) / closed (0)   48 key length
 ##   56 bytes waiting in `raw`   64 bytes waiting in `plain`   72 client traffic secret (32)   104 server traffic secret (32)
 ##   136 raw: bytes received and not yet a whole record (90000)   90136 plain: decrypted bytes not yet handed out (20000)
-##   110136 the length of the server's binding, 110144 the binding (64)
+##   110136 the length of the server's binding, 110144 the binding (64)   110208 the length of the protocol the server chose (ALPN), 110216 its name (24)
 fn tl_h_raw() = 136
 fn tl_h_plain() = 90136
-fn tl_h_size() = 110208
+fn tl_h_size() = 110240
 fn tl_h_get(h, o) = buf_get_u64le(h, o)
 fn tl_h_set(h, o, v) = buf_set_u64le(h, o, v)
 fn tl_h_ok(h) = buf_len(h) == tl_h_size() and tl_h_get(h, 40) == 1
@@ -492,7 +501,12 @@ fn tl_h_new(lv) =
     let j = tl_h_put_raw(h, lv.c.buf) in
     let k = tl_h_set(h, 110136, count(lv.bind)) in
     let l = buf_copy(h, 110144, lv.bind, 0, count(lv.bind)) in
+    let np = (if count(lv.proto) > 24 then 0 else count(lv.proto)) in
+    let m = tl_h_set(h, 110208, np) in
+    let n = (if np == 0 then 0 else buf_copy(h, 110216, lv.proto, 0, np)) in
     h
+## the protocol the server chose among those asked for ("" when it named none)
+fn tls_alpn(conn) = if buf_len(conn) != tl_h_size() then "" else buf_to_str(conn, 110216, tl_h_get(conn, 110208))
 fn tls_server_binding(conn) = if buf_len(conn) != tl_h_size() then "" else buf_to_str(conn, 110144, tl_h_get(conn, 110136))
 fn tl_h_put_raw(h, s) = let a = tl_h_set(h, 56, count(s)) in if count(s) == 0 then 0 else let b = buf_copy(h, tl_h_raw(), s, 0, count(s)) in 0
 fn tl_h_put_plain(h, s) = let a = tl_h_set(h, 64, count(s)) in if count(s) == 0 then 0 else let b = buf_copy(h, tl_h_plain(), s, 0, count(s)) in 0
