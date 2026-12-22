@@ -1,0 +1,96 @@
+## inflate_stream_ok.src -- std/deflate read as the data comes: every way of cutting the input gives the bytes of the whole decoder, a step
+## never writes more than it was allowed, what is broken or cut is said, and nothing waits for the end of a block
+use deflate
+
+fn zt_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => zt_rev(t, Cons(h, acc))
+fn zt_cat(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => zt_cat(t, h + acc)
+## a text that repeats near and far (matches of every distance) with bytes of every value
+fn zt_text(n) = let b = buf_new(n) in buf_to_str(zt_fill(b, 0, n, 12345), 0, n)
+fn zt_fill(b, i, n, x) =
+    if i >= n then
+        b
+    else
+        let y = (x * 1103515245 + 12345) % 2147483648 in
+        let far = y / 65536 % 50 == 0 and i > 40000 in
+        let near = y / 65536 % 7 < 3 and i > 300 in
+        let len = 3 + y / 1024 % 60 in
+        if far or near then
+            let d = (if far then 20000 + y / 4096 % 12000 else 1 + y / 4096 % 250) in
+            zt_fill(zt_copy(b, i, d, if i + len > n then n - i else len), (if i + len > n then n else i + len), n, y)
+        else
+            let w = buf_set(b, i, y / 65536 % 256) in zt_fill(b, i + 1, n, y)
+fn zt_copy(b, i, d, k) = if k <= 0 then b else let w = buf_set(b, i, buf_get(b, i - d)) in zt_copy(b, i + 1, d, k - 1)
+## the whole of data through steps: the input in pieces of `piece` bytes, max_out for each step
+## -> {out, k, done, most (the longest answer of a step), err}
+fn zt_run(kind, data, piece, max_out) = zt_go(inflate_stream(kind), data, 0, {piece: piece, max: max_out}, {out: Nil, most: 0})
+fn zt_go(z, data, i, how, acc) =
+    let e = (if i + how.piece > count(data) then count(data) else i + how.piece) in
+    let r = inflate_stream_step(z, slice(data, i, e), how.max) in
+    let acc2 = {out: (if r.out == "" then acc.out else Cons(r.out, acc.out)), most: if count(r.out) > acc.most then count(r.out) else acc.most} in
+    if r.k == "error" then
+        {out: zt_cat(acc2.out, ""), k: r.k, done: false, most: acc2.most, err: r.err}
+    else if r.k == "more" or e < count(data) then
+        zt_go(r.z, data, e, how, acc2)
+    else
+        {out: zt_cat(acc2.out, ""), k: r.k, done: inflate_stream_done(r.z), most: acc2.most, err: ""}
+fn zt_gz(s, level) = let b = buf_from_str(s) in let g = gzip_level(b, buf_len(b), level) in buf_to_str(g.buf, 0, g.n)
+fn zt_zl(s, level) = let b = buf_from_str(s) in let g = zlib_compress_level(b, buf_len(b), level) in buf_to_str(g.buf, 0, g.n)
+fn zt_raw(s, level) = let b = buf_from_str(s) in let g = deflate_level(b, 0, buf_len(b), level) in buf_to_str(g.buf, 0, g.n)
+fn zt_same(r, want) = r.k == "end" and r.done and r.out == want
+fn zt_flip(s, i) = slice(s, 0, i) + chr((ord_at(s, i) + 1) % 256) + slice(s, i + 1, count(s))
+
+fn test_a_byte_at_a_time_gives_the_same_bytes() =
+    let t = zt_text(70000) in
+    zt_same(zt_run("gzip", zt_gz(t, 6), 1, 65536), t) and zt_same(zt_run("zlib", zt_zl(t, 9), 1, 65536), t) and zt_same(zt_run("raw", zt_raw(t, 1), 1, 65536), t)
+fn test_every_piece_size_and_every_kind_of_block() =
+    let t = zt_text(150000) in
+    let fixed = "abcabcabc hello hello" in
+    zt_same(zt_run("gzip", zt_gz(t, 0), 777, 4096), t) and zt_same(zt_run("gzip", zt_gz(t, 6), 3, 100), t) and zt_same(zt_run("gzip", zt_gz(t, 6), 1000, 5000), t) and zt_same(zt_run("gzip", zt_gz(t, 9), 100000, 1), t) and zt_same(zt_run("gzip", zt_gz(fixed, 6), 2, 7), fixed) and zt_same(zt_run("gzip", zt_gz("", 6), 5, 10), "")
+fn test_content_encoding_deflate_is_zlib_or_the_blocks_alone() =
+    let t = zt_text(50000) in
+    zt_same(zt_run("deflate", zt_zl(t, 6), 500, 3000), t) and zt_same(zt_run("deflate", zt_raw(t, 6), 500, 3000), t)
+fn test_a_step_never_writes_more_than_it_may() =
+    let n = 3000000 in
+    let zeros = buf_to_str(buf_new(n), 0, n) in
+    let g = zt_gz(zeros, 6) in
+    let r = zt_run("gzip", g, count(g), 4096) in
+    count(g) < 20000 and r.k == "end" and r.done and count(r.out) == n and r.most <= 4096 + 258 and r.most >= 4096
+fn test_what_came_is_given_before_the_rest() =
+    let t = zt_text(120000) in
+    let g = zt_gz(t, 6) in
+    let r = inflate_stream_step(inflate_stream("gzip"), slice(g, 0, count(g) / 2), 1000000) in
+    let r2 = inflate_stream_step(r.z, slice(g, count(g) / 2, count(g)), 1000000) in
+    r.k == "need" and count(r.out) > 30000 and r.out == slice(t, 0, count(r.out)) and not inflate_stream_done(r.z) and r2.k == "end" and r.out + r2.out == t
+fn test_two_members_of_gzip_and_what_follows_them() =
+    let a = zt_text(40000) in
+    let b = "the second member" in
+    let two = zt_gz(a, 6) + zt_gz(b, 6) in
+    zt_same(zt_run("gzip", two, 300, 9000), a + b) and zt_same(zt_run("gzip", two, count(two), 100000), a + b) and zt_same(zt_run("gzip", zt_gz(b, 6) + chr(0) + chr(0) + chr(0) + chr(0), 4, 100), b)
+fn test_broken_and_cut_streams_are_said() =
+    let t = zt_text(30000) in
+    let g = zt_gz(t, 6) in
+    let z = zt_zl(t, 6) in
+    let crc = zt_run("gzip", zt_flip(g, count(g) - 6), 400, 5000) in
+    let size = zt_run("gzip", zt_flip(g, count(g) - 2), 400, 5000) in
+    let adler = zt_run("zlib", zt_flip(z, count(z) - 1), 400, 5000) in
+    let cut = zt_run("gzip", slice(g, 0, count(g) - 9), 400, 5000) in
+    let nogz = zt_run("gzip", "plain text, not gzip", 4, 5000) in
+    let nozl = zt_run("zlib", "plain text, not zlib", 4, 5000) in
+    let mid = zt_run("gzip", zt_flip(g, count(g) / 2), 400, 5000) in
+    let unk = inflate_stream_step(inflate_stream("br"), "x", 10) in
+    crc.k == "error" and crc.err == "gzip CRC-32 mismatch" and size.k == "error" and size.err == "gzip size mismatch" and adler.k == "error" and adler.err == "zlib Adler-32 mismatch" and cut.k == "need" and not cut.done and cut.out == slice(t, 0, count(cut.out)) and nogz.k == "error" and nozl.k == "error" and mid.k == "error" and unk.k == "error"
+fn test_an_error_stays() =
+    let r = inflate_stream_step(inflate_stream("gzip"), "no", 10) in
+    let r2 = inflate_stream_step(r.z, zt_gz("after", 6), 10) in
+    r.k == "error" and r2.k == "error" and r2.out == "" and not inflate_stream_done(r2.z)
+fn test_the_head_of_gzip_with_a_name_a_comment_and_more() =
+    let g = zt_gz("named", 6) in
+    let h = chr(31) + chr(139) + chr(8) + chr(4 + 8 + 16) + slice(g, 4, 10) + chr(3) + chr(0) + "xyz" + "file.txt" + chr(0) + "a comment" + chr(0) + slice(g, 10, count(g)) in
+    zt_same(zt_run("gzip", h, 1, 100), "named") and zt_same(zt_run("gzip", h, count(h), 100), "named")
+fn test_the_same_as_the_whole_decoder_on_text() =
+    let t = zt_cat([zt_text(9000), "data: \{\"a\": 1}\n\n", zt_text(700), "data: \{\"a\": 1}\n\n"], "") in
+    zt_same(zt_run("gzip", gzip_str(t), 13, 64), t) and gunzip_str(gzip_str(t)) == t
