@@ -44,6 +44,8 @@ structure Fun where
   req : List E := []
   ens : List E := []
   law : Bool := false
+  /-- what a parameter is when nothing is given for it -/
+  defaults : List (Option E) := []
   deriving Inhabited
 
 /-- Words of a source. A line that begins with a space, or with `=`, goes on with the one before. -/
@@ -173,11 +175,18 @@ partial def notE : P E := do
   return a
 partial def sumE : P E := do
   let mut a ← mulE
-  while ["+", "-"].contains (← peek) do let o ← next; a := .bin o a (← mulE)
+  while ["+", "-"].contains (← peek) do
+    let mut o ← next
+    -- `+%`: the sum that goes round
+    if (← peek) == "%" then let _ ← next; o := o ++ "%"
+    a := .bin o a (← mulE)
   return a
 partial def mulE : P E := do
   let mut a ← atom
-  while ["*", "/", "%"].contains (← peek) do let o ← next; a := .bin o a (← atom)
+  while ["*", "/", "%"].contains (← peek) do
+    let mut o ← next
+    if o == "*" && (← peek) == "%" then let _ ← next; o := "*%"
+    a := .bin o a (← atom)
   return a
 partial def atom : P E := do
   let mut a ← head
@@ -200,7 +209,12 @@ partial def head : P E := do
   if t == "true" then return .tru true
   if t == "false" then return .tru false
   if let some n := t.toNat? then
-    if (← peek) == "." then throw "a number with a point"
+    if (← peek) == "." then
+      let st ← get
+      let _ ← next; let f ← next
+      -- `1.25` is 125 with a scale of 2
+      if f.all (·.isDigit) && !f.isEmpty then return .rec_ [("coefficient", .num ((t ++ f).toNat?.getD 0)), ("precision", .num 0), ("scale", .num f.length)]
+      set st; throw "a number with a point"
     return .num n
   if t.startsWith "\"" then return .str t
   if t == "if" || t == "let" || t == "match" then modify (t :: ·); return ← expr
@@ -222,6 +236,18 @@ partial def head : P E := do
   unless isName t do throw s!"not read: '{t}'"
   if (← peek) == "(" then
     let _ ← next
+    -- `Name(a: x, b: y)` is a record
+    if (t.get 0).isUpper then
+      let st ← get
+      let f ← next
+      if isName f && (← peek) == ":" then
+        set st
+        let mut l := []
+        while (← peek) ≠ ")" do
+          let f ← next; want ":"; l := l ++ [(f, ← expr)]
+          if (← peek) == "," then let _ ← next
+        want ")"; return .rec_ l
+      set st
     let mut l := []
     while (← peek) ≠ ")" do
       l := l ++ [← expr]
@@ -234,14 +260,15 @@ end
 def fun_ : P Fun := do
   let law := (← peek) == "law"
   let _ ← next; let n ← next; want "("
-  let mut ps := []; let mut ts := []
+  let mut ps := []; let mut ts := []; let mut ds := []
   while (← peek) ≠ ")" do
     let mut p ← next
     if p == "own" || p == "mut" then p ← next
     unless isName p do throw s!"the parameter '{p}'"
     -- with no type written it is `?`
     let t ← if (← peek) == ":" then let _ ← next; type_ else pure (.mk "?" [])
-    ps := ps ++ [p]; ts := ts ++ [t]
+    let d ← if (← peek) == "=" then let _ ← next; some <$> expr else pure none
+    ps := ps ++ [p]; ts := ts ++ [t]; ds := ds ++ [d]
     if (← peek) == "," then let _ ← next
   want ")"
   let mut ret : Ty := .mk "?" []
@@ -251,9 +278,8 @@ def fun_ : P Fun := do
   if (← peek) == "/" then
     let _ ← next
     let e ← next
-    if e == "{" then
-      if (← next) ≠ "}" then throw "effects"
-    else if e ≠ "pure" then throw "effects"
+    -- which effects a function says it has is not looked at: what it does is
+    if e == "{" then while (← next) ≠ "}" do if (← peek) == "\n" then throw "effects"
   let mut req := []; let mut ens := []
   while ["requires", "ensures", "measure"].contains (← peek) do
     let w ← next; let e ← expr
@@ -262,11 +288,45 @@ def fun_ : P Fun := do
   let b ← expr
   let t ← peek
   if t ≠ "\n" then throw s!"more after the body: '{t}'"
-  return { name := n, params := ps, types := ts, ret, body := b, req, ens, law }
+  return { name := n, params := ps, types := ts, defaults := ds, ret, body := b, req, ens, law }
+
+/-- A `match` in an arm is over where the lines are no longer further in than the arm: it is put in parentheses. -/
+def nested (src : String) : String := Id.run do
+  if (src.splitOn "=>").length < 2 then return src
+  let mut ls := (src.splitOn "\n").toArray
+  let code (l : String) : String := Id.run do
+    -- without its comment; a `#` in a text is no comment
+    let mut out := ""; let mut q := false; let mut esc := false
+    for c in l.toList do
+      if c == '#' && !q then break
+      if c == '"' && !esc then q := !q
+      esc := c == '\\' && !esc
+      out := out.push c
+    return out.trimRight
+  let indent (l : String) := (l.toList.takeWhile (· == ' ')).length
+  for k in [0:ls.size] do
+    let i := ls.size - 1 - k
+    let l := code ls[i]!
+    let parts := l.splitOn " match "
+    if parts.length < 2 then continue
+    let last := parts.getLast!
+    let before := " match ".intercalate parts.dropLast
+    -- the arms of this `match` are on the lines below, and it stands in an arm itself
+    if (last.splitOn "=>").length > 1 || (before.splitOn "=>").length < 2 then continue
+    let mut j := i
+    for m in [i+1:ls.size] do
+      let t := code ls[m]!
+      if t.isEmpty then continue
+      if indent t ≤ indent l then break
+      j := m
+    if j == i then continue
+    ls := ls.set! i (before ++ " (match " ++ last)
+    ls := ls.set! j (code ls[j]! ++ ")")
+  return "\n".intercalate ls.toList
 
 /-- The functions of a file: each one read, or the reason why not. -/
-def funs (src : String) (laws := false) : Array (String × Except String Fun) := Id.run do
-  let ls := (words src.toList "" #[]).toList
+def tokens (src : String) : List String := (words (nested src).toList "" #[]).toList
+def funs (src : String) (laws := false) (ls : List String := tokens src) : Array (String × Except String Fun) := Id.run do
   let mut out := #[]
   let mut cur : List String := []
   for w in ls ++ ["\n"] do
@@ -350,6 +410,10 @@ structure Path where
   zero : Option Bool := none
   /-- sums with bounds closer than the ones of their names -/
   sums : List (Sum × Int × Int) := []
+  /-- names given to long values -/
+  defs : List (T × T) := []
+  /-- the state of the world outside -/
+  world : T := "w0"
   deriving Inhabited
 
 abbrev R := StateT Nat (Except String)
@@ -773,7 +837,7 @@ def allowed : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
 def prove (i : Nat) (fs : List (String × Nat)) (vars : List String) (stmt : T) (by_ : String := "asm_auto") (beats : Nat := 400000) : CommandElabM (Except String Unit) := do
   let id := s!"path{i}"
-  let fb := " ".intercalate (fs.map fun (f, n) => s!"(F_{f} : {String.join (List.replicate n "Int → ")}Int)")
+  let fb := " ".intercalate (fs.map fun (f, n) => s!"({if f.startsWith "W_" || f.startsWith "F_" then f else "F_" ++ f} : {String.join (List.replicate n "Int → ")}Int)")
   let text := s!"set_option maxHeartbeats {beats} in\ntheorem {id} {fb} : ∀ {" ".intercalate (vars.map fun v => s!"({v} : Int)")}, {stmt} := by {by_}"
   let text := if vars.isEmpty then text.replace "∀ , " "" else text
   match Parser.runParserCategory (← getEnv) `command text with
@@ -825,7 +889,7 @@ partial def callsIn (t : String) : List (T × List T) := Id.run do
   let cs := t.toList.toArray
   let mut out := []
   for i in [0:cs.size] do
-    if cs[i]! == '(' && cs[i+1]? == some 'F' && cs[i+2]? == some '_' then
+    if cs[i]! == '(' && (cs[i+1]? == some 'F' || cs[i+1]? == some 'W') && cs[i+2]? == some '_' then
       let mut j := i + 1; let mut d := 0; let mut cur := ""; let mut parts : List String := []
       while j < cs.size do
         let c := cs[j]!

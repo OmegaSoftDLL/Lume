@@ -19,6 +19,7 @@
 -/
 import LumeCert
 import LumeAsm
+import Std.Data.HashSet
 open Lean Elab Command LumeAsm
 
 namespace LumeSource
@@ -36,7 +37,7 @@ macro "lume_product" : tactic => `(tactic| (
   omega))
 
 def prove (vars : List String) (fs : List (String × Nat)) (stmt : T) (by_ : String := "first | (intros; omega) | lume_auto") : CommandElabM (Except String Unit) := do
-  let fb := " ".intercalate (fs.map fun (f, n) => s!"(F_{f} : {String.join (List.replicate n "Int → ")}Int)")
+  let fb := " ".intercalate (fs.map fun (f, n) => s!"({if f.startsWith "W_" then f else "F_" ++ f} : {String.join (List.replicate n "Int → ")}Int)")
   let q := if vars.isEmpty then "" else s!"∀ {" ".intercalate (vars.map fun v => s!"({v} : Int)")}, "
   let text := s!"set_option maxHeartbeats 400000 in\ntheorem claim {fb} : {q}{words stmt} := by {by_}"
   match Parser.runParserCategory (← getEnv) `command text with
@@ -108,9 +109,9 @@ def decl : P (String × Decl) := do
   | [(c, [])] => return (n, { params := ps, alias_ := some (.mk c []) })
   | _ => return (n, { params := ps, cons := cs })
 
-def decls (src : String) : List (String × Decl) := Id.run do
+def decls (src : String) (ls : List String := tokens src) : List (String × Decl) := Id.run do
   let mut out := built; let mut cur : List String := []
-  for w in (LumeAsm.words src.toList "" #[]).toList ++ ["\n"] do
+  for w in ls ++ ["\n"] do
     if w == "\n" then
       let c := cur.reverse
       let c := if c.head? == some "pub" then c.tail else c
@@ -141,6 +142,12 @@ structure Ctx where
   plain : List Fun
   /-- whether a call on a value with its constructor in plain sight is opened -/
   onCon : Bool := true
+  /-- whether a long value gets a name -/
+  short : Bool := false
+  /-- functions that may read or change the world outside, by how many things they are given and what they give -/
+  effects : List (String × Nat × Ty) := []
+  /-- a function whose calls are written down among what holds on a way, as `#c` and what it is given -/
+  watch : Option String := none
 
 def unknown : Ty := .mk "?" []
 def intT : Ty := .mk "int" []
@@ -202,17 +209,34 @@ def asNum : V → Except String Sum
 
 abbrev Ways (α : Type) := List (List T × α)
 def cap (l : Ways α) : Except String (Ways α) := if l.length > 512 then .error "too many ways through the source" else .ok l
-def each (l : Ways α) (f : α → Except String (Ways β)) : Except String (Ways β) := do
+/-- The state of the world outside is a value too: `w0` at the start, `(W_f a w)` after the call `f(a)` in the state `w`. Among what holds on a way, `#w` and a
+    state say in what state the way ends. -/
+def worldOf (h : List T) : Option T := (h.reverse.find? (·.startsWith "#w")).map (·.drop 2)
+def after (env : List (String × V)) (h : List T) : List (String × V) := match worldOf h with | some w => ("#w", .code w (.mk "#" [])) :: env | none => env
+def each (env : List (String × V)) (l : Ways α) (f : List (String × V) → α → Except String (Ways β)) : Except String (Ways β) := do
   let mut out := []
-  for (h, x) in l do out := out ++ (← f x).map fun (g, y) => (h ++ g, y)
+  for (h, x) in l do out := out ++ (← f (after env h) x).map fun (g, y) => (h ++ g, y)
   cap out
 
 /-- Builtins with no effect, and what they give. -/
 def builtins : List (String × Ty) := [("count", intT), ("str", .mk "str" []), ("bit_and", intT), ("bit_or", intT), ("bit_xor", intT), ("bit_shl", intT),
   ("bit_shr", intT), ("slice", unknown), ("at", unknown), ("contains", .mk "bool" []), ("starts_with", .mk "bool" []), ("ends_with", .mk "bool" []),
-  ("chr", .mk "str" []), ("ord", intT)]
+  ("chr", .mk "str" []), ("ord", intT), ("ord_at", intT), ("slicen", unknown), ("ctfail", unknown), ("toint", intT), ("f64", .mk "f64" []), ("f64_sqrt", .mk "f64" []), ("f64_pow", .mk "f64" []), ("f64_log", .mk "f64" []), ("f64_log10", .mk "f64" []), ("f64_exp", .mk "f64" []),
+  ("f64_abs", .mk "f64" []), ("f64_sin", .mk "f64" []), ("f64_cos", .mk "f64" []), ("f64_floor", .mk "f64" []), ("f64_ceil", .mk "f64" []), ("f64_round", .mk "f64" []),
+  ("f64_atan2", .mk "f64" []), ("f64_from_bits", .mk "f64" []), ("f64_int", intT), ("f64_bits", intT), ("f64_is_nan", .mk "bool" []), ("f64_str", .mk "str" [])]
 
 def consOf (cx : Ctx) (c : String) : Option (String × Decl) := cx.types.find? fun (_, d) => d.cons.any (·.1 == c)
+
+/-- A written number, and the name of a long value: the same one wherever the same value is written. Who uses it has to check that no name is given to two values. -/
+def literal? (t : T) : Option Int := if t.startsWith "(" && t.endsWith " : Int)" then ((t.drop 1).dropRight 7).toInt? else none
+def longName (x : Sum) : Option (T × T) := let t := x.text; if t.length > 200 && !t.startsWith "(F_" && (literal? t).isNone then some (s!"d{hash t}", t) else none
+
+/-- The quotient. Of a number and its opposite the quotients are opposite, so for a written divisor the one with a first part that is not negative is used. -/
+def quotS (x y : Sum) : Sum :=
+  if y.lit?.isSome && (match x.ts with | (_, c) :: _ => c < 0 | [] => false) then (Sum.name s!"(tdiv {(x.scale (-1)).text} {y.text})").scale (-1) else .name s!"(tdiv {x.text} {y.text})"
+
+/-- A state of the world outside, with a name when it is long: the state, and what the name stands for. -/
+def stateName (t : T) : List T := if t.length > 120 then [s!"(u{hash t} = {t})", s!"#wu{hash t}"] else [s!"#w{t}"]
 
 partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Except String (Ways V)
   | .num n => return [([], .num (.ofInt n))]
@@ -223,10 +247,10 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
     | none => match consOf cx v with
       | some (n, d) => return [([], .con v [] (.mk n (d.params.map fun _ => unknown)))]
       | none => if v == "Nil" then return [([], .con "Nil" [] (listOf unknown))] else throw s!"the name {v}"
-  | .not a => do each (← eval cx deep env a) fun x => return [([], .num ((Sum.ofInt 1).sub (← asNum x)))]
-  | .let_ v a b => do each (← eval cx deep env a) fun x => eval cx deep ((v, x) :: env) b
+  | .not a => do each env (← eval cx deep env a) fun env x => return [([], .num ((Sum.ofInt 1).sub (← asNum x)))]
+  | .let_ v a b => do each env (← eval cx deep env a) fun env x => eval cx deep ((v, x) :: env) b
   | .ite c a b => do
-    each (← eval cx deep env c) fun x => do
+    each env (← eval cx deep env c) fun env x => do
       let x ← asNum x
       match x.lit? with
       | some k => eval cx deep env (if k ≠ 0 then a else b)
@@ -234,7 +258,7 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
   | .bin o a b => do
     if o == "and" || o == "or" then
       let stop : Int := if o == "and" then 0 else 1
-      each (← eval cx deep env a) fun x => do
+      each env (← eval cx deep env a) fun env x => do
         let x ← asNum x
         let rest := fun (h : List T) => do return (← eval cx deep env b).map fun (g, y) => (h ++ g, y)
         match x.lit? with
@@ -242,29 +266,52 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
         | none =>
           let (s, g) := if o == "and" then ("=", "≠") else ("≠", "=")
           return ([s!"({x.text} {s} 0)"], .num (.ofInt stop)) :: (← rest [s!"({x.text} {g} 0)"])
-    else each (← eval cx deep env a) fun x => do each (← eval cx deep env b) fun y => do
+    else each env (← eval cx deep env a) fun env x => do each env (← eval cx deep env b) fun _ y => do
       let two (h g : T) : Ways V := [([h], .num (.ofInt 1)), ([g], .num (.ofInt 0))]
+      let real' (v : V) : Bool := match v with | .recd l _ => l.any (·.1 == "coefficient") | .code _ (.mk t []) => t == "f64" || t == "dec" | _ => false
+      if (real' x || real' y) && ["==", "!=", "<", "<=", ">", ">="].contains o then
+        -- `F_fsame` is 1 or 0 and `F_forder` has the sign that the comparison of the runtime gives
+        let e := s!"(F_fsame {codeOf x} {codeOf y})"; let c := s!"(F_forder {codeOf x} {codeOf y})"
+        return match o with
+          | "==" => two s!"({e} = 1)" s!"({e} = 0)" | "!=" => two s!"({e} = 0)" s!"({e} = 1)"
+          | "<" => two s!"({c} < 0)" s!"({c} ≥ 0)" | "<=" => two s!"({c} ≤ 0)" s!"({c} > 0)" | ">" => two s!"({c} > 0)" s!"({c} ≤ 0)" | _ => two s!"({c} ≥ 0)" s!"({c} < 0)"
       if o == "==" || o == "!=" then
         unless isNum x == isNum y || (match x, y with | .code _ (.mk "?" []), _ | _, .code _ (.mk "?" []) => true | _, _ => false) do throw "two values of different types compared"
         let e := s!"({codeOf x} = {codeOf y})"; let n := s!"({codeOf x} ≠ {codeOf y})"
         return if o == "==" then two e n else two n e
+      -- numbers with a point: what the runtime makes of the two
+      let real (v : V) : Bool := match v with | .recd l _ => l.any (·.1 == "coefficient") | .code _ (.mk t []) => t == "f64" || t == "dec" | _ => false
+      -- a record whose type has its own meaning for an operator
+      let own (v : V) : Bool := match v with | .recd l _ => !l.any (·.1 == "coefficient") | .code _ (.mk n _) => (match cx.types.lookup n with | some d => !d.fields.isEmpty | none => false) | _ => false
+      if (real x || real y || own x || own y) && ["+", "-", "*", "/", "%"].contains o then
+        let two' := s!"{codeOf x} {codeOf y}"
+        let f64 := V.code
+        let by_ (n : String) : Ways V := [([], f64 s!"(F_{n} {two'})" (.mk "f64" []))]
+        match o with
+        | "+" => return by_ "fplus" | "-" => return by_ "fminus" | "*" => return by_ "ftimes" | "/" => return by_ "fover" | "%" => return by_ "frest"
+        | _ => throw s!"the operator {o} of numbers with a point"
+      if o == "+%" || o == "-%" || o == "*%" then
+        return [([], .num (.name s!"(F_{if o == "+%" then "wadd" else if o == "-%" then "wsub" else "wmul"} {codeOf x} {codeOf y})"))]
       if o == "+" && !(isNum x || isNum y) then
         let t := match x, y with | .code _ (.mk "str" []), _ | _, .code _ (.mk "str" []) => Ty.mk "str" [] | _, _ => .mk "" []
         -- the sum of two numbers, or one text after the other: which of the two is not known
         if t == .mk "" [] then return [([], .code s!"(F_plus {codeOf x} {codeOf y})" unknown)]
         return [([], .code (catT (codeOf x) (codeOf y)) t)]
       let x ← asNum x; let y ← asNum y
-      let sum (r : Sum) : Ways V := [([fits r], .num r)]
+      let named (h : List T) (r : Sum) : Ways V := match if cx.short then longName r else none with
+        | some (d, t) => [(h ++ [s!"({d} = {t})"], .num (.name d))]
+        | none => [(h, .num r)]
+      let sum (r : Sum) : Ways V := named [fits r] r
       let cmp (s n : T) := two s!"({x.text} {s} {y.text})" s!"({x.text} {n} {y.text})"
-      let q := Sum.name s!"(tdiv {x.text} {y.text})"
+      let q := quotS x y
       match o with
       | "+" => return sum (x.add y) | "-" => return sum (x.sub y) | "*" => return sum (x.mul y)
-      | "/" => return [([s!"({y.text} ≠ 0)"], .num q)]
-      | "%" => return [([s!"({y.text} ≠ 0)"], .num (x.sub (y.mul q)))]
+      | "/" => return named [s!"({y.text} ≠ 0)"] q
+      | "%" => return named [s!"({y.text} ≠ 0)"] (x.sub (y.mul q))
       | "<" => return cmp "<" "≥" | "<=" => return cmp "≤" ">" | ">" => return cmp ">" "≤" | ">=" => return cmp "≥" "<"
       | _ => throw s!"the operator {o}"
   | .field e f => do
-    each (← eval cx deep env e) fun x => match x with
+    each env (← eval cx deep env e) fun env x => match x with
       | .recd l _ => match l.lookup f with | some v => return [([], v)] | none => throw s!"the field {f}"
       | .code c t => do return [([], ← fieldOf t c f)]
       | _ => throw s!"the field {f}"
@@ -276,7 +323,7 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
     let t := match d with | some (n, d) => Ty.mk n (d.params.map fun _ => unknown) | none => .mk "{}" []
     return (← many l).map fun (h, l) => (h, .recd l t)
   | .upd e l => do
-    each (← eval cx deep env e) fun x => do
+    each env (← eval cx deep env e) fun env x => do
       let (old, t) ← match x with
         | .recd l t => pure (l, t)
         | .code c t@(.mk n _) => match cx.types.lookup n with
@@ -287,20 +334,36 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
       return (← many l).map fun (h, new) => (h, .recd (old.map fun (f, v) => (f, (new.lookup f).getD v)) t)
   | .list l => do
     return (← many (l.map ("", ·))).map fun (h, l) => (h, l.foldr (fun (_, x) t => .con "Cons" [x, t] (listOf unknown)) (.con "Nil" [] (listOf unknown)))
-  | .mtch e l => do each (← eval cx deep env e) fun x => arms env l x []
+  | .mtch e l => do each env (← eval cx deep env e) fun env x => arms env l x []
   | .call f l => do
-    each (← many (l.map ("", ·))) fun xs => do
+    each env (← many (l.map ("", ·))) fun env xs => do
       let xs := xs.map (·.2)
+      let xs := match (cx.fns ++ cx.plain).find? (·.name == f) with
+        | some g => if xs.length < g.params.length then xs ++ (g.defaults.drop xs.length).filterMap fun d => d.bind fun d => match d with | .num n => some (.num (.ofInt n)) | .tru b => some (.num (.ofInt (if b then 1 else 0))) | .str s => some (.code (textCode s) (.mk "str" [])) | _ => none else xs
+        | none => xs
+      let mark : List T := if cx.watch == some f then ["#c" ++ "\t".intercalate (xs.map codeOf)] else []
+      (·.map fun (h, x) => (mark ++ h, x)) <$> do
       if f == "Cons" && xs.length == 2 then return [([], .con "Cons" xs (listOf unknown))]
       if let some (n, d) := consOf cx f then return [([], .con f xs (.mk n (d.params.map fun _ => unknown)))]
       let made (n : String) (t : Ty) : V := valueOf cx t s!"(F_{n} {" ".intercalate (if xs.isEmpty then ["0"] else xs.map codeOf)})"
+      if let some g := if deep > 0 then cx.plain.find? (·.name == f) else none then
+        if g.params.length ≠ xs.length then throw s!"{f} with another number of things"
+        return ← eval cx (deep - 1) (g.params.zip xs ++ env.filter (·.1 == "#w")) g.body
       match cx.fns.find? (·.name == f) with
       | some g =>
         if g.params.length ≠ xs.length then throw s!"{f} with another number of things"
         -- a function that calls itself is opened only on a value whose constructor is in plain sight
-        if deep > 0 && (cx.plain.any (·.name == f) || cx.onCon && xs.any fun x => match x with | .con .. => true | _ => false) then return ← eval cx (deep - 1) (g.params.zip xs) g.body
+        if deep > 0 && (cx.plain.any (·.name == f) || cx.onCon && xs.any fun x => match x with | .con .. => true | _ => false) then return ← eval cx (deep - 1) (g.params.zip xs ++ env.filter (·.1 == "#w")) g.body
         return [([], made f g.ret)]
-      | none => match f, xs with
+      | none => if let some (n, t) := cx.effects.lookup f then
+          if n ≠ xs.length then throw s!"{f} with another number of things"
+          let w := match env.lookup "#w" with | some (.code w _) => w | _ => "w0"
+          let l := " ".intercalate (xs.map codeOf ++ [w])
+          return [(if cx.short then stateName s!"(W_{f} {l})" else [s!"#w(W_{f} {l})"], valueOf cx t s!"(F_{f} {l})")]
+        match f, xs with
+        | "ctfail", _ => return []
+        | "slicen", [a, _, b, c] => return [([], valueOf cx (match a with | .code _ t => t | _ => unknown) s!"(F_slice {codeOf a} {codeOf b} {codeOf c})")]
+        | "ord_at", [a, b] => return [([], .num (.name s!"(F_ord (F_at {codeOf a} {codeOf b}))"))]
         | "count", [.con n l _] =>
           if n == "Nil" then return [([], .num (.ofInt 0))]
           if n == "Cons" then
@@ -310,14 +373,17 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
         | "count", [x] => let c := s!"(F_count {codeOf x})"; return [([s!"({c} ≥ 0)"], .num (.name c))]
         | "abs", [x] => let x ← asNum x; return [([s!"({x.text} ≥ 0)"], .num x), ([s!"({x.text} < 0)"], .num (x.scale (-1)))]
         | _, _ => match builtins.lookup f with
-          | some t => return [([], made f t)]
+          | some t => return [([], made f (if f == "slice" then (match xs with | .code _ t :: _ => t | _ => t) else t))]
           | none => throw s!"the call {f}"
 where
   many (l : List (String × E)) : Except String (Ways (List (String × V))) := do
     let mut ways : Ways (List (String × V)) := [([], [])]
     for (f, a) in l do
-      let m ← eval cx deep env a
-      ways ← cap (ways.flatMap fun (h, xs) => m.map fun (g, x) => (h ++ g, xs ++ [(f, x)]))
+      let old := ways
+      ways := []
+      for (h, xs) in old do
+        ways := ways ++ (← eval cx deep (after env h) a).map fun (g, x) => (h ++ g, xs ++ [(f, x)])
+      ways ← cap ways
     return ways
   fieldOf (t : Ty) (c : T) (f : String) : Except String V :=
     match t with
@@ -394,13 +460,13 @@ partial def free (b : List String) : E → List String
 /-- The functions read whose bodies speak of nothing but their parameters, constructors, builtins with no effect, and each other. -/
 def pure_ (types : List (String × Decl)) (fs : List Fun) : List Fun := Id.run do
   let con (c : String) := c == "Nil" || c == "Cons" || types.any fun (_, d) => d.cons.any (·.1 == c)
-  let mut l := fs.filter fun f => !f.law && (free f.params f.body).all con
+  let mut l := (fs.filter fun f => !f.law && (free f.params f.body).all con).map fun f => (f, (callsOf f.body).eraseDups.filter fun c => !(con c || c == "abs" || (builtins.lookup c).isSome))
   for _ in [0:fs.length] do
-    let ns := l.map (·.name)
-    let m := l.filter fun f => (callsOf f.body).all fun c => ns.contains c || con c || c == "abs" || (builtins.lookup c).isSome
+    let ns := l.foldl (fun (s : Std.HashSet String) (f, _) => s.insert f.name) {}
+    let m := l.filter fun (_, cs) => cs.all ns.contains
     if m.length == l.length then break
     l := m
-  return l
+  return l.map (·.1)
 
 /-! ## The claims -/
 def deepest : Nat := 3
@@ -425,15 +491,118 @@ def callFacts (cx : Ctx) (calls : List (T × List T)) : Except String (List T) :
             out := out ++ [s!"({" ∨ ".intercalate ((w ++ h).map (fun h => s!"(¬ {h})") ++ [s!"({codeOf x} ≠ 0)"])})"]
   return out
 
+/-- How many parameters each function of the file has, read or not. -/
+def headers (src : String) (ls : List String := tokens src) : List (String × Nat) := Id.run do
+  let mut out := []; let mut cur : List String := []
+  for w in ls ++ ["\n"] do
+    if w == "\n" then
+      let c := cur.reverse
+      let c := if c.head? == some "pub" then c.tail else c
+      if c.head? == some "fn" && c[2]? == some "(" then
+        let mut d := 0; let mut n := 0; let mut any_ := false
+        for x in c.drop 2 do
+          if ["(", "[", "{"].contains x then d := d + 1
+          else if [")", "]", "}"].contains x then
+            d := d - 1
+            if d = 0 then break
+          else if x == "," && d = 1 then n := n + 1
+          else any_ := true
+        out := (c.getD 1 "?", if any_ then n + 1 else 0) :: out
+      cur := []
+    else cur := w :: cur
+  return out
+
+/-- The calls with how many things they are given. -/
+partial def callsWith : E → List (String × Nat)
+  | .num _ | .var _ | .tru _ | .str _ => []
+  | .bin _ a b | .let_ _ a b => callsWith a ++ callsWith b
+  | .not a | .field a _ => callsWith a
+  | .ite a b c => callsWith a ++ callsWith b ++ callsWith c
+  | .call f l => (f, l.length) :: l.flatMap callsWith
+  | .list l => l.flatMap callsWith
+  | .rec_ l => l.flatMap fun (_, e) => callsWith e
+  | .upd e l => callsWith e ++ l.flatMap fun (_, e) => callsWith e
+  | .mtch e l => callsWith e ++ l.flatMap fun (_, _, e) => callsWith e
+
+/-- The constructors in what is written, with how many parts. -/
+partial def consIn : E → List (String × Nat)
+  | .num _ | .tru _ | .str _ => []
+  | .var v => if (v.get 0).isUpper then [(v, 0)] else []
+  | .bin _ a b | .let_ _ a b => consIn a ++ consIn b
+  | .not a | .field a _ => consIn a
+  | .ite a b c => consIn a ++ consIn b ++ consIn c
+  | .call f l => (if (f.get 0).isUpper then [(f, l.length)] else []) ++ l.flatMap consIn
+  | .list l => l.flatMap consIn
+  | .rec_ l => l.flatMap fun (_, e) => consIn e
+  | .upd e l => consIn e ++ l.flatMap fun (_, e) => consIn e
+  | .mtch e l => consIn e ++ l.flatMap fun (p, xs, e) => (if (p.get 0).isUpper then [(p, xs.length)] else []) ++ consIn e
+
+/-- The constructors that no type states are put together in one type, of which nothing is known but them. Only names that are taken apart somewhere: the others
+    may be constants. -/
+def loose (types : List (String × Decl)) (read : List Fun) : List (String × Decl) :=
+  let all := (read.flatMap fun f => consIn f.body).eraseDups.filter fun (n, _) => n ≠ "Nil" && n ≠ "Cons" && !types.any fun (_, d) => d.cons.any (·.1 == n)
+  let good := all.filter fun (n, k) => (k > 0 || read.any fun f => (armsIn f.body).contains n) && !all.any fun (m, j) => m == n && j ≠ k
+  if good.isEmpty then [] else [("constructors", { cons := good.map fun (n, k) => (n, List.replicate k unknown) })]
+where
+  armsIn : E → List String
+    | .mtch e l => armsIn e ++ l.map (·.1) ++ []
+    | .let_ _ _ b => armsIn b
+    | _ => []
+
+/-- All that is called and is not a function of what it is given, as far as is known: the functions of the file that are not in `pure`, and what is of the runtime. -/
+def effectsOf (types : List (String × Decl)) (src : String) (read pure : List Fun) (ls : List String := tokens src) : List (String × Nat × Ty) :=
+  let own := (headers src ls).filterMap fun (n, k) => if pure.any (·.name == n) then none else some (n, k, ((read.find? (·.name == n)).map (·.ret)).getD unknown)
+  let con (c : String) := c == "Nil" || c == "Cons" || types.any fun (_, d) => d.cons.any (·.1 == c)
+  let calls := (read.flatMap fun f => callsWith f.body).eraseDups.filter fun (n, _) => !(con n || n == "abs" || (builtins.lookup n).isSome || read.any (·.name == n) || own.any (·.1 == n))
+  own ++ calls.filterMap fun (n, k) => if calls.any fun (m, j) => m == n && j ≠ k then none else some (n, k, unknown)
+
 partial def ands : E → List E | .bin "and" a b => ands a ++ ands b | e => [e]
+
+/-- The type of what is written, as far as it can be seen. -/
+partial def typeOf (cx : Ctx) (env : List (String × Ty)) : E → Ty
+  | .num _ => intT | .tru _ | .not _ => .mk "bool" [] | .str _ => .mk "str" []
+  | .var v => (env.lookup v).getD (match consOf cx v with | some (n, d) => .mk n (d.params.map fun _ => unknown) | none => if v == "Nil" then listOf unknown else unknown)
+  | .bin o a b =>
+    if ["and", "or", "==", "!=", "<", "<=", ">", ">="].contains o then .mk "bool" []
+    else if [typeOf cx env a, typeOf cx env b].any fun t => t == .mk "f64" [] || t == .mk "dec" [] then .mk "f64" []
+    else if o == "+" then let s := typeOf cx env a; if s == unknown then typeOf cx env b else s
+    else intT
+  | .ite _ a b => let s := typeOf cx env a; if s == unknown then typeOf cx env b else s
+  | .let_ v a b => typeOf cx ((v, typeOf cx env a) :: env) b
+  | .call f l =>
+    if f == "Cons" then listOf unknown else
+    match cx.fns.find? (·.name == f) with
+    | some g => g.ret
+    | none => match consOf cx f with
+      | some (n, d) => .mk n (d.params.map fun _ => unknown)
+      | none => if f == "slice" then (match l with | a :: _ => typeOf cx env a | [] => unknown) else if f == "abs" then intT else (builtins.lookup f).getD unknown
+  | .field e f => match typeOf cx env e with
+    | .mk n l => match cx.types.lookup n with
+      | some d => match d.fields.lookup f with | some t => Ty.put (d.params.zip l) t | none => unknown
+      | none => unknown
+  | .list _ => listOf unknown
+  | .rec_ l => if l.any (·.1 == "coefficient") then .mk "dec" [] else unknown
+  | .upd _ _ => unknown
+  | .mtch _ l => l.foldl (fun t (_, xs, e) => if t == unknown then typeOf cx (xs.map (·, unknown) ++ env) e else t) unknown
+
+/-- A function with no type written for what it gives has the one of its body. The compiler has checked that the ways through it give one type. -/
+def inferred (cx : Ctx) (fs : List Fun) : List Fun := Id.run do
+  let mut l := fs
+  for _ in [0:8] do
+    let cx := { cx with fns := l }
+    let m := l.map fun f => if f.ret == unknown then { f with ret := typeOf cx (f.params.zip f.types) f.body } else f
+    if m.map (·.ret) == l.map (·.ret) then break
+    l := m
+  return l
 
 inductive Verdict where | proven (n : Nat) | empty | bad (e : String) | left (e : String)
 
-def judge (types : List (String × Decl)) (fns : List Fun) (f : Fun) : CommandElabM Verdict := do
-  let cx : Ctx := { types, fns, plain := fns.filter fun g => g.name ≠ f.name && !(callsOf g.body).contains g.name }
+def judge (types : List (String × Decl)) (fns : List Fun) (effects : List (String × Nat × Ty)) (f : Fun) : CommandElabM Verdict := do
+  let cx : Ctx := { types, fns, effects, plain := fns.filter fun g => g.name ≠ f.name && !(callsOf g.body).contains g.name }
   let ps := (f.params.zip f.types).map fun (p, t) => (p, valueOf cx t s!"n_{p}")
-  let vars := f.params.map (s!"n_{·}")
-  let quant (ts : List T) : List (String × Nat) := ((ts.flatMap callsIn).map fun (n, xs) => ((n.drop 2), xs.length)).eraseDups.filter fun (n, _) => !["bit_and", "bit_or", "bit_xor"].contains n
+  let vars := f.params.map (s!"n_{·}") ++ ["w0"]
+  let still (l : List T) := l.filter (!·.startsWith "#w")
+  let quant (ts : List T) : List (String × Nat) := ((ts.flatMap callsIn).map fun (n, xs) => (if n.startsWith "W_" then n else n.drop 2, xs.length)).eraseDups.filter fun (n, _) => !["bit_and", "bit_or", "bit_xor"].contains n
   /- What there is to prove with these values for the parameters. -/
   let claims (ps : List (String × V)) : Except String (List (List T × T) × List (List T)) := do
     let mut pre : List (List T) := [[]]
@@ -447,9 +616,9 @@ def judge (types : List (String × Decl)) (fns : List Fun) (f : Fun) : CommandEl
           for (g, x) in ← eval cx deepest (("result", r) :: ps) e do
             -- a way that ends in what is asked for has nothing left to prove
             let x ← asNum x
-            if x.lit? ≠ some 1 then out := out ++ [(w ++ h ++ g, s!"({x.text} ≠ 0)")]
+            if x.lit? ≠ some 1 then out := out ++ [(still (w ++ h ++ g), s!"({x.text} ≠ 0)")]
     if out.length > 2000 then throw "more than 2000 claims"
-    return (out, pre)
+    return (out, pre.map still)
   /- Proves them, with `known` given. -/
   let all (vars : List String) (known : List T) (l : List (List T × T)) : CommandElabM (Option Verdict) := do
     for (h, g) in l do
@@ -462,7 +631,9 @@ def judge (types : List (String × Decl)) (fns : List Fun) (f : Fun) : CommandEl
         | .ok l => facts := l; calls := (calls ++ l.flatMap callsIn).eraseDups
       -- one statement with no arrow, so that the prover sees all of it at once
       let body := s!"({" ∨ ".intercalate ((facts ++ known ++ h).map (fun h => s!"(¬ {h})") ++ [g])})"
-      if let .error e ← prove vars (quant [body]) body then return some (.bad e)
+      if let .error e ← prove vars (quant [body]) body then
+        -- what is said of the world outside may be true for a reason that is not seen here
+        return some (if (body.splitOn "w0").length > 1 then .left "it speaks of a function that reads or changes the world outside" else .bad e)
     return none
   match claims ps with
   | .error e => return .left e
@@ -505,7 +676,7 @@ def judge (types : List (String × Decl)) (fns : List Fun) (f : Fun) : CommandEl
             for (t', x) in tys.zip parts do
               if t' == t then
                 for (h, y) in ← eval cx deepest (with_ x) f.body do
-                  out := out ++ [s!"({" ∨ ".intercalate (h.map (fun h => s!"(¬ {h})") ++ [s!"({codeOf y} ≠ 0)"])})"]
+                  out := out ++ [s!"({" ∨ ".intercalate ((still h).map (fun h => s!"(¬ {h})") ++ [s!"({codeOf y} ≠ 0)"])})"]
             return out
           match given, claims (with_ (.con c parts t)) with
           | .ok known, .ok (l, _) => if (← all (vars.filter (· ≠ s!"n_{p}") ++ names) known l).isSome then good := false
@@ -522,14 +693,64 @@ def judge (types : List (String × Decl)) (fns : List Fun) (f : Fun) : CommandEl
       if none_ then return .empty
     return .proven l.length
 
+/-- Does a function that calls itself end? In every call either one and the same parameter is a part of what it was, or a number made of the parameters, that is
+    not negative, gets smaller. That such a function ends is the rule proven in LumeRules.lean. What is not shown is named. -/
+def ends (types : List (String × Decl)) (fns : List Fun) (effects : List (String × Nat × Ty)) (f : Fun) : CommandElabM (Except String String) := do
+  let cx : Ctx := { types, fns, effects, plain := fns.filter fun g => g.name ≠ f.name && !(callsOf g.body).contains g.name, onCon := false, watch := some f.name }
+  let ps := (f.params.zip f.types).map fun (p, t) => (p, valueOf cx t s!"n_{p}")
+  match eval cx 2 ps f.body with
+  | .error e => return .error e
+  | .ok ways =>
+    let calls : List (List T × List T) := (ways.flatMap fun (h, _) => (List.range h.length).filterMap fun i =>
+      let x := h.getD i ""
+      if x.startsWith "#c" then some ((h.take i).filter (!·.startsWith "#"), (x.drop 2).splitOn "\t") else none).eraseDups
+    if calls.isEmpty then return .error "no way through it is read that calls it"
+    -- a part of a part of .. of the same parameter
+    for (p, i) in f.params.zip (List.range f.params.length) do
+      if calls.all fun (_, a) => let x := a.getD i ""; x.startsWith "(F_part_" && x.endsWith s!" n_{p}{String.mk (List.replicate ((x.toList.filter (· == '(')).length) ')')}" && !x.contains ',' && ((x.splitOn " ").length == (x.splitOn "(F_part_").length) then
+        return .ok s!"{p} is taken apart"
+    -- a number that gets smaller
+    let nums := (ps.zip (List.range ps.length)).flatMap fun ((_, v), i) =>
+      let size (c : T) := (s!"(F_count {c})", fun (a : List T) => s!"(F_count {a.getD i ""})")
+      match v with
+      | .num x => [(x.text, fun (a : List T) => a.getD i "")]
+      | .code c (.mk "?" []) => [(c, fun (a : List T) => a.getD i ""), size c]
+      | .code c _ => [size c] | _ => []
+    let ones := nums.map fun (x, g) => (x, fun a => g a)
+    let twos := nums.flatMap fun (x, g) => nums.filterMap fun (y, h) => if x == y then none else some (s!"({x} - {y})", fun a => s!"({g a} - {h a})")
+    let said := []
+    let vars := f.params.map (s!"n_{·}") ++ ["w0"]
+    for (m, next) in said ++ ones ++ twos do
+      let mut good := true
+      for (h, a) in calls do
+        let counts := (("(" ++ m ++ next a ++ ")").splitOn "(F_count ").length
+        let _ := counts
+        let pos := (callsIn (m ++ " " ++ next a)).filterMap fun (g, xs) => if g == "F_count" then some s!"(F_count {" ".intercalate xs}) ≥ 0" else none
+        let body := s!"({" ∨ ".intercalate ((h ++ pos).map (fun h => s!"(¬ ({h}))") ++ [s!"(0 ≤ {m} ∧ {next a} < {m})"])})"
+        let used := ((callsIn body).map fun (n, xs) => (if n.startsWith "W_" then n else n.drop 2, xs.length)).eraseDups.filter fun (n, _) => !["bit_and", "bit_or", "bit_xor"].contains n
+        if let .error _ ← prove vars used body then good := false; break
+      if good then return .ok s!"{(m.replace "n_" "").replace "F_" ""} gets smaller"
+    return .error "no parameter that is taken apart, and no number that is seen to get smaller"
+
 elab "#lume_source" : command => do
   let some s ← liftIO (IO.getEnv "LUME_SRC") | logInfo "LUME_SRC names the source"; return
   let only := ((← liftIO (IO.getEnv "LUME_ONLY")).getD "").splitOn "," |>.filter (· ≠ "")
   let src ← liftIO (IO.FS.readFile s)
-  let all := funs src true
-  let types := decls src
+  let ls := tokens src
+  let all := funs src true ls
+  let types := decls src ls
+  let types := types ++ loose types (all.toList.filterMap fun (_, r) => match r with | .ok f => some f | .error _ => none)
   let fs := all.toList.filterMap fun (_, r) => match r with | .ok f => some f | .error _ => none
   let fns := pure_ types fs
+  let effects := effectsOf types src fs fns ls
+  let read := all.toList.filterMap fun (_, r) => match r with | .ok f => if f.law then none else some f | .error _ => none
+  let mut end_ := 0; let mut endless := 0
+  for f in read do
+    if (!only.isEmpty && !only.contains f.name) || !(callsOf f.body).contains f.name then continue
+    match ← ends types fns effects f with
+    | .ok how => end_ := end_ + 1; logInfo m!"ends {f.name}: {how}"
+    | .error e => endless := endless + 1; logInfo m!"not shown to end {f.name}: {e}"
+  if end_ + endless > 0 then logInfo m!"{s}: {end_} functions that call themselves end, {endless} not shown"
   let mut ok := 0; let mut n := 0; let mut plain := 0; let mut bad := 0; let mut empty := 0; let mut left := 0
   for (name, r) in all do
     if !only.isEmpty && !only.contains name then continue
@@ -537,7 +758,7 @@ elab "#lume_source" : command => do
     | .error e => left := left + 1; logInfo m!"left out {name}: {e}"
     | .ok f =>
       if !f.law && f.ens.isEmpty then plain := plain + 1; continue
-      match ← judge types fns f with
+      match ← judge types fns effects f with
       | .proven k => ok := ok + 1; n := n + k; logInfo m!"proven {name}, {k} claims"
       | .empty => empty := empty + 1; logError m!"EMPTY {name}: its requires can never hold"
       | .bad e => bad := bad + 1; logError m!"NOT PROVEN {name}: {e}"
