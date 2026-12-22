@@ -1,0 +1,114 @@
+## uefi_image_selftest.src -- the UEFI image of a kernel (`lume build --target x86_64-uefi-pe`, `lume package uefi`), read as a file
+## against the PE32+ format and what the UEFI specification asks of an image (ledger 442).
+##   lume run scripts/uefi_image_selftest.src           from the root of the repository; LUME_BIN names the driver
+## What this test is NOT: a start of the image by a firmware. No machine of the tests has one (OVMF for QEMU); until that is run, the
+## driver says so at each build, and this test checks that it does.
+use std/process
+
+fn driver() -> str = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn dir() -> str = let e = os_getenv("LUME_SELFTEST_DIR") in if e == "" then "build/uefi_image_selftest.{os_getpid()}" else e
+fn told(name: str, ok: bool, said: str) -> int
+    print (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + said)
+    if ok then 0 else 1
+fn program() -> str = "@target(freestanding) @no_std\nmod boot\n\nfn shown(s: str) -> int = count(s)\n\npub fn _start() -> never\n    let k = shown(\"LUMEOS under UEFI\")\n    loop\n        halt()\n"
+fn made(args: any) -> any
+    let rc = os_run_capture(driver(), args, dir() + "/out", dir() + "/err")
+    (rc, fs_read_file(dir() + "/out") + fs_read_file(dir() + "/err"))
+fn u8(b: str, i: int) -> int = if i < 0 or i >= count(b) then 0 else ord_at(b, i)
+fn u16(b: str, i: int) -> int = u8(b, i) + u8(b, i + 1) * 256
+fn u32(b: str, i: int) -> int = u16(b, i) + u16(b, i + 2) * 65536
+## the place in the file of an address of the image (RVA), -1 when no section holds it in the file; s: the first section header
+fn file_of(b: str, s: int, k: int, rva: int) -> int =
+    if k <= 0 then 0 - 1
+    else if rva >= u32(b, s + 12) and rva < u32(b, s + 12) + u32(b, s + 16) then u32(b, s + 20) + rva - u32(b, s + 12)
+    else file_of(b, s + 40, k - 1, rva)
+## each section: its address a multiple of 4096 and after the one before, its bytes inside the file, never both written and run
+fn sections_ok(b: str, s: int, k: int, low: int) -> bool =
+    if k <= 0 then true
+    else
+        let va = u32(b, s + 12)
+        let raw = u32(b, s + 16)
+        let ch = u32(b, s + 36)
+        let wx = (ch / 536870912) % 2 == 1 and (ch / 2147483648) % 2 == 1
+        if va % 4096 != 0 or va < low or u32(b, s + 20) + raw > count(b) or wx then false
+        else sections_ok(b, s + 40, k - 1, va + (if u32(b, s + 8) > raw then u32(b, s + 8) else raw))
+fn sections_end(b: str, s: int, k: int, acc: int) -> int =
+    if k <= 0 then acc
+    else sections_end(b, s + 40, k - 1, u32(b, s + 12) + u32(b, s + 8))
+fn flags_of(b: str, s: int, k: int, rva: int) -> int =
+    if k <= 0 then 0
+    else if rva >= u32(b, s + 12) and rva < u32(b, s + 12) + u32(b, s + 8) then u32(b, s + 36)
+    else flags_of(b, s + 40, k - 1, rva)
+## the base relocations: blocks of a page (a multiple of 4096), a size of 8 or more that is a multiple of 4, entries of the kind
+## 0 (nothing) or 10 (64 bits)
+fn entries_ok(b: str, i: int, e: int) -> bool =
+    if i >= e then true
+    else if u16(b, i) / 4096 != 0 and u16(b, i) / 4096 != 10 then false
+    else entries_ok(b, i + 2, e)
+fn relocs_ok(b: str, i: int, e: int, n: int) -> bool =
+    if i >= e then n > 0
+    else
+        let size = u32(b, i + 4)
+        if u32(b, i) % 4096 != 0 or size < 8 or size % 4 != 0 or i + size > e then false
+        else if entries_ok(b, i + 8, i + size) == false then false
+        else relocs_ok(b, i + size, e, n + 1)
+## what is wrong with the image, "" when nothing is
+fn wrong(b: str, kernel: str) -> str =
+    if count(b) < 1024 then "the file has {count(b)} bytes"
+    else if u16(b, 0) != 23117 then "no MZ"
+    else
+        let pe = u32(b, 60)
+        let opt = pe + 24
+        let ns = u16(b, pe + 6)
+        let sec = opt + u16(b, pe + 20)
+        let entry = u32(b, opt + 16)
+        let rl = u32(b, opt + 112 + 5 * 8)
+        let rlsz = u32(b, opt + 112 + 5 * 8 + 4)
+        let rlf = file_of(b, sec, ns, rl)
+        let ef = file_of(b, sec, ns, entry)
+        if u32(b, pe) != 17744 then "no PE signature at {pe}"
+        else if u16(b, pe + 4) != 34404 then "the machine is {u16(b, pe + 4)}, not x86-64 (34404)"
+        else if u16(b, opt) != 523 then "the optional header is {u16(b, opt)}, not PE32+ (523)"
+        else if u16(b, opt + 68) != 10 then "the subsystem is {u16(b, opt + 68)}, not 10 (an EFI application)"
+        else if u16(b, pe + 22) % 2 == 1 then "the header says the relocations were taken out"
+        else if (u16(b, pe + 22) / 2) % 2 == 0 then "the header does not say executable image"
+        else if (u16(b, pe + 22) / 8192) % 2 == 1 then "the header says DLL"
+        else if u32(b, opt + 32) != 4096 or u32(b, opt + 36) != 512 then "alignments {u32(b, opt + 32)} / {u32(b, opt + 36)}"
+        else if u32(b, opt + 108) < 6 then "{u32(b, opt + 108)} data directories"
+        else if ns < 2 or sections_ok(b, sec, ns, 4096) == false then "a section is out of place, out of the file, or both written and run"
+        else if u32(b, opt + 56) % 4096 != 0 or u32(b, opt + 56) < sections_end(b, sec, ns, 0) then "the size of the image is {u32(b, opt + 56)} and the sections end at {sections_end(b, sec, ns, 0)}"
+        else if u32(b, opt + 60) > u32(b, sec + 20) then "the headers are said to end after the first section starts in the file"
+        else if ef < 0 then "the entry {entry} is in no section of the file"
+        else if (flags_of(b, sec, ns, entry) / 536870912) % 2 == 0 then "the section of the entry may not be run"
+        else if u8(b, ef) != 85 then "the entry does not begin with `push rbp` (byte {u8(b, ef)})"
+        else if u32(b, opt + 112 + 8) != 0 or u32(b, opt + 112 + 12) != 0 then "the image imports from a DLL: a firmware has none"
+        else if rl == 0 or rlsz == 0 or rlf < 0 then "no table of base relocations"
+        else if relocs_ok(b, rlf, rlf + rlsz, 0) == false then "the table of base relocations is not well formed"
+        else if b.contains(kernel) == false then "the disk image of the kernel ({count(kernel)} bytes) is not in the file as it is"
+        else ""
+
+fn main()
+    fs_mkdir("build")
+    fs_mkdir(dir())
+    let src = dir() + "/k.lume"
+    fs_write_sync(src, program())
+    var bad = 0
+    let (r0, s0) = made(["build", src, "-o", dir() + "/k.kernel"])
+    let kernel = fs_read_file(dir() + "/k.kernel")
+    bad += told("the kernel image", r0 == 0 and count(kernel) > 1024 and kernel.contains("LUMEOS under UEFI"), "status {r0}: {s0}")
+    let (r1, s1) = made(["build", src, "--target", "x86_64-uefi-pe", "-o", dir() + "/k.efi"])
+    let efi = fs_read_file(dir() + "/k.efi")
+    let w1 = if r1 == 0 then wrong(efi, kernel) else "not built"
+    bad += told("build --target x86_64-uefi-pe writes a PE32+ image of the subsystem 10 with the kernel in it", w1 == "", "status {r1}, {w1}: {s1}")
+    bad += told("the build says that no firmware has started the image in the tests", s1.contains("no firmware has started it"), s1)
+    let (r2, s2) = made(["package", "uefi", src, "-o", dir() + "/p.efi"])
+    bad += told("package uefi writes the same image", r2 == 0 and fs_read_file(dir() + "/p.efi") == efi, "status {r2}: {s2}")
+    let (r3, s3) = made(["build", src, "-o", dir() + "/n.efi"])
+    bad += told("the name .efi alone asks for the same image", r3 == 0 and fs_read_file(dir() + "/n.efi") == efi, "status {r3}: {s3}")
+    bad += told("nothing is left beside the image", fs_path_exists(dir() + "/k.efi.loader.s") == 0 and fs_path_exists(dir() + "/k.efi.kernel-image") == 0, "a working file is still there")
+    if bad == 0 then
+        print "uefi_image_selftest: ok (the image was read as a file; it was not started by a firmware)"
+    else
+        print "uefi_image_selftest: {bad} FAILED"
+        os_exit(1)
+main()
