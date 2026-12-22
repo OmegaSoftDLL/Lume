@@ -32,6 +32,18 @@ fn __gc_scan(p, hi, top) =
     else
         __gc_scan(p + 8, hi, __gc_mark(load64(p), top))
 
+## the words of a cell of the program: only the address of a cell (three low bits clear) is looked at, so a number or a short text that a
+## list, a record or a closure holds is never taken for an address, whatever its bits are
+fn __gc_scanv(p, hi, top) =
+    if p >= hi then
+        top
+    else
+        __gc_scanv(p + 8, hi, __gc_markv(load64(p), top))
+fn __gc_markv(w, top) = if gcr_cell(bit_and(w, 7)) then __gc_mark(w, top) else top
+## the words of the object from o to hi: a copy of a piece of the stack is read as the stack is, every other cell holds values
+fn __gc_read(o, hi, top) = if __gc_iscopy(o, hi) != 0 then __gc_scan(o, hi, top) else __gc_scanv(o, hi, top)
+fn __gc_iscopy(o, hi) = if hi - o < 16 then 0 else if gcr_copy(load64(o), load64(o + 8)) then 1 else 0
+
 fn __gc_mark(w, top) =
     let lo = load64(sym_addr("__gc_lo")) in
     let off = w - lo in
@@ -61,7 +73,7 @@ fn __gc_color() =
 fn __gc_mark_large(hidx, off, lo, top) =
     let head = hidx * 65536 + lo in
     let d = off - hidx * 65536 - load64(head + 24) in
-    if gcr_in(d, load64(head)) then
+    if gcr_in(d, load64(head)) and gcr_names(bit_and(off, 7), load64(head + 40)) then
         if gcr_new(load8(head + 64)) then
             let m = store8(head + 64, 1) in
             let c = store64(head + 48, load64(head + 48) + 1) in
@@ -81,7 +93,7 @@ fn __gc_mark_small(base, offreg, top) =
         top
     else
         let slot = d / load64(base) in
-        if gcr_in(slot, load64(base + 8)) then
+        if gcr_in(slot, load64(base + 8)) and gcr_names(bit_and(offreg, 7), load64(base + 40)) then
             if gcr_new(load8(base + 64 + slot)) then
                 let m = store8(base + 64 + slot, 1) in
                 let c = store64(base + 48, load64(base + 48) + 1) in
@@ -133,10 +145,18 @@ fn __gc_stack_drop() =
     let u = (if p != 0 then sys_call(11, p, load64(sym_addr("__gc_ms_size")), 0, 0, 0) else 0) in
     store64(sym_addr("__gc_ms_base"), 0)
 
+## One collection, whole, in one pause. The allocator comes here when the heap has reached its limit (it sets __gc_inc first): with a limit on
+## the pauses (LUME_GC_PAUSE_MS, gc_pause_limit) that call does one piece of a collection instead (__gci_piece, below). Every other caller
+## wants the whole of it at once: gc_collect(), the heap cap, a secret region that ends, LUME_GC_STRESS; a collection in pieces that is
+## under way is finished first.
 fn __gc_collect_lume(sp) =
     if __gc_stack_ok(sp) == 0 then
         __gc_stack_bad()
+    else if __gci_asked() != 0 then
+        __gci_piece(sp, load64(sp + 8))
     else
+        let t0 = __gci_clock() in
+        let fin = __gci_finish(sp) in
         let n = store64(sym_addr("__gc_count"), load64(sym_addr("__gc_count")) + 1) in
         let pk = __rt_peak() in
         let um = __gc_unmark() in
@@ -150,7 +170,8 @@ fn __gc_collect_lume(sp) =
         let t4 = __gc_drain(base, __rt_x_roots(t3)) in
         let ag = __gc_again(base) in
         let sw = __gc_sweep(sp) in
-        __rt_az_tick()
+        let tk = __rt_az_tick() in
+        __gci_paused(t0)
 
 ## the objects that did not fit in the mark stack (mark byte 3), chunk by chunk and slot by slot; each is read and the stack emptied
 ## before the next one. One that is left behind the walk makes another walk
@@ -186,7 +207,7 @@ fn __gc_rescan_small(ch, s, n, esz, p, base) =
     else
         let z = if gcr_owed(load8(ch + 64 + s)) then
             let r = store8(ch + 64 + s, 1) in
-            __gc_drain(base, __gc_scan(p, p + esz, base))
+            __gc_drain(base, __gc_read(p, p + esz, base))
         else 0 in
         __gc_rescan_small(ch, s + 1, n, esz, p + esz, base)
 
@@ -207,7 +228,7 @@ fn __gc_drain(base, top) =
     if top == base then
         base
     else
-        __gc_drain(base, __gc_scan(load64(top - 8), load64(top - 8) + load64(__gc_cbase(load64(top - 8))), top - 8))
+        __gc_drain(base, __gc_read(load64(top - 8), load64(top - 8) + load64(__gc_cbase(load64(top - 8))), top - 8))
 
 fn __gc_cbase(obj) = bit_and(obj - load64(sym_addr("__gc_lo")), 0 - 65536) + load64(sym_addr("__gc_lo"))
 
@@ -255,6 +276,7 @@ fn __gc_sweep(sp) =
     let r = __gc_sweep_reset(sym_addr("__gc_cls"), 86) in
     let r2 = __gc_sweep_reset(sym_addr("__gc_cls2"), 86) in
     let run = store64(sym_addr("__gc_run"), 0 - 1) in
+    let se = store64(sym_addr("__gc_swe"), load64(sym_addr("__gc_nchunks"))) in
     let used = __gc_sweep_loop(0, 0) in
     let fl = __gc_flush(load64(sym_addr("__gc_nchunks"))) in
     let ac = store64(sym_addr("__gc_acc"), load64(sym_addr("__gc_acc")) + load64(sym_addr(".Lrt_heap_used")) - used) in
@@ -279,7 +301,8 @@ fn __gc_shared(s, at, all) =
         let b = store64(s + 16, load64(s + 16) - n) in
         let d = store64(at, load64(c + 16)) in
         __gc_shared(s, at, all)
-fn __gc_marked(p) = let c = __gc_cbase(p) in if load8(c + 64 + (p - c - load64(c + 24)) / load64(c)) != 0 then 1 else 0
+## (a cell made while a collection in pieces was under way has no mark and is alive)
+fn __gc_marked(p) = let c = __gc_cbase(p) in if load8(c + 64 + (p - c - load64(c + 24)) / load64(c)) != 0 then 1 else __gci_born(bit_shr(c - load64(sym_addr("__gc_lo")), 16))
 
 ## the weak references of the program (rt_tier.src), once everything that is reached has its mark and before a place is free: one whose rc or arc has no
 ## mark is emptied, and it leaves the list, as does a weak that is dead itself. `at` is the word that names the next one
@@ -319,13 +342,19 @@ fn __gc_sweep_reset(cls, n) =
         let d = store64(cls + 40, 0) in
         __gc_sweep_reset(cls + 48, n - 1)
 
+## from the chunk i up to the chunk __gc_swe (all of them, or the end of a piece); __gc_swi is where it stopped. A chunk taken while a collection
+## in pieces was under way is stepped over: what is in it was made after the marking began (__gci_skip); a later chunk of a large object that was
+## taken behind the sweep is nothing to look at
 fn __gc_sweep_loop(i, used) =
-    if i >= load64(sym_addr("__gc_nchunks")) then
+    if i >= load64(sym_addr("__gc_swe")) then
+        let s = store64(sym_addr("__gc_swi"), i) in
         used
     else
         let e = load64(load64(sym_addr("__gc_tab")) + i * 8) in
-        if e == 0 then
+        if e == 0 or e < 0 then
             __gc_sweep_loop(i + 1, used)
+        else if __gci_born(i) != 0 then
+            __gci_skip(i, e, i * 65536 + load64(sym_addr("__gc_lo")), used)
         else
             let base = i * 65536 + load64(sym_addr("__gc_lo")) in
             if e == 2 then
@@ -410,16 +439,33 @@ fn __gc_flush(cur) =
         let total = cur - run in
         let keep = __gc_flush_keep(total) in
         let rf = if keep > 0 then store64(sym_addr("__gc_rfree"), load64(sym_addr("__gc_rfree")) + keep) else 0 in
+        let rb = if keep > 0 then __gci_kept(load64(sym_addr("__gc_stp")), run, keep) else 0 in
         let zz = if keep > 0 then __gc_flush_zero(run * 65536 + load64(sym_addr("__gc_lo")), keep * 8192) else 0 in
         let rem = total - keep in
-        let md = if rem > 0 then sys_call(28, (run + keep) * 65536 + load64(sym_addr("__gc_lo")), rem * 65536, 4, 0, 0) else 0 in
+        let md = if rem > 0 then __gc_giveback((run + keep) * 65536 + load64(sym_addr("__gc_lo")), rem, run + keep) else 0 in
         store64(sym_addr("__gc_run"), 0 - 1)
+
+## n free chunks from the chunk i on (the address p) go back to the system. Linux and macOS: madvise(MADV_DONTNEED), the pages are taken away and read
+## as zero when they are touched again. Windows: the pages are decommitted and stay so (the layer's madvise commits them again in the same call, so
+## the commit charge of the process never went down: ledger 414); each chunk is noted (bit 2 of its byte in the table of the chunks) and committed
+## again by __gc_took, when the allocator takes it. Under LUME_GC_VERIFY the old way stays: the second look reads every free chunk.
+## (the platform of a page is "web": Windows is the one whose second letter is `i`)
+fn __gc_giveback(p, n, i) =
+    if load8(sym_addr(".Lrt_platform")) != 119 or load8(sym_addr(".Lrt_platform") + 1) != 105 then
+        sys_call(28, p, n * 65536, 4, 0, 0)
+    else if load64(sym_addr("__gc_verify")) != 0 then
+        sys_call(28, p, n * 65536, 4, 0, 0)
+    else if __gci_state() == 0 then
+        sys_call(28, p, n * 65536, 4, 0, 0)
+    else
+        let a = sys_call(10, p, n * 65536, 0, 0, 0) in
+        __gci_fill(load64(sym_addr("__gc_stp")) + i, n, 2)
 
 fn __gc_flush_keep(total) =
     if load64(sym_addr(".Lrt_heap_cap")) != 0 then
         0
     else
-        let avail = bit_shr(load64(sym_addr("__gc_limit")), 16) - load64(sym_addr("__gc_rfree")) in
+        let avail = bit_shr(if load64(sym_addr("__gc_ph")) != 0 then load64(sym_addr("__gc_lim0")) else load64(sym_addr("__gc_limit")), 16) - load64(sym_addr("__gc_rfree")) in
         gcr_keep(avail, total)
 
 fn __gc_flush_zero(p, words) =
@@ -438,6 +484,8 @@ fn __gc_lib_fini() =
     let sm = __gc_shared(sym_addr(".Lrt_shmem"), sym_addr(".Lrt_shmem"), 1) in
     let ar = __gc_fini_arenas(0) in
     let ms = __gc_stack_drop() in
+    let st = (if load64(sym_addr("__gc_stp")) != 0 then sys_call(11, load64(sym_addr("__gc_stp")), load64(sym_addr("__gc_rsv")) + 8, 0, 0, 0) else 0) in
+    let s0 = store64(sym_addr("__gc_stp"), 0) in
     let xr = __rt_x_fini(load64(sym_addr("__rt_x") + 64)) in
     let tab = load64(sym_addr("__gc_tab")) in
     let t = (if tab != 0 and tab != sym_addr("__gc_tab0") then sys_call(11, tab, load64(sym_addr("__gc_tabcap")) * 8, 0, 0, 0) else 0) in
@@ -454,3 +502,324 @@ fn __gc_fini_arenas(k) =
         let f = __rt_az_free(sym_addr("__rt_az") + 64 * k) in
         let u = (if load64(e) != 0 and load64(e + 16) != 0 then sys_call(11, load64(e), load64(e + 16) - load64(e), 0, 0, 0) else 0) in
         __gc_fini_arenas(k + 1)
+
+## ---- a collection in pieces (ledger 88, 398, 414) -------------------------------------------------------------------------------------
+## With a limit on the pauses (LUME_GC_PAUSE_MS=<ms>, or gc_pause_limit(ms) of std/arena) the allocator does a piece of a collection each time
+## it would have collected or needs a new chunk, and the program runs between two pieces. __gc_ph says where the collection is:
+##   0  none under way
+##   1  the marks the collection before left are cleared, some chunks at a time
+##   2  marking. Its first piece reads the roots (the stack, the registers, the static words, the arenas, the stacks of the threads that wait): that
+##      one piece is as long as they are. From then on the objects the roots reach are read some at a time, a large one 32 KiB at a time.
+##   3  sweeping, some chunks at a time: dead chunks go back, dead slots are wiped, live chunks go back to the lists of their classes
+## What makes it right while the program runs in between:
+##   - what the collection keeps is what was reachable when the roots were read (the snapshot). A value of the program never changes, so a cell
+##     read later holds what it held then. The few places that do change (a `cell`, an array, a signal, a promise, a global, an rc that is emptied,
+##     a cell the compiler uses again for a new value) call __gc_shade with the value that is about to leave before they write: it is marked at
+##     once. A weak reference that is made strong again does the same with what it names. __gc_mk is 1 while that is needed.
+##   - nothing is allocated in a slot the marker may still look at: at the beginning every free list is emptied, so the program gets its memory from
+##     chunks taken after that. Such a chunk is noted (bit 1 of its byte in the table of the chunks, __gc_stp) and the sweep steps over it: what was
+##     made during a collection is kept until the next one.
+##   - the sweep gives a chunk back to its class only when it is done with it, and closes its run of free chunks at the end of each piece.
+## LUME_GC_PIECE=<n> (for tests): a piece is n steps, whatever time they take; the same program then does the same pieces every time.
+## Under LUME_GC_STRESS and LUME_GC_VERIFY a collection is always whole.
+
+## the table of the chunks: one byte for each chunk the heap may ever have, mapped at the first use (only the pages touched are real).
+## bit 1: taken during a collection in pieces, bit 2: given back to Windows (decommitted). 1 when it is there
+fn __gci_state() =
+    if load64(sym_addr("__gc_stp")) != 0 then
+        1
+    else
+        let p = sys_call(9, 0, load64(sym_addr("__gc_rsv")) + 8, 3, 16418, 0 - 1) in
+        if p <= 0 then
+            0
+        else
+            let a = store64(sym_addr("__gc_stp"), p) in
+            1
+fn __gci_born(i) = if load64(sym_addr("__gc_stp")) == 0 then 0 else bit_and(load8(load64(sym_addr("__gc_stp")) + i), 1)
+fn __gci_fill(p, n, v) =
+    if n <= 0 then
+        0
+    else
+        let a = store8(p, v) in
+        __gci_fill(p + 1, n - 1, v)
+fn __gci_any(p, n) = if n <= 0 then 0 else if load8(p) != 0 then 1 else __gci_any(p + 1, n - 1)
+## the allocator took n chunks from i on (__gc_took, rt_region.src): those that had been given back to Windows are committed again, and during a
+## collection in pieces the first one is noted, unless the sweep has passed it already
+fn __gci_took(s, i, n) =
+    let b = (if __gci_any(s + i, n) != 0 then __gci_back(s, i, n) else 0) in
+    let ph = load64(sym_addr("__gc_ph")) in
+    if ph != 0 and (ph != 3 or i >= load64(sym_addr("__gc_swi"))) then store8(s + i, 1) else 0
+## n free chunks from i on are kept, to be written with zeros: those of them that had gone back to Windows are committed first
+fn __gci_kept(s, i, n) = if s == 0 then 0 else if __gci_any(s + i, n) != 0 then __gci_back(s, i, n) else 0
+fn __gci_back(s, i, n) =
+    let c = sys_call(10, load64(sym_addr("__gc_lo")) + i * 65536, n * 65536, 3, 0, 0) in
+    if c < 0 then __rt_alloc_oom() else __gci_fill(s + i, n, 0)
+
+## the time, in nanoseconds; 0 where pauses are not timed (LUME_GC_STRESS collects at every allocation)
+fn __gci_now() = let r = sys_call(228, 1, sym_addr("__gc_ts"), 0, 0, 0) in load64(sym_addr("__gc_ts")) * 1000000000 + load64(sym_addr("__gc_ts") + 8)
+fn __gci_clock() = if load64(sym_addr("__gc_stress")) != 0 then 0 else __gci_now()
+## a pause that began at t0 ends: the longest one and the sum of all (gc_pause_longest, gc_pause_total)
+fn __gci_paused(t0) =
+    if t0 == 0 then
+        0
+    else
+        let d = __gci_now() - t0 in
+        let a = (if d > load64(sym_addr("__gc_pmax")) then store64(sym_addr("__gc_pmax"), d) else 0) in
+        let b = store64(sym_addr("__gc_pall"), load64(sym_addr("__gc_pall")) + d) in
+        store64(sym_addr("__gc_pn"), load64(sym_addr("__gc_pn")) + 1)
+
+## 1 when this call of the allocator does a piece: it asked (__gc_inc), a limit is set, and no option wants whole collections
+fn __gci_asked() =
+    let i = load64(sym_addr("__gc_inc")) in
+    let c = store64(sym_addr("__gc_inc"), 0) in
+    if i == 0 or load64(sym_addr("__gc_stress")) != 0 or load64(sym_addr("__gc_verify")) != 0 then
+        0
+    else if load64(sym_addr("__gc_ph")) != 0 then
+        1
+    else if load64(sym_addr("__gc_pms")) == 0 and load64(sym_addr("__gc_wk")) == 0 then
+        0
+    else
+        __gci_state()
+
+## one piece. z is the size the allocator asked for: it adds it to the bytes in use again when it comes back, as it does after a whole collection
+fn __gci_piece(sp, z) =
+    let t = store64(sym_addr("__gc_t0"), __gci_now()) in
+    let w = store64(sym_addr("__gc_wleft"), load64(sym_addr("__gc_wk"))) in
+    let mu = store64(sym_addr("__gc_must"), bit_shr(z, 16)) in
+    let b = (if load64(sym_addr("__gc_ph")) == 0 then __gci_begin(z) else 0) in
+    let r = __gci_run(sp) in
+    let u = store64(sym_addr(".Lrt_heap_used"), load64(sym_addr(".Lrt_heap_used")) - z) in
+    __gci_paused(load64(sym_addr("__gc_t0")))
+
+## a collection begins: the lists of every class are emptied (the chunks that waited in them keep their marks until the clearing reaches them), the
+## limit of the allocator goes under any size, so that it comes here at every new chunk
+fn __gci_begin(z) =
+    let n = store64(sym_addr("__gc_count"), load64(sym_addr("__gc_count")) + 1) in
+    let pk = __rt_peak() in
+    let r = __gc_sweep_reset(sym_addr("__gc_cls"), 86) in
+    let r2 = __gc_sweep_reset(sym_addr("__gc_cls2"), 86) in
+    let u = store64(sym_addr("__gc_u0"), load64(sym_addr(".Lrt_heap_used")) - z) in
+    let l = store64(sym_addr("__gc_lim0"), load64(sym_addr("__gc_limit"))) in
+    let m = store64(sym_addr("__gc_limit"), 0 - 1) in
+    let i = store64(sym_addr("__gc_swi"), 0) in
+    store64(sym_addr("__gc_ph"), 1)
+
+## steps of the phase the collection is in, until the piece is spent or the collection is over
+fn __gci_run(sp) =
+    let ph = load64(sym_addr("__gc_ph")) in
+    if ph == 0 then
+        0
+    else if ph == 1 then
+        __gci_next(sp, __gci_unmark(load64(sym_addr("__gc_swi")), 16))
+    else if ph == 2 then
+        __gci_next(sp, __gci_mark(sp))
+    else
+        __gci_next(sp, __gci_sweep())
+fn __gci_next(sp, x) = if __gci_spent() != 0 then 0 else __gci_run(sp)
+## a piece is over when its time is spent, but never before it did one step for each 64 KiB of the request it serves (__gc_must): the
+## collection then keeps up with a program that asks for memory in large pieces. A step reads about 4096 words of what is alive, or
+## clears or sweeps 16 chunks, so a collection ends before the program has asked for about twice what is alive
+fn __gci_spent() =
+    if load64(sym_addr("__gc_nolim")) != 0 then
+        0
+    else if load64(sym_addr("__gc_must")) > 0 then
+        let a = store64(sym_addr("__gc_must"), load64(sym_addr("__gc_must")) - 1) in
+        0
+    else if load64(sym_addr("__gc_wk")) != 0 then
+        let a = store64(sym_addr("__gc_wleft"), load64(sym_addr("__gc_wleft")) - 1) in
+        if load64(sym_addr("__gc_wleft")) <= 0 then 1 else 0
+    else if load64(sym_addr("__gc_pms")) == 0 then
+        0
+    else if gcr_spent(__gci_now() - load64(sym_addr("__gc_t0")), load64(sym_addr("__gc_pms"))) then
+        1
+    else
+        0
+## the collection under way, if there is one, to its end and without a limit
+fn __gci_finish(sp) =
+    if load64(sym_addr("__gc_ph")) == 0 then
+        0
+    else
+        let a = store64(sym_addr("__gc_nolim"), 1) in
+        let r = __gci_run(sp) in
+        store64(sym_addr("__gc_nolim"), 0)
+
+## phase 1: the marks of `left` chunks from the chunk i on are cleared (a large object lost its mark when it was swept)
+fn __gci_unmark(i, left) =
+    if i >= load64(sym_addr("__gc_nchunks")) then
+        let a = store64(sym_addr("__gc_swi"), 0) in
+        store64(sym_addr("__gc_ph"), 2)
+    else if left <= 0 then
+        store64(sym_addr("__gc_swi"), i)
+    else
+        let e = load64(load64(sym_addr("__gc_tab")) + i * 8) in
+        if e == 1 then
+            let c = __gci_clear(i * 65536 + load64(sym_addr("__gc_lo"))) in
+            __gci_unmark(i + 1, left - 1)
+        else if e == 2 then
+            __gci_unmark(i + load64(i * 65536 + load64(sym_addr("__gc_lo")) + 56), left - 1)
+        else
+            __gci_unmark(i + 1, left - 1)
+fn __gci_clear(ch) =
+    if load64(ch + 48) == 0 then
+        0
+    else
+        let z = __gc_unmark_bytes(ch + 64, load64(ch + 8)) in
+        store64(ch + 48, 0)
+
+## phase 2. The first step is the snapshot; then the mark stack is emptied some words at a time. A large object is read 32 KiB at a time: what is
+## left of it waits in the stack as the address to go on from, with its lowest bit set, under what its last part reached. When the stack is empty
+## and some object did not fit in it (mark 3), the heap is walked for those, some chunks at a time (__gc_wlk is the chunk to go on from, plus 1):
+## each one found goes into the stack. With the stack empty and nothing owed, the weak references and the shared memory are looked at (as many as
+## there are, in one step) and the sweep can begin
+fn __gci_mark(sp) =
+    if load64(sym_addr("__gc_mk")) == 0 then
+        __gci_roots(sp)
+    else if load64(sym_addr("__gc_mtop")) != load64(sym_addr("__gc_mbase")) then
+        store64(sym_addr("__gc_mtop"), __gci_drain(load64(sym_addr("__gc_mbase")), load64(sym_addr("__gc_mtop")), 4096))
+    else if load64(sym_addr("__gc_wlk")) != 0 then
+        store64(sym_addr("__gc_mtop"), __gci_walk(load64(sym_addr("__gc_wlk")) - 1, 16, load64(sym_addr("__gc_mtop"))))
+    else if gcr_again(load64(sym_addr("__gc_ms_ovf"))) then
+        let cl = store64(sym_addr("__gc_ms_ovf"), 0) in
+        store64(sym_addr("__gc_wlk"), 1)
+    else
+        __gci_marked()
+## `left` chunks from the chunk i on: what is owed in them goes into the stack (one that does not fit stays owed, and the walk is done again)
+fn __gci_walk(i, left, top) =
+    if i >= load64(sym_addr("__gc_nchunks")) then
+        let a = store64(sym_addr("__gc_wlk"), 0) in
+        top
+    else if left <= 0 then
+        let a = store64(sym_addr("__gc_wlk"), i + 1) in
+        top
+    else
+        __gci_walk1(i, left, top, load64(load64(sym_addr("__gc_tab")) + i * 8), i * 65536 + load64(sym_addr("__gc_lo")))
+fn __gci_walk1(i, left, top, e, ch) =
+    if e == 1 then
+        __gci_walk(i + 1, left - 1, if load64(ch + 48) != 0 then __gci_owed(ch, 0, load64(ch + 8), load64(ch), ch + load64(ch + 24), top) else top)
+    else if e == 2 then
+        __gci_walk(i + load64(ch + 56), left - 1, __gci_owed(ch, 0, 1, load64(ch), ch + load64(ch + 24), top))
+    else
+        __gci_walk(i + 1, left - 1, top)
+fn __gci_owed(ch, s, n, esz, p, top) =
+    if s >= n then
+        top
+    else if gcr_owed(load8(ch + 64 + s)) then
+        let r = store8(ch + 64 + s, 1) in
+        __gci_owed(ch, s + 1, n, esz, p + esz, __gc_push(top, p, ch + 64 + s))
+    else
+        __gci_owed(ch, s + 1, n, esz, p + esz, top)
+fn __gci_roots(sp) =
+    let raw = load64(sym_addr("__gc_nchunks")) * 32768 + 4096 in
+    let base = __gc_stack_for(if raw > 4194304 then 4194304 else raw) in
+    let se = store64(sym_addr("__gc_ms_end"), base + load64(sym_addr("__gc_ms_size"))) in
+    let so = store64(sym_addr("__gc_ms_ovf"), 0) in
+    let mb = store64(sym_addr("__gc_mbase"), base) in
+    let wl = store64(sym_addr("__gc_wlk"), 0) in
+    let t1 = __gc_scan(sp, load64(sym_addr("__gc_stack_top")), base) in
+    let t2 = __gc_scan(sym_addr("__gc_bss_lo"), sym_addr("__gc_bss_hi"), t1) in
+    let t3 = __gc_scan_arenas(sym_addr(".Lrt_ar_table"), sym_addr("__rt_az"), sym_addr(".Lrt_ar_table") + 96, t2) in
+    let t4 = store64(sym_addr("__gc_mtop"), __rt_x_roots(t3)) in
+    store64(sym_addr("__gc_mk"), 1)
+## objects are taken from the stack and read until about n words were read
+fn __gci_drain(base, top, n) =
+    if top == base then
+        top
+    else if n <= 0 then
+        top
+    else if bit_and(load64(top - 8), 1) != 0 then
+        __gci_part(base, load64(top - 8) - 1, top - 8, n)
+    else
+        __gci_obj(base, load64(top - 8), load64(__gc_cbase(load64(top - 8))), top - 8, n)
+fn __gci_obj(base, o, size, top, n) =
+    if gcr_long(size) then
+        __gci_part(base, o, top, n)
+    else
+        __gci_drain(base, __gc_read(o, o + size, top), n - bit_shr(size, 3) - 2)
+## the next 32 KiB, from p, of the large object p is in
+fn __gci_part(base, p, top, n) =
+    let h = __gci_head(bit_shr(p - load64(sym_addr("__gc_lo")), 16)) in
+    let o = h + load64(h + 24) in
+    let e = o + load64(h) in
+    let q = (if p + 32768 < e then p + 32768 else e) in
+    let t1 = (if q < e then __gci_later(top, q, h) else top) in
+    __gci_drain(base, if __gc_iscopy(o, e) != 0 then __gc_scan(p, q, t1) else __gc_scanv(p, q, t1), n - 4098)
+fn __gci_head(i) =
+    let e = load64(load64(sym_addr("__gc_tab")) + i * 8) in
+    (if e < 0 then bit_xor(e, 0 - 1) else i) * 65536 + load64(sym_addr("__gc_lo"))
+## the rest of a large object, from q, waits in the stack; without room there the whole object is one of those that did not fit (mark 3)
+fn __gci_later(top, q, h) =
+    if gcr_room(top, load64(sym_addr("__gc_ms_end"))) then
+        let w = store64(top, q + 1) in
+        top + 8
+    else
+        let o = store8(h + 64, 3) in
+        let f = store64(sym_addr("__gc_ms_ovf"), 1) in
+        top
+fn __gci_marked() =
+    let m = store64(sym_addr("__gc_mk"), 0) in
+    let wk = __gc_weaks(sym_addr("__rt_weaks")) in
+    let sm = __gc_shared(sym_addr(".Lrt_shmem"), sym_addr(".Lrt_shmem"), 0) in
+    let a = store64(sym_addr("__gc_swi"), 0) in
+    let b = store64(sym_addr("__gc_swu"), 0) in
+    let r = store64(sym_addr("__gc_run"), 0 - 1) in
+    store64(sym_addr("__gc_ph"), 3)
+
+## a value is about to leave the place it was in (see above). The places that change call it; the compiler writes the test of __gc_mk in line
+## where it uses a cell again (lreuse1, lreuse2 of 05_codegen.src), the list builtin `lset` has it in its assembly. A kernel has its own (rt_krn.src)
+fn __gc_shade(v) = if load64(sym_addr("__gc_mk")) == 0 then v else __gci_shade(v)
+fn __gci_shade(v) =
+    let t = store64(sym_addr("__gc_mtop"), __gc_markv(v, load64(sym_addr("__gc_mtop")))) in
+    v
+
+## phase 3: some chunks from where the sweep stopped; the run of free chunks is closed before the program goes on, so every free chunk is zero or
+## given back when the allocator may take it
+fn __gci_sweep() =
+    let i = load64(sym_addr("__gc_swi")) in
+    let n = load64(sym_addr("__gc_nchunks")) in
+    if i >= n then
+        __gci_end()
+    else
+        let e = store64(sym_addr("__gc_swe"), if i + 16 < n then i + 16 else n) in
+        let u = store64(sym_addr("__gc_swu"), __gc_sweep_loop(i, load64(sym_addr("__gc_swu")))) in
+        __gc_flush(load64(sym_addr("__gc_swi")))
+## a chunk taken during this collection: its mark bits (the marker may have reached what is in it) are cleared, it stays as it is
+fn __gci_skip(i, e, ch, used) =
+    let f = __gc_flush(i) in
+    let s = load64(sym_addr("__gc_stp")) + i in
+    let c = store8(s, bit_and(load8(s), 2)) in
+    if e == 2 then
+        let m1 = store64(ch + 48, 0) in
+        let m2 = store8(ch + 64, 0) in
+        __gc_sweep_loop(i + load64(ch + 56), used)
+    else
+        let m = __gci_clear(ch) in
+        __gc_sweep_loop(i + 1, used)
+## the end: the bytes in use are what the sweep found alive and what was allocated since the collection began; the next one is due as after a whole one
+fn __gci_end() =
+    let used = load64(sym_addr("__gc_swu")) in
+    let live = used + load64(sym_addr(".Lrt_heap_used")) - load64(sym_addr("__gc_u0")) in
+    let ac = store64(sym_addr("__gc_acc"), load64(sym_addr("__gc_acc")) + load64(sym_addr("__gc_u0")) - used) in
+    let hu = store64(sym_addr(".Lrt_heap_used"), live) in
+    let sl = store64(sym_addr("__gc_limit"), gcr_limit(live, load64(sym_addr("__gc_step")))) in
+    let cu = store64(sym_addr("__gc_cursor"), 0) in
+    let p = store64(sym_addr("__gc_ph"), 0) in
+    __rt_az_tick()
+
+## --- what the variables say: LUME_GC_PAUSE_MS=<1 .. 60000>, LUME_GC_PIECE=<1 .. 1000000> (rtm_env of rt_fail.src calls it) ----------------
+fn __gci_env(e) =
+    if load64(e) == 0 then
+        0
+    else
+        let a = __gci_env1(__gcv_pre(load64(e), "LUME_GC_PAUSE_MS="), 60000, sym_addr("__gc_pms"), 1000000) in
+        let b = __gci_env1(__gcv_pre(load64(e), "LUME_GC_PIECE="), 1000000, sym_addr("__gc_wk"), 1) in
+        __gci_env(e + 8)
+fn __gci_env1(s, max, at, mul) =
+    if s == 0 then
+        0
+    else
+        let n = __gcv_dig(s, s, 0) in
+        if n < 1 or n > max then
+            let w = __gcv_puts("lume: invalid LUME_GC_PAUSE_MS or LUME_GC_PIECE (expected a whole number: milliseconds from 1 to 60000, steps from 1 to 1000000)\n") in
+            sys_call(231, 12, 0, 0, 0, 0)
+        else
+            store64(at, n * mul)

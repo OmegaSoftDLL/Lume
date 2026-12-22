@@ -1,0 +1,100 @@
+# tests/runtime/gc_precise_ok.src -- the collector never takes a number for an address (ledger 387).
+#
+# A number of the program is an odd word, a text of up to 7 bytes ends in the bits 010, and only a word whose three low bits are clear is the
+# address of a cell. The words of a list, of a record, of a place that holds a value and of the table of the global values are read by that rule.
+# Here the program holds 65536 numbers whose words are the addresses of every 32 KiB of the heap one gigabyte each way, plus one: before this rule
+# each of them kept the object it fell in. Nothing may be kept by them, and nothing that is really held may be lost among them.
+use std/arena
+use std/ownership (cell_new, cell_get)
+
+fn pz_mix(a: int, b: int) -> int = (a * 31 + b) % 1000003
+
+## a large value with places inside (the collector reads its words): an array of the runtime with n places
+fn pz_row(n: int, k: int) -> any
+    var r: any = 0
+    unsafe
+        r = __lume_arr_new(n)
+    pz_fill(r, n, k, 0)
+fn pz_fill(r: any, n: int, k: int, i: int) -> any = if i >= n then r else let z = pz_set(r, i, k + i) in pz_fill(r, n, k, i + 1)
+fn pz_set(r: any, i: int, v: any) -> int
+    unsafe
+        __lume_arr_set(r, i, v)
+    0
+
+## the numbers: for the address a of something in the heap, (a + k * 32768) / 2 for k from -32768 to 32767. The word of the number v is 2 v + 1:
+## the address of a place of the heap, plus one
+fn pz_nums(a: int, k: int, acc: [int]) -> [int] = if k >= 65536 then acc else pz_nums(a, k + 1, Cons((a + (k - 32768) * 32768) / 2, acc))
+fn pz_sum(xs: [int], a: int) -> int = match xs
+    Nil        => a
+    Cons(h, t) => pz_sum(t, pz_mix(a, h % 999983))
+## how many of the numbers have their word inside lo .. hi
+fn pz_hits(xs: [int], lo: int, hi: int, n: int) -> int = match xs
+    Nil        => n
+    Cons(h, t) => pz_hits(t, lo, hi, if 2 * h + 1 >= lo and 2 * h + 1 < hi then n + 1 else n)
+
+## eight arrays of one megabyte each that nobody holds when it comes back; it answers the bytes in use while they were held
+fn pz_garbage(n: int, held, a: int) -> int =
+    if n == 0 then
+        pz_held(held, a)
+    else
+        pz_garbage(n - 1, Cons(pz_row(131072, n), held), a)
+fn pz_held(held, a: int) -> int = let u = gc_collect() in if pz_rows(held, a) > 0 then u else 0
+fn pz_rows(held, a: int) -> int = match held
+    Nil        => a + 1
+    Cons(r, t) => pz_rows(t, pz_mix(a, r[7] + r[131071]))
+## work that leaves other words in the registers and in the stack below
+fn pz_scrub(n: int, a: int) -> int = if n == 0 then a else pz_mix(pz_scrub(n - 1, a + n), count(str(n)))
+
+fn test_numbers_that_look_like_addresses_keep_nothing() =
+    let anchor = buf_new(64) in
+    let big = buf_new(1048576) in
+    let nums = pz_nums(buf_addr(anchor), 0, Nil) in
+    let s0 = pz_sum(nums, 7) in
+    let u0 = gc_collect() in
+    let mid = pz_garbage(8, Nil, 0) in
+    let z = pz_scrub(300, 0) in
+    let u1 = gc_collect() in
+    let after = buf_new(1048576) in
+    pz_hits(nums, buf_addr(big), buf_addr(big) + 1048576, 0) >= 31 and pz_hits(nums, buf_addr(after), buf_addr(after) + 1048576, 0) >= 31 and mid >= u0 + 8388608 and u1 < u0 + 1048576 and pz_sum(nums, 7) == s0 and buf_len(big) == 1048576 and buf_len(anchor) == 64
+
+## values of every kind among such numbers: what a record, a list, a place and an array of the runtime hold stays whole through collections,
+## whatever the numbers beside them look like
+type Held = record
+    n: int
+    t: str
+    l: [int]
+    m: int
+fn pz_items(xs: [int], i: int, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => if i % 16 != 0 then pz_items(t, i + 1, acc) else pz_items(t, i + 1, Cons(Held(n: h, t: "a text made at run time, number " + str(i), l: [h, i, h + 1], m: h + 2), acc))
+fn pz_isum(xs, a: int) -> int = match xs
+    Nil        => a
+    Cons(h, t) => pz_isum(t, pz_mix(pz_mix(pz_mix(a, h.n % 999983), count(h.t) + ord_at(h.t, count(h.t) - 1)), (h.l[0] + h.l[1] + h.l[2] + h.m) % 999983))
+fn pz_churn(n: int, a: int) -> int = if n == 0 then a else pz_churn(n - 1, pz_mix(a, count("garbage " + str(n))))
+fn pz_rounds(k: int, items, row: any, s: int) -> bool =
+    if k == 0 then
+        true
+    else
+        let c = pz_churn(40000, 0) in
+        let g = gc_collect() in
+        if pz_isum(items, 3) != s or row[0].n != row[1] * 2 then false else pz_rounds(k - 1, items, row, s)
+fn test_what_is_held_among_such_numbers_stays_whole() =
+    let anchor = buf_new(64) in
+    let nums = pz_nums(buf_addr(anchor), 0, Nil) in
+    let items = pz_items(nums, 0, Nil) in
+    let s = pz_isum(items, 3) in
+    let row = pz_row(64, 0) in
+    let a = pz_set(row, 0, Held(n: 2 * (buf_addr(anchor) / 2), t: "held by an array only " + str(s), l: [1, 2, 3], m: 0)) in
+    let b = pz_set(row, 1, buf_addr(anchor) / 2) in
+    pz_rounds(4, items, row, s) and count(row[0].t) > 22
+
+## the same numbers held only by a place that holds a value (std/ownership: a cell)
+fn test_a_place_that_holds_such_numbers() =
+    let anchor = buf_new(64) in
+    let c = cell_new(pz_nums(buf_addr(anchor), 0, Nil)) in
+    let s0 = pz_sum(cell_get(c), 7) in
+    let u0 = gc_collect() in
+    let mid = pz_garbage(4, Nil, 0) in
+    let z = pz_scrub(300, 0) in
+    let u1 = gc_collect() in
+    mid >= u0 + 4194304 and u1 < u0 + 1048576 and pz_sum(cell_get(c), 7) == s0
