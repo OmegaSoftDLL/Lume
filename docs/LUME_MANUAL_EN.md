@@ -1841,7 +1841,7 @@ named by LUME_TEST_BROWSERS.
                                     It writes to stderr; the program's output is unchanged. When the commands run out,
                                     the program runs to its end. The body of an anonymous function is run without
                                     stopping; nothing is inlined in a debug build.
-  lume debug --replay [-x <cmd>]... <src>   Run a program and go back in time in it: step, back, goto N, run, break LINE,
+  lume debug --replay [-x <cmd>]... <src> [-- args]   Run a program and go back in time in it: step, back, goto N, run, break LINE,
                                     change NAME (back to the statement that gave NAME its value), vars, print NAME, where,
                                     output. Commands from -x or from standard input. Language of the interpreter (std/embed).
   lume debug --dap                  The same debugger as a Debug Adapter Protocol server on stdin / stdout
@@ -2507,7 +2507,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume verify-tree <dir>    [experimental]
   lume cert-attach [--thin] <binary> <source.src>    [stable]
   lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]    [experimental]
-  lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve|keygen|pubkey> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [--key <value>] [--trust-new-keys] [dir]    [experimental]
+  lume pkg <init|check|manifest|lock|verify|tree|check-rot|publish|install|add|resolve|keygen|pubkey> [--store <value>] [--registry <value>] [--cache <value>] [--offline] [--allow-http] [--git <value>] [--rev <value>] [--locked] [--update] [--allow-failing] [--key <value>] [--trust-new-keys] [dir] [-- arguments-of-the-test-programs]    [experimental]
   lume pkg <audit> (served by the POSIX shim, scripts/lume_legacy.sh)
   lume registry <publish|resolve|discover> [--json] [--store <value>] [--target <value>] [--adapter <value>] [--source <value>] [--proof <value>] [--tests <value>] [--cid <value>] [--capability <value>] [--contract-signature <value>]    [experimental]
   lume agent <check|compile|fill|prove|ast|expand|symbols|eval|witness|repair|impact|hashes|grammar|project|bind|skeleton|cegis|synthesize|trace|heal|morph|kernel|c-export|replay|lineage|patch|patch-fn|diff-semver|equiv|check-rot> [--json] <source.src> [arguments] (the name of any `sentience` command is accepted in place of the subcommand)    [research]
@@ -2519,7 +2519,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume intent <build|run|verify|status|clean> [--json] [--cache <value>] [-o <value>] [--output <value>] <file.intent>    [research]
   lume mesh [--json] <request.mesh>    [research]
   lume economy [--output <value>] [--artifacts <value>] [--self-test]    [research]
-  lume evolve <list|goals|budgets|propose|apply|grow|verify|status|check|approve> [--json] [--domain <value>] [--by <value>] [--sig <value>] [--target <value>] [--root <value>] [goal-or-proposal]    [research]
+  lume evolve <list|goals|budgets|propose|apply|grow|verify|status|check|approve> [--json] [--domain <value>] [--by <value>] [--sig <value>] [--target <value>] [--root <value>] [goal-or-proposal] [-- arguments-of-the-test-programs]    [research]
   lume self <status|verify|update|prove|prove-all> [--json] [--prefix <value>] [--from <value>] [--sha256 <value>]    [research]
   lume self-prove|prove-all|verify-all [--json]    [research]
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [experimental]
