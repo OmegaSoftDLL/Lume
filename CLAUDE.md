@@ -27,6 +27,22 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
+## State on 2026-12-23, 01:00 (read this first; what is below is older)
+
+- INSTALLED: 2026.51.28 = 16f5c195 in C:\Lume (51 tools, 0 differ, channel `daily`) and on the Dell G3 (Windows `C:\Lume` and its WSL `/root/.lume`, the package of
+  a user, `self verify` passes on both). The two homes of this PC are at 2026.51.27 until the owner runs `_reinstall_homes2.sh`. Not `stable`: no battery on it.
+- IN IT: LumeDesk 594 to 596 (`priv fn c`, a false [O0011] on a number, the note of a child a test makes fail), LumeSCADA 597 (`net_wait` after a socket is opened
+  again), 606 (`time_unix_ms` and friends), 608 (`-> dyn D ! E`), and the agents s1 (bcrypt, `net_wait(-1)`, `net_close` in Lume, `lume --version`), s2 (std/serial),
+  s3 (std/rawnet), s4 (WebSocket in httpd, the listener's backlog, tasks in accept). What each left for hardware is ledger 598 to 604, 609, 611, 612.
+- CHECKED BEFORE THE INSTALL: the seed over lumec.src (`build/_seedfull.sh`), `%TEMP%\e2\j27\t28.sh` (15 files), t1.sh (32), og.sh (243 fixtures), the whole sweep (the 15
+  known refusals only). A tool the join does not rebuild may be old in L:\lume-j (lprotect was: lumedesk_ok failed 2 of 6 until it was built).
+- THE INSTALL: `%TEMP%\e2\chain541.sh` (L:\lume was put back to cc94bd0e first, since lume-j held copies of three of its commits); G3: `uw28.sh`, `ulin28.sh`,
+  `g3i28.ps1`, `g3l28.sh` in `%TEMP%\e2` (copy the scripts with scp, run them with `powershell -File` and `wsl .. bash`).
+- NOT IN 2026.51.28, for the next version: 557 by agent mb (L:\lume-mb, ledger 613: needs the seed, the sweep, the fixtures) and 518 / 536 / 547a by agent mp
+  (L:\lume-mp, sent back to close its open points; its rows will be 620 to 629). claims_gate's 5 lines (610) go with 557.
+- RUNNING: the battery of 00fd6c27 on the Acer (428 ok, 0 failed at 00:25) and the Mac round. After them: corrections, the message to agy, `stable`.
+- PAUSED AGENTS to take up, at most 4 at a time: mo 550, mg 555 / 556, mc 549, mn `lume test FILE -- args`, me 548; then 542, 563, 587, 588, 589, 607, 614.
+
 ## State on 2026-12-22, late night (read this first; what is below is older)
 
 - INSTALLED: 2026.51.27 = 41b4e212 in C:\Lume (0 differ, channel `daily`), on the Dell G3 (Windows `C:\Lume` and its WSL `/root/.lume`, package of a user,
