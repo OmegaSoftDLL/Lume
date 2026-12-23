@@ -27,7 +27,20 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-23, 01:00 (read this first; what is below is older)
+## State on 2026-12-23, 10:30 (read this first; what is below is older)
+
+- THE PC WAS SWITCHED OFF AT 11:00 by the owner. The four agents were told to commit what they had ("wip:" commits in their own worktrees): mo a67f52c2 (L:\lume-mo),
+  mc aa8f7833 (L:\lume-mc), mq a88a92f3 (L:\lume-mq), aarch64 a276b231 (L:\lume-me). Take them up again first.
+- 2026.51.29 IS THE JOIN IN L:\lume-j, HEAD 4dec44b0 (wip): it goes out with everything together, only when all of it is closed. INSTALLED: 2026.51.28.
+- NEW RULE OF THE OWNER: no install before the real projects (LumeDesk, LumeSCADA, LumeClaw) build with the new version beside the installed one, and refusals, time
+  and peak memory were compared (ledger 717, scripts/regression_gate.src, to be written). A regression like 679 and 715 is inadmissible.
+- NEXT, IN ORDER: 715 (false [O0011] of `seq_fold` since 27), 716 (`bo_all` 224 s in one function of the LumeDesk), run 712 / 713, 714 (interpolation in the manual), finish
+  677 (httpd2_ok, httpd3_ok, ML-DSA in certificates and jwt, Node), the comparison with the compiler of before, 710 (XML, XML-DSig, SAML), 687, 717, then the list of an install.
+- LUMEDESK f525d6a, refused by the rule of 2026.51.26 and right to be (its developer changes them): test_inter_prediction, test_inter_skipped, rb_inter (h264_reader: use
+  `fc.fig` everywhere), mfe_encode (the closure given to `wait` holds `e`), vw_compose (`dot` made before another closure writes the same buffer).
+- THE SCRIPTS of this work are copied to build/windows-native/mem/v29 (ld, pq, s22, j27); the working copies are in %TEMP%\e2.
+
+## State on 2026-12-23, 01:00
 
 - INSTALLED: 2026.51.28 = 16f5c195 in C:\Lume (51 tools, 0 differ, channel `daily`) and on the Dell G3 (Windows `C:\Lume` and its WSL `/root/.lume`, the package of
   a user, `self verify` passes on both). The two homes of this PC are at 2026.51.27 until the owner runs `_reinstall_homes2.sh`. Not `stable`: no battery on it.
