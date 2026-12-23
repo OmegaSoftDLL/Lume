@@ -72,6 +72,8 @@ use h3wire
 use tlsrec
 use h2wire
 use fs_sha256_file
+use websocket
+use sharedmem
 
 ## --- small things -----------------------------------------------------------------------------------------------------------
 fn hd_rev(xs, acc) = match xs
@@ -271,7 +273,7 @@ fn hd_find(rs, m, ps, allow) = match rs
             hd_find(t, m, ps, allow + (if allow == "" then "" else ", ") + r.method + (if r.method == "GET" then ", HEAD" else ""))
 
 ## --- what a program builds ----------------------------------------------------------------------------------------------------
-fn hd_mkroute(method, pattern, run, stream, max) = if count(pattern) == 0 or at(pattern, 0) != "/" then ctfail("httpd: the address '" + pattern + "' does not begin with /\n") else {method: method, pattern: pattern, segs: hd_segs(pattern, 1, Nil), run: run, stream: stream, max: max, quiet: false, talk: false}
+fn hd_mkroute(method, pattern, run, stream, max) = if count(pattern) == 0 or at(pattern, 0) != "/" then ctfail("httpd: the address '" + pattern + "' does not begin with /\n") else {method: method, pattern: pattern, segs: hd_segs(pattern, 1, Nil), run: run, stream: stream, max: max, quiet: false, talk: false, ws: Nil}
 fn httpd_route(method, pattern, run) = hd_mkroute(method, pattern, run, Nil, 0 - 1)
 fn httpd_stream(method, pattern, max, h) = hd_mkroute(method, pattern, fn(q) => httpd_text(500, ""), [h], max)
 ## a request whose answer goes out while its body comes in (HTTP/2 only; `grpcd` is built on it): h is {start, piece, done, tick, drop, fault}.
@@ -295,7 +297,7 @@ fn httpd_obs(q) = match q.ob
     Nil        => ctfail("httpd: the options have no obs: [obs_new(name)]\n")
     Cons(h, t) => h
 fn httpd_app(routes, uses) = {routes: routes, uses: uses}
-fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, procs: 1, load: buf_new(8), body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, drain: 10000, stack: 268435456, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0, obs: Nil, linger: 0, tls: Nil, acme: Nil, clients: "", clients_required: 1, http2: 1, http3: 0, q: Nil, down: buf_new(3), next: "", from: Nil}
+fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, procs: 1, load: buf_new(8), body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, drain: 10000, stack: 268435456, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0, obs: Nil, linger: 0, tls: Nil, acme: Nil, clients: "", clients_required: 1, http2: 1, http3: 0, q: Nil, down: buf_new(3), next: "", from: Nil, hub: Nil, wks: Nil}
 fn httpd_cert(cert, key) = {cert: cert, key: key}
 fn httpd_secure(q) = q.secure
 ## the certificate the client gave (DER: x509_parse reads it), "" when it gave none
@@ -517,7 +519,7 @@ fn hd_bytes(a, h, keep, gzip, date) =
 ## c: {fd, buf (not read yet), look, st (0 a head, 1 a body with a length, 2 a body in chunks, 3 an answer going out, 4 waiting for the
 ## other side to end), until, h, q, r, got, parts, sst, ck (2: the size line, 1: the line end after the data, 0: data, 3: what comes after
 ## the last), left, out, pos, keep, armed (what epoll looks for), from, used (it had a request), x and z (HTTP/2, below)}
-fn hd_conn(fd, until) = {who: "", fd: fd, buf: "", look: 0, st: 0, until: until, h: hd_bad(0), q: Nil, r: Nil, got: 0, parts: Nil, sst: Nil, ck: 2, left: 0, out: "", pos: 0, keep: true, armed: 1, from: 0, ob: Nil, t: Nil, wq: "", used: false, x: Nil, z: Nil}
+fn hd_conn(fd, until) = {who: "", fd: fd, buf: "", look: 0, st: 0, until: until, h: hd_bad(0), q: Nil, r: Nil, got: 0, parts: Nil, sst: Nil, ck: 2, left: 0, out: "", pos: 0, keep: true, armed: 1, from: 0, ob: Nil, t: Nil, wq: "", used: false, x: Nil, z: Nil, w: Nil}
 fn hd_keepc(s, c) = if c.x == Nil then {s with cs: hd_mset(s.cs, c.fd, [c])} else hh_put(s, c)
 fn hd_recv(s, fd) = let n = (unsafe sys_call(45, fd, buf_addr(s.rb), 65536, 0, 0)) in if n > 0 then {n: n, data: buf_to_str(s.rb, 0, n)} else if n == 0 - 11 or n == 0 - 4 then {n: 0 - 2, data: ""} else {n: 0, data: ""}
 fn hd_route1(c) = c.r[0]
@@ -531,7 +533,8 @@ fn hd_gone2(s, c) =
     let b = epoll_del(s.ep, c.fd) in
     let z = net_close(c.fd) in
     let zk = (if c.t == Nil then 0 else tlsd_wipe(c.t[0])) in
-    hd_listen({s with cs: hd_mset(s.cs, c.fd, Nil), ss: if s.ss == Nil then Nil else hd_mset(s.ss, c.fd, Nil), n: s.n - 1})
+    let g = (if c.w == Nil then s else hw_forget(s, c)) in
+    hd_listen({g with cs: hd_mset(g.cs, c.fd, Nil), ss: if g.ss == Nil then Nil else hd_mset(g.ss, c.fd, Nil), n: g.n - 1})
 ## --- TLS: t is [] or [the state of tlsd], wq what must go out before anything else and did not fit yet. The answer stays as it is
 ## in `out` and is sealed as the client takes it. The end of TLS is said only where the answer is whole: a cut is seen as a cut.
 fn hd_tlsnew(s) = let ac = s.o.acme in let t0 = tlsd_new(s.keys, hd_protos(s.o)) in let t = (if ac == Nil then t0 else tlsd_prove(t0, fn(name) => hd_proof(ac, name))) in if s.o.clients == "" then t else tlsd_ask(t, s.ca, s.o.clients_required == 1)
@@ -1490,7 +1493,9 @@ fn hd_way(s) =
     else
         let g = hd_listen({s with way: 0}) in
         let a = (if g.paused then g else hd_accept(g, s.most)) in hd_publish({a with most: if a.n == g.n + s.most then hd_min(s.most * 2, 64) else 1})
-fn hd_waits(s) = let m0 = hq_ms(s) in let m = (if s.ticks then hd_min(m0, if s.sweep > s.now then s.sweep - s.now else 0) else m0) in if s.way == 0 then m else hd_min(m, if s.way > s.now then s.way - s.now else 0)
+## a process with connections that hear the hub looks at it 5 times a second at least, whatever wakes it (20 times when it has no socket for that)
+fn hd_waits(s) = let m = hd_waits0(s) in if s.hr < 0 then m else hd_min(m, if s.wk < 0 then 50 else 200)
+fn hd_waits0(s) = let m0 = hq_ms(s) in let m = (if s.ticks then hd_min(m0, if s.sweep > s.now then s.sweep - s.now else 0) else m0) in if s.way == 0 then m else hd_min(m, if s.way > s.now then s.way - s.now else 0)
 fn hd_accept(s, k) =
     if k == 0 then
         s
@@ -1585,7 +1590,7 @@ fn hd_trap(s, c, err) =
     hd_error(500, hd_reason(500))
 
 ## the bytes that are here, as far as they go
-fn hd_step(s, c) = if c.st == 0 then hd_onhead(s, c) else if c.st == 1 then hd_onbody(s, c) else if c.st == 2 then hd_onchunks(s, c) else if c.st == 5 then hh_in(s, c) else hd_keepc(s, c)
+fn hd_step(s, c) = if c.st == 0 then hd_onhead(s, c) else if c.st == 1 then hd_onbody(s, c) else if c.st == 2 then hd_onchunks(s, c) else if c.st == 5 then hh_in(s, c) else if c.st == 8 then hw_in(s, c) else hd_keepc(s, c)
 fn hd_onhead(s, c) =
     if count(c.buf) >= 2 and c.ck == 2 and ord_at(c.buf, 0) == 13 and ord_at(c.buf, 1) == 10 then
         hd_onhead(s, {c with buf: slice(c.buf, 2, count(c.buf)), ck: 1, look: 0})
@@ -1632,7 +1637,9 @@ fn hd_routed(s, c, m, q, body) = match m.r
 ## an answer before the body came: what is left of it is not read as another request
 fn hd_early(s, c, a) = hd_send(s, if c.left == 1 then {c with keep: false} else c, a)
 fn hd_chosen(s, c, r, body) =
-    if r.talk then
+    if r.ws != Nil then
+        hw_open(s, c, r.ws[0])
+    else if r.talk then
         hh_talk(s, c, c.x)
     else if c.h.len > hd_max(s, c) then
         hd_refuse(s, c, 413)
@@ -1762,11 +1769,13 @@ fn hd_events(s, i, n) =
             hd_events(hd_take(s, 64), i + 1, n)
         else if fd == s.u or fd == s.ui then
             hd_events(hq_in(s, fd, 256), i + 1, n)
+        else if fd == s.wk then
+            hd_events(hw_drain(s), i + 1, n)
         else
             hd_events(hd_again(hd_event(s, hd_mget(s.cs, fd))), i + 1, n)
 fn hd_event(s, v) = match v
     Nil        => s
-    Cons(c, t) => if c.st == 3 then hd_flush(s, c) else if c.st == 5 then hh_event(s, c) else if c.wq == "" then hd_read(s, c) else let d = hd_ctlgo(s, c) in hd_read(hd_keepc(s, d), d)
+    Cons(c, t) => if c.st == 3 then hd_flush(s, c) else if c.st == 5 then hh_event(s, c) else if c.st == 8 then hw_event(s, c) else if c.wq == "" then hd_read(s, c) else let d = hd_ctlgo(s, c) in hd_read(hd_keepc(s, d), d)
 ## no more connections; the silent ones end, the others have their answer first. When another program takes the place of this one, the silent ones
 ## stay as well, for the next request on them may be under way: its answer says that the connection ends. HTTP/2 and HTTP/3 have a word for it
 ## (GOAWAY, with the last request that is taken): first with the largest number there is, and what was under way is still answered; after `grace`
@@ -1779,7 +1788,7 @@ fn hd_quiet(s, fds) = match fds
     Cons(h, t) => hd_quiet(hd_quiet1(s, hd_mget(s.cs, h)), t)
 fn hd_quiet1(s, v) = match v
     Nil        => s
-    Cons(c, t) => if c.st == 0 and c.buf == "" then (if buf_get(s.o.down, 1) == 1 then s else hd_gone(s, c)) else if c.st == 5 or c.st == 6 then hh_pump(s, if s.grace > 0 then hd_away(c) else c) else s
+    Cons(c, t) => if c.st == 0 and c.buf == "" then (if buf_get(s.o.down, 1) == 1 then s else hd_gone(s, c)) else if c.st == 5 or c.st == 6 then hh_pump(s, if s.grace > 0 then hd_away(c) else c) else if c.st == 8 then hw_done(hw_bye(s, c, 1001, "the server stops")) else s
 fn hd_away(c) =
     let z = c.z[0] in
     if z.bye then
@@ -1795,7 +1804,7 @@ fn hd_late(s, fds) = match fds
     Cons(h, t) => hd_late(hd_late1(s, hd_mget(s.cs, h)), t)
 fn hd_late1(s, v) = match v
     Nil        => s
-    Cons(c, t) => if c.st == 6 then hq_late(s, c) else if c.st == 5 then hh_late(s, c) else if c.st == 1 or c.st == 2 then hd_refuse(s, c, 408) else if c.st == 0 and c.buf != "" then hd_refuse(s, {c with h: hd_bad(408), from: 0}, 408) else hd_gone(s, c)
+    Cons(c, t) => if c.st == 8 then hw_late(s, c) else if c.st == 6 then hq_late(s, c) else if c.st == 5 then hh_late(s, c) else if c.st == 1 or c.st == 2 then hd_refuse(s, c, 408) else if c.st == 0 and c.buf != "" then hd_refuse(s, {c with h: hd_bad(408), from: 0}, 408) else hd_gone(s, c)
 fn hd_top(o, date) = "Date: " + date + "\r\n" + (if o.q == Nil then "" else "Alt-Svc: h3=\":" + str(o.q[0].port) + "\"; ma=86400\r\n")
 fn hd_date(sec) = dt_format(sec, 0, "%a, %d %b %Y %H:%M:%S GMT")
 fn hd_clock(s) =
@@ -1811,7 +1820,7 @@ fn hd_clock(s) =
 fn hd_wait(s) = let n = (unsafe sys_call(232, s.ep, buf_addr(s.ev), 64, hd_waits(s), 0)) in if n < 0 then 0 else n
 fn hd_loop(s) =
     let n = hd_wait(s) in
-    let g = hd_publish(hq_ticks(hd_way(hd_events(hd_clock(s), 0, n)), 10000)) in
+    let g = hd_publish(hq_ticks(hd_way(hw_casts(hd_events(hd_clock(s), 0, n))), 10000)) in
     if g.stop and (g.n == 0 or g.now > g.end) then 0 else hd_loop(g)
 fn hd_serve(o, app, l, pipe, k) =
     let sl = stack_limit(o.stack) in
@@ -1827,7 +1836,380 @@ fn hd_serve(o, app, l, pipe, k) =
     let u = (if o.q == Nil then 0 - 1 else let x = epoll_add(ep, o.q[0].u, o.q[0].u, 1) in o.q[0].u) in
     let ui = (if o.q == Nil or k >= hq_procs(o) then 0 - 1 else let i = o.q[0].ins[k] in let x = epoll_add(ep, i.u, i.u, 1) in i.u) in
     let sec = os_unix_time() in
-    hd_loop({k: k, u: u, ui: ui, qi: Nil, qh: Nil, half: 0, o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, ticks: false, sec: sec, date: hd_date(sec), top: hd_top(o, hd_date(sec)), env: env, paused: false, way: 0, most: 1, stop: false, grace: 0, end: 0, again: 0 - 1, keys: (hd_allkeys(o)).ks, kat: hd_stamp(o), klook: 0, ca: if o.clients == "" then Nil else tlsd_roots(fs_read_file(o.clients))})
+    let wk = (if o.hub == Nil then 0 - 1 else hw_nth(o.wks, k)) in
+    let wa = (if wk < 0 then 0 else epoll_add(ep, wk, wk, 1) + __lume_sh_store((o.hub[0]).mem, 9 + 3 * k, 0) + __lume_sh_store((o.hub[0]).mem, 10 + 3 * k, 0)) in
+    hd_loop({wsf: Nil, hr: 0 - 1, hn: 0, wk: wk, k: k, u: u, ui: ui, qi: Nil, qh: Nil, half: 0, o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, ticks: false, sec: sec, date: hd_date(sec), top: hd_top(o, hd_date(sec)), env: env, paused: false, way: 0, most: 1, stop: false, grace: 0, end: 0, again: 0 - 1, keys: (hd_allkeys(o)).ks, kat: hd_stamp(o), klook: 0, ca: if o.clients == "" then Nil else tlsd_roots(fs_read_file(o.clients))})
+
+## --- WebSocket (RFC 6455) on a route: HTTP/1.1, plain or under TLS; st 8 -----------------------------------------------------------
+## c.w: [{h (what the program gave), rd (the reader of std/websocket), heard (when something came), pinged (when a ping went that has no answer yet; 0: none),
+## at (when tick is called; -1: never), by (until when the client must take something of what waits), fin (0: open; 1: the close of this side went, the one of
+## the other side is waited for; 2: the end, once what waits has gone), end (until when a closing may last), chans (the channels of the hub it hears)}].
+## c.sst: [the state of the program], Nil from the moment `close` was called. What goes out waits in c.out, and is sealed piece by piece under TLS as an answer is.
+## Over HTTP/2 and HTTP/3 the request is ended with the code that says "HTTP/1.1 is needed" (the server never offers the CONNECT of RFC 8441: a browser opens
+## its WebSocket on a connection of HTTP/1.1 by itself).
+fn httpd_ws() = {open: fn(q) => httpd_ws_says(0, Nil), msg: fn(st, m) => httpd_ws_says(st, Nil), tick: fn(st) => httpd_ws_says(st, Nil), cast: Nil, close: fn(st, code, why) => 0, max: 1048576, idle: 60000, ping: 20000, queue: 4194304, origins: Nil}
+fn httpd_websocket(pattern, h) = {hd_mkroute("GET", pattern, fn(q) => httpd_text(500, ""), [{drop: fn(st) => hw_end1(h, st, 1006, "")}], 0 - 1) with ws: [h]}
+fn httpd_ws_says(st, out) = {st: st, out: out, wait: 0 - 2, end: Nil, join: Nil, leave: Nil, no: Nil, proto: ""}
+fn httpd_ws_text(s) = {kind: "text", data: s}
+fn httpd_ws_binary(s) = {kind: "binary", data: s}
+fn httpd_ws_end(r, code, why) = {r with end: [{code: code, why: why}]}
+fn httpd_ws_in(r, ms) = {r with wait: if ms < 0 then 0 - 1 else ms}
+fn httpd_ws_join(r, channel) = {r with join: Cons(channel, r.join)}
+fn httpd_ws_leave(r, channel) = {r with leave: Cons(channel, r.leave)}
+fn httpd_ws_refuse(answer) = {httpd_ws_says(0, Nil) with no: [answer]}
+fn httpd_ws_proto(r, name) = {r with proto: name}
+
+fn hw_end1(h, st, code, why) = let f = h.close in let z = hd_try(fn(u) => f(st, code, why)) in 0
+fn hw_has(xs, x) = match xs
+    Nil        => false
+    Cons(h, t) => h == x or hw_has(t, x)
+fn hw_less(xs, x) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h == x then hw_less(t, x) else Cons(h, hw_less(t, x))
+fn hw_minus(xs, ys) = match ys
+    Nil        => xs
+    Cons(h, t) => hw_minus(hw_less(xs, h), t)
+fn hw_union(xs, ys) = match ys
+    Nil        => xs
+    Cons(h, t) => hw_union(if hw_has(xs, h) then xs else Cons(h, xs), t)
+fn hw_pending(c) = count(c.out) - c.pos + count(c.wq)
+## a page of this very site, or of one the program named ("*": any); what is no browser says no Origin and passes. Behind a proxy that speaks TLS the page is
+## https and the server is not: that is the same site too
+fn hw_origin(os, origin, host, tls) = origin == "" or hw_has(os, "*") or hw_has(os, origin) or (let o = hd_lows(origin, 0, "") in let h = hd_lows(host, 0, "") in o == "https://" + h or not tls and o == "http://" + h)
+## one of the names the client offered (Sec-WebSocket-Protocol), as it wrote it
+fn hw_offered(v, name, i) =
+    if name == "" then
+        true
+    else if i >= count(v) then
+        false
+    else
+        let e0 = hd_chr(v, 44, i) in
+        let e = (if e0 < 0 then count(v) else e0) in
+        let a = hd_skip(v, i, e) in
+        slice(v, a, hd_back(v, a, e)) == name or hw_offered(v, name, e + 1)
+
+## the request: the middlewares first, as for any route; then it must be the one RFC 6455 asks for, from a page that may; then `open` says yes or no
+fn hw_open(s, c, h) =
+    if c.x != Nil then
+        hw_other(s, c, hd_mget(s.cs, c.fd))
+    else if c.left == 1 then
+        hd_refuse(s, c, 400)
+    else
+        let q = c.q[0] in
+        let us = s.app.uses in
+        let a = hd_try(fn(u) => hd_chain(us, q, fn(q2) => httpd_answer(100, "", ""))) in
+        if a.v == Nil then hd_early(s, c, hd_trap(s, c, a.err)) else if (a.v[0]).status != 100 then hd_early(s, c, a.v[0]) else hw_open2(s, c, h, q, (a.v[0]).heads)
+fn hw_other(s, x, v) = match v
+    Nil        => s
+    Cons(c, t) => let e = x.x[0] in hh_reset(s, c, e.sid, if e.h3 then 272 else 13)
+fn hw_open2(s, c, h, q, heads) =
+    let rep = websocket_reply(q.head) in
+    if rep == "" or c.h.ver != 1 then
+        hd_early(s, c, httpd_with(httpd_with(httpd_text(426, "this address is a WebSocket (RFC 6455, version 13)\n"), "Upgrade", "websocket"), "Sec-WebSocket-Version", "13"))
+    else if s.stop then
+        hd_early(s, {c with keep: false}, hd_error(503, hd_reason(503)))
+    else if not hw_origin(h.origins, httpd_header(q, "origin"), httpd_header(q, "host"), c.t != Nil) then
+        hd_early(s, c, hd_error(403, "a page of another site may not open this WebSocket"))
+    else
+        let f = h.open in
+        let offered = httpd_header(q, "sec-websocket-protocol") in
+        let nohub = s.o.hub == Nil in
+        let a = hd_try(fn(u) => let r = f(q) in if r.no == Nil and not hw_offered(offered, r.proto, 0) then ctfail("httpd: the client did not offer the protocol '" + r.proto + "' (Sec-WebSocket-Protocol)\n") else hw_checked(nohub, r)) in
+        if a.v == Nil then
+            hd_early(s, c, hd_trap(s, c, a.err))
+        else
+            let r = (a.v[0]).r in
+            if r.no != Nil then hd_early(s, c, (r.no)[0]) else hw_begin(s, c, h, r, (a.v[0]).o, slice(rep, 0, count(rep) - 2) + s.top + heads + (if r.proto == "" then "" else "Sec-WebSocket-Protocol: " + r.proto + "\r\n") + "\r\n")
+fn hw_begin(s, c, h, r, o, head) =
+    let y = hd_noted(s, c, httpd_answer(101, "", "")) in
+    let w = {h: h, rd: websocket_new(h.max), heard: s.now, pinged: 0, at: 0 - 1, by: s.now + s.o.wait, fin: 0, end: 0, chans: Nil} in
+    let d = {hd_arm(s, c, 1) with st: 8, out: head, pos: 0, sst: [r.st], w: [w], keep: false, parts: Nil, q: Nil, left: 0, look: 0, from: 0, ob: Nil} in
+    let p = hw_apply({s with ticks: true}, d, r, o) in
+    if p.c.buf == "" then hw_done(p) else hw_in(p.s, p.c)
+
+## --- what the program answers: messages that go out, a time for tick, channels, the end ---
+fn hw_frames(ms, acc) = match ms
+    Nil        => str_join(hd_rev(acc, Nil), "")
+    Cons(m, t) => if m.kind != "text" and m.kind != "binary" then ctfail("httpd: a WebSocket message is httpd_ws_text(s) or httpd_ws_binary(s), not '" + m.kind + "'\n") else hw_frames(t, Cons(websocket_frame(m.kind, m.data), acc))
+fn hw_endok(e) = match e
+    Nil        => 0
+    Cons(x, t) => if (x.code >= 1000 and x.code <= 1003 or x.code >= 1007 and x.code <= 1014 or x.code >= 3000 and x.code <= 4999) and count(x.why) <= 123 and hd_clean(x.why, 0) then 1 else ctfail("httpd: a WebSocket ends with a code of RFC 6455 (1000 to 1003, 1007 to 1014, 3000 to 4999) and a reason of at most 123 bytes, not " + str(x.code) + "\n")
+fn hw_checked(nohub, r) = if nohub and r.join != Nil then ctfail("httpd: httpd_ws_join needs the option hub: [httpd_ws_hub(bytes)]\n") else {r: r, o: hw_frames(r.out, Nil), e: hw_endok(r.end)}
+fn hw_add(s, c, bytes) =
+    if bytes == "" then
+        c
+    else
+        let w = c.w[0] in
+        let d = (if hw_pending(c) == 0 then {c with w: [{w with by: s.now + s.o.wait}]} else c) in
+        {d with out: if c.pos >= count(c.out) then bytes else if c.pos == 0 then c.out + bytes else slice(c.out, c.pos, count(c.out)) + bytes, pos: 0}
+fn hw_apply(s, c, r, o) =
+    let w = c.w[0] in
+    let at = (if r.wait == 0 - 2 then w.at else if r.wait < 0 then 0 - 1 else s.now + (if r.wait == 0 then 1 else r.wait)) in
+    let p = hw_chans(s, hw_add(s, {c with sst: [r.st], w: [{w with at: at}]}, o), r.join, r.leave) in
+    hw_apply2(p, r.end)
+fn hw_apply2(p, es) = match es
+    Nil        => p
+    Cons(e, t) => hw_bye(p.s, p.c, e.code, e.why)
+## one step of the program. One that stops with an error ends the connection with 1011, told on the standard error
+fn hw_do(s, c, f) = match c.sst
+    Nil         => {s: s, c: c}
+    Cons(st, t) =>
+        let w = c.w[0] in
+        let h = w.h in
+        let nohub = s.o.hub == Nil in
+        let a = hd_try(fn(u) => hw_checked(nohub, f(h, st))) in
+        if a.v == Nil then
+            (let z = hd_say(s, "websocket " + redact_url(c.h.target) + ": " + redact(a.err)) in hw_fail(s, c, 1011))
+        else
+            hw_apply(s, c, (a.v[0]).r, (a.v[0]).o)
+fn hw_closed(c, code, why) = match c.sst
+    Nil         => 0
+    Cons(st, t) => let w = c.w[0] in hw_end1(w.h, st, code, why)
+## this side ends it: the close goes, and the one of the other side is waited for (3 seconds)
+fn hw_bye(s, c, code, why) =
+    let w = c.w[0] in
+    if w.fin != 0 then
+        {s: s, c: c}
+    else
+        let z = hw_closed(c, code, why) in
+        let d = hw_add(s, {c with sst: Nil}, websocket_frame("close", str(code) + " " + why)) in
+        let w2 = d.w[0] in
+        hw_chans(s, {d with w: [{w2 with fin: 1, at: 0 - 1, end: s.now + 3000}]}, Nil, w.chans)
+## the other side ended it (data: "" or "1000 why"), or broke the protocol: the answer goes and the connection ends
+fn hw_last(s, c, code, why, frame) =
+    let w = c.w[0] in
+    if w.fin != 0 then
+        {s: s, c: {c with w: [{w with fin: 2}]}}
+    else
+        let z = hw_closed(c, code, why) in
+        let d = hw_add(s, {c with sst: Nil}, frame) in
+        let w2 = d.w[0] in
+        hw_chans(s, {d with w: [{w2 with fin: 2, at: 0 - 1, end: s.now + 3000}]}, Nil, w.chans)
+fn hw_peer(s, c, data) = if data == "" then hw_last(s, c, 1005, "", websocket_frame("close", "")) else hw_last(s, c, toint(slice(data, 0, 4)), slice(data, 5, count(data)), websocket_frame("close", slice(data, 0, 4) + " "))
+fn hw_fail(s, c, code) = hw_last(s, c, code, "", websocket_frame("close", str(code) + " "))
+
+## --- the channels of this process, and the hub all the processes share ---
+fn hw_chans(s, c, join, leave) =
+    if join == Nil and leave == Nil then
+        {s: s, c: c}
+    else
+        let w = c.w[0] in
+        let cs = hw_union(hw_minus(w.chans, leave), join) in
+        let d = {c with w: [{w with chans: cs}]} in
+        if (w.chans == Nil) == (cs == Nil) then {s: s, c: d} else {s: hw_count({s with wsf: if cs == Nil then hw_less(s.wsf, c.fd) else Cons(c.fd, s.wsf)}), c: d}
+fn hw_forget(s, c) = let w = c.w[0] in if w.chans == Nil then s else hw_count({s with wsf: hw_less(s.wsf, c.fd)})
+## how many connections of this process hear the hub is told to all: who sends wakes only the processes that have some. The first one begins to follow
+## the hub where it is now: what was sent before is not for it
+fn hw_count(s) =
+    let hub = s.o.hub[0] in
+    let z = (if s.k < 256 then __lume_sh_store(hub.mem, 10 + 3 * s.k, count(s.wsf)) else 0) in
+    if s.wsf == Nil then
+        {s with hr: 0 - 1}
+    else if s.hr >= 0 then
+        s
+    else
+        let p = hw_where(hub) in {s with hr: p.w, hn: p.n}
+fn hw_where(hub) = (hub.mk).with(fn(u) => {w: __lume_sh_load(hub.mem, 0), n: __lume_sh_load(hub.mem, 1)})
+## The hub: memory the processes share. Words (8 bytes each): 0 the bytes ever written, 1 the messages ever written, 2 the messages a process lost because it
+## read too late, 3 the bytes of the ring, 4 the processes with a socket that wakes them; from 8 on, three for each process: the port of that socket, 1 when it
+## was told and has not looked yet, the connections it has that hear the hub. Then the ring: a message is its length (8 bytes), kind (1 text, 2 binary), the length of
+## the channel, the channel and the bytes, up to a multiple of 8, and is at most a quarter of the ring. It is written with the lock and the count of the bytes goes up
+## last: who reads takes no lock, copies what is new, and looks again at the count: when the writers came within a quarter of the ring of where it read, the copy may
+## be broken and is dropped (those messages are lost for this process, and counted). A writer that is killed leaves the count as it was.
+fn hw_base() = 6208
+fn hw_udp() = let u = net_udp_bind_addr("127.0.0.1", 0) in if u < 0 then u else let z = net_set_nonblocking(u, 1) in u
+fn httpd_ws_hub(bytes) =
+    let cap = (if bytes < 65536 then 65536 else (bytes + 7) / 8 * 8) in
+    ## unsafe: memory for the processes made after this one; every word is read and written whole (__lume_sh_*), and the bytes of a message only before the count
+    ## that tells of them (see above)
+    let mem = (unsafe buf_shared(hw_base() + cap)) in
+    let z = __lume_sh_store(mem, 3, cap) in
+    {mem: mem, mk: shared_box(8, 0), tx: hw_udp(), cap: cap}
+fn httpd_ws_lost(hub) = __lume_sh_load(hub.mem, 2)
+fn httpd_ws_hearers(hub) = hw_sum(hub, 0, __lume_sh_load(hub.mem, 4), 0)
+fn hw_sum(hub, k, n, acc) = if k >= n then acc else hw_sum(hub, k + 1, n, acc + __lume_sh_load(hub.mem, 10 + 3 * k))
+## the sockets that wake the processes: made by the first one, so that a process started again has the one of its number
+fn hw_wakes(hubs, procs) = match hubs
+    Nil        => Nil
+    Cons(h, t) => let n = hd_min(procs, 256) in let ws = hw_wakes2(h, 0, n) in let z = __lume_sh_store(h.mem, 4, n) in ws
+fn hw_wakes2(hub, k, n) =
+    if k >= n then
+        Nil
+    else
+        let u = hw_udp() in
+        let z = __lume_sh_store(hub.mem, 8 + 3 * k, if u < 0 then 0 else net_local_port(u)) + __lume_sh_store(hub.mem, 9 + 3 * k, 0) + __lume_sh_store(hub.mem, 10 + 3 * k, 0) in
+        Cons(u, hw_wakes2(hub, k + 1, n))
+fn hw_nth(xs, i) = match xs
+    Nil        => 0 - 1
+    Cons(h, t) => if i == 0 then h else hw_nth(t, i - 1)
+fn hw_drain(s) = if net_udp_recv_from(s.wk, 16) == "" then s else hw_drain(s)
+## a message for every connection that hears the channel, in whatever process it is: true, or false when it is longer than a quarter of the hub or the channel
+## than 255 bytes. From any process made after the hub
+fn httpd_ws_cast(hub, channel, m) =
+    let k = (if m.kind == "text" then 1 else if m.kind == "binary" then 2 else ctfail("httpd: a WebSocket message is httpd_ws_text(s) or httpd_ws_binary(s), not '" + m.kind + "'\n")) in
+    let body = chr(k) + chr(if count(channel) > 255 then 0 else count(channel)) + channel + m.data in
+    let n = (count(body) + 15) / 8 * 8 in
+    if count(channel) > 255 or n > hub.cap / 4 then
+        false
+    else
+        let b = buf_new(n) in
+        let src = buf_from_str(body) in
+        let z0 = buf_set_u64le(b, 0, count(body)) in
+        let z = buf_copy(b, 8, src, 0, count(body)) in
+        let y = (hub.mk).with(fn(u) => hw_put(hub, b, n)) in
+        let x = hw_wake(hub, 0, __lume_sh_load(hub.mem, 4)) in
+        true
+fn hw_put(hub, b, n) =
+    let w = __lume_sh_load(hub.mem, 0) in
+    let pos = w % hub.cap in
+    let first = hd_min(n, hub.cap - pos) in
+    let a = buf_copy(hub.mem, hw_base() + pos, b, 0, first) in
+    let c = (if first < n then buf_copy(hub.mem, hw_base(), b, first, n - first) else 0) in
+    __lume_sh_add(hub.mem, 1, 1) + __lume_sh_store(hub.mem, 0, w + n)
+fn hw_wake(hub, k, n) =
+    if k >= n then
+        0
+    else
+        let port = __lume_sh_load(hub.mem, 8 + 3 * k) in
+        let z = (if port > 0 and __lume_sh_load(hub.mem, 10 + 3 * k) > 0 and __lume_sh_cas(hub.mem, 9 + 3 * k, 0, 1) == 0 then net_udp_send_to(hub.tx, "127.0.0.1", port, "w") else 0) in
+        hw_wake(hub, k + 1, n)
+fn hw_span(hub, from, to) =
+    let pos = from % hub.cap in
+    let n = to - from in
+    let first = hd_min(n, hub.cap - pos) in
+    if first == n then buf_to_str(hub.mem, hw_base() + pos, n) else buf_to_str(hub.mem, hw_base() + pos, first) + buf_to_str(hub.mem, hw_base(), n - first)
+fn hw_recs(b, i, acc) =
+    if i + 10 > count(b) then
+        hd_rev(acc, Nil)
+    else
+        let n = ord_at(b, i) + 256 * ord_at(b, i + 1) + 65536 * ord_at(b, i + 2) + 16777216 * ord_at(b, i + 3) in
+        let cl = ord_at(b, i + 9) in
+        if n < 2 + cl or i + 8 + n > count(b) then
+            hd_rev(acc, Nil)
+        else
+            let m = {kind: if ord_at(b, i + 8) == 1 then "text" else "binary", data: slice(b, i + 10 + cl, i + 8 + n)} in
+            hw_recs(b, i + (n + 15) / 8 * 8, Cons({ch: slice(b, i + 10, i + 10 + cl), m: m, f: websocket_frame(m.kind, m.data)}, acc))
+## what the hub has that this process did not give to its connections yet; called at each turn of the loop
+fn hw_casts(s) =
+    if s.hr < 0 then
+        s
+    else
+        let hub = s.o.hub[0] in
+        let z = (if s.k < 256 then __lume_sh_store(hub.mem, 9 + 3 * s.k, 0) else 0) in
+        let w1 = __lume_sh_load(hub.mem, 0) in
+        if w1 == s.hr then
+            s
+        else if w1 - s.hr > hub.cap - hub.cap / 4 then
+            hw_lapped(s, hub)
+        else
+            let span = hw_span(hub, s.hr, w1) in
+            if __lume_sh_load(hub.mem, 0) + hub.cap / 4 - s.hr > hub.cap then
+                hw_lapped(s, hub)
+            else
+                let rs = hw_recs(span, 0, Nil) in hw_deliver({s with hr: w1, hn: s.hn + count(rs)}, s.wsf, rs)
+fn hw_lapped(s, hub) = let p = hw_where(hub) in let z = __lume_sh_add(hub.mem, 2, p.n - s.hn) in {s with hr: p.w, hn: p.n}
+fn hw_deliver(s, fds, rs) = match fds
+    Nil        => s
+    Cons(fd, t) => hw_deliver(hw_deliver1(s, hd_mget(s.cs, fd), rs), t, rs)
+fn hw_deliver1(s, v, rs) = match v
+    Nil        => s
+    Cons(c, t) => if c.st != 8 then s else hw_slow(hw_done(hw_give({s: s, c: c}, rs, Nil)), c.fd)
+fn hw_give(p, rs, acc) = match rs
+    Nil        => {s: p.s, c: hw_add(p.s, p.c, str_join(hd_rev(acc, Nil), ""))}
+    Cons(r, t) =>
+        let w = p.c.w[0] in
+        let h = w.h in
+        if w.fin != 0 or not hw_has(w.chans, r.ch) then
+            hw_give(p, t, acc)
+        else if h.cast == Nil then
+            hw_give(p, t, Cons(r.f, acc))
+        else
+            let fs = h.cast in
+            let f = fs[0] in
+            hw_give(hw_do(p.s, hw_add(p.s, p.c, str_join(hd_rev(acc, Nil), "")), fn(h2, st) => f(st, r.m)), t, Nil)
+## a client that does not take what it is sent, with more than `queue` bytes waiting for it after a broadcast, loses the connection
+fn hw_slow(s, fd) = match hd_mget(s.cs, fd)
+    Nil        => s
+    Cons(c, t) => if c.st != 8 then s else let w = c.w[0] in if hw_pending(c) <= w.h.queue then s else let z = hw_closed(c, 1008, "it does not take what it is sent") in hd_gone(s, {c with sst: Nil})
+
+## --- what comes in, what goes out, time ---
+fn hw_in(s, c) =
+    let w = c.w[0] in
+    let r = websocket_feed(w.rd, c.buf) in
+    let p = hw_events({s: s, c: {c with buf: "", w: [{w with rd: r.w, heard: s.now, pinged: 0}]}}, r.events) in
+    hw_done(if r.bad == "" then p else hw_fail(p.s, p.c, toint(r.bad)))
+fn hw_events(p, es) = match es
+    Nil        => p
+    Cons(e, t) => hw_events(hw_event1(p.s, p.c, e), t)
+fn hw_event1(s, c, e) =
+    let w = c.w[0] in
+    if w.fin == 2 then
+        {s: s, c: c}
+    else if e.kind == "close" then
+        hw_peer(s, c, e.data)
+    else if w.fin == 1 or e.kind == "pong" then
+        {s: s, c: c}
+    else if e.kind == "ping" then
+        {s: s, c: hw_add(s, c, websocket_frame("pong", e.data))}
+    else
+        hw_do(s, c, fn(h, st) => let f = h.msg in f(st, e))
+## the next time something of the connection is due, on a grid of 32 ms: the process looks at all its connections at most 32 times a second for them
+fn hw_until(s, c) =
+    let w = c.w[0] in
+    let h = w.h in
+    let far = s.now + 86400000 in
+    let a = (if hw_pending(c) > 0 then w.by else far) in
+    let u = (if w.fin != 0 then hd_min(a, w.end) else hd_min(hd_min(a, if w.at > 0 then w.at else far), hd_min(if h.idle > 0 then w.heard + h.idle else far, if h.ping > 0 and w.pinged == 0 then w.heard + h.ping else far))) in
+    (u / 32 + 1) * 32
+fn hw_keep(s, c) = hd_keepc(s, {c with until: hw_until(s, c)})
+fn hw_done(p) = hw_flush(p.s, p.c)
+fn hw_took(s, c) = let w = c.w[0] in {c with w: [{w with by: s.now + s.o.wait}]}
+## what waits is not all gone: the socket tells when it takes more; with more than `queue` bytes waiting nothing more is read from this client
+fn hw_wait(s, c) = let w = c.w[0] in hd_arm(s, c, if hw_pending(c) > w.h.queue then 4 else 5)
+fn hw_flush(s, c) =
+    if c.wq != "" then
+        let n = net_send_some(c.fd, c.wq) in
+        if n < 0 then
+            hd_gone(s, c)
+        else if n >= count(c.wq) then
+            hw_flush(s, hw_took(s, {c with wq: ""}))
+        else
+            hw_keep(s, hw_wait(s, if n > 0 then hw_took(s, {c with wq: slice(c.wq, n, count(c.wq))}) else c))
+    else if c.pos >= count(c.out) then
+        hw_flushed(s, {c with out: "", pos: 0})
+    else if c.t != Nil then
+        let e = hd_min(c.pos + 65536, count(c.out)) in
+        let x = tlsd_out(c.t[0], slice(c.out, c.pos, e)) in
+        if x.out == "" then hd_gone(s, c) else hw_flush(s, {c with t: [x.t], wq: x.out, pos: e})
+    else
+        let e = hd_min(c.pos + 262144, count(c.out)) in
+        let n = net_send_some(c.fd, if c.pos == 0 and e == count(c.out) then c.out else slice(c.out, c.pos, e)) in
+        if n < 0 then hd_gone(s, c) else if n == 0 then hw_keep(s, hw_wait(s, c)) else hw_flush(s, hw_took(s, {c with pos: c.pos + n}))
+fn hw_flushed(s, c) =
+    let w = c.w[0] in
+    if w.fin != 2 then
+        hw_keep(s, hd_arm(s, c, 1))
+    else
+        let z = hd_bye(c) + net_shutdown_write(c.fd) in
+        hd_keepc(s, {hd_arm(s, c, 1) with st: 4, buf: "", until: s.now + 2000})
+fn hw_event(s, c) = if hw_pending(c) == 0 then hd_read(s, c) else hw_event2(hw_flush(s, c), c.fd)
+fn hw_event2(s, fd) = match hd_mget(s.cs, fd)
+    Nil        => s
+    Cons(c, t) => if c.st != 8 or c.armed == 4 then s else hd_read(s, c)
+## a time of the connection has come: nothing is taken, a closing lasts too long, silence, a ping is due, the tick of the program
+fn hw_late(s, c) =
+    let w = c.w[0] in
+    let h = w.h in
+    if hw_pending(c) > 0 and s.now >= w.by then
+        hd_gone(s, c)
+    else if w.fin != 0 then
+        (if s.now >= w.end then hd_gone(s, c) else hw_keep(s, c))
+    else if h.idle > 0 and s.now - w.heard >= h.idle then
+        hw_done(hw_bye(s, c, 1001, "idle"))
+    else
+        let d = (if h.ping > 0 and w.pinged == 0 and s.now - w.heard >= h.ping then (let e = hw_add(s, c, websocket_frame("ping", "")) in let w2 = e.w[0] in {e with w: [{w2 with pinged: s.now}]}) else c) in
+        let w3 = d.w[0] in
+        if w3.at > 0 and s.now >= w3.at then hw_done(hw_do(s, {d with w: [{w3 with at: 0 - 1}]}, fn(h2, st) => let f = h2.tick in f(st))) else hw_done({s: s, c: d})
 
 ## --- the processes -----------------------------------------------------------------------------------------------------------------
 ## the first process listens, starts the others and starts again the ones that die; each of them ends when the first is no more. Asked to
@@ -2154,7 +2536,7 @@ fn hd_run(o, app) =
 fn hd_run2(o0, app, l) =
     let procs = (if o0.workers > 0 then o0.workers else cpu_limit()) in
     ## unsafe: a word for each process, which only that process writes, whole; the others read a number that may be a moment old
-    let o = {o0 with procs: procs, load: (unsafe buf_shared(8 * procs))} in
+    let o = {o0 with procs: procs, load: (unsafe buf_shared(8 * procs)), wks: hw_wakes(o0.hub, procs)} in
     let z = net_set_nonblocking(l, 1) in
     let f = o.ready in
     let y = f(net_local_port(l)) in
