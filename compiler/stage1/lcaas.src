@@ -4407,11 +4407,56 @@ fn cs_strnth(xs, k) = match xs
     Cons(h, t) => if k <= 0 then h else cs_strnth(t, k - 1)
 fn cs_sr_term(nm, ps, calls) = "(structural " + nm + " (measure" + cs_sr_sizes(ps) + ")" + cs_sr_calls(calls, ps) + ")"
 fn cs_term_proof(nm, ps, r, reqs, ft) = if r.err != "" then {name: nm, kind: "termination", status: "refuted", obligation: "terminates(" + nm + ")", term: "(terminates " + nm + " (unproven))", counterexample: r.err} else if r.kind == "measure" then {name: nm, kind: "termination", status: "proven", obligation: "terminates(" + nm + ") by (measure" + cs_term_ms_sexpr(r.ms, ft) + ")", term: "(terminates " + nm + " (measure" + cs_term_ms_sexpr(r.ms, ft) + ")" + cs_term_calls_sexpr(r.obls, r.ms, ps, reqs, ft, 0) + ")", counterexample: ""} else if r.kind == "structural" then {name: nm, kind: "termination", status: "structural_checked", obligation: "terminates(" + nm + ") by strict structural recursion", term: cs_sr_term(nm, ps, r.obls), counterexample: ""} else {name: nm, kind: "termination", status: "structural_checked", obligation: "terminates(" + nm + "): not recursive", term: "nonrecursive(" + nm + ")", counterexample: ""}
+## --- A clause of a function, used at the calls of that function (ledger 622) ----------------------------------------------------------
+## The kernel reads a call (f a) in a leaf of a term through the proven contract of f: the requires must hold at the call, and any value
+## the ensures allow must satisfy the leaf (lcert, section 3b). A contract lends its ensures to its OWN term only when the certificate has
+## a proven termination row of that function: then the reading is the induction on the measure, and a function that never returns
+## cannot prove `result == 0 and result == 1` of itself. Two things were missing on this side, so a clause over the result of a
+## recursion over an index (`ensures result >= i` of a scanner) stayed `runtime_checked`:
+##   1. a recursive function with a contract and no `terminates` had no termination row. It gets one when a measure is found for it
+##      (the candidates of `total fn`: a parameter, a difference of two) and proven at every call; when none is found there is no row
+##      and no error, as before.
+##   2. a row the direct proof leaves open is `proven` when the kernel's table admits its contract: its term closes with the contracts
+##      admitted before it, and with itself when its termination is proven. The same conditions as the other kernel pass (cs_kp_ok):
+##      integers only, no value the prover cannot define.
+fn cs_kt_want(nm, body, tc) = if afn_calls_self(nm, body) == 0 then 0 else vhas_ensures_sig(vsiglookup(nm, tc.vsigs))
+fn cs_kt_term(nm, ps, body, rr, x) = let r = tot_result(nm, ps, body, x.tc) in if r.err != "" or r.kind != "measure" or cs_isnil(r.obls) == 1 then rr else {proofs: Cons(cs_term_proof(nm, ps, r, tot_reqs(vsiglookup(nm, x.tc.vsigs)), x.ft), rr.proofs), diags: rr.diags}
+## What makes a row a candidate: the conditions of the other kernel pass (cs_kp_fn_ok: no unclean name, a term of integers only, clauses
+## that evaluate), with one difference. The prover does not follow a call to its end, so it cannot say what the result of a recursion, or of
+## a function that calls one, is, and the clauses over that result did not count as ones that evaluate. Here a call of a function that
+## DECLARES an `int` result (cx.rets, the list lk_term_ints uses for the term) is read as an integer (cs_kt_cut puts a number where the call
+## is): the clauses are then checked as cs_kp_fn_ok checks them, with the same types of the parameters. A name the function binds itself
+## (a parameter, a `let`) is never taken for a function.
+fn cs_kt_cut(e, bd, cx) = match e
+    Call(nm, args)  => if cs_omem(nm, cx.rets) == 1 and cs_omem(nm, bd) == 0 then Num(0) else Call(nm, cs_kt_cut_l(args, bd, cx))
+    If(c, a, b)     => If(cs_kt_cut(c, bd, cx), cs_kt_cut(a, bd, cx), cs_kt_cut(b, bd, cx))
+    LetIn(nm, v, b) => LetIn(nm, cs_kt_cut(v, bd, cx), cs_kt_cut(b, Cons(nm, bd), cx))
+    Bin(op, a, b)   => Bin(op, cs_kt_cut(a, bd, cx), cs_kt_cut(b, bd, cx))
+    _               => e
+fn cs_kt_cut_l(es, bd, cx) = match es
+    Nil        => Nil
+    Cons(h, t) => Cons(cs_kt_cut(h, bd, cx), cs_kt_cut_l(t, bd, cx))
+fn cs_kt_fn_ok(f, vs, h, cx) = if cs_isnil(vs.enss) == 1 or cs_omem(h.name, cx.rets) == 0 then 0 else if cs_w14_unclean(f.ps, Cons(f.body, cs_app(vs.reqs, vs.enss)), cx.fns) == 1 then 0 else if lk_term_ints(h.term, cs_kp_names(h.name, f.ps, cx), cx.rets, cx.real) == 0 then 0 else let b2 = cs_kt_cut(f.body, f.ps, cx) in if vqflia_defined_fn(f.ps, vs.reqs, vs.enss, b2, cx.fns) == 1 then 1 else vqflia_prove_fn_ty(vty_find(f.ps, f.body, cx.fns), f.ps, vs.reqs, Cons(Call("?defonly", Nil), vs.enss), b2, cx.fns)
+fn cs_kt_cut_ok(h, cx) = let fl = vfnlookup(h.name, cx.fns) in let vl = cs_vsiglookup(h.name, cx.vsigs) in if cs_isnil(fl) == 1 or cs_isnil(vl) == 1 then 0 else cs_kt_fn_ok(cs_asthead(fl), cs_asthead(vl), h, cx)
+fn cs_kt_cand(h, cx) = if h.kind == "contract" and h.status == "runtime_checked" and count(h.counterexample) == 0 and cs_cert_term_oversize(h.term) == 0 and (cs_kp_ok(h, cx) == 1 or cs_kt_cut_ok(h, cx) == 1) then 1 else 0
+fn cs_kt_open(pfs) = match pfs
+    Nil        => 0
+    Cons(h, t) => if h.kind == "contract" and h.status == "runtime_checked" and count(h.counterexample) == 0 then 1 else cs_kt_open(t)
+fn cs_kt_mark(pfs, cx) = match pfs
+    Nil        => Nil
+    Cons(h, t) => Cons(if cs_kt_cand(h, cx) == 1 then {name: h.name, kind: h.kind, status: "proven", obligation: h.obligation, term: h.term, counterexample: ""} else h, cs_kt_mark(t, cx))
+fn cs_kt_in(nm, tab) = match tab
+    Nil        => 0
+    Cons(c, r) => if c.name == nm then 1 else cs_kt_in(nm, r)
+fn cs_kt_up(pfs, marked, tab) = match pfs
+    Nil        => Nil
+    Cons(h, t) => let m = cs_asthead(marked) in Cons(if h.status != m.status and cs_kt_in(h.name, tab) == 1 then m else h, cs_kt_up(t, cs_cvtl(marked), tab))
+fn cs_kt_all(pfs, cx) = if cs_kt_open(pfs) == 0 then pfs else let marked = cs_kt_mark(pfs, cx) in cs_kt_up(pfs, marked, lk_ct_table_wf(lc_cands(marked, cx.vsigs), lc_term_ok(pfs)))
 fn cs_term_stmts(prog, tc, ft) = match prog
     Nil        => {proofs: Nil, diags: Nil}
     Cons(h, t) => cs_term_stmt1(h, t, tc, ft)
 fn cs_term_stmt1(st, rest, tc, ft) = match st
-    Fn(nm, ps, body) => let rr = cs_term_stmts(rest, tc, ft) in if ais_fn_marked_total(nm, tc.osigs) == 0 and isnil(tm_lookup(nm, tc.tsigs)) == 1 then rr else let r = tot_result(nm, ps, body, tc) in if r.kind == "measure" and cs_isnil(r.obls) == 1 then rr else {proofs: Cons(cs_term_proof(nm, ps, r, tot_reqs(vsiglookup(nm, tc.vsigs)), ft), rr.proofs), diags: if r.err != "" then Cons(cs_mkdiag("A0002", "totality", "totality error: cannot prove termination of '" + nm + "': " + r.err, "state a well-founded measure with 'terminates (m1, m2, ...)' whose deciding component is >= 0 and strictly decreases at every recursive call"), rr.diags) else rr.diags}
+    Fn(nm, ps, body) => let rr = cs_term_stmts(rest, tc, ft) in if ais_fn_marked_total(nm, tc.osigs) == 0 and isnil(tm_lookup(nm, tc.tsigs)) == 1 then (if cs_kt_want(nm, body, tc) == 1 then cs_kt_term(nm, ps, body, rr, {tc: tc, ft: ft}) else rr) else let r = tot_result(nm, ps, body, tc) in if r.kind == "measure" and cs_isnil(r.obls) == 1 then rr else {proofs: Cons(cs_term_proof(nm, ps, r, tot_reqs(vsiglookup(nm, tc.vsigs)), ft), rr.proofs), diags: if r.err != "" then Cons(cs_mkdiag("A0002", "totality", "totality error: cannot prove termination of '" + nm + "': " + r.err, "state a well-founded measure with 'terminates (m1, m2, ...)' whose deciding component is >= 0 and strictly decreases at every recursive call"), rr.diags) else rr.diags}
     _                => cs_term_stmts(rest, tc, ft)
 fn cs_term_all(prog) = cs_term_all1(prog, cs_buildft(prog))
 fn cs_term_all1(prog, ft0) = cs_term_stmts(prog, {fns: vfn_fast(ocollectf(prog)), osigs: ocollects(prog), vsigs: vcollect_vsigs(prog), tsigs: tm_collect(prog)}, cs_ft_seal(ft0))
@@ -4550,7 +4595,7 @@ fn cs_bv_vsigs(vs) = match vs
 ## the proofs of the program as written (status and certificate terms), then the obligations left runtime_checked
 ## are proved again on the boolean reading (cs_bv_prog) and take a proven or refuted status from it; the terms stay
 ## those of the source, so `lcert --check-source` binds them as before
-fn cs_vprove_plus_term0(prog, vsigs, invs, wd, osigs) = let r = cs_vprove_plus_term1(prog, vsigs, invs, wd, osigs, 1) in if cs_bv_any_open(r.proofs) == 0 then {proofs: r.proofs, diags: r.diags, ck: r.ck, p2: 0} else let r2 = cs_vprove_plus_term1(cs_bv_prog(prog), cs_bv_vsigs(vsigs), invs, wd, osigs, 2) in {proofs: cs_kp_all(cs_bv_merge(r.proofs, r2.proofs), cs_kp_cx(prog, vsigs)), diags: cs_app(r.diags, cs_bv_newdiags(r2.diags, r.diags)), ck: cs_app(r.ck, r2.ck), p2: 1}
+fn cs_vprove_plus_term0(prog, vsigs, invs, wd, osigs) = let r = cs_vprove_plus_term1(prog, vsigs, invs, wd, osigs, 1) in if cs_bv_any_open(r.proofs) == 0 then {proofs: r.proofs, diags: r.diags, ck: r.ck, p2: 0} else let r2 = cs_vprove_plus_term1(cs_bv_prog(prog), cs_bv_vsigs(vsigs), invs, wd, osigs, 2) in {proofs: cs_kt_all(cs_kp_all(cs_bv_merge(r.proofs, r2.proofs), cs_kp_cx(prog, vsigs)), cs_kp_cx(prog, vsigs)), diags: cs_app(r.diags, cs_bv_newdiags(r2.diags, r.diags)), ck: cs_app(r.ck, r2.ck), p2: 1}
 ## last attempt for a contract or a law still open (no counterexample, no proof): the certificate kernel itself
 ## (lcert.src) is asked about the certificate term. The kernel knows shapes this prover gives up on (a `let` whose
 ## value is an `if`, the range of a `bit_and` with a constant mask over an argument that is not linear); what it
@@ -5698,7 +5743,7 @@ fn lc_la_given(name) = let v = os_getenv(name) in if v == "" then "not given: th
 fn lc_la_trusted() = "\"trusted\":\{\"lume\":\{\"version\":\"" + cs_jesc(lc_la_given("LUME_CERT_VERSION")) + "\",\"delivery\":\"" + cs_jesc(lc_la_given("LUME_CERT_DELIVERY")) + "\"},\"tools\":\{" + lc_la_tools(os_getenv("LUME_CERT_TOOLS"), 0, 0, "") + "},\"kernel\":\"lume-minimal-kernel-v1 (lcert): tested, not proven\",\"page\":\"docs/62-trust-and-false-statements.md\"}"
 ## ok = 1 when the program passed the compiler: only then is there a program after the expansion to read
 fn lc_assumed(src, proofs, ok) = let os = lc_la_obls(proofs) in let d = la_derive(src, lc_la_names(proofs)) in let x = lcx_derive(src, d, lc_la_names(proofs)) in let tv = lc_la_tv() in {n: la_count(d, os) + cs_len(x.xb) + tv.nf, xok: x.ok, why: x.why, json: "\{" + la_json_x(d, x.xb, x.xw, os, tv.nf) + ",\"translation\":" + tv.raw + "," + lc_la_trusted() + "}"}
-fn lcert_certify_result(src, src_hash, r) = let asm = lc_assumed(src, r.proofs, r.ok) in let total = cs_len(r.proofs) in let proven = lc_count_proven(r.proofs) in let budgeted = lc_count_budget(r.proofs) in let terms_str = lc_terms_json_cx(r.proofs, lc_cx(src, r.proofs)) in let k_ok = if r.ok == 1 and asm.xok == 1 and total > 0 and proven + budgeted == total and cs_contains_sub(terms_str, "\"checked\":false") == 0 then 1 else 0 in let obls_str = cs_proofs_json(r.proofs) in let cert_hash = lk_hash_v2(src_hash, terms_str, obls_str, asm.json) in let badge = if k_ok == 1 and cs_contains_sub(obls_str, "\"status\":\"vacuous\"") == 0 then la_badge(asm.n, budgeted) else if k_ok == 1 then lk_badge_vacuous() else "unverified" in "{\"ok\":" + (if k_ok == 1 then "true" else "false") + ",\"badge\":\"" + cs_jesc(badge) + "\",\"kernel_verified\":" + (if k_ok == 1 then "true" else "false") + ",\"kernel_id\":\"lume-minimal-kernel-v1\",\"hash_version\":2,\"source_hash\":\"" + cs_jesc(src_hash) + "\",\"certificate_hash\":\"" + cs_jesc(cert_hash) + "\",\"proven_count\":" + str(proven) + ",\"budget_checked_count\":" + str(budgeted) + ",\"total_obligations\":" + str(total) + ",\"assumed_count\":" + str(asm.n) + (if asm.xok == 1 then "" else ",\"reason\":\"" + cs_jesc("what the compiler puts into the program could not be derived: " + asm.why) + "\"") + ",\"proof_terms\":[" + terms_str + "],\"obligations\":[" + obls_str + "],\"assumed\":" + asm.json + "}"
+fn lcert_certify_result(src, src_hash, r) = let asm = lc_assumed(src, r.proofs, r.ok) in let total = cs_len(r.proofs) in let proven = lc_count_proven(r.proofs) in let budgeted = lc_count_budget(r.proofs) in let terms_str = lc_terms_json_cx(r.proofs, lc_cx(src, r.proofs)) in let k_ok = if r.ok == 1 and asm.xok == 1 and proven + budgeted == total and cs_contains_sub(terms_str, "\"checked\":false") == 0 then 1 else 0 in let obls_str = cs_proofs_json(r.proofs) in let cert_hash = lk_hash_v2(src_hash, terms_str, obls_str, asm.json) in let badge = if k_ok == 1 and total == 0 then lk_badge_empty(asm.n) else if k_ok == 1 and cs_contains_sub(obls_str, "\"status\":\"vacuous\"") == 0 then la_badge(asm.n, budgeted) else if k_ok == 1 then lk_badge_vacuous() else "unverified" in "{\"ok\":" + (if k_ok == 1 then "true" else "false") + ",\"badge\":\"" + cs_jesc(badge) + "\",\"kernel_verified\":" + (if k_ok == 1 then "true" else "false") + ",\"kernel_id\":\"lume-minimal-kernel-v1\",\"hash_version\":2,\"source_hash\":\"" + cs_jesc(src_hash) + "\",\"certificate_hash\":\"" + cs_jesc(cert_hash) + "\",\"proven_count\":" + str(proven) + ",\"budget_checked_count\":" + str(budgeted) + ",\"total_obligations\":" + str(total) + ",\"assumed_count\":" + str(asm.n) + (if asm.xok == 1 then "" else ",\"reason\":\"" + cs_jesc("what the compiler puts into the program could not be derived: " + asm.why) + "\"") + ",\"proof_terms\":[" + terms_str + "],\"obligations\":[" + obls_str + "],\"assumed\":" + asm.json + "}"
 
 ## The certificate is made of the verdict and the proofs: the program is checked without generating its code, as by `check`.
 ## the lean check is for this call only: a session (MCP) asks for other things after it
