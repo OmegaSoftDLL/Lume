@@ -1,0 +1,351 @@
+## rawnet_ok.src -- tests of std/rawnet (raw Ethernet frames).
+## The tests of bytes (addresses, frames, the 802.1Q tag, the filter program and its run) are the same on every system.
+## The tests named live send and receive real frames:
+##   Linux:   on the loopback interface `lo`, or on the pair named by LUME_TEST_RAWNET_IF (frames are sent there) and
+##            LUME_TEST_RAWNET_PEER (they are received there), for example the two ends of a veth pair. They need
+##            CAP_NET_RAW (root); without it they say skipped. With LUME_TEST_RAWNET_NOPERM=1 the test of the refusal
+##            wants the process to have no such right.
+##   Windows: only with LUME_TEST_RAWNET_IF = the friendly name of an Ethernet adapter, Npcap installed and the right
+##            to use it; the frames (EtherType 0x88B5, the one kept for experiments) go out on that adapter.
+use rawnet
+use netctl
+use std/testing
+
+fn rk_hex2(v) = at("0123456789abcdef", v / 16) + at("0123456789abcdef", v % 16)
+fn rk_hex(b, i, n) = if i >= n then "" else rk_hex2(buf_get(b, i)) + rk_hex(b, i + 1, n)
+fn rk_hv(c) = if c >= 48 and c <= 57 then c - 48 else c - 87
+fn rk_unhex(s, i, b) = if 2 * i >= count(s) then b else rk_unhex(s, i + 1, buf_set(b, i, rk_hv(ord_at(s, 2 * i)) * 16 + rk_hv(ord_at(s, 2 * i + 1))))
+fn rk_bytes(s) = rk_unhex(s, 0, buf_new(count(s) / 2))
+fn rk_has(s, p, i) = if i + count(p) > count(s) then false else if slice(s, i, i + count(p)) == p then true else rk_has(s, p, i + 1)
+fn rk_fill(b, i, n) = if i >= n then b else rk_fill(buf_set(b, i, (i * 7 + 3) % 256), i + 1, n)
+fn rk_same(a, b, ao, bo, n) = if n <= 0 then true else if buf_get(a, ao) != buf_get(b, bo) then false else rk_same(a, b, ao + 1, bo + 1, n - 1)
+fn rk_goose() = "01:0c:cd:01:00:01"
+fn rk_src() = "02:00:00:00:00:07"
+
+## --- addresses ---
+fn test_mac_bytes() = let m = rawnet_mac("01:0C:cd:01:00:ff") in buf_len(m) == 6 and rk_hex(m, 0, 6) == "010ccd0100ff" and rawnet_mac_text(m, 0) == "01:0c:cd:01:00:ff"
+fn test_mac_with_dashes() = rk_hex(rawnet_mac("00-15-5d-ba-4f-ac"), 0, 6) == "00155dba4fac"
+fn test_mac_refused() = buf_len(rawnet_mac("01:0c:cd:01:00")) == 0 and buf_len(rawnet_mac("01:0c:cd:01:00:0g")) == 0 and buf_len(rawnet_mac("01.0c.cd.01.00.01")) == 0 and buf_len(rawnet_mac("")) == 0 and buf_len(rawnet_mac("01:0c:cd:01:00:011")) == 0
+fn test_mac_text_outside_the_buffer() = rawnet_mac_text(buf_new(5), 0) == "" and rawnet_mac_text(buf_new(8), 3) == ""
+
+## --- frames ---
+fn test_frame_without_a_tag() =
+    let fr = rawnet_frame(rk_goose(), rk_src(), rawnet_untagged(), 35000, rk_bytes("deadbeef"), 4) in
+    fr.ok == 1 and fr.n == 18 and rk_hex(fr.data, 0, fr.n) == "010ccd010001" + "020000000007" + "88b8" + "deadbeef"
+## priority 4, VLAN 100: the tag is 81 00, then 4 * 8192 + 100 = 0x8064
+fn test_frame_with_a_tag() =
+    let fr = rawnet_frame(rk_goose(), rk_src(), rawnet_vlan(4, 0, 100), 35002, rk_bytes("0102"), 2) in
+    fr.ok == 1 and fr.n == 20 and rk_hex(fr.data, 0, fr.n) == "010ccd010001" + "020000000007" + "8100" + "8064" + "88ba" + "0102"
+fn test_frame_tag_of_every_field() =
+    let fr = rawnet_frame(rk_goose(), rk_src(), rawnet_vlan(7, 1, 4094), 35063, buf_new(0), 0) in
+    fr.ok == 1 and fr.n == 18 and rk_hex(fr.data, 12, 18) == "8100" + "fffe" + "88f7"
+fn test_frame_part_of_the_payload() =
+    let fr = rawnet_frame(rk_goose(), rk_src(), rawnet_untagged(), 35000, rk_bytes("a1a2a3a4"), 2) in
+    fr.ok == 1 and fr.n == 16 and rk_hex(fr.data, 14, 16) == "a1a2"
+fn test_frame_refused() =
+    let p = buf_new(4) in
+    let a = rawnet_frame("01:0c", rk_src(), rawnet_untagged(), 35000, p, 4) in
+    let b = rawnet_frame(rk_goose(), "x", rawnet_untagged(), 35000, p, 4) in
+    let c = rawnet_frame(rk_goose(), rk_src(), rawnet_untagged(), 65536, p, 4) in
+    let d = rawnet_frame(rk_goose(), rk_src(), rawnet_vlan(8, 0, 1), 35000, p, 4) in
+    let e = rawnet_frame(rk_goose(), rk_src(), rawnet_vlan(0, 0, 4095), 35000, p, 4) in
+    let f = rawnet_frame(rk_goose(), rk_src(), rawnet_vlan(0, 2, 1), 35000, p, 4) in
+    let g = rawnet_frame(rk_goose(), rk_src(), rawnet_untagged(), 35000, p, 5) in
+    a.ok == 0 and rk_has(a.err, "destination", 0) and b.ok == 0 and rk_has(b.err, "source", 0) and c.ok == 0 and rk_has(c.err, "EtherType", 0) and d.ok == 0 and e.ok == 0 and f.ok == 0 and rk_has(f.err, "VLAN", 0) and g.ok == 0 and rk_has(g.err, "payload", 0) and a.n == 0
+fn test_pad_to_sixty() =
+    let fr = rawnet_pad(rawnet_frame(rk_goose(), rk_src(), rawnet_untagged(), 35000, rk_bytes("ff"), 1)) in
+    let big = rawnet_frame(rk_goose(), rk_src(), rawnet_untagged(), 35000, buf_new(100), 100) in
+    fr.ok == 1 and fr.n == 60 and buf_len(fr.data) == 60 and buf_get(fr.data, 14) == 255 and buf_get(fr.data, 15) == 0 and buf_get(fr.data, 59) == 0 and (rawnet_pad(big)).n == 114
+fn test_parse_without_a_tag() =
+    let p = rawnet_parse(rk_bytes("010ccd010001" + "020000000007" + "88b8" + "deadbeef"), 18) in
+    p.ok == 1 and p.dst == rk_goose() and p.src == rk_src() and p.tagged == 0 and p.ethertype == 35000 and p.off == 14 and p.len == 4 and p.vid == 0
+fn test_parse_with_a_tag() =
+    let p = rawnet_parse(rk_bytes("010ccd010001" + "020000000007" + "8100" + "b064" + "88ba" + "0102"), 20) in
+    p.ok == 1 and p.tagged == 1 and p.tpid == 33024 and p.pcp == 5 and p.dei == 1 and p.vid == 100 and p.ethertype == 35002 and p.off == 18 and p.len == 2
+fn test_parse_service_tag() =
+    let p = rawnet_parse(rk_bytes("ffffffffffff" + "020000000007" + "88a8" + "0005" + "88f7"), 18) in
+    p.ok == 1 and p.tagged == 1 and p.tpid == 34984 and p.vid == 5 and p.pcp == 0 and p.ethertype == 35063 and p.len == 0
+fn test_parse_what_frame_made() =
+    let fr = rawnet_frame("ff:ff:ff:ff:ff:ff", rk_src(), rawnet_vlan(6, 0, 4094), 35063, rk_fill(buf_new(40), 0, 40), 40) in
+    let p = rawnet_parse(fr.data, fr.n) in
+    p.ok == 1 and p.dst == "ff:ff:ff:ff:ff:ff" and p.pcp == 6 and p.dei == 0 and p.vid == 4094 and p.ethertype == 35063 and p.len == 40 and rk_same(fr.data, rk_fill(buf_new(40), 0, 40), p.off, 0, 40)
+fn test_parse_refused() =
+    let a = rawnet_parse(rk_bytes("010ccd010001" + "020000000007" + "88"), 13) in
+    let b = rawnet_parse(rk_bytes("010ccd010001" + "020000000007" + "8100" + "00"), 15) in
+    let c = rawnet_parse(buf_new(20), 21) in
+    a.ok == 0 and rk_has(a.err, "14 bytes", 0) and b.ok == 0 and rk_has(b.err, "tag", 0) and c.ok == 0
+
+## --- the filter ---
+## the bytes of each instruction: code, jump when true, jump when false, k, as the machine has them
+fn test_filter_bytes_of_an_ethertype() =
+    let p = rawnet_bpf(35000, "") in
+    buf_len(p) == 48 and rk_hex(p, 0, 48) == "280000000c000000" + "1500000100810000" + "2800000010000000" + "15000001b8880000" + "0600000000000400" + "0600000000000000"
+fn test_filter_bytes_of_a_destination() =
+    let p = rawnet_bpf(0, rk_goose()) in
+    buf_len(p) == 48 and rk_hex(p, 0, 48) == "2000000000000000" + "1500000301cd0c01" + "2800000004000000" + "1500000101000000" + "0600000000000400" + "0600000000000000"
+fn test_filter_bytes_of_both() =
+    let p = rawnet_bpf(35002, "01:0c:cd:04:00:02") in
+    buf_len(p) == 80 and rk_hex(p, 0, 80) == "280000000c000000" + "1500000100810000" + "2800000010000000" + "15000005ba880000" + "2000000000000000" + "1500000304cd0c01" + "2800000004000000" + "1500000102000000" + "0600000000000400" + "0600000000000000"
+fn test_filter_of_nothing_takes_all() = let p = rawnet_bpf(0, "") in buf_len(p) == 16 and rawnet_bpf_run(p, rk_bytes("00"), 1) == 262144
+fn rk_fr(dst, vlan, et) = rawnet_frame(dst, rk_src(), vlan, et, rk_bytes("0a0b0c0d"), 4)
+fn rk_run(p, fr) = rawnet_bpf_run(p, fr.data, fr.n)
+fn test_filter_run_ethertype() =
+    let p = rawnet_bpf(35000, "") in
+    rk_run(p, rk_fr(rk_goose(), rawnet_untagged(), 35000)) == 262144 and rk_run(p, rk_fr(rk_goose(), rawnet_untagged(), 35002)) == 0 and rk_run(p, rk_fr("ff:ff:ff:ff:ff:ff", rawnet_untagged(), 35000)) == 262144 and rk_run(p, rk_fr(rk_goose(), rawnet_untagged(), 2048)) == 0
+fn test_filter_run_through_a_tag() =
+    let p = rawnet_bpf(35000, "") in
+    rk_run(p, rk_fr(rk_goose(), rawnet_vlan(4, 0, 100), 35000)) == 262144 and rk_run(p, rk_fr(rk_goose(), rawnet_vlan(4, 0, 100), 35002)) == 0 and rk_run(p, rk_fr(rk_goose(), rawnet_vlan(0, 0, 0), 35000)) == 262144
+fn test_filter_run_destination() =
+    let p = rawnet_bpf(35000, rk_goose()) in
+    rk_run(p, rk_fr(rk_goose(), rawnet_untagged(), 35000)) == 262144 and rk_run(p, rk_fr("01:0c:cd:01:00:02", rawnet_untagged(), 35000)) == 0 and rk_run(p, rk_fr("01:0c:cd:02:00:01", rawnet_untagged(), 35000)) == 0 and rk_run(p, rk_fr("03:0c:cd:01:00:01", rawnet_untagged(), 35000)) == 0 and rk_run(p, rk_fr(rk_goose(), rawnet_untagged(), 35002)) == 0 and rk_run(p, rk_fr(rk_goose(), rawnet_vlan(1, 0, 7), 35000)) == 262144
+fn test_filter_run_destination_alone() =
+    let p = rawnet_bpf(0, "02:00:00:00:00:09") in
+    rk_run(p, rk_fr("02:00:00:00:00:09", rawnet_untagged(), 2054)) == 262144 and rk_run(p, rk_fr("02:00:00:00:00:08", rawnet_untagged(), 2054)) == 0
+## a frame too short for a load is dropped, as the kernel does; a program that is not one answers -1
+fn test_filter_run_short_and_broken() =
+    let p = rawnet_bpf(35000, rk_goose()) in
+    rawnet_bpf_run(p, rk_bytes("010ccd010001" + "020000000007" + "88"), 13) == 0 and rawnet_bpf_run(p, rk_bytes("010ccd010001" + "020000000007" + "8100" + "00"), 15) == 0 and rawnet_bpf_run(rk_bytes("ff00000000000000"), buf_new(20), 20) == 0 - 1 and rawnet_bpf_run(rk_bytes("0600"), buf_new(20), 20) == 0 - 1 and rawnet_bpf_run(rk_bytes("0500000000000000"), buf_new(20), 20) == 0 - 1
+
+## --- refusals that need no right and no driver ---
+fn test_open_refuses_what_is_not_a_filter() =
+    let a = rawnet_open("lo", 65536, "") in
+    let b = rawnet_open("lo", 0 - 1, "") in
+    let c = rawnet_open("lo", 35000, "01:0c:cd") in
+    a.ok == 0 and rk_has(a.err, "EtherType", 0) and b.ok == 0 and c.ok == 0 and rk_has(c.err, "destination", 0)
+fn test_open_refuses_an_interface_that_is_not_there() =
+    let h = rawnet_open("lume-none9", 35000, "") in
+    let i = rawnet_ifinfo("lume-none9") in
+    let l = rawnet_open("a-name-far-too-long-for-linux", 35000, "") in
+    h.ok == 0 and (rk_has(h.err, "no such interface", 0) or os_platform() == "macos") and i.ok == 0 and l.ok == 0 and l.err != ""
+## a handle that never opened is a closed one: every call says so and none reaches the system
+fn test_calls_on_a_handle_that_is_not_open() =
+    let h = rawnet_open("lume-none9", 35000, "") in
+    let fr = rk_fr(rk_goose(), rawnet_untagged(), 35000) in
+    let r = rawnet_read(h, 0) in
+    rawnet_send(h, fr.data, fr.n) == "the handle is closed" and r.ok == 0 and r.err == "the handle is closed" and rawnet_close(h) == "the handle is closed" and rawnet_filter(h, 0, "") == "the handle is closed" and rawnet_join(h, rk_goose()) == "the handle is closed" and rawnet_leave(h, rk_goose()) == "the handle is closed" and rawnet_promisc(h, 1) == "the handle is closed" and rawnet_wait(h, 0) == 0 and rawnet_fd(h) == 0 - 1 and (rawnet_clock(h)).unit_ns == 0
+
+## --- interfaces: no right and no driver needed ---
+fn rk_ifs_ok(xs, n) = match xs
+    Nil        => n > 0
+    Cons(h, t) => if h.ok == 1 and h.index >= 1 and h.name != "" and h.mtu > 0 and (h.mac == "" or count(h.mac) == 17) then rk_ifs_ok(t, n + 1) else false
+fn test_interfaces_are_listed() = if os_platform() == "macos" then skip_test("rawnet is written for Linux and Windows") else rk_ifs_ok(rawnet_interfaces(), 0)
+fn rk_first_ether(xs) = match xs
+    Nil        => rawnet_ifinfo("lume-none9")
+    Cons(h, t) => if h.ether == 1 and h.running == 1 and h.name != "lo" then h else rk_first_ether(t)
+fn rk_again(xs) = match xs
+    Nil        => true
+    Cons(h, t) => let i = rawnet_ifinfo(h.name) in if i.ok == 1 and i.index == h.index and i.mac == h.mac and i.mtu == h.mtu and i.id == h.id then rk_again(t) else false
+fn test_ifinfo_agrees_with_the_list() = if os_platform() == "macos" then skip_test("rawnet is written for Linux and Windows") else rk_again(rawnet_interfaces())
+fn test_loopback_of_linux() =
+    if os_platform() != "linux" then
+        skip_test("the loopback as an Ethernet interface is of Linux")
+    else
+        let i = rawnet_ifinfo("lo") in
+        i.ok == 1 and i.index >= 1 and i.mac == "00:00:00:00:00:00" and i.mtu >= 1500 and i.up == 1 and i.ether == 1 and i.id == "lo"
+## Windows without the right to the driver, or without the driver: the answer names what is missing, nothing stops.
+## With the driver and the right the adapter opens and closes (no frame is sent).
+fn test_windows_says_what_the_driver_is() =
+    if os_platform() != "windows" then
+        skip_test("the packet driver is a matter of Windows")
+    else
+        let i = rk_first_ether(rawnet_interfaces()) in
+        if i.ok != 1 then
+            skip_test("no Ethernet adapter with a link on this machine")
+        else
+            let h = rawnet_open(i.name, 35000, "") in
+            if h.ok == 1 then rawnet_close(h) == "" and (rawnet_read(h, 0)).err == "the handle is closed" else rk_has(h.err, "needs a packet driver", 0)
+
+## --- live: real frames ---
+fn rk_tx_if() = let e = os_getenv("LUME_TEST_RAWNET_IF") in if e != "" then e else "lo"
+fn rk_rx_if() = let e = os_getenv("LUME_TEST_RAWNET_PEER") in if e != "" then e else rk_tx_if()
+## "" when live frames can go on this machine, else why not
+fn rk_live() =
+    if os_platform() == "linux" then
+        let h = rawnet_open(rk_rx_if(), 34997, "") in
+        if h.ok == 1 then rawnet_close(h) else h.err
+    else if os_platform() == "windows" then
+        if os_getenv("LUME_TEST_RAWNET_IF") == "" then
+            "LUME_TEST_RAWNET_IF is not set"
+        else
+            let h = rawnet_open(rk_rx_if(), 34997, "") in
+            if h.ok == 1 then rawnet_close(h) else h.err
+    else
+        "rawnet is written for Linux and Windows"
+fn rk_send(tx, dst, vlan, et, tail) = let fr = rawnet_frame(dst, tx.mac, vlan, et, rk_bytes("0a0b0c" + tail), 4) in rawnet_send(tx, fr.data, fr.n)
+## read until a frame of ours whose last payload byte is `tail` comes, at most `tries` frames
+fn rk_read_ours(rx, tail, tries) =
+    let r = rawnet_read(rx, 500) in
+    if r.ok != 1 or tries <= 0 then
+        r
+    else
+        let p = rawnet_parse(r.data, r.n) in
+        if p.ok == 1 and p.len >= 4 and rk_hex(r.data, p.off, p.off + 4) == "0a0b0c" + tail then r else rk_read_ours(rx, tail, tries - 1)
+fn rk_close2(a, b) = rawnet_close(a) == "" and rawnet_close(b) == ""
+## one EtherType and one destination are let in; another EtherType and another destination never arrive
+fn test_live_filter_lets_one_in() =
+    let why = rk_live() in
+    if why != "" then
+        skip_test(why)
+    else
+        let rx = rawnet_open(rk_rx_if(), 34997, rk_goose()) in
+        let tx = rawnet_open(rk_tx_if(), 34998, "") in
+        let a = rk_send(tx, rk_goose(), rawnet_untagged(), 34998, "01") in
+        let b = rk_send(tx, "01:0c:cd:01:00:02", rawnet_untagged(), 34997, "02") in
+        let c = rk_send(tx, rk_goose(), rawnet_untagged(), 34997, "03") in
+        let r = rawnet_read(rx, 2000) in
+        let p = rawnet_parse(r.data, r.n) in
+        let none = rawnet_read(rx, 100) in
+        let ok = rx.ok == 1 and tx.ok == 1 and a == "" and b == "" and c == "" and r.ok == 1 and r.n == 18 and p.dst == rk_goose() and p.src == tx.mac and p.ethertype == 34997 and rk_hex(r.data, 14, 18) == "0a0b0c03" and r.tag == "" and none.ok == 0 and none.err == "" in
+        rk_close2(rx, tx) and ok
+## each frame has its arrival time, of today, and a later frame a later time
+fn test_live_arrival_times_grow() =
+    let why = rk_live() in
+    if why != "" then
+        skip_test(why)
+    else
+        let rx = rawnet_open(rk_rx_if(), 34997, rk_goose()) in
+        let tx = rawnet_open(rk_tx_if(), 34998, "") in
+        let a = rk_send(tx, rk_goose(), rawnet_untagged(), 34997, "11") in
+        let r1 = rk_read_ours(rx, "11", 8) in
+        let z = os_sleep_ms(20) in
+        let b = rk_send(tx, rk_goose(), rawnet_untagged(), 34997, "12") in
+        let r2 = rk_read_ours(rx, "12", 8) in
+        let ck = rawnet_clock(rx) in
+        let ok = r1.ok == 1 and r2.ok == 1 and r1.ts_ns > 1700000000 * 1000000000 and r2.ts_ns - r1.ts_ns >= 15000000 and r2.ts_ns - r1.ts_ns < 5000000000 and (ck.unit_ns == 1 or ck.unit_ns == 1000) and ck.source != "" in
+        rk_close2(rx, tx) and ok
+## a frame with an 802.1Q tag: what is read is the frame as it was sent, tag and all (on Linux from PACKET_AUXDATA)
+fn test_live_vlan_tag_comes_back() =
+    let why = rk_live() in
+    if why != "" then
+        skip_test(why)
+    else
+        let rx = rawnet_open(rk_rx_if(), 34997, rk_goose()) in
+        let tx = rawnet_open(rk_tx_if(), 34998, "") in
+        let a = rk_send(tx, rk_goose(), rawnet_vlan(4, 0, 100), 34997, "21") in
+        let r = rk_read_ours(rx, "21", 8) in
+        let p = rawnet_parse(r.data, r.n) in
+        let ok = a == "" and r.ok == 1 and r.n == 22 and p.tagged == 1 and p.tpid == 33024 and p.pcp == 4 and p.dei == 0 and p.vid == 100 and p.ethertype == 34997 and rk_hex(r.data, 12, 22) == "81008064" + "88b5" + "0a0b0c21" and (r.tag == "aux" or r.tag == "frame") and (os_platform() != "linux" or r.tag == "aux") in
+        rk_close2(rx, tx) and ok
+## the filter of an open handle is changed; EtherType 0 lets every one in
+fn test_live_filter_is_changed() =
+    let why = rk_live() in
+    if why != "" then
+        skip_test(why)
+    else
+        let rx = rawnet_open(rk_rx_if(), 34997, "") in
+        let tx = rawnet_open(rk_tx_if(), 34998, "") in
+        let f = rawnet_filter(rx, 34998, rk_goose()) in
+        let a = rk_send(tx, rk_goose(), rawnet_untagged(), 34997, "31") in
+        let b = rk_send(tx, rk_goose(), rawnet_untagged(), 34998, "32") in
+        let r = rawnet_read(rx, 2000) in
+        let none = rawnet_read(rx, 100) in
+        let g = rawnet_filter(rx, 0, rk_goose()) in
+        let c = rk_send(tx, rk_goose(), rawnet_untagged(), 34997, "33") in
+        let r3 = rk_read_ours(rx, "33", 8) in
+        let ok = f == "" and a == "" and b == "" and r.ok == 1 and rk_hex(r.data, 12, 18) == "88b6" + "0a0b0c32" and none.ok == 0 and g == "" and c == "" and r3.ok == 1 and rawnet_filter(rx, 70000, "") != "" in
+        rk_close2(rx, tx) and ok
+## a multicast group is asked for and given back; an address that is not of a group is refused; promiscuous on, off
+fn test_live_groups_and_promiscuous() =
+    let why = rk_live() in
+    if why != "" then
+        skip_test(why)
+    else
+        let rx = rawnet_open(rk_rx_if(), 34997, rk_goose()) in
+        let tx = rawnet_open(rk_tx_if(), 34998, "") in
+        let j = rawnet_join(rx, rk_goose()) in
+        let a = rk_send(tx, rk_goose(), rawnet_untagged(), 34997, "41") in
+        let r = rk_read_ours(rx, "41", 8) in
+        let l = rawnet_leave(rx, rk_goose()) in
+        let bad = rawnet_join(rx, "02:00:00:00:00:01") in
+        let p1 = rawnet_promisc(rx, 1) in
+        let p0 = rawnet_promisc(rx, 0) in
+        let ok = j == "" and a == "" and r.ok == 1 and (r.dir == "multicast" or os_platform() != "linux") and l == "" and rk_has(bad, "multicast", 0) and p1 == "" and p0 == "" in
+        rk_close2(rx, tx) and ok
+## the descriptor works with net_wait (Linux), and rawnet_wait tells the same on every system
+fn test_live_wait() =
+    let why = rk_live() in
+    if why != "" then
+        skip_test(why)
+    else
+        let rx = rawnet_open(rk_rx_if(), 34997, rk_goose()) in
+        let tx = rawnet_open(rk_tx_if(), 34998, "") in
+        let w0 = rawnet_wait(rx, 50) in
+        let n0 = (if os_platform() == "linux" then net_wait(rawnet_fd(rx), epoll_in(), 50) else 0) in
+        let a = rk_send(tx, rk_goose(), rawnet_untagged(), 34997, "51") in
+        let n1 = (if os_platform() == "linux" then net_wait(rawnet_fd(rx), epoll_in(), 2000) else epoll_in()) in
+        let w1 = rawnet_wait(rx, 2000) in
+        let r = rawnet_read(rx, 0) in
+        let ok = w0 == 0 and n0 == 0 and a == "" and n1 == epoll_in() and w1 == 1 and r.ok == 1 and (rawnet_fd(rx) >= 0 or os_platform() != "linux") in
+        rk_close2(rx, tx) and ok
+## a payload longer than the MTU and a thing shorter than a header are refused with the reason, and the handle goes on
+fn test_live_send_refusals() =
+    let why = rk_live() in
+    if why != "" then
+        skip_test(why)
+    else
+        let tx = rawnet_open(rk_tx_if(), 34998, "") in
+        let rx = rawnet_open(rk_rx_if(), 34997, "") in
+        let big = rawnet_frame(rk_goose(), tx.mac, rawnet_untagged(), 34997, buf_new(tx.mtu + 1), tx.mtu + 1) in
+        let bigt = rawnet_frame(rk_goose(), tx.mac, rawnet_vlan(1, 0, 5), 34997, buf_new(tx.mtu + 1), tx.mtu + 1) in
+        let a = rawnet_send(tx, big.data, big.n) in
+        let at2 = rawnet_send(tx, bigt.data, bigt.n) in
+        let b = rawnet_send(tx, buf_new(13), 13) in
+        let c = rawnet_send(tx, buf_new(20), 21) in
+        let d = rk_send(tx, rk_goose(), rawnet_untagged(), 34997, "61") in
+        let r = rk_read_ours(rx, "61", 8) in
+        let ok = big.ok == 1 and rk_has(a, "longer than the MTU", 0) and rk_has(at2, "longer than the MTU", 0) and rk_has(b, "not a frame", 0) and rk_has(c, "not a frame", 0) and d == "" and r.ok == 1 in
+        rk_close2(rx, tx) and ok
+## the longest frame the interface takes goes through whole
+fn test_live_full_size_frame() =
+    let why = rk_live() in
+    if why != "" then
+        skip_test(why)
+    else
+        let tx = rawnet_open(rk_tx_if(), 34998, "") in
+        let rx = rawnet_open(rk_rx_if(), 34997, "") in
+        let n = (if tx.mtu > 1500 then 1500 else tx.mtu) in
+        let pay = rk_fill(buf_new(n), 0, n) in
+        let fr = rawnet_frame(rk_goose(), tx.mac, rawnet_untagged(), 34997, pay, n) in
+        let a = rawnet_send(tx, fr.data, fr.n) in
+        let r = rawnet_read(rx, 2000) in
+        let ok = a == "" and r.ok == 1 and r.n == n + 14 and rk_same(r.data, pay, 14, 0, n) in
+        rk_close2(rx, tx) and ok
+## after the close every call says the handle is closed, a second close too
+fn test_live_closed_handle() =
+    let why = rk_live() in
+    if why != "" then
+        skip_test(why)
+    else
+        let h = rawnet_open(rk_rx_if(), 34997, "") in
+        let fr = rk_fr(rk_goose(), rawnet_untagged(), 34997) in
+        let c1 = rawnet_close(h) in
+        let r = rawnet_read(h, 0) in
+        h.ok == 1 and c1 == "" and rawnet_close(h) == "the handle is closed" and rawnet_send(h, fr.data, fr.n) == "the handle is closed" and r.ok == 0 and r.err == "the handle is closed" and rawnet_fd(h) == 0 - 1 and rawnet_join(h, rk_goose()) == "the handle is closed"
+## without the right to raw sockets the answer says which right is missing (run it as a user that is not root)
+fn test_linux_without_the_right() =
+    if os_platform() != "linux" or os_getenv("LUME_TEST_RAWNET_NOPERM") != "1" then
+        skip_test("LUME_TEST_RAWNET_NOPERM=1 on Linux, as a user without CAP_NET_RAW")
+    else
+        let h = rawnet_open("lo", 34997, "") in
+        let i = rawnet_ifinfo("lo") in
+        h.ok == 0 and rk_has(h.err, "CAP_NET_RAW", 0) and rk_has(h.err, "errno 1:", 0) and i.ok == 1 and (rawnet_read(h, 0)).err == "the handle is closed"
+## the frames this machine sends on the interface are read only when asked for, and are told apart
+fn rk_drain(rx, k) = let r = rawnet_read(rx, 100) in if r.ok != 1 or k <= 0 then 0 else rk_drain(rx, k - 1)
+fn test_live_outgoing_frames_when_asked() =
+    let why = rk_live() in
+    if why != "" then
+        skip_test(why)
+    else if os_platform() != "linux" then
+        skip_test("only Linux tells which way a frame went")
+    else
+        let rx = rawnet_open(rk_tx_if(), 34997, rk_goose()) in
+        let tx = rawnet_open(rk_tx_if(), 34998, "") in
+        let o1 = rawnet_outgoing(rx, 1) in
+        let a = rk_send(tx, rk_goose(), rawnet_untagged(), 34997, "71") in
+        let r1 = rk_read_ours(rx, "71", 8) in
+        let o0 = rawnet_outgoing(rx, 0) in
+        let d = rk_drain(rx, 8) in
+        let b = rk_send(tx, rk_goose(), rawnet_vlan(2, 0, 9), 34997, "72") in
+        let r2 = rawnet_read(rx, 300) in
+        let ok = o1 == "" and a == "" and r1.ok == 1 and r1.dir == "outgoing" and o0 == "" and b == "" and (r2.ok == 0 or r2.dir != "outgoing") in
+        rk_close2(rx, tx) and ok
