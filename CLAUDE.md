@@ -27,7 +27,26 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-22, night (read this first; what is below is older)
+## State on 2026-12-22, late night (read this first; what is below is older)
+
+- INSTALLED: 2026.51.27 = 41b4e212 in C:\Lume (0 differ, channel `daily`), on the Dell G3 (Windows `C:\Lume` and its WSL `/root/.lume`, package of a user,
+  `self verify` passes on both) and in the two homes of this PC (the owner ran `_reinstall_homes2.sh` at 1b0c95c5 = the same tools + exported references).
+  Not `stable`: its battery is running.
+- HEAD is after the delivery: 00fd6c27 renames one parameter of the compiler (`loop`, which the seed refuses: the Acer's clone could not build lumec; the
+  compiler bytes are the same; ledger 583) and 972c42ad adds ledger 584 to 593. The installs do not have these two source changes: they go with the next delivery.
+- BEFORE AN INSTALL the seed check is `build/_seedfull.sh` in WSL (the seed over the whole lumec.src), not only lcli.
+- RUNNING: the battery of 00fd6c27 on the Acer (`/root/acer_summary.log`, started 2026-12-22 21:01) and the round on the Mac (`build/macos-native/round27.log`,
+  `mac_prog.sh`). After them: corrections, the message to agy with the exact hash, `stable`.
+- THE EXTERNAL CERTIFIER, step 6 (LumeData over 45 programs of the battery, Acer): stopped at 8 of 45 to free the machine for the battery; results so far in
+  `/root/lume-langs/lean/p8/res.txt`; run the rest after the battery and write each NOT PROVEN in the ledger.
+- LUMESCADA (a new project of the owner, Buenoserv) asked for 9 things (ledger 584 to 593; its file is Downloads/04-LUME-GAPS.pt-BR.md). Four agents work in
+  L:\lume-s1 (bcrypt, net_wait of -1, the version), s2 (serial port), s3 (raw Ethernet), s4 (WebSocket in httpd, two measures); their brief is
+  `%TEMP%\e2\BRIEF3.md`. 587 (aarch64 whole language), 588 (a WebAssembly executor in Lume) and 589 (morph) wait for them.
+- THE SEVEN AGENTS PAUSED before the install (518/536/547a, 550, 555/556, 557, 549, `lume test FILE -- args`, 548) and the new ones for 542 and 563 are still to
+  take up; this PC is short of memory: few at a time.
+- When the owner says "tudo" he means the Lume language.
+
+## State on 2026-12-22, night
 
 - 2026.51.27 IS THE JOIN IN L:\lume-j: every agent's work is in it (ledger 559 to 573 name what each left). It builds whole, twice (the second
   time with its own tools). Not installed until the checks below pass; installed everywhere is still 2026.51.26 = 2d58656a.
