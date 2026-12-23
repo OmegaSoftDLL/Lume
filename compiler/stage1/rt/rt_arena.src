@@ -5,7 +5,7 @@
 ## Data (kept in the runtime's .bss): .Lrt_ar_table, four arenas of 24 bytes (base, cur, end; end 0 = free);
 ## __rt_az, their freeze states, 64 bytes each: 0 the store of the compressed pages, 8 its size, 16 the page table
 ## (16 bytes a page: the offset in the store, then the code: 0 a zero page, 4096 * 4 + 1 stored raw, n * 4 + 2 n
-## compressed bytes, 3 back in place), 24 pages, 32 frozen, 40 secret (never compressed), 48 nothing,
+## compressed bytes, 3 back in place), 24 pages, 32 frozen, 40 secret (never compressed), 48 pages in one of the system,
 ## 56 stored bytes. __rt_az_cold: after this many collections without a touch an arena is frozen (0: never).
 ## __rt_az_tag, 32 bytes for each slot: 0 the generation (how many arenas the slot has had, raised by arena_new; a handle is
 ## generation * 4 + slot), 8 the epoch (raised by arena_new, arena_reset and arena_destroy: a reference holds epoch * 4 + slot
@@ -15,10 +15,12 @@
 ## __rt_az_win, 32 bytes for each slot, is what a use of a reference looks at, here and in the code 05_codegen.src writes in
 ## place for a use of 1 or 8 bytes (lar_*): 0 the key of the references that are alive as a Lume number, 8 the base, 16 the
 ## used bytes u as 2 u + 2, 24 the idle collections. The first and the third are 0 when the slot has no arena or it is
-## frozen: no use passes then, not even one with the key 0, and it goes the long way. rta_sync writes the entry after every
+## frozen: no use passes then, not even one with the key 0, and it goes the long way. __rta_sync writes the entry after every
 ## change of the others.
 ## A frozen arena's pages are PROT_NONE; the first touch faults and __rt_on_segv (runtime_core) calls __rt_az_in for
 ## that page, so the program never sees the difference.
+## The pages of the table are of 4096 bytes on every machine. Where the pages of the system are larger (16 KiB on a Raspberry Pi 5, 64 KiB
+## on some servers of AArch64) a call with a 4096-byte page answers EINVAL: then the whole page of the system comes back at once.
 
 fn __rta_tab(k) = sym_addr(".Lrt_ar_table") + 24 * k
 fn __rta_az(k) = sym_addr("__rt_az") + 64 * k
@@ -58,18 +60,36 @@ fn __rt_az_freeze(e, z, by) =
 ## in LUME_HEAP_CAP as an arena does, on top of the arena, whose pages come back at the first touch. A store that does not fit under the cap, or
 ## an idle arena (by 0: nobody asked) whose pages take as much again compressed, is not worth it: nothing changes, the arena stays as it was
 fn __rta_fit(e, z, np, stored, by) =
-    let sz = bit_shl(bit_shr(stored + 4095, 12), 12) in
-    if stored < 0 or __rt_az_room(sz + np * 16) == 0 or (by == 0 and sz + np * 16 >= np * 4096) then
+    let s0 = bit_shl(bit_shr(stored + 4095, 12), 12) in
+    if stored < 0 or __rt_az_room(s0 + np * 16) == 0 or (by == 0 and s0 + np * 16 >= np * 4096) then
         let a = sys_call(11, load64(z), np * 4384, 0, 0, 0) in
         let b = sys_call(11, load64(z + 16), np * 16, 0, 0, 0) in
         let c = __rta_clear(z) in
         0
     else
-        let c = sys_call(11, load64(z) + sz, bit_shl(bit_shr(np * 4384 + 4095, 12), 12) - sz, 0, 0, 0) in
+        let sz = rta_give(load64(z), s0, bit_shl(bit_shr(np * 4384 + 4095, 12), 12)) in
         let d = store64(z + 8, sz) in
         let m = __rta_mapped(sz + np * 16) in
         let r = __rta_frz2(e, z, np, stored) in
         if by == 0 then 0 else r
+## the bytes of the store after the first sz (all bytes long) go back to the system; answers what stays
+fn rta_give(p, sz, all) =
+    if sz >= all then
+        sz
+    else if sys_call(11, p + sz, all - sz, 0, 0, 0) != 0 - 22 then
+        sz
+    else
+        let s2 = bit_shl(bit_shr(sz + 65535, 16), 16) in
+        let c = (if s2 >= all then 0 else sys_call(11, p + s2, all - s2, 0, 0, 0)) in
+        if s2 >= all then all else s2
+## how many pages of 4096 bytes one page of the system holds: 1, 4 or 16 (the arena begins at a page of the system)
+fn rta_group(b, np) =
+    if np == 1 or sys_call(10, b + 4096, 4096, 0, 0, 0) != 0 - 22 then
+        1
+    else if np <= 4 or sys_call(10, b + 16384, 4096, 0, 0, 0) != 0 - 22 then
+        4
+    else
+        16
 fn __rta_mapped(d) = store64(sym_addr("__gc_arena_mapped"), load64(sym_addr("__gc_arena_mapped")) + d)
 fn __rt_az_room(n) =
     if load64(sym_addr(".Lrt_heap_cap")) == 0 then
@@ -82,6 +102,7 @@ fn __rta_frz2(e, z, np, stored) =
     let a = sys_call(28, load64(e), np * 4096, 4, 0, 0) in
     let b = sys_call(10, load64(e), np * 4096, 0, 0, 0) in
     let c = store64(z + 24, np) in
+    let p = store64(z + 48, rta_group(load64(e), np)) in
     let d = store64(z + 32, 1) in
     let y = __rta_sync(__rta_slot(z)) in
     let f = store64(z + 56, stored) in
@@ -121,10 +142,22 @@ fn __rt_az_in(e, z, i) =
     if bit_and(code, 3) == 3 then
         0
     else
+        let g = load64(z + 48) in
+        let f = bit_and(i, 0 - g) in
+        let m = (if load64(z + 24) - f < g then load64(z + 24) - f else g) in
+        let a = sys_call(10, load64(e) + bit_shl(f, 12), bit_shl(m, 12), 3, 0, 0) in
+        rta_refill(e, z, f, f + m)
+## the pages from i up to n get their bytes back
+fn rta_refill(e, z, i, n) =
+    if i >= n then
+        0
+    else
+        let pe = load64(z + 16) + bit_shl(i, 4) in
+        let code = load64(pe + 8) in
         let dst = load64(e) + bit_shl(i, 12) in
-        let a = sys_call(10, dst, 4096, 3, 0, 0) in
         let b = (if bit_and(code, 3) == 1 then __rl_copyn(dst, load64(z) + load64(pe), 0, 4096) else if bit_and(code, 3) == 2 then __rt_lz_dec(dst, load64(z) + load64(pe), bit_shr(code, 2), 4096) else 0) in
-        store64(pe + 8, 3)
+        let c = store64(pe + 8, 3) in
+        rta_refill(e, z, i + 1, n)
 
 ## --- thaw: every page back (drop 0) or the pages given up for a reset (drop 1), the store freed --------------------
 fn __rt_az_thaw(e, z, drop) =
