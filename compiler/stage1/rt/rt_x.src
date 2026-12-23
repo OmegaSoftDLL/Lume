@@ -250,7 +250,7 @@ fn __rt_x_unwind(t) =
         __rt_x_unwind(t)
 
 ## the collector: the stacks of the threads that wait in the system, and what the records hold for them
-fn __rt_x_roots(top0) = let top = rxt_roots(load64(sym_addr("__rt_x_txt")), top0) in if load64(rx(40)) == 0 then top else rx_roots(load64(rx(40)), top)
+fn __rt_x_roots(top0) = let top = rxt_roots(top0) in if load64(rx(40)) == 0 then top else rx_roots(load64(rx(40)), top)
 fn rx_roots(r, top) =
     if r == 0 then
         top
@@ -416,108 +416,114 @@ fn __rt_x_rd(p, n) =
         g
 
 ## --- a text C got from an exported function ----------------------------------------------------------------------------------------
-## C has the address of its bytes in the heap, and nothing of Lume may name the text any more. Every such text is held here until the program
-## gives it up (extern_text_free, extern_texts_free): any number of them, whoever asked and whatever is called in between; none is dropped
-## to make room. A text that is not in the heap (one written in the program) needs no place.
-## __rt_x_txt: 0 the first page, 8 the free places (each holds the next), 16 how many are held, 24 the next place never used, 32 its page.
-## A page (65536 bytes, from the system: the collector reads its words in __rt_x_roots): 0 the next page, 16 .. the places.
+## C has the address of its bytes in the heap, and nothing of Lume may name the text any more. Every such text is held here until it is given
+## up: by C with `lume_text_free(p)` / `lume_texts_free()`, which every library that returns a text exports, or by the program with
+## extern_text_free / extern_texts_free. Any number of them, whoever asked and whatever is called in between; none is dropped to make room.
+## A text that is not in the heap (one written in the program) needs no place. An address that is not held is ignored, and so is a second free.
+## __rt_x_txt: 0 the table, 8 its places (a power of two), 16 how many texts are held, 24 the places ever taken since the table was made,
+## 32 the places that hold a text. A place is two words: the address (0 never taken, 1 given up) and how many times it was given to C.
+## The table is memory of the system: the collector reads its words in __rt_x_roots.
 fn rxt(o) = sym_addr("__rt_x_txt") + o
-fn rxt_slot() =
-    let f = load64(rxt(8)) in
-    if f != 0 then
-        let a = store64(rxt(8), load64(f)) in
-        f
+fn rxt_h(p, cap) = bit_and(bit_xor(bit_shr(p, 4), bit_shr(p, 17)), cap - 1)
+## the place of p, or the place never taken that ends its run
+fn rxt_look(t, cap, i, p) =
+    let k = load64(t + 16 * i) in
+    if k == p or k == 0 then t + 16 * i else rxt_look(t, cap, bit_and(i + 1, cap - 1), p)
+fn rxt_new(cap) =
+    let t = sys_call(9, 0, cap * 16, 3, 34, 0 - 1) in
+    if t < 0 then __rt_alloc_oom() else t
+## every text of the old table into the new one
+fn rxt_move(o, e, t, cap) =
+    if o >= e then
+        0
     else
-        let b = load64(rxt(24)) in
-        if b != 0 and b + 8 <= load64(rxt(32)) + 65536 then
-            let c = store64(rxt(24), b + 8) in
-            b
+        let k = load64(o) in
+        if k == 0 or k == 1 then
+            rxt_move(o + 16, e, t, cap)
         else
-            rxt_page(load64(rxt(32)))
-## the page after cur: one that was emptied before, or a new one
-fn rxt_page(cur) =
-    let nx = (if cur == 0 then load64(rxt(0)) else load64(cur)) in
-    let p = (if nx != 0 then nx else sys_call(9, 0, 65536, 3, 34, 0 - 1)) in
-    if p < 0 then
-        __rt_alloc_oom()
+            let s = rxt_look(t, cap, rxt_h(k, cap), k) in
+            let a = store64(s, k) in
+            let b = store64(s + 8, load64(o + 8)) in
+            rxt_move(o + 16, e, t, cap)
+## room for one more: a table twice as large when half of it holds texts, else one of the same size without the places given up
+fn rxt_room() =
+    let t = load64(rxt(0)) in
+    let cap = load64(rxt(8)) in
+    if t == 0 then
+        let n = rxt_new(256) in
+        let a = store64(rxt(0), n) in
+        store64(rxt(8), 256)
+    else if (load64(rxt(24)) + 1) * 2 <= cap then
+        0
     else
-        let a = (if nx != 0 then 0 else if cur == 0 then store64(rxt(0), p) else store64(cur, p)) in
-        let b = store64(rxt(32), p) in
-        let c = store64(rxt(24), p + 24) in
-        p + 16
+        let c2 = (if load64(rxt(32)) * 4 >= cap then cap * 2 else cap) in
+        let n = rxt_new(c2) in
+        let m = rxt_move(t, t + cap * 16, n, c2) in
+        let u = sys_call(11, t, cap * 16, 0, 0, 0) in
+        let a = store64(rxt(0), n) in
+        let b = store64(rxt(8), c2) in
+        store64(rxt(24), load64(rxt(32)))
 fn __rt_x_keep(p) =
     let off = p - load64(sym_addr("__gc_lo")) in
     if p == 0 or off < 0 or off >= load64(sym_addr("__gc_span")) then
         0
     else
-        let s = rxt_slot() in
-        let a = store64(s, p) in
-        store64(rxt(16), load64(rxt(16)) + 1)
-## where p is held, 0 when it is not
-fn rxt_in(s, e, p) = if s >= e then 0 else if load64(s) == p then s else rxt_in(s + 8, e, p)
-fn rxt_find(pg, p) =
-    if pg == 0 then
-        0
-    else if pg == load64(rxt(32)) then
-        rxt_in(pg + 16, load64(rxt(24)), p)
-    else
-        let s = rxt_in(pg + 16, pg + 65536, p) in
-        if s != 0 then s else rxt_find(load64(pg), p)
-fn rxt_drop(s) =
-    if s == 0 then
-        0
-    else
-        let a = store64(s, load64(rxt(8))) in
-        let b = store64(rxt(8), s) in
-        let c = store64(rxt(16), load64(rxt(16)) - 1) in
-        1
-fn rxt_fill(s, e) = if s >= e then 0 else let a = store64(s, 0) in rxt_fill(s + 8, e)
-fn rxt_zero(pg) = if pg == 0 then 0 else let a = rxt_fill(pg + 16, pg + 65536) in rxt_zero(load64(pg))
-fn rxt_roots(pg, top) =
-    if pg == 0 then
-        top
-    else if pg == load64(rxt(32)) then
-        __gc_scan(pg + 16, load64(rxt(24)), top)
-    else
-        rxt_roots(load64(pg), __gc_scan(pg + 16, pg + 65536, top))
-fn rxt_fini(pg) =
-    if pg == 0 then
+        let r = rxt_room() in
+        let cap = load64(rxt(8)) in
+        let s = rxt_look(load64(rxt(0)), cap, rxt_h(p, cap), p) in
+        let h = store64(rxt(16), load64(rxt(16)) + 1) in
+        if load64(s) == p then
+            store64(s + 8, load64(s + 8) + 1)
+        else
+            let a = store64(s, p) in
+            let b = store64(s + 8, 1) in
+            let c = store64(rxt(24), load64(rxt(24)) + 1) in
+            store64(rxt(32), load64(rxt(32)) + 1)
+## C keeps the text at p no longer: 1 when it was held (once for each time it was given), 0 for any other address
+fn __rt_x_txt_free(p) =
+    let t = load64(rxt(0)) in
+    if t == 0 or bit_shr(p, 12) == 0 then
         0
     else
-        let n = load64(pg) in
-        let u = sys_call(11, pg, 65536, 0, 0, 0) in
-        rxt_fini(n)
-## extern_text_keep(s): the address of the bytes of s, ended by a zero, for C to keep: held until extern_text_free
+        let cap = load64(rxt(8)) in
+        let s = rxt_look(t, cap, rxt_h(p, cap), p) in
+        if load64(s) != p then
+            0
+        else
+            let n = load64(s + 8) - 1 in
+            let h = store64(rxt(16), load64(rxt(16)) - 1) in
+            let a = store64(s + 8, n) in
+            let b = (if n > 0 then 0 else let c = store64(s, 1) in store64(rxt(32), load64(rxt(32)) - 1)) in
+            1
+## C keeps none of them: how many were held
+fn __rt_x_txt_clear() =
+    let n = load64(rxt(16)) in
+    let t = load64(rxt(0)) in
+    let u = (if t == 0 then 0 else sys_call(11, t, load64(rxt(8)) * 16, 0, 0, 0)) in
+    let a = store64(rxt(0), 0) in
+    let b = store64(rxt(8), 0) in
+    let c = store64(rxt(16), 0) in
+    let d = store64(rxt(24), 0) in
+    let e = store64(rxt(32), 0) in
+    n
+fn rxt_roots(top) =
+    let t = load64(rxt(0)) in
+    if t == 0 then top else __gc_scan(t, t + load64(rxt(8)) * 16, top)
+## extern_text_keep(s): the address of the bytes of s, ended by a zero, for C to keep: held until it is given up
 fn extern_text_keep(s) =
     let p = __rt_cstr(s) in
     let k = __rt_x_keep(p) in
     mkint(p)
 ## extern_text_free(addr): C keeps the text at addr no longer. 1 when it was held (once for each time it was given), else 0
-fn extern_text_free(addr) =
-    let p = rt_int(addr) in
-    if p == 0 then mkint(0) else mkint(rxt_drop(rxt_find(load64(rxt(0)), p)))
+fn extern_text_free(addr) = mkint(__rt_x_txt_free(rt_int(addr)))
 ## extern_texts_free(): C keeps none of them any longer; how many were held
-fn extern_texts_free() =
-    let n = load64(rxt(16)) in
-    let f = load64(rxt(0)) in
-    let a = rxt_zero(f) in
-    let b = store64(rxt(8), 0) in
-    let c = store64(rxt(16), 0) in
-    let d = store64(rxt(32), f) in
-    let e = store64(rxt(24), if f == 0 then 0 else f + 16) in
-    mkint(n)
+fn extern_texts_free() = mkint(__rt_x_txt_clear())
 fn extern_texts_held() = mkint(load64(rxt(16)))
 
-## a library that is unloaded: the pages of the records, and of the texts
+## a library that is unloaded: the pages of the records, and the table of the texts
 fn __rt_x_fini(p) =
     if p == 0 then
-        let f = load64(rxt(0)) in
-        let a = store64(rxt(0), 0) in
-        let b = store64(rxt(8), 0) in
-        let c = store64(rxt(16), 0) in
-        let d = store64(rxt(24), 0) in
-        let e = store64(rxt(32), 0) in
-        rxt_fini(f)
+        __rt_x_txt_clear()
     else
         let n = load64(p) in
         let u = sys_call(11, p, 65536, 0, 0, 0) in
