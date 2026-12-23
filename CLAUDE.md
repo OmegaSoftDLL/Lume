@@ -27,7 +27,24 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-23, 01:00 (read this first; what is below is older)
+## State on 2026-12-23, morning (read this first; what is below is older)
+
+- INSTALLED: still 2026.51.28 = 16f5c195 (C:\Lume, Dell G3 Windows and WSL). The two homes of this PC wait for the owner's `_reinstall_homes2.sh`.
+- THE BATTERY OF 2026.51.27 ON THE ACER ENDED: 428 ok, 18 failed, cut by its time limit after tests/cli/incremental_gate.src (ledger 616). What was
+  corrected is ledger 617, in L:\lume-j (the join of 2026.51.29, on c71c5994): the collector gives freed memory back (`__gc_room` in rt_gc.src), a failed
+  write to standard output ends with 3 again (`__rt_wnone`), ltv knows an inlined call as a condition, the gates and examples that were old.
+  NOT yet run on the Acer: run only what failed (`@only GLOB` of tests/harness/discover.src), then the part the limit cut (raise the limit of 10800 s).
+- A RULE OF THE COLLECTOR, measured: keeping a free chunk means writing it with zeros (ledger 352: nothing dead stays); giving it back and taking it again
+  costs a fault at every page. Two other rules were tried and are slower (617). Measure with `%TEMP%\e2\b27\churn.src`, `churn2.src`, `gbmain.src`
+  against the installed version before changing `__gc_flush` / `__gc_room`.
+- IN THE JOIN ALREADY: 557 by agent mb, 555 / 556 / 644 / 645 by agent mg (certificate `hash_version` 2). Version texts of what is joined now go under
+  `2026.51.29` (`%TEMP%\e2\j27\r30.pl` for CHANGELOG / what-may-break conflicts, `cont.sh` to go on with a pick).
+- AGENTS STILL AT WORK (at most 4): mp (629 c, d, e = 517, rebase), mo's last group of commands (then the ~27 commands left, 633, 634, 637, 638),
+  mc (549), mn (`--` for debug --replay / --dap, pkg test, evolve, and its five older items). Then me (548), 542, 563, 587, 588, 589.
+- THE MAC has 7c8b0184 built (28 tools); 16 test files of the items of 2026.51.28 ran there after it.
+- WAITS FOR THE OWNER: qemu-user and qemu-system (riscv, arm) on the Acer for synergy_gate and multi_arch_gate; 598, 602, 603, 609, 636, 642.
+
+## State on 2026-12-23, 01:00
 
 - INSTALLED: 2026.51.28 = 16f5c195 in C:\Lume (51 tools, 0 differ, channel `daily`) and on the Dell G3 (Windows `C:\Lume` and its WSL `/root/.lume`, the package of
   a user, `self verify` passes on both). The two homes of this PC are at 2026.51.27 until the owner runs `_reinstall_homes2.sh`. Not `stable`: no battery on it.
