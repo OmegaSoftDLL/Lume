@@ -1,6 +1,6 @@
 # An HTTP server: `use std/httpd`
 
-A server for production written in Lume: HTTP/1.1, HTTP/2 and HTTP/3, TLS 1.3, typed routes, middlewares, checked JSON, uploads that never sit whole in memory,
+A server for production written in Lume: HTTP/1.1, HTTP/2 and HTTP/3, TLS 1.3, WebSocket, typed routes, middlewares, checked JSON, uploads that never sit whole in memory,
 compression and several processes. It needs no library of another language.
 
 ```lume
@@ -67,6 +67,8 @@ The middlewares of these routes run before the body is read: a client that may n
 | `body`, `head` | the longest body kept in memory, the longest head | 1 MiB, 32 KiB |
 | `wait` | ms for a request to arrive or an answer to be taken; a body must also come at 1 KB a second | 20000 |
 | `idle`, `conns` | ms a connection may stay silent; connections of each process | 60000, 10000 |
+| `backlog` | connections the system holds for the server before a process takes them (Linux holds at most `net.core.somaxconn`) | 4096 |
+| `hub` | `[httpd_ws_hub(bytes)]`: what `httpd_ws_cast` writes to, for WebSockets in every process (below) | none |
 | `drain` | ms the open requests have when the server is asked to stop | 10000 |
 | `stack` | bytes that calls inside calls may take in a process; a request that goes past them ends its process, which is started again | 268435456 |
 | `linger` | ms the server still takes connections after it was asked to stop, while `/readyz` answers 503 | 0 |
@@ -139,6 +141,95 @@ when it gave none. A client in Lume gives its own with `tls_identity(cert, key)`
   Lume.
 - A new connection costs one P-256 signature and one key agreement, about 3 ms of processor together. The key is used without a branch or an
   address that depends on it.
+
+## WebSocket
+
+A WebSocket route lives on the port of the server, beside the API, plain and under TLS (`ws://` and `wss://`). The server does the protocol
+(RFC 6455): the program says who may open a connection and what to do with each message.
+
+```lume
+use std/httpd
+use std/cookie
+
+fn tags_open(q) = if cookie_get(httpd_header(q, "cookie"), "sid") == "" then httpd_ws_refuse(httpd_text(401, "no session\n")) else httpd_ws_join(httpd_ws_says(0, [httpd_ws_text("hello")]), "tags")
+fn tags_msg(st, m) = if m.kind == "text" and m.data == "bye" then httpd_ws_end(httpd_ws_says(st, Nil), 1000, "bye") else httpd_ws_says(st + 1, [httpd_ws_text("got " + str(count(m.data)) + " bytes")])
+
+fn scada(hub) = httpd_app([
+    httpd_websocket("/live", {httpd_ws() with open: fn(q) => tags_open(q), msg: fn(st, m) => tags_msg(st, m)}),
+    httpd_route("POST", "/tags/<name:str>", fn(q) => httpd_text(200, str(httpd_ws_cast(hub, "tags", httpd_ws_text(httpd_param(q, "name") + "=" + q.body)))))
+  ], Nil)
+
+let hub = httpd_ws_hub(4194304)
+print httpd_run({httpd_options("0.0.0.0", 8080) with hub: [hub]}, scada(hub))
+```
+
+`httpd_websocket(pattern, h)` is a route as the others are: the middlewares run first (their headers go in the answer `101`), and `h` is
+`httpd_ws()` with the members the program changes:
+
+| member | | default |
+|---|---|---|
+| `open` | `fn(q) => reply`: the request, before the connection exists. The reply is `httpd_ws_says(state, messages)`, or `httpd_ws_refuse(answer)` with any HTTP answer (401, 403) | everyone is taken |
+| `msg` | `fn(state, m) => reply`: a whole message, `m.kind` `"text"` or `"binary"`, `m.data` its bytes | nothing |
+| `tick` | `fn(state) => reply`: the time asked with `httpd_ws_in(reply, ms)` has passed | nothing |
+| `cast` | `[fn(state, m) => reply]`: a message of the hub for a channel this connection joined; `Nil` sends it on as it is | `Nil` |
+| `close` | `fn(state, code, why) => 0`: the connection ended, once for each: 1000 and the others the client said, 1005 when it gave no code, 1006 when the connection was cut, 1001 at the stop of the server or after `idle`, 1011 when the program stopped with an error, 1008 when the client did not read | nothing |
+| `max` | bytes of the longest message; a longer one ends the connection with 1009 | 1 MiB |
+| `idle`, `ping` | ms without a byte of the client before the end with 1001; ms of silence before the server sends a ping (0: none). An answer to a ping counts | 60000, 20000 |
+| `queue` | bytes that may wait for a client that does not read; with more after a broadcast the connection is cut (`close` gets 1008) | 4 MiB |
+| `origins` | the sites whose pages may open it: `Nil` is the site of the server itself and whoever names no `Origin` (a program, not a browser); `["https://panel.example"]` adds sites; `["*"]` is any | `Nil` |
+
+A reply is made with `httpd_ws_says(state, [httpd_ws_text(s), httpd_ws_binary(s)])` and changed with `httpd_ws_end(reply, code, why)` (end after
+the messages; codes 1000 to 1003, 1007 to 1014, 3000 to 4999), `httpd_ws_in(reply, ms)` (call `tick` in ms), `httpd_ws_join(reply, channel)`,
+`httpd_ws_leave(reply, channel)` and, in `open` only, `httpd_ws_proto(reply, name)`, one of the protocols the client offered in
+`Sec-WebSocket-Protocol`. The state is a value of the program, one for each connection.
+
+What the server does by itself:
+
+- The handshake: 426 with `Sec-WebSocket-Version: 13` for a request that is no WebSocket request, 403 for a page of another site, 503 while the
+  server stops. A browser sends the cookies of the site with the request: check the session in `open` (`std/cookie`, `std/session`); the check of
+  `Origin` is what keeps the page of another site from using that session.
+- A message in pieces is put together; a ping is answered with its bytes; a pong is taken.
+- What the protocol forbids ends the connection with its code: a frame without a mask, bits or kinds that do not exist, pieces out of
+  order, a control frame of more than 125 bytes or in pieces, a length written longer than needed (1002); a text that is not UTF-8 (1007); a
+  message over `max` (1009). A text the PROGRAM sends that is not UTF-8 is an error of the program: that connection ends with 1011 and the
+  line is in the log.
+- An error in `open` is 500; an error in `msg`, `tick` or `cast` ends that connection with 1011 and is written to the log. The other
+  connections go on.
+- When the server is asked to stop, every WebSocket gets a close with 1001 and has `drain` ms to answer it.
+
+### To all: the hub
+
+The processes of the server (`workers`) share nothing, and a connection lives in one of them. `httpd_ws_hub(bytes)` makes a ring of shared
+memory before `httpd_run`; given in the option `hub`, every process reads it. `httpd_ws_cast(hub, channel, message)` writes a message for
+every connection that joined the channel, in whichever process: from a handler, from `setup`, from a task or a process the program started
+after it made the hub. It answers `false` for a message longer than a quarter of the hub, a channel name over 255 bytes or a text that is not
+UTF-8. `httpd_ws_hearers(hub)` is how many connections have joined a channel; `httpd_ws_lost(hub)` how many times a process found that
+messages it had not read were written over.
+
+Its limits, as measured and as built:
+
+- A message reaches a process within a millisecond when the process is idle (it is woken through a UDP socket of the loopback); a process
+  that is inside a handler sees it when the handler ends. Without the wake a process looks every 200 ms.
+- The ring holds `bytes`. A process that falls further behind than that loses the messages written over: they are counted, not sent
+  again. Size the hub for the longest handler: 1000 messages a second of 200 bytes with handlers of at most 1 s write 224 KB in that second: the 4 MiB above hold 18 of them.
+- A connection that joins hears what is written after it joined, nothing from before: send the present state in `open`.
+- It is for the processes of one server on one machine. Two machines, or two programs, need a broker (`std/redis`, `std/nats`).
+- With the option `next` the program that takes the place has a hub of its own; the WebSockets of the old one are ended with 1001 as it
+  drains, and the clients connect again.
+- The server sends each message in one frame and never compresses (`permessage-deflate` is not offered: a client that asks for it gets
+  the connection without it).
+
+### HTTP/2 and HTTP/3
+
+A WebSocket is an HTTP/1.1 connection. The server does not offer the CONNECT of RFC 8441 (it does not send `SETTINGS_ENABLE_CONNECT_PROTOCOL`),
+so a browser that speaks HTTP/2 with the site opens a second connection for the WebSocket and asks for `http/1.1` in the TLS handshake:
+nothing to set. A client that asks for a WebSocket address inside HTTP/2 or HTTP/3 anyway has that request ended with `HTTP_1_1_REQUIRED`
+(`H3_VERSION_FALLBACK` in HTTP/3), and the rest of its connection goes on.
+
+Checked by `httpd_ws_ok.src`, each scene plain and under TLS: the handshake and its refusals, who may open, text and binary, 100 KiB in seven
+pieces with a ping between them, pings and silence, the codes of an end, 18 conversations the protocol forbids, a broadcast to connections in
+two processes (from a connection, from an HTTP route, from a process outside the server), 300 broadcasts in order, a client that does not read,
+the stop of the server, HTTP/2, and the WebSocket of Node.
 
 ## HTTP/3
 
@@ -318,7 +409,7 @@ program, the process, the time, the message and the calls that led to it.
 
 - Calls of gRPC over HTTP/3 (they are HTTP/2 everywhere else too), and the reflection service of gRPC.
 - A handler that waits (a slow query, a call to another service) holds the other requests of its own process. Use more `workers`.
-- WebSocket is not there. An answer in pieces is there for HTTP/2 only (`httpd_talk`, on which `grpcd` is built).
+- WebSocket inside HTTP/2 or HTTP/3 (RFC 8441, RFC 9220) and its compression (`permessage-deflate`): a WebSocket is an HTTP/1.1 connection, see above. An answer in pieces is there for HTTP/2 only (`httpd_talk`, on which `grpcd` is built).
 - Against Go 1.27.5 `net/http`, the same clients for both (`lume run scripts/bench_http.src`), 64 connections, a Mac with 8 logical processors,
   2026-12-19, requests a second and the 99th percentile of the time of an answer:
 
