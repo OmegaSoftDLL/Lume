@@ -1265,16 +1265,165 @@ fn test_t10_wasm_capability_sandbox() = let src = "fn score(x: int) -> int requi
 
 fn win64_pe_kernel32_import_table_hex() = let dll = tg_bytes_to_hex(tg_str_pad("KERNEL32.dll", 16)) in let s1 = tg_bytes_to_hex(tg_str_pad("ExitProcess", 16)) in let s2 = tg_bytes_to_hex(tg_str_pad("GetStdHandle", 16)) in let s3 = tg_bytes_to_hex(tg_str_pad("WriteFile", 16)) in let s4 = tg_bytes_to_hex(tg_str_pad("ReadFile", 16)) in let s5 = tg_bytes_to_hex(tg_str_pad("CreateFileA", 16)) in let s6 = tg_bytes_to_hex(tg_str_pad("CreateProcessA", 16)) in dll + s1 + s2 + s3 + s4 + s5 + s6
 
-fn mir_has_adt(src) = if tg_str_has(src, "Cons(") == 1 or tg_str_has(src, "Nil") == 1 or tg_str_has(src, "match ") == 1 then 1 else 0
-fn mir_has_record(src) = if tg_str_has(src, "{") == 1 and tg_str_has(src, ":") == 1 then 1 else 0
-fn mir_has_string(src) = if tg_str_has(src, "\"") == 1 then 1 else 0
-fn mir_has_closure(src) = if tg_str_has(src, "=>") == 1 then 1 else 0
+## LumeMIR: the SSA form of what the back ends compile (the functions after the contract checks are placed, then the
+## prints as `@main`). One function a block list; a value is assigned once; `if` is a branch and, where both sides come
+## back, a phi; a contract check that stays is a branch to `mir.trap`. The text is the same for every target. The form
+## is run here too (`mir_run`) and its output compared with the reference evaluator of the program.
+fn mir_ins(op, dst, a, b) = {op: op, dst: dst, a: a, b: b, nm: "", l1: "", l2: "", n: 0, xs: Nil}
+fn mir_ins_n(op, dst, nm, n) = {op: op, dst: dst, a: "", b: "", nm: nm, l1: "", l2: "", n: n, xs: Nil}
+fn mir_ins_l(op, a, l1, l2) = {op: op, dst: "", a: a, b: "", nm: "", l1: l1, l2: l2, n: 0, xs: Nil}
+fn mir_st(n, b, cur, code) = {n: n, b: b, cur: cur, code: code}
+fn mir_put(st, i) = mir_st(st.n, st.b, st.cur, Cons(i, st.code))
+fn mir_tmp(st) = "%" + str(st.n)
+fn mir_bump(st) = mir_st(st.n + 1, st.b, st.cur, st.code)
+fn mir_open(st, lab) = mir_st(st.n, st.b, lab, Cons(mir_ins_l("label", "", lab, ""), st.code))
+fn mir_r(v, st, live) = {v: v, st: st, live: live}
+fn mir_env(env, nm) = match env
+    Nil        => ""
+    Cons(h, t) => if h.k == nm then h.v else mir_env(t, nm)
+fn mir_const(n, st) = let d = mir_tmp(st) in mir_r(d, mir_put(mir_bump(st), mir_ins_n("const", d, "", n)), 1)
 
-fn mir_build_ssa_text(adt, rec, strf, clo, src_len) = "bb0_entry: %v0 = mir.const_i64(" + str(src_len) + ");" + (if adt == 1 then " %v_adt = mir.adt.tag_switch(%v0); mir.perceus.drop_reuse(%v_adt);" else "") + (if rec == 1 then " %v_rec = mir.record.project_slot(%v0, 8);" else "") + (if strf == 1 then " %v_str = mir.rodata.slice_len(%v0);" else "") + (if clo == 1 then " %v_clo = mir.closure.env_pack(%v0);" else "") + " mir.ret(%v0);"
+fn mir_x(e, env, st) = match e
+    TNum(n)        => mir_const(n, st)
+    TVar(nm)       => let v = mir_env(env, nm) in if v != "" then mir_r(v, st, 1) else mir_const(0, st)
+    TTrap          => mir_r("", mir_put(st, mir_ins("trap", "", "", "")), 0)
+    TLet(nm, v, b) => let vr = mir_x(v, env, st) in if vr.live == 0 then vr else mir_x(b, Cons({k: nm, v: vr.v}, env), vr.st)
+    TBin(op, l, r) => mir_bin(op, mir_x(l, env, st), r, env)
+    TIf(c, t, f)   => mir_if(mir_x(c, env, st), t, f, env)
+    TCall(nm, xs)  => mir_call(nm, mir_args(xs, env, st, Nil))
+    _              => mir_const(0, st)
+fn mir_bin(op, lr, r, env) = if lr.live == 0 then lr else let rr = mir_x(r, env, lr.st) in if rr.live == 0 then rr else let d = mir_tmp(rr.st) in mir_r(d, mir_put(mir_bump(rr.st), {op: "bin", dst: d, a: lr.v, b: rr.v, nm: op, l1: "", l2: "", n: 0, xs: Nil}), 1)
+fn mir_args(xs, env, st, acc) = match xs
+    Nil        => {vs: tg_rev(acc), st: st, live: 1}
+    Cons(h, t) => let r = mir_x(h, env, st) in if r.live == 0 then {vs: Nil, st: r.st, live: 0} else mir_args(t, env, r.st, Cons(r.v, acc))
+fn mir_call(nm, ar) = if ar.live == 0 then mir_r("", ar.st, 0) else let d = mir_tmp(ar.st) in mir_r(d, mir_put(mir_bump(ar.st), {op: "call", dst: d, a: "", b: "", nm: nm, l1: "", l2: "", n: 0, xs: ar.vs}), 1)
+fn mir_if(cr, t, f, env) = if cr.live == 0 then cr else
+    let s0 = cr.st in
+    let lt = "bb" + str(s0.b) in
+    let lf = "bb" + str(s0.b + 1) in
+    let lj = "bb" + str(s0.b + 2) in
+    let s1 = mir_put(mir_st(s0.n, s0.b + 3, s0.cur, s0.code), mir_ins_l("br", cr.v, lt, lf)) in
+    let tr = mir_x(t, env, mir_open(s1, lt)) in
+    let s3 = if tr.live == 1 then mir_put(tr.st, mir_ins_l("jmp", "", lj, "")) else tr.st in
+    let fr = mir_x(f, env, mir_open(s3, lf)) in
+    let s5 = if fr.live == 1 then mir_put(fr.st, mir_ins_l("jmp", "", lj, "")) else fr.st in
+    if tr.live == 0 and fr.live == 0 then mir_r("", s5, 0) else
+    let s6 = mir_open(s5, lj) in
+    if tr.live == 1 and fr.live == 1 then (let d = mir_tmp(s6) in mir_r(d, mir_put(mir_bump(s6), {op: "phi", dst: d, a: tr.v, b: fr.v, nm: "", l1: tr.st.cur, l2: fr.st.cur, n: 0, xs: Nil}), 1))
+    else if tr.live == 1 then mir_r(tr.v, s6, 1) else mir_r(fr.v, s6, 1)
 
-fn mir_compile_or_lower(triple, src) = target_compile(triple, src)
+fn mir_penv(ps) = match ps
+    Nil        => Nil
+    Cons(p, t) => Cons({k: p, v: "%" + p}, mir_penv(t))
+fn mir_fn(f) = let r = mir_x(f.body, mir_penv(f.ps), mir_open(mir_st(0, 1, "bb0", Nil), "bb0")) in let st = (if r.live == 1 then mir_put(r.st, mir_ins("ret", "", r.v, "")) else r.st) in {nm: f.nm, ps: f.ps, code: tg_rev(st.code)}
+fn mir_fns(fs) = match fs
+    Nil        => Nil
+    Cons(f, t) => Cons(mir_fn(f), mir_fns(t))
+fn mir_prints(ps, st) = match ps
+    Nil        => mir_put(st, mir_ins("ret", "", "", ""))
+    Cons(p, t) => mir_print1(p, t, st)
+fn mir_print1(p, t, st) = match p
+    TStr(s) => mir_prints(t, mir_put(st, mir_ins_n("print_text", "", s, 0)))
+    _       => let r = mir_x(p, Nil, st) in if r.live == 0 then r.st else mir_prints(t, mir_put(r.st, mir_ins("print", "", r.v, "")))
+fn mir_main(prints) = {nm: "main", ps: Nil, code: tg_rev((mir_prints(prints, mir_open(mir_st(0, 1, "bb0", Nil), "bb0"))).code)}
+fn mir_prog(ifns, prints) = tg_app(mir_fns(ifns), Cons(mir_main(prints), Nil))
 
-fn lume_mir_lower(triple, src) = let tp = target_parse_triple(triple) in if tp.valid == 0 then "{\"ok\":false,\"error\":\"" + tp.diag + "\"}" else let r = target_compile(triple, src) in if r.ok == 0 then "{\"ok\":false,\"error\":\"" + r.diag + "\"}" else let adt = mir_has_adt(src) in let rec = mir_has_record(src) in let strf = mir_has_string(src) in let clo = mir_has_closure(src) in let ssa = mir_build_ssa_text(adt, rec, strf, clo, count(src)) in let k32 = if tp.fmt == "pe64" then win64_pe_kernel32_import_table_hex() else "" in "{\"ok\":true,\"ir\":\"LumeMIR-v1\",\"target\":\"" + tp.triple + "\",\"isa\":\"" + tp.isa + "\",\"perceus_rc\":true,\"adt_lowered\":" + (if adt == 1 then "true" else "false") + ",\"record_lowered\":" + (if rec == 1 then "true" else "false") + ",\"string_lowered\":" + (if strf == 1 then "true" else "false") + ",\"closure_lowered\":" + (if clo == 1 then "true" else "false") + ",\"win64_kernel32_imports\":" + (if k32 != "" then "true" else "false") + ",\"guards_elided\":" + str(r.guards_elided) + ",\"ssa_ir\":\"" + ssa + "\",\"binary_hex_len\":" + str(count(r.hex) + count(k32)) + "}"
+## the text
+fn mir_opname(op) = if op == "+" then "add" else if op == "-" then "sub" else if op == "*" then "mul" else if op == "/" then "sdiv" else if op == "%" then "srem" else if op == "==" then "eq" else if op == "!=" then "ne" else if op == "<" then "slt" else if op == ">" then "sgt" else if op == "<=" then "sle" else if op == ">=" then "sge" else op
+fn mir_join(xs, sep, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => mir_join(t, sep, if acc == "" then h else acc + sep + h)
+fn mir_txt_i(i) = if i.op == "label" then i.l1 + ":\n" else "  " + (if i.op == "const" then i.dst + " = mir.const_i64 " + str(i.n) else if i.op == "bin" then i.dst + " = mir." + mir_opname(i.nm) + " " + i.a + ", " + i.b else if i.op == "call" then i.dst + " = mir.call @" + i.nm + "(" + mir_join(i.xs, ", ", "") + ")" else if i.op == "phi" then i.dst + " = mir.phi [" + i.l1 + ": " + i.a + "], [" + i.l2 + ": " + i.b + "]" else if i.op == "br" then "mir.br " + i.a + ", " + i.l1 + ", " + i.l2 else if i.op == "jmp" then "mir.jmp " + i.l1 else if i.op == "ret" then (if i.a == "" then "mir.ret" else "mir.ret " + i.a) else if i.op == "trap" then "mir.trap 3" else if i.op == "print" then "mir.print_i64 " + i.a else "mir.print_text \"" + ui_jesc(i.nm) + "\"") + "\n"
+fn mir_txt_code(code, acc) = match code
+    Nil        => acc
+    Cons(i, t) => mir_txt_code(t, acc + mir_txt_i(i))
+fn mir_pnames(ps) = match ps
+    Nil        => Nil
+    Cons(p, t) => Cons("%" + p, mir_pnames(t))
+fn mir_txt(fs, acc) = match fs
+    Nil        => acc
+    Cons(f, t) => mir_txt(t, mir_txt_code(f.code, acc + "fn @" + f.nm + "(" + mir_join(mir_pnames(f.ps), ", ", "") + ") " + chr(123) + "\n") + chr(125) + "\n")
+
+## counts, and the two rules of the form: a value is assigned once, and is assigned before it is used
+fn mir_count(code, op, n) = match code
+    Nil        => n
+    Cons(i, t) => mir_count(t, op, if i.op == op then n + 1 else n)
+fn mir_count_all(fs, op, n) = match fs
+    Nil        => n
+    Cons(f, t) => mir_count_all(t, op, mir_count(f.code, op, n))
+fn mir_len_all(fs, n) = match fs
+    Nil        => n
+    Cons(f, t) => mir_len_all(t, n + tg_len(f.code))
+fn mir_has(xs, v) = match xs
+    Nil        => 0
+    Cons(h, t) => if h == v then 1 else mir_has(t, v)
+fn mir_all_in(xs, defs) = match xs
+    Nil        => 1
+    Cons(h, t) => if mir_has(defs, h) == 1 then mir_all_in(t, defs) else 0
+fn mir_use_ok(v, defs) = if v == "" then 1 else mir_has(defs, v)
+fn mir_wf_code(code, defs) = match code
+    Nil        => 1
+    Cons(i, t) => if mir_use_ok(i.a, defs) == 0 or mir_use_ok(i.b, defs) == 0 or mir_all_in(i.xs, defs) == 0 then 0 else if i.dst == "" then mir_wf_code(t, defs) else if mir_has(defs, i.dst) == 1 then 0 else mir_wf_code(t, Cons(i.dst, defs))
+fn mir_wf(fs) = match fs
+    Nil        => 1
+    Cons(f, t) => if mir_wf_code(f.code, mir_pnames(f.ps)) == 1 then mir_wf(t) else 0
+
+## the form, run
+fn mir_goto(code, lab) = match code
+    Nil        => Nil
+    Cons(i, t) => if i.op == "label" and i.l1 == lab then t else mir_goto(t, lab)
+fn mir_get(env, nm) = match env
+    Nil        => 0
+    Cons(h, t) => if h.k == nm then h.v else mir_get(t, nm)
+fn mir_find_fn(fs, nm) = match fs
+    Nil        => {found: 0, fnr: {nm: "", ps: Nil, code: Nil}}
+    Cons(f, t) => if f.nm == nm then {found: 1, fnr: f} else mir_find_fn(t, nm)
+fn mir_bind(ps, vs, env) = match ps
+    Nil        => Nil
+    Cons(p, t) => mir_bind1(p, t, vs, env)
+fn mir_bind1(p, t, vs, env) = match vs
+    Nil        => Nil
+    Cons(v, u) => Cons({k: "%" + p, v: mir_get(env, v)}, mir_bind(t, u, env))
+fn mir_say(out, line) = if out == "" then line else out + "\n" + line
+fn mir_run(code, c, env, fs, out) = match code
+    Nil        => {trapped: 0, val: 0, out: out}
+    Cons(i, t) => if i.op == "const" then mir_run(t, c, Cons({k: i.dst, v: i.n}, env), fs, out)
+        else if i.op == "bin" then mir_run(t, c, Cons({k: i.dst, v: tg_eval_bin(i.nm, mir_get(env, i.a), mir_get(env, i.b))}, env), fs, out)
+        else if i.op == "call" then mir_run_call(i, t, c, env, fs, out)
+        else if i.op == "phi" then mir_run(t, c, Cons({k: i.dst, v: if c.prev == i.l1 then mir_get(env, i.a) else mir_get(env, i.b)}, env), fs, out)
+        else if i.op == "br" then (let to = (if mir_get(env, i.a) != 0 then i.l1 else i.l2) in mir_run(mir_goto(c.all, to), {all: c.all, prev: c.cur, cur: to}, env, fs, out))
+        else if i.op == "jmp" then mir_run(mir_goto(c.all, i.l1), {all: c.all, prev: c.cur, cur: i.l1}, env, fs, out)
+        else if i.op == "ret" then {trapped: 0, val: if i.a == "" then 0 else mir_get(env, i.a), out: out}
+        else if i.op == "trap" then {trapped: 1, val: 3, out: out}
+        else if i.op == "print" then mir_run(t, c, env, fs, mir_say(out, str(mir_get(env, i.a))))
+        else if i.op == "print_text" then mir_run(t, c, env, fs, mir_say(out, i.nm))
+        else mir_run(t, c, env, fs, out)
+fn mir_run_call(i, t, c, env, fs, out) = let lk = mir_find_fn(fs, i.nm) in if lk.found == 0 then {trapped: 1, val: 3, out: out} else let r = mir_run(lk.fnr.code, {all: lk.fnr.code, prev: "", cur: "bb0"}, mir_bind(lk.fnr.ps, i.xs, env), fs, "") in if r.trapped == 1 then {trapped: 1, val: 3, out: out} else mir_run(t, c, Cons({k: i.dst, v: r.val}, env), fs, out)
+fn mir_run_main(fs) = let lk = mir_find_fn(fs, "main") in mir_run(lk.fnr.code, {all: lk.fnr.code, prev: "", cur: "bb0"}, Nil, fs, "")
+fn mir_is_text(p) = match p
+    TStr(s) => 1
+    _       => 0
+fn mir_text_prints(ps, n) = match ps
+    Nil        => n
+    Cons(p, t) => mir_text_prints(t, n + mir_is_text(p))
+fn mir_b(x) = if x == 1 then "true" else "false"
+## a function of the program named `main` would be taken for the function of the prints
+fn mir_no_main(fns) = match fns
+    Nil        => 1
+    Cons(f, t) => if f.nm == "main" then 0 else mir_no_main(t)
+
+fn lume_mir_lower(triple, src) = let tp = target_parse_triple(triple) in if tp.valid == 0 then "{\"ok\":false,\"error\":\"" + tp.diag + "\"}" else let r = target_compile(triple, src) in if r.ok == 0 then "{\"ok\":false,\"error\":\"" + ui_jesc(r.diag) + "\"}" else
+    let parsed = tg_parse_prog(tg_lex(src, 0, count(src))) in
+    if mir_no_main(parsed.fns) == 0 then "{\"ok\":false,\"error\":\"[T0900] error: a function named 'main' is outside the LumeMIR fragment (the prints of the program are lowered as @main)\"}" else
+    let ifns = tg_instrument_all(parsed.fns, parsed.fns, tg_calls(tp, parsed.prints)) in
+    let fs = mir_prog(ifns, parsed.prints) in
+    let wf = mir_wf(fs) in
+    let got = mir_run_main(fs) in
+    let want = tg_eval_prints_str(parsed.prints, ifns, "", 0) in
+    let agree = (if got.trapped == want.trapped and got.out == want.out then 1 else 0) in
+    let texts = mir_text_prints(parsed.prints, 0) in
+    let k32 = if tp.fmt == "pe64" then win64_pe_kernel32_import_table_hex() else "" in
+    "{\"ok\":" + mir_b(if wf == 1 and agree == 1 then 1 else 0) + ",\"ir\":\"LumeMIR-v1\",\"target\":\"" + tp.triple + "\",\"isa\":\"" + tp.isa + "\",\"functions\":" + str(tg_len(fs)) + ",\"blocks\":" + str(mir_count_all(fs, "label", 0)) + ",\"instructions\":" + str(mir_len_all(fs, 0) - mir_count_all(fs, "label", 0)) + ",\"phi_nodes\":" + str(mir_count_all(fs, "phi", 0)) + ",\"calls\":" + str(mir_count_all(fs, "call", 0)) + ",\"contract_traps\":" + str(mir_count_all(fs, "trap", 0)) + ",\"single_assignment_holds\":" + mir_b(wf) + ",\"heap_values\":0,\"adt_lowered\":false,\"record_lowered\":false,\"string_lowered\":" + mir_b(if texts > 0 then 1 else 0) + ",\"closure_lowered\":false,\"win64_kernel32_imports\":" + (if k32 != "" then "true" else "false") + ",\"guards_elided\":" + str(r.guards_elided) + ",\"ssa_trapped\":" + mir_b(got.trapped) + ",\"ssa_outputs\":\"" + ui_jesc(got.out) + "\",\"reference_trapped\":" + mir_b(want.trapped) + ",\"reference_outputs\":\"" + ui_jesc(want.out) + "\",\"ssa_agrees_with_reference\":" + mir_b(agree) + ",\"ssa_ir\":\"" + ui_jesc(mir_txt(fs, "")) + "\",\"binary_hex_len\":" + str(count(r.hex) + count(k32)) + "}"
 
 fn tg_crc32_bit(crc, k) = if k >= 8 then crc else tg_crc32_bit(if bit_and(crc, 1) == 1 then bit_xor(bit_shr(crc, 1), 3988292384) else bit_shr(crc, 1), k + 1)
 fn tg_crc32_loop(bs, crc) = match bs
@@ -1556,6 +1705,16 @@ fn w12_front_check(src) = let lumec = w12_find_lumec() in if lumec == "" then "[
 fn w12_target_tool_reply(tr, src) = let fe = w12_front_check(src) in let kr = w12_target_reply(tr, src) in if slice(kr, 0, 4) == "ERR:" then kr else if fe != "" then "ERR:" + fe else kr
 fn test_t16b_an_unsafe_function_is_compiled_as_any() = let a = w12_target_reply("riscv64-none-elf", "fn sq(x: int) -> int = x * x\nprint sq(12)\n") in let b = w12_target_reply("riscv64-none-elf", "unsafe fn sq(x: int) -> int = x * x\nprint sq(12)\n") in let c = w12_target_reply("riscv64-none-elf", "pub unsafe fn sq(x: int) -> int = x * x\nprint sq(12)\n") in slice(a, 0, 16) == "HEX:0:7f454c4602" and b == a and c == a
 fn test_t16_certified_aarch64_and_riscv_kernel_targets() = let src = "fn sq(x: int) -> int requires x >= 0 ensures result >= 0 = x * x\nprint sq(12)\n" in let a = w12_target_reply("aarch64-linux-gnu", src) in let r32 = w12_target_reply("riscv32-none-elf", src) in let rb = w12_target_reply("riscv32-none-bin", src) in let r64 = w12_target_reply("riscv64-none-elf", src) in let bad = w12_target_reply("aarch64-elf", "fn f(xs) = count(xs)\nprint f(1)\n") in if slice(a, 0, 14) == "HEX:0:7f454c46" and slice(a, 42, 46) == "b700" and slice(r32, 0, 16) == "HEX:0:7f454c4601" and slice(r32, 42, 46) == "f300" and slice(r64, 0, 16) == "HEX:0:7f454c4602" and slice(rb, 0, 14) == "HEX:0:37410800" and slice(bad, 0, 11) == "ERR:[T0901]" and w12_target_kind("riscv64-linux-elf") == "" then 1 else 0
+
+## the MIR is the SSA form of the program: an `if` is a branch and a phi, a contract that stays is a branch to a trap,
+## the text is the same for every target, and the form run here prints what the reference evaluator prints
+fn mirt_a() = "fn pick(x: int, lo: int) -> int = let d = x - lo in if d < 0 then lo else x * 2\nfn twice(x: int) -> int requires x >= 0 ensures result >= x = pick(x, 3) + pick(x, 9)\nprint twice(5)\nprint twice(1)\n"
+fn mirt_b() = "fn half(x: int) -> int requires x >= 0 = x / 2\nprint half(9)\nprint half(0 - 4)\nprint half(8)\n"
+fn test_t18_mir_is_the_ssa_form_of_the_program() = let a = lume_mir_lower("x86_64-linux-elf", mirt_a()) in let a2 = lume_mir_lower("riscv64-linux-elf", mirt_a()) in let b = lume_mir_lower("x86_64-linux-elf", mirt_b()) in let pa = tg_parse_prog(tg_lex(mirt_a(), 0, count(mirt_a()))) in let fa = mir_prog(pa.fns, pa.prints) in let ra = mir_run_main(fa) in if tg_str_has(a, "\"ok\":true") == 1 and tg_str_has(a, "\"functions\":3,") == 1 and tg_str_has(a, "\"phi_nodes\":1,") == 1 and tg_str_has(a, "\"calls\":4,") == 1 and tg_str_has(a, "\"ssa_outputs\":\"19\\n12\"") == 1 and tg_str_has(a, "\"ssa_agrees_with_reference\":true") == 1 and tg_str_has(a, "= mir.phi [bb1: %lo], [bb2: ") == 1 and tg_str_has(a, "mir.call @pick(%x, ") == 1 and nk_field_text(a, "ssa_ir") == nk_field_text(a2, "ssa_ir") and nk_field_text(a, "ssa_ir") != "" and tg_str_has(a, "\"isa\":\"x86_64\"") == 1 and tg_str_has(a2, "\"isa\":\"riscv64\"") == 1 and ra.trapped == 0 and ra.out == "19\n12" and mir_wf(fa) == 1 and mir_count_all(fa, "phi", 0) == 1 and tg_str_has(b, "\"ok\":true") == 1 and tg_str_has(b, "\"ssa_trapped\":true,\"ssa_outputs\":\"4\",\"reference_trapped\":true,\"reference_outputs\":\"4\"") == 1 and tg_str_has(b, "mir.trap 3") == 1 and tg_str_has(b, "\"contract_traps\":1,") == 1 and tg_str_has(a, nk_field_text(b, "ssa_ir")) == 0 then 1 else 0
+fn nk_field_text(json, key) = let pat = "\"" + key + "\":\"" in let k = tg_find_sub(json, pat, 0) in if k < 0 then "" else let a = k + count(pat) in slice(json, a, tg_find_sub(json, "\",\"binary_hex_len\"", a))
+fn tg_find_sub(s, sub, i) = if i < 0 or i + count(sub) > count(s) then 0 - 1 else if slice(s, i, i + count(sub)) == sub then i else tg_find_sub(s, sub, i + 1)
+## a value used before it is assigned, or assigned twice, is not the form
+fn test_t18_mir_rules_refuse_a_wrong_form() = let good = Cons({nm: "f", ps: Cons("x", Nil), code: Cons(mir_ins_l("label", "", "bb0", ""), Cons({op: "bin", dst: "%0", a: "%x", b: "%x", nm: "+", l1: "", l2: "", n: 0, xs: Nil}, Cons(mir_ins("ret", "", "%0", ""), Nil)))}, Nil) in let twice = Cons({nm: "f", ps: Cons("x", Nil), code: Cons(mir_ins_n("const", "%0", "", 1), Cons(mir_ins_n("const", "%0", "", 2), Nil))}, Nil) in let early = Cons({nm: "f", ps: Nil, code: Cons(mir_ins("ret", "", "%7", ""), Nil)}, Nil) in if mir_wf(good) == 1 and mir_wf(twice) == 0 and mir_wf(early) == 0 then 1 else 0
 
 fn target_main() = target_cli_dispatch(readall())
 
