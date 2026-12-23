@@ -464,6 +464,15 @@ law implicacao_clamp(x: int, lo: int, hi: int) =
   qualquer outra, e de uma que altera o seu buffer, e um valor novo em cada lugar em que e escrita: `next() == next()` e
   `runtime_checked`, nunca `proven`, e um certificado que diga o contrario e rejeitado por `lume verify-cert`. `x - x == 0` sobre
   f64 tambem nao e provado (NaN).
+- O que o provador decide desde 2026.51.28 (cada passo e conferido de novo pelo kernel do `lume certify`): uma clausula sobre uma
+  soma quando as duas partes tem limites proprios e as constantes da eliminacao passam de 64 bits; o sinal de um produto sob `/` e
+  `%` (`v * (a - b) / 10000 >= 0`); uma funcao chamada cujo corpo e um `let` em volta de um `if`, e uma cadeia de tres chamadas;
+  uma lei com tipos escritos nos parametros num programa que tem `impl` de um operador; paridade (`i % 2 == 1` e `i >= 4` dao
+  `i >= 5`); uma lei que chama uma funcao cujo `if` testa um resto; um teste que ele nao le (dois textos comparados): os dois lados
+  tem de valer sem ele; o resultado de `buf_len`, `count` (de 0 para cima), `buf_get` (0 a 255) e `buf_bits_write` (a proxima
+  posicao ou -1). Continua fora: uma clausula sobre o resultado de uma recursao sobre um indice (precisa de `terminates` ou
+  `@bound` na chamada de si mesma), lacos sobre buffers, uma tabela comparada entrada por entrada, resultados `T ! E`, entrada e
+  saida. `docs/64-unproven-obligations.md` lista cada linha dessas no repositorio com o motivo.
 - Produtos limitados (QF_NIA por relaxacao): `x * y` com os dois fatores limitados nos `requires` fica preso
   pelas quatro desigualdades de McCormick: `dt * taxa / 1000` com `dt <= 60000` e `taxa <= 10000000000` prova
   `result <= 600000000000` (`lume prove`, e `lume certify` emite o selo); fator sem limite ou limite falso continua
@@ -1182,7 +1191,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                        algebrico multi-etapas `addq`/`xorq`/`subq` em `lprotect.src`, `[W0002]`)
 - `use lgenesis`       Sintetizador autonomo full-stack para 8 alvos simultaneos
 - `use lsentience`     Motor Transcendente (Computacao Quantica, DNA, HDC, DEQ, LLM-Forge, Triade)
-- `use lume_llm_core`  Nucleo Soberano LLM 1-Bit/Ternario e Roteador Hibrido em 3 Camadas (`21/21` provas):
+- `use lume_llm_core`  Nucleo Soberano LLM 1-Bit/Ternario e Roteador Hibrido em 3 Camadas (`31/31` provas):
                        MAC inteiro zero-float PrismML `Bonsai` 1-bit (`{-1, +1}`) e `BitNet b1.58`
                        ternario (`{-1, 0, +1}`) + empacotamento de 5 trits por byte (`3^5 = 243 <= 255`),
                        recorrencia de espaco de estados $O(1)$ Liquid AI `LFM3` + codec de audio 24 kHz
@@ -1619,7 +1628,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 - `omniroute_guard` (`8/8` provas `QF_LIA`): Roteador multi-provedor LLM e gateway de pagamento com failover.
 - `brasil_public_id` (`9/9` provas `QF_LIA`): CPF, PIS/PASEP, Titulo Eleitoral e CNPJ Alfanumerico RFB/SERPRO Julho 2026 (`ord(ch) - 48`).
 - `zero_breach_forensics` (`8/8` provas `QF_LIA`): Scanner forense anti-spyware (Pegasus/Predator/Candiru) e IOC STIX 2.1.
-- `sovereign_llm_router` (`20/20` provas `QF_LIA`): MAC 1-Bit/Ternario, audio `LFM3` LiquidCodec 24 kHz, guarda SSD `Colibri` MoE e roteador hibrido 3-tier.
+- `sovereign_llm_router` (`25/25` provas `QF_LIA`): MAC 1-Bit/Ternario, audio `LFM3` LiquidCodec 24 kHz, guarda SSD `Colibri` MoE e roteador hibrido 3-tier.
 
 ## 6.4 Integracoes de IDE (`editors/`)
 - `editors/vscode-lume/`: Extensao VS Code (`extension.js` + `lsp_bridge.src` com `7/7` provas `QF_LIA`)
@@ -2066,8 +2075,8 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume singularity|ote|transition-engine [alvo]      Motor Dinamico de Transicao de 2a Ordem, Fronteira Omega e Bayes-SPC/CPM/k-Anonymity em `lchameleon.src` (`ote_select_damping_regime`..`ote_diagnose_primary_code`, `spc_beta_binomial_posterior_num`, `spc_cusum_upper_step_milli`, `ops_cpm_total_float_hours`, `analytics_k_anonymity_release_ok`, `analytics_pava_monotonic_pair_hi`)
   lume net-sentinel|iec62443|conduite|omega-mesh [a] NetSentinel IEC 62443, Conduite HA e Sovereign Mesh/Raft/DHT/TOFU em `std.net` (`iec62443_purdue_conduit_ok`..`ot_finite_sentinel_clamp`, `conduit_admin_timeout_ok`, `conduit_ha_failover_parity_ok`, `ot_goose_state_transition_code`, `netsentinel_posture_traffic_confirmed`, `mesh_atomic_dual_rate_deduct`, `mesh_dht_healing_rank`, `mesh_raft_quorum_ok`, `mesh_tofu_verify_code`, `mesh_channel_mux_quota_ok`)
   lume lumeputer|lumepu|qwenputer [alvo]             LumePuter & LumePU VM Compilada nos Pesos `RV32IM_Zba` + Bignum + NPU Vetorial/Matricial (`VDOT`/`SMAQA`/`VX VMAT`) & RAM `Gated DeltaNet` em `lchameleon.src` (`lumeputer_swiglu_exact_relu_unit`..`lumeputer_compile_rv32_vx_to_weights_layers`)
-  lume run compiler/stage1/lume_llm_core.src         Nucleo Soberano LLM 1-Bit/Ternario, Audio LFM3 LiquidCodec, Guarda MoE Colibri e Roteador 3-Tier (`21/21` provas)
-  lume run examples/apps/sovereign_llm_router/main.src Roteador LLM Hibrido Edge/Local/Cloud e Oraculo Anti-Alucinacao de Precos (`20/20` provas)
+  lume run compiler/stage1/lume_llm_core.src         Nucleo Soberano LLM 1-Bit/Ternario, Audio LFM3 LiquidCodec, Guarda MoE Colibri e Roteador 3-Tier (`31/31` provas)
+  lume run examples/apps/sovereign_llm_router/main.src Roteador LLM Hibrido Edge/Local/Cloud e Oraculo Anti-Alucinacao de Precos (`25/25` provas)
   lume os-control / bios-core / web-research / crypto-engine
   lume sensory-cortex / multimodal / file-indexer / interface / self-build
   lume wireshark / switch-fabric / scada-ics / modbus / dnp3 / iec104 / iec61850
