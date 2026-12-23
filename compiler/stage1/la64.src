@@ -1,0 +1,1530 @@
+## la64.src -- the native AArch64 Linux back end: the whole language on `--target aarch64-linux-elf`.
+##
+## `la64 PROGRAM.s [-o OUT] [--map FILE]` reads the text that `lumec` writes for x86-64 Linux (a closed set of instructions: the ones
+## of the code generator and of `lumec --raw`, about 260 forms) and writes a static ELF64 EM_AARCH64 executable. Every instruction
+## is translated by itself: registers one to one, the flags by what reads them, the calls as `bl` with the return address kept
+## where the program looks for it, scalar SSE and the vector words as NEON, x87 as the soft 80-bit float of the layer. What it does
+## not know is refused with its line: nothing is left out in silence.
+##
+## THE LAYER (compiler/stage1/rt/rt_a64.src, Lume, compiled by `lumec --raw` and kept in a64_layer.src) is what an x86-64 Linux
+## program expects of its kernel: the numbers and the structures of the system calls, the frames of the signals, the x87.
+##
+## REGISTERS
+##   rax x8   rcx x3   rdx x2   rbx x19  rsp x28  rbp x29  rsi x1   rdi x0
+##   r8  x4   r9  x5   r10 x9   r11 x10  r12 x20  r13 x21  r14 x22  r15 x23      xmm0..15 v0..v15
+##   x16 an address, x17 a value, x14 an immediate, x15 a large displacement, x30 the link, v16..v19 scratch
+## The stack pointer of the program is x28, not SP: AArch64 wants SP on 16 bytes at every access and the code pushes 8. SP
+## stays on a region of its own, where the kernel writes the frame of a signal.
+##
+## FLAGS. C of the machine is "no borrow" (the opposite of CF) wherever a branch reads it, and the carry itself for `adc`: a pass
+## from the end says which bits are read after each instruction (`aa_live`), the producer makes those and nothing else.
+##
+## MEMORY. .rodata (read only) at 4 MiB, then .bss (no execute), then the code (no write), each on a boundary of 64 KiB: a
+## kernel with pages of 4, 16 or 64 KiB loads the same file. The addresses of data are known when the code is written.
+
+use a64_layer
+use text
+
+## --- the words of the text ----------------------------------------------------------------------------------------------------------
+fn aa_regs() = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15 eax ecx edx ebx esp ebp esi edi r8d r9d r10d r11d r12d r13d r14d r15d ax cx dx bx sp bp si di r8w r9w r10w r11w r12w r13w r14w r15w al cl dl bl spl bpl sil dil r8b r9b r10b r11b r12b r13b r14b r15b xmm0 xmm1 xmm2 xmm3 xmm4 xmm5 xmm6 xmm7 xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15 rip st "
+## name, class, a number in base 16, a number in base 10
+fn aa_ops1() = "movq 1 0 3 movabsq 1 0 3 movl 1 0 2 movw 1 0 1 movb 1 0 0 movzbq 2 0 3 movzwq 2 1 3 movzbl 2 0 2 movzwl 2 1 2 movslq 3 2 3 movsbq 3 0 3 movswq 3 1 3 leaq 4 0 3 addq 5 0 3 addl 5 0 2 orq 5 1 3 orl 5 1 2 adcq 5 2 3 sbbq 5 3 3 andq 5 4 3 andl 5 4 2 subq 5 5 3 subl 5 5 2 xorq 5 6 3 xorl 5 6 2 cmpq 5 7 3 cmpl 5 7 2 cmpw 5 7 1 cmpb 5 7 0 testq 5 8 3 testl 5 8 2 testw 5 8 1 testb 5 8 0 salq 6 0 3 sall 6 0 2 shlq 6 0 3 shll 6 0 2 shrq 6 1 3 shrl 6 1 2 sarq 6 2 3 sarl 6 2 2 rorq 6 3 3 rorl 6 3 2 rolq 6 4 3 roll 6 4 2 incq 7 0 3 incl 7 0 2 decq 7 1 3 decl 7 1 2 negq 7 2 3 negl 7 2 2 notq 7 3 3 notl 7 3 2 pushq 8 0 3 popq 9 0 3 call 10 0 0 jmp 11 0 0 ret 15 0 0 "
+fn aa_ops2() = "je 12 0 1 jz 12 0 1 jne 12 1 1 jnz 12 1 1 jc 12 3 4 jb 12 3 4 jnae 12 3 4 jnc 12 2 4 jae 12 2 4 jnb 12 2 4 js 12 4 2 jns 12 5 2 jo 12 6 8 jno 12 7 8 ja 12 8 5 jnbe 12 8 5 jbe 12 9 5 jna 12 9 5 jge 12 A 10 jnl 12 A 10 jl 12 B 10 jnge 12 B 10 jg 12 C 11 jnle 12 C 11 jle 12 D 11 jng 12 D 11 sete 13 0 1 setz 13 0 1 setne 13 1 1 setnz 13 1 1 setb 13 3 4 setc 13 3 4 setae 13 2 4 setnc 13 2 4 sets 13 4 2 setns 13 5 2 seto 13 6 8 setno 13 7 8 seta 13 8 5 setbe 13 9 5 setge 13 A 10 setl 13 B 10 setg 13 C 11 setle 13 D 11 cmove 14 0 1 cmovz 14 0 1 cmovne 14 1 1 cmovnz 14 1 1 cmovb 14 3 4 cmovc 14 3 4 cmovae 14 2 4 cmovnc 14 2 4 cmovs 14 4 2 cmovns 14 5 2 cmovo 14 6 8 cmovno 14 7 8 cmova 14 8 5 cmovbe 14 9 5 cmovge 14 A 10 cmovl 14 B 10 cmovg 14 C 11 cmovle 14 D 11 "
+fn aa_ops3() = "imulq 16 0 3 mulq 17 0 3 divq 18 0 3 idivq 19 0 3 cqto 20 0 3 syscall 21 0 0 xchgq 22 0 3 xaddq 23 0 3 cmpxchgq 24 0 3 bsrq 25 0 3 bswapq 26 0 3 bswapl 26 0 2 movdqu 27 0 4 movdqa 27 0 4 movups 27 0 4 movupd 27 0 4 movaps 27 0 4 movapd 27 0 4 movsd 28 0 3 movss 28 0 2 mfence 51 0 0 lfence 51 0 0 sfence 51 0 0 pause 52 0 0 rdtsc 53 0 0 cpuid 54 0 0 nop 55 0 0 lock 56 0 0 cli 50 0 0 sti 50 0 0 hlt 50 0 0 inb 50 0 0 inw 50 0 0 inl 50 0 0 outb 50 0 0 outw 50 0 0 outl 50 0 0 rdmsr 50 0 0 wrmsr 50 0 0 lidt 50 0 0 lgdt 50 0 0 ltr 50 0 0 invlpg 50 0 0 iretq 50 0 0 ud2 50 0 0 int 57 0 0 swapgs 50 0 0 sysretq 50 0 0 "
+## 29 scalar floats (the instruction for doubles, bit 0 of the last number: singles), 30 packed floats, 31 one NEON instruction (1: operands
+## the other way round), 32 and on: see aa_simd
+fn aa_ops4() = "addsd 29 1E602800 0 subsd 29 1E603800 0 mulsd 29 1E600800 0 divsd 29 1E601800 0 addss 29 1E202800 1 subss 29 1E203800 1 mulss 29 1E200800 1 divss 29 1E201800 1 sqrtsd 33 1E61C000 0 sqrtss 33 1E21C000 1 addpd 30 4E60D400 0 subpd 30 4EE0D400 0 mulpd 30 6E60DC00 0 divpd 30 6E60FC00 0 addps 30 4E20D400 1 subps 30 4EA0D400 1 mulps 30 6E20DC00 1 divps 30 6E20FC00 1 maxpd 32 0 0 minpd 32 1 0 maxps 32 0 1 minps 32 1 1 ucomisd 34 0 0 comisd 34 0 0 ucomiss 34 0 1 cvtsi2sdq 35 0 0 cvttsd2siq 36 0 0 cvtsd2siq 36 1 0 cvtsd2ss 37 1E624000 0 cvtss2sd 37 1E22C000 0 cvtpd2ps 38 0E616800 0 cvtps2pd 38 0E617800 0 "
+fn aa_ops5() = "paddb 31 4E208400 0 paddw 31 4E608400 0 paddd 31 4EA08400 0 paddq 31 4EE08400 0 psubb 31 6E208400 0 psubw 31 6E608400 0 psubd 31 6EA08400 0 psubq 31 6EE08400 0 paddsb 31 4E200C00 0 paddsw 31 4E600C00 0 paddusb 31 6E200C00 0 paddusw 31 6E600C00 0 psubsb 31 4E202C00 0 psubsw 31 4E602C00 0 psubusb 31 6E202C00 0 psubusw 31 6E602C00 0 pavgb 31 6E201400 0 pavgw 31 6E601400 0 pmaxub 31 6E206400 0 pminub 31 6E206C00 0 pmaxsw 31 4E606400 0 pminsw 31 4E606C00 0 pcmpeqb 31 6E208C00 0 pcmpeqw 31 6E608C00 0 pcmpeqd 31 6EA08C00 0 pcmpgtb 31 4E203400 0 pcmpgtw 31 4E603400 0 pcmpgtd 31 4EA03400 0 pmullw 31 4E609C00 0 pand 31 4E201C00 0 andpd 31 4E201C00 0 andps 31 4E201C00 0 pandn 31 4E601C00 1 por 31 4EA01C00 0 orpd 31 4EA01C00 0 pxor 31 6E201C00 0 xorpd 31 6E201C00 0 xorps 31 6E201C00 0 punpcklbw 31 4E003800 0 punpcklwd 31 4E403800 0 punpckldq 31 4E803800 0 punpcklqdq 31 4EC03800 0 punpckhbw 31 4E007800 0 punpckhwd 31 4E407800 0 punpckhdq 31 4E807800 0 punpckhqdq 31 4EC07800 0 "
+fn aa_ops6() = "pmulhuw 39 0 0 pmaddwd 39 1 0 pmuludq 39 2 0 psadbw 39 3 0 packssdw 39 4 0 packuswb 39 5 0 packsswb 39 6 0 pshufd 40 0 0 pshuflw 40 1 0 pshufhw 40 2 0 psllw 41 0 1 pslld 41 0 2 psllq 41 0 3 psrlw 41 1 1 psrld 41 1 2 psrlq 41 1 3 psraw 41 2 1 psrad 41 2 2 pslldq 42 0 0 psrldq 42 1 0 pshufb 49 0 0 palignr 49 0 0 pblendw 49 0 0 pclmulqdq 49 0 0 aesenc 49 0 0 aesenclast 49 0 0 aesdec 49 0 0 aesdeclast 49 0 0 aesimc 49 0 0 aeskeygenassist 49 0 0 sha256msg1 49 0 0 sha256msg2 49 0 0 sha256rnds2 49 0 0 "
+fn aa_ops7() = "fldt 45 1 0 fstpt 45 2 0 fldl 45 3 0 fstpl 45 4 0 fildq 45 5 0 fistpq 45 6 0 fldcw 45 7 0 fnstcw 45 8 0 fld1 45 9 0 fldl2e 45 A 0 fldlg2 45 B 0 fldln2 45 C 0 faddp 45 D 0 fmulp 45 E 0 fchs 45 F 0 fcos 45 10 0 fsin 45 11 0 fptan 45 12 0 fpatan 45 13 0 frndint 45 14 0 fscale 45 15 0 f2xm1 45 16 0 fyl2x 45 17 0 fdivrp 45 18 0 fdivp 45 19 0 fsubrp 45 1A 0 fsubp 45 1B 0 fstp 45 1C 0 fldz 45 1D 0 "
+fn aa_words() = aa_regs() + aa_ops1() + aa_ops2() + aa_ops3() + aa_ops4() + aa_ops5() + aa_ops6() + aa_ops7()
+
+## --- the state: cells of 64 bits ----------------------------------------------------------------------------------------------------
+fn sc(g, i) = buf_get_u64le(g.st, i * 8)
+fn ss(g, i, v) = buf_set_u64le(g.st, i * 8, v)
+fn c_items() = 0
+fn c_syms() = 1
+fn c_ro() = 2
+fn c_bss() = 3
+fn c_pos() = 4
+fn c_fix() = 5
+fn c_sec() = 6
+fn c_line() = 7
+fn c_fall() = 8
+fn c_rel() = 9
+fn c_dig() = 10          # 10..19: the last definition of the label 0..9, 20..29: the one a forward reference waits for
+fn c_robase() = 30
+fn c_bssbase() = 31
+fn c_text() = 32
+fn c_pend() = 33         # places that wait for a label nearby
+fn c_old() = 34          # the first of them
+fn c_pq() = 35
+fn c_nop() = 37          # operands of the line being read
+fn c_o() = 40            # 40.. operand: what it is, its number; 3 of them
+
+fn aa_die(g, line, msg) = ctfail("la64: " + msg + (if line > 0 then " (line " + str(line) + " of the assembly" + (if line <= sc(g, 60) then ", in the layer" else "") + ": " + aa_line_text(g, line) + ")" else "") + "\n")
+fn aa_line_text(g, line) = let a = aa_line_at(g, 0, 1, line) in slice(g.src, a, aa_eol(g, a))
+fn aa_line_at(g, i, k, line) = if k >= line or i >= g.n then i else aa_line_at(g, aa_eol(g, i) + 1, k + 1, line)
+fn aa_eol(g, i) = if i >= g.n then g.n else if ord_at(g.src, i) == 10 then i else aa_eol(g, i + 1)
+
+## --- names: every word of the text once ---------------------------------------------------------------------------------------------
+## cells of a name: 0 where it is written, 1 its length, 2 section (0 none, 1 code, 2 .rodata, 3 .bss), 3 offset, 4 marks (1: called), 5 the
+## flags it reads, 6 places waiting nearby, 7 the last jump to it kept in an island + 1, 8 its hash, 9 the line that defines it
+fn sy(g, id, k) = buf_get_u64le(g.sy, (id * 10 + k) * 8)
+fn sz(g, id, k, v) = buf_set_u64le(g.sy, (id * 10 + k) * 8, v)
+fn aa_hash(s, a, b, h) = if a >= b then h else aa_hash(s, a + 1, b, bit_and(h * 131 + ord_at(s, a), 1099511627775))
+fn aa_same(s, a, p, n) = if n <= 0 then true else if ord_at(s, a) != ord_at(s, p) then false else aa_same(s, a + 1, p + 1, n - 1)
+fn aa_name(g, a, b) = let h = aa_hash(g.src, a, b, 7) in aa_find(g, a, b, h, bit_and(bit_xor(h, bit_shr(h, 17)), g.mask))
+fn aa_find(g, a, b, h, i) =
+    let id = buf_get_u64le(g.ht, i * 8) in
+    if id == 0 then
+        aa_newname(g, a, b, h, i)
+    else if sy(g, id, 8) == h and sy(g, id, 1) == b - a and aa_same(g.src, a, sy(g, id, 0), b - a) then
+        id
+    else
+        aa_find(g, a, b, h, bit_and(i + 1, g.mask))
+fn aa_newname(g, a, b, h, i) =
+    let id = sc(g, c_syms()) + 1 in
+    let z0 = (if (id + 2) * 80 > buf_len(g.sy) then aa_die(g, sc(g, c_line()), "too many names") else 0) in
+    let z1 = ss(g, c_syms(), id) in
+    let z2 = buf_set_u64le(g.ht, i * 8, id) in
+    let z3 = sz(g, id, 0, a) in
+    let z4 = sz(g, id, 1, b - a) in
+    let z5 = sz(g, id, 8, h) in
+    id
+fn aa_text(g, id) = slice(g.src, sy(g, id, 0), sy(g, id, 0) + sy(g, id, 1))
+## a name without a text of its own (the labels 1: 2: of the assembly)
+fn aa_anon(g) = let id = sc(g, c_syms()) + 1 in let z0 = (if (id + 2) * 80 > buf_len(g.sy) then aa_die(g, sc(g, c_line()), "too many names") else 0) in let z1 = ss(g, c_syms(), id) in let z2 = sz(g, id, 3, 0 - 1) in id
+fn aa_sym(g, s) = aa_find_text(g, s, aa_hash(s, 0, count(s), 7))
+fn aa_find_text(g, s, h) = aa_ft(g, s, h, bit_and(bit_xor(h, bit_shr(h, 17)), g.mask))
+fn aa_ft(g, s, h, i) = let id = buf_get_u64le(g.ht, i * 8) in if id == 0 then ctfail("la64: the name " + s + " is not in the program\n") else if sy(g, id, 8) == h and aa_text(g, id) == s then id else aa_ft(g, s, h, bit_and(i + 1, g.mask))
+
+## the first line of the text: the words above, so that a register and an instruction are the numbers of their names
+fn aa_namec(c) = (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or (c >= 65 and c <= 90) or c == 46
+fn aa_nend(g, i) = if i < g.n and aa_namec(ord_at(g.src, i)) then aa_nend(g, i + 1) else i
+fn aa_init_regs(g, i, k) = if k >= 82 then i else let e = aa_nend(g, i) in let id = aa_name(g, i, e) in aa_init_regs(g, e + 1, k + 1)
+fn aa_hexv(s, i, e, v) = if i >= e then v else let c = ord_at(s, i) in aa_hexv(s, i + 1, e, v * 16 + (if c >= 65 then c - 55 else c - 48))
+fn aa_decv(s, i, e, v) = if i >= e then v else aa_decv(s, i + 1, e, v * 10 + ord_at(s, i) - 48)
+fn aa_init_ops(g, i) =
+    if ord_at(g.src, i) == 10 then
+        i + 1
+    else
+        let e = aa_nend(g, i) in
+        let id = aa_name(g, i, e) in
+        let e1 = aa_nend(g, e + 1) in
+        let e2 = aa_nend(g, e1 + 1) in
+        let e3 = aa_nend(g, e2 + 1) in
+        let z1 = buf_set_u64le(g.oi, id * 24, aa_decv(g.src, e + 1, e1, 0)) in
+        let z2 = buf_set_u64le(g.oi, id * 24 + 8, aa_hexv(g.src, e1 + 1, e2, 0)) in
+        let z3 = buf_set_u64le(g.oi, id * 24 + 16, aa_decv(g.src, e2 + 1, e3, 0)) in
+        let z4 = ss(g, 61, id) in
+        aa_init_ops(g, e3 + 1)
+fn oc(g, id) = buf_get_u64le(g.oi, id * 24)
+fn op1(g, id) = buf_get_u64le(g.oi, id * 24 + 8)
+fn op2(g, id) = buf_get_u64le(g.oi, id * 24 + 16)
+
+## --- operands -----------------------------------------------------------------------------------------------------------------------
+## what an operand is, in one number: kind in bits 0..3, size of a register (log 2) in 4..7, register in 8..12, base in 13..17, index in 18..22,
+## scale (log 2) in 23..24, name from 25 on. Base 31: none; 30: rip; index 31: none
+## kinds: 1 register, 2 immediate, 3 memory, 4 xmm, 5 st(i), 6 label, 7 *register, 8 a register or a segment only a kernel reaches, 9 *memory
+fn k_of(d) = bit_and(d, 15)
+fn d_size(d) = bit_and(bit_shr(d, 4), 15)
+fn d_reg(d) = bit_and(bit_shr(d, 8), 31)
+fn d_base(d) = bit_and(bit_shr(d, 13), 31)
+fn d_idx(d) = bit_and(bit_shr(d, 18), 31)
+fn d_sc(d) = bit_and(bit_shr(d, 23), 3)
+fn d_sym(d) = bit_shr(d, 25)
+fn aa_xreg(n) = if n < 4 then (if n == 0 then 8 else if n == 1 then 3 else if n == 2 then 2 else 19) else if n < 8 then (if n == 4 then 28 else if n == 5 then 29 else if n == 6 then 1 else 0) else if n < 12 then (if n == 8 then 4 else if n == 9 then 5 else if n == 10 then 9 else 10) else n + 8
+fn aa_op(g, k, d, v) = let z = ss(g, c_o() + k * 2, d) in ss(g, c_o() + k * 2 + 1, v)
+fn aa_sp(g, i) = if i < g.n and (ord_at(g.src, i) == 32 or ord_at(g.src, i) == 9) then aa_sp(g, i + 1) else i
+## a number of the text as a 64-bit word: one from 2^63 to 2^64 - 1 is the same bits below zero
+fn aa_wide(q, d) = if q > 922337203685477580 or (q == 922337203685477580 and d > 7) then (q - 922337203685477580) * 10 + (d - 8) + (0 - 9223372036854775807 - 1) else q * 10 + d
+fn aa_num(g, i, neg) =
+    let s = g.src in
+    if ord_at(s, i) == 48 and i + 1 < g.n and ord_at(s, i + 1) == 120 then
+        aa_numx(g, i + 2, 0, neg)
+    else
+        aa_numd(g, i, 0, neg)
+fn aa_numd(g, i, v, neg) =
+    let c = (if i < g.n then ord_at(g.src, i) else 0) in
+    if c >= 48 and c <= 57 then aa_numd(g, i + 1, aa_wide(v, c - 48), neg)
+    else let z = ss(g, 50, if neg == 1 then 0 -% v else v) in i
+fn aa_numx(g, i, v, neg) =
+    let c = (if i < g.n then ord_at(g.src, i) else 0) in
+    let d = (if c >= 48 and c <= 57 then c - 48 else if c >= 97 and c <= 102 then c - 87 else if c >= 65 and c <= 70 then c - 55 else 0 - 1) in
+    if d >= 0 then aa_numx(g, i + 1, bit_or(bit_shl(v, 4), d), neg)
+    else let z = ss(g, 50, if neg == 1 then 0 -% v else v) in i
+fn aa_digit(c) = c >= 48 and c <= 57
+
+fn aa_reg_operand(g, i, k) =
+    let e = aa_nend(g, i) in
+    let c = (if e < g.n then ord_at(g.src, e) else 0) in
+    if c == 58 then
+        let z = aa_op(g, k, 8, 0) in aa_skip_op(g, e, 0)
+    else
+        let id = aa_name(g, i, e) in
+        if id <= 64 then
+            let z = aa_op(g, k, 1 + bit_shl(3 - (id - 1) / 16, 4) + bit_shl(aa_xreg((id - 1) % 16), 8), 0) in e
+        else if id <= 80 then
+            let z = aa_op(g, k, 4 + bit_shl(4, 4) + bit_shl(id - 65, 8), 0) in e
+        else if id == 82 then
+            (if c == 40 then let z = aa_op(g, k, 5, ord_at(g.src, e + 1) - 48) in e + 3 else let z = aa_op(g, k, 5, 0) in e)
+        else
+            let z = aa_op(g, k, 8, 0) in e
+## to the comma after an operand
+fn aa_skip_op(g, i, depth) = if i >= g.n then i else let c = ord_at(g.src, i) in if c == 10 or (c == 44 and depth == 0) then i else aa_skip_op(g, i + 1, if c == 40 then depth + 1 else if c == 41 then depth - 1 else depth)
+fn aa_reg64(g, i, e) = let id = aa_name(g, i, e) in if id >= 1 and id <= 16 then aa_xreg(id - 1) else if id == 81 then 30 else aa_die(g, sc(g, c_line()), "an address with a register that is not of 64 bits")
+## the part in parentheses: i is after `(`
+fn aa_paren(g, i, k, id, disp, kind) =
+    let i1 = aa_sp(g, i) in
+    let b0 = ord_at(g.src, i1) in
+    let e1 = (if b0 == 37 then aa_nend(g, i1 + 1) else i1) in
+    let base = (if b0 == 37 then aa_reg64(g, i1 + 1, e1) else 31) in
+    let i2 = aa_sp(g, e1) in
+    if ord_at(g.src, i2) == 41 then
+        let z = aa_op(g, k, kind + bit_shl(base, 13) + bit_shl(31, 18) + bit_shl(id, 25), disp) in i2 + 1
+    else
+        let i3 = aa_sp(g, i2 + 1) in
+        let e3 = aa_nend(g, i3 + 1) in
+        let idx = aa_reg64(g, i3 + 1, e3) in
+        let i4 = aa_sp(g, e3) in
+        let sc1 = (if ord_at(g.src, i4) == 44 then ord_at(g.src, aa_sp(g, i4 + 1)) - 48 else 1) in
+        let i5 = (if ord_at(g.src, i4) == 44 then aa_sp(g, aa_sp(g, i4 + 1) + 1) else i4) in
+        let lg = (if sc1 == 1 then 0 else if sc1 == 2 then 1 else if sc1 == 4 then 2 else if sc1 == 8 then 3 else aa_die(g, sc(g, c_line()), "a scale that is not 1, 2, 4 or 8")) in
+        let z = aa_op(g, k, kind + bit_shl(base, 13) + bit_shl(idx, 18) + bit_shl(lg, 23) + bit_shl(id, 25), disp) in
+        i5 + 1
+fn aa_mem_operand(g, i, k, id, disp, kind) = if i < g.n and ord_at(g.src, i) == 40 then aa_paren(g, i + 1, k, id, disp, kind) else let z = aa_op(g, k, (if kind == 9 then 9 + bit_shl(31, 13) + bit_shl(31, 18) else 6) + bit_shl(id, 25), disp) in i
+## `1f` and `1b`: the next and the last label 1
+fn aa_near(g, d, c) =
+    if c == 98 then
+        (if sc(g, c_dig() + d) == 0 then aa_die(g, sc(g, c_line()), "a label before this line that is not there") else sc(g, c_dig() + d))
+    else if sc(g, 20 + d) != 0 then
+        sc(g, 20 + d)
+    else
+        let id = aa_anon(g) in let z = ss(g, 20 + d, id) in id
+fn aa_operand(g, i, k) =
+    let s = g.src in
+    let c = ord_at(s, i) in
+    if c == 37 then
+        aa_reg_operand(g, i + 1, k)
+    else if c == 36 then
+        let neg = (if ord_at(s, i + 1) == 45 then 1 else 0) in
+        let j = i + 1 + neg in
+        if aa_digit(ord_at(s, j)) then
+            let e = aa_num(g, j, neg) in let z = aa_op(g, k, 2, sc(g, 50)) in e
+        else
+            aa_die(g, sc(g, c_line()), "an immediate that is not a number")
+    else if c == 42 then
+        (if ord_at(s, i + 1) == 37 then let e = aa_reg_operand(g, i + 2, k) in let z = aa_op(g, k, sc(g, c_o() + k * 2) + 6, 0) in e else aa_address(g, i + 1, k, 9))
+    else
+        aa_address(g, i, k, 3)
+fn aa_address(g, i, k, kind) =
+    let s = g.src in
+    let c = ord_at(s, i) in
+    if c == 40 then
+        aa_paren(g, i + 1, k, 0, 0, kind)
+    else if aa_digit(c) and i + 1 < g.n and (ord_at(s, i + 1) == 102 or ord_at(s, i + 1) == 98) then
+        let z = aa_op(g, k, 6 + bit_shl(aa_near(g, c - 48, ord_at(s, i + 1)), 25), 0) in i + 2
+    else if aa_digit(c) or c == 45 then
+        let e = aa_num(g, (if c == 45 then i + 1 else i), (if c == 45 then 1 else 0)) in
+        aa_mem_operand(g, e, k, 0, sc(g, 50), kind)
+    else if aa_namec(c) then
+        let e = aa_nend(g, i) in
+        let id = aa_name(g, i, e) in
+        let t = (if e < g.n then ord_at(s, e) else 0) in
+        if t == 43 or t == 45 then
+            let e2 = aa_num(g, e + 1, (if t == 45 then 1 else 0)) in aa_mem_operand(g, e2, k, id, sc(g, 50), kind)
+        else
+            aa_mem_operand(g, e, k, id, 0, kind)
+    else
+        aa_die(g, sc(g, c_line()), "an operand it cannot read")
+## all the operands of a line; answers where the line ends
+fn aa_operands(g, i0, k) =
+    let i = aa_sp(g, i0) in
+    let c = (if i < g.n then ord_at(g.src, i) else 10) in
+    if c == 10 or c == 35 then
+        let z = ss(g, c_nop(), k) in aa_eol(g, i)
+    else if c == 44 then
+        aa_operands(g, i + 1, k)
+    else if k >= 3 then
+        aa_die(g, sc(g, c_line()), "more than three operands")
+    else
+        aa_operands(g, aa_operand(g, i, k), k + 1)
+
+## --- the items: 5 cells each ---------------------------------------------------------------------------------------------------------
+## 0: the instruction (its name; 0 a label, or minus the alignment), its line from bit 32 on; 1 and 2, 3 and 4: its operands. An instruction with
+## an immediate and two registers keeps the immediate in bits 20..27 of the first cell
+fn it(g, i, k) = buf_get_u64le(g.it, (i * 5 + k) * 8)
+fn i_op(g, i) = bit_and(buf_get_u64le(g.it, i * 40), 1048575)
+fn i_imm(g, i) = bit_and(bit_shr(buf_get_u64le(g.it, i * 40), 20), 255)
+fn i_lock(g, i) = bit_and(bit_shr(buf_get_u64le(g.it, i * 40), 28), 1)
+fn i_line(g, i) = bit_shr(buf_get_u64le(g.it, i * 40), 32)
+fn aa_item(g, op, d1, v1, d2, v2) =
+    let i = sc(g, c_items()) in
+    let o = i * 40 in
+    let z0 = (if o + 80 > buf_len(g.it) then aa_die(g, sc(g, c_line()), "too many instructions") else 0) in
+    let z1 = buf_set_u64le(g.it, o, op + bit_shl(sc(g, c_line()), 32)) in
+    let z2 = buf_set_u64le(g.it, o + 8, d1) in
+    let z3 = buf_set_u64le(g.it, o + 16, v1) in
+    let z4 = buf_set_u64le(g.it, o + 24, d2) in
+    let z5 = buf_set_u64le(g.it, o + 32, v2) in
+    ss(g, c_items(), i + 1)
+## what is not an instruction: a label (0) or an alignment (1, the bytes); which one is in the first operand
+fn aa_mark(g, what, v) = aa_item(g, 0, what, v, 0, 0)
+
+fn aa_define(g, id, sec, off) =
+    let z0 = (if sy(g, id, 2) != 0 then aa_die(g, sc(g, c_line()), "[L0010] duplicate symbol '" + aa_text(g, id) + "'") else 0) in
+    let z1 = sz(g, id, 2, sec) in
+    let z2 = sz(g, id, 9, sc(g, c_line())) in
+    sz(g, id, 3, off)
+fn aa_label(g, a, b) =
+    let sec = sc(g, c_sec()) in
+    if b == a + 1 and aa_digit(ord_at(g.src, a)) then
+        let d = ord_at(g.src, a) - 48 in
+        let w = sc(g, 20 + d) in
+        let id = (if w != 0 then w else aa_anon(g)) in
+        let z0 = ss(g, 20 + d, 0) in
+        let z1 = ss(g, c_dig() + d, id) in
+        let z2 = sz(g, id, 2, 1) in
+        aa_mark(g, 0, id)
+    else
+        let id = aa_name(g, a, b) in
+        if sec == 1 then
+            let z = aa_define(g, id, 1, 0 - 1) in aa_mark(g, 0, id)
+        else
+            aa_define(g, id, sec, sc(g, if sec == 2 then c_ro() else c_bss()))
+
+fn aa_ro_need(g, n) = if sc(g, c_ro()) + n + 64 > buf_len(g.ro) then aa_die(g, sc(g, c_line()), "too much constant data") else 0
+fn aa_rob(g, v) = let p = sc(g, c_ro()) in let z = buf_set(g.ro, p, bit_and(v, 255)) in ss(g, c_ro(), p + 1)
+## `.asciz "..."`: i is after the opening quote
+fn aa_asciz(g, i, p) =
+    let c = ord_at(g.src, i) in
+    if c == 34 then
+        let z = buf_set(g.ro, p, 0) in let z2 = ss(g, c_ro(), p + 1) in i + 1
+    else if c == 92 then
+        let e = ord_at(g.src, i + 1) in
+        let v = (if e == 110 then 10 else if e == 116 then 9 else if e == 114 then 13 else if e == 48 then 0 else if e == 92 or e == 34 then e else aa_die(g, sc(g, c_line()), "an escape it does not know in a text")) in
+        let z = buf_set(g.ro, p, v) in aa_asciz(g, i + 2, p + 1)
+    else
+        let z = buf_set(g.ro, p, c) in aa_asciz(g, i + 1, p + 1)
+## numbers separated by commas, w bytes each; a name in `.quad` is its address, written at the end
+fn aa_nums(g, i0, w) =
+    let i = aa_sp(g, i0) in
+    let c = (if i < g.n then ord_at(g.src, i) else 10) in
+    let z0 = aa_ro_need(g, 8) in
+    if c == 10 or c == 35 then
+        aa_eol(g, i)
+    else if c == 44 then
+        aa_nums(g, i + 1, w)
+    else if aa_digit(c) or c == 45 then
+        let e = aa_num(g, (if c == 45 then i + 1 else i), (if c == 45 then 1 else 0)) in
+        let p = sc(g, c_ro()) in
+        let v = sc(g, 50) in
+        let z = (if w == 8 then buf_set_u64le(g.ro, p, v) else aa_le(g.ro, p, v, w)) in
+        let z2 = ss(g, c_ro(), p + w) in
+        aa_nums(g, e, w)
+    else if w == 8 and aa_namec(c) then
+        let e = aa_nend(g, i) in
+        let id = aa_name(g, i, e) in
+        let p = sc(g, c_ro()) in
+        let r = sc(g, c_rel()) in
+        let z1 = buf_set_u64le(g.rl, r * 16, p) in
+        let z2 = buf_set_u64le(g.rl, r * 16 + 8, id) in
+        let z3 = ss(g, c_rel(), r + 1) in
+        let z4 = ss(g, c_ro(), p + 8) in
+        aa_nums(g, e, w)
+    else
+        aa_die(g, sc(g, c_line()), "a number it cannot read")
+fn aa_le(b, p, v, w) = if w <= 0 then 0 else let z = buf_set(b, p, bit_and(v, 255)) in aa_le(b, p + 1, bit_shr(v, 8), w - 1)
+fn aa_word_is(g, a, b, s) = b - a == count(s) and aa_word_eq(g, a, s, 0)
+fn aa_word_eq(g, a, s, i) = if i >= count(s) then true else if ord_at(g.src, a + i) != ord_at(s, i) then false else aa_word_eq(g, a, s, i + 1)
+fn aa_data_sec(g) = if sc(g, c_sec()) == 2 then 0 else aa_die(g, sc(g, c_line()), "constant data outside .rodata")
+fn aa_align_to(v, n) = ((v + n - 1) / n) * n
+fn aa_directive(g, a, b) =
+    let e = aa_sp(g, b) in
+    if aa_word_is(g, a, b, ".quad") then
+        let z = aa_data_sec(g) in aa_nums(g, e, 8)
+    else if aa_word_is(g, a, b, ".asciz") then
+        let z = aa_data_sec(g) in let z1 = aa_ro_need(g, aa_eol(g, e) - e) in aa_eol(g, aa_asciz(g, e + 1, sc(g, c_ro())))
+    else if aa_word_is(g, a, b, ".p2align") or aa_word_is(g, a, b, ".balign") then
+        let e2 = aa_num(g, e, 0) in
+        let n = (if ord_at(g.src, a + 1) == 112 then bit_shl(1, sc(g, 50)) else sc(g, 50)) in
+        let z = (if n < 1 or n > 4096 then aa_die(g, sc(g, c_line()), "an alignment it does not know") else if sc(g, c_sec()) == 1 then aa_mark(g, 1, n) else if sc(g, c_sec()) == 2 then (let z1 = aa_ro_need(g, n) in ss(g, c_ro(), aa_align_to(sc(g, c_ro()), n))) else ss(g, c_bss(), aa_align_to(sc(g, c_bss()), n))) in
+        aa_eol(g, e2)
+    else if aa_word_is(g, a, b, ".lcomm") then
+        let e2 = aa_nend(g, e) in
+        let id = aa_name(g, e, e2) in
+        let e3 = aa_num(g, aa_sp(g, aa_sp(g, e2) + 1), 0) in
+        let z1 = aa_define(g, id, 3, sc(g, c_bss())) in
+        let z2 = ss(g, c_bss(), sc(g, c_bss()) + sc(g, 50)) in
+        aa_eol(g, e3)
+    else if aa_word_is(g, a, b, ".section") or aa_word_is(g, a, b, ".text") then
+        let e2 = aa_nend(g, e) in
+        let s = (if aa_word_is(g, a, b, ".text") or aa_word_is(g, e, e2, ".text") then 1 else if aa_word_is(g, e, e2, ".rodata") then 2 else if aa_word_is(g, e, e2, ".bss") then 3 else aa_die(g, sc(g, c_line()), "a section it does not know")) in
+        let z = ss(g, c_sec(), s) in
+        aa_eol(g, e2)
+    else if aa_word_is(g, a, b, ".la64_end") then
+        let z = ss(g, c_sec(), 0) in aa_eol(g, e)
+    else if aa_word_is(g, a, b, ".byte") then
+        let z = aa_data_sec(g) in aa_nums(g, e, 1)
+    else if aa_word_is(g, a, b, ".long") then
+        let z = aa_data_sec(g) in aa_nums(g, e, 4)
+    else if aa_word_is(g, a, b, ".globl") or aa_word_is(g, a, b, ".global") then
+        aa_eol(g, e)
+    else if aa_word_is(g, a, b, ".need") or aa_word_is(g, a, b, ".extern") then
+        ctfail("la64: [T0901] this program calls functions of a C library (extern \"c\"): the target aarch64-linux-elf makes static programs without a dynamic linker\n")
+    else if aa_word_is(g, a, b, ".kernel") then
+        ctfail("la64: [T0901] a kernel (@freestanding) for this target is `--target aarch64-elf`\n")
+    else
+        aa_die(g, sc(g, c_line()), "the directive " + slice(g.src, a, b))
+
+## --- reading -------------------------------------------------------------------------------------------------------------------------
+fn aa_read(g, i0) =
+    let i = aa_sp(g, i0) in
+    if i >= g.n then
+        0
+    else
+        let c = ord_at(g.src, i) in
+        if c == 10 then
+            let z = ss(g, c_line(), sc(g, c_line()) + 1) in aa_read(g, i + 1)
+        else if c == 35 then
+            aa_read(g, aa_eol(g, i))
+        else if aa_namec(c) then
+            let e = aa_nend(g, i) in
+            if e < g.n and ord_at(g.src, e) == 58 then
+                let z = aa_label(g, i, e) in aa_read(g, e + 1)
+            else if c == 46 then
+                aa_read(g, aa_directive(g, i, e))
+            else
+                aa_read(g, aa_instr(g, i, e, 0))
+        else
+            aa_die(g, sc(g, c_line()), "a line it cannot read")
+fn aa_instr(g, a, e, lock) =
+    let id = aa_name(g, a, e) in
+    if id > sc(g, 61) or oc(g, id) == 0 then
+        aa_die(g, sc(g, c_line()), "the instruction " + slice(g.src, a, e))
+    else if oc(g, id) == 56 then
+        let a2 = aa_sp(g, e) in aa_instr(g, a2, aa_nend(g, a2), 1)
+    else
+        let z0 = (if sc(g, c_sec()) != 1 then aa_die(g, sc(g, c_line()), "an instruction outside .text") else 0) in
+        let j = aa_operands(g, e, 0) in
+        let n = sc(g, c_nop()) in
+        let lk = lock * 268435456 in
+        let z = (if n == 3 then
+            (if k_of(sc(g, c_o())) != 2 then aa_die(g, sc(g, c_line()), "three operands of which the first is not a number") else if oc(g, id) == 16 then aa_die(g, sc(g, c_line()), "imulq with three operands") else aa_item(g, id + bit_shl(bit_and(sc(g, c_o() + 1), 255), 20), sc(g, c_o() + 2), sc(g, c_o() + 3), sc(g, c_o() + 4), sc(g, c_o() + 5)))
+        else
+            aa_item(g, id + lk, (if n >= 1 then sc(g, c_o()) else 0), (if n >= 1 then sc(g, c_o() + 1) else 0), (if n >= 2 then sc(g, c_o() + 2) else 0), (if n >= 2 then sc(g, c_o() + 3) else 0))) in
+        j
+
+## --- which flags are read after each instruction --------------------------------------------------------------------------------------
+## 1 zero, 2 sign, 4 the borrow a branch reads, 8 overflow, 16 the carry `adc` reads
+fn aa_need(g, i) = buf_get(g.nd, i)
+fn aa_live(g, i, need, changed) =
+    if i < 0 then
+        changed
+    else
+        let op = i_op(g, i) in
+        if op == 0 then
+            (if it(g, i, 1) != 0 then
+                aa_live(g, i - 1, need, changed)
+            else
+                let id = it(g, i, 2) in
+                if sy(g, id, 5) == need then aa_live(g, i - 1, need, changed) else let z = sz(g, id, 5, need) in aa_live(g, i - 1, need, 1))
+        else
+            let z = buf_set(g.nd, i, need) in
+            aa_live(g, i - 1, aa_before(g, i, oc(g, op), op, need), changed)
+fn aa_before(g, i, c, op, need) =
+    if c <= 4 or c == 8 or c == 9 or c == 20 then need
+    else if c == 5 then (if op1(g, op) == 2 then 16 else if op1(g, op) == 3 then 4 else 0)
+    else if c == 12 then bit_or(bit_or(need, op2(g, op)), sy(g, d_sym(it(g, i, 1)), 5))
+    else if c == 11 then (if k_of(it(g, i, 1)) == 6 then sy(g, d_sym(it(g, i, 1)), 5) else 0)
+    else if c == 13 or c == 14 then bit_or(need, op2(g, op))
+    else if c == 7 then (if op1(g, op) == 3 then need else if op1(g, op) == 2 then 0 else bit_and(need, 20))
+    else if c == 6 or c == 10 or c == 15 or c == 50 or c == 57 or (c >= 16 and c <= 19) or c == 21 or (c >= 23 and c <= 25) or c == 34 then 0
+    else need
+fn aa_flags(g) = if aa_live(g, sc(g, c_items()) - 1, 0, 0) == 1 then aa_flags(g) else 0
+fn aa_calls(g, i, n) =
+    if i >= n then
+        0
+    else
+        let op = i_op(g, i) in
+        if op != 0 and oc(g, op) == 10 and k_of(it(g, i, 1)) == 6 then
+            let z = sz(g, d_sym(it(g, i, 1)), 4, 1) in aa_calls(g, i + 1, n)
+        else
+            aa_calls(g, i + 1, n)
+
+## --- writing the code -----------------------------------------------------------------------------------------------------------------
+fn aw(g, w) = let p = sc(g, c_pos()) in let z = buf_set_u64le(g.cd, p, w) in ss(g, c_pos(), p + 4)
+fn aa_here(g) = sc(g, c_pos())
+fn r5(r) = r * 32
+fn r16(r) = r * 65536
+fn sf(z) = if z == 3 then 2147483648 else 0
+## three registers: rd = rn op rm; op is the 32-bit form without its size
+fn a_rrr(g, op, z, rd, rn, rm) = aw(g, op + sf(z) + r16(rm) + r5(rn) + rd)
+fn a_mov(g, rd, rm) = if rd == rm then 0 else aw(g, 0xAA0003E0 + r16(rm) + rd)
+fn a_movw(g, rd, rm) = aw(g, 0x2A0003E0 + r16(rm) + rd)
+## the immediate of and / or / xor / tst: a run of ones, turned, repeated in elements of 2, 4 .. 64 bits. Answers N, immr and imms, or -1
+fn aa_bm(v) = if v == 0 or v == 0 - 1 then 0 - 1 else if v == 1 then 4096 else aa_bm_e(v, 64)
+fn aa_bm_e(v, e) =
+    let h = e / 2 in
+    if e > 2 and bit_and(v, bit_shl(1, h) - 1) == bit_and(bit_shr(v, h), bit_shl(1, h) - 1) then aa_bm_e(bit_and(v, bit_shl(1, h) - 1), h)
+    else aa_bm_run(v, e, 0, bit_and(bit_shr(v, e - 1), 1), 0, 0, 0)
+fn aa_bm_run(v, e, i, prev, n, start, runs) =
+    if i >= e then
+        (if runs != 1 then 0 - 1 else (if e == 64 then 4096 else 0) + ((e - start) % e) * 64 + (n - 1) + (if e >= 32 then 0 else if e == 16 then 32 else if e == 8 then 48 else if e == 4 then 56 else 60))
+    else
+        let b = bit_and(bit_shr(v, i), 1) in
+        if b == 1 and prev == 0 then aa_bm_run(v, e, i + 1, b, n + 1, i, runs + 1) else aa_bm_run(v, e, i + 1, b, n + b, start, runs)
+fn aa_bmw(v) = let w = bit_and(v, 4294967295) in aa_bm(bit_or(w, bit_shl(w, 32)))
+fn aa_hw(v, k) = bit_and(bit_shr(v, k * 16), 65535)
+fn aa_hwn(v, k, x) = if k > 3 then 0 else (if aa_hw(v, k) == x then 1 else 0) + aa_hwn(v, k + 1, x)
+## rd = v, without touching the flags
+fn a_imm(g, rd, v) =
+    if v >= 0 and v < 65536 then
+        aw(g, 0xD2800000 + v * 32 + rd)
+    else if v < 0 and v >= 0 - 65536 then
+        aw(g, 0x92800000 + (0 - 1 - v) * 32 + rd)
+    else
+        let z = aa_hwn(v, 0, 0) in
+        let f = aa_hwn(v, 0, 65535) in
+        let m = (if z >= 3 or f >= 3 then 0 - 1 else aa_bm(v)) in
+        if m >= 0 then aw(g, 0xB2000000 + m * 1024 + r5(31) + rd)
+        else if f > z then a_immk(g, rd, v, 0, 65535, 0)
+        else a_immk(g, rd, v, 0, 0, 0)
+fn a_immk(g, rd, v, k, x, begun) =
+    if k > 3 then
+        0
+    else if aa_hw(v, k) == x then
+        a_immk(g, rd, v, k + 1, x, begun)
+    else
+        let z = (if begun == 1 then aw(g, 0xF2800000 + k * 2097152 + aa_hw(v, k) * 32 + rd) else if x == 0 then aw(g, 0xD2800000 + k * 2097152 + aa_hw(v, k) * 32 + rd) else aw(g, 0x92800000 + k * 2097152 + (65535 - aa_hw(v, k)) * 32 + rd)) in
+        a_immk(g, rd, v, k + 1, x, 1)
+fn a_imms(g, rd, z, v) = a_imm(g, rd, if z == 3 then v else bit_and(v, 4294967295))
+## rd = rn + v; s: 1 makes the flags. x14 holds a number that is no immediate (or t, when it is given)
+fn a_addi(g, z, rd, rn, v, s, t) =
+    if v < 0 and v > 0 - 16777216 then a_addn(g, 0x51000000, z, rd, rn, 0 - v, s, t)
+    else if v >= 0 and v < 16777216 then a_addn(g, 0x11000000, z, rd, rn, v, s, t)
+    else let q = a_imms(g, t, z, v) in a_rrr(g, 0x0B000000 + s * 536870912, z, rd, rn, t)
+fn a_subi(g, z, rd, rn, v, s, t) =
+    if v > 0 and v < 16777216 then a_addn(g, 0x51000000, z, rd, rn, v, s, t)
+    else if v < 0 and v > 0 - 16777216 then a_addn(g, 0x11000000, z, rd, rn, 0 - v, s, t)
+    else let q = a_imms(g, t, z, v) in a_rrr(g, 0x4B000000 + s * 536870912, z, rd, rn, t)
+fn a_addn(g, op, z, rd, rn, v, s, t) =
+    if v < 4096 then
+        aw(g, op + sf(z) + s * 536870912 + v * 1024 + r5(rn) + rd)
+    else if v % 4096 == 0 then
+        aw(g, op + 4194304 + sf(z) + s * 536870912 + (v / 4096) * 1024 + r5(rn) + rd)
+    else if s == 0 and rd != 31 then
+        let q = aw(g, op + 4194304 + sf(z) + (v / 4096) * 1024 + r5(rn) + rd) in aw(g, op + sf(z) + (v % 4096) * 1024 + r5(rd) + rd)
+    else
+        let q = a_imm(g, t, v) in a_rrr(g, op - 0x11000000 + 0x0B000000 + s * 536870912, z, rd, rn, t)
+## rd = rn op v for op 0 and, 1 or, 2 xor, 3 and with the flags (rd 31: a test)
+fn a_logi(g, k, z, rd, rn, v) =
+    let m = (if z == 3 then aa_bm(v) else aa_bmw(v)) in
+    if m >= 0 then aw(g, 0x12000000 + k * 536870912 + sf(z) + m * 1024 + r5(rn) + rd)
+    else let q = a_imms(g, 14, z, v) in a_rrr(g, 0x0A000000 + k * 536870912, z, rd, rn, 14)
+fn a_ubfx(g, rd, rn, lsb, w) = aw(g, 0xD3400000 + lsb * 65536 + (lsb + w - 1) * 1024 + r5(rn) + rd)
+fn a_sbfx(g, rd, rn, lsb, w) = aw(g, 0x93400000 + lsb * 65536 + (lsb + w - 1) * 1024 + r5(rn) + rd)
+## the low w bits of rn into rd, the others of rd stay
+fn a_bfi(g, rd, rn, w) = aw(g, 0xB3400000 + (w - 1) * 1024 + r5(rn) + rd)
+fn a_lsl(g, z, rd, rn, k) = if z == 3 then aw(g, 0xD3400000 + ((64 - k) % 64) * 65536 + (63 - k) * 1024 + r5(rn) + rd) else aw(g, 0x53000000 + ((32 - k) % 32) * 65536 + (31 - k) * 1024 + r5(rn) + rd)
+fn a_lsr(g, z, rd, rn, k) = if z == 3 then aw(g, 0xD3400000 + k * 65536 + 63 * 1024 + r5(rn) + rd) else aw(g, 0x53000000 + k * 65536 + 31 * 1024 + r5(rn) + rd)
+fn a_asr(g, z, rd, rn, k) = if z == 3 then aw(g, 0x93400000 + k * 65536 + 63 * 1024 + r5(rn) + rd) else aw(g, 0x13000000 + k * 65536 + 31 * 1024 + r5(rn) + rd)
+fn a_ror(g, z, rd, rn, k) = if z == 3 then aw(g, 0x93C00000 + r16(rn) + k * 1024 + r5(rn) + rd) else aw(g, 0x13800000 + r16(rn) + k * 1024 + r5(rn) + rd)
+fn a_push(g, r) = aw(g, 0xF81F8C00 + r5(28) + r)
+fn a_pop(g, r) = aw(g, 0xF8408400 + r5(28) + r)
+fn a_stp(g, a, b, rn, off) = aw(g, 0xA9000000 + bit_and(off / 8, 127) * 32768 + b * 1024 + r5(rn) + a)
+fn a_ldp(g, a, b, rn, off) = aw(g, 0xA9400000 + bit_and(off / 8, 127) * 32768 + b * 1024 + r5(rn) + a)
+fn a_cset(g, rd, cc) = aw(g, 0x9A9F07E0 + bit_xor(cc, 1) * 4096 + rd)
+fn a_dmb(g) = aw(g, 0xD5033BBF)
+## a branch over n instructions when cc holds
+fn a_skip(g, cc, n) = aw(g, 0x54000000 + (n + 1) * 32 + cc)
+
+## --- addresses ------------------------------------------------------------------------------------------------------------------------
+fn aa_base(g, id) = let s = sy(g, id, 2) in if s == 2 then sc(g, c_robase()) + sy(g, id, 3) else if s == 3 then sc(g, c_bssbase()) + sy(g, id, 3) else 0 - 1
+fn aa_pc(g) = sc(g, c_text()) + sc(g, c_pos())
+## rd = the page of an address known now
+fn a_adrp(g, rd, a) = let p = bit_shr(a, 12) - bit_shr(aa_pc(g), 12) in aw(g, 0x90000000 + bit_and(p, 3) * 536870912 + bit_and(bit_shr(p, 2), 524287) * 32 + rd)
+fn a_addr(g, rd, a) = let z = a_adrp(g, rd, a) in if bit_and(a, 4095) == 0 then 0 else aw(g, 0x91000000 + bit_and(a, 4095) * 1024 + r5(rd) + rd)
+fn aa_fix(g, kind, id, add) =
+    let n = sc(g, c_fix()) in
+    let z0 = (if (n + 1) * 32 > buf_len(g.fx) then aa_die(g, 0, "too many references") else 0) in
+    let z1 = buf_set_u64le(g.fx, n * 32, kind) in
+    let z2 = buf_set_u64le(g.fx, n * 32 + 8, sc(g, c_pos())) in
+    let z3 = buf_set_u64le(g.fx, n * 32 + 16, id) in
+    let z4 = buf_set_u64le(g.fx, n * 32 + 24, add) in
+    ss(g, c_fix(), n + 1)
+## rd = the address of a name plus a number
+fn a_name(g, rd, id, add) =
+    let a = aa_base(g, id) in
+    if a >= 0 then
+        a_addr(g, rd, a + add)
+    else
+        let z1 = aa_fix(g, 3, id, add) in let z2 = aw(g, 0x90000000 + rd) in aw(g, 0x91000000 + r5(rd) + rd)
+## b (kind 1) or bl to the entry of a call (kind 5)
+fn a_jump(g, id) =
+    if sy(g, id, 2) == 1 and sy(g, id, 3) >= 0 then aw(g, 0x14000000 + bit_and((sy(g, id, 3) - aa_here(g)) / 4, 67108863))
+    else let z = aa_fix(g, 1, id, 0) in aw(g, 0x14000000)
+fn a_call(g, id) =
+    if sy(g, id, 2) == 1 and sy(g, id, 3) >= 0 then aw(g, 0x94000000 + bit_and((sy(g, id, 3) - 4 - aa_here(g)) / 4, 67108863))
+    else let z = aa_fix(g, 5, id, 0) in aw(g, 0x94000000)
+## a branch that reaches 1 MiB (b.cond, cbz, cbnz): to the label when it is behind and near, to a jump kept in an island when there is one,
+## or a place in the chain of the label, which its definition or the next island fills
+fn aa_reach(g, off) = off >= 0 and aa_here(g) - off < 1048000
+fn a_near(g, op, id) =
+    let d = (if sy(g, id, 2) == 1 then sy(g, id, 3) else 0 - 1) in
+    if aa_reach(g, d) then
+        aw(g, op + bit_and((d - aa_here(g)) / 4, 524287) * 32)
+    else if aa_reach(g, sy(g, id, 7) - 1) then
+        aw(g, op + bit_and((sy(g, id, 7) - 1 - aa_here(g)) / 4, 524287) * 32)
+    else
+        let head = sy(g, id, 6) in
+        let p = aa_here(g) in
+        let z1 = (if head == 0 then (let q = buf_set_u64le(g.pq, sc(g, c_pq()) * 8, id) in ss(g, c_pq(), sc(g, c_pq()) + 1)) else 0) in
+        let z2 = (if sc(g, c_pend()) == 0 then ss(g, c_old(), p) else 0) in
+        let z3 = ss(g, c_pend(), sc(g, c_pend()) + 1) in
+        ## the place holds how far back the one before it is, in instructions; 0: it is the first
+        let z4 = sz(g, id, 6, p + 1) in
+        aw(g, op + (if head == 0 then 0 else (p + 1 - head) / 4) * 32)
+fn aa_rd32(b, p) = bit_and(buf_get_u64le(b, p), 4294967295)
+fn aa_wr32(b, p, v) = aa_le(b, p, v, 4)
+fn aa_fill(g, p, to) =
+    let w = aa_rd32(g.cd, p) in
+    let back = bit_and(bit_shr(w, 5), 524287) in
+    let d = to - p in
+    let z0 = (if d > 1048572 then aa_die(g, 0, "a branch that does not reach its label") else 0) in
+    let z1 = aa_wr32(g.cd, p, w - back * 32 + (d / 4) * 32) in
+    let z2 = ss(g, c_pend(), sc(g, c_pend()) - 1) in
+    if back == 0 then 0 else aa_fill(g, p - back * 4, to)
+## an island: a jump for every label some near branch still waits for
+fn aa_island(g, i, n) =
+    if i >= n then
+        ss(g, c_pq(), 0)
+    else
+        let id = buf_get_u64le(g.pq, i * 8) in
+        let head = sy(g, id, 6) in
+        let z = (if head == 0 then 0 else (let p = aa_here(g) in let z1 = a_jump(g, id) in let z2 = sz(g, id, 7, p + 1) in let z3 = aa_fill(g, head - 1, p) in sz(g, id, 6, 0))) in
+        aa_island(g, i + 1, n)
+fn aa_islands(g, always) =
+    if sc(g, c_pend()) == 0 then
+        ss(g, c_pq(), 0)
+    else if aa_here(g) - sc(g, c_old()) < 900000 and always == 0 then
+        0
+    else
+        let n = sc(g, c_pq()) in
+        let p = aa_here(g) in
+        let z0 = (if sc(g, c_fall()) == 1 then aw(g, 0x14000000) else 0) in
+        let z1 = aa_island(g, 0, n) in
+        if sc(g, c_fall()) == 1 then aa_wr32(g.cd, p, 0x14000000 + (aa_here(g) - p) / 4) else 0
+
+## --- memory ---------------------------------------------------------------------------------------------------------------------------
+## m: how an access is written: the size (log 2) of what moves, plus 16 * the bits 31..30, plus 64 * opc (bits 23..22), plus 256 for a vector register
+fn m_ld(z) = z + 16 * z + 64
+fn m_st(z) = z + 16 * z
+fn m_lds(z) = z + 16 * z + 128
+fn m_qld() = 4 + 64 * 3 + 256
+fn m_qst() = 4 + 64 * 2 + 256
+fn m_fld(z) = z + 16 * z + 64 + 256
+fn m_fst(z) = z + 16 * z + 256
+fn m_word(m) = bit_and(bit_shr(m, 4), 3) * 1073741824 + bit_and(bit_shr(m, 6), 3) * 4194304 + (if m >= 256 then 67108864 else 0) + 0x38000000
+fn m_lg(m) = bit_and(m, 15)
+fn a_mbd(g, m, rt, rn, disp) =
+    let lg = m_lg(m) in
+    let u = bit_shl(1, lg) in
+    if disp >= 0 and disp % u == 0 and disp / u < 4096 then aw(g, m_word(m) + 16777216 + (disp / u) * 1024 + r5(rn) + rt)
+    else if disp >= 0 - 256 and disp < 256 then aw(g, m_word(m) + bit_and(disp, 511) * 4096 + r5(rn) + rt)
+    else let z = a_addi(g, 3, 16, rn, disp, 0, 15) in aw(g, m_word(m) + 16777216 + r5(16) + rt)
+fn a_mem(g, m, rt, d, v) =
+    let b = d_base(d) in
+    let x = d_idx(d) in
+    if b == 30 then
+        a_mname(g, m, rt, d_sym(d), v)
+    else if d_sym(d) != 0 then
+        aa_die(g, sc(g, c_line()), "a name used as an address without (%rip)")
+    else if x == 31 then
+        (if b == 31 then let z = a_imm(g, 16, v) in a_mbd(g, m, rt, 16, 0) else a_mbd(g, m, rt, b, v))
+    else if v == 0 and b != 31 and (d_sc(d) == 0 or d_sc(d) == m_lg(m)) then
+        aw(g, m_word(m) + 0x00206800 + (if d_sc(d) > 0 then 4096 else 0) + r16(x) + r5(b) + rt)
+    else
+        let z = aw(g, 0x8B000000 + r16(x) + d_sc(d) * 1024 + r5(b) + 16) in a_mbd(g, m, rt, 16, v)
+fn a_mname(g, m, rt, id, v) =
+    let a = aa_base(g, id) in
+    let lg = m_lg(m) in
+    if a < 0 then
+        let z = a_name(g, 16, id, v) in a_mbd(g, m, rt, 16, 0)
+    else
+        let lo = bit_and(a + v, 4095) in
+        if lo % bit_shl(1, lg) == 0 then
+            let z = a_adrp(g, 16, a + v) in a_mbd(g, m, rt, 16, lo)
+        else
+            let z = a_addr(g, 16, a + v) in a_mbd(g, m, rt, 16, 0)
+## rd = the address of an operand in memory
+fn a_lea(g, rd, d, v) =
+    let b = d_base(d) in
+    let x = d_idx(d) in
+    if b == 30 then
+        a_name(g, rd, d_sym(d), v)
+    else if d_sym(d) != 0 then
+        aa_die(g, sc(g, c_line()), "a name used as an address without (%rip)")
+    else if x == 31 then
+        (if b == 31 then a_imm(g, rd, v) else if v == 0 then a_mov(g, rd, b) else a_addi(g, 3, rd, b, v, 0, 15))
+    else
+        let z = aw(g, 0x8B000000 + r16(x) + d_sc(d) * 1024 + r5(b) + (if v == 0 then rd else 16)) in
+        if v == 0 then 0 else a_addi(g, 3, rd, 16, v, 0, 15)
+
+## --- one instruction after the other ---------------------------------------------------------------------------------------------------
+fn aa_noflags(g, need) = if need == 0 then 0 else aa_die(g, sc(g, c_line()), "flags (" + str(need) + ") read after an instruction that does not make them here")
+fn aa_only(g, need, may) = if bit_and(need, bit_not(may)) == 0 then 0 else aa_die(g, sc(g, c_line()), "flags (" + str(need) + ") read after an instruction that does not make them here")
+fn aa_isreg(d) = k_of(d) == 1
+fn aa_ismem(d) = k_of(d) == 3
+
+## the source as a register: its own, or x17 with the number or what memory holds. Bytes and words are extended with zeros
+fn a_src(g, d, v, z) =
+    if k_of(d) == 1 then
+        (if z >= 2 then d_reg(d) else let q = a_ubfx(g, 17, d_reg(d), 0, if z == 0 then 8 else 16) in 17)
+    else if k_of(d) == 2 then
+        (if v == 0 then 31 else let q = a_imm(g, 17, if z == 3 then v else if z == 2 then bit_and(v, 4294967295) else if z == 1 then bit_and(v, 65535) else bit_and(v, 255)) in 17)
+    else if k_of(d) == 3 then
+        let q = a_mem(g, m_ld(z), 17, d, v) in 17
+    else
+        aa_die(g, sc(g, c_line()), "an operand of this kind")
+
+fn aa_mov(g, z, d1, v1, d2, v2) =
+    let k1 = k_of(d1) in
+    let k2 = k_of(d2) in
+    if k1 == 8 or k2 == 8 then
+        aa_trap(g)
+    else if k2 == 1 then
+        let rd = d_reg(d2) in
+        if k1 == 1 then
+            (if z == 3 then a_mov(g, rd, d_reg(d1)) else if z == 2 then a_movw(g, rd, d_reg(d1)) else a_bfi(g, rd, d_reg(d1), bit_shl(8, z)))
+        else if k1 == 2 then
+            (if z == 3 then a_imm(g, rd, v1) else if z == 2 then a_imm(g, rd, bit_and(v1, 4294967295)) else let q = a_src(g, d1, v1, z) in a_bfi(g, rd, q, bit_shl(8, z)))
+        else if k1 == 3 then
+            (if z >= 2 then a_mem(g, m_ld(z), rd, d1, v1) else let q = a_mem(g, m_ld(z), 17, d1, v1) in a_bfi(g, rd, 17, bit_shl(8, z)))
+        else if k1 == 4 then
+            (if z == 3 then aw(g, 0x9E660000 + r5(d_reg(d1)) + rd) else aw(g, 0x1E260000 + r5(d_reg(d1)) + rd))
+        else
+            aa_die(g, sc(g, c_line()), "an operand of this kind")
+    else if k2 == 3 then
+        (if k1 == 1 then a_mem(g, m_st(z), d_reg(d1), d2, v2)
+        else if k1 == 2 then let r = a_src(g, d1, v1, z) in a_mem(g, m_st(z), r, d2, v2)
+        else if k1 == 4 then a_mem(g, m_fst(z), d_reg(d1), d2, v2)
+        else aa_die(g, sc(g, c_line()), "an operand of this kind"))
+    else if k2 == 4 then
+        (if k1 == 1 and z == 3 then aw(g, 0x9E670000 + r5(d_reg(d1)) + d_reg(d2))
+        else if k1 == 1 then aw(g, 0x1E270000 + r5(d_reg(d1)) + d_reg(d2))
+        else if k1 == 4 then aw(g, 0x5E080400 + r5(d_reg(d1)) + d_reg(d2))
+        else a_mem(g, m_fld(z), d_reg(d2), d1, v1))
+    else
+        aa_die(g, sc(g, c_line()), "an operand of this kind")
+## movz / movs: s the size read, z the size written
+fn aa_movx(g, s, z, sign, d1, v1, d2) =
+    let rd = d_reg(d2) in
+    if k_of(d1) == 1 then
+        (if sign == 1 then a_sbfx(g, rd, d_reg(d1), 0, bit_shl(8, s)) else a_ubfx(g, rd, d_reg(d1), 0, bit_shl(8, s)))
+    else
+        a_mem(g, (if sign == 1 then m_lds(s) else m_ld(s)), rd, d1, v1)
+
+## what a kernel alone may do ends a program with a memory fault at the address 0, as on x86-64
+fn aa_trap(g) = let z = a_imm(g, 16, 0) in aw(g, 0xF9400000 + r5(16) + 17)
+
+## add 0, or 1, adc 2, sbb 3, and 4, sub 5, xor 6, cmp 7, test 8
+fn aa_alu(g, k, z, d1, v1, d2, v2, need, lock) =
+    if lock == 1 then
+        aa_locked(g, k, z, d1, v1, d2, v2, need)
+    else if z < 2 then
+        (if k < 7 then aa_die(g, sc(g, c_line()), "arithmetic on 8 or 16 bits") else aa_small(g, k, z, d1, v1, d2, v2, need))
+    else if k_of(d2) == 3 then
+        let q = a_mem(g, m_ld(z), 17, d2, v2) in
+        if k >= 7 then
+            (if k_of(d1) == 2 then aa_alui(g, k, z, 31, 17, v1, need) else aa_alur(g, k, z, 31, 17, d_reg(d1), need))
+        else
+            let r = (if k_of(d1) == 2 then aa_alui(g, k, z, 17, 17, v1, need) else aa_alur(g, k, z, 17, 17, d_reg(d1), need)) in
+            a_mem(g, m_st(z), 17, d2, v2)
+    else if k_of(d2) != 1 then
+        aa_die(g, sc(g, c_line()), "an operand of this kind")
+    else
+        let rd = d_reg(d2) in
+        if k_of(d1) == 2 then aa_alui(g, k, z, rd, rd, v1, need) else let r = a_src(g, d1, v1, z) in aa_alur(g, k, z, rd, rd, r, need)
+fn aa_alui(g, k, z, rd, rn, v, need) =
+    if k == 0 then
+        let q = aa_only(g, need, 27) in a_addi(g, z, rd, rn, v, (if need == 0 then 0 else 1), 14)
+    else if k == 5 then
+        let q = aa_only(g, need, 15) in a_subi(g, z, rd, rn, v, (if need == 0 then 0 else 1), 14)
+    else if k == 7 then
+        let q = aa_only(g, need, 15) in a_subi(g, z, 31, rn, v, 1, 14)
+    else if k == 8 then
+        let q = aa_only(g, need, 27) in (if v == 0 then a_rrr(g, 0x6A000000, z, 31, rn, 31) else if v == 0 - 1 then a_rrr(g, 0x6A000000, z, 31, rn, rn) else a_logi(g, 3, z, 31, rn, v))
+    else if k == 4 and v != 0 and v != 0 - 1 then
+        let q = aa_only(g, need, 27) in a_logi(g, (if need == 0 then 0 else 3), z, rd, rn, v)
+    else if (k == 1 or k == 6) and v != 0 and v != 0 - 1 then
+        let q = a_logi(g, (if k == 1 then 1 else 2), z, rd, rn, v) in aa_after(g, z, rd, need)
+    else
+        let q = a_imms(g, 14, z, v) in aa_alur(g, k, z, rd, rn, 14, need)
+fn aa_alur(g, k, z, rd, rn, rm, need) =
+    if k == 0 then
+        let q = aa_only(g, need, 27) in a_rrr(g, (if need == 0 then 0x0B000000 else 0x2B000000), z, rd, rn, rm)
+    else if k == 5 then
+        let q = aa_only(g, need, 15) in a_rrr(g, (if need == 0 then 0x4B000000 else 0x6B000000), z, rd, rn, rm)
+    else if k == 7 then
+        let q = aa_only(g, need, 15) in a_rrr(g, 0x6B000000, z, 31, rn, rm)
+    else if k == 8 then
+        let q = aa_only(g, need, 27) in a_rrr(g, 0x6A000000, z, 31, rn, rm)
+    else if k == 4 then
+        let q = aa_only(g, need, 27) in a_rrr(g, (if need == 0 then 0x0A000000 else 0x6A000000), z, rd, rn, rm)
+    else if k == 1 then
+        let q = a_rrr(g, 0x2A000000, z, rd, rn, rm) in aa_after(g, z, rd, need)
+    else if k == 6 then
+        (if rn == rm and need == 0 then a_imm(g, rd, 0) else let q = a_rrr(g, 0x4A000000, z, rd, rn, rm) in aa_after(g, z, rd, need))
+    else if k == 2 then
+        let q = aa_only(g, need, 27) in a_rrr(g, (if need == 0 then 0x1A000000 else 0x3A000000), z, rd, rn, rm)
+    else
+        let q = aa_only(g, need, 15) in a_rrr(g, (if need == 0 then 0x5A000000 else 0x7A000000), z, rd, rn, rm)
+## the flags of a value that is in a register: zero, sign, no overflow, no carry
+fn aa_after(g, z, rd, need) = if need == 0 then 0 else let q = aa_only(g, need, 27) in a_rrr(g, 0x6A000000, z, 31, rd, rd)
+## cmp and test on 8 and 16 bits: both values without a sign; when a sign or an overflow is read, both at the top of a word of 32
+fn aa_small(g, k, z, d1, v1, d2, v2, need) =
+    let w = bit_shl(8, z) in
+    let hi = (if bit_and(need, 10) != 0 then 1 else 0) in
+    let k2 = k_of(d2) in
+    if k == 8 and hi == 0 and k_of(d1) == 2 and bit_and(v1, bit_shl(1, w) - 1) != 0 then
+        let r = (if k2 == 1 then d_reg(d2) else let q = a_mem(g, m_ld(z), 17, d2, v2) in 17) in
+        a_logi(g, 3, 2, 31, r, bit_and(v1, bit_shl(1, w) - 1))
+    else
+        let q = (if k2 == 1 then a_ubfx(g, 17, d_reg(d2), 0, w) else a_mem(g, m_ld(z), 17, d2, v2)) in
+        let im = bit_and(v1, bit_shl(1, w) - 1) in
+        if k == 7 and hi == 0 and k_of(d1) == 2 then
+            a_subi(g, 2, 31, 17, im, 1, 14)
+        else
+            let q1 = (if k_of(d1) == 2 then a_imm(g, 14, im) else if k_of(d1) == 1 then a_ubfx(g, 14, d_reg(d1), 0, w) else a_mem(g, m_ld(z), 14, d1, v1)) in
+            let q2 = (if hi == 1 then (let q3 = a_lsl(g, 2, 17, 17, 32 - w) in a_lsl(g, 2, 14, 14, 32 - w)) else 0) in
+            aa_alur(g, k, 2, 31, 17, 14, need)
+
+## --- read, change and write in one step: ldaxr / stlxr, which every AArch64 has -----------------------------------------------------------
+fn a_ldaxr(g, z, rt) = aw(g, 0x8800FC00 + 0x00400000 + (if z == 3 then 1073741824 else 0) + 2031616 + r5(16) + rt)
+fn a_stlxr(g, z, rs, rt) = aw(g, 0x8800FC00 + (if z == 3 then 1073741824 else 0) + r16(rs) + r5(16) + rt)
+fn a_again(g, top) = aw(g, 0x35000000 + bit_and((top - aa_here(g)) / 4, 524287) * 32 + 15)
+fn aa_locked(g, k, z, d1, v1, d2, v2, need) =
+    let q0 = a_lea(g, 16, d2, v2) in
+    let q1 = (if k_of(d1) == 2 then a_imms(g, 14, z, v1) else a_mov(g, 14, d_reg(d1))) in
+    let top = aa_here(g) in
+    let q2 = a_ldaxr(g, z, 17) in
+    let q3 = aa_alur(g, k, z, 17, 17, 14, need) in
+    let q4 = a_stlxr(g, z, 15, 17) in
+    let q5 = a_again(g, top) in
+    a_dmb(g)
+fn aa_xadd(g, z, d1, d2, v2, need) =
+    let q0 = aa_noflags(g, need) in
+    let q1 = a_lea(g, 16, d2, v2) in
+    let top = aa_here(g) in
+    let q2 = a_ldaxr(g, z, 17) in
+    let q3 = a_rrr(g, 0x0B000000, z, 14, 17, d_reg(d1)) in
+    let q4 = a_stlxr(g, z, 15, 14) in
+    let q5 = a_again(g, top) in
+    let q6 = a_dmb(g) in
+    a_mov(g, d_reg(d1), 17)
+fn aa_xchg(g, z, d1, v1, d2, v2) =
+    if k_of(d1) == 1 and k_of(d2) == 1 then
+        let q0 = a_mov(g, 17, d_reg(d1)) in let q1 = a_mov(g, d_reg(d1), d_reg(d2)) in a_mov(g, d_reg(d2), 17)
+    else if k_of(d1) == 3 then
+        aa_xchg(g, z, d2, v2, d1, v1)
+    else
+        let q1 = a_lea(g, 16, d2, v2) in
+        let top = aa_here(g) in
+        let q2 = a_ldaxr(g, z, 17) in
+        let q4 = a_stlxr(g, z, 15, d_reg(d1)) in
+        let q5 = a_again(g, top) in
+        let q6 = a_dmb(g) in
+        a_mov(g, d_reg(d1), 17)
+fn aa_cmpxchg(g, z, d1, d2, v2, need) =
+    let q0 = aa_only(g, need, 1) in
+    let q1 = a_lea(g, 16, d2, v2) in
+    let top = aa_here(g) in
+    let q2 = a_ldaxr(g, z, 17) in
+    let q3 = a_rrr(g, 0x6B000000, z, 31, 17, 8) in
+    let q4 = a_skip(g, 1, 2) in
+    let q5 = a_stlxr(g, z, 15, d_reg(d1)) in
+    let q6 = a_again(g, top) in
+    let q7 = a_dmb(g) in
+    a_mov(g, 8, 17)
+
+## --- shifts, inc / dec / neg / not, products, divisions ----------------------------------------------------------------------------------
+## the flags of a shift: the last bit that left it is the carry, so C of the machine is its opposite
+fn aa_shift(g, k, z, d1, v1, d2, v2, need) =
+    if k_of(d2) == 3 then
+        let q0 = a_mem(g, m_ld(z), 17, d2, v2) in
+        let q1 = aa_noflags(g, need) in
+        let q2 = aa_shiftr(g, k, z, d1, v1, 17, 0) in
+        a_mem(g, m_st(z), 17, d2, v2)
+    else
+        aa_shiftr(g, k, z, d1, v1, d_reg(d2), need)
+fn aa_shiftr(g, k, z, d1, v1, rd, need) =
+    let w = bit_shl(8, z) in
+    if k_of(d1) == 1 then
+        let q0 = aa_noflags(g, need) in
+        (if k == 4 then let q1 = aw(g, 0x4B0003E0 + r16(3) + 14) in a_rrr(g, 0x1AC02C00, z, rd, rd, 14) else a_rrr(g, (if k == 0 then 0x1AC02000 else if k == 1 then 0x1AC02400 else if k == 2 then 0x1AC02800 else 0x1AC02C00), z, rd, rd, 3))
+    else
+        let n = bit_and(v1, w - 1) in
+        let c = (if bit_and(need, 4) != 0 then 1 else 0) in
+        let q0 = aa_only(g, need, 7) in
+        let q1 = (if n == 0 and need != 0 then aa_noflags(g, need) else if c == 1 and k > 2 then aa_noflags(g, need) else if c == 1 then a_ubfx(g, 17, rd, (if k == 0 then w - n else n - 1), 1) else 0) in
+        let q2 = (if n == 0 then 0 else if k == 0 then a_lsl(g, z, rd, rd, n) else if k == 1 then a_lsr(g, z, rd, rd, n) else if k == 2 then a_asr(g, z, rd, rd, n) else if k == 3 then a_ror(g, z, rd, rd, n) else a_ror(g, z, rd, rd, w - n)) in
+        if need == 0 then
+            0
+        else if c == 0 then
+            a_rrr(g, 0x6A000000, z, 31, rd, rd)
+        else if need == 4 then
+            ## 0 - the bit borrows when the bit is 1
+            aw(g, 0xEB0003E0 + r16(17) + 31)
+        else
+            ## zero and sign of the result, and the opposite of the bit as the carry: written in the flags themselves
+            let q3 = a_rrr(g, 0x6A000000, z, 31, rd, rd) in
+            let q4 = aw(g, 0xD53B4200 + 14) in
+            let q5 = aw(g, 0xD2400000 + r5(17) + 17) in
+            let q6 = aw(g, 0xAA000000 + r16(17) + 29 * 1024 + r5(14) + 14) in
+            aw(g, 0xD51B4200 + 14)
+fn aa_inc(g, k, z, d2, v2, need, lock) =
+    if lock == 1 then
+        (if k > 1 then aa_die(g, sc(g, c_line()), "lock on neg or not") else aa_locked(g, (if k == 0 then 0 else 5), z, 2, 1, d2, v2, aa_inc_need(g, need)))
+    else
+        let mem = k_of(d2) == 3 in
+        let r = (if mem then (let q = a_mem(g, m_ld(z), 17, d2, v2) in 17) else d_reg(d2)) in
+        let q1 = (if k == 0 then aa_alui(g, 0, z, r, r, 1, aa_inc_need(g, need)) else if k == 1 then aa_alui(g, 5, z, r, r, 1, aa_inc_need(g, need)) else if k == 2 then aa_alur(g, 5, z, r, 31, r, need) else a_rrr(g, 0x2A200000, z, r, 31, r)) in
+        if mem then a_mem(g, m_st(z), 17, d2, v2) else 0
+## inc and dec leave the carry alone; nothing the compiler writes reads it over one
+fn aa_inc_need(g, need) = let q = aa_only(g, need, 11) in need
+fn aa_imul(g, d1, v1, d2, need) =
+    let rd = d_reg(d2) in
+    let rm = a_src(g, d1, v1, 3) in
+    if need == 0 then
+        aw(g, 0x9B007C00 + r16(rm) + r5(rd) + rd)
+    else
+        let q0 = aa_only(g, need, 8) in
+        ## the high half is not the sign of the low one: overflow
+        let q1 = aw(g, 0x9B407C00 + r16(rm) + r5(rd) + 14) in
+        let q2 = aw(g, 0x9B007C00 + r16(rm) + r5(rd) + rd) in
+        let q3 = aw(g, 0xEB800000 + r16(rd) + 63 * 1024 + r5(14) + 31) in
+        aw(g, 0xFA400000 + r16(31) + r5(31) + 1)
+fn aa_mul(g, d1, v1, need) =
+    let q0 = aa_noflags(g, need) in
+    let rm = a_src(g, d1, v1, 3) in
+    let q1 = aw(g, 0x9BC07C00 + r16(rm) + r5(8) + 14) in
+    let q2 = aw(g, 0x9B007C00 + r16(rm) + r5(8) + 8) in
+    a_mov(g, 2, 14)
+## a signed division after `cqto`: by 0, or of the lowest number by -1, it is the arithmetic fault (__a64_des never comes back here)
+fn aa_idiv(g, d1, v1, need) =
+    let q0 = aa_noflags(g, need) in
+    let r0 = a_src(g, d1, v1, 3) in
+    let r = (if r0 == 2 or r0 == 8 then aa_die(g, sc(g, c_line()), "a division by %rax or %rdx") else r0) in
+    let q1 = aw(g, 0xB4000000 + 4 * 32 + r) in
+    let q2 = aw(g, 0xB100041F + r5(r)) in
+    let q3 = aw(g, 0xFA400800 + r16(1) + r5(8)) in
+    let q4 = a_skip(g, 7, 1) in
+    let q5 = a_call_raw(g, "__a64_des") in
+    let q6 = aw(g, 0x9AC00C00 + r16(r) + r5(8) + 14) in
+    let q7 = aw(g, 0x9B008000 + r16(r) + 8 * 1024 + r5(14) + 2) in
+    a_mov(g, 8, 14)
+## an unsigned division of rdx:rax: the machine divides 64 bits, the stub the rest
+fn aa_div(g, d1, v1, need) =
+    let q0 = aa_noflags(g, need) in
+    let r0 = a_src(g, d1, v1, 3) in
+    let q1 = a_mov(g, 17, r0) in
+    let q2 = aw(g, 0xB5000000 + 6 * 32 + 2) in
+    let q3 = aw(g, 0xB4000000 + 5 * 32 + 17) in
+    let q4 = aw(g, 0x9AC00800 + r16(17) + r5(8) + 14) in
+    let q5 = aw(g, 0x9B008000 + r16(17) + 8 * 1024 + r5(14) + 2) in
+    let q6 = a_mov(g, 8, 14) in
+    let q7 = aw(g, 0x14000002) in
+    a_call_raw(g, "__a64_divs")
+## bl to a routine this file writes (no return address in the stack of the program)
+fn a_call_raw(g, name) = let id = aa_sym(g, name) in let z = aa_fix(g, 6, id, 0) in aw(g, 0x94000000)
+
+## --- floats -------------------------------------------------------------------------------------------------------------------------------
+fn aa_fsrc(g, d, v, z) = if k_of(d) == 4 then d_reg(d) else let q = a_mem(g, m_fld(z), 17, d, v) in 17
+fn a_ins0(g, rd, rn, s) = aw(g, (if s == 1 then 0x6E040400 else 0x6E080400) + r5(rn) + rd)
+## x86 answers its own NaN (the negative one) where an operation has no result, and AArch64 the positive one: rd was made of a and b
+fn aa_nanfix(g, s, r, a, b) =
+    let f = (if s == 1 then 0x1E202000 else 0x1E602000) in
+    let q1 = aw(g, f + r16(r) + r5(r)) in
+    let q2 = a_skip(g, 7, 4) in
+    let q3 = aw(g, f + r16(b) + r5(a)) in
+    let q4 = a_skip(g, 6, 2) in
+    let q5 = a_imm(g, 14, if s == 1 then 0xFFC00000 else 0 - 2251799813685248) in
+    aw(g, (if s == 1 then 0x1E270000 else 0x9E670000) + r5(14) + r)
+fn aa_fscalar(g, op, s, d1, v1, d2, need) =
+    let q0 = aa_noflags(g, need) in
+    let rm = aa_fsrc(g, d1, v1, if s == 1 then 2 else 3) in
+    let rd = d_reg(d2) in
+    let q1 = aw(g, op + r16(rm) + r5(rd) + 16) in
+    let q2 = aa_nanfix(g, s, 16, rd, rm) in
+    a_ins0(g, rd, 16, s)
+fn aa_fsqrt(g, op, s, d1, v1, d2, need) =
+    let q0 = aa_noflags(g, need) in
+    let rm = aa_fsrc(g, d1, v1, if s == 1 then 2 else 3) in
+    let q1 = aw(g, op + r5(rm) + 16) in
+    let q2 = aa_nanfix(g, s, 16, rm, rm) in
+    a_ins0(g, d_reg(d2), 16, s)
+fn aa_fpacked(g, op, s, d1, d2) =
+    let sz1 = (if s == 1 then 0 else 4194304) in
+    let rd = d_reg(d2) in
+    let rm = d_reg(d1) in
+    let eq = 0x4E20E400 + sz1 in
+    let q1 = aw(g, op + r16(rm) + r5(rd) + 16) in
+    let q2 = aw(g, eq + r16(rd) + r5(rd) + 17) in
+    let q3 = aw(g, eq + r16(rm) + r5(rm) + 18) in
+    let q4 = aw(g, 0x4E201C00 + r16(18) + r5(17) + 17) in
+    let q5 = aw(g, eq + r16(16) + r5(16) + 18) in
+    let q6 = aw(g, 0x4E601C00 + r16(18) + r5(17) + 17) in
+    let q7 = aw(g, (if s == 1 then 0x4F005400 + 63 * 65536 else 0x4F005400 + 127 * 65536) + r5(17) + 17) in
+    aw(g, 0x4EA01C00 + r16(17) + r5(16) + rd)
+fn aa_fminmax(g, k, s, d1, d2) =
+    let sz1 = (if s == 1 then 0 else 4194304) in
+    let rd = d_reg(d2) in
+    let rm = d_reg(d1) in
+    let q1 = (if k == 0 then aw(g, 0x6EA0E400 + sz1 + r16(rm) + r5(rd) + 16) else aw(g, 0x6EA0E400 + sz1 + r16(rd) + r5(rm) + 16)) in
+    let q2 = aw(g, 0x6E601C00 + r16(rm) + r5(rd) + 16) in
+    a_vmov(g, rd, 16)
+fn a_vmov(g, rd, rn) = if rd == rn then 0 else aw(g, 0x4EA01C00 + r16(rn) + r5(rn) + rd)
+fn aa_ucomis(g, s, d1, v1, d2, need) =
+    let q0 = aa_only(g, need, 5) in
+    let rm = aa_fsrc(g, d1, v1, if s == 1 then 2 else 3) in
+    let q1 = aw(g, (if s == 1 then 0x1E202000 else 0x1E602000) + r16(rm) + r5(d_reg(d2))) in
+    ## no order: zero and carry, which is Z and not C
+    let q2 = a_skip(g, 7, 1) in
+    aw(g, 0xEA1F03FF)
+fn aa_cvti(g, d1, v1, d2) = let r = a_src(g, d1, v1, 3) in let q = aw(g, 0x9E620000 + r5(r) + 16) in a_ins0(g, d_reg(d2), 16, 0)
+fn aa_cvtf(g, near, d1, v1, d2, need) =
+    let q0 = aa_noflags(g, need) in
+    let rm = aa_fsrc(g, d1, v1, 3) in
+    let rd = d_reg(d2) in
+    let q1 = aw(g, (if near == 1 then 0x9E600000 else 0x9E780000) + r5(rm) + 17) in
+    let q2 = aw(g, 0xD2F00000 + 14) in
+    let q3 = aw(g, 0x1E602000 + r16(rm) + r5(rm)) in
+    let q4 = aw(g, 0x9A800000 + r16(14) + 7 * 4096 + r5(17) + 17) in
+    let q5 = aw(g, 0xAA2003E0 + r16(14) + 15) in
+    let q6 = aw(g, 0xEB00001F + r16(15) + r5(17)) in
+    aw(g, 0x9A800000 + r16(17) + r5(14) + rd)
+
+## --- vectors of integers -------------------------------------------------------------------------------------------------------------------
+fn aa_v3(g, op, turned, d1, v1, d2) =
+    let rm = (if k_of(d1) == 4 then d_reg(d1) else let q = a_mem(g, m_qld(), 17, d1, v1) in 17) in
+    let rd = d_reg(d2) in
+    if op == 0x6E201C00 and rm == rd then aw(g, 0x6F00E400 + rd)
+    else if turned == 1 then aw(g, op + r16(rd) + r5(rm) + rd)
+    else aw(g, op + r16(rm) + r5(rd) + rd)
+fn aa_vwide(g, k, d1, d2) =
+    let m = d_reg(d1) in
+    let d = d_reg(d2) in
+    if k == 0 then
+        ## the high halves of the products of 16 bits
+        let q1 = aw(g, 0x2E60C000 + r16(m) + r5(d) + 16) in
+        let q2 = aw(g, 0x6E60C000 + r16(m) + r5(d) + 17) in
+        aw(g, 0x4E405800 + r16(17) + r5(16) + d)
+    else if k == 1 then
+        let q1 = aw(g, 0x0E60C000 + r16(m) + r5(d) + 16) in
+        let q2 = aw(g, 0x4E60C000 + r16(m) + r5(d) + 17) in
+        aw(g, 0x4EA0BC00 + r16(17) + r5(16) + d)
+    else if k == 2 then
+        let q1 = aw(g, 0x0EA12800 + r5(d) + 16) in
+        let q2 = aw(g, 0x0EA12800 + r5(m) + 17) in
+        aw(g, 0x2EA0C000 + r16(17) + r5(16) + d)
+    else if k == 3 then
+        let q1 = aw(g, 0x6E207400 + r16(m) + r5(d) + 16) in
+        let q2 = aw(g, 0x6E202800 + r5(16) + 16) in
+        let q3 = aw(g, 0x6E602800 + r5(16) + 16) in
+        aw(g, 0x6EA02800 + r5(16) + d)
+    else
+        ## two registers into the elements of half the size: 4 signed 32 to 16, 5 signed 16 to bytes without a sign, 6 with one
+        let op = (if k == 4 then 0x0E614800 else if k == 5 then 0x2E212800 else 0x0E214800) in
+        let q1 = aw(g, op + r5(d) + 16) in
+        let q2 = aw(g, op + 1073741824 + r5(m) + 16) in
+        a_vmov(g, d, 16)
+fn a_insv(g, lg, rd, i, rn, j) = aw(g, 0x6E000400 + (i * bit_shl(2, lg) + bit_shl(1, lg)) * 65536 + (j * bit_shl(1, lg)) * 2048 + r5(rn) + rd)
+fn aa_shuf(g, k, im, d1, d2) =
+    let m = d_reg(d1) in
+    let d = d_reg(d2) in
+    let a = bit_and(im, 3) in
+    let b = bit_and(bit_shr(im, 2), 3) in
+    let c = bit_and(bit_shr(im, 4), 3) in
+    let e = bit_and(bit_shr(im, 6), 3) in
+    if k == 0 and a == b and b == c and c == e then
+        aw(g, 0x4E000400 + (a * 8 + 4) * 65536 + r5(m) + d)
+    else if k == 0 and im == 78 then
+        aw(g, 0x6E000000 + r16(m) + 8 * 2048 + r5(m) + d)
+    else
+        let lg = (if k == 0 then 2 else 1) in
+        let o = (if k == 2 then 4 else 0) in
+        let q0 = aw(g, 0x4EA01C00 + r16(m) + r5(m) + 16) in
+        let q1 = a_vmov(g, d, m) in
+        let q2 = a_insv(g, lg, d, o, 16, o + a) in
+        let q3 = a_insv(g, lg, d, o + 1, 16, o + b) in
+        let q4 = a_insv(g, lg, d, o + 2, 16, o + c) in
+        a_insv(g, lg, d, o + 3, 16, o + e)
+## k: 0 left, 1 right with zeros, 2 right with the sign; lg: the size of an element
+fn aa_vshift(g, k, lg, d1, v1, d2, need) =
+    let d = d_reg(d2) in
+    let e = bit_shl(8, lg) in
+    if k_of(d1) == 2 then
+        let n = bit_and(v1, 255) in
+        if n >= e and k != 2 then aw(g, 0x6F00E400 + d)
+        else if n == 0 then 0
+        else if k == 0 then aw(g, 0x4F005400 + (e + n) * 65536 + r5(d) + d)
+        else aw(g, (if k == 1 then 0x6F000400 else 0x4F000400) + (2 * e - (if n > e then e else n)) * 65536 + r5(d) + d)
+    else
+        ## the count is the low half of a register, whatever it is: more than the size is the size
+        let q0 = aa_noflags(g, need) in
+        let q1 = aw(g, 0x9E660000 + r5(d_reg(d1)) + 17) in
+        let q2 = a_imm(g, 14, 64) in
+        let q3 = aw(g, 0xEB0E023F) in
+        let q4 = aw(g, 0x9A800000 + r16(14) + 9 * 4096 + r5(17) + 17) in
+        let q5 = (if k == 0 then 0 else aw(g, 0xCB0003E0 + r16(17) + 17)) in
+        let q6 = aw(g, 0x4E000C00 + bit_shl(1, lg) * 65536 + r5(17) + 17) in
+        aw(g, (if k == 2 then 0x4E204400 else 0x6E204400) + lg * 4194304 + r16(17) + r5(d) + d)
+fn aa_vbytes(g, k, v1, d2) =
+    let d = d_reg(d2) in
+    let n = bit_and(v1, 255) in
+    if n == 0 then 0
+    else if n > 15 then aw(g, 0x6F00E400 + d)
+    else let q = aw(g, 0x6F00E400 + 16) in if k == 0 then aw(g, 0x6E000000 + r16(d) + (16 - n) * 2048 + r5(16) + d) else aw(g, 0x6E000000 + r16(16) + n * 2048 + r5(d) + d)
+
+## --- calls of the layer --------------------------------------------------------------------------------------------------------------------
+fn aa_x87(g, k, d1, v1, need) =
+    let q0 = aa_noflags(g, need) in
+    let kd = k_of(d1) in
+    let q1 = (if k == 28 and kd == 5 and v1 != 0 then aa_die(g, sc(g, c_line()), "fstp to a register that is not %st(0)") else if kd == 3 then a_lea(g, 16, d1, v1) else if k <= 8 then aa_die(g, sc(g, c_line()), "an operand of this kind") else 0) in
+    let q2 = a_imm(g, 17, k) in
+    a_call_raw(g, "__a64_x87s")
+fn aa_syscall(g, need) =
+    let q0 = aa_noflags(g, need) in
+    a_call_raw(g, "__a64_sc")
+
+## --- the instructions ------------------------------------------------------------------------------------------------------------------------
+fn aa_class(g, i) = if i >= sc(g, c_items()) then 0 else let op = i_op(g, i) in if op == 0 then 0 else oc(g, op)
+fn aa_target_free(g, i) = sy(g, d_sym(it(g, i, 1)), 5) == 0
+## the item i; answers the next one
+fn aa_one(g, i) =
+    let op = i_op(g, i) in
+    let d1 = it(g, i, 1) in
+    let v1 = it(g, i, 2) in
+    let z0 = ss(g, c_line(), i_line(g, i)) in
+    if op == 0 then
+        let z = aa_marked(g, d1, v1) in i + 1
+    else
+        let c = oc(g, op) in
+        let need = aa_need(g, i) in
+        if c >= 10 then
+            aa_one2(g, i, c, op, d1, v1, need)
+        else
+            let d2 = it(g, i, 3) in
+            let v2 = it(g, i, 4) in
+            let w = op2(g, op) in
+            if c == 1 then
+                let z = aa_mov(g, w, d1, v1, d2, v2) in i + 1
+            else if c == 8 then
+                aa_push(g, i, d1, v1)
+            else if c == 9 then
+                aa_pop(g, i, d1, v1)
+            else if c == 5 then
+                aa_alu1(g, i, op, w, d1, v1, d2, v2, need)
+            else if c == 4 then
+                let z = a_lea(g, d_reg(d2), d1, v1) in i + 1
+            else if c == 6 then
+                let z = (if k_of(d2) == 0 then aa_shift(g, op1(g, op), w, 2, 1, d1, v1, need) else aa_shift(g, op1(g, op), w, d1, v1, d2, v2, need)) in i + 1
+            else if c == 7 then
+                let z = aa_inc(g, op1(g, op), w, d1, v1, need, i_lock(g, i)) in i + 1
+            else
+                let z = aa_movx(g, op1(g, op), w, (if c == 3 then 1 else 0), d1, v1, d2) in i + 1
+## `testq r, r` and a jump on zero are one instruction
+fn aa_alu1(g, i, op, w, d1, v1, d2, v2, need) =
+    if op1(g, op) == 8 and w == 3 and need == 1 and k_of(d1) == 1 and d1 == d2 and aa_class(g, i + 1) == 12 and op1(g, i_op(g, i + 1)) < 2 and aa_need(g, i + 1) == 0 and aa_target_free(g, i + 1) then
+        let z = a_near(g, 0xB4000000 + op1(g, i_op(g, i + 1)) * 16777216 + d_reg(d1), d_sym(it(g, i + 1, 1))) in i + 2
+    else
+        let z = aa_alu(g, op1(g, op), w, d1, v1, d2, v2, need, i_lock(g, i)) in i + 1
+fn aa_push(g, i, d1, v1) =
+    if k_of(d1) != 1 then
+        let r = a_src(g, d1, v1, 3) in let z = a_push(g, r) in i + 1
+    else
+        let a = d_reg(d1) in
+        if a == 28 then
+            let z = a_mov(g, 16, 28) in let z1 = a_push(g, 16) in i + 1
+        else if aa_class(g, i + 1) == 8 and k_of(it(g, i + 1, 1)) == 1 and d_reg(it(g, i + 1, 1)) != 28 then
+            let z = aw(g, 0xA9800000 + 126 * 32768 + a * 1024 + r5(28) + d_reg(it(g, i + 1, 1))) in i + 2
+        else
+            let z = a_push(g, a) in i + 1
+fn aa_pop(g, i, d1, v1) =
+    if k_of(d1) != 1 then
+        let z = a_pop(g, 17) in let z1 = a_mem(g, m_st(3), 17, d1, v1) in i + 1
+    else
+        let a = d_reg(d1) in
+        if a == 28 then
+            let z = aw(g, 0xF9400000 + r5(28) + 28) in i + 1
+        else if aa_class(g, i + 1) == 9 and k_of(it(g, i + 1, 1)) == 1 and d_reg(it(g, i + 1, 1)) != 28 and d_reg(it(g, i + 1, 1)) != a then
+            let z = aw(g, 0xA8C00000 + 2 * 32768 + d_reg(it(g, i + 1, 1)) * 1024 + r5(28) + a) in i + 2
+        else
+            let z = a_pop(g, a) in i + 1
+fn aa_marked(g, what, v) =
+    if what == 0 then
+        let z0 = (if sy(g, v, 4) == 1 then (let z1 = (if sy(g, v, 5) != 0 then aa_die(g, sc(g, c_line()), "a routine that reads the flags of its caller") else 0) in let z2 = (if sc(g, c_fall()) == 1 then aw(g, 0x14000002) else 0) in a_push(g, 30)) else 0) in
+        let p = aa_here(g) in
+        let z3 = sz(g, v, 3, p) in
+        let z4 = (if sy(g, v, 6) != 0 then (let z5 = aa_fill(g, sy(g, v, 6) - 1, p) in sz(g, v, 6, 0)) else 0) in
+        ss(g, c_fall(), 1)
+    else
+        aa_pad(g, if v > 16 then 16 else v)
+fn aa_pad(g, n) = if aa_pc(g) % n == 0 or n < 4 then 0 else let z = aw(g, 0xD503201F) in aa_pad(g, n)
+fn aa_stop(g) = ss(g, c_fall(), 0)
+fn aa_one2(g, i, c, op, d1, v1, need) =
+    let k1 = k_of(d1) in
+    if c == 12 then
+        let z = a_near(g, 0x54000000 + op1(g, op), d_sym(d1)) in i + 1
+    else if c == 10 then
+        let q = aa_noflags(g, need) in
+        (if k1 == 6 then
+            let z = a_call(g, d_sym(d1)) in i + 1
+        else
+            let r = (if k1 == 7 then d_reg(d1) else let q1 = a_mem(g, m_ld(3), 17, d1 - 6, v1) in 17) in
+            let z = aw(g, 0x1000007E) in
+            let z1 = a_push(g, 30) in
+            let z2 = aw(g, 0xD63F0000 + r5(r)) in
+            i + 1)
+    else if c == 11 then
+        let z = (if k1 == 6 then a_jump(g, d_sym(d1)) else let r = (if k1 == 7 then d_reg(d1) else let q1 = a_mem(g, m_ld(3), 17, d1 - 6, v1) in 17) in aw(g, 0xD61F0000 + r5(r))) in
+        let z1 = aa_stop(g) in
+        i + 1
+    else if c == 15 then
+        let z = a_pop(g, 30) in let z1 = aw(g, 0xD65F03C0) in let z2 = aa_stop(g) in i + 1
+    else if c == 13 then
+        aa_set(g, i, op, d1, v1)
+    else
+        let z = aa_one3(g, i, c, op, d1, v1, it(g, i, 3), it(g, i, 4), need) in i + 1
+## `sete %al` and `movzbq %al, %rax` are one instruction; alone, the other bytes of the register stay
+fn aa_set(g, i, op, d1, v1) =
+    let cc = op1(g, op) in
+    if k_of(d1) != 1 then
+        let z = a_cset(g, 17, cc) in let z1 = a_mem(g, m_st(0), 17, d1, v1) in i + 1
+    else if aa_class(g, i + 1) == 2 and op1(g, i_op(g, i + 1)) == 0 and it(g, i + 1, 1) == d1 and d_reg(it(g, i + 1, 3)) == d_reg(d1) then
+        let z = a_cset(g, d_reg(d1), cc) in i + 2
+    else
+        let z = a_cset(g, 17, cc) in let z1 = a_bfi(g, d_reg(d1), 17, 8) in i + 1
+fn aa_one3(g, i, c, op, d1, v1, d2, v2, need) =
+    let p1 = op1(g, op) in
+    let p2 = op2(g, op) in
+    if c == 14 then
+        let r = a_src(g, d1, v1, 3) in aw(g, 0x9A800000 + r16(d_reg(d2)) + p1 * 4096 + r5(r) + d_reg(d2))
+    else if c == 16 then
+        (if k_of(d2) != 1 then aa_die(g, sc(g, c_line()), "imulq with one operand") else aa_imul(g, d1, v1, d2, need))
+    else if c == 17 then aa_mul(g, d1, v1, need)
+    else if c == 18 then aa_div(g, d1, v1, need)
+    else if c == 19 then
+        (if aa_class(g, i - 1) == 20 then aa_idiv(g, d1, v1, need) else aa_die(g, sc(g, c_line()), "idivq without cqto before it"))
+    else if c == 20 then a_asr(g, 3, 2, 8, 63)
+    else if c == 21 then aa_syscall(g, need)
+    else if c == 27 then
+        (if k_of(d2) == 4 then (if k_of(d1) == 4 then a_vmov(g, d_reg(d2), d_reg(d1)) else a_mem(g, m_qld(), d_reg(d2), d1, v1)) else a_mem(g, m_qst(), d_reg(d1), d2, v2))
+    else if c == 28 then
+        (if k_of(d1) == 4 and k_of(d2) == 4 then a_ins0(g, d_reg(d2), d_reg(d1), if p2 == 2 then 1 else 0) else aa_mov(g, p2, d1, v1, d2, v2))
+    else if c == 29 then aa_fscalar(g, p1, p2, d1, v1, d2, need)
+    else if c == 30 then aa_fpacked(g, p1, p2, d1, d2)
+    else if c == 31 then aa_v3(g, p1, p2, d1, v1, d2)
+    else if c == 32 then aa_fminmax(g, p1, p2, d1, d2)
+    else if c == 33 then aa_fsqrt(g, p1, p2, d1, v1, d2, need)
+    else if c == 34 then aa_ucomis(g, p2, d1, v1, d2, need)
+    else if c == 35 then aa_cvti(g, d1, v1, d2)
+    else if c == 36 then aa_cvtf(g, p1, d1, v1, d2, need)
+    else if c == 37 then
+        let r = aa_fsrc(g, d1, v1, if p1 == 0x1E624000 then 3 else 2) in
+        let q = aw(g, p1 + r5(r) + 16) in
+        a_ins0(g, d_reg(d2), 16, if p1 == 0x1E624000 then 1 else 0)
+    else if c == 38 then aw(g, p1 + r5(d_reg(d1)) + d_reg(d2))
+    else if c == 39 then aa_vwide(g, p1, d1, d2)
+    else if c == 40 then aa_shuf(g, p1, i_imm(g, i), d1, d2)
+    else if c == 41 then aa_vshift(g, p1, p2, d1, v1, d2, need)
+    else if c == 42 then aa_vbytes(g, p1, v1, d2)
+    else if c == 45 then aa_x87(g, p1, d1, v1, need)
+    else aa_one4(g, c, p1, p2, d1, v1, d2, v2, need)
+fn aa_one4(g, c, p1, p2, d1, v1, d2, v2, need) =
+    if c == 22 then aa_xchg(g, p2, d1, v1, d2, v2)
+    else if c == 23 then aa_xadd(g, p2, d1, d2, v2, need)
+    else if c == 24 then aa_cmpxchg(g, p2, d1, d2, v2, need)
+    else if c == 25 then
+        let r = a_src(g, d1, v1, 3) in
+        let q0 = aa_only(g, need, 1) in
+        let q1 = (if need == 0 then 0 else a_rrr(g, 0x6A000000, 3, 31, r, r)) in
+        let q2 = aw(g, 0xDAC01000 + r5(r) + 17) in
+        a_logi(g, 2, 3, d_reg(d2), 17, 63)
+    else if c == 26 then (if p2 == 3 then aw(g, 0xDAC00C00 + r5(d_reg(d1)) + d_reg(d1)) else aw(g, 0x5AC00800 + r5(d_reg(d1)) + d_reg(d1)))
+    else if c == 49 then
+        ## an instruction the program reaches only when `cpuid` has said that the processor has it, and here it says none
+        aw(g, 0xD4200020)
+    else if c == 50 then aa_trap(g)
+    else if c == 51 then a_dmb(g)
+    else if c == 52 then aw(g, 0xD503203F)
+    else if c == 53 then
+        let q1 = aw(g, 0xD53BE040 + 8) in let q2 = a_lsr(g, 3, 2, 8, 32) in a_movw(g, 8, 8)
+    else if c == 54 then
+        let q1 = a_imm(g, 8, 0) in let q2 = a_imm(g, 19, 0) in let q3 = a_imm(g, 3, 0) in a_imm(g, 2, 0)
+    else if c == 55 then 0
+    else if c == 57 then (if v1 == 3 then aw(g, 0xD4200000) else aa_trap(g))
+    else aa_die(g, sc(g, c_line()), "an instruction it has no form for")
+fn aa_all(g, i, n) =
+    if i >= n then
+        0
+    else
+        let z0 = (if sc(g, c_pos()) + 262144 > buf_len(g.cd) then aa_die(g, 0, "the code is larger than it reserved") else 0) in
+        let z1 = aa_islands(g, 0) in
+        aa_all(g, aa_one(g, i), n)
+
+## --- the routines this file writes: where Lume code cannot begin, since there is no stack or no return address ---------------------------------
+fn aa_raw(g, name) = let id = aa_sym(g, name) in let z = sz(g, id, 2, 1) in let z1 = sz(g, id, 3, aa_here(g)) in id
+fn a_sub28(g, n) = a_addn(g, 0x51000000, 3, 28, 28, n, 0, 15)
+fn a_add28(g, n) = a_addn(g, 0x11000000, 3, 28, 28, n, 0, 15)
+fn a_ldr(g, rt, rn, off) = aw(g, 0xF9400000 + (off / 8) * 1024 + r5(rn) + rt)
+fn a_str(g, rt, rn, off) = aw(g, 0xF9000000 + (off / 8) * 1024 + r5(rn) + rt)
+## where the kernel starts the program: its stack becomes x28 and SP goes to its own region
+fn aa_stub_start(g) =
+    let id = aa_raw(g, "__a64_start") in
+    let q1 = aw(g, 0x910003E0 + 28) in
+    let q2 = a_name(g, 16, aa_sym(g, "__a64_stk"), 262144) in
+    let q3 = aw(g, 0x91000000 + r5(16) + 31) in
+    let q4 = a_imm(g, 29, 0) in
+    a_jump(g, aa_sym(g, "_start"))
+## a system call of the program: __a64_sys(number, six arguments). The 128 bytes under the stack stay (x86-64 lets a program use them)
+fn aa_stub_sys(g) =
+    let id = aa_raw(g, "__a64_sc") in
+    let q0 = a_sub28(g, 208) in
+    let q1 = a_str(g, 5, 28, 0) in
+    let q2 = a_stp(g, 30, 0, 28, 16) in
+    let q3 = a_stp(g, 1, 2, 28, 32) in
+    let q4 = a_stp(g, 4, 5, 28, 48) in
+    let q5 = a_mov(g, 5, 4) in
+    let q6 = a_mov(g, 4, 9) in
+    let q7 = a_mov(g, 3, 2) in
+    let q8 = a_mov(g, 2, 1) in
+    let q9 = a_mov(g, 1, 0) in
+    let qa = a_mov(g, 0, 8) in
+    let qb = a_call(g, aa_sym(g, "__a64_sys")) in
+    let qc = a_ldp(g, 30, 0, 28, 16) in
+    let qd = a_ldp(g, 1, 2, 28, 32) in
+    let qe = a_ldp(g, 4, 5, 28, 48) in
+    let qf = a_add28(g, 208) in
+    aw(g, 0xD65F03C0)
+## __a64_svc(number, six arguments): the system call itself, called as a function of the layer (the return address and the last argument in the stack)
+fn aa_stub_svc(g) =
+    let z0 = a_push(g, 30) in
+    let id = aa_raw(g, "__a64_svc") in
+    let q0 = a_sub28(g, 48) in
+    let q1 = a_stp(g, 0, 1, 28, 0) in
+    let q2 = a_stp(g, 2, 3, 28, 16) in
+    let q3 = a_stp(g, 4, 5, 28, 32) in
+    let q4 = a_mov(g, 8, 0) in
+    let q5 = a_mov(g, 0, 1) in
+    let q6 = a_mov(g, 1, 2) in
+    let q7 = a_mov(g, 2, 3) in
+    let q8 = a_mov(g, 3, 4) in
+    let q9 = a_mov(g, 4, 5) in
+    let qa = a_ldr(g, 5, 28, 56) in
+    let qb = aw(g, 0xD4000001) in
+    let qc = a_mov(g, 8, 0) in
+    let qd = a_ldp(g, 0, 1, 28, 0) in
+    let qe = a_ldp(g, 2, 3, 28, 16) in
+    let qf = a_ldp(g, 4, 5, 28, 32) in
+    let qg = a_add28(g, 48) in
+    let qh = a_pop(g, 30) in
+    aw(g, 0xD65F03C0)
+fn aa_stub_x87(g) =
+    let id = aa_raw(g, "__a64_x87s") in
+    let q0 = a_sub28(g, 176) in
+    let q1 = a_stp(g, 30, 8, 28, 0) in
+    let q2 = a_stp(g, 0, 1, 28, 16) in
+    let q3 = a_mov(g, 0, 17) in
+    let q4 = a_mov(g, 1, 16) in
+    let q5 = a_call(g, aa_sym(g, "__a64_x87")) in
+    let q6 = a_ldp(g, 30, 8, 28, 0) in
+    let q7 = a_ldp(g, 0, 1, 28, 16) in
+    let q8 = a_add28(g, 176) in
+    aw(g, 0xD65F03C0)
+## a division that has no answer: the place and the stack are kept for the frame of the signal, and __a64_de raises it
+fn aa_stub_de(g) =
+    let id = aa_raw(g, "__a64_des") in
+    let q0 = a_name(g, 16, aa_sym(g, "__a64_de_at"), 0) in
+    let q1 = a_stp(g, 30, 28, 16, 0) in
+    let q2 = a_sub28(g, 128) in
+    let q3 = a_call(g, aa_sym(g, "__a64_de")) in
+    aw(g, 0xD4200000)
+## x2:x8 by x17
+fn aa_stub_div(g) =
+    let id = aa_raw(g, "__a64_divs") in
+    let q0 = a_rrr(g, 0x6B000000, 3, 31, 2, 17) in
+    let q1 = a_skip(g, 3, 1) in
+    let q2 = a_jump(g, aa_sym(g, "__a64_des")) in
+    let q3 = a_sub28(g, 176) in
+    let q4 = a_stp(g, 30, 0, 28, 0) in
+    let q5 = a_stp(g, 1, 8, 28, 16) in
+    let q6 = a_str(g, 17, 28, 32) in
+    let q7 = a_mov(g, 0, 2) in
+    let q8 = a_mov(g, 1, 8) in
+    let q9 = a_mov(g, 2, 17) in
+    let qa = a_call(g, aa_sym(g, "__a64_udiv")) in
+    let qb = a_ldp(g, 30, 0, 28, 0) in
+    let qc = a_ldp(g, 1, 14, 28, 16) in
+    let qd = a_ldr(g, 17, 28, 32) in
+    let qe = a_add28(g, 176) in
+    let qf = aw(g, 0x9B008000 + r16(17) + 14 * 1024 + r5(8) + 2) in
+    aw(g, 0xD65F03C0)
+## what the kernel calls for a signal: SP is on its frame. Under it a place for the frame x86-64 has (1024 bytes), then 16 KiB where __a64_on_sig
+## works; it answers in the place which stack, which routine and with what; __a64_sig_done takes back what the routine changed
+fn aa_stub_sig(g) =
+    let id = aa_raw(g, "__a64_sigs") in
+    let q0 = aw(g, 0xD10083FF) in
+    let q1 = a_stp(g, 30, 2, 31, 0) in
+    let q2 = aw(g, 0xD11003FF) in
+    let q3 = aw(g, 0x910003E0 + 3) in
+    let q4 = aw(g, 0x910003E0 + 28) in
+    let q5 = aw(g, 0xD14013FF) in
+    let q6 = a_call(g, aa_sym(g, "__a64_on_sig")) in
+    let q7 = aw(g, 0x914013E0 + 3) in
+    let q8 = a_ldp(g, 28, 16, 3, 0) in
+    let q9 = a_ldr(g, 0, 3, 16) in
+    let qa = a_ldp(g, 1, 2, 3, 24) in
+    let qb = aw(g, 0x1000007E) in
+    let qc = a_push(g, 30) in
+    let qd = aw(g, 0xD61F0000 + r5(16)) in
+    let qe = aw(g, 0x914013E0 + 28) in
+    let qf = a_mov(g, 1, 28) in
+    let qg = a_ldr(g, 0, 28, 1032) in
+    let qh = a_call(g, aa_sym(g, "__a64_sig_done")) in
+    let qi = aw(g, 0x914013FF) in
+    let qj = aw(g, 0x911003FF) in
+    let qk = a_ldr(g, 30, 31, 0) in
+    let ql = aw(g, 0x910083FF) in
+    aw(g, 0xD65F03C0)
+fn aa_stubs(g) =
+    let z0 = aa_stop(g) in
+    let a = aa_stub_start(g) in
+    let b = aa_stub_sys(g) in
+    let b2 = aa_stub_svc(g) in
+    let c = aa_stub_x87(g) in
+    let d = aa_stub_de(g) in
+    let e = aa_stub_div(g) in
+    let f = aa_stub_sig(g) in
+    aa_islands(g, 1)
+## the names of the routines above, so that the text of the layer may use them
+fn aa_stub_names() = "__a64_start __a64_sc __a64_svc __a64_x87s __a64_des __a64_divs __a64_sigs __a64_stk __a64_sys __a64_x87 __a64_de_at __a64_de __a64_udiv __a64_on_sig __a64_sig_done _start "
+fn aa_init_stubs(g, i) = if ord_at(g.src, i) == 10 then i + 1 else let e = aa_nend(g, i) in let id = aa_name(g, i, e) in aa_init_stubs(g, e + 1)
+
+## --- the references, at the end -------------------------------------------------------------------------------------------------------------------
+fn aa_missing(g, id) = ctfail("la64: [L0001] undefined symbol '" + aa_text(g, id) + "'\n")
+fn aa_fixes(g, i, n) =
+    if i >= n then
+        0
+    else
+        let k = buf_get_u64le(g.fx, i * 32) in
+        let p = buf_get_u64le(g.fx, i * 32 + 8) in
+        let id = buf_get_u64le(g.fx, i * 32 + 16) in
+        let add = buf_get_u64le(g.fx, i * 32 + 24) in
+        let to = (if sy(g, id, 2) != 1 then aa_missing(g, id) else sy(g, id, 3) + add) in
+        let z = (if k == 3 then
+            (let a = sc(g, c_text()) + to in
+            let pg = bit_shr(a, 12) - bit_shr(sc(g, c_text()) + p, 12) in
+            let w = aa_rd32(g.cd, p) in
+            let z1 = aa_wr32(g.cd, p, w + bit_and(pg, 3) * 536870912 + bit_and(bit_shr(pg, 2), 524287) * 32) in
+            aa_wr32(g.cd, p + 4, aa_rd32(g.cd, p + 4) + bit_and(a, 4095) * 1024))
+        else
+            aa_wr32(g.cd, p, aa_rd32(g.cd, p) + bit_and(((if k == 5 then to - 4 else to) - p) / 4, 67108863))) in
+        aa_fixes(g, i + 1, n)
+fn aa_relocs(g, i, n) =
+    if i >= n then
+        0
+    else
+        let p = buf_get_u64le(g.rl, i * 16) in
+        let id = buf_get_u64le(g.rl, i * 16 + 8) in
+        let b = aa_base(g, id) in
+        let a = (if b >= 0 then b else if sy(g, id, 2) == 1 then sc(g, c_text()) + sy(g, id, 3) else aa_missing(g, id)) in
+        let z = buf_set_u64le(g.ro, p, a) in
+        aa_relocs(g, i + 1, n)
+
+## --- the file ------------------------------------------------------------------------------------------------------------------------------------------
+fn aa_phdr(b, o, type, flags, off, va, fsz, msz, align) =
+    let z0 = buf_set_u64le(b, o, type + flags * 4294967296) in
+    let z1 = buf_set_u64le(b, o + 8, off) in
+    let z2 = buf_set_u64le(b, o + 16, va) in
+    let z3 = buf_set_u64le(b, o + 24, va) in
+    let z4 = buf_set_u64le(b, o + 32, fsz) in
+    let z5 = buf_set_u64le(b, o + 40, msz) in
+    buf_set_u64le(b, o + 48, align)
+## the header takes 512 bytes: what is aligned in .rodata stays aligned
+fn aa_header(g, entry, toff) =
+    let b = buf_new(512) in
+    let z0 = buf_set_u64le(b, 0, 0x00010102464C457F) in
+    let z1 = buf_set_u64le(b, 16, 2 + 183 * 65536 + 4294967296) in
+    let z2 = buf_set_u64le(b, 24, entry) in
+    let z3 = buf_set_u64le(b, 32, 64) in
+    let z4 = buf_set_u64le(b, 48, 64 * 4294967296 + 56 * 281474976710656) in
+    let z5 = buf_set_u64le(b, 56, 4 + 64 * 65536) in
+    let z6 = aa_phdr(b, 64, 1, 4, 0, 4194304, 512 + sc(g, c_ro()), 512 + sc(g, c_ro()), 65536) in
+    let z7 = aa_phdr(b, 120, 1, 5, toff, sc(g, c_text()), sc(g, c_pos()), sc(g, c_pos()), 65536) in
+    let z8 = aa_phdr(b, 176, 1, 6, 0, sc(g, c_bssbase()), 0, sc(g, c_bss()), 65536) in
+    let z9 = aa_phdr(b, 232, 1685382481, 6, 0, 0, 0, 0, 16) in
+    b
+fn aa_out(b, i, n) = if i >= n then 0 else let k = (if n - i > 1048576 then 1048576 else n - i) in let z = os_fd_write(1, buf_to_str(b, i, k)) in aa_out(b, i + k, n)
+fn aa_mapline(g, id, n, acc) =
+    if id > n then
+        acc
+    else if sy(g, id, 2) == 0 or sy(g, id, 1) == 0 then
+        aa_mapline(g, id + 1, n, acc)
+    else
+        let a = (if sy(g, id, 2) == 1 then sc(g, c_text()) + sy(g, id, 3) else aa_base(g, id)) in
+        aa_mapline(g, id + 1, n, strb_add(acc, str(a) + " " + aa_text(g, id) + "\n"))
+
+fn aa_pow(n, p) = if p >= n then p else aa_pow(n, p * 2)
+fn aa_lines(s, i, n, k) = if i >= n then k else aa_lines(s, i + 1, n, if ord_at(s, i) == 10 then k + 1 else k)
+fn aa_state(src) =
+    let n = count(src) in
+    let ls = aa_lines(src, 0, n, 0) + 16 in
+    let names = ls + 8192 in
+    let slots = aa_pow(names * 2, 16384) in
+    {src: src, n: n, mask: slots - 1, ht: buf_new(slots * 8), sy: buf_new(names * 80), oi: buf_new(1024 * 24), it: buf_new(ls * 40), nd: buf_new(ls), ro: buf_new(n + 65536), rl: buf_new(n * 2 + 1024), cd: buf_new(ls * 40 + 1048576), fx: buf_new(ls * 64 + 1024), pq: buf_new(ls * 8 + 1024), st: buf_new(1024)}
+fn aa_build(prog, mapf) =
+    let head = aa_words() + "\n" + aa_stub_names() + "\n" in
+    let layer = a64_layer_text() in
+    let g = aa_state(head + layer + ".la64_end\n" + prog) in
+    let i0 = aa_init_stubs(g, aa_init_ops(g, aa_init_regs(g, 0, 0))) in
+    let z0 = ss(g, c_line(), 3) in
+    let z1 = ss(g, c_sec(), 1) in
+    let z2 = ss(g, 60, aa_lines(layer, 0, count(layer), 0) + 2) in
+    let z4 = aa_read(g, i0) in
+    let n = sc(g, c_items()) in
+    let z5 = aa_flags(g) in
+    let z6 = aa_calls(g, 0, n) in
+    let z7 = sz(g, aa_sym(g, "__a64_sys"), 4, 1) in
+    let z8 = sz(g, aa_sym(g, "__a64_x87"), 4, 1) in
+    let z9 = sz(g, aa_sym(g, "__a64_de"), 4, 1) in
+    let za = sz(g, aa_sym(g, "__a64_udiv"), 4, 1) in
+    let zb = sz(g, aa_sym(g, "__a64_on_sig"), 4, 1) in
+    let zc = sz(g, aa_sym(g, "__a64_sig_done"), 4, 1) in
+    let zd = ss(g, c_ro(), aa_align_to(sc(g, c_ro()), 16)) in
+    let toff = 512 + sc(g, c_ro()) in
+    let ze = ss(g, c_robase(), 4194304 + 512) in
+    let zf = ss(g, c_text(), aa_align_to(4194304 + toff, 65536) + toff % 65536) in
+    let zg = ss(g, c_bssbase(), aa_align_to(sc(g, c_text()) + buf_len(g.cd), 65536)) in
+    let zh = aa_all(g, 0, n) in
+    let zi = aa_stubs(g) in
+    let zj = aa_fixes(g, 0, sc(g, c_fix())) in
+    let zk = aa_relocs(g, 0, sc(g, c_rel())) in
+    let hd = aa_header(g, sc(g, c_text()) + sy(g, aa_sym(g, "__a64_start"), 3), toff) in
+    let zl = (if mapf == "" then 0 else fs_write_sync(mapf, strb_text(aa_mapline(g, 1, sc(g, c_syms()), strb_new())))) in
+    let w1 = aa_out(hd, 0, 512) in
+    let w2 = aa_out(g.ro, 0, sc(g, c_ro())) in
+    aa_out(g.cd, 0, sc(g, c_pos()))
+
+fn aa_arg(i, file, mapf) =
+    if i >= os_arg_count() then
+        aa_build((if file == "" then readall() else if fs_path_exists(file) == 0 then ctfail("la64: cannot read " + file + "\n") else fs_read_file(file)), mapf)
+    else if os_arg_at(i) == "--map" and i + 1 < os_arg_count() then
+        aa_arg(i + 2, file, os_arg_at(i + 1))
+    else if count(os_arg_at(i)) > 1 and at(os_arg_at(i), 0) == "-" then
+        ctfail("la64: unknown option " + os_arg_at(i) + " (la64 [--map FILE] [PROGRAM.s] > PROGRAM)\n")
+    else
+        aa_arg(i + 1, os_arg_at(i), mapf)
+aa_arg(1, "", "")
