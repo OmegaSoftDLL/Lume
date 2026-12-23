@@ -464,7 +464,7 @@ law implicacao_clamp(x: int, lo: int, hi: int) =
   qualquer outra, e de uma que altera o seu buffer, e um valor novo em cada lugar em que e escrita: `next() == next()` e
   `runtime_checked`, nunca `proven`, e um certificado que diga o contrario e rejeitado por `lume verify-cert`. `x - x == 0` sobre
   f64 tambem nao e provado (NaN).
-- O que o provador decide desde 2026.51.28 (cada passo e conferido de novo pelo kernel do `lume certify`): uma clausula sobre uma
+- O que o provador decide desde 2026.51.29 (cada passo e conferido de novo pelo kernel do `lume certify`): uma clausula sobre uma
   soma quando as duas partes tem limites proprios e as constantes da eliminacao passam de 64 bits; o sinal de um produto sob `/` e
   `%` (`v * (a - b) / 10000 >= 0`); uma funcao chamada cujo corpo e um `let` em volta de um `if`, e uma cadeia de tres chamadas;
   uma lei com tipos escritos nos parametros num programa que tem `impl` de um operador; paridade (`i % 2 == 1` e `i >= 4` dao
@@ -476,8 +476,10 @@ law implicacao_clamp(x: int, lo: int, hi: int) =
   `n - (i + m)` a partir de `if i + m > n`), a funcao ganha uma linha `termination` propria sem a clausula `terminates`, e com essa
   linha provada o contrato e usado na chamada de si mesma e nas chamadas dela em outras funcoes (`let j = stop(s, n, i) in ..`).
   Uma busca que responde uma posicao ou -1 (`ensures result < 0 or result >= i`) e lida do mesmo modo. A funcao declara `-> int` e
-  os tipos dos parametros; uma funcao que nunca termina nao tem medida e nao empresta nada. Passe o comprimento como parametro: uma
-  medida sobre `count(s)` nao e lida. Um nome dado a um texto (`let c = at(s, i) in if c == "(" ..`) e um valor do qual nada se
+  os tipos dos parametros; uma funcao que nunca termina nao tem medida e nao empresta nada. Desde 2026.51.29 o `count(s)` de um
+  nome e um numero que o provador le dentro de uma comparacao (o mesmo nos dois lados de um caminho, zero ou mais): uma varredura
+  que testa `i >= count(s)` tem a medida `count(s) - i` sem parametro de comprimento, e as chamadas dela a si mesma devem o
+  `requires` como fato provado, nao como linha aberta. Um nome dado a um texto (`let c = at(s, i) in if c == "(" ..`) e um valor do qual nada se
   sabe; uma funcao que o teste chama (`is_blank(c) == 1`) declara os tipos tambem (`fn is_blank(c: str) -> int`).
 - Um nome entre dois numeros escritos com distancia de ate 64 (`law l(i: int) = i < 0 or i > 28 or P(i)`, ou `requires i >= 0 and
   i <= 28`) e tentado valor por valor quando nada mais fecha a clausula: a faixa de `bit_shl(a, k)` com k vindo do argumento. Um
@@ -487,7 +489,12 @@ law implicacao_clamp(x: int, lo: int, hi: int) =
   conferido na execucao onde a funcao e chamada; uma chamada que o quebra com argumentos escritos e uma linha `refuted`). Ele e `Lume Verified`, e o selo diz
   isso: `Lume Verified ✓ (no row: this program has no ensures, law, measure or bound to prove; a requires is checked at run time where the function is called; 0 obligations; N assumed: ..)`.
   Um programa que o compilador recusa nunca e verificado, com ou sem linhas.
-- Continua fora: uma recursao sobre uma lista num `match`, lacos sobre buffers, uma tabela lida de uma lista escrita, um quociente
+- Uma recursao sobre uma parte de um parametro que um padrao ligou (`Cons(h, t) => .. f(t)`, `Node(l, v, r) => .. f(l) .. f(r)`, uma
+  lista ou qualquer `enum` do programa) tem uma linha `termination` que e `proven` desde 2026.51.29: o termo e a descida dos
+  tamanhos, `(structural f (measure (size xs)) (call (and (sub t xs)) (size t)))`, que o kernel confere e o `--check-source` refaz a
+  partir dos padroes. Uma funcao que nao chama a si mesma e `proven` com o termo `nonrecursive(f)`. Antes as duas eram
+  `structural_checked` e contavam com os orcamentos; um certificado feito antes continua sendo lido.
+- Continua fora: um `ensures` sobre o resultado de uma recursao sobre uma lista num `match`, lacos sobre buffers, uma tabela lida de uma lista escrita, um quociente
   por um parametro (`result * b <= a`), clausulas sobre os campos de um registro, entrada e saida.
   `docs/64-unproven-obligations.md` lista cada linha dessas no repositorio com o motivo.
 - Produtos limitados (QF_NIA por relaxacao): `x * y` com os dois fatores limitados nos `requires` fica preso

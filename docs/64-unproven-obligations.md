@@ -1,13 +1,16 @@
 # 64. The obligations `lume certify` does not prove, one by one
 
-Ledger 518, 536, 547a and 620 to 629. Made on 2026-12-23 on Windows from the tree of 2026.51.27 plus the prover and kernel steps of
-2026.51.28 that this page names. The list is every tracked source under `compiler/stage1`, `examples`, `tests` and
+Ledger 517, 518, 536, 547a and 620 to 629. Made on 2026-12-23 on Windows from the tree of 2026.51.28 plus the prover and kernel steps
+that this page names (they go in 2026.51.29; the run before is the one of the tools of 2026.51.27). The list is every tracked source under `compiler/stage1`, `examples`, `tests` and
 `formal/lean/tests` with a `requires`, an `ensures` or a `law` that `lume certify FILE` answers for: 87 files.
 
 How it was made: `lume certify FILE` for each file with the tools of 2026.51.27 (before) and with the tools of this
 change (after); every row of `obligations` whose status is not `proven` was read. The two runs were compared row by row
-(file, name, kind, position): no row that was `proven` before is anything else after (0 lost, 180 more proven, and 160
-rows that were not there: the `termination` rows of S10); 55 files were `Lume Verified` before, 70 after.
+(file, name, kind, position): no row that was `proven` before is anything else after (0 lost, 183 more proven). 129 rows
+are in the run after and not in the run before: 128 are the rows of the two files that had no certificate before
+(`levolve.src`, `lneural_cartridge.src`) and one is the `termination` row S10 gave `tri` of `formal/lean/tests/source.src`. One
+row of the run before is not in the run after: the `call_requires` of that `tri`, which is proven now, and a proven call
+has no row (S14). 55 files were `Lume Verified` before, 70 after.
 
 ## Verdicts
 
@@ -18,24 +21,22 @@ rows that were not there: the `termination` rows of S10); 55 files were `Lume Ve
 - **c**: false. None was found outside the cases of the external certifier, which are false on purpose (**kept**).
 - **d**: outside what the prover decides; the fragment is named in the row. The clause is still checked when the
   program runs (`runtime_checked`), and the certificate lists it under `assumed.not_proven`.
-- **waits for**: provable only with a rule that belongs to another open item (the certificate of a structural
-  recursion over a list, ledger 517).
 
 | verdict | rows |
 |---|---|
-| a | 167 |
+| a | 171 |
 | b | 13 |
 | c | 0 |
-| d | 60 |
-| kept (false, empty or vacuous on purpose, `formal/lean/tests`) | 26 |
-| waits for | 3 |
+| d | 56 |
+| kept (false, empty or vacuous on purpose, `formal/lean/tests`) | 25 |
 | d, budget rows (`budget_checked`: cycles and stack) | 1431 |
 
 A row of a module is counted in each file whose certificate carries it (the laws of `std/deflate` are in four
 bundles). `compiler/stage1/levolve.src` and `compiler/stage1/lneural_cartridge.src` had no certificate before (they
 import the amalgamated compiler, which was not there); their rows are those of the run after, so the ten rows of the
 compiler's scanners that S10 closed in them (`numendn`, `decimalendn`, `numend`, `decimalend`, `findcloseb`, in each)
-are not in the table: they are `proven` in both certificates.
+are not in the table: they are `proven` in both certificates. The two calls of `decscan` inside itself (S14) are not there
+either: proven, they have no row.
 
 ## The steps (verdict a)
 
@@ -68,14 +69,34 @@ are not in the table: they are `proven` in both certificates.
   (`lk_ind_srw`), zips a contract of two parts with its tests (`lk_ind_zip`), reads a `let` over a tree that ends in a
   call (`lk_ind_blet`), a written text as one atom (`lk_text_end`), and a `let` of a text as a name nothing is known of
   (`lk_prove_let_unk`; in the prover `vlet_text`). The function declares its parameter types and `-> int`; a function
-  with no measure lends nothing (false neighbours in the tests). A measure over `count(s)` is not read: the length is a
-  parameter.
+  with no measure lends nothing (false neighbours in the tests). A measure over `count(s)` is read since S14.
 - **S11** (ledger 623) A name between two written numbers at most 64 apart is tried value by value when nothing else
   closes the clause (`lk_en_sx`: the law `i < 0 or i > 28 or P(i)`, or the bounds among the hypotheses; one name; the
   clause without binders). Each value is a proof of its own by the same engine.
 - **S12** (ledger 620) A sum written through the operator of a trait is differentiated under `lume check` as under
   `lume build` (`cs_n4_trop`): `track_l_domains_ok.src` was refused with [N0400] by lcaas, which the kernel reported as
   [K0014].
+- **S13** (ledger 517, 629 e) A recursion on a part of a parameter that a pattern bound (the tail of a list, a field of a
+  variant of any `enum` of the program) is a proven `termination`. The term is the descent of the sizes,
+  `(structural f (measure (size p0) ..) (call (and (sub V Pk)) (size a0) ..) ..)`: with `(sub V P)` read as "V is a proper
+  part of P", every call must be a lexicographic descent of the measure. The kernel checks that (`lk_sr_term`) and, with
+  the source, makes the calls and the hypotheses again from the patterns (`sb_bind_struct`); a function that does not
+  call itself has the term `nonrecursive(f)`, checked against its body. Both rows were `structural_checked` and counted
+  with the budgets; they are `proven` and counted with the proofs. A certificate made before is still read
+  (`lk_sr_shape`). False neighbours: a call on the parameter itself, a call on a value built from the parts, a `proven`
+  row over a bare claim.
+- **S14** (ledger 629 d) `count(s)` of a name inside a comparison is a number the prover reads: named by the value the
+  name stands for (the handle of the parameter or of the `let` that bound it: a name bound again is another number), the
+  same on both sides of a path, zero or more wherever it was evaluated, equal to a `let n = count(s)` (`vcn_key`,
+  `vcn_lin`, `vcn_rows`, `vbi_alts`). Before, `i < count(s)` was a call the model did not read: it said nothing and cost
+  one of the three rounds of lifting, so a path with three other unread tests before it lost every fact, `i >= 0` with
+  them. The law of a call of a function inside itself is asked with the written types of the function and over the names
+  its path bound with a `let` (`cs_rec_lt`, `cs_rec_more`). With it a scanner that tests `i >= count(s)` has the measure
+  `count(s) - i` (S10) with no length parameter. False neighbours: a call one step back, the count of another text, a
+  name bound again, a scanner that calls itself at the same place.
+- **S15** (ledger 629 c) A test of several parts that is not read whole is first tried without it (`vsp_both`): when each
+  side holds with no fact of the test, the whole holds. Only then is it taken apart, as the kernel does since S10. It
+  proves nothing new; `lume prove` of `lk_atom_end` alone went from 13 s to 1 s.
 
 The "what was done" column of a row with verdict a names the step by the form of its term.
 
@@ -118,6 +139,9 @@ each instruction of the machine, which neither the prover nor the kernel has. Th
 ## Files that were not verified with no row left to prove (ledger 620, 621)
 
 - `compiler/stage1/track_l_domains_ok.src`: verified now, 63 proven and 33 budget rows (S12).
+- `compiler/stage1/ai_authoring_ok.src`: 3 of 3 proven since S13 (`list_sum`), and not verified: `lume check` refuses the
+  file on purpose ([A0003], a value of no proven origin answered by a trusted function; ledger 469), and a program the
+  compiler refuses is never verified.
 - `examples/06_traits_generics.lume`, `examples/diagnostics/T0607_clause_not_bool.fixed.src`,
   `tests/cli/empty_contract_ok.src`, `tests/kernel/stack_bound.lume`, `tests/runtime/frame_records_ok.src`: 0 rows. A
   certificate with no row is verified now, and its badge says what that means: `Lume Verified ✓ (no row: this program
@@ -130,11 +154,11 @@ each instruction of the machine, which neither the prover nor the kernel has. Th
 
 ### `compiler/stage1/ai_authoring_ok.src`
 
-Before: 2/3, not verified. After: 2/3, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
+Before: 2/3, not verified. After: 3/3, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
-| `list_sum` | termination | `terminates(list_sum) by strict structural recursion` | waits for | termination row `structural_checked`: a recursion over the tail of a list in a `match`. The checker accepts it by the shape of the call (the argument is the tail the pattern bound); no row of arithmetic says it, so the kernel has nothing to replay. The certificate of structural recursion is ledger 517 / 536 (first part) |
+| `list_sum` | termination | `terminates(list_sum) by strict structural recursion` | a | S13 (ledger 517): a recursion on the tail a pattern bound. The term is the descent of the sizes, `(structural f (measure (size xs)) (call (and (sub t xs)) (size t)))`; the row is `proven`, the kernel checks the term and makes it again from the patterns of the source |
 
 ### `compiler/stage1/db.src`
 
@@ -179,13 +203,11 @@ No other row.
 
 ### `compiler/stage1/levolve.src`
 
-Before: , not verified. After: 56/64, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 1.
+Before: , not verified. After: 57/63, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 1.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
-| `decscan` | contract | `(>= i 0) (>= scale 0) (>= digits 0) => (>= (field result scale) scale)` | d | the result is a record made at the end of a recursion (`result.scale >= scale`): S10 uses the contract of a function that answers an integer; the body is also over the size the kernel reads in one term |
-| `decscan` | call_requires | `(if (and (and (== coefficient 0) (== digit 0)) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count s)) (and (>= i 0) (and (>=...` | d | the two calls of `decscan` inside itself after `let digit = toint(at(s, i))` owe its `requires`. Tried on the function alone: written types and `requires past >= 0` do not close them; with a written number in place of `count(s)` in the first test both are proven. The path through `i >= count(s)` and the `let` of `toint` together is what is not read; the length as a parameter would be the 7th (the seed takes 6) |
-| `decscan` | call_requires | `(if (and (< digits 18) (and (== (and (== coefficient 0) (== digit 0)) 0) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count ...` | d | the two calls of `decscan` inside itself after `let digit = toint(at(s, i))` owe its `requires`. Tried on the function alone: written types and `requires past >= 0` do not close them; with a written number in place of `count(s)` in the first test both are proven. The path through `i >= count(s)` and the `let` of `toint` together is what is not read; the length as a parameter would be the 7th (the seed takes 6) |
+| `decscan` | contract | `(>= i 0) (>= scale 0) (>= digits 0) (>= past 0) => (>= (field result scale) scale)` | d | the result is a record made at the end of a recursion (`result.scale >= scale`): S10 uses the contract of a function that answers an integer; the body is also over the size the kernel reads in one term |
 | `parsevariantend` | contract | `(>= ar 0) => (== (isnil (field result items)) 0)` | d | `isnil(result.items) == 0`: a field of a record that holds a list, made by `parsevariantcons` from a parser result; no integer in the clause |
 | `tifn3` | contract | `(== (len env) (len ps)) => (== (len (field result iptypes)) (len ps))` | d | `len(result.iptypes) == len(ps)` through `tiptypes(env, subst)`, a recursion over a list: needs the length law of `tiptypes` used inside an `ensures`; the term is also over the size the kernel reads |
 | `henv0` | contract | `(>= i 0) => (== (len result) (len ps))` | d | `len(result) == len(ps)` by recursion over the list `ps` in a `match`: induction over a list is done for a `law`, not for the `ensures` of a function |
@@ -193,13 +215,11 @@ Before: , not verified. After: 56/64, not verified. Budget rows (`budget_checked
 
 ### `compiler/stage1/lneural_cartridge.src`
 
-Before: , not verified. After: 58/66, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 1.
+Before: , not verified. After: 59/65, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 1.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
-| `decscan` | contract | `(>= i 0) (>= scale 0) (>= digits 0) => (>= (field result scale) scale)` | d | the result is a record made at the end of a recursion (`result.scale >= scale`): S10 uses the contract of a function that answers an integer; the body is also over the size the kernel reads in one term |
-| `decscan` | call_requires | `(if (and (and (== coefficient 0) (== digit 0)) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count s)) (and (>= i 0) (and (>=...` | d | the two calls of `decscan` inside itself after `let digit = toint(at(s, i))` owe its `requires`. Tried on the function alone: written types and `requires past >= 0` do not close them; with a written number in place of `count(s)` in the first test both are proven. The path through `i >= count(s)` and the `let` of `toint` together is what is not read; the length as a parameter would be the 7th (the seed takes 6) |
-| `decscan` | call_requires | `(if (and (< digits 18) (and (== (and (== coefficient 0) (== digit 0)) 0) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count ...` | d | the two calls of `decscan` inside itself after `let digit = toint(at(s, i))` owe its `requires`. Tried on the function alone: written types and `requires past >= 0` do not close them; with a written number in place of `count(s)` in the first test both are proven. The path through `i >= count(s)` and the `let` of `toint` together is what is not read; the length as a parameter would be the 7th (the seed takes 6) |
+| `decscan` | contract | `(>= i 0) (>= scale 0) (>= digits 0) (>= past 0) => (>= (field result scale) scale)` | d | the result is a record made at the end of a recursion (`result.scale >= scale`): S10 uses the contract of a function that answers an integer; the body is also over the size the kernel reads in one term |
 | `parsevariantend` | contract | `(>= ar 0) => (== (isnil (field result items)) 0)` | d | `isnil(result.items) == 0`: a field of a record that holds a list, made by `parsevariantcons` from a parser result; no integer in the clause |
 | `tifn3` | contract | `(== (len env) (len ps)) => (== (len (field result iptypes)) (len ps))` | d | `len(result.iptypes) == len(ps)` through `tiptypes(env, subst)`, a recursion over a list: needs the length law of `tiptypes` used inside an `ensures`; the term is also over the size the kernel reads |
 | `henv0` | contract | `(>= i 0) => (== (len result) (len ps))` | d | `len(result) == len(ps)` by recursion over the list `ps` in a `match`: induction over a list is done for a `law`, not for the `ensures` of a function |
@@ -621,14 +641,14 @@ Before: 3/3, not verified. After: 3/3, verified. Budget rows (`budget_checked`, 
 
 ### `formal/lean/tests/source.src`
 
-Before: 4/9, not verified. After: 6/10, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
+Before: 4/9, not verified. After: 6/9, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
 | `wrongmax` | contract | ` => (and (>= result a) (>= result b))` | kept | a case of the external certifier that is false, empty or vacuous on purpose (`formal/` is not changed) |
 | `imp` | contract | `(> x 0) (< x 0) => (== result 99)` | kept | a case of the external certifier that is false, empty or vacuous on purpose (`formal/` is not changed) |
 | `tri` | contract | `(>= n 0) => (>= result n)` | a | S10: the recursion `n + tri(n - 1)` has the measure `n`, its `termination` row is proven and the contract is used at the call of itself: proven (the certifier in Lean proved this row already) |
-| `tri` | call_requires | `(if (and (!= n 0) (>= n 0)) (>= (- n 1) 0) (== 1 1))` | kept | a case of the external certifier that is false, empty or vacuous on purpose (`formal/` is not changed) |
+| `tri` | call_requires | `(if (and (!= n 0) (>= n 0)) (>= (- n 1) 0) (== 1 1))` | a | S14 (ledger 629 d): the law of a call of a function inside itself is asked with the written types of the function (`n: int`), so `n != 0` and `n >= 0` give `n >= 1`: the call is proven, and a proven call has no row |
 | `bad_law` | law | `(== (clamp x 0 10) x)` | kept | a case of the external certifier that is false, empty or vacuous on purpose (`formal/` is not changed) |
 
 ### `formal/lean/tests/source_types.src`
@@ -695,14 +715,14 @@ Before: 9/16, not verified. After: 9/16, not verified. Budget rows (`budget_chec
 
 ### `tests/language/type_model_ok.src`
 
-Before: 5/9, not verified. After: 5/9, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
+Before: 5/9, not verified. After: 7/9, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
 | `tick_left` | contract | `(and (>= (+ (field (field p left) ticks) (field (field p right) ticks)) 0) (<= (+ (field (field p left) ticks) (field (field p right) ticks)) 1000000)) => (=...` | d | sum over fields of a record inside a record (`p.left.ticks`): two levels of fields are not followed |
 | `bag_add_grows` | law | `(== (let __gm_b (bag_add b v) (bag_len (field __gm_b items))) (+ (bag_len (field b items)) 1))` | d | the length of a list held in a record after a call (`bag_len(b.items)`): induction over a list inside a record |
-| `bag_size` | termination | `terminates(bag_size): not recursive` | waits for | termination row `structural_checked`: a recursion over the tail of a list in a `match`. The checker accepts it by the shape of the call (the argument is the tail the pattern bound); no row of arithmetic says it, so the kernel has nothing to replay. The certificate of structural recursion is ledger 517 / 536 (first part) |
-| `bag_len` | termination | `terminates(bag_len) by strict structural recursion` | waits for | termination row `structural_checked`: a recursion over the tail of a list in a `match`. The checker accepts it by the shape of the call (the argument is the tail the pattern bound); no row of arithmetic says it, so the kernel has nothing to replay. The certificate of structural recursion is ledger 517 / 536 (first part) |
+| `bag_size` | termination | `terminates(bag_size): not recursive` | a | S13 (ledger 517): a function that does not call itself. The row is `proven` with the term `nonrecursive(f)`, which the kernel checks against the source (no call of its own name in the body) |
+| `bag_len` | termination | `terminates(bag_len) by strict structural recursion` | a | S13 (ledger 517): a recursion on the tail a pattern bound. The term is the descent of the sizes, `(structural f (measure (size xs)) (call (and (sub t xs)) (size t)))`; the row is `proven`, the kernel checks the term and makes it again from the patterns of the source |
 
 ### `tests/prove/builtin_contracts_ok.src`
 

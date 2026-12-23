@@ -473,7 +473,7 @@ law clamp_implication(x: int, lo: int, hi: int) =
 - State is no mathematics. Only a function shown to be pure is taken as a function of its arguments in a proof. A call of any other, and
   of one that changes its buffer, is a new value at each place it is written: `next() == next()` is `runtime_checked`, never `proven`, and a
   certificate that says otherwise is rejected by `lume verify-cert`. `x - x == 0` over f64 is not proven either (NaN).
-- What the prover decides since 2026.51.28 (each step is checked again by the kernel of `lume certify`): a clause over a sum when both
+- What the prover decides since 2026.51.29 (each step is checked again by the kernel of `lume certify`): a clause over a sum when both
   parts have bounds of their own and the constants of the elimination pass 64 bits; the sign of a product under `/` and `%`
   (`v * (a - b) / 10000 >= 0`); a callee whose body is a `let` around an `if`, and a chain of three calls; a law with written
   parameter types in a program that has an `impl` of an operator; parity (`i % 2 == 1` and `i >= 4` give `i >= 5`); a law that calls a
@@ -484,7 +484,9 @@ law clamp_implication(x: int, lo: int, hi: int) =
   `if i + m > n`), the function gets a `termination` row of its own without a `terminates` clause, and with that row proven the
   contract is used at the call of itself and at its calls in other functions (`let j = stop(s, n, i) in ..`). A search that answers
   a place or -1 (`ensures result < 0 or result >= i`) is read the same way. The function declares `-> int` and its parameter types;
-  a function that never ends has no measure and lends nothing. Give the length as a parameter: a measure over `count(s)` is not read.
+  a function that never ends has no measure and lends nothing. Since 2026.51.29 `count(s)` of a name is a number the prover reads
+  inside a comparison (the same on both sides of a path, zero or more): a scanner that tests `i >= count(s)` has the measure
+  `count(s) - i` with no length parameter, and its calls of itself owe its `requires` as proven facts, not as open rows.
   A name given to a text (`let c = at(s, i) in if c == "(" ..`) is a value nothing is known of; a function the test calls
   (`is_blank(c) == 1`) declares its types too (`fn is_blank(c: str) -> int`).
 - A name between two written numbers at most 64 apart (`law l(i: int) = i < 0 or i > 28 or P(i)`, or `requires i >= 0 and i <= 28`)
@@ -494,7 +496,12 @@ law clamp_implication(x: int, lo: int, hi: int) =
   run time where the function is called; a call that breaks it with written arguments is a `refuted` row). It is `Lume Verified`, and the badge
   says so: `Lume Verified ✓ (no row: this program has no ensures, law, measure or bound to prove; a requires is checked at run time where the function is called; 0 obligations; N assumed: ..)`.
   A program the compiler refuses is never verified, with or without rows.
-- Still outside: a recursion over a list in a `match`, loops over buffers, a table read from a written list, a quotient by a
+- A recursion on a part of a parameter that a pattern bound (`Cons(h, t) => .. f(t)`, `Node(l, v, r) => .. f(l) .. f(r)`, a list or
+  any `enum` of the program) has a `termination` row that is `proven` since 2026.51.29: its term is the descent of the sizes,
+  `(structural f (measure (size xs)) (call (and (sub t xs)) (size t)))`, which the kernel checks and `--check-source` makes again from
+  the patterns. A function that does not call itself is `proven` with the term `nonrecursive(f)`. Before, both were
+  `structural_checked` and counted with the budgets; a certificate made before is still read.
+- Still outside: an `ensures` over the result of a recursion over a list in a `match`, loops over buffers, a table read from a written list, a quotient by a
   parameter (`result * b <= a`), clauses over the fields of a record, input and output. `docs/64-unproven-obligations.md` lists
   every such row of the repository with its reason.
 - Bounded products (QF_NIA by relaxation): `x * y` where `requires` bounds both factors (`dt >= 0 and dt <= 60000
