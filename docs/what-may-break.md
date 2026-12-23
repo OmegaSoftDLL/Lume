@@ -27,6 +27,9 @@ Since 2026.51.28.
 - Certificates. The `termination` row of a recursion on a part of a parameter (`Cons(h, t) => .. f(t)`) and of a function that does not call itself has the status `proven`; it was `structural_checked`. Its term is the same (`(structural f (measure ..) (call ..))`, `nonrecursive(f)`), and `proven_count` counts it where `budget_checked_count` did. A tool that looked for `structural_checked` reads `proven` over one of these two terms. `lume verify-cert` still reads a certificate made before.
 - Certificates. A recursive function that tests `i >= count(s)` and has an `ensures`, typed parameters and `-> int` may get a `termination` row with the measure `count(s) - i`; a `call_requires` row of a call of a function inside itself may be gone (it is proven, and a proven call has no row).
 - `lume test FILE -- x` and `lume debug FILE -- x`: the driver stops reading at `--`. Before, `lume test` read the words after `--` as its own (files and options), and `lume debug` gave the program `--` as its first argument. A script that wrote an option of the driver after `--` must write it before.
+- `lume pkg ... -- x` and `lume evolve ... -- x`: the driver stops reading at `--` there too; the words go to the tests these commands start.
+- `lume fmt FILE` of a file with a lex or parse error writes one line `FILE:LINE:COL: CODE: message` on stderr and nothing on stdout. A script that read the JSON reply it printed before (`{"ok":false,"diagnostics":[..]}`) gets it from `lume check --json FILE`.
+- `lume test compiler/stage1/confine.src --own` and the confined tests of lchameleon.src count as skipped what they counted as passed on a machine that cannot run them; with `--no-skip` such a test fails.
 
 ## 2026.51.28
 
