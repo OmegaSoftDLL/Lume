@@ -96,7 +96,19 @@ print square(7)
   (a copy with a field changed), `[1, 2, 3]` (a list), `Cons(h, t)` / `Nil`.
 - Integers are 64-bit; an overflow stops the program (exit 3). `/` truncates toward zero, `%` has the sign of the
   left operand. `*` `/` `%` bind tighter than `+` `-`. Comparisons and `and` / `or` / `not` give booleans, printed
-  as `true` / `false`.
+  as `true` / `false`. A function whose answer is a comparison answers a bool with `-> bool` written or not, with a name or
+  without one, and so does a function received as `v: fn(int) -> bool`: arithmetic on it (`fn small(q: int) = q < 3`, then `small(2) + 1`) is `[T0001]`; write `if small(2) then 1 else 0`.
+  A name of the top level keeps the type of its value as a name inside a function does: `let b = small(1)` and then `b + 1`, at the top
+  level or in a function, is `[T0001]` too.
+  What a function gives is known by the result type written for it, whatever the type: a list, a record, an enum, a tuple, a name of a
+  type, a function. That holds for a function received as a parameter (`v: fn(int) -> [int]`: `v(1) + 1` is `[T0001]`), also a
+  parameter of a function with no name, of a function inside another and of a method; for a function in a field of a record
+  (`type Box = {f: fn(int) -> bool}`, `(b.f)(1)`); for a name whose `let` writes the type or binds it to a function of the program, to a
+  function written in place or to a call that answers one; and for what a function answers (`fn mk() -> fn(int) -> bool`: `(mk())(1)`, and
+  `v: fn(int) -> fn(int) -> bool`: `(v(1))(2)`, are bools). Where no result type is written (`v`, `v: fn(int)`, a type parameter as in
+  `fn(int) -> T`, a function taken out of a list or a map) the value is `any`: it is used as it comes and checked when the program runs.
+  A tuple is no number, no text, no bool and no list (`[T0001]`), and a name bound to a call keeps the list or the tuple the result type
+  says: after `let (a, b) = f()` with `f() -> (int, str)`, `a` is an int and `b` a str.
 - Strings are bytes (UTF-8): `count` counts bytes, `+` joins two strings and nothing converts implicitly
   (`str(x)` makes a string, `toint(s)` reads one).
 

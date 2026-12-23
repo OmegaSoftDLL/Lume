@@ -639,6 +639,14 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   parameters of a function of the program only; in a method, an operation of a trait or of an effect, a function with no name, a
   function written inside another, a law, or inside another function type it is `[P0002]`. After the result type a row is the
   function's own.
+- A call of what a function answers, `(mk(f))(x)`, or `let g = mk(f)` and then `g(x)`, performs what that answer performs. With a row
+  written for the answer, in parentheses, `fn mk() -> (fn(int) -> int / pure) = sq`, it is that row, and `mk` is checked against it:
+  `[E0200]` when what it answers does more, or is not known. With no row written it is what the body of `mk` shows on every way out: a
+  function of the program by its name, a function written in place, a call of another function that answers one. So a `/ pure` function may
+  call a pure answer; when the answer does more, `[E0200]` gives the reason (`the function that 'mk' answers is called there, and it
+  performs ..`). An answer that is not known (a parameter with no row, a value out of a record or a list) counts as `io`. The answer of a
+  function may be given to a parameter with a row as well. The row of an answer is read on a function of the program only; on a function
+  with no name, inside another function, on a method or an operation it is `[P0002]`.
 - Effects of the runtime builtins: `buf_*` (mutable byte buffers, changed in place) are
   `io`, like every builtin that reads or changes state; `net_*` are `net`; `fs_*` are
   `fs`. `use dns` functions are `{io, net, fs, time, panic}`. `f64` and the

@@ -623,6 +623,14 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   funcao nos parametros de uma funcao do programa; num metodo, numa operacao de trait ou de efeito, numa funcao sem nome, numa
   funcao escrita dentro de outra, numa lei, ou dentro de outro tipo de funcao e `[P0002]`. Depois do tipo do resultado a linha e a
   da propria funcao.
+- A chamada do que uma funcao responde, `(mk(f))(x)`, ou `let g = mk(f)` e depois `g(x)`, realiza o que essa resposta realiza. Com uma
+  linha escrita para a resposta, entre parenteses, `fn mk() -> (fn(int) -> int / pure) = sq`, e essa linha, e `mk` e conferida contra ela:
+  `[E0200]` quando o que ela responde faz mais, ou nao e conhecido. Sem linha escrita e o que o corpo de `mk` mostra em toda saida: uma
+  funcao do programa pelo nome, uma funcao escrita no lugar, a chamada de outra funcao que responde uma. Assim uma funcao `/ pure` pode
+  chamar uma resposta pura; quando a resposta faz mais, `[E0200]` da o motivo (`the function that 'mk' answers is called there, and it
+  performs ..`). Uma resposta que nao e conhecida (um parametro sem linha, um valor tirado de um registro ou de uma lista) conta como `io`.
+  A resposta de uma funcao tambem pode ser dada a um parametro com linha. A linha de uma resposta so e lida numa funcao do programa; numa
+  funcao sem nome, dentro de outra funcao, num metodo ou numa operacao e `[P0002]`.
 - Efeitos dos builtins do runtime: `buf_*` (buffers de bytes mutaveis, alterados no
   lugar) sao `io`, como todo builtin que le ou muda estado; `net_*` sao `net`; `fs_*`
   sao `fs`. As funcoes de `use dns` sao `{io, net, fs, time, panic}`. `f64` e os

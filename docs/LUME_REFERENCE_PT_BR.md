@@ -96,7 +96,20 @@ print square(7)
   (copia com um campo trocado), `[1, 2, 3]` (lista), `Cons(h, t)` / `Nil`.
 - Inteiros tem 64 bits; um overflow para o programa (exit 3). `/` trunca em direcao a zero, `%` tem o sinal do
   operando da esquerda. `*` `/` `%` ligam mais forte que `+` `-`. Comparacoes e `and` / `or` / `not` dao
-  booleanos, impressos como `true` / `false`.
+  booleanos, impressos como `true` / `false`. Uma funcao cuja resposta e uma comparacao responde um bool, com `-> bool` escrito
+  ou nao, com nome ou sem, e tambem uma funcao recebida como `v: fn(int) -> bool`: aritmetica sobre ela (`fn small(q: int) = q < 3`, depois `small(2) + 1`) e `[T0001]`; escreva
+  `if small(2) then 1 else 0`.
+  Um nome do nivel de cima guarda o tipo do seu valor como um nome dentro de uma funcao: `let b = small(1)` e depois `b + 1`, no nivel de
+  cima ou numa funcao, tambem e `[T0001]`.
+  O que uma funcao da e conhecido pelo tipo de resultado escrito para ela, qualquer que seja o tipo: uma lista, um registro, um enum, uma
+  tupla, um nome de tipo, uma funcao. Vale para a funcao recebida como parametro (`v: fn(int) -> [int]`: `v(1) + 1` e `[T0001]`), tambem
+  parametro de uma funcao sem nome, de uma funcao dentro de outra e de um metodo; para a funcao num campo de um registro
+  (`type Box = {f: fn(int) -> bool}`, `(b.f)(1)`); para um nome cujo `let` escreve o tipo ou o liga a uma funcao do programa, a uma
+  funcao escrita no lugar ou a uma chamada que responde uma; e para o que uma funcao responde (`fn mk() -> fn(int) -> bool`: `(mk())(1)`, e
+  `v: fn(int) -> fn(int) -> bool`: `(v(1))(2)`, sao bools). Onde nenhum tipo de resultado esta escrito (`v`, `v: fn(int)`, um parametro de
+  tipo como em `fn(int) -> T`, uma funcao tirada de uma lista ou de um mapa) o valor e `any`: e usado como vem e conferido quando o programa roda.
+  Uma tupla nao e numero, nem texto, nem bool, nem lista (`[T0001]`), e um nome ligado a uma chamada guarda a lista ou a tupla que o tipo
+  do resultado diz: depois de `let (a, b) = f()` com `f() -> (int, str)`, `a` e um int e `b` um str.
 - Strings sao bytes (UTF-8): `count` conta bytes, `+` junta duas strings e nada converte sozinho (`str(x)` faz uma
   string, `toint(s)` le um numero).
 
