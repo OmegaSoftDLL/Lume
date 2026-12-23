@@ -32,6 +32,8 @@
 ##   serial_write(port, data) -> int                         writes all of it (waits as long as the port takes); bytes written, -1 on an error
 ##   serial_write_wait(port, data, ms) -> int                the same within ms: the bytes that went
 ##   serial_drain(port) -> 1 | 0                             waits until everything written has left the machine
+##   serial_drain_wait(port, ms) -> 1 | 0                    the same within ms (below 0: no limit): 0 when bytes still wait, as when the
+##                                                           other side holds the flow or, on macOS, does not read its pseudo-terminal
 ##   serial_flush_input(port)  serial_flush_output(port)  serial_flush(port) -> 1 | 0      throws away what waits
 ##   serial_available(port) -> int                           bytes that wait to be read, -1 on an error
 ##   serial_wait(port, ms) -> 1 | 0 | -1                     1 when there is something to read within ms (below 0: no limit), 0 when not
@@ -712,8 +714,23 @@ fn serial_read_frame(port, max, first_ms, silence_us) =
         let now = os_monotonic_ns() in
         srl_read(port, max, {first: (if first_ms < 0 then 0 - 1 else now + first_ms * 1000000), gap: silence_us * 1000, hard: 0 - 1, last: now})
 
-## Linux: TCSBRK. macOS: TIOCDRAIN. Windows: FlushFileBuffers
-fn serial_drain(port) = if srl_live(port) == false then 0 else if srl_win() then (if srl_k32("FlushFileBuffers", [port.h]) != 0 then 1 else 0) else srl_drain_unix(port)
+## Linux: TCSBRK. macOS: TIOCDRAIN. Windows: FlushFileBuffers. The three wait for ever when the other side holds the line; a program whose
+## tasks have started looks at the queue every millisecond first, so the other tasks go on
+fn srl_drain_now(port) = if srl_win() then (if srl_k32("FlushFileBuffers", [port.h]) != 0 then 1 else 0) else srl_drain_unix(port)
+fn serial_drain(port) = if srl_live(port) == false then 0 else if srl_tasks() then srl_drain_till(port, 0 - 1) else srl_drain_now(port)
+## the bytes written that have not left: Linux TIOCOUTQ 21521, macOS TIOCOUTQ 1074033779, Windows COMSTAT.cbOutQue at 8; below 0 an error
+fn srl_outq(port) =
+    let b = buf_new(16) in
+    if srl_win() then (let e = buf_new(8) in if srl_call(port.k.cce, [port.h, buf_addr(e), buf_addr(b)]) == 0 then 0 - 1 else let s = srl_p32(port.st, 16, bit_or(srl_g32(port.st, 16), srl_g32(e, 0))) in srl_g32(b, 8))
+    else if srl_ioctl(port.fd, (if srl_mac() then 1074033779 else 21521), b) < 0 then 0 - 1 else srl_g32(b, 0)
+## the queue is asked until it is empty; the last call waits for what the device itself still holds
+fn srl_drain_till(port, till) =
+    let q = srl_outq(port) in
+    if q < 0 then 0
+    else if q == 0 then srl_drain_now(port)
+    else if till >= 0 and os_monotonic_ns() >= till then 0
+    else let z = os_sleep_ms(1) in srl_drain_till(port, till)
+fn serial_drain_wait(port, ms) = if ms < 0 then serial_drain(port) else if srl_live(port) == false then 0 else srl_drain_till(port, os_monotonic_ns() + ms * 1000000)
 ## RTS as the module moves it (not what serial_set_rts remembers)
 fn srl_rts_raw(port, on) = if srl_win() then srl_esc(port, if on != 0 then 3 else 4) else srl_mset_lin(port, 4, on)
 fn srl_write(port, b, n, ms) = if srl_win() then srl_wr_win(port, b, n, ms) else srl_wr_lin(port, b, n, 0, if ms < 0 then 0 - 1 else os_monotonic_ns() + ms * 1000000)

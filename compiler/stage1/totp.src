@@ -1,0 +1,86 @@
+## totp.src -- codes of a second factor (`use std/totp`): HOTP (RFC 4226) and TOTP (RFC 6238), as the authenticator programs make them. A key is a
+## text of bytes; the programs and the QR code show it in base32 (std/encoding: base32_encode_nopad, base32_decode).
+##
+##   totp_key() -> text                               20 random bytes (160 bits, what RFC 4226 asks for); "" when the system gave none
+##   totp_code(key, unix, step, digits) -> text       the code at the time unix (seconds since 1970), a new one every step seconds (30), of 6 to 9
+##                                                    digits (6), with SHA-1, the one every program reads; "" for settings outside these
+##   totp_code_by(hash, key, unix, step, digits)      the same with "sha1", "sha256" or "sha512"
+##   totp_verify(key, code, unix, step, digits, w)    -> {ok, count}: the code of that time or of w steps before or after it (w 0 to 10; 1 is usual).
+##                                                    count is the step it belongs to: keep it and refuse a code whose count is not above the
+##                                                    last one, or a code somebody saw can be used again in its half minute (RFC 6238, 5.2)
+##   hotp_code(key, counter, digits) -> text          the code of a counter
+##   totp_uri(issuer, account, key, step, digits)     the text of the QR code: otpauth://totp/Issuer:account?secret=..&issuer=..
+##
+## The comparison takes the same time wherever the codes differ, and every step of the window is computed.
+use encoding
+use hash
+use lcrypto_tls
+
+priv fn tc_known(name) = name == "sha1" or name == "sha256" or name == "sha512"
+priv fn tc_be(n, k) = if k == 0 then "" else tc_be(n / 256, k - 1) + chr(n % 256)
+priv fn tc_pow(d) = if d == 0 then 1 else 10 * tc_pow(d - 1)
+priv fn tc_zeros(s, d) = if count(s) >= d then s else tc_zeros("0" + s, d)
+priv fn tc_bytes(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => tc_bytes(t, acc + chr(h))
+## the 31 bits of the digest that its last four bits point at (RFC 4226, 5.3)
+priv fn tc_cut(h, o) = (ord_at(h, o) % 128) * 16777216 + ord_at(h, o + 1) * 65536 + ord_at(h, o + 2) * 256 + ord_at(h, o + 3)
+priv fn tc_code(name, key, n, digits) =
+    if n < 0 or digits < 6 or digits > 9 or not tc_known(name) then
+        ""
+    else
+        let h = hmac_raw(name, key, tc_be(n, 8)) in
+        tc_zeros(str(tc_cut(h, ord_at(h, count(h) - 1) % 16) % tc_pow(digits)), digits)
+fn totp_key() = let r = lct_random_bytes_checked(20) in if r.ok != 1 then "" else tc_bytes(r.bytes, "")
+fn hotp_code(key: str, counter: int, digits: int) -> str = tc_code("sha1", key, counter, digits)
+fn totp_code(key: str, unix: int, step: int, digits: int) -> str = totp_code_by("sha1", key, unix, step, digits)
+fn totp_code_by(name: str, key: str, unix: int, step: int, digits: int) -> str = if unix < 0 or step < 1 then "" else tc_code(name, key, unix / step, digits)
+## 0 when both texts, of one length, are the same
+priv fn tc_diff(a, b, i, acc) = if i >= count(a) then acc else tc_diff(a, b, i + 1, bit_or(acc, bit_xor(ord_at(a, i), ord_at(b, i))))
+priv fn tc_look(key, code, n, last, digits, hit) =
+    if n > last then
+        hit
+    else
+        let c = tc_code("sha1", key, n, digits) in
+        tc_look(key, code, n + 1, last, digits, if count(c) == count(code) and tc_diff(c, code, 0, 0) == 0 then n else hit)
+fn totp_verify(key: str, code: str, unix: int, step: int, digits: int, w: int) =
+    if unix < 0 or step < 1 or digits < 6 or digits > 9 or w < 0 or w > 10 or count(code) != digits then
+        {ok: false, count: 0 - 1}
+    else
+        let n = unix / step in
+        let hit = tc_look(key, code, if n > w then n - w else 0, n + w, digits, 0 - 1) in
+        {ok: hit >= 0, count: hit}
+priv fn tc_plain(c) = c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 45 or c == 46 or c == 95 or c == 126
+priv fn tc_pct(s, i, acc) =
+    if i >= count(s) then
+        acc
+    else
+        let c = ord_at(s, i) in
+        tc_pct(s, i + 1, acc + (if tc_plain(c) then chr(c) else "%" + at("0123456789ABCDEF", c / 16) + at("0123456789ABCDEF", c % 16)))
+fn totp_uri(issuer: str, account: str, key: str, step: int, digits: int) -> str =
+    let i = tc_pct(issuer, 0, "") in
+    "otpauth://totp/" + (if i == "" then "" else i + ":") + tc_pct(account, 0, "") + "?secret=" + base32_encode_nopad(key) + (if i == "" then "" else "&issuer=" + i) + "&algorithm=SHA1&digits=" + str(digits) + "&period=" + str(step)
+
+## --- tests: the tables of RFC 4226 (appendix D) and RFC 6238 (appendix B) -----------------------------------------------------------------
+priv fn tc_k20() = "12345678901234567890"
+priv fn tc_ten(i) = if i > 9 then "" else hotp_code(tc_k20(), i, 6) + " " + tc_ten(i + 1)
+fn test_hotp_rfc4226() = tc_ten(0) == "755224 287082 359152 969429 338314 254676 287922 162583 399871 520489 "
+fn test_totp_rfc6238_sha1() =
+    totp_code(tc_k20(), 59, 30, 8) == "94287082" and totp_code(tc_k20(), 1111111109, 30, 8) == "07081804" and totp_code(tc_k20(), 1111111111, 30, 8) == "14050471" and
+    totp_code(tc_k20(), 1234567890, 30, 8) == "89005924" and totp_code(tc_k20(), 2000000000, 30, 8) == "69279037" and totp_code(tc_k20(), 20000000000, 30, 8) == "65353130"
+fn test_totp_rfc6238_sha2() =
+    let k32 = tc_k20() + "123456789012" in
+    let k64 = tc_k20() + tc_k20() + tc_k20() + "1234" in
+    totp_code_by("sha256", k32, 59, 30, 8) == "46119246" and totp_code_by("sha256", k32, 20000000000, 30, 8) == "77737706" and
+    totp_code_by("sha512", k64, 59, 30, 8) == "90693936" and totp_code_by("sha512", k64, 20000000000, 30, 8) == "47863826"
+fn test_totp_verify_window() =
+    let t = 1111111111 in
+    let old = totp_code(tc_k20(), t - 30, 30, 6) in
+    let now = totp_verify(tc_k20(), totp_code(tc_k20(), t, 30, 6), t, 30, 6, 0) in
+    now.ok and now.count == t / 30 and (totp_verify(tc_k20(), old, t, 30, 6, 1)).count == t / 30 - 1 and not (totp_verify(tc_k20(), old, t, 30, 6, 0)).ok and
+    not (totp_verify(tc_k20(), "", t, 30, 6, 1)).ok and not (totp_verify(tc_k20(), old + "0", t, 30, 6, 1)).ok and not (totp_verify("another key", old, t, 30, 6, 1)).ok and
+    not (totp_verify(tc_k20(), old, t, 30, 6, 11)).ok and (totp_verify(tc_k20(), hotp_code(tc_k20(), 0, 6), 5, 30, 6, 1)).count == 0
+fn test_totp_settings_outside() = totp_code("k", 0 - 1, 30, 6) == "" and totp_code("k", 1, 0, 6) == "" and totp_code("k", 1, 30, 5) == "" and totp_code("k", 1, 30, 10) == "" and totp_code_by("md5", "k", 1, 30, 6) == ""
+fn test_totp_uri_and_key() =
+    totp_uri("Lume SCADA", "ana@x.io", "foobar", 30, 6) == "otpauth://totp/Lume%20SCADA:ana%40x.io?secret=MZXW6YTBOI&issuer=Lume%20SCADA&algorithm=SHA1&digits=6&period=30" and
+    totp_uri("", "ana", "foobar", 30, 6) == "otpauth://totp/ana?secret=MZXW6YTBOI&algorithm=SHA1&digits=6&period=30" and count(totp_key()) == 20 and totp_key() != totp_key()

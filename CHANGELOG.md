@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 2026.51.29
 
+From LumeSCADA (ledger 670 to 675), run on Windows:
+
+- Argon2id (`password_hash`, `password_verify`, `crypto_argon2id`) works in vectors where the processor has SSSE3: a verification of the default settings took 600 ms and takes 47 ms. `password_hash_with(pw, m, t)` and `password_needs_rehash_with(stored, m, t)` take other settings.
+- `base32_encode`, `base32_encode_nopad`, `base32_decode` in std/encoding, and std/totp: the codes of a second factor (RFC 4226, RFC 6238), their verification with a window, and the text of the QR code.
+- [C0009] names the secret, says why it is one, and points at the branch. A name of the file is its own when an imported module has it too. `use ../users` from `api/users.src` works. A build over a program that is running says that the file is in use.
+
 What ledger 557 left open, closed. Each line names what was run, on Windows only.
 
 - The child of `os_fork()` begins with no cleanup and no `try` of the parent (`__rt_cu`, `__rt_try_n` made zero in the child; `os_fork` is Lume source in rt_fs.src). A failure in a child ended by running the parent's `defer` / `Drop` again, or by being taken by a `try` of the parent. The workers of `httpd` and the children of std/supervise are such children: `supervise.src` and `httpd_ok.src` have the tests (a child that fails writes nothing the first process wrote), `tests/runtime/may_cross_ok.src` two rows [557b].
