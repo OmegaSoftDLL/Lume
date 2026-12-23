@@ -12,6 +12,9 @@ Since 2026.51.27.
 - `net_close(fd)` and `net_tcp_abort(fd)` answer 0 when fd is no open descriptor (a negative number such as the -1 of a refused connection, or a number closed before); they answered 1 for anything. A program that added the answers up, or tested `== 1` after closing twice, sees the 0.
 - `password_verify` answers false for a bcrypt hash of cost 17 to 31 without computing it (such a hash was computed, in minutes to days). Where hashes of such a cost are real, call `password_verify_max(stored, pw, 31)`.
 - `lume --version` prints a second line in an installation (`delivery <version> (<hash>), channel <names>`). The first line is as it was; a script that compared the whole output with one line reads the first line now.
+- A record of options of `std/httpd` written whole by hand, without `httpd_options(ip, port)`, needs the new members `backlog`, `hub` and `wks`; a route record written without `httpd_route` needs `ws`. Programs that start from `{httpd_options(..) with ..}` and the `httpd_*` route functions change nothing.
+- `net_tcp_listen_addr` asks the system to hold 4096 connections that wait to be taken, not 128. A program that counted on the 129th connection being refused or delayed (a test of an overload, a limit made with the backlog) now gets it: use `net_tcp_listen_backlog(ip, port, 128)`, or limit the connections where they are taken.
+- In a program with tasks, `net_tcp_accept`, `net_recv_str` and `net_udp_recv_from` come back only with something: a task woken while another task took the connection or the bytes waits again. Before, it went into the blocking call and held the process; no correct program can have counted on that.
 
 ## 2026.51.27
 

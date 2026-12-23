@@ -754,6 +754,12 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.
             `net_tcp_accept_now(l)` (a connection that waits on the listener, -11 when none does; it never waits, also when
             several processes share the listener, where `net_tcp_accept` may wait for ever on Windows).
+            `net_tcp_listen_backlog(ip, port, n)`: a listener that holds up to n connections the program has not taken
+            yet (`net_tcp_listen_addr` holds 4096; 128 until 2026.51.27). What does not fit, Linux leaves trying and
+            Windows refuses after about two seconds. Linux holds at most `net.core.somaxconn`.
+            In tasks (`scope s` / `s.spawn`) `net_tcp_accept`, `net_recv_str` and `net_udp_recv_from` hold only their task,
+            also when several tasks wait for the same socket; a connect that must not hold the others is
+            `net_tcp_connect_addr_timeout`, not `net_tcp_connect_addr`.
             `net_tcp_abort(fd)` (closes at once: the other side sees a reset, and no port stays in use for minutes; 0 when fd is no socket).
             `net_close` and `net_tcp_abort` answer 1 when they closed and 0 when the number is no open descriptor (-1, or closed before).
             One loop serving many clients: `net_set_nonblocking(fd, on)`, `net_send_some(fd, data)` (bytes taken,

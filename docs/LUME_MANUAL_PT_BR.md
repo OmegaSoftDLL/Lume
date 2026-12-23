@@ -742,6 +742,13 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    `net_tcp_accept_now(l)` (uma conexao que espera no socket de escuta, -11 se nao ha nenhuma; nunca
                    espera, mesmo com varios processos no mesmo socket, caso em que `net_tcp_accept` pode esperar
                    para sempre no Windows).
+                   `net_tcp_listen_backlog(ip, porta, n)`: um socket de escuta que guarda ate n conexoes que o programa
+                   ainda nao aceitou (`net_tcp_listen_addr` guarda 4096; 128 ate a 2026.51.27). O que nao cabe, o Linux
+                   deixa tentando e o Windows recusa depois de uns dois segundos. O Linux guarda no maximo
+                   `net.core.somaxconn`.
+                   Em tarefas (`scope s` / `s.spawn`) `net_tcp_accept`, `net_recv_str` e `net_udp_recv_from` seguram so a
+                   tarefa delas, mesmo com varias tarefas esperando o mesmo socket; uma conexao que nao pode segurar as
+                   outras e `net_tcp_connect_addr_timeout`, nao `net_tcp_connect_addr`.
                    `net_tcp_abort(fd)` (fecha na hora: o outro lado ve um reset, e nenhuma porta fica ocupada por minutos; 0 quando fd nao e socket).
                    `net_close` e `net_tcp_abort` respondem 1 quando fecharam e 0 quando o numero nao e um descritor aberto (-1, ou ja fechado).
                    Um laco atendendo muitos clientes: `net_set_nonblocking(fd, ligado)`, `net_send_some(fd, dados)`
