@@ -8,6 +8,8 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 Since 2026.51.27.
 
+- `lume test` writes `  note: a process made by <test> .. ends here, with status 3` where it wrote `  FAIL <test> .., in a process made by the test`: a script that counted the lines starting with `FAIL` counts one less for such a test.
+- `-> dyn D ! E` is now a function that may fail with E. Before, the type after `dyn` took the `! E`; a function written so that only returned plain values compiled, and now its callers get `Ok(..)` / `Err(..)`.
 - `net_wait` of a closed socket number answered 32 on Linux (the system's own bit for a number that is no descriptor); it answers `epoll_err()` now. `net_tcp_accept_now` of a negative number answers -9 (it was -11, "no connection now", on Linux, and -22 on Windows): a loop that went on for ever on -11 ends now.
 - `net_close(fd)` and `net_tcp_abort(fd)` answer 0 when fd is no open descriptor (a negative number such as the -1 of a refused connection, or a number closed before); they answered 1 for anything. A program that added the answers up, or tested `== 1` after closing twice, sees the 0.
 - `password_verify` answers false for a bcrypt hash of cost 17 to 31 without computing it (such a hash was computed, in minutes to days). Where hashes of such a cost are real, call `password_verify_max(stored, pw, 31)`.

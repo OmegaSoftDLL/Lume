@@ -749,6 +749,47 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `net_udp_group_out(fd, group, iface, hops, loop)` (by which interface what is sent leaves, how many routers
             it may cross: 0 = not out of this machine; whether this machine gets it too). `iface` is the `index` of
             `net_interfaces()`, 0 = the system chooses; IPv4 and IPv6. Send and receive as any UDP socket
+- Raw Ethernet frames (layer 2): `use std/rawnet`, for protocols with no IP under them (GOOSE 0x88B8, Sampled Values
+            0x88BA, PTP 0x88F7). A frame is a byte buffer that begins at the destination address: 14 bytes of header
+            (18 with an 802.1Q tag, 22 with two), then the payload; no preamble, no frame check sequence.
+            Interfaces (no right, no driver): `rawnet_interfaces()` -> [{ok, err, name, index, mac, mtu, up, running,
+            ether, id}], `rawnet_ifinfo(name)` (mtu = the longest payload; running = the link; on Windows name is the
+            friendly name, "Ethernet 2", and id the device Npcap knows), `rawnet_tsinfo(name)` -> {ok, err, flags, phc,
+            tx_types, rx_filters, hw_rx, hw_tx, sw_rx} (Linux: can the adapter stamp frames with a clock of its own,
+            which is /dev/ptp<phc>; phc -1 = none).
+            Bytes (every system): `rawnet_mac(text)` (6 bytes, 0 when it is not an address), `rawnet_mac_text(buf, off)`,
+            `rawnet_untagged()`, `rawnet_vlan(pcp, dei, vid)` (TPID 0x8100), `rawnet_qinq(spcp, sdei, svid, pcp, dei,
+            vid)` (two tags: the outer 0x88A8, the inner 0x8100), `rawnet_frame(dst, src, vlan, ethertype, payload, n)`
+            -> {ok, err, data, n}, `rawnet_pad(frame)` (zeros up to 60 bytes), `rawnet_parse(data, n)` -> {ok, err, dst,
+            src, tagged, tags, tpid, pcp, dei, vid, stpid, spcp, sdei, svid, ethertype, off, len} (of two tags the inner
+            one is in pcp / dei / vid and the outer in spcp / sdei / svid; ethertype is the payload's),
+            `rawnet_dir(data, n, mac)` (which way a frame went for the interface of that address), `rawnet_bpf(ethertype,
+            dst)` (the filter program) and `rawnet_bpf_run(prog, data, n)` (0 = the frame is dropped).
+            On the wire: `rawnet_open(iface, ethertype, dst)` -> {ok, err, name, index, mac, mtu, ..} (EtherType 0 =
+            every one, dst "" = any; the filter is in the kernel before the first frame can come in, and it finds the
+            EtherType behind no tag, one tag or two), `rawnet_filter(h, ethertype, dst)`, `rawnet_join(h, mac)` /
+            `rawnet_leave(h, mac)` (a multicast group), `rawnet_promisc(h, on)`, `rawnet_outgoing(h, on)` (read also
+            what this machine sends there; off at the start), `rawnet_send(h, data, n)`, `rawnet_read(h, ms)` -> {ok,
+            err, n, data, ts_ns, ts_src, sys_ns, dir, tag} (ok 0 with err "" = none within ms; 0 does not wait, -1
+            waits for ever), `rawnet_wait(h, ms)`, `rawnet_fd(h)`, `rawnet_clock(h)` -> {source, unit_ns, hardware,
+            phc}, `rawnet_note(h)`, `rawnet_close(h)`. A function that answers a text answers "" when done, else the
+            reason; on a closed handle "the handle is closed". Refused before the system is asked: under 14 bytes, a
+            payload longer than the MTU, an address or an EtherType that is not one.
+            The time of a frame: `ts_ns` in nanoseconds, `ts_src` "software" (the system's clock, since 1970 UTC, read
+            when the driver hands the frame over) or "hardware" (Linux, an adapter with a clock that stamps received
+            frames: SO_TIMESTAMPING; that clock counts what it was set to, a PTP clock usually TAI); `sys_ns` is the
+            system's time always. When the adapter stamps nothing yet, `rawnet_open` asks it to (SIOCSHWTSTAMP, needs
+            CAP_NET_ADMIN, left so at the close); `rawnet_clock` says what the handle took.
+            VLAN on receive: Linux takes the first tag out of a received frame; rawnet puts it back (PACKET_AUXDATA),
+            so `data` is the frame as on the wire and `tag` says "aux" ("frame" = the tag came in the bytes, "" = none).
+            On Windows the adapter's driver decides whether a tag reaches the program.
+            Linux: a packet socket; needs CAP_NET_RAW (root, or `setcap cap_net_raw+ep program`), else `rawnet_open`
+            answers "no raw socket (errno 1: needs CAP_NET_RAW ..)"; `rawnet_fd(h)` works with `net_wait`, `epoll_add`
+            and `loop_fd` of std/evloop. Windows: the system has no socket for raw frames; rawnet uses the Npcap driver
+            when it is already installed (found when the program runs, let in through the chameleon; Lume never
+            installs it), otherwise `rawnet_open` answers "needs a packet driver: ..."; `rawnet_join` there opens the
+            adapter in promiscuous mode and the filter chooses; `rawnet_fd` is -1 (use `rawnet_wait`). The Npcap frame
+            path has not been run yet. macOS: /dev/bpf (root), written and not yet run on a Mac.
 - Network control: `use netctl` -> `net_tcp_connect_addr_timeout(ip, port, ms)` (the socket, or -1 when refused,
             unreachable or silent past ms), `net_tcp_nodelay(fd, on)` (1 when set); `use dns` ->
             `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.

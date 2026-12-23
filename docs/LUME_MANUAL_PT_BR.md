@@ -736,6 +736,51 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    escuta). Aceite com `net_tcp_accept`, fale com `net_send_str` / `net_recv_str`, encerre com
                    `net_close`; o arquivo fica: remova com `fs_remove`. Escrito em Lume; Linux, macOS e Windows
                    (10 1803 em diante).
+- Quadros Ethernet crus (camada 2): `use std/rawnet`, para protocolos sem IP por baixo (GOOSE 0x88B8, Sampled Values
+                   0x88BA, PTP 0x88F7). Um quadro e um buffer de bytes que comeca no endereco de destino: 14 bytes de
+                   cabecalho (18 com uma etiqueta 802.1Q, 22 com duas) e depois a carga; sem preambulo e sem FCS.
+                   Interfaces (sem permissao e sem driver): `rawnet_interfaces()` -> [{ok, err, name, index, mac, mtu,
+                   up, running, ether, id}], `rawnet_ifinfo(nome)` (mtu = a maior carga; running = o enlace; no
+                   Windows name e o nome amigavel, "Ethernet 2", e id o dispositivo que o Npcap conhece),
+                   `rawnet_tsinfo(nome)` -> {ok, err, flags, phc, tx_types, rx_filters, hw_rx, hw_tx, sw_rx} (Linux: se
+                   a placa carimba quadros com relogio proprio, que e /dev/ptp<phc>; phc -1 = nao tem).
+                   Bytes (todo sistema): `rawnet_mac(texto)` (6 bytes, 0 quando nao e endereco), `rawnet_mac_text(buf,
+                   off)`, `rawnet_untagged()`, `rawnet_vlan(pcp, dei, vid)` (TPID 0x8100), `rawnet_qinq(spcp, sdei,
+                   svid, pcp, dei, vid)` (duas etiquetas: a de fora 0x88A8, a de dentro 0x8100), `rawnet_frame(dst,
+                   src, vlan, ethertype, carga, n)` -> {ok, err, data, n}, `rawnet_pad(quadro)` (zeros ate 60 bytes),
+                   `rawnet_parse(data, n)` -> {ok, err, dst, src, tagged, tags, tpid, pcp, dei, vid, stpid, spcp, sdei,
+                   svid, ethertype, off, len} (de duas etiquetas a de dentro fica em pcp / dei / vid e a de fora em
+                   spcp / sdei / svid; ethertype e o da carga), `rawnet_dir(data, n, mac)` (o sentido de um quadro
+                   para a interface desse endereco), `rawnet_bpf(ethertype, dst)` (o programa do filtro) e
+                   `rawnet_bpf_run(prog, data, n)` (0 = o quadro e descartado).
+                   Na rede: `rawnet_open(iface, ethertype, dst)` -> {ok, err, name, index, mac, mtu, ..} (EtherType 0
+                   = todos, dst "" = qualquer; o filtro esta no kernel antes de o primeiro quadro poder entrar, e
+                   acha o EtherType atras de nenhuma etiqueta, de uma ou de duas), `rawnet_filter(h, ethertype, dst)`,
+                   `rawnet_join(h, mac)` / `rawnet_leave(h, mac)` (grupo multicast), `rawnet_promisc(h, on)`,
+                   `rawnet_outgoing(h, on)` (ler tambem o que esta maquina envia ali; desligado no inicio),
+                   `rawnet_send(h, data, n)`, `rawnet_read(h, ms)` -> {ok, err, n, data, ts_ns, ts_src, sys_ns, dir,
+                   tag} (ok 0 com err "" = nenhum em ms; 0 nao espera, -1 espera para sempre), `rawnet_wait(h, ms)`,
+                   `rawnet_fd(h)`, `rawnet_clock(h)` -> {source, unit_ns, hardware, phc}, `rawnet_note(h)`,
+                   `rawnet_close(h)`. A funcao que responde texto responde "" quando deu certo, senao o motivo; em
+                   handle fechado, "the handle is closed". Recusado antes de pedir ao sistema: menos de 14 bytes,
+                   carga maior que a MTU, endereco ou EtherType invalido.
+                   O instante de um quadro: `ts_ns` em nanossegundos, `ts_src` "software" (o relogio do sistema,
+                   desde 1970 UTC, lido quando o driver entrega o quadro) ou "hardware" (Linux, placa com relogio que
+                   carimba os quadros recebidos: SO_TIMESTAMPING; esse relogio conta o que lhe foi ajustado, um
+                   relogio PTP em geral TAI); `sys_ns` e sempre o instante do sistema. Quando a placa ainda nao
+                   carimba nada, `rawnet_open` pede que carimbe (SIOCSHWTSTAMP, exige CAP_NET_ADMIN, fica assim no
+                   fechamento); `rawnet_clock` diz o que o handle conseguiu.
+                   VLAN na recepcao: o Linux tira a primeira etiqueta do quadro recebido; rawnet a recoloca
+                   (PACKET_AUXDATA), entao `data` e o quadro como estava no fio e `tag` diz "aux" ("frame" = a
+                   etiqueta veio nos bytes, "" = nenhuma). No Windows o driver da placa decide se a etiqueta chega.
+                   Linux: soquete de pacote; exige CAP_NET_RAW (root, ou `setcap cap_net_raw+ep programa`), senao
+                   `rawnet_open` responde "no raw socket (errno 1: needs CAP_NET_RAW ..)"; `rawnet_fd(h)` funciona
+                   com `net_wait`, `epoll_add` e `loop_fd` de std/evloop. Windows: o sistema nao tem soquete para
+                   quadros crus; rawnet usa o driver Npcap quando ele ja esta instalado (procurado quando o programa
+                   roda, admitido pelo camaleao; a Lume nunca o instala), senao `rawnet_open` responde "needs a
+                   packet driver: ..."; ali `rawnet_join` abre a placa em modo promiscuo e o filtro escolhe;
+                   `rawnet_fd` e -1 (use `rawnet_wait`). O caminho de quadros pelo Npcap ainda nao foi executado.
+                   macOS: /dev/bpf (root), escrito e ainda nao executado em um Mac.
 - Controle de rede: `use netctl` -> `net_tcp_connect_addr_timeout(ip, porta, ms)` (o socket, ou -1 se recusado,
                    inalcancavel ou calado alem de ms), `net_tcp_nodelay(fd, ligado)` (1 se aplicado); `use dns` ->
                    `dns_tcp_connect_timeout(host, porta, ms)`. Escritos em Lume sobre as duas primitivas abaixo.
