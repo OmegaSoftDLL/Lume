@@ -2081,8 +2081,16 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|pasta|bundle] Auto-evolucao governada por assinatura Ed25519
 
 ## 8.3 Comandos Transcendentes e Soberanos (Ondas 9 e 10)
-  lume morph-ast / awaken / quantum / bio-dna / cosmic-tmr / hologram / chronos
-  lume omega-net / llm-forge / consult / laws / memory / replicate / hive / daemon-triad / hot-evolve / live-cockpit
+  lume morph-ast <src>     reescreve x + 0, 0 + x, x * 1, 1 * x, x - 0, v - v, v + v ate o ponto fixo; o oraculo confirma que provas e saida ficam iguais
+  lume awaken <src>        conta funcoes, leis, contratos e chamadas do arquivo (Phi e energia livre); faz uma conjectura e pede a prova ao oraculo
+  lume quantum <src>       compila o arquivo para OpenQASM 3.0 (alvo qasm3-quantum), conta qubits e portas, roda o circuito e compara com o que o programa imprime
+  lume bio-dna <src>       os bytes do arquivo como fita de A, C, G, T (seis bases por byte, nenhuma base repetida em seguida), decodificada de novo e comparada
+  lume cosmic-tmr <src>    tres copias do arquivo, um bit trocado em ate 64 lugares, votadas e comparadas por SHA-256; escreve o votador e os envoltorios e pede a prova ao oraculo
+  lume hologram <src>      memoria hiperdimensional de 2048 bits com as funcoes do arquivo (ate 16), lembradas depois de 25 % dos bits trocados
+  lume chronos <src>       roda o programa com o primeiro inteiro do primeiro print em x-2..x+2: o traco para tras, o inicio reencontrado, o contrafactual x+1
+  lume omega-net <src>     DEQ + ODE neural liquida + MoE de 64 especialistas do tamanho do grafo de chamadas do arquivo; o equilibrio e comparado com a forma fechada
+  lume llm-forge <src>     treina um tokenizador de pares de bytes no arquivo (decodificado de novo e comparado) e um peso por AdamW; RoPE, GQA, SwiGLU, margem DPO
+  lume consult / laws / memory / replicate / hive / daemon-triad / hot-evolve / live-cockpit
     - `lume daemon-triad [src]`: Sentinela P2P sempre-ativa sincronizando a Triade (Este PC + Dell G3 + Acer) em <100ms
     - `lume hot-evolve [src]`:   Auto-recompilacao E-Graph e hot-swap binario atomico zero-downtime
     - `lume live-cockpit [src]`: Loop multimodal ao vivo (voz 22050 Hz + visao DEQ + telemetria de rede/Ring-0)

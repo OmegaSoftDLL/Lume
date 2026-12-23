@@ -2083,15 +2083,15 @@ named by LUME_TEST_BROWSERS.
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|dir|bundle] Cryptographically governed self-evolution
 
 ## 8.3 Wave 9 & Wave 10 Sovereign Commands
-  lume morph-ast <src>     AST E-Graph equality saturation
-  lume awaken <src>        Metacognitive active-inference self-model (Phi & Free Energy)
-  lume quantum <src>       OpenQASM 3.0 + Bell entanglement & Grover statevector oracle
-  lume bio-dna <src>       Quaternary DNA (A,C,G,T) storage encoder/decoder
-  lume cosmic-tmr <src>    3-lane Triple-Modular Redundancy cosmic-ray SEU voter
-  lume hologram <src>      128-bit Hyperdimensional Computing associative memory
-  lume chronos <src>       Omniscient reverse-time causal debugger
-  lume omega-net <src>     Infinite-depth DEQ + Liquid Neural ODE + 64-expert MoE
-  lume llm-forge <src>     Sovereign LLM builder (BPE, RoPE, GQA, SwiGLU, AdamW, DPO)
+  lume morph-ast <src>     rewrites x + 0, 0 + x, x * 1, 1 * x, x - 0, v - v, v + v to a fixed point; the oracle is asked that proofs and output stay the same
+  lume awaken <src>        counts functions, laws, contracts and calls of the file (Phi & Free Energy); makes one conjecture and asks the oracle to prove it
+  lume quantum <src>       compiles the file to OpenQASM 3.0 (target qasm3-quantum), counts qubits and gates, runs the circuit and compares with what the program prints
+  lume bio-dna <src>       the bytes of the file as a strand of A, C, G, T (six bases a byte, no base twice in a row), decoded again and compared
+  lume cosmic-tmr <src>    three copies of the file, one bit upset in up to 64 places, voted and compared by SHA-256; writes the voter and wrappers and asks the oracle to prove them
+  lume hologram <src>      2048-bit Hyperdimensional Computing memory of the functions of the file (at most 16), recalled after 25 % of the bits are flipped
+  lume chronos <src>       runs the program with the first integer of its first print at x-2..x+2: the trace backward, the beginning found again, the counterfactual x+1
+  lume omega-net <src>     DEQ + Liquid Neural ODE + 64-expert MoE sized by the call graph of the file; the equilibrium is compared with its closed form
+  lume llm-forge <src>     trains a byte-pair tokenizer on the file (decoded again and compared) and one weight by AdamW; RoPE, GQA, SwiGLU, DPO margin
   lume consult [src]       Living self-consultation & evolutionary agenda
   lume laws / memory       8 Constitutional Laws + 4-vault indestructible episodic memory
   lume replicate / hive / daemon-triad / hot-evolve / live-cockpit Triad swarm self-replication & zero-downtime hot-swap
