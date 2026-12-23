@@ -35,7 +35,7 @@ Both are safe at run time whatever the program does: every use of a reference is
 with [O0020], before the program runs, what the text of the program shows:
 
 - a function that answers a reference, or a record, a list, a cell made there or a closure that holds one, after it reset or
-  destroyed the arena of that reference, itself or through a function it calls (a `defer arena_destroy(a)` counts);
+  destroyed the arena of that reference, itself or through a function it calls (a `defer arena_destroy(own a)` counts);
 - a reference that is read or written through (`arena_u8` .. `arena_put_*`, `arena_text`, `arena_sub` ..) after its arena was
   reset or destroyed; `arena_len` and `arena_alive` are allowed, they do not reach the memory;
 - an arena that is reset or destroyed while a reference into it is kept in a cell of who called, in a global or in a task
