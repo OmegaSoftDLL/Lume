@@ -568,7 +568,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   formal/: LUME_FORMAL names the folder. NOT COVERED by the judges: in the source, tuples, functions as values, `list[i]`, methods,
   `for` (such a function is left out by name); in the code, closures, methods, functions with too many paths, targets other than
   x86-64; numbers with a point beyond "the same call, the same answer"; the runtime beyond whole numbers; contracts that stay
-  checks at run time; that a function ends, outside the simple cases. The table is in docs/62, section 2.1.
+  checks at run time; that a function ends, outside the simple cases. The table is in `docs/62-trust-and-false-statements.md`, section 2.1.
   What is always trusted, the known holes and every false statement the tools once accepted: docs/62-trust-and-false-statements.md.
 - `lume verify-cert <file.src>`        Replay proof certificate in standalone `lcert` kernel.
 - `lume build --cert <file.src>`       Proof-carrying binary: write `<out>.lcert` beside the binary (binary sha256 + certificate + embedded self-contained source).

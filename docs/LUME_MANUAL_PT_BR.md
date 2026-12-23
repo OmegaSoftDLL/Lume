@@ -557,7 +557,7 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   fonte, tuplas, funcoes como valores, `list[i]`, metodos, `for` (a funcao e deixada de fora pelo nome); no codigo, closures,
   metodos, funcoes com caminhos demais, alvos que nao sejam x86-64; numeros com ponto alem de "a mesma chamada, a mesma resposta";
   o runtime alem dos inteiros; contratos que ficam como cheque em tempo de execucao; que uma funcao termina, fora dos casos simples.
-  A tabela esta em docs/62, secao 2.1.
+  A tabela esta em `docs/62-trust-and-false-statements.md`, secao 2.1.
   O que e sempre confiado, os furos conhecidos e toda afirmacao falsa que as ferramentas ja aceitaram: docs/62-trust-and-false-statements.md.
 - `lume heal <arquivo.src>`            Repara automaticamente contratos violados!
 - `lume equiv <spec.src> <rapido.src>` Prova que duas funcoes fazem a mesma coisa.
