@@ -1,0 +1,233 @@
+## tlskx.src -- `use std/tlskx`: the key exchanges of TLS 1.3, by the number of their group.
+##   29 X25519   23 P-256   24 P-384   and those a quantum computer does not break either (RFC 10024), each with one of them beside ML-KEM (FIPS 203):
+##   4588 X25519MLKEM768   4587 SecP256r1MLKEM768   4589 SecP384r1MLKEM1024
+##   kx_new(g)               the side that asks: {ok, g, pub, x, dk}; pub goes to the other side
+##   kx_secret(k, share)     what came back: {ok, secret}. ok is false when the share is not one of the group
+##   kx_answer(g, pub)       the side that answers: {ok, err, pub, secret}; err is "random" or "key"
+##   kx_size(g, ask)         the length of the share, of the side that asks or of the one that answers; 0 for a group that is not here
+##   kx_wipe(k)              makes the secret parts zero
+##   p384_public(k), p384_shared(k, pub)   the curve P-384 (FIPS 186-4), "" when the key is not valid; k is 48 bytes, pub is 04 X Y. No branch and no
+##                           address depends on k.
+use lcrypto_tls
+use encoding
+use pq
+
+## --- P-384. A number of the field is 13 limbs of 30 bits, the least first, each in 8 bytes of a buffer, in the form of Montgomery (rt/rt_mont.src). The sum
+## of two points is the complete formula of Renes, Costello and Batina (2016, algorithm 4), which holds for every pair, so no case is told from another
+const K3_P = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"
+const K3_N = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
+const K3_R2 = "000000000000000000000000000010000000200000000fffffffe000000000000000200000000fffffffe00000001000"
+const K3_B = "420452d813effe6d8ac87d07c0882538cdd2fba524e2b89dfc8826c648008bf0ca6b7651930cbb0204621c34504b7333"
+const K3_ONE = "00000000000000000000000000000000000000000000000000000000000000400000003fffffffffffffffc000000040"
+const K3_GX = "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
+const K3_GY = "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
+const K3_P2 = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000fffffffd"
+
+## w: {r (30 numbers of the field, one after another, 104 bytes each, by their number), ma, mb, m, pp (what a product reads and writes), tab, o}
+##   0 and 1 a sum and its other form   2 to 9 the work of an addition   10 b   11 p   12 to 14 the point   15 to 17 the result   18 to 20 an entry of the
+##   table   21 to 23 the entry before   24 one   25 the square of 2^390   26 to 29 the rest
+priv fn k3_work() =
+    let w = {r: buf_new(3120), ma: buf_new(104), mb: buf_new(104), m: buf_new(120), pp: buf_new(104), tab: buf_new(4992), o: buf_new(48)} in
+    let a = k3_hex(w.r, 10, K3_B) + k3_hex(w.r, 11, K3_P) + k3_hex(w.r, 24, K3_ONE) + k3_hex(w.r, 25, K3_R2) + k3_put(w.r, 27, 0, 1) in
+    let b = buf_copy(w.pp, 0, w.r, 1144, 104) in
+    w
+priv fn k3_get(b, n, i) = buf_get_u64le(b, n * 104 + i * 8)
+priv fn k3_put(b, n, i, v) = let z = buf_set_u64le(b, n * 104 + i * 8, v) in 0
+## 48 bytes, the most significant first, as limbs
+priv fn k3_in(b, k, s, i, acc, n, j) =
+    if n >= 30 then
+        let z = k3_put(b, k, j, bit_and(acc, 1073741823)) in k3_in(b, k, s, i, bit_shr(acc, 30), n - 30, j + 1)
+    else if i < 0 then
+        k3_put(b, k, j, acc)
+    else
+        k3_in(b, k, s, i - 1, bit_or(acc, bit_shl(ord_at(s, i), n)), n + 8, j)
+priv fn k3_hex(b, k, h) = k3_in(b, k, (hex_decode(h)).bytes, 47, 0, 0, 0)
+priv fn k3_out(b, k, o, i, acc, n, j) =
+    if i < 0 then
+        buf_to_str(o, 0, 48)
+    else if n < 8 then
+        k3_out(b, k, o, i, bit_or(acc, bit_shl(k3_get(b, k, j), n)), n + 30, j + 1)
+    else
+        let z = buf_set(o, i, bit_and(acc, 255)) in k3_out(b, k, o, i - 1, bit_shr(acc, 8), n - 8, j)
+## number t = a + b, without the modulus
+priv fn k3_sum(r, t, a, b, i, c) =
+    if i == 13 then
+        0
+    else
+        let s = k3_get(r, a, i) + k3_get(r, b, i) + c in
+        let z = k3_put(r, t, i, bit_and(s, 1073741823)) in
+        k3_sum(r, t, a, b, i + 1, bit_shr(s, 30))
+## t = a - b; the borrow that is left, 0 or 1
+priv fn k3_less(r, t, a, b, i, c) =
+    if i == 13 then
+        c
+    else
+        let d = k3_get(r, a, i) - k3_get(r, b, i) - c in
+        let z = k3_put(r, t, i, bit_and(d, 1073741823)) in
+        k3_less(r, t, a, b, i + 1, bit_and(bit_shr(d, 62), 1))
+## o = t where the mask is all ones, u where it is 0
+priv fn k3_pick(r, o, t, u, mask, i) =
+    if i == 13 then
+        0
+    else
+        let y = k3_get(r, u, i) in
+        let z = k3_put(r, o, i, bit_xor(y, bit_and(bit_xor(y, k3_get(r, t, i)), mask))) in
+        k3_pick(r, o, t, u, mask, i + 1)
+priv fn k3_add(w, o, a, b) =
+    let z = k3_sum(w.r, 0, a, b, 0, 0) in
+    let c = k3_less(w.r, 1, 0, 11, 0, 0) in
+    k3_pick(w.r, o, 0, 1, 0 - c, 0)
+priv fn k3_sub(w, o, a, b) =
+    let c = k3_less(w.r, 0, a, b, 0, 0) in
+    let z = k3_sum(w.r, 1, 0, 11, 0, 0) in
+    k3_pick(w.r, o, 1, 0, 0 - c, 0)
+priv fn k3_mul(w, o, a, b) =
+    let x = buf_copy(w.ma, 0, w.r, a * 104, 104) in
+    let y = buf_copy(w.mb, 0, w.r, b * 104, 104) in
+    let z = crypto_mont_mul(w.m, w.ma, w.mb, w.pp, 1) in
+    let c = buf_copy(w.r, o * 104, w.m, 0, 104) in
+    0
+## point o = point a + point b
+priv fn k3_plus(w, o, a, b) =
+    let q = k3_mul(w, 2, a, b) + k3_mul(w, 3, a + 1, b + 1) + k3_mul(w, 4, a + 2, b + 2) in
+    let q = k3_add(w, 5, a, a + 1) + k3_add(w, 6, b, b + 1) + k3_mul(w, 5, 5, 6) in
+    let q = k3_add(w, 6, 2, 3) + k3_sub(w, 5, 5, 6) in
+    let q = k3_add(w, 6, a + 1, a + 2) + k3_add(w, 7, b + 1, b + 2) + k3_mul(w, 6, 6, 7) in
+    let q = k3_add(w, 7, 3, 4) + k3_sub(w, 6, 6, 7) in
+    let q = k3_add(w, 7, a, a + 2) + k3_add(w, 8, b, b + 2) + k3_mul(w, 7, 7, 8) in
+    let q = k3_add(w, 8, 2, 4) + k3_sub(w, 8, 7, 8) in
+    let q = k3_mul(w, 9, 10, 4) + k3_sub(w, 7, 8, 9) + k3_add(w, 9, 7, 7) in
+    let q = k3_add(w, 7, 7, 9) + k3_sub(w, 9, 3, 7) + k3_add(w, 7, 3, 7) in
+    let q = k3_mul(w, 8, 10, 8) + k3_add(w, 3, 4, 4) + k3_add(w, 4, 3, 4) in
+    let q = k3_sub(w, 8, 8, 4) + k3_sub(w, 8, 8, 2) + k3_add(w, 3, 8, 8) in
+    let q = k3_add(w, 8, 3, 8) + k3_add(w, 3, 2, 2) + k3_add(w, 2, 3, 2) in
+    let q = k3_sub(w, 2, 2, 4) + k3_mul(w, 3, 6, 8) + k3_mul(w, 4, 2, 8) in
+    let q = k3_mul(w, 8, 7, 9) + k3_add(w, o + 1, 8, 4) in
+    let q = k3_mul(w, 7, 5, 7) + k3_sub(w, o, 7, 3) in
+    k3_mul(w, 9, 6, 9) + k3_mul(w, 3, 5, 2) + k3_add(w, o + 2, 9, 3)
+## the table of 0 P to 15 P, one after another, 312 bytes each
+priv fn k3_keep(w, i, p) = let a = buf_copy(w.tab, i * 312, w.r, p * 104, 312) in 0
+priv fn k3_table(w, i) = if i == 16 then 0 else let a = k3_plus(w, 21, 21, 12) in let b = k3_keep(w, i, 21) in k3_table(w, i + 1)
+## every entry is read, whatever is asked for
+priv fn k3_word(tab, d, j, i, acc) = if i == 16 then acc else k3_word(tab, d, j, i + 1, bit_or(acc, bit_and(buf_get_u64le(tab, i * 312 + j * 8), bit_shr(bit_xor(i, d) - 1, 62))))
+priv fn k3_look(w, d, j) = if j == 39 then 0 else let z = k3_put(w.r, 18, j, k3_word(w.tab, d, j, 0, 0)) in k3_look(w, d, j + 1)
+priv fn k3_steps(w, k, i) =
+    if i == 96 then
+        0
+    else
+        let b = ord_at(k, i / 2) in
+        let d = (if i % 2 == 0 then bit_shr(b, 4) else bit_and(b, 15)) in
+        let z = k3_plus(w, 15, 15, 15) + k3_plus(w, 15, 15, 15) + k3_plus(w, 15, 15, 15) + k3_plus(w, 15, 15, 15) + k3_look(w, d, 0) + k3_plus(w, 15, 15, 18) in
+        k3_steps(w, k, i + 1)
+## number 26 = 1 / number 17, by the power p - 2, which everybody knows
+priv fn k3_inv(w, e, i) =
+    if i == 384 then
+        0
+    else
+        let z = k3_mul(w, 26, 26, 26) + (if bit_and(bit_shr(ord_at(e, i / 8), 7 - i % 8), 1) == 1 then k3_mul(w, 26, 26, 17) else 0) in
+        k3_inv(w, e, i + 1)
+priv fn k3_set(w, o, a) = let z = k3_sum(w.r, o, a, 29, 0, 0) in 0
+priv fn k3_wipe(w) = let a = buf_wipe(w.r) in let b = buf_wipe(w.ma) in let c = buf_wipe(w.mb) in let d = buf_wipe(w.m) in let e = buf_wipe(w.tab) in let f = buf_wipe(w.o) in 0
+## y y = x x x - 3 x + b for the point 12
+priv fn k3_on(w) =
+    let q = k3_mul(w, 26, 13, 13) + k3_mul(w, 28, 12, 12) + k3_mul(w, 28, 28, 12) + k3_sub(w, 28, 28, 12) + k3_sub(w, 28, 28, 12) + k3_sub(w, 28, 28, 12) + k3_add(w, 28, 28, 10) in
+    buf_to_str(w.r, 2704, 104) == buf_to_str(w.r, 2912, 104)
+priv fn k3_below(w, a, m) = k3_less(w.r, 0, a, m, 0, 0) == 1
+priv fn k3_or(s, i, acc) = if i == count(s) then acc else k3_or(s, i + 1, bit_or(acc, ord_at(s, i)))
+## is k a number from 1 to the order less 1?
+priv fn k3_key(k) =
+    if count(k) != 48 or k3_or(k, 0, 0) == 0 then
+        false
+    else
+        let r = buf_new(312) in
+        let z = k3_in(r, 1, k, 47, 0, 0, 0) + k3_hex(r, 2, K3_N) in
+        let c = k3_less(r, 0, 1, 2, 0, 0) in
+        let y = buf_wipe(r) in
+        c == 1
+## x y of k (x, y), "" when it is no point of the curve
+priv fn k3_go(k, px, py) =
+    let w = k3_work() in
+    let a = k3_in(w.r, 12, px, 47, 0, 0, 0) + k3_in(w.r, 13, py, 47, 0, 0, 0) in
+    let inside = k3_below(w, 12, 11) and k3_below(w, 13, 11) in
+    let b = (if inside then k3_mul(w, 12, 12, 25) + k3_mul(w, 13, 13, 25) + k3_set(w, 14, 24) else 0) in
+    if not inside or not k3_on(w) then
+        ""
+    else
+        ## the results start at the point at infinity, 0 : 1 : 0
+        let c = k3_set(w, 16, 24) + k3_set(w, 22, 24) + k3_keep(w, 0, 15) + k3_table(w, 1) + k3_steps(w, k, 0) in
+        let d = k3_set(w, 26, 24) + k3_inv(w, (hex_decode(K3_P2)).bytes, 0) in
+        let e = k3_mul(w, 15, 15, 26) + k3_mul(w, 16, 16, 26) + k3_mul(w, 15, 15, 27) + k3_mul(w, 16, 16, 27) in
+        let x = k3_out(w.r, 15, w.o, 47, 0, 0, 0) in
+        let s = x + k3_out(w.r, 16, w.o, 47, 0, 0, 0) in
+        let z = k3_wipe(w) in
+        s
+fn p384_public(k: str) -> str = if not k3_key(k) then "" else chr(4) + k3_go(k, (hex_decode(K3_GX)).bytes, (hex_decode(K3_GY)).bytes)
+fn p384_shared(k: str, pub: str) -> str = if count(pub) != 97 or ord_at(pub, 0) != 4 or not k3_key(k) then "" else slice(k3_go(k, slice(pub, 1, 49), slice(pub, 49, 97)), 0, 48)
+
+## --- the groups ------------------------------------------------------------------------------------------------------------------------
+## what each is: {n: the curve or X25519, k: the set of ML-KEM or 0, last: whether the curve comes after ML-KEM (only X25519MLKEM768)}
+priv fn kx_of(g) =
+    if g == 29 or g == 23 or g == 24 then
+        {n: g, k: 0, last: false}
+    else if g == 4588 then
+        {n: 29, k: 768, last: true}
+    else if g == 4587 then
+        {n: 23, k: 768, last: false}
+    else if g == 4589 then
+        {n: 24, k: 1024, last: false}
+    else
+        {n: 0, k: 0, last: false}
+priv fn kx_part(n) = if n == 29 then 32 else if n == 23 then 65 else if n == 24 then 97 else 0
+priv fn kx_mlkem(k, ask) = if k == 0 then 0 else let z = mlkem_sizes(k) in if ask then z.ek else z.ct
+fn kx_size(g: int, ask: bool) = let f = kx_of(g) in kx_part(f.n) + kx_mlkem(f.k, ask)
+priv fn kx_random(n) = let r = lct_random_bytes_checked(n) in if r.ok != 1 then "" else lcs_l2s(r.bytes)
+priv fn kx_point(n, x) = if n == 29 then lcs_x25519_base(x) else if n == 23 then lcs_p256_public(x) else p384_public(x)
+## a scalar of the curve and its point: the few that are not below the order are thrown away
+priv fn kx_try(n, tries) =
+    let x = kx_random(if n == 24 then 48 else 32) in
+    let p = (if x == "" then "" else kx_point(n, x)) in
+    if x == "" or tries <= 0 then {x: "", p: ""} else if p == "" then kx_try(n, tries - 1) else {x: x, p: p}
+priv fn kx_curve(n, x, peer) =
+    if count(peer) != kx_part(n) then
+        ""
+    else if n == 24 then
+        p384_shared(x, peer)
+    else
+        let s = (if n == 29 then lcs_x25519_shared(x, peer) else lcs_p256_shared(x, peer)) in if s.ok == 1 then s.secret else ""
+priv fn kx_join(f, a, b) = if f.last then b + a else a + b
+## the part of the curve and that of ML-KEM in a share
+priv fn kx_cut(f, s) = let n = kx_part(f.n) in let m = count(s) - n in if f.last then {c: slice(s, m, m + n), m: slice(s, 0, m)} else {c: slice(s, 0, n), m: slice(s, n, n + m)}
+fn kx_new(g: int) =
+    let f = kx_of(g) in
+    let c = kx_try(f.n, 8) in
+    let m = (if f.k == 0 then {ok: true, ek: "", dk: ""} else mlkem_keygen(f.k)) in
+    {ok: f.n != 0 and c.x != "" and m.ok, g: g, pub: kx_join(f, c.p, m.ek), x: c.x, dk: m.dk}
+fn kx_secret(k, share: str) =
+    let f = kx_of(k.g) in
+    if count(share) != kx_size(k.g, false) then
+        {ok: false, secret: ""}
+    else
+        let p = kx_cut(f, share) in
+        let s = kx_curve(f.n, k.x, p.c) in
+        let m = (if f.k == 0 then {ok: true, key: ""} else mlkem_decaps(f.k, k.dk, p.m)) in
+        let r = kx_join(f, s, m.key) in
+        let z = lcs_wipe(m.key) in
+        {ok: s != "" and m.ok, secret: r}
+fn kx_answer(g: int, pub: str) =
+    let f = kx_of(g) in
+    if f.n == 0 or count(pub) != kx_size(g, true) then
+        {ok: false, err: "key", pub: "", secret: ""}
+    else
+        let p = kx_cut(f, pub) in
+        let c = kx_try(f.n, 8) in
+        let s = (if c.x == "" then "" else kx_curve(f.n, c.x, p.c)) in
+        let m = (if f.k == 0 then {ok: true, key: "", ct: ""} else mlkem_encaps(f.k, p.m)) in
+        let r = kx_join(f, s, m.key) in
+        let z = lcs_wipe(c.x) + lcs_wipe(m.key) in
+        if c.x == "" then
+            {ok: false, err: "random", pub: "", secret: ""}
+        else if s == "" or not m.ok then
+            {ok: false, err: "key", pub: "", secret: ""}
+        else
+            {ok: true, err: "", pub: kx_join(f, c.p, m.ct), secret: r}
+fn kx_wipe(k) = lcs_wipe(k.x) + lcs_wipe(k.dk)

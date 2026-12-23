@@ -31,6 +31,7 @@
 ## Finished checked; middlebox-compatibility ChangeCipherSpec records and post-handshake tickets are skipped.
 use tlsrec
 use tlspki
+use tlskx
 use lcrypto_tls
 use dns
 use netctl
@@ -84,9 +85,22 @@ fn tl_sendgo(fd, data, tries) =
             tl_sendgo(fd, slice(data, n, count(data)), tries + 1)
 
 ## --- ClientHello ------------------------------------------------------------------------------------------------------
-## kx: {g, pub}, the group and the public key of this hello: 29 X25519, 23 P-256; cookie: what a HelloRetryRequest gave
+## kx: the keys of this hello ({g, pub, ..} of kx_new), the one preferred first; cookie: what a HelloRetryRequest gave. The groups are those of tlskx.src
+fn tl_groups() = [4588, 4587, 4589, 29, 23, 24]
+fn tl_u16s(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => tl_u16(h) + tl_u16s(t)
+fn tl_shares(ks) = match ks
+    Nil        => ""
+    Cons(k, t) => tl_u16(k.g) + tl_vec16(k.pub) + tl_shares(t)
+fn tl_kx_of(ks, g) = match ks
+    Nil        => Nil
+    Cons(k, t) => if k.g == g then [k] else tl_kx_of(t, g)
+fn tl_kx_wipe(ks) = match ks
+    Nil        => 0
+    Cons(k, t) => kx_wipe(k) + tl_kx_wipe(t)
 fn tl_hello(host, rnd, sid, kx, alpn, cookie) =
-    let exts = (if pki_host_ip(host) != "" then "" else tl_ext(0, tl_vec16(tl_byte(0) + tl_vec16(host)))) + tl_ext(10, tl_vec16(tl_u16(29) + tl_u16(23))) + tl_ext(13, tl_vec16(tl_u16(1027) + tl_u16(1283) + tl_u16(2052) + tl_u16(2053) + tl_u16(2054) + tl_u16(1025) + tl_u16(1281) + tl_u16(1537))) + tl_ext(43, tl_vec8(tl_u16(772))) + tl_ext(45, tl_vec8(tl_byte(1))) + (if cookie == "" then "" else tl_ext(44, cookie)) + tl_ext(51, tl_vec16(tl_u16(kx.g) + tl_vec16(kx.pub))) + (if alpn == "" or alpn == "none" then "" else tl_ext(16, tl_vec16(tl_alpn_wire(alpn, 0, 0)))) in
+    let exts = (if pki_host_ip(host) != "" then "" else tl_ext(0, tl_vec16(tl_byte(0) + tl_vec16(host)))) + tl_ext(10, tl_vec16(tl_u16s(tl_groups()))) + tl_ext(13, tl_vec16(tl_u16(1027) + tl_u16(1283) + tl_u16(2052) + tl_u16(2053) + tl_u16(2054) + tl_u16(1025) + tl_u16(1281) + tl_u16(1537))) + tl_ext(43, tl_vec8(tl_u16(772))) + tl_ext(45, tl_vec8(tl_byte(1))) + (if cookie == "" then "" else tl_ext(44, cookie)) + tl_ext(51, tl_vec16(tl_shares(kx))) + (if alpn == "" or alpn == "none" then "" else tl_ext(16, tl_vec16(tl_alpn_wire(alpn, 0, 0)))) in
     let body = tl_u16(771) + rnd + tl_vec8(sid) + tl_vec16(tl_u16(4865) + tl_u16(4867)) + tl_vec8(tl_byte(0)) + tl_vec16(exts) in
     tl_byte(1) + tl_u24(count(body)) + body
 
@@ -136,7 +150,7 @@ fn tl_server_hello_sid(m, expect_sid) =
                     tl_no_hello("unexpected cipher suite")
                 else if rnd == tl_hrr() then
                     {ok: 2, err: "", suite: suite, g: f.g, peer: f.cookie}
-                else if f.g != 29 and f.g != 23 or count(f.key) != (if f.g == 29 then 32 else 65) then
+                else if kx_size(f.g, false) == 0 or count(f.key) != kx_size(f.g, false) then
                     tl_no_hello("no key share this client can use")
                 else
                     {ok: 1, err: "", suite: suite, g: f.g, peer: f.key}
@@ -242,15 +256,17 @@ fn lcs_isempty(xs) = match xs
     Nil        => true
     Cons(h, t) => false
 fn tl_run(c, host, data, roots, alpn) =
-    let xpriv = tl_rand(32) in
+    let kq = kx_new(4588) in
+    let kc = kx_new(29) in
+    let ks = [kq, kc] in
     let rnd = tl_rand(32) in
     let sid = tl_rand(32) in
-    if count(xpriv) != 32 or count(rnd) != 32 then
+    if not kq.ok or not kc.ok or count(rnd) != 32 then
         tl_fail("no system randomness")
     else
-        let hi = {rnd: rnd, sid: sid, priv: xpriv, g: 29, suite: 0} in
-        let r = tl_greet(c, host, data, roots, hi, "", tl_hello(host, rnd, sid, {g: 29, pub: lcs_x25519_base(xpriv)}, alpn, "")) in
-        let z = lcs_wipe(xpriv) in
+        let hi = {rnd: rnd, sid: sid, ks: ks, suite: 0} in
+        let r = tl_greet(c, host, data, roots, hi, "", tl_hello(host, rnd, sid, ks, alpn, "")) in
+        let z = tl_kx_wipe(ks) in
         r
 ## one ClientHello and its answer; tr: what the transcript holds before it. hi.suite: the suite a HelloRetryRequest chose
 fn tl_greet(c, host, data, roots, hi, tr, ch) =
@@ -292,18 +308,15 @@ fn tl_hello_record(c) = let r = tl_record(c) in if r.ok == 1 and ord_at(r.rec, 0
 ## RFC 8446 4.1.4: a second hello with a key of the group the server asked for, once; the first hello stays in the
 ## transcript as its hash
 fn tl_again(c, host, data, roots, hi, ch, shm, sh) =
-    let priv = tl_rand(32) in
-    let pub = (if count(priv) == 32 then lcs_p256_public(priv) else "") in
     if hi.suite != 0 then
         tl_fail("the server asked for a second HelloRetryRequest")
-    else if sh.g != 23 then
+    else if kx_size(sh.g, true) == 0 or tl_kx_of(hi.ks, sh.g) != Nil then
         tl_fail("the server asked for a key this client does not have (group " + str(sh.g) + ")")
-    else if count(pub) != 65 then
-        tl_fail("no system randomness")
     else
+        let k = kx_new(sh.g) in
         let tr = tl_byte(254) + tl_u24(32) + pki_sha256(ch) + shm in
-        let r = tl_greet(c, host, data, roots, {hi with priv: priv, g: 23, suite: sh.suite}, tr, tl_hello(host, hi.rnd, hi.sid, {g: 23, pub: pub}, tl_ch_alpn(ch), sh.peer)) in
-        let z = lcs_wipe(priv) in
+        let r = if not k.ok then tl_fail("no system randomness") else tl_greet(c, host, data, roots, {hi with ks: [k], suite: sh.suite}, tr, tl_hello(host, hi.rnd, hi.sid, [k], tl_ch_alpn(ch), sh.peer)) in
+        let z = kx_wipe(k) in
         r
 fn tl_run2(c, host, data, roots, hi, tr, ch, shm) =
     let sh = tl_server_hello_sid(shm, hi.sid) in
@@ -311,11 +324,11 @@ fn tl_run2(c, host, data, roots, hi, tr, ch, shm) =
         tl_fail(sh.err)
     else if sh.ok == 2 then
         tl_again(c, host, data, roots, hi, ch, shm, sh)
-    else if sh.g != hi.g or hi.suite != 0 and hi.suite != sh.suite then
+    else if tl_kx_of(hi.ks, sh.g) == Nil or hi.suite != 0 and hi.suite != sh.suite then
         tl_fail("the server answered for a key or a cipher that was not agreed")
     else
-        let ss = (if sh.g == 29 then lcs_x25519_shared(hi.priv, sh.peer) else lcs_p256_shared(hi.priv, sh.peer)) in
-        if ss.ok == 0 then
+        let ss = kx_secret(tl_kx_of(hi.ks, sh.g)[0], sh.peer) in
+        if not ss.ok then
             tl_fail("the server's key share is not valid")
         else
             let keylen = if sh.suite == 4865 then 16 else 32 in

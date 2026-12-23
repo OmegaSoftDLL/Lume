@@ -1,0 +1,482 @@
+## rt_slh.src -- SHA-384, SHA-512 (FIPS 180-4) and SLH-DSA (FIPS 205) as runtime routines written in Lume, compiled by `lumec --raw`. The sponge of
+## SHAKE256 is that of rt_pq.src, the block of SHA-256 that of rt_crypto_blocks.src (with the instructions of the processor when it has them).
+##   crypto_sha2(bits, data)    the digest of data: bits 256, 384 or 512
+##   crypto_slhdsa(op, p, x)    p 0 to 11: SHA2-128s 128f 192s 192f 256s 256f, then SHAKE in the same order. op 0: x = SK.seed SK.prf PK.seed, answers
+##                              pk sk; op 1: x = sk opt_rand M, answers the signature; op 2: x = pk signature M, answers "1" or "". M is the message as
+##                              the internal functions of FIPS 205 (9.2, 9.3) take it: std/pq puts the context before it
+## What is secret goes only into the hash functions: no branch and no address depends on it. The working memory is made zero at the end.
+
+## ======================= SHA-512 =======================
+## the words of a text of hexadecimal digits, n of them, b digits each, to t (b 16: 8 bytes, b 8: 4 bytes)
+fn __rt_sl_dig(c) = if c >= 97 then c - 87 else c - 48
+fn __rt_sl_word(s, i, b, acc) = if i >= b then acc else __rt_sl_word(s, i + 1, b, bit_or(bit_shl(acc, 4), __rt_sl_dig(load8(s + i))))
+fn __rt_sl_words(t, s, n, b) =
+    if n <= 0 then
+        0
+    else
+        let v = __rt_sl_word(s, 0, b, 0) in
+        let a = (if b == 16 then store64(t, v) else store32(t, v)) in
+        __rt_sl_words(t + bit_shr(b, 1), s + b, n - 1, b)
+fn __rt_xm_ror(x, n, m) = bit_or(bit_shru(x, n), bit_shl(x, m))
+## one round over the state s, whose places a .. h move: k is the word of the constants and w the one of the message
+fn __rt_xm_s5(s, k, w, a, b, c, d, e, f, g, h) =
+    let ve = load64(s + e) in
+    let v1 = bit_xor(bit_xor(__rt_xm_ror(ve, 14, 50), __rt_xm_ror(ve, 18, 46)), __rt_xm_ror(ve, 41, 23)) in
+    let vf = load64(s + f) in
+    let vg = load64(s + g) in
+    let t1 = load64(s + h) + v1 + bit_xor(vg, bit_and(ve, bit_xor(vf, vg))) + load64(k) + load64(w) in
+    let z1 = store64(s + d, load64(s + d) + t1) in
+    let va = load64(s + a) in
+    let v0 = bit_xor(bit_xor(__rt_xm_ror(va, 28, 36), __rt_xm_ror(va, 34, 30)), __rt_xm_ror(va, 39, 25)) in
+    let vb = load64(s + b) in
+    let vc = load64(s + c) in
+    store64(s + h, t1 + v0 + bit_xor(bit_and(va, bit_xor(vb, vc)), bit_and(vb, vc)))
+fn __rt_s5_go(s, k, w, i) =
+    if i >= 640 then
+        0
+    else
+        let kp = k + i in
+        let wp = w + i in
+        let a = __rt_xm_s5(s, kp, wp, 0, 8, 16, 24, 32, 40, 48, 56) in
+        let b = __rt_xm_s5(s, kp + 8, wp + 8, 56, 0, 8, 16, 24, 32, 40, 48) in
+        let c = __rt_xm_s5(s, kp + 16, wp + 16, 48, 56, 0, 8, 16, 24, 32, 40) in
+        let d = __rt_xm_s5(s, kp + 24, wp + 24, 40, 48, 56, 0, 8, 16, 24, 32) in
+        let e = __rt_xm_s5(s, kp + 32, wp + 32, 32, 40, 48, 56, 0, 8, 16, 24) in
+        let f = __rt_xm_s5(s, kp + 40, wp + 40, 24, 32, 40, 48, 56, 0, 8, 16) in
+        let g = __rt_xm_s5(s, kp + 48, wp + 48, 16, 24, 32, 40, 48, 56, 0, 8) in
+        let h = __rt_xm_s5(s, kp + 56, wp + 56, 8, 16, 24, 32, 40, 48, 56, 0) in
+        __rt_s5_go(s, k, w, i + 64)
+fn __rt_s5_load(w, p, i) = if i >= 128 then 0 else let a = store64(w + i, bswap64(load64(p + i))) in __rt_s5_load(w, p, i + 8)
+fn __rt_s5_exp(w, i) =
+    if i >= 640 then
+        0
+    else
+        let x = load64(w + i - 120) in
+        let y = load64(w + i - 16) in
+        let s0 = bit_xor(bit_xor(__rt_xm_ror(x, 1, 63), __rt_xm_ror(x, 8, 56)), bit_shru(x, 7)) in
+        let s1 = bit_xor(bit_xor(__rt_xm_ror(y, 19, 45), __rt_xm_ror(y, 61, 3)), bit_shru(y, 6)) in
+        let a = store64(w + i, load64(w + i - 128) + s0 + load64(w + i - 56) + s1) in
+        __rt_s5_exp(w, i + 8)
+fn __rt_s5_add(s, t, i) = if i >= 64 then 0 else let a = store64(s + i, load64(s + i) + load64(t + i)) in __rt_s5_add(s, t, i + 8)
+## the blocks from p to e into the state s; g is the memory of the hash functions: 80 words of the message at 0, the 80 constants at 640, a copy of the
+## state at 1280, the last blocks of a text at 1344 (256 bytes)
+fn __rt_s5_blocks(g, s, p, e) =
+    if p >= e then
+        0
+    else
+        let a = __rt_s5_load(g, p, 0) in
+        let b = __rt_s5_exp(g, 128) in
+        let c = __rt_pq_copy(g + 1280, s, 64) in
+        let d = __rt_s5_go(s, g + 640, g, 0) in
+        let f = __rt_s5_add(s, g + 1280, 0) in
+        __rt_s5_blocks(g, s, p + 128, e)
+fn __rt_s5_tab(g) = __rt_sl_words(g + 640, "428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e7027b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353ba2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b819a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532bca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817", 80, 16)
+
+## ======================= SHA-2 over pieces =======================
+## a state is 72 bytes: 8 that are not used, then the words. big is 1 for SHA-512 (blocks of 128 bytes), 0 for SHA-256 (64)
+fn __rt_s2_blocks(g, big, s, p, n) =
+    if n <= 0 then
+        0
+    else if big == 1 then
+        __rt_s5_blocks(g, s + 8, p, p + n)
+    else if bit_and(__rt_xcpu(), 8) != 0 then
+        __rt_xsha(s, p, p + n)
+    else
+        __rt_sha_loop(s, p, 0, n)
+## the n bytes at p and the end of the text, after pre bytes that the state holds already
+fn __rt_s2_end(g, big, s, p, n, pre) =
+    let bl = (if big == 1 then 128 else 64) in
+    let full = bit_and(n, 0 - bl) in
+    let a = __rt_s2_blocks(g, big, s, p, full) in
+    let r = n - full in
+    let t = g + 1344 in
+    let b = __rt_pq_zero(t, 256) in
+    let c = __rt_pq_copy(t, p + full, r) in
+    let d = store8(t + r, 128) in
+    let m = (if r + (if big == 1 then 17 else 9) > bl then 2 * bl else bl) in
+    let e = store64(t + m - 8, bswap64(8 * (n + pre))) in
+    __rt_s2_blocks(g, big, s, t, m)
+fn __rt_s2_out(big, s, o, i, n) =
+    if i >= n then
+        0
+    else if big == 1 then
+        (let a = store8(o + i, bit_shr(load64(s + 8 + bit_and(i, 0 - 8)), 56 - 8 * bit_and(i, 7))) in __rt_s2_out(big, s, o, i + 1, n))
+    else
+        let a = store8(o + i, bit_shr(load32(s + 8 + bit_and(i, 0 - 4)), 24 - 8 * bit_and(i, 3))) in
+        __rt_s2_out(big, s, o, i + 1, n)
+fn __rt_s2_iv(s, bits) =
+    if bits == 256 then
+        __rt_sl_words(s + 8, "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19", 8, 8)
+    else if bits == 384 then
+        __rt_sl_words(s + 8, "cbbb9d5dc1059ed8629a292a367cd5079159015a3070dd17152fecd8f70e593967332667ffc00b318eb44a8768581511db0c2e0d64f98fa747b5481dbefa4fa4", 8, 16)
+    else
+        __rt_sl_words(s + 8, "6a09e667f3bcc908bb67ae8584caa73b3c6ef372fe94f82ba54ff53a5f1d36f1510e527fade682d19b05688c2b3e6c1f1f83d9abfb41bd6b5be0cd19137e2179", 8, 16)
+## one text, one digest; the state is made at s
+fn __rt_s2_one(g, bits, s, p, n, o, m) =
+    let big = (if bits == 256 then 0 else 1) in
+    let a = __rt_s2_iv(s, bits) in
+    let b = __rt_s2_end(g, big, s, p, n, 0) in
+    __rt_s2_out(big, s, o, 0, m)
+fn crypto_sha2(bits_v, data) =
+    let bits = rt_int(bits_v) in
+    if bits != 256 and bits != 384 and bits != 512 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_crsize_msg"))
+    else
+        let n = rt_slen(data) in
+        let g = __rt_stralloc(1760) + 8 in
+        let z = __rt_pq_zero(g, 1760) in
+        let t = (if bits == 256 then 0 else __rt_s5_tab(g)) in
+        let a = __rt_s2_one(g, bits, g + 1600, rt_sptr(data, g + 1744), n, g + 1680, bit_shr(bits, 3)) in
+        let r = __rt_mkstrn(g + 1680, bit_shr(bits, 3)) in
+        let y = __rt_pq_zero(g, 1760) in
+        r
+
+## ======================= SLH-DSA =======================
+## the working memory w: the sponge at 0; the words n h d h' a k m kind len and the leaf at 512; the address (32 bytes) at 704; the states of SHA-2 after
+## the block of PK.seed at 768 (SHA-256) and 848 (SHA-512), one that works at 928; PK.seed at 1008 and SK.seed at 1040; the ends of the chains at
+## 1072, the roots of the FORS trees at 3264, the waiting nodes of a tree at 4416, two nodes side by side at 4992, the node at 5056, the message
+## that is signed at 5120, digests at 5184 and 5312; the text of a hash at 5440 (2560 bytes), the memory of SHA-2 at 8000
+fn __rt_xm_ln(w) = load64(w + 512)
+fn __rt_sl_a32(w, o, v) = store32(w + 704 + o, bswap32(v))
+## the kind of the address and its last three words
+fn __rt_sl_adr(w, t, a, b, c) =
+    let z0 = __rt_sl_a32(w, 16, t) in
+    let z1 = __rt_sl_a32(w, 20, a) in
+    let z2 = __rt_sl_a32(w, 24, b) in
+    __rt_sl_a32(w, 28, c)
+fn __rt_sl_at(w, layer, tree) = let a = __rt_sl_a32(w, 0, layer) in store64(w + 712, bswap64(tree))
+## the functions F, H, T and PRF of FIPS 205: len bytes at src under the address, n bytes to out (out may be src)
+fn __rt_sl_t(w, src, len, out) =
+    let n = __rt_xm_ln(w) in
+    if load64(w + 568) == 0 then
+        (let a = __rt_kk_new(w, 136) in
+         let b = __rt_kk_abs(w, w + 1008, n) in
+         let c = __rt_kk_abs(w, w + 704, 32) in
+         let d = __rt_kk_abs(w, src, len) in
+         let e = __rt_kk_fin(w, 31) in
+         __rt_kk_out(w, out, n))
+    else
+        let big = (if n == 16 or len == n then 0 else 1) in
+        let t = w + 5440 in
+        let s = w + 928 in
+        let a = store8(t, load8(w + 707)) in
+        let b = store64(t + 1, load64(w + 712)) in
+        let c = store8(t + 9, load8(w + 723)) in
+        let d = store64(t + 10, load64(w + 724)) in
+        let e = store32(t + 18, load32(w + 732)) in
+        let f = __rt_pq_copy(t + 22, src, len) in
+        let g = __rt_pq_copy(s, if big == 1 then w + 848 else w + 768, 72) in
+        let h = __rt_s2_end(w + 8000, big, s, t, len + 22, if big == 1 then 128 else 64) in
+        __rt_s2_out(big, s, out, 0, n)
+fn __rt_sl_chain(w, p, i, e) =
+    if i >= e then
+        0
+    else
+        let a = __rt_sl_a32(w, 28, i) in
+        let b = __rt_sl_t(w, p, __rt_xm_ln(w), p) in
+        __rt_sl_chain(w, p, i + 1, e)
+## the secret value of chain i of the leaf kp, at o
+fn __rt_sl_wsk(w, kp, i, o) = let a = __rt_sl_adr(w, 5, kp, i, 0) in let b = __rt_sl_t(w, w + 1040, __rt_xm_ln(w), o) in __rt_sl_adr(w, 0, kp, i, 0)
+fn __rt_sl_wall(w, kp, i, len, n) =
+    if i >= len then
+        0
+    else
+        let p = w + 1072 + i * n in
+        let a = __rt_sl_wsk(w, kp, i, p) in
+        let b = __rt_sl_chain(w, p, 0, 15) in
+        __rt_sl_wall(w, kp, i + 1, len, n)
+fn __rt_sl_wpk(w, kp, o) = let a = __rt_sl_adr(w, 1, kp, 0, 0) in __rt_sl_t(w, w + 1072, load64(w + 576) * __rt_xm_ln(w), o)
+## the numbers 0 .. 15 of the n bytes at m, then the three of their sum cs
+fn __rt_sl_cs(m, i, n, acc) = if i >= n then acc else let v = load8(m + i) in __rt_sl_cs(m, i + 1, n, acc + 30 - bit_shr(v, 4) - bit_and(v, 15))
+fn __rt_sl_num(m, i, n, cs) = if i < 2 * n then bit_and(bit_shr(load8(m + bit_shr(i, 1)), 4 - 4 * bit_and(i, 1)), 15) else bit_and(bit_shr(cs, 8 - 4 * (i - 2 * n)), 15)
+fn __rt_sl_wsig(w, kp, i, len, cs, o) =
+    if i >= len then
+        0
+    else
+        let n = __rt_xm_ln(w) in
+        let a = __rt_sl_wsk(w, kp, i, o) in
+        let b = __rt_sl_chain(w, o, 0, __rt_sl_num(w + 5120, i, n, cs)) in
+        __rt_sl_wsig(w, kp, i + 1, len, cs, o + n)
+fn __rt_sl_wver(w, kp, i, len, cs, s) =
+    if i >= len then
+        0
+    else
+        let n = __rt_xm_ln(w) in
+        let p = w + 1072 + i * n in
+        let a = __rt_pq_copy(p, s, n) in
+        let b = __rt_sl_adr(w, 0, kp, i, 0) in
+        let c = __rt_sl_chain(w, p, __rt_sl_num(w + 5120, i, n, cs), 15) in
+        __rt_sl_wver(w, kp, i + 1, len, cs, s + n)
+## a leaf at w + 5056: number i of a tree of the hypertree (fors 0), number gi of the FORS trees (fors 1)
+fn __rt_sl_leaf(w, fors, gi) =
+    let o = w + 5056 in
+    if fors == 1 then
+        (let a = __rt_sl_adr(w, 6, load64(w + 584), 0, gi) in
+         let b = __rt_sl_t(w, w + 1040, __rt_xm_ln(w), o) in
+         let c = __rt_sl_adr(w, 3, load64(w + 584), 0, gi) in
+         __rt_sl_t(w, o, __rt_xm_ln(w), o))
+    else
+        let a = __rt_sl_wall(w, gi, 0, load64(w + 576), __rt_xm_ln(w)) in
+        __rt_sl_wpk(w, gi, o)
+## the father, of number gi at height z, of the two nodes at w + 4992; to w + 5056
+fn __rt_sl_up(w, fors, z, gi) =
+    let a = (if fors == 1 then __rt_sl_adr(w, 3, load64(w + 584), z, gi) else __rt_sl_adr(w, 2, 0, z, gi)) in
+    __rt_sl_t(w, w + 4992, 2 * __rt_xm_ln(w), w + 5056)
+## the node of leaf i goes up as far as its left brother waits; the brothers of the way of leaf idx go to auth
+fn __rt_sl_join(w, fors, base, i, idx, auth, z, hg) =
+    let n = __rt_xm_ln(w) in
+    let nd = w + 5056 in
+    let j = bit_shr(i, z) in
+    let a = (if z < hg and bit_xor(bit_shr(idx, z), 1) == j then __rt_pq_copy(auth + z * n, nd, n) else 0) in
+    if z >= hg then
+        0
+    else if bit_and(j, 1) == 0 then
+        __rt_pq_copy(w + 4416 + 32 * z, nd, n)
+    else
+        let b = __rt_pq_copy(w + 4992, w + 4416 + 32 * z, n) in
+        let c = __rt_pq_copy(w + 4992 + n, nd, n) in
+        let d = __rt_sl_up(w, fors, z + 1, bit_shr(base + i, z + 1)) in
+        __rt_sl_join(w, fors, base, i, idx, auth, z + 1, hg)
+## a whole tree of height hg: its root at w + 5056, the way of leaf idx (none when it is negative) at auth
+fn __rt_sl_tree(w, fors, base, i, idx, auth, hg) =
+    if i >= bit_shl(1, hg) then
+        0
+    else
+        let a = __rt_sl_leaf(w, fors, base + i) in
+        let b = __rt_sl_join(w, fors, base, i, idx, auth, 0, hg) in
+        __rt_sl_tree(w, fors, base, i + 1, idx, auth, hg)
+## from the leaf gi at w + 5056 to the root, by the way at auth
+fn __rt_sl_climb(w, fors, gi, auth, z, hg) =
+    if z >= hg then
+        0
+    else
+        let n = __rt_xm_ln(w) in
+        let r = bit_and(bit_shr(gi, z), 1) in
+        let a = __rt_pq_copy(w + 4992 + r * n, w + 5056, n) in
+        let b = __rt_pq_copy(w + 4992 + (1 - r) * n, auth + z * n, n) in
+        let c = __rt_sl_up(w, fors, z + 1, bit_shr(gi, z + 1)) in
+        __rt_sl_climb(w, fors, gi, auth, z + 1, hg)
+## a number of a bits, the highest bit first, from bit o of the digest
+fn __rt_sl_bits(d, o, a, acc) = if a <= 0 then acc else __rt_sl_bits(d, o + 1, a - 1, bit_or(bit_shl(acc, 1), bit_and(bit_shr(load8(d + bit_shr(o, 3)), 7 - bit_and(o, 7)), 1)))
+fn __rt_sl_fsig(w, i, k, a, o) =
+    if i >= k then
+        0
+    else
+        let n = __rt_xm_ln(w) in
+        let base = bit_shl(i, a) in
+        let idx = __rt_sl_bits(w + 5184, i * a, a, 0) in
+        let b = __rt_sl_adr(w, 6, load64(w + 584), 0, base + idx) in
+        let c = __rt_sl_t(w, w + 1040, n, o) in
+        let d = __rt_sl_tree(w, 1, base, 0, idx, o + n, a) in
+        let e = __rt_pq_copy(w + 3264 + i * n, w + 5056, n) in
+        __rt_sl_fsig(w, i + 1, k, a, o + n * (a + 1))
+fn __rt_sl_fver(w, i, k, a, s) =
+    if i >= k then
+        0
+    else
+        let n = __rt_xm_ln(w) in
+        let gi = bit_shl(i, a) + __rt_sl_bits(w + 5184, i * a, a, 0) in
+        let b = __rt_sl_adr(w, 3, load64(w + 584), 0, gi) in
+        let c = __rt_sl_t(w, s, n, w + 5056) in
+        let d = __rt_sl_climb(w, 1, gi, s + n, 0, a) in
+        let e = __rt_pq_copy(w + 3264 + i * n, w + 5056, n) in
+        __rt_sl_fver(w, i + 1, k, a, s + n * (a + 1))
+## the public key of the FORS trees, to w + 5120
+fn __rt_sl_fpk(w) = let a = __rt_sl_adr(w, 4, load64(w + 584), 0, 0) in __rt_sl_t(w, w + 3264, load64(w + 552) * __rt_xm_ln(w), w + 5120)
+## the layers of the hypertree over the node at w + 5120
+fn __rt_sl_hsig(w, j, d, tree, leaf, o) =
+    if j >= d then
+        0
+    else
+        let n = __rt_xm_ln(w) in
+        let hp = load64(w + 536) in
+        let len = load64(w + 576) in
+        let a = __rt_sl_at(w, j, tree) in
+        let b = __rt_sl_wsig(w, leaf, 0, len, __rt_sl_cs(w + 5120, 0, n, 0), o) in
+        let c = __rt_sl_tree(w, 0, 0, 0, leaf, o + len * n, hp) in
+        let e = __rt_pq_copy(w + 5120, w + 5056, n) in
+        __rt_sl_hsig(w, j + 1, d, bit_shru(tree, hp), bit_and(tree, bit_shl(1, hp) - 1), o + (len + hp) * n)
+fn __rt_sl_hver(w, j, d, tree, leaf, s) =
+    if j >= d then
+        0
+    else
+        let n = __rt_xm_ln(w) in
+        let hp = load64(w + 536) in
+        let len = load64(w + 576) in
+        let a = __rt_sl_at(w, j, tree) in
+        let b = __rt_sl_wver(w, leaf, 0, len, __rt_sl_cs(w + 5120, 0, n, 0), s) in
+        let c = __rt_sl_wpk(w, leaf, w + 5056) in
+        let e = __rt_sl_climb(w, 0, leaf, s + len * n, 0, hp) in
+        let f = __rt_pq_copy(w + 5120, w + 5056, n) in
+        __rt_sl_hver(w, j + 1, d, bit_shru(tree, hp), bit_and(tree, bit_shl(1, hp) - 1), s + (len + hp) * n)
+## the states of SHA-2 after the block of PK.seed
+fn __rt_sl_mids(w, n) =
+    let t = w + 5440 in
+    let a = __rt_pq_zero(t, 128) in
+    let b = __rt_pq_copy(t, w + 1008, n) in
+    let c = __rt_s2_iv(w + 768, 256) in
+    let d = __rt_s2_blocks(w + 8000, 0, w + 768, t, 64) in
+    let e = __rt_s2_iv(w + 848, 512) in
+    __rt_s2_blocks(w + 8000, 1, w + 848, t, 128)
+fn __rt_sl_xorb(p, v, n) = if n <= 0 then 0 else let a = store8(p, bit_xor(load8(p), v)) in __rt_sl_xorb(p + 1, v, n - 1)
+## R, at o: PRF_msg of SK.prf, opt_rand and the message m of ml bytes. u is memory of ml + 512 bytes
+fn __rt_sl_rand(w, u, prf, opt, m, ml, o) =
+    let n = __rt_xm_ln(w) in
+    if load64(w + 568) == 0 then
+        (let a = __rt_kk_new(w, 136) in
+         let b = __rt_kk_abs(w, prf, n) in
+         let c = __rt_kk_abs(w, opt, n) in
+         let d = __rt_kk_abs(w, m, ml) in
+         let e = __rt_kk_fin(w, 31) in
+         __rt_kk_out(w, o, n))
+    else
+        let bits = (if n == 16 then 256 else 512) in
+        let bl = bit_shr(bits, 2) in
+        let hl = bit_shr(bits, 3) in
+        let a = __rt_pq_zero(u, 256) in
+        let b = __rt_pq_copy(u, prf, n) in
+        let c = __rt_sl_xorb(u, 54, bl) in
+        let d = __rt_pq_copy(u + bl, opt, n) in
+        let e = __rt_pq_copy(u + bl + n, m, ml) in
+        let f = __rt_s2_one(w + 8000, bits, w + 928, u, bl + n + ml, w + 5312, hl) in
+        let g = __rt_sl_xorb(u, 106, bl) in
+        let h = __rt_pq_copy(u + bl, w + 5312, hl) in
+        let i = __rt_s2_one(w + 8000, bits, w + 928, u, bl + hl, o, n) in
+        __rt_pq_zero(u, 256)
+fn __rt_sl_mgf(w, bits, u, un, c, o, left) =
+    if left <= 0 then
+        0
+    else
+        let hl = bit_shr(bits, 3) in
+        let a = store32(u + un, bswap32(c)) in
+        let b = __rt_s2_one(w + 8000, bits, w + 928, u, un + 4, o, if left < hl then left else hl) in
+        __rt_sl_mgf(w, bits, u, un, c + 1, o + hl, left - hl)
+## the digest of the message, m bytes at w + 5184, from R, PK.seed, PK.root
+fn __rt_sl_hmsg(w, u, r, root, m, ml) =
+    let n = __rt_xm_ln(w) in
+    let o = w + 5184 in
+    if load64(w + 568) == 0 then
+        (let a = __rt_kk_new(w, 136) in
+         let b = __rt_kk_abs(w, r, n) in
+         let c = __rt_kk_abs(w, w + 1008, n) in
+         let d = __rt_kk_abs(w, root, n) in
+         let e = __rt_kk_abs(w, m, ml) in
+         let f = __rt_kk_fin(w, 31) in
+         __rt_kk_out(w, o, load64(w + 560)))
+    else
+        let bits = (if n == 16 then 256 else 512) in
+        let a = __rt_pq_copy(u, r, n) in
+        let b = __rt_pq_copy(u + n, w + 1008, n) in
+        let c = __rt_pq_copy(u + 2 * n, root, n) in
+        let d = __rt_pq_copy(u + 3 * n, m, ml) in
+        let e = __rt_s2_one(w + 8000, bits, w + 928, u, 3 * n + ml, w + 5312, bit_shr(bits, 3)) in
+        let f = __rt_pq_copy(u + 2 * n, w + 5312, bit_shr(bits, 3)) in
+        __rt_sl_mgf(w, bits, u, 2 * n + bit_shr(bits, 3), 0, o, load64(w + 560))
+## where the numbers of the tree and of the leaf begin in the digest, in bits
+fn __rt_xm_tb(w) = 8 * bit_shr(load64(w + 552) * load64(w + 544) + 7, 3)
+fn __rt_sl_tidx(w) =
+    let b = load64(w + 520) - load64(w + 536) in
+    let y = 8 * bit_shr(b + 7, 3) in
+    __rt_sl_bits(w + 5184, __rt_xm_tb(w) + y - b, b, 0)
+fn __rt_sl_lidx(w) =
+    let b = load64(w + 520) - load64(w + 536) in
+    let hp = load64(w + 536) in
+    __rt_sl_bits(w + 5184, __rt_xm_tb(w) + 8 * bit_shr(b + 7, 3) + 8 * bit_shr(hp + 7, 3) - hp, hp, 0)
+fn __rt_sl_gen(w, x, r) =
+    let n = __rt_xm_ln(w) in
+    let a = __rt_pq_copy(w + 1040, x, n) in
+    let b = __rt_pq_copy(w + 1008, x + 2 * n, n) in
+    let c = __rt_sl_mids(w, n) in
+    let d = __rt_sl_at(w, load64(w + 528) - 1, 0) in
+    let e = __rt_sl_tree(w, 0, 0, 0, 0 - 1024, 0, load64(w + 536)) in
+    let f = __rt_pq_copy(r, x + 2 * n, n) in
+    let g = __rt_pq_copy(r + n, w + 5056, n) in
+    let h = __rt_pq_copy(r + 2 * n, x, 3 * n) in
+    __rt_pq_copy(r + 5 * n, w + 5056, n)
+fn __rt_sl_sign(w, u, x, ml, o) =
+    let n = __rt_xm_ln(w) in
+    let k = load64(w + 552) in
+    let a = load64(w + 544) in
+    let b0 = __rt_pq_copy(w + 1040, x, n) in
+    let b1 = __rt_pq_copy(w + 1008, x + 2 * n, n) in
+    let b2 = __rt_sl_mids(w, n) in
+    let b3 = __rt_sl_rand(w, u, x + n, x + 4 * n, x + 5 * n, ml, o) in
+    let b4 = __rt_sl_hmsg(w, u, o, x + 3 * n, x + 5 * n, ml) in
+    let tree = __rt_sl_tidx(w) in
+    let leaf = __rt_sl_lidx(w) in
+    let b5 = store64(w + 584, leaf) in
+    let b6 = __rt_sl_at(w, 0, tree) in
+    let b7 = __rt_sl_fsig(w, 0, k, a, o + n) in
+    let b8 = __rt_sl_fpk(w) in
+    __rt_sl_hsig(w, 0, load64(w + 528), tree, leaf, o + n + k * (a + 1) * n)
+fn __rt_sl_vrf(w, u, x, ns, ml) =
+    let n = __rt_xm_ln(w) in
+    let k = load64(w + 552) in
+    let a = load64(w + 544) in
+    let s = x + 2 * n in
+    let b1 = __rt_pq_copy(w + 1008, x, n) in
+    let b2 = __rt_sl_mids(w, n) in
+    let b4 = __rt_sl_hmsg(w, u, s, x + n, s + ns, ml) in
+    let tree = __rt_sl_tidx(w) in
+    let leaf = __rt_sl_lidx(w) in
+    let b5 = store64(w + 584, leaf) in
+    let b6 = __rt_sl_at(w, 0, tree) in
+    let b7 = __rt_sl_fver(w, 0, k, a, s + n) in
+    let b8 = __rt_sl_fpk(w) in
+    let b9 = __rt_sl_hver(w, 0, load64(w + 528), tree, leaf, s + n + k * (a + 1) * n) in
+    __rt_pq_diff(w + 5120, x + n, n, 0)
+fn __rt_sl_set(w, kind, n, h, d, a, k, m) =
+    let b0 = store64(w + 512, n) in
+    let b1 = store64(w + 520, h) in
+    let b2 = store64(w + 528, d) in
+    let b3 = store64(w + 536, h / d) in
+    let b4 = store64(w + 544, a) in
+    let b5 = store64(w + 552, k) in
+    let b6 = store64(w + 560, m) in
+    let b7 = store64(w + 568, kind) in
+    store64(w + 576, 2 * n + 3)
+fn __rt_sl_par(w, p, kind) =
+    if p == 0 then
+        __rt_sl_set(w, kind, 16, 63, 7, 12, 14, 30)
+    else if p == 1 then
+        __rt_sl_set(w, kind, 16, 66, 22, 6, 33, 34)
+    else if p == 2 then
+        __rt_sl_set(w, kind, 24, 63, 7, 14, 17, 39)
+    else if p == 3 then
+        __rt_sl_set(w, kind, 24, 66, 22, 8, 33, 42)
+    else if p == 4 then
+        __rt_sl_set(w, kind, 32, 64, 8, 14, 22, 47)
+    else
+        __rt_sl_set(w, kind, 32, 68, 17, 9, 35, 49)
+fn __rt_sl_do(op, x, w) =
+    let n = __rt_xm_ln(w) in
+    let ln = __rt_pq_len(x) in
+    let ns = n * (1 + load64(w + 552) * (load64(w + 544) + 1) + load64(w + 520) + load64(w + 528) * load64(w + 576)) in
+    if op == 0 and ln == 3 * n then
+        (let r = __rt_stralloc(6 * n) in let a = __rt_sl_gen(w, x + 8, r + 8) in r)
+    else if op == 1 and ln >= 5 * n then
+        (let r = __rt_stralloc(ns) in
+         let u = __rt_stralloc(ln + 512) in
+         let a = __rt_sl_sign(w, u + 8, x + 8, ln - 5 * n, r + 8) in
+         r)
+    else if op == 2 and ln >= 2 * n + ns then
+        (let u = __rt_stralloc(ln + 512) in
+         if __rt_sl_vrf(w, u + 8, x + 8, ns, ln - 2 * n - ns) == 0 then
+             (let v = store8(w + 5440, 49) in __rt_mkstrn(w + 5440, 1))
+         else
+             __rt_mkstrn(w, 0))
+    else
+        __rt_mkstrn(w, 0)
+fn crypto_slhdsa(op_v, p_v, x) =
+    let p = rt_int(p_v) in
+    if p < 0 or p > 11 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_crsize_msg"))
+    else
+        let c = __rt_stralloc(9728) in
+        let w = c + 8 in
+        let z = __rt_pq_zero(w, 9728) in
+        let a = (if p > 5 then __rt_sl_par(w, p - 6, 0) else __rt_sl_par(w, p, 1)) in
+        let t = (if p > 5 then 0 else __rt_s5_tab(w + 8000)) in
+        let r = __rt_sl_do(rt_int(op_v), x, w) in
+        let y = __rt_pq_zero(w, 9728) in
+        r

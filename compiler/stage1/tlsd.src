@@ -24,6 +24,7 @@
 use text
 use tlsrec
 use tlspki
+use tlskx
 use bignum
 use lcrypto_tls
 
@@ -286,6 +287,15 @@ fn td_hello(t, m) =
             td_stop(t, 47, "the extensions of the hello are not right")
         else
             td_hello2(t, m, {sid: slice(m, sid.a, sid.b), cs: cs, plain: cm.b - cm.a == 1 and ord_at(m, cm.a) == 0, xs: xs.seen})
+## the first group of ours the client sent a key of; ok is false when the keys cannot be read
+fn td_shares(m, a, b, gs) = match gs
+    Nil        => {ok: true, g: 0, key: ""}
+    Cons(g, t) => let x = td_share(m, a, b, g) in if not x.ok then {ok: false, g: 0, key: ""} else if x.key != "" then {ok: true, g: g, key: x.key} else td_shares(m, a, b, t)
+## The group of the connection: the one a key came for. A client that names the groups a quantum computer does not break but sent only a key of X25519 or of a
+## curve is asked for the other key (one round more), so it is not talked down to less than both sides have
+fn td_group(m, gs, ours, got) = match ours
+    Nil        => got
+    Cons(g, t) => if g == got then g else if (got == 0 or g > 4096 and got < 4096) and td_has16(m, gs.a, gs.b, g) then g else td_group(m, gs, t, got)
 fn td_hello2(t, m, h) =
     let vs = td_list(m, h.xs, 43, 1) in
     let gs = td_list(m, h.xs, 10, 2) in
@@ -323,12 +333,11 @@ fn td_hello2(t, m, h) =
         td_stop(t, 120, "no protocol in common")
     else
         let sh = td_vec(m, ks[0].a, ks[0].b, 2) in
-        let x = (if sh.a < 0 or sh.b != ks[0].b then {ok: false, key: ""} else td_share(m, sh.a, sh.b, 29)) in
-        let p = (if x.ok then td_share(m, sh.a, sh.b, 23) else x) in
-        let g = (if x.key != "" then 29 else if p.key != "" then 23 else if td_has16(m, gs.a, gs.b, 29) then 29 else if td_has16(m, gs.a, gs.b, 23) then 23 else 0) in
-        let peer = (if g == 29 then x.key else p.key) in
+        let x = (if sh.a < 0 or sh.b != ks[0].b then {ok: false, g: 0, key: ""} else td_shares(m, sh.a, sh.b, tl_groups())) in
+        let g = td_group(m, gs, tl_groups(), x.g) in
+        let peer = (if g == x.g then x.key else "") in
         let u = {t with suite: suite, g: g, alpn: alpn, sni: td_sni(m, sn), sid: h.sid, rnd: slice(m, 6, 38), sg: td_sigs(m, ss), qr: if t.qp == "" then "" else let qx = td_ext(h.xs, 57) in slice(m, qx[0].a, qx[0].b)} in
-        if not x.ok or not p.ok then
+        if not x.ok then
             td_stop(t, 50, "the keys of the hello cannot be read")
         else if g == 0 then
             td_stop(t, 40, "no group in common")
@@ -349,19 +358,16 @@ fn td_retry(t, m) =
     {u with st: 1, tr: tl_byte(254) + tl_u24(32) + pki_sha256(m) + r}
 
 fn td_agree(t, m, peer) =
-    let e = lct_random_bytes_checked(64) in
-    let rnd = lcs_l2s(e.bytes) in
-    let eph = slice(rnd, 0, 32) in
-    let sh = (if e.ok != 1 then {ok: 0, secret: ""} else if t.g == 29 then (if count(peer) != 32 then {ok: 0, secret: ""} else lcs_x25519_shared(eph, peer)) else lcs_p256_shared(eph, peer)) in
-    if e.ok != 1 then
+    let e = lct_random_bytes_checked(32) in
+    let sh = kx_answer(t.g, peer) in
+    if e.ok != 1 or sh.err == "random" then
         td_stop(t, 80, "no system randomness")
-    else if sh.ok == 0 then
+    else if not sh.ok then
         td_stop(t, 47, "the key of the client is not valid")
     else
-        let pub = (if t.g == 29 then lcs_x25519_base(eph) else lcs_p256_public(eph)) in
-        let s = td_server_hello(t, slice(rnd, 32, 64), tl_vec16(pub)) in
+        let s = td_server_hello(t, lcs_l2s(e.bytes), tl_vec16(sh.pub)) in
         let r = td_flight(td_ccs(td_hsay(t, s)), t.tr + m + s, sh.secret) in
-        let z = lcs_wipe(sh.secret) + lcs_wipe(eph) + lcs_wipe(rnd) in
+        let z = lcs_wipe(sh.secret) in
         r
 ## everything up to the Finished of the server, under the keys of the handshake
 fn td_flight(t, tr1, shared) =

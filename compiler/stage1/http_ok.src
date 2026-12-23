@@ -1,6 +1,7 @@
 ## http_ok.src -- `use std/http` against a local server (a forked child): plain, chunked, gzip, a redirect and a POST
 use http
 use deflate
+use netctl
 
 fn crlf() = chr(13) + chr(10)
 fn find(s, w, i) = if i + count(w) > count(s) then 0 - 1 else if slice(s, i, i + count(w)) == w then i else find(s, w, i + 1)
@@ -15,7 +16,12 @@ fn answer(req) = let p = rq_path(req) in if p == "/plain" then "HTTP/1.1 200 OK"
 fn serve(sfd, n) = if n == 0 then 0 else let c = net_tcp_accept(sfd) in let req = rq_read(c, "") in let s = net_send_str(c, answer(req)) in let z = net_close(c) in serve(sfd, n - 1)
 fn base(port) = "http://127.0.0.1:" + str(port)
 fn client(port) = let a = http_get(base(port) + "/plain") in let b = http_get(base(port) + "/chunked") in let c = http_get(base(port) + "/gz") in let d = http_get(base(port) + "/redir") in let e = http_post(base(port) + "/post", "text/plain", "ping body") in let f = http_get(base(port) + "/missing") in a.ok == 1 and a.status == 200 and a.body == "hello" and http_header(a, "x-test") == "yes" and b.body == "Lume chunk" and c.body == "compressed body" and d.status == 200 and d.body == "hello" and e.status == 201 and e.body == "ping body" and f.status == 404
-fn test_http_exchanges() = let port = 21000 + os_getpid() % 20000 in let sfd = net_tcp_listen(port) in if sfd < 0 then false else let pid = (unsafe os_fork()) in if pid == 0 then (let s = serve(sfd, 7) in os_exit(0)) else (let z = net_close(sfd) in let ok = client(port) in let w = os_waitpid(pid) in ok)
+## two listeners on ports the system gave, the second one after the first
+fn two_ports(n) =
+    let a = net_tcp_listen_addr("127.0.0.1", 0) in
+    let b = net_tcp_listen_addr("127.0.0.1", net_local_port(a) + 1) in
+    if b >= 0 or n == 0 then (a, b) else let z = net_close(a) in two_ports(n - 1)
+fn test_http_exchanges() = let sfd = net_tcp_listen_addr("127.0.0.1", 0) in let port = net_local_port(sfd) in if sfd < 0 then false else let pid = (unsafe os_fork()) in if pid == 0 then (let s = serve(sfd, 7) in os_exit(0)) else (let z = net_close(sfd) in let ok = client(port) in let w = os_waitpid(pid) in ok)
 fn test_parse_url() = let u = http_parse_url("http://example.org:8080/a/b?q=1") in u.ok == 1 and u.host == "example.org" and u.port == 8080 and u.path == "/a/b?q=1" and (http_parse_url("https://x.io")).port == 443 and (http_parse_url("nope")).ok == 0
 fn test_https_unreachable() = (http_request("GET", "https://127.0.0.1:1/", Nil, "", 2000)).ok == 0
 fn test_numbers_too_long_stop_nothing() =
@@ -29,11 +35,11 @@ fn test_numbers_too_long_stop_nothing() =
     u.ok == 0 and v.ok == 0 and count(a.err) >= 0 and b.ok == 0 and c.ok == 0
 fn test_refused() = (http_request("GET", "http://127.0.0.1:1/", Nil, "", 2000)).ok == 0
 ## --- the policy: a size limit that holds on the wire and after gzip, and https on every hop
-fn rep(s, n, acc) = if n <= 0 then acc else rep(s, n - 1, acc + s)
+fn rep(s, n, acc) = if n <= 0 then acc else rep(s + s, n / 2, if n % 2 == 1 then acc + s else acc)
 fn answer_p(req) = let p = rq_path(req) in if p == "/plain" then "HTTP/1.1 200 OK" + crlf() + "Content-Length: 5" + crlf() + crlf() + "hello" else if p == "/big" then "HTTP/1.1 200 OK" + crlf() + crlf() + rep("0123456789", 30000, "") else if p == "/gzbig" then (let g = gz(rep("aaaaaaaaaa", 20000, "")) in "HTTP/1.1 200 OK" + crlf() + "Content-Encoding: gzip" + crlf() + "Content-Length: " + str(count(g)) + crlf() + crlf() + g) else "HTTP/1.1 302 Found" + crlf() + "Location: http://192.0.2.1/elsewhere" + crlf() + "Content-Length: 0" + crlf() + crlf()
 fn serve_p(sfd, n) = if n == 0 then 0 else let c = net_tcp_accept(sfd) in let req = rq_read(c, "") in let s = net_send_str(c, answer_p(req)) in let z = net_close(c) in serve_p(sfd, n - 1)
 fn client_p(port) = let lp = http_policy(5000, 1000, "https+loopback") in let a = http_request_policy("GET", base(port) + "/plain", Nil, "", lp) in let b = http_request_policy("GET", base(port) + "/big", Nil, "", lp) in let c = http_request_policy("GET", base(port) + "/gzbig", Nil, "", lp) in let d = http_request_policy("GET", base(port) + "/out", Nil, "", lp) in let e = http_request_policy("GET", base(port) + "/plain", Nil, "", http_policy(5000, 1000, "https")) in let f = http_request_policy("GET", base(port) + "/plain", Nil, "", http_policy(5000, 1000, "whatever")) in a.ok == 1 and a.body == "hello" and b.ok == 0 and b.err == "the answer is larger than the limit" and b.body == "" and c.ok == 0 and find(c.err, "larger than the limit", 0) >= 0 and d.ok == 0 and d.err == "the policy admits https only: http://192.0.2.1" and e.ok == 0 and e.err == "the policy admits https only: http://127.0.0.1" and f.ok == 0
-fn test_policy_limits_and_transport() = let port = 21000 + (os_getpid() + 7919) % 20000 in let sfd = net_tcp_listen(port) in if sfd < 0 then false else let pid = (unsafe os_fork()) in if pid == 0 then (let s = serve_p(sfd, 4) in os_exit(0)) else (let z = net_close(sfd) in let ok = client_p(port) in let w = os_waitpid(pid) in ok)
+fn test_policy_limits_and_transport() = let sfd = net_tcp_listen_addr("127.0.0.1", 0) in let port = net_local_port(sfd) in if sfd < 0 then false else let pid = (unsafe os_fork()) in if pid == 0 then (let s = serve_p(sfd, 4) in os_exit(0)) else (let z = net_close(sfd) in let ok = client_p(port) in let w = os_waitpid(pid) in ok)
 fn test_line_ends_are_refused() = let a = http_request("GET", "http://127.0.0.1:1/a", [{k: "X-A", v: "1" + crlf() + "X-Evil: 2"}], "", 500) in let b = http_request("GET", "http://127.0.0.1:1/a b", Nil, "", 500) in let c = http_request("GET" + crlf() + "X: y", "http://127.0.0.1:1/", Nil, "", 500) in let d = http_request("GET", "http://127.0.0.1:1/", [{k: "Bad Name", v: "1"}], "", 500) in find(a.err, "cannot be sent", 0) >= 0 and find(b.err, "blank or control", 0) >= 0 and find(c.err, "blank or control", 0) >= 0 and find(d.err, "cannot be sent", 0) >= 0
 ## --- a redirect to another server carries no credential; to the same one, everything; and where a Location leads
 fn hop_serve(a, b, port) =
@@ -51,9 +57,8 @@ fn hop_same(a, port) =
     hop_echo(a)
 fn hop_headers() = [{k: "Authorization", v: "Bearer one"}, {k: "cookie", v: "two"}, {k: "X-Api-Key", v: "three"}, {k: "Accept", v: "four"}]
 fn test_a_redirect_to_another_server_carries_no_credential() =
-    let port = 21000 + (os_getpid() + 3571) % 20000 in
-    let a = net_tcp_listen(port) in
-    let b = net_tcp_listen(port + 1) in
+    let (a, b) = two_ports(20) in
+    let port = net_local_port(a) in
     let pid = (unsafe os_fork()) in
     if pid == 0 then
         (let s = hop_serve(a, b, port) in let t = hop_same(a, port) in os_exit(0))
@@ -77,8 +82,8 @@ fn cut_client(port) =
     let d = http_get(base(port) + "/") in
     a.err == "the answer was cut: 3 bytes of 5" and b.ok == 1 and b.body == "" and http_header(b, "content-length") == "5" and c.body == "abc" and d.ok == 0
 fn test_an_answer_that_is_cut_is_not_a_success() =
-    let port = 21000 + (os_getpid() + 8837) % 20000 in
-    let sfd = net_tcp_listen(port) in
+    let sfd = net_tcp_listen_addr("127.0.0.1", 0) in
+    let port = net_local_port(sfd) in
     let pid = (unsafe os_fork()) in
     if pid == 0 then
         (let a = cut_serve(sfd, "HTTP/1.1 200 OK" + crlf() + "Content-Length: 5" + crlf() + crlf() + "abc") in let b = cut_serve(sfd, "HTTP/1.1 200 OK" + crlf() + "Content-Length: 5" + crlf() + crlf()) in let c = cut_serve(sfd, "HTTP/1.1 200 OK" + crlf() + crlf() + "abc") in let d = cut_reset(sfd) in os_exit(0))
@@ -88,6 +93,31 @@ fn test_an_answer_that_is_cut_is_not_a_success() =
         let ok = cut_client(port) in
         let w = os_waitpid(pid) in
         ok and os_monotonic_ns() - t < 30000000000
+## --- what a browser does by itself: the answer of a redirect as it came, with its address and every cookie
+fn stay_302(a) =
+    let c = net_tcp_accept(a) in
+    let q = rq_read(c, "") in
+    let s = net_send_str(c, "HTTP/1.1 302 Go" + crlf() + "Location: /there" + crlf() + "Set-Cookie: a=1" + crlf() + "Set-Cookie: b=2" + crlf() + "Content-Length: 0" + crlf() + crlf()) in
+    net_close(c)
+fn stay_cookies(hs) = match hs
+    Nil        => ""
+    Cons(h, t) => (if ht_lower(h.k) == "set-cookie" then h.v + ";" else "") + stay_cookies(t)
+fn stay_is(r) = r.status == 302 and http_header(r, "location") == "/there" and stay_cookies(r.headers) == "a=1;b=2;"
+fn test_a_redirect_that_is_not_followed() =
+    let a = net_tcp_listen_addr("127.0.0.1", 0) in
+    let port = net_local_port(a) in
+    let pid = (unsafe os_fork()) in
+    if pid == 0 then
+        (let s = stay_302(a) in let t = stay_302(a) in let u = stay_302(a) in let v = stay_302(a) in os_exit(0))
+    else
+        let z = net_close(a) in
+        let r = http_request_policy("GET", base(port) + "/login", Nil, "", {http_policy(5000, 0, "any") with redirects: 0}) in
+        let s = http_open_with("GET", base(port) + "/login", Nil, "", {http_options() with redirects: 0}) in
+        let e = http_close(s) in
+        ## one is followed, and the second answer is given as it came
+        let t = http_request_policy("GET", base(port) + "/login", Nil, "", {http_policy(5000, 0, "any") with redirects: 1}) in
+        let w = os_waitpid(pid) in
+        stay_is(r) and stay_is(s) and stay_is(t)
 ## --- a form sent with POST and answered with 302 goes on as a GET without its body, as in a browser (the password of a login form must not
 ## follow the redirect to another site); 307 keeps both, by its definition
 fn hop_302(a, b, port, code) =
@@ -97,9 +127,8 @@ fn hop_302(a, b, port, code) =
     let z = net_close(c) in
     hop_echo(b)
 fn test_a_form_is_not_sent_again() =
-    let port = 21000 + (os_getpid() + 6007) % 20000 in
-    let a = net_tcp_listen(port) in
-    let b = net_tcp_listen(port + 1) in
+    let (a, b) = two_ports(20) in
+    let port = net_local_port(a) in
     let pid = (unsafe os_fork()) in
     if pid == 0 then
         (let s = hop_302(a, b, port, 302) in let t = hop_302(a, b, port, 301) in let u = hop_302(a, b, port, 307) in os_exit(0))

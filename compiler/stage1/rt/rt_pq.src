@@ -1,0 +1,920 @@
+## rt_pq.src -- SHA-3 (FIPS 202) and the post-quantum algorithms ML-KEM (FIPS 203) and ML-DSA (FIPS 204) as runtime routines written in Lume, compiled by
+## `lumec --raw`. Called from std/hash and std/pq. SLH-DSA is in rt_slh.src.
+##   crypto_shake(rate, domain, data, n)   the sponge of Keccak: n bytes. SHA3-256 is (136, 6, data, 32), SHAKE256 is (136, 31, data, n)
+##   crypto_mlkem(op, k, x)    k 2, 3, 4 (ML-KEM-512, 768, 1024). op 0: x = d z (64 bytes), answers ek dk; op 1: x = ek m, answers K c;
+##                             op 2: x = dk c, answers K (the key of the rejection when c is not a ciphertext of ours). "" when a length is wrong or
+##                             the check of FIPS 203, 7.2 or 7.3, refuses the key
+##   crypto_mldsa(op, p, x)    p 44, 65, 87. op 0: x = the seed (32 bytes), answers pk sk; op 1: x = sk mu rnd, answers the signature;
+##                             op 2: x = pk mu sig, answers "1" or "". mu is the 64 bytes of FIPS 204, 6.2 (std/pq makes it from the message)
+## A coefficient is a word of 8 bytes. No branch, no address and no division depends on a secret: a reduction multiplies, a choice is a mask. What is
+## refused and drawn again (the bounded coefficients of a key, a candidate of a signature) tells nothing of the values kept, as FIPS 204 says.
+## Every word of the working memory is made zero at the end.
+
+fn __rt_xm_rol(x, n, m) = bit_or(bit_shl(x, n), bit_shru(x, m))
+fn __rt_xm_neg(x) = bit_shr(x, 63)
+fn __rt_pq_zero(p, n) = if n <= 0 then 0 else let a = store64(p, 0) in __rt_pq_zero(p + 8, n - 8)
+fn __rt_pq_copy(d, s, n) =
+    if n <= 0 then
+        0
+    else if n >= 8 then
+        (let a = store64(d, load64(s)) in __rt_pq_copy(d + 8, s + 8, n - 8))
+    else
+        let a = store8(d, load8(s)) in
+        __rt_pq_copy(d + 1, s + 1, n - 1)
+## the or of the differences of two pieces of memory: 0 when they are the same
+fn __rt_pq_diff(a, b, n, acc) = if n <= 0 then acc else __rt_pq_diff(a + 1, b + 1, n - 1, bit_or(acc, bit_xor(load8(a), load8(b))))
+## the length of a text held in a cell, -1 for anything else
+fn __rt_pq_len(v) = if bit_and(v, 7) != 0 or v == 0 then 0 - 1 else if load8(v) != 1 then 0 - 1 else bit_shr(load64(v), 8)
+
+## ======================= Keccak =======================
+## the state st: 25 lanes at 0, the five parities and the 25 turned lanes of a round at 200, the place in the block at 440, the rate at 448
+fn __rt_xm_chi(p, o) =
+    let b0 = load64(p + 240 + o) in
+    let b1 = load64(p + 248 + o) in
+    let b2 = load64(p + 256 + o) in
+    let b3 = load64(p + 264 + o) in
+    let b4 = load64(p + 272 + o) in
+    let s0 = store64(p + o, bit_xor(b0, bit_and(bit_xor(b1, 0 - 1), b2))) in
+    let s1 = store64(p + 8 + o, bit_xor(b1, bit_and(bit_xor(b2, 0 - 1), b3))) in
+    let s2 = store64(p + 16 + o, bit_xor(b2, bit_and(bit_xor(b3, 0 - 1), b4))) in
+    let s3 = store64(p + 24 + o, bit_xor(b3, bit_and(bit_xor(b4, 0 - 1), b0))) in
+    store64(p + 32 + o, bit_xor(b4, bit_and(bit_xor(b0, 0 - 1), b1)))
+fn __rt_kk_r(p, rc) =
+    let c0 = bit_xor(bit_xor(bit_xor(load64(p + 0), load64(p + 40)), bit_xor(load64(p + 80), load64(p + 120))), load64(p + 160)) in
+    let c1 = bit_xor(bit_xor(bit_xor(load64(p + 8), load64(p + 48)), bit_xor(load64(p + 88), load64(p + 128))), load64(p + 168)) in
+    let c2 = bit_xor(bit_xor(bit_xor(load64(p + 16), load64(p + 56)), bit_xor(load64(p + 96), load64(p + 136))), load64(p + 176)) in
+    let c3 = bit_xor(bit_xor(bit_xor(load64(p + 24), load64(p + 64)), bit_xor(load64(p + 104), load64(p + 144))), load64(p + 184)) in
+    let c4 = bit_xor(bit_xor(bit_xor(load64(p + 32), load64(p + 72)), bit_xor(load64(p + 112), load64(p + 152))), load64(p + 192)) in
+    let d0 = bit_xor(c4, __rt_xm_rol(c1, 1, 63)) in
+    let e00 = store64(p + 240, bit_xor(load64(p + 0), d0)) in
+    let v01 = bit_xor(load64(p + 40), d0) in
+    let e01 = store64(p + 368, __rt_xm_rol(v01, 36, 28)) in
+    let v02 = bit_xor(load64(p + 80), d0) in
+    let e02 = store64(p + 296, __rt_xm_rol(v02, 3, 61)) in
+    let v03 = bit_xor(load64(p + 120), d0) in
+    let e03 = store64(p + 424, __rt_xm_rol(v03, 41, 23)) in
+    let v04 = bit_xor(load64(p + 160), d0) in
+    let e04 = store64(p + 352, __rt_xm_rol(v04, 18, 46)) in
+    let d1 = bit_xor(c0, __rt_xm_rol(c2, 1, 63)) in
+    let v10 = bit_xor(load64(p + 8), d1) in
+    let e10 = store64(p + 320, __rt_xm_rol(v10, 1, 63)) in
+    let v11 = bit_xor(load64(p + 48), d1) in
+    let e11 = store64(p + 248, __rt_xm_rol(v11, 44, 20)) in
+    let v12 = bit_xor(load64(p + 88), d1) in
+    let e12 = store64(p + 376, __rt_xm_rol(v12, 10, 54)) in
+    let v13 = bit_xor(load64(p + 128), d1) in
+    let e13 = store64(p + 304, __rt_xm_rol(v13, 45, 19)) in
+    let v14 = bit_xor(load64(p + 168), d1) in
+    let e14 = store64(p + 432, __rt_xm_rol(v14, 2, 62)) in
+    let d2 = bit_xor(c1, __rt_xm_rol(c3, 1, 63)) in
+    let v20 = bit_xor(load64(p + 16), d2) in
+    let e20 = store64(p + 400, __rt_xm_rol(v20, 62, 2)) in
+    let v21 = bit_xor(load64(p + 56), d2) in
+    let e21 = store64(p + 328, __rt_xm_rol(v21, 6, 58)) in
+    let v22 = bit_xor(load64(p + 96), d2) in
+    let e22 = store64(p + 256, __rt_xm_rol(v22, 43, 21)) in
+    let v23 = bit_xor(load64(p + 136), d2) in
+    let e23 = store64(p + 384, __rt_xm_rol(v23, 15, 49)) in
+    let v24 = bit_xor(load64(p + 176), d2) in
+    let e24 = store64(p + 312, __rt_xm_rol(v24, 61, 3)) in
+    let d3 = bit_xor(c2, __rt_xm_rol(c4, 1, 63)) in
+    let v30 = bit_xor(load64(p + 24), d3) in
+    let e30 = store64(p + 280, __rt_xm_rol(v30, 28, 36)) in
+    let v31 = bit_xor(load64(p + 64), d3) in
+    let e31 = store64(p + 408, __rt_xm_rol(v31, 55, 9)) in
+    let v32 = bit_xor(load64(p + 104), d3) in
+    let e32 = store64(p + 336, __rt_xm_rol(v32, 25, 39)) in
+    let v33 = bit_xor(load64(p + 144), d3) in
+    let e33 = store64(p + 264, __rt_xm_rol(v33, 21, 43)) in
+    let v34 = bit_xor(load64(p + 184), d3) in
+    let e34 = store64(p + 392, __rt_xm_rol(v34, 56, 8)) in
+    let d4 = bit_xor(c3, __rt_xm_rol(c0, 1, 63)) in
+    let v40 = bit_xor(load64(p + 32), d4) in
+    let e40 = store64(p + 360, __rt_xm_rol(v40, 27, 37)) in
+    let v41 = bit_xor(load64(p + 72), d4) in
+    let e41 = store64(p + 288, __rt_xm_rol(v41, 20, 44)) in
+    let v42 = bit_xor(load64(p + 112), d4) in
+    let e42 = store64(p + 416, __rt_xm_rol(v42, 39, 25)) in
+    let v43 = bit_xor(load64(p + 152), d4) in
+    let e43 = store64(p + 344, __rt_xm_rol(v43, 8, 56)) in
+    let v44 = bit_xor(load64(p + 192), d4) in
+    let e44 = store64(p + 272, __rt_xm_rol(v44, 14, 50)) in
+    let h0 = __rt_xm_chi(p, 0) in
+    let h1 = __rt_xm_chi(p, 40) in
+    let h2 = __rt_xm_chi(p, 80) in
+    let h3 = __rt_xm_chi(p, 120) in
+    let h4 = __rt_xm_chi(p, 160) in
+    store64(p, bit_xor(load64(p), rc))
+fn __rt_kk_f(p) =
+    let r0 = __rt_kk_r(p, 1) in
+    let r1 = __rt_kk_r(p, 32898) in
+    let r2 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 32906)) in
+    let r3 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 2147516416)) in
+    let r4 = __rt_kk_r(p, 32907) in
+    let r5 = __rt_kk_r(p, 2147483649) in
+    let r6 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 2147516545)) in
+    let r7 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 32777)) in
+    let r8 = __rt_kk_r(p, 138) in
+    let r9 = __rt_kk_r(p, 136) in
+    let r10 = __rt_kk_r(p, 2147516425) in
+    let r11 = __rt_kk_r(p, 2147483658) in
+    let r12 = __rt_kk_r(p, 2147516555) in
+    let r13 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 139)) in
+    let r14 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 32905)) in
+    let r15 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 32771)) in
+    let r16 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 32770)) in
+    let r17 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 128)) in
+    let r18 = __rt_kk_r(p, 32778) in
+    let r19 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 2147483658)) in
+    let r20 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 2147516545)) in
+    let r21 = __rt_kk_r(p, bit_or(bit_shl(1, 63), 32896)) in
+    let r22 = __rt_kk_r(p, 2147483649) in
+    __rt_kk_r(p, bit_or(bit_shl(1, 63), 2147516424))
+fn __rt_kk_new(st, rate) = let a = __rt_pq_zero(st, 456) in store64(st + 448, rate)
+fn __rt_kk_step(st, p) = if p >= load64(st + 448) then (let a = store64(st + 440, 0) in __rt_kk_f(st)) else store64(st + 440, p)
+fn __rt_kk_abs(st, s, n) =
+    if n <= 0 then
+        0
+    else
+        let p = load64(st + 440) in
+        if bit_and(p, 7) == 0 and n >= 8 then
+            (let a = store64(st + p, bit_xor(load64(st + p), load64(s))) in let b = __rt_kk_step(st, p + 8) in __rt_kk_abs(st, s + 8, n - 8))
+        else
+            let a = store8(st + p, bit_xor(load8(st + p), load8(s))) in
+            let b = __rt_kk_step(st, p + 1) in
+            __rt_kk_abs(st, s + 1, n - 1)
+fn __rt_kk_byte(st, v) = let p = load64(st + 440) in let a = store8(st + p, bit_xor(load8(st + p), v)) in __rt_kk_step(st, p + 1)
+fn __rt_kk_fin(st, dom) =
+    let p = load64(st + 440) in
+    let e = load64(st + 448) - 1 in
+    let a = store8(st + p, bit_xor(load8(st + p), dom)) in
+    let b = store8(st + e, bit_xor(load8(st + e), 128)) in
+    let c = store64(st + 440, 0) in
+    __rt_kk_f(st)
+fn __rt_kk_out(st, d, n) =
+    if n <= 0 then
+        0
+    else
+        let p = load64(st + 440) in
+        if p >= load64(st + 448) then
+            (let a = __rt_kk_f(st) in let b = store64(st + 440, 0) in __rt_kk_out(st, d, n))
+        else if bit_and(p, 7) == 0 and n >= 8 then
+            (let a = store64(d, load64(st + p)) in let b = store64(st + 440, p + 8) in __rt_kk_out(st, d + 8, n - 8))
+        else
+            let a = store8(d, load8(st + p)) in
+            let b = store64(st + 440, p + 1) in
+            __rt_kk_out(st, d + 1, n - 1)
+## one text, one answer
+fn __rt_kk_one(st, rate, dom, s, n, d, m) = let a = __rt_kk_new(st, rate) in let b = __rt_kk_abs(st, s, n) in let c = __rt_kk_fin(st, dom) in __rt_kk_out(st, d, m)
+fn crypto_shake(rate_v, dom_v, data, n_v) =
+    let rate = rt_int(rate_v) in
+    let n = rt_int(n_v) in
+    if rate < 8 or rate > 192 or bit_and(rate, 7) != 0 or n < 0 or n > 1073741824 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_crsize_msg"))
+    else
+        let q = rt_slen(data) in
+        let st = __rt_stralloc(456) + 8 in
+        let r = __rt_stralloc(n + 8) in
+        let a = __rt_kk_new(st, rate) in
+        let b = __rt_kk_abs(st, rt_sptr(data, st + 200), q) in
+        let c = __rt_kk_fin(st, rt_int(dom_v)) in
+        let d = __rt_kk_out(st, r + 8, n) in
+        let z = __rt_pq_zero(st, 456) in
+        __rt_mkstrn(r + 8, n)
+
+## ======================= what ML-KEM and ML-DSA share =======================
+fn __rt_pq_brv(i, nb, acc) = if nb <= 0 then acc else __rt_pq_brv(bit_shr(i, 1), nb - 1, bit_or(bit_shl(acc, 1), bit_and(i, 1)))
+## b^e mod q, of public numbers only (it divides)
+fn __rt_pq_pow(b, e, q, acc) = if e <= 0 then acc else __rt_pq_pow(b * b % q, bit_shr(e, 1), q, if bit_and(e, 1) == 1 then acc * b % q else acc)
+## 256 numbers of d bits, the lowest bit first
+fn __rt_pq_pack(p, e, o, d, acc, nb) =
+    if nb >= 8 then
+        (let a = store8(o, acc) in __rt_pq_pack(p, e, o + 1, d, bit_shr(acc, 8), nb - 8))
+    else if p >= e then
+        0
+    else
+        __rt_pq_pack(p + 8, e, o, d, bit_or(acc, bit_shl(load64(p), nb)), nb + d)
+fn __rt_pq_unpk(p, e, s, d, acc, nb) =
+    if p >= e then
+        0
+    else if nb >= d then
+        (let a = store64(p, bit_and(acc, bit_shl(1, d) - 1)) in __rt_pq_unpk(p + 8, e, s, d, bit_shr(acc, d), nb - d))
+    else
+        __rt_pq_unpk(p, e, s + 1, d, bit_or(acc, bit_shl(load8(s), nb)), nb + 8)
+fn __rt_pq_put(p, o, d) = __rt_pq_pack(p, p + 2048, o, d, 0, 0)
+fn __rt_pq_get(p, s, d) = __rt_pq_unpk(p, p + 2048, s, d, 0, 0)
+
+## ======================= ML-KEM, q = 3329 =======================
+## a below 2^25 to a mod q: the quotient by a product, then one subtraction chosen by a mask
+fn __rt_xm_kcs(v) = v + bit_and(__rt_xm_neg(v), 3329)
+fn __rt_km_red(a) = let r = a - bit_shr(a * 82570713, 38) * 3329 - 3329 in __rt_xm_kcs(r)
+## the working memory w: the sponge at 0, the 128 powers of 17 at 512 and the 128 of the products at 1536, bytes at 2560 (512 of them), digests at 3072,
+## polynomials of 2048 bytes from 4096 on (s or y 0 to 3, t 4 to 7, then four more), a ciphertext at 28672
+fn __rt_km_tab(w, i) =
+    if i >= 128 then
+        0
+    else
+        let b = __rt_pq_brv(i, 7, 0) in
+        let a = store64(w + 512 + 8 * i, __rt_pq_pow(17, b, 3329, 1)) in
+        let c = store64(w + 1536 + 8 * i, __rt_pq_pow(17, 2 * b + 1, 3329, 1)) in
+        __rt_km_tab(w, i + 1)
+fn __rt_km_bf(p, e, len, z) =
+    if p >= e then
+        0
+    else
+        let t = __rt_km_red(z * load64(p + len)) in
+        let a = load64(p) in
+        let x = a - t in
+        let y = a + t - 3329 in
+        let s = store64(p + len, __rt_xm_kcs(x)) in
+        let u = store64(p, __rt_xm_kcs(y)) in
+        __rt_km_bf(p + 8, e, len, z)
+fn __rt_km_lay(p, e, len, zp) = if p >= e then zp else let a = __rt_km_bf(p, p + len, len, load64(zp)) in __rt_km_lay(p + 2 * len, e, len, zp + 8)
+fn __rt_km_nttl(f, len, zp) = if len < 16 then 0 else let z = __rt_km_lay(f, f + 2048, len, zp) in __rt_km_nttl(f, bit_shr(len, 1), z)
+fn __rt_km_ntt(w, f) = __rt_km_nttl(f, 1024, w + 520)
+fn __rt_km_ib(p, e, len, z) =
+    if p >= e then
+        0
+    else
+        let a = load64(p) in
+        let b = load64(p + len) in
+        let y = a + b - 3329 in
+        let u = store64(p, __rt_xm_kcs(y)) in
+        let s = store64(p + len, __rt_km_red(z * (b - a + 3329))) in
+        __rt_km_ib(p + 8, e, len, z)
+fn __rt_km_ilay(p, e, len, zp) = if p >= e then zp else let a = __rt_km_ib(p, p + len, len, load64(zp)) in __rt_km_ilay(p + 2 * len, e, len, zp - 8)
+fn __rt_km_invl(f, len, zp) = if len > 1024 then 0 else let z = __rt_km_ilay(f, f + 2048, len, zp) in __rt_km_invl(f, 2 * len, z)
+fn __rt_km_mulc(p, e, c) = if p >= e then 0 else let a = store64(p, __rt_km_red(c * load64(p))) in __rt_km_mulc(p + 8, e, c)
+fn __rt_km_inv(w, f) = let a = __rt_km_invl(f, 16, w + 512 + 1016) in __rt_km_mulc(f, f + 2048, 3303)
+## r += a * b in the ring of the transform
+fn __rt_km_mac(r, a, b, g, i) =
+    if i >= 2048 then
+        0
+    else
+        let a0 = load64(a + i) in
+        let a1 = load64(a + i + 8) in
+        let b0 = load64(b + i) in
+        let b1 = load64(b + i + 8) in
+        let t = __rt_km_red(a1 * b1) in
+        let x = store64(r + i, __rt_km_red(load64(r + i) + a0 * b0 + t * load64(g))) in
+        let y = store64(r + i + 8, __rt_km_red(load64(r + i + 8) + a0 * b1 + a1 * b0)) in
+        __rt_km_mac(r, a, b, g + 8, i + 16)
+fn __rt_km_add(r, a, i) = if i >= 2048 then 0 else let v = load64(r + i) + load64(a + i) - 3329 in let s = store64(r + i, __rt_xm_kcs(v)) in __rt_km_add(r, a, i + 8)
+## r = a - r
+fn __rt_km_rsub(r, a, i) = if i >= 2048 then 0 else let v = load64(a + i) - load64(r + i) in let s = store64(r + i, __rt_xm_kcs(v)) in __rt_km_rsub(r, a, i + 8)
+## one polynomial of the matrix, from SHAKE128 (its values are public)
+fn __rt_km_rej(st, f, n, p) =
+    if n >= 2048 then
+        0
+    else if p >= 168 then
+        (let a = __rt_kk_f(st) in __rt_km_rej(st, f, n, 0))
+    else
+        let b1 = load8(st + p + 1) in
+        let d1 = load8(st + p) + 256 * bit_and(b1, 15) in
+        let d2 = bit_shr(b1, 4) + 16 * load8(st + p + 2) in
+        let a = (if d1 < 3329 then store64(f + n, d1) else 0) in
+        let m = (if d1 < 3329 then n + 8 else n) in
+        let b = (if d2 < 3329 and m < 2048 then store64(f + m, d2) else 0) in
+        __rt_km_rej(st, f, if d2 < 3329 then m + 8 else m, p + 3)
+fn __rt_km_mat(w, rho, x, y, f) =
+    let a = __rt_kk_new(w, 168) in
+    let b = __rt_kk_abs(w, rho, 32) in
+    let c = __rt_kk_byte(w, x) in
+    let d = __rt_kk_byte(w, y) in
+    let e = __rt_kk_fin(w, 31) in
+    __rt_km_rej(w, f, 0, 0)
+fn __rt_km_pop(x, k, acc) = if k <= 0 then acc else __rt_km_pop(bit_shr(x, 1), k - 1, acc + bit_and(x, 1))
+## the centred binomial numbers of the bytes at s
+fn __rt_km_cbd(s, f, i, eta) =
+    if i >= 256 then
+        0
+    else
+        let o = 2 * eta * i in
+        let x = bit_shr(load32(s + bit_shr(o, 3)), bit_and(o, 7)) in
+        let v = __rt_km_pop(x, eta, 0) - __rt_km_pop(bit_shr(x, eta), eta, 0) in
+        let a = store64(f + 8 * i, __rt_xm_kcs(v)) in
+        __rt_km_cbd(s, f, i + 1, eta)
+fn __rt_km_noise(w, seed, n, eta, f) =
+    let a = __rt_kk_new(w, 136) in
+    let b = __rt_kk_abs(w, seed, 32) in
+    let c = __rt_kk_byte(w, n) in
+    let d = __rt_kk_fin(w, 31) in
+    let e = __rt_kk_out(w, w + 2560, 64 * eta) in
+    __rt_km_cbd(w + 2560, f, 0, eta)
+## k noise polynomials from number n on; when t is 1, transformed
+fn __rt_km_noises(w, seed, n, eta, f, k, t) =
+    if k <= 0 then
+        0
+    else
+        let a = __rt_km_noise(w, seed, n, eta, f) in
+        let b = (if t == 1 then __rt_km_ntt(w, f) else 0) in
+        __rt_km_noises(w, seed, n + 1, eta, f + 2048, k - 1, t)
+fn __rt_xm_kp(w, i) = w + 4096 + 2048 * i
+## r += the row i of the matrix (or its column i when tr is 1) times the vector v
+fn __rt_km_row(w, rho, i, j, k, tr, v, r) =
+    if j >= k then
+        0
+    else
+        let a = (if tr == 1 then __rt_km_mat(w, rho, i, j, __rt_xm_kp(w, 8)) else __rt_km_mat(w, rho, j, i, __rt_xm_kp(w, 8))) in
+        let b = __rt_km_mac(r, __rt_xm_kp(w, 8), v + 2048 * j, w + 1536, 0) in
+        __rt_km_row(w, rho, i, j + 1, k, tr, v, r)
+fn __rt_km_puts(f, o, k) = if k <= 0 then 0 else let a = __rt_pq_put(f, o, 12) in __rt_km_puts(f + 2048, o + 384, k - 1)
+fn __rt_km_gets(f, s, k) = if k <= 0 then 0 else let a = __rt_pq_get(f, s, 12) in __rt_km_gets(f + 2048, s + 384, k - 1)
+fn __rt_km_kgt(w, k, i) =
+    if i >= k then
+        0
+    else
+        let a = __rt_km_row(w, w + 3072, i, 0, k, 0, __rt_xm_kp(w, 0), __rt_xm_kp(w, 4 + i)) in
+        __rt_km_kgt(w, k, i + 1)
+fn __rt_xm_eta(k) = (if k == 2 then 3 else 2)
+## the pair of d z at x: ek at ek, dk at dk
+fn __rt_km_gen(w, k, x, ek, dk) =
+    let a0 = __rt_kk_new(w, 72) in
+    let a1 = __rt_kk_abs(w, x, 32) in
+    let a2 = __rt_kk_byte(w, k) in
+    let a3 = __rt_kk_fin(w, 6) in
+    let a4 = __rt_kk_out(w, w + 3072, 64) in
+    let b0 = __rt_km_noises(w, w + 3104, 0, __rt_xm_eta(k), __rt_xm_kp(w, 0), k, 1) in
+    let b1 = __rt_km_noises(w, w + 3104, k, __rt_xm_eta(k), __rt_xm_kp(w, 4), k, 1) in
+    let b2 = __rt_km_kgt(w, k, 0) in
+    let c0 = __rt_km_puts(__rt_xm_kp(w, 4), ek, k) in
+    let c1 = __rt_pq_copy(ek + 384 * k, w + 3072, 32) in
+    let c2 = __rt_km_puts(__rt_xm_kp(w, 0), dk, k) in
+    let n = 384 * k + 32 in
+    let c3 = __rt_pq_copy(dk + 384 * k, ek, n) in
+    let c4 = __rt_kk_one(w, 136, 6, ek, n, dk + 384 * k + n, 32) in
+    __rt_pq_copy(dk + 384 * k + n + 32, x + 32, 32)
+## x in 0 .. q - 1 to the nearest of 2^d: the quotient by q as in __rt_km_red
+fn __rt_km_cmp(f, i, d) =
+    if i >= 2048 then
+        0
+    else
+        let n = bit_shl(load64(f + i), d) + 1664 in
+        let h = bit_shr(n * 82570713, 38) in
+        let r = n - h * 3329 - 3329 in
+        let a = store64(f + i, bit_and(h + 1 + __rt_xm_neg(r), bit_shl(1, d) - 1)) in
+        __rt_km_cmp(f, i + 8, d)
+fn __rt_km_dec(f, i, d) = if i >= 2048 then 0 else let a = store64(f + i, bit_shr(3329 * load64(f + i) + bit_shl(1, d - 1), d)) in __rt_km_dec(f, i + 8, d)
+fn __rt_xm_du(k) = (if k == 4 then 11 else 10)
+fn __rt_xm_dv(k) = (if k == 4 then 5 else 4)
+fn __rt_km_encu(w, k, rho, sd, i, c) =
+    if i >= k then
+        0
+    else
+        let u = __rt_xm_kp(w, 9) in
+        let a = __rt_pq_zero(u, 2048) in
+        let b = __rt_km_row(w, rho, i, 0, k, 1, __rt_xm_kp(w, 0), u) in
+        let d = __rt_km_inv(w, u) in
+        let e = __rt_km_noise(w, sd, k + i, 2, __rt_xm_kp(w, 10)) in
+        let g = __rt_km_add(u, __rt_xm_kp(w, 10), 0) in
+        let h = __rt_km_cmp(u, 0, __rt_xm_du(k)) in
+        let o = __rt_pq_put(u, c, __rt_xm_du(k)) in
+        __rt_km_encu(w, k, rho, sd, i + 1, c + 32 * __rt_xm_du(k))
+fn __rt_km_dot(w, k, a, b, r) = if k <= 0 then 0 else let x = __rt_km_mac(r, a, b, w + 1536, 0) in __rt_km_dot(w, k - 1, a + 2048, b + 2048, r)
+## the ciphertext of the 32 bytes m with the coins sd, for the key ek
+fn __rt_km_enc(w, k, ek, m, sd, c) =
+    let v = __rt_xm_kp(w, 9) in
+    let t = __rt_xm_kp(w, 10) in
+    let a = __rt_km_gets(__rt_xm_kp(w, 4), ek, k) in
+    let b = __rt_km_noises(w, sd, 0, __rt_xm_eta(k), __rt_xm_kp(w, 0), k, 1) in
+    let d = __rt_km_encu(w, k, ek + 384 * k, sd, 0, c) in
+    let e = __rt_pq_zero(v, 2048) in
+    let f = __rt_km_dot(w, k, __rt_xm_kp(w, 4), __rt_xm_kp(w, 0), v) in
+    let g = __rt_km_inv(w, v) in
+    let h = __rt_km_noise(w, sd, 2 * k, 2, t) in
+    let i = __rt_km_add(v, t, 0) in
+    let j = __rt_pq_get(t, m, 1) in
+    let l = __rt_km_dec(t, 0, 1) in
+    let n = __rt_km_add(v, t, 0) in
+    let o = __rt_km_cmp(v, 0, __rt_xm_dv(k)) in
+    __rt_pq_put(v, c + 32 * k * __rt_xm_du(k), __rt_xm_dv(k))
+fn __rt_km_getu(w, k, i, c) =
+    if i >= k then
+        0
+    else
+        let u = __rt_xm_kp(w, 4 + i) in
+        let a = __rt_pq_get(u, c, __rt_xm_du(k)) in
+        let b = __rt_km_dec(u, 0, __rt_xm_du(k)) in
+        let d = __rt_km_ntt(w, u) in
+        __rt_km_getu(w, k, i + 1, c + 32 * __rt_xm_du(k))
+fn __rt_km_open(w, k, dk, c, m) =
+    let v = __rt_xm_kp(w, 9) in
+    let t = __rt_xm_kp(w, 10) in
+    let a = __rt_km_getu(w, k, 0, c) in
+    let b = __rt_km_gets(__rt_xm_kp(w, 0), dk, k) in
+    let d = __rt_pq_zero(t, 2048) in
+    let e = __rt_km_dot(w, k, __rt_xm_kp(w, 0), __rt_xm_kp(w, 4), t) in
+    let f = __rt_km_inv(w, t) in
+    let g = __rt_pq_get(v, c + 32 * k * __rt_xm_du(k), __rt_xm_dv(k)) in
+    let h = __rt_km_dec(v, 0, __rt_xm_dv(k)) in
+    let i = __rt_km_rsub(t, v, 0) in
+    let j = __rt_km_cmp(t, 0, 1) in
+    __rt_pq_put(t, m, 1)
+## 1 when every number of 12 bits of the key is below q (FIPS 203, 7.2)
+fn __rt_km_okp(f, e, acc) = if f >= e then acc else __rt_km_okp(f + 8, e, bit_and(acc, bit_shru(load64(f) - 3329, 63)))
+fn __rt_km_okek(w, k, ek) = let a = __rt_km_gets(__rt_xm_kp(w, 4), ek, k) in __rt_km_okp(__rt_xm_kp(w, 4), __rt_xm_kp(w, 4) + 2048 * k, 1)
+## K and the coins at w + 3136 (64 bytes) from m and the digest of ek
+fn __rt_km_g(w, m, h) =
+    let a = __rt_kk_new(w, 72) in
+    let b = __rt_kk_abs(w, m, 32) in
+    let c = __rt_kk_abs(w, h, 32) in
+    let d = __rt_kk_fin(w, 6) in
+    __rt_kk_out(w, w + 3136, 64)
+fn __rt_km_sel(d, a, b, m, i) =
+    if i >= 32 then
+        0
+    else
+        let x = store8(d + i, bit_or(bit_and(load8(a + i), m), bit_and(load8(b + i), bit_xor(m, 0 - 1)))) in
+        __rt_km_sel(d, a, b, m, i + 1)
+fn __rt_km_do(op, k, x, w) =
+    let ne = 384 * k + 32 in
+    let nd = 768 * k + 96 in
+    let nc = 32 * (k * __rt_xm_du(k) + __rt_xm_dv(k)) in
+    let n = __rt_pq_len(x) in
+    let p = x + 8 in
+    let t = __rt_km_tab(w, 0) in
+    if op == 0 and n == 64 then
+        (let r = __rt_stralloc(ne + nd) in let a = __rt_km_gen(w, k, p, r + 8, r + 8 + ne) in r)
+    else if op == 1 and n == ne + 32 and __rt_km_okek(w, k, p) == 1 then
+        (let r = __rt_stralloc(32 + nc) in
+         let a = __rt_kk_one(w, 136, 6, p, ne, w + 3072, 32) in
+         let b = __rt_km_g(w, p + ne, w + 3072) in
+         let c = __rt_pq_copy(r + 8, w + 3136, 32) in
+         let d = __rt_km_enc(w, k, p, p + ne, w + 3168, r + 40) in
+         r)
+    else if op == 2 and n == nd + nc then
+        (let ek = p + 384 * k in
+         let h = ek + ne in
+         let a = __rt_kk_one(w, 136, 6, ek, ne, w + 3072, 32) in
+         if __rt_pq_diff(w + 3072, h, 32, 0) != 0 then
+             __rt_mkstrn(w, 0)
+         else
+             let r = __rt_stralloc(32) in
+             let b = __rt_km_open(w, k, p, p + nd, w + 3072) in
+             let c = __rt_km_g(w, w + 3072, h) in
+             let d = __rt_kk_new(w, 136) in
+             let e = __rt_kk_abs(w, h + 32, 32) in
+             let f = __rt_kk_abs(w, p + nd, nc) in
+             let g = __rt_kk_fin(w, 31) in
+             let i = __rt_kk_out(w, w + 3104, 32) in
+             let j = __rt_km_enc(w, k, ek, w + 3072, w + 3168, w + 28672) in
+             let m = bit_shr(__rt_pq_diff(w + 28672, p + nd, nc, 0) - 1, 63) in
+             let l = __rt_km_sel(r + 8, w + 3136, w + 3104, m, 0) in
+             r)
+    else
+        __rt_mkstrn(w, 0)
+fn crypto_mlkem(op_v, k_v, x) =
+    let k = rt_int(k_v) in
+    if k < 2 or k > 4 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_crsize_msg"))
+    else
+        let c = __rt_stralloc(32768) in
+        let w = c + 8 in
+        let z = __rt_pq_zero(w, 32768) in
+        let r = __rt_km_do(rt_int(op_v), k, x, w) in
+        let y = __rt_pq_zero(w, 32768) in
+        r
+
+## ======================= ML-DSA, q = 8380417 =======================
+## the product a, below 2^57 either way, divided by 2^32 modulo q: between -q and q for a below 2^31 q
+fn __rt_ds_mr(a) = bit_shr(a - bit_shr(bit_shl(a * 58728449, 32), 32) * 8380417, 32)
+## a below 2^31 either way to 0 .. q - 1
+fn __rt_ds_fz(a) = let r = a - bit_shr(a + 4194304, 23) * 8380417 in r + bit_and(__rt_xm_neg(r), 8380417)
+## the working memory w: the sponge at 0, 256 powers of 1753 (times 2^32) at 512, bytes at 2560 (up to 6144), polynomials of 2048 bytes from 8192 on:
+## the matrix 0 .. 55, s1 or z 56, s2 63, t 71, y 79, z 86, w1 93, w0 101, h 109, c 117, two more 118, 119
+fn __rt_xm_dp(w, i) = w + 8192 + 2048 * i
+fn __rt_ds_tab(w, i) = if i >= 256 then 0 else let a = store64(w + 512 + 8 * i, __rt_pq_pow(1753, __rt_pq_brv(i, 8, 0), 8380417, 4193792)) in __rt_ds_tab(w, i + 1)
+fn __rt_ds_bf(p, e, len, z) =
+    if p >= e then
+        0
+    else
+        let t = __rt_ds_mr(z * load64(p + len)) in
+        let a = load64(p) in
+        let s = store64(p + len, a - t) in
+        let u = store64(p, a + t) in
+        __rt_ds_bf(p + 8, e, len, z)
+fn __rt_ds_lay(p, e, len, zp) = if p >= e then zp else let a = __rt_ds_bf(p, p + len, len, load64(zp)) in __rt_ds_lay(p + 2 * len, e, len, zp + 8)
+fn __rt_ds_nttl(f, len, zp) = if len < 8 then 0 else let z = __rt_ds_lay(f, f + 2048, len, zp) in __rt_ds_nttl(f, bit_shr(len, 1), z)
+fn __rt_ds_ib(p, e, len, z) =
+    if p >= e then
+        0
+    else
+        let a = load64(p) in
+        let b = load64(p + len) in
+        let u = store64(p, a + b) in
+        let s = store64(p + len, __rt_ds_mr(z * (b - a))) in
+        __rt_ds_ib(p + 8, e, len, z)
+fn __rt_ds_ilay(p, e, len, zp) = if p >= e then zp else let a = __rt_ds_ib(p, p + len, len, load64(zp)) in __rt_ds_ilay(p + 2 * len, e, len, zp - 8)
+fn __rt_ds_invl(f, len, zp) = if len > 1024 then 0 else let z = __rt_ds_ilay(f, f + 2048, len, zp) in __rt_ds_invl(f, 2 * len, z)
+fn __rt_ds_fin(p, e) = if p >= e then 0 else let a = store64(p, __rt_ds_fz(__rt_ds_mr(41978 * load64(p)))) in __rt_ds_fin(p + 8, e)
+fn __rt_ds_ntt(w, f) = __rt_ds_nttl(f, 1024, w + 520)
+## the inverse, times 2^32 (what __rt_ds_mac left out), in 0 .. q - 1
+fn __rt_ds_inv(w, f) = let a = __rt_ds_invl(f, 8, w + 512 + 2040) in __rt_ds_fin(f, f + 2048)
+fn __rt_ds_ntts(w, f, n) = if n <= 0 then 0 else let a = __rt_ds_ntt(w, f) in __rt_ds_ntts(w, f + 2048, n - 1)
+fn __rt_ds_mac(r, a, b, i) = if i >= 2048 then 0 else let x = store64(r + i, load64(r + i) + __rt_ds_mr(load64(a + i) * load64(b + i))) in __rt_ds_mac(r, a, b, i + 8)
+fn __rt_ds_rej(st, f, n, p) =
+    if n >= 2048 then
+        0
+    else if p >= 168 then
+        (let a = __rt_kk_f(st) in __rt_ds_rej(st, f, n, 0))
+    else
+        let v = load8(st + p) + 256 * load8(st + p + 1) + 65536 * bit_and(load8(st + p + 2), 127) in
+        let a = (if v < 8380417 then store64(f + n, v) else 0) in
+        __rt_ds_rej(st, f, if v < 8380417 then n + 8 else n, p + 3)
+fn __rt_ds_mat(w, k, l, rho, i) =
+    if i >= k * l then
+        0
+    else
+        let r = i / l in
+        let a = __rt_kk_new(w, 168) in
+        let b = __rt_kk_abs(w, rho, 32) in
+        let c = __rt_kk_byte(w, i - r * l) in
+        let d = __rt_kk_byte(w, r) in
+        let e = __rt_kk_fin(w, 31) in
+        let f = __rt_ds_rej(w, __rt_xm_dp(w, i), 0, 0) in
+        __rt_ds_mat(w, k, l, rho, i + 1)
+## r_i = the row i of the matrix times v, back from the transform
+fn __rt_ds_rowm(a, v, l, r) = if l <= 0 then 0 else let x = __rt_ds_mac(r, a, v, 0) in __rt_ds_rowm(a + 2048, v + 2048, l - 1, r)
+fn __rt_ds_seed(w, sd, n, nr) =
+    let a = __rt_kk_new(w, 136) in
+    let b = __rt_kk_abs(w, sd, n) in
+    let c = __rt_kk_byte(w, bit_and(nr, 255)) in
+    let d = __rt_kk_byte(w, bit_shr(nr, 8)) in
+    __rt_kk_fin(w, 31)
+## a half byte to a small number (eta 2 or 4); 99 when it is refused
+fn __rt_ds_half(b, eta) = if eta == 2 then (if b < 15 then 2 - b + 5 * bit_shr(b * 205, 10) else 99) else if b < 9 then 4 - b else 99
+fn __rt_ds_small(st, f, n, p, eta) =
+    if n >= 2048 then
+        0
+    else if p >= 272 then
+        (let a = __rt_kk_f(st) in __rt_ds_small(st, f, n, 0, eta))
+    else
+        let b = load8(st + bit_shr(p, 1)) in
+        let v = __rt_ds_half(if bit_and(p, 1) == 0 then bit_and(b, 15) else bit_shr(b, 4), eta) in
+        let a = (if v != 99 then store64(f + n, v) else 0) in
+        __rt_ds_small(st, f, if v != 99 then n + 8 else n, p + 1, eta)
+fn __rt_ds_smalls(w, sd, nr, n, eta, f) =
+    if n <= 0 then
+        0
+    else
+        let a = __rt_ds_seed(w, sd, 64, nr) in
+        let b = __rt_ds_small(w, f, 0, 0, eta) in
+        __rt_ds_smalls(w, sd, nr + 1, n - 1, eta, f + 2048)
+## f = c - f, what a signed number is packed as
+fn __rt_ds_csub(f, e, c) = if f >= e then 0 else let a = store64(f, c - load64(f)) in __rt_ds_csub(f + 8, e, c)
+## n polynomials packed as c - x with d bits, by a copy at t
+fn __rt_ds_puts(f, n, c, d, o, t) =
+    if n <= 0 then
+        0
+    else
+        let a = __rt_pq_copy(t, f, 2048) in
+        let b = __rt_ds_csub(t, t + 2048, c) in
+        let e = __rt_pq_put(t, o, d) in
+        __rt_ds_puts(f + 2048, n - 1, c, d, o + 32 * d, t)
+fn __rt_ds_gets(f, n, c, d, s) = if n <= 0 then 0 else let a = __rt_pq_get(f, s, d) in let b = __rt_ds_csub(f, f + 2048, c) in __rt_ds_gets(f + 2048, n - 1, c, d, s + 32 * d)
+fn __rt_ds_addf(r, a, i) = if i >= 2048 then 0 else let x = store64(r + i, __rt_ds_fz(load64(r + i) + load64(a + i))) in __rt_ds_addf(r, a, i + 8)
+## t in 0 .. q - 1 to t1 (at p) and t0 (at h)
+fn __rt_ds_p2r(p, h, i) =
+    if i >= 2048 then
+        0
+    else
+        let v = load64(p + i) in
+        let a = bit_shr(v + 4095, 13) in
+        let b = store64(h + i, v - bit_shl(a, 13)) in
+        let c = store64(p + i, a) in
+        __rt_ds_p2r(p, h, i + 8)
+## the rows of a key: t = A s1 + s2; t1 packed at pk, t0 at sk (s1 transformed at 79, t at 118, t0 at 119)
+fn __rt_ds_kgr(w, k, l, i, pk, sk) =
+    if i >= k then
+        0
+    else
+        let t = __rt_xm_dp(w, 118) in
+        let u = __rt_xm_dp(w, 119) in
+        let a = __rt_pq_zero(t, 2048) in
+        let b = __rt_ds_rowm(__rt_xm_dp(w, i * l), __rt_xm_dp(w, 79), l, t) in
+        let c = __rt_ds_inv(w, t) in
+        let d = __rt_ds_addf(t, __rt_xm_dp(w, 63 + i), 0) in
+        let e = __rt_ds_p2r(t, u, 0) in
+        let f = __rt_pq_put(t, pk, 10) in
+        let g = __rt_ds_csub(u, u + 2048, 4096) in
+        let h = __rt_pq_put(u, sk, 13) in
+        __rt_ds_kgr(w, k, l, i + 1, pk + 320, sk + 416)
+fn __rt_xm_be(eta) = (if eta == 2 then 3 else 4)
+fn __rt_ds_gen(w, k, l, eta, xi, pk, sk) =
+    let b = w + 2560 in
+    let sb = 32 * __rt_xm_be(eta) in
+    let a0 = __rt_kk_new(w, 136) in
+    let a1 = __rt_kk_abs(w, xi, 32) in
+    let a2 = __rt_kk_byte(w, k) in
+    let a3 = __rt_kk_byte(w, l) in
+    let a4 = __rt_kk_fin(w, 31) in
+    let a5 = __rt_kk_out(w, b, 128) in
+    let c0 = __rt_ds_mat(w, k, l, b, 0) in
+    let c1 = __rt_ds_smalls(w, b + 32, 0, l, eta, __rt_xm_dp(w, 56)) in
+    let c2 = __rt_ds_smalls(w, b + 32, l, k, eta, __rt_xm_dp(w, 63)) in
+    let c3 = __rt_pq_copy(__rt_xm_dp(w, 79), __rt_xm_dp(w, 56), 2048 * l) in
+    let c4 = __rt_ds_ntts(w, __rt_xm_dp(w, 79), l) in
+    let d0 = __rt_pq_copy(pk, b, 32) in
+    let d1 = __rt_ds_kgr(w, k, l, 0, pk + 32, sk + 128 + sb * (l + k)) in
+    let d2 = __rt_pq_copy(sk, b, 32) in
+    let d3 = __rt_pq_copy(sk + 32, b + 96, 32) in
+    let d4 = __rt_kk_one(w, 136, 31, pk, 32 + 320 * k, sk + 64, 64) in
+    let d5 = __rt_ds_puts(__rt_xm_dp(w, 56), l, eta, __rt_xm_be(eta), sk + 128, __rt_xm_dp(w, 118)) in
+    __rt_ds_puts(__rt_xm_dp(w, 63), k, eta, __rt_xm_be(eta), sk + 128 + sb * l, __rt_xm_dp(w, 118))
+fn __rt_ds_mask(w, sd, nr, n, g1, f) =
+    if n <= 0 then
+        0
+    else
+        let d = (if g1 == 131072 then 18 else 20) in
+        let a = __rt_ds_seed(w, sd, 64, nr) in
+        let b = __rt_kk_out(w, w + 5120, 32 * d) in
+        let c = __rt_pq_get(f, w + 5120, d) in
+        let e = __rt_ds_csub(f, f + 2048, g1) in
+        __rt_ds_mask(w, sd, nr + 1, n - 1, g1, f + 2048)
+## the high part of a in 0 .. q - 1 (FIPS 204, HighBits), without a division
+fn __rt_ds_hi(a, g2) =
+    let t = bit_shr(a + 127, 7) in
+    if g2 == 261888 then
+        bit_and(bit_shr(t * 1025 + 2097152, 22), 15)
+    else
+        let h = bit_shr(t * 11275 + 8388608, 24) in
+        let m = 43 - h in
+        bit_and(h, bit_xor(__rt_xm_neg(m), 0 - 1))
+fn __rt_ds_lo(a, h, g2) = let r = a - 2 * h * g2 in let m = 4190208 - r in r - bit_and(__rt_xm_neg(m), 8380417)
+fn __rt_ds_dec(p, lo, g2, i) =
+    if i >= 2048 then
+        0
+    else
+        let a = load64(p + i) in
+        let h = __rt_ds_hi(a, g2) in
+        let b = store64(lo + i, __rt_ds_lo(a, h, g2)) in
+        let c = store64(p + i, h) in
+        __rt_ds_dec(p, lo, g2, i + 8)
+## w = A y, its high parts at 93, packed at o, its low parts at 101
+fn __rt_ds_sgw(w, k, l, i, g2, o) =
+    if i >= k then
+        0
+    else
+        let p = __rt_xm_dp(w, 93 + i) in
+        let d = (if g2 == 261888 then 4 else 6) in
+        let a = __rt_pq_zero(p, 2048) in
+        let b = __rt_ds_rowm(__rt_xm_dp(w, i * l), __rt_xm_dp(w, 86), l, p) in
+        let c = __rt_ds_inv(w, p) in
+        let e = __rt_ds_dec(p, __rt_xm_dp(w, 101 + i), g2, 0) in
+        let f = __rt_pq_put(p, o, d) in
+        __rt_ds_sgw(w, k, l, i + 1, g2, o + 32 * d)
+## the number of the challenge: tau places of 1 or -1 (its digest is part of the signature)
+fn __rt_ds_ball(st, f, i, sg, p) =
+    if i >= 256 then
+        0
+    else if p >= 136 then
+        (let a = __rt_kk_f(st) in __rt_ds_ball(st, f, i, sg, 0))
+    else
+        let j = load8(st + p) in
+        if j > i then
+            __rt_ds_ball(st, f, i, sg, p + 1)
+        else
+            let a = store64(f + 8 * i, load64(f + 8 * j)) in
+            let b = store64(f + 8 * j, 1 - 2 * bit_and(sg, 1)) in
+            __rt_ds_ball(st, f, i + 1, bit_shru(sg, 1), p + 1)
+fn __rt_ds_chal(w, ct, nc, tau, f) =
+    let a = __rt_pq_zero(f, 2048) in
+    let b = __rt_kk_new(w, 136) in
+    let c = __rt_kk_abs(w, ct, nc) in
+    let d = __rt_kk_fin(w, 31) in
+    let e = __rt_ds_ball(w, f, 256 - tau, load64(w), 8) in
+    __rt_ds_ntt(w, f)
+fn __rt_ds_ctil(w, mu, w1, n, o, nc) =
+    let a = __rt_kk_new(w, 136) in
+    let b = __rt_kk_abs(w, mu, 64) in
+    let c = __rt_kk_abs(w, w1, n) in
+    let d = __rt_kk_fin(w, 31) in
+    __rt_kk_out(w, o, nc)
+## the or, over 256 numbers in 0 .. q - 1 or around 0, of "its size is b or more" (all of them are looked at)
+fn __rt_ds_norm(p, e, b, acc) =
+    if p >= e then
+        acc
+    else
+        let v = load64(p) in
+        let c = v - bit_and(bit_shr(4190208 - v, 63), 8380417) in
+        let m = bit_xor(c, bit_shr(c, 63)) - bit_shr(c, 63) in
+        __rt_ds_norm(p + 8, e, b, bit_or(acc, bit_shru(b - 1 - m, 63)))
+fn __rt_ds_norms(f, n, b) = __rt_ds_norm(f, f + 2048 * n, b, 0)
+## r_i = c * s_i for n polynomials
+fn __rt_ds_cs(w, s, r, n) =
+    if n <= 0 then
+        0
+    else
+        let a = __rt_pq_zero(r, 2048) in
+        let b = __rt_ds_mac(r, __rt_xm_dp(w, 117), s, 0) in
+        let c = __rt_ds_inv(w, r) in
+        __rt_ds_cs(w, s + 2048, r + 2048, n - 1)
+fn __rt_ds_adds(r, a, n) = if n <= 0 then 0 else let x = __rt_ds_addf(r, a, 0) in __rt_ds_adds(r + 2048, a + 2048, n - 1)
+## r = r - a, around 0
+fn __rt_ds_subc(r, a, e) =
+    if r >= e then
+        0
+    else
+        let v = __rt_ds_fz(load64(r) - load64(a)) in
+        let x = store64(r, v - bit_and(bit_shr(4190208 - v, 63), 8380417)) in
+        __rt_ds_subc(r + 8, a + 8, e)
+fn __rt_ds_cen(r, e) = if r >= e then 0 else let v = load64(r) in let x = store64(r, v - bit_and(bit_shr(4190208 - v, 63), 8380417)) in __rt_ds_cen(r + 8, e)
+## the hints: the low part l moved by c t0 (at h) changes the high part. They are counted, and written over h
+fn __rt_ds_hint(l, h, hi, n, g2, acc) =
+    if n <= 0 then
+        acc
+    else
+        let v = load64(l) + load64(h) in
+        let b = bit_or(bit_or(v > g2, v < 0 - g2), bit_and(v == 0 - g2, load64(hi) != 0)) in
+        let x = store64(h, b) in
+        __rt_ds_hint(l + 8, h + 8, hi + 8, n - 1, g2, acc + b)
+fn __rt_ds_hput(h, i, j, k, o, om, n) =
+    if i >= k then
+        0
+    else if j >= 256 then
+        (let a = store8(o + om + i, n) in __rt_ds_hput(h + 2048, i + 1, 0, k, o, om, n))
+    else if load64(h + 8 * j) == 1 then
+        (let a = store8(o + n, j) in __rt_ds_hput(h, i, j + 1, k, o, om, n + 1))
+    else
+        __rt_ds_hput(h, i, j + 1, k, o, om, n)
+## one candidate after the other, nr the number of the next mask; the parameters of a set are read from the words at q
+fn __rt_ds_try(w, q, mu, sig, nr) =
+    let k = load64(q) in
+    let l = load64(q + 8) in
+    let g1 = load64(q + 40) in
+    let g2 = load64(q + 48) in
+    let beta = load64(q + 32) in
+    let om = load64(q + 56) in
+    let nc = load64(q + 64) in
+    let y = __rt_xm_dp(w, 79) in
+    let z = __rt_xm_dp(w, 86) in
+    let lo = __rt_xm_dp(w, 101) in
+    let h = __rt_xm_dp(w, 109) in
+    let b = w + 2560 in
+    let a0 = __rt_ds_mask(w, b + 64, nr, l, g1, y) in
+    let a1 = __rt_pq_copy(z, y, 2048 * l) in
+    let a2 = __rt_ds_ntts(w, z, l) in
+    let a3 = __rt_ds_sgw(w, k, l, 0, g2, b + 256) in
+    let a4 = __rt_ds_ctil(w, mu, b + 256, 32 * k * (if g2 == 261888 then 4 else 6), sig, nc) in
+    let a5 = __rt_ds_chal(w, sig, nc, load64(q + 24), __rt_xm_dp(w, 117)) in
+    let a6 = __rt_ds_cs(w, __rt_xm_dp(w, 56), z, l) in
+    let a7 = __rt_ds_adds(z, y, l) in
+    if __rt_ds_norms(z, l, g1 - beta) != 0 then
+        __rt_ds_try(w, q, mu, sig, nr + l)
+    else
+        let c0 = __rt_ds_cs(w, __rt_xm_dp(w, 63), h, k) in
+        let c1 = __rt_ds_subc(lo, h, lo + 2048 * k) in
+        if __rt_ds_norms(lo, k, g2 - beta) != 0 then
+            __rt_ds_try(w, q, mu, sig, nr + l)
+        else
+            let c2 = __rt_ds_cs(w, __rt_xm_dp(w, 71), h, k) in
+            if __rt_ds_norms(h, k, g2) != 0 then
+                __rt_ds_try(w, q, mu, sig, nr + l)
+            else
+                let c3 = __rt_ds_cen(h, h + 2048 * k) in
+                if __rt_ds_hint(lo, h, __rt_xm_dp(w, 93), 256 * k, g2, 0) > om then
+                    __rt_ds_try(w, q, mu, sig, nr + l)
+                else
+                    let d = (if g1 == 131072 then 18 else 20) in
+                    let c4 = __rt_ds_cen(z, z + 2048 * l) in
+                    let c5 = __rt_ds_puts(z, l, g1, d, sig + nc, __rt_xm_dp(w, 118)) in
+                    let hp = sig + nc + 32 * d * l in
+                    let c6 = __rt_ds_zero8(hp, om + k) in
+                    __rt_ds_hput(h, 0, 0, k, hp, om, 0)
+fn __rt_ds_zero8(p, n) = if n <= 0 then 0 else let a = store8(p, 0) in __rt_ds_zero8(p + 1, n - 1)
+fn __rt_ds_sign(w, q, sk, sig) =
+    let k = load64(q) in
+    let l = load64(q + 8) in
+    let eta = load64(q + 16) in
+    let be = __rt_xm_be(eta) in
+    let mu = sk + load64(q + 80) in
+    let b = w + 2560 in
+    let a0 = __rt_ds_mat(w, k, l, sk, 0) in
+    let a1 = __rt_ds_gets(__rt_xm_dp(w, 56), l, eta, be, sk + 128) in
+    let a2 = __rt_ds_gets(__rt_xm_dp(w, 63), k, eta, be, sk + 128 + 32 * be * l) in
+    let a3 = __rt_ds_gets(__rt_xm_dp(w, 71), k, 4096, 13, sk + 128 + 32 * be * (l + k)) in
+    let a4 = __rt_ds_ntts(w, __rt_xm_dp(w, 56), l) in
+    let a5 = __rt_ds_ntts(w, __rt_xm_dp(w, 63), k) in
+    let a6 = __rt_ds_ntts(w, __rt_xm_dp(w, 71), k) in
+    let c0 = __rt_kk_new(w, 136) in
+    let c1 = __rt_kk_abs(w, sk + 32, 32) in
+    let c2 = __rt_kk_abs(w, mu + 64, 32) in
+    let c3 = __rt_kk_abs(w, mu, 64) in
+    let c4 = __rt_kk_fin(w, 31) in
+    let c5 = __rt_kk_out(w, b + 64, 64) in
+    __rt_ds_try(w, q, mu, sig, 0)
+## the hints of a signature, over the k polynomials at h: 0 when the text is not the one way to write them
+fn __rt_ds_hrow(h, s, j, e, last) =
+    if j >= e then
+        1
+    else
+        let v = load8(s + j) in
+        if v <= last then
+            0
+        else
+            let a = store64(h + 8 * v, 1) in
+            __rt_ds_hrow(h, s, j + 1, e, v)
+fn __rt_ds_hget(h, s, i, k, om, j) =
+    if i >= k then
+        (if j >= om then 1 else if load8(s + j) != 0 then 0 else __rt_ds_hget(h, s, i, k, om, j + 1))
+    else
+        let e = load8(s + om + i) in
+        if e < j or e > om then
+            0
+        else if __rt_ds_hrow(h, s, j, e, 0 - 1) == 0 then
+            0
+        else
+            __rt_ds_hget(h + 2048, s, i + 1, k, om, e)
+fn __rt_ds_use(p, h, g2, i) =
+    if i >= 2048 then
+        0
+    else
+        let a = load64(p + i) in
+        let t = __rt_ds_hi(a, g2) in
+        let m = (if g2 == 261888 then 16 else 44) in
+        let v = (if load64(h + i) == 0 then t else if __rt_ds_lo(a, t, g2) > 0 then t + 1 else t - 1) in
+        let x = store64(p + i, if v < 0 then m - 1 else if v >= m then 0 else v) in
+        __rt_ds_use(p, h, g2, i + 8)
+fn __rt_ds_shl(p, e) = if p >= e then 0 else let a = store64(p, bit_shl(load64(p), 13)) in __rt_ds_shl(p + 8, e)
+fn __rt_ds_msub(r, a, b, i) = if i >= 2048 then 0 else let x = store64(r + i, load64(r + i) - __rt_ds_mr(load64(a + i) * load64(b + i))) in __rt_ds_msub(r, a, b, i + 8)
+fn __rt_ds_vrw(w, k, l, i, g2, pk, o) =
+    if i >= k then
+        0
+    else
+        let p = __rt_xm_dp(w, 93) in
+        let t = __rt_xm_dp(w, 118) in
+        let d = (if g2 == 261888 then 4 else 6) in
+        let a = __rt_pq_zero(p, 2048) in
+        let b = __rt_ds_rowm(__rt_xm_dp(w, i * l), __rt_xm_dp(w, 56), l, p) in
+        let c = __rt_pq_get(t, pk, 10) in
+        let e = __rt_ds_shl(t, t + 2048) in
+        let f = __rt_ds_ntt(w, t) in
+        let g = __rt_ds_msub(p, __rt_xm_dp(w, 117), t, 0) in
+        let h = __rt_ds_inv(w, p) in
+        let j = __rt_ds_use(p, __rt_xm_dp(w, 109 + i), g2, 0) in
+        let m = __rt_pq_put(p, o, d) in
+        __rt_ds_vrw(w, k, l, i + 1, g2, pk + 320, o + 32 * d)
+fn __rt_ds_vrf(w, q, pk) =
+    let k = load64(q) in
+    let l = load64(q + 8) in
+    let g1 = load64(q + 40) in
+    let g2 = load64(q + 48) in
+    let nc = load64(q + 64) in
+    let mu = pk + 32 + 320 * k in
+    let sig = mu + 64 in
+    let d = (if g1 == 131072 then 18 else 20) in
+    let z = __rt_xm_dp(w, 56) in
+    let b = w + 2560 in
+    let a0 = __rt_ds_gets(z, l, g1, d, sig + nc) in
+    if __rt_ds_hget(__rt_xm_dp(w, 109), sig + nc + 32 * d * l, 0, k, load64(q + 56), 0) == 0 then
+        0
+    else if __rt_ds_norms(z, l, g1 - load64(q + 32)) != 0 then
+        0
+    else
+        let a1 = __rt_ds_mat(w, k, l, pk, 0) in
+        let a2 = __rt_ds_chal(w, sig, nc, load64(q + 24), __rt_xm_dp(w, 117)) in
+        let a3 = __rt_ds_ntts(w, z, l) in
+        let a4 = __rt_ds_vrw(w, k, l, 0, g2, pk + 32, b + 256) in
+        let a5 = __rt_ds_ctil(w, mu, b + 256, 32 * k * (if g2 == 261888 then 4 else 6), b, nc) in
+        if __rt_pq_diff(b, sig, nc, 0) == 0 then 1 else 0
+## a set: k l eta tau beta gamma1 gamma2 omega, the bytes of the challenge, of pk, of sk, of a signature
+fn __rt_ds_set(q, k, l, eta, tau, g1, g2, om, nc) =
+    let a0 = store64(q, k) in
+    let a1 = store64(q + 8, l) in
+    let a2 = store64(q + 16, eta) in
+    let a3 = store64(q + 24, tau) in
+    let a4 = store64(q + 32, tau * eta) in
+    let a5 = store64(q + 40, g1) in
+    let a6 = store64(q + 48, g2) in
+    let a7 = store64(q + 56, om) in
+    let a8 = store64(q + 64, nc) in
+    let a9 = store64(q + 72, 32 + 320 * k) in
+    let b0 = store64(q + 80, 128 + 32 * ((l + k) * __rt_xm_be(eta) + 13 * k)) in
+    store64(q + 88, nc + 32 * l * (if g1 == 131072 then 18 else 20) + om + k)
+fn __rt_ds_do(op, q, x, w) =
+    let n = __rt_pq_len(x) in
+    let np = load64(q + 72) in
+    let ns = load64(q + 80) in
+    let ng = load64(q + 88) in
+    let t = __rt_ds_tab(w, 0) in
+    if op == 0 and n == 32 then
+        (let r = __rt_stralloc(np + ns) in let a = __rt_ds_gen(w, load64(q), load64(q + 8), load64(q + 16), x + 8, r + 8, r + 8 + np) in r)
+    else if op == 1 and n == ns + 96 then
+        (let r = __rt_stralloc(ng) in let a = __rt_ds_sign(w, q, x + 8, r + 8) in r)
+    else if op == 2 and n == np + 64 + ng then
+        (if __rt_ds_vrf(w, q, x + 8) == 1 then (let v = store8(w + 2560, 49) in __rt_mkstrn(w + 2560, 1)) else __rt_mkstrn(w, 0))
+    else
+        __rt_mkstrn(w, 0)
+fn crypto_mldsa(op_v, p_v, x) =
+    let p = rt_int(p_v) in
+    if p != 44 and p != 65 and p != 87 then
+        __rt_die3(0, 0, 0, 0, sym_addr("__rt_crsize_msg"))
+    else
+        let c = __rt_stralloc(254080) in
+        let w = c + 8 in
+        let z = __rt_pq_zero(w, 254080) in
+        let q = w + 253952 in
+        let s = (if p == 44 then __rt_ds_set(q, 4, 4, 2, 39, 131072, 95232, 80, 32) else if p == 65 then __rt_ds_set(q, 6, 5, 4, 49, 524288, 261888, 55, 48) else __rt_ds_set(q, 8, 7, 2, 60, 524288, 261888, 75, 64)) in
+        let r = __rt_ds_do(rt_int(op_v), q, x, w) in
+        let y = __rt_pq_zero(w, 254080) in
+        r
