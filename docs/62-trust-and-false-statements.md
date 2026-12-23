@@ -94,8 +94,9 @@ its last line and each line it refused. A judge that refuses, does not judge or 
 status 3, unless a line `@finding PATH | TEXT | REASON` of `tests/EXCEPTIONS.txt` (the file the battery reads) knows that finding;
 `known_findings` counts those. `--outside=cert,source,asm,data` chooses the judges.
 
-Lean is the program `LUME_LEAN` names, or `lean` through PATH. Lume never downloads it. Without it, or with another version, the
-reply is `"outside":{"ran":false,"status":"not run (no Lean)"}`, the rest of the result and the exit status are what they are
+Lean is the program `LUME_LEAN` names, or `lean` through PATH. Lume never downloads it. Without it the
+reply is `"outside":{"ran":false,"status":"not run (no Lean)"}` (with another version of Lean, or without `formal/lean`, the
+status names that reason), the rest of the result and the exit status are what they are
 without the option, and `lume verify` prints `[outside: not run (no Lean)]`: it is never counted as a pass. The judges run only over
 what Lume itself accepts. The files of `formal/lean` are copied to `build/outside/<key>/` and the `.olean` are made there (step 2);
 nothing is written in `formal/`. An installation has no `formal/`: `LUME_FORMAL` names the folder. `LUME_OUTSIDE_SECONDS` is the
