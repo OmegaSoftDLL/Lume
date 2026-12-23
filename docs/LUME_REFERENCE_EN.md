@@ -968,7 +968,7 @@ argument). The child inherits the environment as `os_setenv` left it, and stdin 
 
 | Builtin | Answer | Platforms |
 | --- | --- | --- |
-| `os_fork()` | 0 in the child, the child's id in the parent, -errno on failure. The child is a copy of the process (Windows: the layer copies the address space, the child continues at the same point); `buf_shared` buffers stay shared | stable |
+| `os_fork()` | 0 in the child, the child's id in the parent, -errno on failure. The child is a copy of the process (Windows: the layer copies the address space, the child continues at the same point); `buf_shared` buffers stay shared. It asks `unsafe`: `(unsafe os_fork())`. The child begins with none of the cleanups (`defer`, `Drop`) and tries that waited in the parent, so a failure in the child ends the child (status 3) and runs nothing the parent wrote; end the child with `os_exit(..)`, never by coming back | stable |
 | `os_exec(path, args)` | replaces the process with the program and does not return; on failure answers -errno (-2: no such file) and the process goes on | stable |
 | `os_run(path, args)` | runs the program with this process's stdin, stdout and stderr, waits, answers its status (-errno when no child can be created) | stable |
 | `os_run_capture(path, args, out, err)` | as `os_run`, with stdout written to file out and stderr to file err (each created or truncated, mode 0644; the same path for both gives one file with both streams) | stable |
@@ -1013,7 +1013,7 @@ print os_getenv("LUME_REF_VAR")
 print os_env_has("LUME_REF_VAR")
 print os_unsetenv("LUME_REF_VAR")
 print os_env_has("LUME_REF_VAR")
-let pid = os_fork()
+let pid = (unsafe os_fork())
 let w = if pid == 0 then os_exit(7) else 0
 print os_waitpid_status(pid)
 print os_run("/no/such/tool", Nil)
@@ -1030,7 +1030,7 @@ on
 
 ```lume
 let p = os_pipe_new()
-let pid = os_fork()
+let pid = (unsafe os_fork())
 let w = if pid == 0 then os_exit(os_pipe_write_int(p % 10000, 42)) else 0
 print os_pipe_read_int(p / 10000)
 print os_waitpid_status(pid)
@@ -1404,7 +1404,7 @@ line: `docs/STABILITY.md`). `grad`, `value_and_grad`, `jvp`,
 hands without a copy, and the compiler refuses to use it after that), `use std/par`.
 - One thread at a time runs Lume code. A callback C makes on another thread runs while the main thread is inside a function of C or
   in a call that waits; a loop that waits for a callback calls `os_sleep_ms`. A text an exported function returns to C stays valid
-  until 64 more texts have been returned: copy it to keep it longer. A failure caught by `try` may leave a call of C; C's own
+  until C gives it back with `lume_text_free(p)` (every library that returns a text exports it, with `lume_texts_free()`; a caller that never frees makes the library grow). A failure caught by `try` may leave a call of C; C's own
   cleanup does not run.
 - The rule of one owner that changes a buffer does not see: two places without names, both inside larger values, given to a
   function that changes a buffer deep in one parameter and uses one deep in another; a function with more than 12 parts. Two
@@ -1435,7 +1435,7 @@ Added in 2026.51.27: the type `secret[T]` and its nine builtins ([C0013]); arena
 More of 2026.51.27 (names, resources, proofs, certificates, builds):
 Names. A name that begins with `__` is [P0002] in every file, except the names a module may ask the compiler for. `__lume_try_begin()`, `__lume_p_vpack`, `__lume_p_vunpack`, `__lume_p_cotop`, `os_fork()`, `cpu_cli`, `cpu_sti`, `cpu_hlt`, `cpu_read_cr3`, `cpu_trigger_irq32`, `cpu_wait_timer_irq` and `vga_set_cursor` ask `unsafe` ([E0201]); `__lume_p_tbody(f)` is the safe form of a try, and `lume fix --unsafe FILE` writes the word. A function with the name of a label of the runtime is [R0201] at `lume check` too; `_start` is written only by a kernel.
 Resources. `drop(x)` of a resource type without `impl Drop` is [O0004], and a use after `drop(x)` is [O0001]. An `own` parameter that receives a resource has a resource type. A record type written in the parameter (`own r: {a: H, b: H}`) is followed field by field. What is read through a guard, a cell or a field of a resource (`let v = g.get()`) is a part of it and goes with it; with a written plain type (`let v: int = g.get()`) it is a copy and lives on. A resource is never copied and is not kept in an rc, arc, cell, promise, list, array or map; a type with a resource field is a resource type. A resource crosses a channel only with `ch.send(own h)` ([S0001]). A borrow of a local is followed through fields, patterns, indexes, closures and handlers ([O0020]). The worker of `lane_open`, `lane_all` and `par_pool` holds no rc, cell, signal or address.
-Addresses and C. An address is a number: it does not keep its buffer alive, and a function may not answer or store the address of a buffer only it holds ([R0207]): keep the buffer in the same record. A text an exported function returns to C stays valid until `extern_text_free(addr)` or `extern_texts_free()`; `extern_text_keep(s)` gives such an address and `extern_texts_held()` counts them.
+Addresses and C. An address is a number: it does not keep its buffer alive, and a function may not answer or store the address of a buffer only it holds ([R0207]): keep the buffer in the same record. A text an exported function returns to C stays valid until `extern_text_free(addr)` or `extern_texts_free()`; `extern_text_keep(s)` gives such an address and `extern_texts_held()` counts them. The caller in C frees with `void lume_text_free(const char*)` (one text) or `void lume_texts_free(void)` (all), which every library that returns a text exports and the C header declares; an address the library did not give, or one freed before, is ignored. A library whose texts are never freed grows by each text: watch `extern_texts_held()`. An address that goes through a function of plain arithmetic (`fn off(p) = p + 4`) is still an address, and a helper that stores the address of its parameter in a cell, a list or an array is seen at its call ([R0207]). What goes to a task. What a value is (an rc, a resource, a place of this process) follows the value through calls: through a parameter that has no type, and out of a function that makes or answers it, however many calls there are between ([S0001]). Where the compiler cannot follow a value it refuses and names the parameter whose type is to be written. A fork. `(unsafe os_fork())` makes a copy of the process: the child ends with `os_exit(..)` and never comes back into the code of the parent, whose cleanups and resources are the parent's; `lume fix --unsafe` writes the word and says the rule. `par for`, `shard`, std/lane, std/par, std/process, std/supervise and `httpd` need no `unsafe`.
 Contracts. A contract whose `requires` can never hold, or a law that assumes what can never hold, is refused ([V0006]; [K0023] in a certificate); an `ensures` that says nothing is the warning [W0008]. A function with `requires` and no `ensures` has no obligation of its own. `@model` above `fn f(x: T) -> V` makes f the mathematical value of T, and `model(x)` in `requires`, `ensures` and `law` is that value ([V0020] to [V0024]); a build gives a model no code. In an `ensures`, `fs_read_file(p)` is the file when the function returns and `old(fs_read_file(p))` the file when it was called (axioms FS1 to FS8).
 Proofs. A proven law, and the proven contract of a function, is a fact for the laws declared after it: declare the lemma first. `lume certify` names it in `uses`, and `lume verify-cert --check-source` finds the proof again ([K0024]); `LUME_LAW_USE=off` turns it off. A `total fn` is accepted only when every call it can reach is seen and ends ([A0002]); `@bound(cycles: N)` is refused when the cost has no bound, whatever the number ([V0002]).
 Certificates. `lume certify` lists what its result rests on: `assumed` and `assumed_count` (functions of C, `unsafe`, builtins, obligations not proven, cycle budgets), and the badge is `Lume Verified (N assumed: see assumed)` with the mark; `lume certify --assumed FILE` prints the list as text and `lume verify` prints `[N assumed]`. `lume verify-cert --check-source` refuses a certificate that hides one of them ([K0018] to [K0022]). A certificate of an older version is made again.

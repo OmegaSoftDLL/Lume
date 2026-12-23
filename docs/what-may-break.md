@@ -4,6 +4,15 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes only. When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.51.29
+
+Since 2026.51.28.
+
+- A fork. The child of `os_fork()` begins with none of the cleanups (`defer`, `errdefer`, `Drop`) and none of the `try` that waited in the parent. A failure in the child that nobody of the child takes ends the child with status 3 and its message; before, it ran the cleanups of the parent a second time, in the child, or was taken by a `try` of the parent, and the child went on inside the parent's code. A program that counted on that must take the failure in the child. `lume fix --unsafe FILE` writes `(unsafe os_fork())` and says the rule: end the child with `os_exit(..)`. `os_fork` is Lume source of the runtime now (rt_fs.src), in the group of the system calls that a `@freestanding` kernel does not get: a kernel that named it (it could never work there) no longer links.
+- Texts returned to C. Every shared library that exports a function returning a text also exports `void lume_text_free(const char *p)` and `void lume_texts_free(void)`: a name of yours with one of these two names in such a library is refused by the link ([R0201]): rename it. The caller in C frees each text with `lume_text_free`; before 2026.51.27 a text was dropped after 64 others (a use after free in C), and since 2026.51.27 a library whose caller frees nothing grows by each text (`extern_texts_held()` counts them). An address the library did not give, and one freed before, are ignored. The generated C header declares both.
+- What goes to a task, [S0001]. What a value is (an rc, a resource, a place of this process) follows it through any number of calls: through parameters with no type and out of functions that make or answer it. Refused now, and wrong before when it ran: an rc made or passed more than three calls away from the `spawn`, `par for`, `shard`, channel, lane or `cross` that takes it; a resource made by one function and sent or captured by another through a parameter with no type. Use arc, give the resource with `own`, or write the type of the parameter the message names.
+- Addresses, [R0207]. Refused now: the address of a buffer only the function holds that leaves through a helper of plain arithmetic (`fn off(p) = p + 4`, `fn same(p) = p`), and one that a helper stores in a cell, a list or an array (the address it was given, or the address of the buffer it was given). Keep the buffer where the address goes.
+
 ## 2026.51.28
 
 Since 2026.51.27.

@@ -974,7 +974,7 @@ salvo indicacao contraria.
 
 | Builtin | Resposta | Plataformas |
 | --- | --- | --- |
-| `os_fork()` | 0 no filho, o id do filho no pai, -errno na falha. O filho e uma copia do processo (Windows: a camada copia o espaco de enderecos, o filho continua no mesmo ponto); buffers `buf_shared` continuam compartilhados | estavel |
+| `os_fork()` | 0 no filho, o id do filho no pai, -errno na falha. O filho e uma copia do processo (Windows: a camada copia o espaco de enderecos, o filho continua no mesmo ponto); buffers `buf_shared` continuam compartilhados. Pede `unsafe`: `(unsafe os_fork())`. O filho comeca sem as limpezas (`defer`, `Drop`) e sem os try que esperavam no pai, entao uma falha no filho termina o filho (status 3) e nao roda nada que o pai escreveu; termine o filho com `os_exit(..)`, nunca voltando | estavel |
 | `os_exec(path, args)` | substitui o processo pelo programa e nao retorna; na falha responde -errno (-2: arquivo inexistente) e o processo continua | estavel |
 | `os_run(path, args)` | executa o programa com o stdin, stdout e stderr deste processo, espera, responde o status dele (-errno quando nenhum filho pode ser criado) | estavel |
 | `os_run_capture(path, args, out, err)` | como `os_run`, com o stdout gravado no arquivo out e o stderr no arquivo err (cada um criado ou truncado, modo 0644; o mesmo caminho para os dois da um arquivo com as duas saidas) | estavel |
@@ -1020,7 +1020,7 @@ print os_getenv("LUME_REF_VAR")
 print os_env_has("LUME_REF_VAR")
 print os_unsetenv("LUME_REF_VAR")
 print os_env_has("LUME_REF_VAR")
-let pid = os_fork()
+let pid = (unsafe os_fork())
 let w = if pid == 0 then os_exit(7) else 0
 print os_waitpid_status(pid)
 print os_run("/no/such/tool", Nil)
@@ -1037,7 +1037,7 @@ on
 
 ```lume
 let p = os_pipe_new()
-let pid = os_fork()
+let pid = (unsafe os_fork())
 let w = if pid == 0 then os_exit(os_pipe_write_int(p % 10000, 42)) else 0
 print os_pipe_read_int(p / 10000)
 print os_waitpid_status(pid)
@@ -1410,7 +1410,7 @@ de suporte longo: `docs/STABILITY.md`). `grad`,
 - O runtime tem uma thread so.
 - Uma thread por vez executa codigo Lume. Um callback que C faz em outra thread roda enquanto a thread principal esta dentro de uma
   funcao de C ou numa chamada que espera; um laco que espera um callback chama `os_sleep_ms`. Um texto que uma funcao exportada
-  devolve a C vale ate que mais 64 textos sejam devolvidos: copie para guardar por mais tempo. Uma falha apanhada por `try` pode
+  devolve a C vale ate o C devolve-lo com `lume_text_free(p)` (toda biblioteca que devolve texto exporta essa funcao e `lume_texts_free()`; um chamador que nunca libera faz a biblioteca crescer). Uma falha apanhada por `try` pode
   sair de uma chamada de C; a limpeza do proprio C nao roda.
 - A regra de um so dono que altera um buffer nao ve: dois lugares sem nome, ambos dentro de valores maiores, dados a uma funcao
   que altera um buffer no fundo de um parametro e usa outro no fundo de outro; uma funcao com mais de 12 partes. Dois buffers
@@ -1442,7 +1442,7 @@ Entrou na 2026.51.27: o tipo `secret[T]` e seus nove builtins ([C0013]); arenas,
 Mais da 2026.51.27 (nomes, recursos, provas, certificados, builds):
 Nomes. Um nome que comeca com `__` e [P0002] em todo arquivo, fora os nomes que um modulo pode pedir ao compilador. `__lume_try_begin()`, `__lume_p_vpack`, `__lume_p_vunpack`, `__lume_p_cotop`, `os_fork()`, `cpu_cli`, `cpu_sti`, `cpu_hlt`, `cpu_read_cr3`, `cpu_trigger_irq32`, `cpu_wait_timer_irq` e `vga_set_cursor` pedem `unsafe` ([E0201]); `__lume_p_tbody(f)` e a forma segura de um try, e `lume fix --unsafe ARQUIVO` escreve a palavra. Uma funcao com o nome de um rotulo do runtime e [R0201] ja no `lume check`; `_start` so um kernel escreve.
 Recursos. `drop(x)` de um tipo recurso sem `impl Drop` e [O0004], e um uso depois de `drop(x)` e [O0001]. Um parametro `own` que recebe um recurso tem tipo recurso. Um tipo registro escrito no parametro (`own r: {a: H, b: H}`) e seguido campo a campo. O que e lido por uma guarda, uma cell ou um campo de um recurso (`let v = g.get()`) e parte dele e vai junto; com um tipo simples escrito (`let v: int = g.get()`) e uma copia e continua valendo. Um recurso nunca e copiado nem guardado em rc, arc, cell, promise, lista, array ou mapa; um tipo com campo recurso e um tipo recurso. Um recurso so atravessa um canal com `ch.send(own h)` ([S0001]). Um emprestimo de um local e seguido por campos, padroes, indices, closures e handlers ([O0020]). O trabalhador de `lane_open`, `lane_all` e `par_pool` nao guarda rc, cell, signal nem endereco.
-Enderecos e C. Um endereco e um numero: nao mantem o buffer vivo, e uma funcao nao pode responder nem guardar o endereco de um buffer que so ela segura ([R0207]): mantenha o buffer no mesmo registro. Um texto que uma funcao exportada devolve ao C continua valido ate `extern_text_free(addr)` ou `extern_texts_free()`; `extern_text_keep(s)` da esse endereco e `extern_texts_held()` conta quantos ha.
+Enderecos e C. Um endereco e um numero: nao mantem o buffer vivo, e uma funcao nao pode responder nem guardar o endereco de um buffer que so ela segura ([R0207]): mantenha o buffer no mesmo registro. Um texto que uma funcao exportada devolve ao C continua valido ate `extern_text_free(addr)` ou `extern_texts_free()`; `extern_text_keep(s)` da esse endereco e `extern_texts_held()` conta quantos ha. Quem chama em C libera com `void lume_text_free(const char*)` (um texto) ou `void lume_texts_free(void)` (todos), que toda biblioteca que devolve texto exporta e o cabecalho C declara; um endereco que a biblioteca nao deu, ou ja liberado, e ignorado. Uma biblioteca cujos textos nunca sao liberados cresce a cada texto: acompanhe `extern_texts_held()`. Um endereco que passa por uma funcao de pura aritmetica (`fn off(p) = p + 4`) continua sendo um endereco, e uma funcao auxiliar que guarda o endereco do seu parametro numa celula, lista ou array e vista na chamada ([R0207]). O que vai para uma tarefa. O que um valor e (um rc, um recurso, um lugar deste processo) acompanha o valor pelas chamadas: por um parametro sem tipo, e para fora de uma funcao que o cria ou responde, por quantas chamadas houver no meio ([S0001]). Onde o compilador nao consegue acompanhar um valor ele recusa e diz o parametro cujo tipo deve ser escrito. Fork. `(unsafe os_fork())` faz uma copia do processo: o filho termina com `os_exit(..)` e nunca volta para o codigo do pai, cujas limpezas e recursos sao do pai; `lume fix --unsafe` escreve a palavra e diz a regra. `par for`, `shard`, std/lane, std/par, std/process, std/supervise e `httpd` nao precisam de `unsafe`.
 Contratos. Um contrato cujo `requires` nunca vale, ou uma lei que supoe o que nunca vale, e recusado ([V0006]; [K0023] num certificado); um `ensures` que nao diz nada e o aviso [W0008]. Uma funcao com `requires` e sem `ensures` nao tem obrigacao propria. `@model` acima de `fn f(x: T) -> V` faz de f o valor matematico de T, e `model(x)` em `requires`, `ensures` e `law` e esse valor ([V0020] a [V0024]); o build nao gera codigo para um modelo. Em um `ensures`, `fs_read_file(p)` e o arquivo no retorno e `old(fs_read_file(p))` o arquivo na chamada (axiomas FS1 a FS8).
 Provas. Uma lei provada, e o contrato provado de uma funcao, vira fato para as leis declaradas depois: declare o lema antes. O `lume certify` diz qual em `uses`, e o `lume verify-cert --check-source` refaz a prova ([K0024]); `LUME_LAW_USE=off` desliga. Uma `total fn` so e aceita quando toda chamada alcancavel e vista e termina ([A0002]); `@bound(cycles: N)` e recusado quando o custo nao tem limite, qualquer que seja o numero ([V0002]).
 Certificados. O `lume certify` lista em que o resultado se apoia: `assumed` e `assumed_count` (funcoes de C, `unsafe`, builtins, obrigacoes nao provadas, orcamentos de ciclos), e o selo e `Lume Verified (N assumed: see assumed)` com a marca; `lume certify --assumed ARQUIVO` imprime a lista em texto e o `lume verify` imprime `[N assumed]`. O `lume verify-cert --check-source` recusa um certificado que esconde um deles ([K0018] a [K0022]). Um certificado de versao anterior deve ser feito de novo.

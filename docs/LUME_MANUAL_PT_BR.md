@@ -428,7 +428,7 @@ fn twice(a: int) -> int
   declara e nao tem forma na Lume e recusado so onde for usado.
 - Structs vao e voltam de C por valor. Uma funcao de C recebe qualquer numero de parametros, `f32` / `f64` e `...` tambem. `extern "c" fn` com corpo e uma funcao que C chama: o nome e o endereco (`cmp_i32 as rawptr`).
 - Uma thread por vez executa codigo Lume. Um callback que C faz em outra thread roda enquanto a thread principal esta dentro de uma funcao de C ou numa chamada que espera; um
-  laco que espera um callback chama `os_sleep_ms`. Um texto que uma funcao exportada devolve a C vale ate que mais 64 textos sejam devolvidos: copie para guardar por mais tempo.
+  laco que espera um callback chama `os_sleep_ms`. Um texto que uma funcao exportada devolve a C vale ate o C devolve-lo: toda biblioteca que devolve texto exporta tambem `void lume_text_free(const char*)` e `void lume_texts_free(void)` (estao no cabecalho C), e quem chama em C libera cada texto com `lume_text_free`. Uma biblioteca cujo chamador nunca libera cresce: `extern_texts_held()` diz quantos textos o C ainda tem.
   Uma falha apanhada por `try` pode sair de uma chamada de C; a limpeza do proprio C nao roda. As ligacoes
   feitas por `lume agent bind` e `lume adapt c` chamam a funcao de C dentro de `unsafe`.
 - `asm` usa a forma da Intel, ou a da AT&T quando tem um `%`; `{nome}` e um operando, `nome = valor` entra, `nome = own v: T` sai, `clobber rcx` se perde.
@@ -1399,7 +1399,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     qualquer ordem, Linux e Windows; a funcao ve um f64 nos dois casos), um `str` e uma string C. A biblioteca
     mantem o que aloca ate o processo terminar, porque o hospedeiro pode guardar ponteiros dela. Quando ele nao
     guarda nenhum entre duas chamadas, chame `gc_library()` (`use std/arena`) numa funcao exportada: a memoria passa
-    a ser coletada, e um texto devolvido vale ate a proxima chamada. `--emit-c-header ARQ.h` grava os prototipos C. O C pode guardar a funcao e chama-la depois de QUALQUER thread: uma thread por vez
+    a ser coletada; um texto devolvido vale ate quem chama em C libera-lo com `lume_text_free(p)`. `--emit-c-header ARQ.h` grava os prototipos C. O C pode guardar a funcao e chama-la depois de QUALQUER thread: uma thread por vez
     executa o codigo Lume da biblioteca (as outras esperam na entrada; a mesma thread pode entrar de novo
     atraves do C), entao um callback nao deve esperar por outra thread que esteja chamando a biblioteca.
   - `python` (todo `def` de topo): `fn MOD_NOME(py, m, ...)` sobre `use std/cpython`; `MOD_load(py, pasta)` importa

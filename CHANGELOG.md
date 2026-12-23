@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026.51.29
+
+What ledger 557 left open, closed. Each line names what was run, on Windows only.
+
+- The child of `os_fork()` begins with no cleanup and no `try` of the parent (`__rt_cu`, `__rt_try_n` made zero in the child; `os_fork` is Lume source in rt_fs.src). A failure in a child ended by running the parent's `defer` / `Drop` again, or by being taken by a `try` of the parent. The workers of `httpd` and the children of std/supervise are such children: `supervise.src` and `httpd_ok.src` have the tests (a child that fails writes nothing the first process wrote), `tests/runtime/may_cross_ok.src` two rows [557b].
+- [S0001] follows what a value is through calls of any depth: a summary per function of what it answers, and one per parameter of where it goes (`sx_rkfix`, `sx_pqfix` in 06b_phase3). An rc, or a resource, through six functions with no types is refused; a number or an arc the same way is accepted. Where a value cannot be followed the message names the parameter whose type to write [557a].
+- [R0207] sees an address through a function of plain arithmetic and through a helper that stores it (`nf_adr_sums` has a row for every function: what it answers of each parameter, what it stores) [557c].
+- A shared library that returns a text exports `lume_text_free` and `lume_texts_free`, behind the lock of the exported functions; the texts held for C are a table by address (`rxt_*` in rt_x.src), so that a free costs the same with ten texts or a million. The C header declares them. `tests/chameleon/langs`: C calls a function of a Lume library 100 000 times and frees each text, the library holds none and its memory is the same at the end; a wrong address and a second free do nothing [557h].
+- `lume fix --unsafe` says the rule of the child when it puts a fork under `unsafe`; the [E0201] of `os_fork` carries the fix-it [557g].
+- The examples of the manual write `(unsafe os_fork())`; the four `extern_text_*` builtins are in the reference [557d].
+
 ### 2026.51.28
 
 - `password_verify` reads a bcrypt hash (`$2a$`, `$2b$`, `$2y$`, cost 04 to 31, the 72-byte rule) and `password_needs_rehash` answers true for it, so that users of another system log in and get an Argon2id hash at the first login; Blowfish and its expensive key schedule are Lume source in `password.src`, checked with the published values of crypt_blowfish and OpenBSD (Windows and Linux). Cost 12 takes 0.35 s since the schedule became the runtime routine `crypto_bcrypt_eks` (rt/rt_bcrypt.src, Lume compiled by `lumec --raw`; 1.6 to 2.2 s as library code, which stays in password.src as the reference the tests compare with); a cost above 16 is refused without being computed (`password_bcrypt_cost()`, `password_verify_max(stored, pw, cost)`, `password_bcrypt_cost_of(stored)`) [584].

@@ -439,7 +439,7 @@ fn twice(a: int) -> int
   declares and Lume has no form for is refused only where it is used.
 - Structs go to C and come back by value. A function of C takes any number of parameters, `f32` / `f64` and `...` too. `extern "c" fn` with a body is a function C calls: its name is its address (`cmp_i32 as rawptr`).
 - One thread at a time runs Lume code. A callback C makes on another thread runs while the main thread is inside a function of C or in a call that waits; a loop that waits for
-  a callback calls `os_sleep_ms`. A text an exported function returns to C stays valid until 64 more texts have been returned: copy it to keep it longer. A failure caught by `try`
+  a callback calls `os_sleep_ms`. A text an exported function returns to C stays valid until C gives it back: every library that returns a text also exports `void lume_text_free(const char*)` and `void lume_texts_free(void)` (they are in the C header), and the caller in C frees each text with `lume_text_free`. A library whose caller never frees grows: `extern_texts_held()` says how many texts C still has. A failure caught by `try`
   may leave a call of C; C's own cleanup does not run. Bindings made by `lume agent bind` and `lume adapt c` call the
   function of C inside `unsafe`.
 - `asm` takes the form of Intel, or of AT&T when it has a `%`; `{name}` is an operand, `name = value` goes in, `name = own v: T` comes out, `clobber rcx` is lost.
@@ -1409,8 +1409,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     `f64` is a C `double` and an `f32` a C `float` (parameter or result, mixed with integers in any order, Linux
     and Windows; the function sees an f64 either way), a `str` a C string. The library keeps what it allocates
     until the process ends, because the host may hold its pointers. When the host keeps none between two calls, call
-    `gc_library()` (`use std/arena`) in an exported function: the memory is collected from then on, and a text
-    returned stays valid until the next call. `--emit-c-header FILE.h` writes the C prototypes. C may keep the function and call it later from ANY thread: one thread at a time runs the
+    `gc_library()` (`use std/arena`) in an exported function: the memory is collected from then on; a text
+    returned stays valid until the caller in C frees it with `lume_text_free(p)`. `--emit-c-header FILE.h` writes the C prototypes. C may keep the function and call it later from ANY thread: one thread at a time runs the
     library's Lume code (the others wait at the entry; the same thread may enter again through C), so a callback
     must not wait for another thread that is itself calling the library.
   - `python` (every top-level `def`): `fn MOD_NAME(py, m, ...)` over `use std/cpython`; `MOD_load(py, folder)`
