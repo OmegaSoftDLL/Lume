@@ -30,33 +30,87 @@ Nothing below is proven. Each line says what stands in its place.
 
 ## 2. What a certificate says of itself (`assumed`)
 
-Since the version after 2026.51.26 the reply of `lume certify` has the object `assumed`, and the badge is never alone: it reads
-`Lume Verified ✓ (N assumed: see `assumed`)`. `lume certify --assumed FILE` prints the same list as text.
+The reply of `lume certify` has the object `assumed`, and the badge is never alone: it reads
+`Lume Verified ✓ (N assumed: see `assumed`)`. `lume certify --assumed FILE` prints the same list as text. Since 2026.51.29 the
+certificate says `"hash_version":2`: the object `assumed` is under `certificate_hash`, with the proof terms and the obligations.
 
 | Field | What it holds |
 |---|---|
-| `extern` | each function of C that a function with an obligation reaches: `name`, `at` (file:line), `via` (the function that names it) |
+| `extern` | each function of C that a function with an obligation reaches: `name`, `line` (of the program as one text), `via` (the function that names it) |
 | `foreign` | each `chameleon_` / `cabi_` call reached from outside those modules |
-| `unsafe` | each `unsafe` reached: `in` (the function), `at`, `text` |
-| `builtins` | each builtin reached: `effect`, `from` (Lume or the floor), `tested`, `asks_unsafe`, `validated` |
-| `not_proven` | each obligation that is not `proven` and not a budget: `of` (contract, law, ..), `state`, `says`, and `imported` (`yes` when it belongs to a module the file uses) |
+| `unsafe` | each `unsafe` reached: `in` (the function), `line` |
+| `builtins` | each builtin reached: `effect`, `from` (Lume or the floor), `tested`, `asks_unsafe`, `validated`; `"by":"expansion"` marks one that nobody wrote: the compiler puts it in |
+| `not_proven` | each obligation that is not `proven` and not a budget: `of` (contract, law, ..), `state`, `says` |
 | `budgets` | each cycle budget: it is a comparison of a count made by the tools, not a proof about the machine |
-| `translation` | that the program compiled was not compared with the source in this run |
-| `trusted` | hashes of the tools that made the certificate (lcaas, lcert, lumec, lmod) and that the kernel is tested, not proven |
-| `count` | the number of entries of the first six lists; the same number is `assumed_count` and the N of the badge |
+| `expansion` | the functions of the compiler's own library that the program calls after every expansion (a `for`, a sum of decimals, a closure, `comptime`, `splice`): named, not counted; the builtins they reach are in `builtins` |
+| `translation` | whether the compiled program was compared with the source in this run, and under `facts` what that comparison rests on |
+| `trusted` | `lume`: the version and the delivery of the Lume that made the certificate; `tools`: hashes of lcaas, lcert, lumec, lmod; and that the kernel is tested, not proven |
+| `count` | the entries of the first six lists plus the facts of `translation`; the same number is `assumed_count` and the N of the badge |
 
-`lume verify-cert --check-source FILE CERT` works the first six lists out again from the source and refuses a certificate that
-hides an entry: [K0018] a function of C or a foreign call, [K0019] an `unsafe`, [K0020] a builtin, [K0021] an obligation not
-proven or a budget, [K0022] a wrong count. Without `--check-source` only `not_proven`, `budgets` and the count can be checked, and
-the reply says that the rest is the certificate's own word.
+Beside it, outside the hash, `assumed_where` repeats the entries of `extern`, `foreign`, `unsafe` and `not_proven` with what only the
+command knows: `at` (file:line of the file as written), `text` (the line) and `imported` (`yes` when the obligation belongs to a
+module the file uses). It is there to be read; nothing is decided from it.
+
+**After every expansion.** The names are taken twice: from the text of the source, as the kernel reads it, and from the program the
+compiler makes of it after `comptime`, `splice`, the sugar and its own library are in (`lumec_expand`, then the lowering). What only
+the second finds is marked `"by":"expansion"`. It is reaching by names over the whole of the compiler's library, so it lists more
+than runs: one closure brings the words the library needs to call any closure, and the builtins under them.
+
+**How the kernel checks it.** The kernel reads the text of the source and never runs the compiler, so it cannot work out by itself
+what the compiler adds. It checks three things: each row of `builtins` is, field by field, the row of its own table of builtins,
+which the builtins gate writes from `builtins_table.src` (no list kept by hand) [K0026]; what the text names is listed ([K0018] a
+function of C or a foreign call, [K0019] an `unsafe`, [K0020] a builtin, [K0021] an obligation not proven or a budget, [K0022] a
+wrong count); and, when the request has the line `@expansion NAME ..`, each of those names is listed [K0027]. `lume verify-cert
+--check-source FILE CERT` and `lume verify-binary` make that line: they ask the compiler of this run for the names again
+(`lcaas`, `@mode expansion`) and give them to the kernel. The kernel called alone, without that line, says so in its reply:
+`"expansion":"not checked here: .."`. A certificate without `"hash_version":2` is refused by name [K0025]: make it again.
+
+**The badge says only what is proven.** A cycle budget is counted by a model of the cost, not proven about the machine. A
+certificate that has one and is accepted reads `Lume Verified ✓ (N assumed, B of them cycle budgets counted by a cost model and not
+proven: see `assumed`)`. A certificate whose contract can never be asked for reads that it proves nothing ([K0023]).
+
+**The translation check.** `lume certify --tv FILE` and `lume build --cert --tv FILE` run `lume tv` and `lume tv-rt` for this program
+(the second over the assembly of that build) and write under `translation` what they said: how many typed integer functions were
+compared with their x86-64 code, how many routines of the runtime were verified, and the facts both rest on, each by its name: A1 to
+A4 (the allocator, the trap, the assembler, the form of a value), X1 to X10 (what the processor does), W1, P1, M1 (arithmetic
+modulo 2^64). `validated` is `in part`, never `yes`: a function that is not typed integer is not compared. A check that refuses
+makes the certificate refused. Without `--tv` the entry says that no comparison ran.
 
 Limits of the list, known:
 
-- reaching is by the names in the text of a function. It may list more than runs (a name in a branch never taken), and it
-  follows no call the compiler adds by itself (`+` over decimals, `for`, the conversion of a closure);
-- the facts of `lume tv` are not brought into a certificate: `certify` does not run it;
-- `assumed` is not under `certificate_hash`. A changed list is caught by working it out again from the source, not by the hash;
-- the version of Lume is not in a certificate, only the hashes of the tools.
+- reaching is by names. It may list more than runs, in the text (a name in a branch never taken) and more so in the compiler's
+  library; it never lists less than what is named;
+- the kernel alone does not work out what the compiler adds (above): that check needs `--check-source` through the command, with
+  the compiler of the run, which is trusted for it;
+- `assumed_where` is not under the hash.
+
+### 2.1 The judges from outside (`--outside`)
+
+`formal/lean` holds programs in Lean 4.14.0 that judge what Lume says. They are the one piece that is not Lume and they only judge.
+`lume certify --outside FILE`, `lume verify-cert --outside [--check-source FILE] CERT`, `lume verify-binary --outside BINARY` and
+`lume verify --outside FILE..` run them as `formal/README.md`, "How to run", step 3, says, and add the field `outside` to the reply:
+per judge its status (`agrees`, `refuses`, `did not judge`, `passed its time limit`, `not run (..)`), its exit status, the counts of
+its last line and each line it refused. A judge that refuses, does not judge or passes its time makes `ok` false and the exit
+status 3, unless a line `@finding PATH | TEXT | REASON` of `tests/EXCEPTIONS.txt` (the file the battery reads) knows that finding;
+`known_findings` counts those. `--outside=cert,source,asm,data` chooses the judges.
+
+Lean is the program `LUME_LEAN` names, or `lean` through PATH. Lume never downloads it. Without it, or with another version, the
+reply is `"outside":{"ran":false,"status":"not run (no Lean)"}`, the rest of the result and the exit status are what they are
+without the option, and `lume verify` prints `[outside: not run (no Lean)]`: it is never counted as a pass. The judges run only over
+what Lume itself accepts. The files of `formal/lean` are copied to `build/outside/<key>/` and the `.olean` are made there (step 2);
+nothing is written in `formal/`. An installation has no `formal/`: `LUME_FORMAL` names the folder. `LUME_OUTSIDE_SECONDS` is the
+limit of one run of Lean (3600), `LUME_SECONDS` the one `LumeData` gives each function (120); when Lean says "deep recursion" the
+judge runs once more with the larger stack the README names.
+
+| Judge | Over | What it proves again | What it does not cover |
+|---|---|---|---|
+| `LumeCert` | the certificate | each proof term Lume says is proven, by Lean's own rules; a term whose premises can never hold is `EMPTY` | that the term is the one of the source (the kernel's `--check-source` and `LumeSource` do that); contracts that stay `runtime_checked`; a cycle budget beyond its comparison; the code of `lcert` itself, whose rules are proven and whose following of them is tested |
+| `LumeSource` | the source | each contract and law, from the text of the source, with no certificate | tuples, functions as values, `list[i]`, methods, `for`, a pattern inside a pattern, names of constants, a text with a value in it: such a function is left out by name; what a text operation gives (only that the same call gives the same answer); a way that overflows or divides by zero (the program stops there: nothing is promised); that a function ends, outside the simple cases; a law over a function that reads or changes the world is proven only when it holds whatever that function gives |
+| `LumeAsm` | the assembly `lumec` writes, against the source | each function of whole numbers it can read: the code does what the source says, on every path | closures, `list[i]`, methods, the second version of a function that writes over its argument; functions with more than 512 ways or 300 paths (left out by name); targets other than x86-64; the bytes of the executable (`LumeBytes`, Windows only, is run by hand) |
+| `LumeData` | the same assembly | functions over texts, lists, records and `match` | it takes as given that the runtime does what it is for beyond whole numbers (texts, `slice`, `alloc`, the collector), how a value lies in memory and the cache of a field; numbers with a point are names to it: it proves the program asks the runtime for the same thing in the same order, not that the answer is the one of IEEE 754 |
+
+No judge ties the models of `formal/lean` to the code of the compiler by proof (`LumeRun` does it by test), and none reads the
+ownership rules of a real program. The whole list is "What is not covered yet" in `formal/README.md`; this table follows it.
 
 ## 3. Known holes, open today
 
