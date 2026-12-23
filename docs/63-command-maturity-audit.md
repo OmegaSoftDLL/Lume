@@ -33,34 +33,34 @@ System: Windows 11, this PC only. Nothing was run on Linux or on macOS for this 
 - `lume serve` with a browser, `lume db up|down|status` (PostgreSQL), `lume channel` with versions, `lume self
   status|verify|update` on an installed tree, `lume lsp --stdio` / `lume dap` / `lume mcp` as a live session with a
   client, `docker load` of the image of `lume package docker`, an install of the `.apk`, a boot of the `.iso`.
-- `lume test FILE --own` over the library modules (table at the end: counted from the sources).
+- `lume test FILE --own` over the 194 stable and experimental modules (counted from the sources; the 10 research
+  modules were run).
 - Linux and macOS: nothing.
 
 ## Totals by verdict (132 commands, after the corrections of this branch)
 
 | Verdict | stable | experimental | research | total |
 |---|---|---|---|---|
-| BROKEN | 0 | 0 | 1 | 1 |
+| BROKEN | 0 | 0 | 0 | 0 |
 | MODEL-ONLY | 0 | 0 | 26 | 26 |
-| PARTIAL | 0 | 2 | 21 | 23 |
+| PARTIAL | 0 | 1 | 21 | 22 |
 | NEEDS-OUTSIDE | 0 | 22 | 2 | 24 |
 | WORKS-NO-TEST | 0 | 12 | 3 | 15 |
-| WORKS | 15 | 26 | 2 | 43 |
+| WORKS | 15 | 27 | 3 | 45 |
 
 Found BROKEN and corrected in this branch:
 `patch-fn` (took the name of the patch file as the text of the function), `safety-envelope` on Windows (never found
-`ltv.exe`, so every vote tripped), `repl FILE` (answered the usage text), `economy --output F --self-test` (answered
-the usage text; what it does after that is the BROKEN row), `neural-kernel` (invented a gradient of 7 and a forward
+`ltv.exe`, so every vote tripped), `repl FILE` (answered the usage text), `economy` on Windows (answered the usage text for `--output F --self-test`, then started the `lume` shell
+script and built Linux programs it could not run), `neural-kernel` (invented a gradient of 7 and a forward
 value of 44 when the program printed one line), the place of [R0201] in `lume build` and `fn es` refused when its
-runtime group is not linked (ledger 614).
+runtime group is not linked (ledger 614). `scripts/cmdaudit_selftest.src` (8 cases, 8 pass on Windows) holds the
+cases of patch-fn, repl, neural-kernel, genesis and safety-envelope; `scripts/binder_selftest.src` those of 614.
 
 ## Table, worst first
 
 ### BROKEN
 
-| Command | Label | Promise | Run | Why | Test | Missing for stable |
-|---|---|---|---|---|---|---|
-| `economy` | research | "execute real compilation, proof, native execution & maintenance evidence" | `economy --output econ.json --self-test`: before the fix, the usage text (5 arguments were not a case of `ld_economy_entry`). After it: exit 3, `leconomy status 768 ... economic benchmark toolchain setup failed` | `leconomy` does not set its toolchain up on Windows | none found | ledger 630 |
+None left after the corrections of this branch.
 
 ### MODEL-ONLY (research; the answer does not depend on the input)
 
@@ -95,7 +95,7 @@ them.
 | `unified-field` | `sentience_cyber_physical_ufe_ote_json`:572 | nothing |
 | `web-research` | `sentience_web_research_json`:435 | nothing; it does open a TLS connection to one fixed address of Wikipedia (2599 bytes read) whatever is asked |
 | `wireshark` | `sentience_wireshark_scada_json`:543 | nothing |
-| `genesis` | `genesis_synthesize_json` (lgenesis.src:37) | the application name and the domain are pasted into one template; `"proof_status":"proven"` and `"targets_ready":8` are written in the source, nothing is proven or built |
+| `genesis` | `genesis_synthesize_json` (lgenesis.src:37) | the application name and the domain are pasted into one template and `"targets_ready":8` is written in the source: nothing is built. Corrected here: `proof_status`, `obligations` and `obligations_proven` are what the oracle answers for the generated source (3 of 3) |
 
 Missing for stable, all 26: a computation that reads the input, and a test that fails when the answer stops
 depending on it (ledger 631). Modules with real engines exist for seven of them (`lume_pingora_proxy_engine`,
@@ -128,7 +128,6 @@ instead of running the engine on the file.
 | `synapse` | research | `a.src` exit 0; `b.src` (no contract) exit 3 with the certify answer `"badge":"unverified"` (:338) | a file with nothing to prove is an error of the command | none | 633 |
 | `neural-kernel` | research | exit 0; the program is compiled for PTX, SPIR-V, Verilog, VHDL and run on three simulators, which agree (`neural_kernel_synthesize`, ltarget.src:1318) | "differentiable": the gradient is the second value the program itself prints. Corrected here: no invented 7 / 44; `null` and `values_printed` | `test_t12_neural_kernel_differentiable_silicon` (ltarget.src), gate smoke | 634: the derivative made by the tool |
 | `package` | experimental | `iso` exit 0 (4 s), `docker` exit 0, `apk` exit 0 (7 s): files written; the iso answer reads the boot record back from the image | no image was started, loaded or installed here; `"anti_reverse_engineering":true` is a text | docker_selftest, uefi_image_selftest, userpkg_selftest, gate smoke; systems: not known | a start under a firmware, `docker load`, a device (ledger 442, 155) |
-| `diff-semver` | experimental | `a.src` against `a2.src`: exit 0, `MAJOR_BREAKING` | `a2.src` only ADDS a function to `a.src`: the answer should be minor; `old_fn_count` 4 and `new_fn_count` 3 do not match the files | tests of apidiff in the module; none for the command | 635 |
 
 ### NEEDS-OUTSIDE
 
@@ -154,9 +153,9 @@ instead of running the engine on the file.
 | `mir` | experimental | exit 0, a JSON of the lowered form | not compared on a second input |
 | `symbolize` | experimental | `build --lsym`, then `symbolize a.lsym sq` and `F1`: exit 0, both name `sq` | |
 | `trace` | experimental | exit 0; the result `36\n0` and the flow of `sq` are those of the file | |
+| `diff-semver` | experimental | `a.src` against `a2.src` (which has no `test_sq`): exit 0, `MAJOR_BREAKING`, "removed function 'test_sq'", counts 4 and 3: right | a pair that only adds a function was not tried |
 | `equiv` | experimental | `sq` against itself: exit 0, `equivalent: true` | a pair that is NOT equivalent was not tried |
 | `morph` | experimental | `x.py` -> `x_morph.src`, 2 functions: exit 0 | the output was not compiled |
-| `patch-fn` | experimental | was BROKEN; now `patch-fn a.src sq patch.src`: exit 0, `status: applied`, 1 proof | corrected here; no test names the command |
 | `capsule` | experimental | `seal`, `verify`, `replay`: exit 0, the same cid; `open` of the new format: [C0430] | gate smoke runs `capsule seal` only |
 | `dev` | experimental | `dev sync-check DIR`: exit 1 and the list of files that differ (the folder given was empty) | `selfbuild` not run |
 | `registry` | experimental | `registry` (discover): exit 0, no components; `publish` asks for an adapter and tests | tests/registry/gate.src exists; not run here |
@@ -192,7 +191,7 @@ Stable (15): every one ran with exit 0 on a correct input and with a located err
 On which systems these tests ran on THIS tree: not known. The last whole battery with a recorded result is of
 `76ae67ba` / `0e7609ff` (Linux 439 passed, 0 failed; Mac universe clean), 2026-12-16 and 17.
 
-Experimental (26) and research (2):
+Experimental (27) and research (3):
 
 | Command | Label | Run | Test |
 |---|---|---|---|
@@ -210,18 +209,20 @@ Experimental (26) and research (2):
 | `proof-cache` | experimental | `store` 4, then `check`: 4 hits | lproof_cache tests |
 | `pkg` | experimental | `init`, `check`, `lock`, `verify`, `tree`, `keygen`: exit 0 | depperm_selftest, pkgver tests |
 | `adapt` | experimental | C header with `int64_t`: adapter written; with `int`: refused with [I0003] and the reason; Python: 2 functions | cli-parity smoke (4), adapt_ok |
-| `repl` | experimental | `--json a.src`: 36; `repl FILE` was BROKEN (usage text), corrected here | cli-parity smoke; the file form has no test (637) |
+| `repl` | experimental | `--json a.src`: 36; `repl FILE` was BROKEN (usage text), corrected here | cli-parity smoke, cmdaudit_selftest (2 cases) |
+| `patch-fn` | experimental | was BROKEN (the name of the patch file was taken as the text); now `patch-fn a.src sq patch.src`: exit 0, `status: applied`, 1 proof | cmdaudit_selftest (2 cases) |
 | `pack` | experimental | `pack` then `unpack`: the same bytes | cli-parity smoke |
 | `tv` | experimental | exit 0, the theorem and the functions validated | ltv tests, smoke when built |
 | `mcdc` | experimental | exit 0, decisions and conditions of the file | smoke when built |
 | `bundle` | experimental | writes the bundled source | safety_envelope_gate, smt_cert_gate |
-| `safety-envelope` | experimental | was BROKEN on Windows (ltv never found: `cert_ltv_missing`); now `VerifiedActuatorCommit`, 55 on both channels, 53 cycles | safety_envelope_gate (not run here), smoke when built |
+| `safety-envelope` | experimental | was BROKEN on Windows (ltv never found: `cert_ltv_missing`); now `VerifiedActuatorCommit`, 55 on both channels, 53 cycles | cmdaudit_selftest, safety_envelope_gate (not run here) |
 | `stack` | experimental | the bound of `tri` in bytes | stack_bound_gate, trace_selftest |
 | `smt-check` | experimental | 2 certificates, 2 unsat, 0 forged | smoke when built |
 | `tv-rt` | experimental | 18 of 18 helpers verified, 745 obligations | tv_rt_gate (not built here) |
 | `x509` | experimental | `x509 show` of the repository's signing certificate: version 3, serial, issuer | lx509 tests, smoke when built |
 | `entropy` | experimental | 16 bytes, the health checks | smoke when built |
 | `cli-parity` | experimental | built and run: section "Ledger 607" | itself |
+| `economy` | research | was BROKEN on Windows; now `economy --output econ.json --self-test`: exit 0 in 36 s, 9 attempts, 5 defects observed (the negative fixtures), harness self-test PASS, the report says `Windows` | its own `--self-test`, tests/economic_benchmark; systems: Windows here, Linux and macOS not run (630) |
 | `agent` | research | `check`, `symbols`, `eval`, `ast`, `witness`, `grammar`: exit 0; the proof of `sq` is in the answer | llm_gen_eval, cli-parity smoke |
 | `intent` | research | `intent build verified_specs.intent`: exit 0, synthesized and proven; a spec that cannot be proven: exit 3, refused | cli-parity smoke (3 forms) |
 
@@ -245,7 +246,8 @@ interpreter. The status form of the same command is in the MODEL-ONLY table.
   `lume build` gives `rt_clash.src:2:4`. `nf_labs` (name_flow.src) asks, for a name that is a label of the crypto
   or of the f64 group, whether the program gets that group, with the rules of the code generator: `fn es` builds
   alone, and is [R0201] at its place when the program calls `crypto_x25519` or is built for the debugger.
-- 607: the result is in the ledger row 607.
+- 607: `lume cli-parity` on Windows: 68 mismatches before, `TOTAL MISMATCHES: 0, cli_parity_gate passed` now. The
+  gate provokes 40 diagnostic codes on real inputs (26 before).
 
 ## Library modules (`lume manual ai`: 204 modules)
 
@@ -272,16 +274,15 @@ Labels: 26 stable, 168 experimental, 10 research. Counted from the sources (`fn 
 | `lume_quantum_nexus_engine` | 909 | 7 | quantum nexus engine |
 | `lume_reversa_engine` | 1521 | 4 | spec-driven reverse engineering |
 
-What `lume test FILE --own` answered for these ten is in ledger 639.
+`lume test FILE --own` on Windows, each of the ten: all pass, 0 failed (48 tests; `capsule` through capsule_ok.src).
 
 ## Proposed order of correction
 
 1. **The 26 MODEL-ONLY commands** (631): one by one, the command runs its engine on the file and a test compares
    two inputs. Start with the seven that already have an engine module.
-2. **`economy` on Windows** (630) and **`diff-semver`** (635): each is one defect with a small input that shows it.
-3. **The gate tools in an install** (636): the 14 tools go into the installed set, or the gate commands say in their
+2. **The gate tools in an install** (636): the 14 tools go into the installed set, or the gate commands say in their
    help line that they run from a source tree. Then each gate once per system.
-4. **The 21 PARTIAL research commands** (632): the fixed part of each answer becomes a computation; `synapse`
+3. **The 21 PARTIAL research commands** (632): the fixed part of each answer becomes a computation; `synapse`
    (633); the derivative of `neural-kernel` (634).
-5. **Tests for the 15 WORKS-NO-TEST** (637): one case each in a self-test that runs on the three systems.
-6. **Labels**: a command moves to stable when its test has run on Linux, Windows and macOS. None was moved here.
+4. **Tests for the 15 WORKS-NO-TEST** (637): one case each in a self-test that runs on the three systems.
+5. **Labels**: a command moves to stable when its test has run on Linux, Windows and macOS. None was moved here.
