@@ -31,6 +31,10 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 - THE PC WAS SWITCHED OFF AT 11:00 by the owner. The four agents were told to commit what they had ("wip:" commits in their own worktrees): mo a67f52c2 (L:\lume-mo),
   mc aa8f7833 (L:\lume-mc), mq a88a92f3 (L:\lume-mq), aarch64 a276b231 (L:\lume-me). Take them up again first.
+- THE WIP COMMITS (each message holds what was run and what is left; nothing of them is joined): lume-mo a1ea3452 (636 and cli-parity open: 5 mismatches, tv-gate and crypto-gate
+  fail in ltv on Windows, the oversize case of lcaas-scale), lume-mc 75d4b6a9 (651, 652, 654), lume-mq 2e5dd63a (542, 563: the assembly of jvm.src differs, not explained;
+  conflicts with mp in lcert.src), lume-me 89f6de6f (587: the last la64 was never run; the arena change is in the x86-64 runtime too: no join before the arena
+  tests, the seed and the fixpoint pass; its scripts are in L:\lume-me\build\a64-scratch).
 - 2026.51.29 IS THE JOIN IN L:\lume-j, HEAD 4dec44b0 (wip): it goes out with everything together, only when all of it is closed. INSTALLED: 2026.51.28.
 - NEW RULE OF THE OWNER: no install before the real projects (LumeDesk, LumeSCADA, LumeClaw) build with the new version beside the installed one, and refusals, time
   and peak memory were compared (ledger 717, scripts/regression_gate.src, to be written). A regression like 679 and 715 is inadmissible.
