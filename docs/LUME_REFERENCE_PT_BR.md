@@ -411,7 +411,7 @@ pelo gate dos exemplos a cada versao.
 | `K0015` | fonte ilegivel como um todo | lcert | - |
 | `K0016` | tipo de obrigacao fora do fragmento | lcert | - |
 | `K0017` | declaracao ou entrada de certificado repetida | lcert | - |
-| `K0023` | contrato cujo `requires` nunca vale, ou lei que supoe o que nunca vale, dado como provado por um certificado | lcert | - |
+| `K0023` | contrato cujo `requires` nunca vale, contrato cujo termo nao afirma o `ensures` em nenhum caminho (a funcao nunca retorna), ou lei que supoe o que nunca vale, dado como provado por um certificado; uma linha `refused_empty`. Sem o fonte, uma lei cujo termo comeca por um teste que nunca vale nao e recusada: o selo e `checked, not verified` e o `--check-source` decide | lcert | - |
 | `K0024` | um certificado cita, em `uses`, uma lei ou um contrato que nao esta provado antes da linha que o usa | lcert | - |
 | `K0400` | corpo de kernel GPU fora de aritmetica escalar, let e if | lume agent kernel | `K0400_kernel_outside_fragment` |
 | `L0001` | string nao terminada | compilador | `L0001_unterminated_string` |
@@ -514,7 +514,7 @@ pelo gate dos exemplos a cada versao.
 | `V0003` | obrigacao mais fraca que na versao base | lume proof-diff | - |
 | `V0004` | contratos entre modulos ou leis relacionais que nao compoem | analisador | - |
 | `V0005` | lei temporal (`always`, `eventually`, `until`, `leads_to`) refutada | prove | `V0005_temporal_law_refuted` |
-| `V0006` | contrato cujo `requires` nunca vale (nenhuma chamada o cumpre), ou lei cujo antecedente nunca vale: nao prova nada e e recusado | prove, check, certify, verify | `V0006_empty_contract` |
+| `V0006` | contrato cujo `requires` nunca vale (nenhuma chamada o cumpre), contrato de uma funcao em que nenhum caminho retorna (todo caminho para ou chama a propria funcao), ou lei cujo antecedente nunca vale: nao prova nada e e recusado; as linhas de terminacao e de orcamento de ciclos dessa funcao tambem dizem `refused_empty`. Um metodo de um `impl` e nomeado `op (impl P for T)` | prove, check, certify, verify | `V0006_empty_contract` |
 | `V0020` | `@model`: nao e `fn f(x: T) -> V` sobre um tipo do programa, ou segundo modelo do mesmo tipo | compilador | - |
 | `V0021` | modelo com efeito ou que le estado | compilador | - |
 | `V0022` | modelo cujo termino nao e mostrado | compilador | - |
@@ -525,7 +525,7 @@ pelo gate dos exemplos a cada versao.
 | `W0003` | um nome (funcao, construtor) que dois modulos importados definem usado sem escolher um | compilador (erro) | `W0003_duplicate_name` |
 | `W0004` | f64 e int misturados numa expressao | compilador (aviso) | `W0004_f64_int_mix` |
 | `W0005` | chamada a funcao marcada `## Deprecated:` em outro modulo | compilador (aviso) | - |
-| `W0008` | um `ensures` que vale seja o que for que a funcao devolva (`result == result`, `1 == 1`): nao diz nada, e um contrato feito so dessas clausulas tem o estado `vacuous`, nao `proven` | prove, check (aviso) | `W0008_ensures_says_nothing` |
+| `W0008` | um `ensures` que vale seja o que for que a funcao devolva (`result == result`, `1 == 1`): nao diz nada, e um contrato feito so dessas clausulas tem o estado `vacuous`, nao `proven`. Uma lei verdadeira pela forma (`true`, `x == x`) ou por casos dos proprios testes (`x >= 0 or x < 0`, `not (a < b and b <= a)`) e `vacuous` do mesmo jeito; uma lei que precisa de um fato da aritmetica (`x * x >= 0`, `a + b == b + a`) ou fala de uma funcao e uma lei | prove, check (aviso) | `W0008_ensures_says_nothing` |
 | `W0020` | uma linha de `[permissions]` concede um tipo que o pacote nao usa | driver (aviso) | - |
 | `W0064` | programa sem a partida hospedada (imagem de kernel) para Windows | lumec --win64 | - |
 | `W0065` | programa sem a partida hospedada (imagem de kernel) para macOS | lumec --darwin | - |
@@ -1455,6 +1455,8 @@ de suporte longo: `docs/STABILITY.md`). `grad`,
 
 Qual entrega uma instalacao e: `lume --version` mostra `lume 1.2.0 (edition 2026)` e, numa instalacao, uma segunda linha `delivery 2026.51.27 (41b4e212), channel daily` (a versao do deposito cujo DELIVERY.txt e este, o hash, os canais que a nomeiam; so o hash quando nenhuma versao e conhecida; sem segunda linha numa arvore de fontes). `lume version --json` da os campos `version`, `edition`, `delivery`, `release`, `release_from` (store ou docs), `channels`, `prefix`.
 Esta e a 2026.51.28. `docs/what-may-break.md` lista toda mudanca que pode recusar ou mudar um programa que funcionava; o CHANGELOG.md lista o resto.
+Mudou na 2026.51.29, um dono do buffer e emprestimos: um elemento de uma lista escrita no lugar e um nome do buffer (`[b]`, `([b])[0]`); um valor funcao chamado onde e escrito (`(fn(x) => ..)(b)`) e os bracos e a resposta de `with handler` sao seguidos como qualquer chamada; `r[i] = v` por um `borrow` ou um `&` de um buffer e [O0014]; um parametro `mut` empresta o argumento de forma mutavel, com ou sem `mut` na chamada, e dois `mut x` numa chamada sao vistos dentro de registros, construtores e listas ([O0011]); uma funcao que responde o seu parametro `mut` responde um emprestimo mutavel, e `x = v` enquanto um emprestimo de x ainda e usado e [O0013].
+Mudou na 2026.51.29, contratos: o contrato de uma funcao que so chama a si mesma e recusado ([V0006]); uma lei verdadeira por casos dos proprios testes e `vacuous` ([W0008]); as outras linhas de uma funcao recusada dizem `refused_empty`; um metodo de um `impl` e nomeado como foi escrito; o `lume verify-cert` sem o fonte recusa um contrato cujo termo nao afirma o `ensures` em nenhum caminho ([K0023]) e nao da `Lume Verified` a uma lei cujo termo comeca por um teste que nunca vale.
 Entrou na 2026.51.27: o tipo `secret[T]` e seus nove builtins ([C0013]); arenas, guardas de lock e lugares de lane como recursos; a regra de regioes das arenas ([O0020]); coletas em pedacos (`LUME_GC_PAUSE_MS`, `gc_pause_limit`); `[permissions]` para o codigo nao seguro de uma dependencia ([E0220], [W0020]); verificacoes retiradas onde o nucleo de certificados as provou (`LUME_PF`, `--profile release|ship`); `@stack_bound` em AArch64 e RISC-V; registros e listas fixas no quadro de codigo `@no_alloc`; a imagem UEFI de um kernel (ainda nao iniciada por um firmware); `lume package user`, `lume self update --from <pacote>`; `lume verify <pasta>`; HTTP/2 e gzip / deflate nos fluxos, `inflate_stream`, `tls_alpn`; `win_com_start`; `buf_bgra_fill`, `buf_bgra_cover`, `buf_bgra_over`; `LUME_CHECK_KEEP`.
 Mais da 2026.51.27 (nomes, recursos, provas, certificados, builds):
 Nomes. Um nome que comeca com `__` e [P0002] em todo arquivo, fora os nomes que um modulo pode pedir ao compilador. `__lume_try_begin()`, `__lume_p_vpack`, `__lume_p_vunpack`, `__lume_p_cotop`, `os_fork()`, `cpu_cli`, `cpu_sti`, `cpu_hlt`, `cpu_read_cr3`, `cpu_trigger_irq32`, `cpu_wait_timer_irq` e `vga_set_cursor` pedem `unsafe` ([E0201]); `__lume_p_tbody(f)` e a forma segura de um try, e `lume fix --unsafe ARQUIVO` escreve a palavra. Uma funcao com o nome de um rotulo do runtime e [R0201] ja no `lume check`; `_start` so um kernel escreve.

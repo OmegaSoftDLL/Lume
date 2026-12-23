@@ -349,7 +349,9 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
   Depois de uma alteracao por um nome, os outros nomes do buffer nao sao mais usados, menos os nomes de que ele veio (depois de
   `let c = b`, alterar por `c` deixa `b` em uso, e alterar por `b` encerra `c`): [O0011] um buffer dado duas vezes a uma chamada que o
   altera (ou alterado por uma tarefa ou um `par for` enquanto algo o usa), [O0013] usado depois de alterado por outro nome, [O0014]
-  alterado atraves de `&`, [O0001] usado depois de `own`. Faca uma copia com `buf_slice(b, 0, buf_len(b))`, ou use um so nome. Uma
+  alterado atraves de `&`, [O0001] usado depois de `own`. Um elemento de uma lista escrita no lugar (`[b]`, `([b])[0]`) e um nome de b,
+  um valor funcao chamado onde e escrito e os bracos de `with handler` sao seguidos como uma chamada, e `r[i] = v` num `borrow` ou num
+  `&` de um buffer e uma alteracao por ele ([O0014]). Faca uma copia com `buf_slice(b, 0, buf_len(b))`, ou use um so nome. Uma
   conexao guardada num registro e usada tambem pelo proprio nome (`let s = {db: db}`, depois `db` e `s.db`) e o caso comum: use um
   so nome (`s.db`), nao uma copia, porque a copia do estado de uma conexao e outra conexao.
   Buffers que o programa escolhe ao rodar. `xs[i]`, o que um valor de funcao responde e uma parte com mais de tres nomes de

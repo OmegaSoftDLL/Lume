@@ -361,7 +361,9 @@ with llm.handler = llm.local("qwen3-8b", budget: 2.00)
   After a change through one name the other names of the buffer are not used any more, except the names it was made from (after
   `let c = b` a change through `c` leaves `b` usable, and a change through `b` ends `c`): [O0011] one buffer given twice to a call that changes it (or
   changed by a task or a `par for` while something uses it), [O0013] used after a change through another name, [O0014] changed through
-  `&`, [O0001] used after `own`. Take a copy with `buf_slice(b, 0, buf_len(b))`, or use one name. A connection kept in a record and used
+  `&`, [O0001] used after `own`. An element of a list written on the spot (`[b]`, `([b])[0]`) is a name of b, a function value called
+  where it is written and the arms of `with handler` are followed as a call is, and `r[i] = v` on a `borrow` or a `&` of a buffer is a
+  change through it ([O0014]). Take a copy with `buf_slice(b, 0, buf_len(b))`, or use one name. A connection kept in a record and used
   by its own name as well (`let s = {db: db}`, then `db` and `s.db`) is the usual case: use one name (`s.db`), not a copy, because a copy
   of the state of a connection is another connection.
   Buffers the program picks when it runs. `xs[i]`, what a function value answers and a part more than three names deep may be the
