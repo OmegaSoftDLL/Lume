@@ -6,7 +6,8 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 ## After 2026.51.27
 
-- `net_wait` of a closed socket number answered 32 on Linux (the system's own bit for a number that is no descriptor); it answers `epoll_err()` now, as on Windows. `net_tcp_accept_now` of a negative number answers -9 (it was -11, "no connection now", on Linux, and -22 on Windows): a loop that went on for ever on -11 ends now.
+- `net_wait` of a closed socket number answered 32 on Linux (the system's own bit for a number that is no descriptor); it answers `epoll_err()` now. `net_tcp_accept_now` of a negative number answers -9 (it was -11, "no connection now", on Linux, and -22 on Windows): a loop that went on for ever on -11 ends now.
+- `lume --version` prints a second line in an installation (`delivery <version> (<hash>), channel <names>`). The first line is as it was; a script that compared the whole output with one line reads the first line now.
 
 ## 2026.51.27
 

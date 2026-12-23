@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `password_verify` reads a bcrypt hash (`$2a$`, `$2b$`, `$2y$`, cost 04 to 31, the 72-byte rule) and `password_needs_rehash` answers true for it, so that users of another system log in and get an Argon2id hash at the first login; Blowfish and its expensive key schedule are Lume source in `password.src`, checked with the published values of crypt_blowfish and OpenBSD (Windows and Linux). Cost 12 takes about 2 s [584].
 - `net_wait(-1, ..)` ended the program with "buf_set needs a byte, 0 to 255": a negative socket number was written byte by byte into the structure of the call. `net_wait` of a socket that is not one (negative, or a closed number) answers `epoll_err()` at once; every 32-bit field std/netctl, std/wire and std/pgsql write takes any integer (`nc_le32`); `net_tcp_accept_now(-1)` answers -9, it answered "no connection now" (-11) on Linux and -22 on Windows [591].
+- `lume --version` names the delivery: in an installation a second line `delivery 2026.51.27 (41b4e212), channel daily` follows `lume 1.2.0 (edition 2026)`, which stays as it is; `lume version --json` gives the same as fields (`delivery`, `release`, `release_from`, `channels`, `prefix`). A source tree (no DELIVERY.txt) prints the one line [592].
 
 ### 2026.51.27
 
