@@ -614,6 +614,15 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
 - A lista de efeitos e opcional: sem `/ ...` os efeitos sao inferidos. Uma funcao que
   declara a lista precisa nomear todos os efeitos que realiza, inclusive pelas funcoes
   que chama; `[E0200]` diz quais faltam (`add '/ {net, io}'`).
+- Um parametro que recebe uma funcao pode dizer o que essa funcao tem permissao de fazer:
+  `fn apply(v: fn(int) -> int / pure, x: int) -> int / pure = v(x)`. Dentro de `apply` a chamada de `v` realiza a linha escrita ali
+  (uma funcao recebida sem linha conta como `io`). Em cada chamada de `apply`, o que e dado para `v` tem de ficar dentro da linha:
+  uma funcao do programa pelo nome, uma funcao escrita no lugar, um nome que um `let` liga a uma delas, ou um parametro de quem
+  chama com linha propria; qualquer outra coisa nao e conhecida e e recusada com `[E0200]`, como a funcao que faz mais que a linha.
+  Uma funcao escrita no lugar pode chamar uma funcao que quem a criou recebeu com linha. A linha so e lida depois de um tipo de
+  funcao nos parametros de uma funcao do programa; num metodo, numa operacao de trait ou de efeito, numa funcao sem nome, numa
+  funcao escrita dentro de outra, numa lei, ou dentro de outro tipo de funcao e `[P0002]`. Depois do tipo do resultado a linha e a
+  da propria funcao.
 - Efeitos dos builtins do runtime: `buf_*` (buffers de bytes mutaveis, alterados no
   lugar) sao `io`, como todo builtin que le ou muda estado; `net_*` sao `net`; `fs_*`
   sao `fs`. As funcoes de `use dns` sao `{io, net, fs, time, panic}`. `f64` e os
@@ -1464,7 +1473,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     escreva o hash no programa quando a biblioteca for a que sera entregue. O compilador passa pela regra das
     portas (`chameleon_build_pinned(lang, chameleon_pin(caminho, sha256_hex), ...)` para um que o sistema nao garante).
     *Biblioteca de callback em Lume*: `pub extern "c" fn nome(a: int, x: f64, s: str) -> f64` e uma funcao C da
-    biblioteca (ate 6 parametros). Um `int` e um inteiro de 64 bits ou um ponteiro (leia com `use std/cmem`), um
+    biblioteca (ate 6 parametros; um tipo de funcao no que ela recebe ou devolve e `[P0002]`: C nao tem valor para
+    uma funcao de Lume). Um `int` e um inteiro de 64 bits ou um ponteiro (leia com `use std/cmem`), um
     `f64` e um `double` de C e um `f32` um `float` de C (parametro ou resultado, misturado com inteiros em
     qualquer ordem, Linux e Windows; a funcao ve um f64 nos dois casos), um `str` e uma string C. A biblioteca
     mantem o que aloca ate o processo terminar, porque o hospedeiro pode guardar ponteiros dela. Quando ele nao

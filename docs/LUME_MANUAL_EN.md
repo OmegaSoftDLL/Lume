@@ -630,6 +630,15 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - The effect list is optional: a function without `/ ...` has its effects inferred. A
   function that declares a list must name every effect it performs, also through the
   functions it calls; `[E0200]` names the missing ones (`add '/ {net, io}'`).
+- A parameter that receives a function may say what that function is allowed to do:
+  `fn apply(v: fn(int) -> int / pure, x: int) -> int / pure = v(x)`. Inside `apply` a call of `v` performs the row written there
+  (a function received with no row counts as `io`). At every call of `apply`, what is given for `v` has to stay within the row: a
+  function of the program by its name, a function written in place, a name a `let` binds to one of them, or a parameter of the
+  caller with a row of its own; anything else is not known and is refused with `[E0200]`, as a function that does more than the row.
+  A function written in place may call a function that its maker received with a row. The row is read after a function type in the
+  parameters of a function of the program only; in a method, an operation of a trait or of an effect, a function with no name, a
+  function written inside another, a law, or inside another function type it is `[P0002]`. After the result type a row is the
+  function's own.
 - Effects of the runtime builtins: `buf_*` (mutable byte buffers, changed in place) are
   `io`, like every builtin that reads or changes state; `net_*` are `net`; `fs_*` are
   `fs`. `use dns` functions are `{io, net, fs, time, panic}`. `f64` and the
@@ -1472,7 +1481,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     The compiler passes the rule of the doors (`chameleon_build_pinned(lang, chameleon_pin(path, sha256_hex), ...)`
     for one the system does not vouch for).
     *A callback library in Lume*: `pub extern "c" fn name(a: int, x: f64, s: str) -> f64` is a C function of the
-    library (at most 6 parameters). An `int` is a 64-bit integer or a pointer (read it with `use std/cmem`), an
+    library (at most 6 parameters; a function type in what it takes or gives is `[P0002]`: C has no value for a
+    function of Lume). An `int` is a 64-bit integer or a pointer (read it with `use std/cmem`), an
     `f64` is a C `double` and an `f32` a C `float` (parameter or result, mixed with integers in any order, Linux
     and Windows; the function sees an f64 either way), a `str` a C string. The library keeps what it allocates
     until the process ends, because the host may hold its pointers. When the host keeps none between two calls, call
