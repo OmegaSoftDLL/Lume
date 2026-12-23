@@ -74,6 +74,18 @@ Argon2id with the settings OWASP gives (19 MiB, 2 passes, 1 lane), in the PHC fo
 checked in the tests. A stored text that asks for more than 256 MiB or 16 passes is refused, not computed. When the name of the login is not
 known, check `password_dummy()` anyway, so that a wrong name and a wrong password take the same time.
 
+Users that come from another system with bcrypt hashes log in as they are: `password_verify` reads `$2a$`, `$2b$` and `$2y$` (cost 04 to
+31; the password and a zero byte after it, 72 bytes at most, as bcrypt always counted), and `password_needs_rehash` answers true for every
+bcrypt hash, so the first right login writes an Argon2id hash in its place:
+
+```
+if password_verify(stored, pw) and password_needs_rehash(stored) then save(user, password_hash(pw))
+```
+
+No bcrypt hash is made by Lume. The Blowfish of it is Lume source in `password.src`; the tests hold the published values of crypt_blowfish
+and OpenBSD. A stored bcrypt of cost 12 takes about 2 seconds to check (a C library takes a quarter of a second); each cost more doubles it,
+and the cost is what the database says: a table somebody else may write can hold a cost that takes hours.
+
 ## Tokens
 
 ```

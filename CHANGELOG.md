@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### After 2026.51.27
+
+- `password_verify` reads a bcrypt hash (`$2a$`, `$2b$`, `$2y$`, cost 04 to 31, the 72-byte rule) and `password_needs_rehash` answers true for it, so that users of another system log in and get an Argon2id hash at the first login; Blowfish and its expensive key schedule are Lume source in `password.src`, checked with the published values of crypt_blowfish and OpenBSD (Windows and Linux). Cost 12 takes about 2 s [584].
+
 ### 2026.51.27
 
 Numbers in brackets are rows of `docs/47-request-ledger.md`. No battery has run this version on any system yet; each line names what its
