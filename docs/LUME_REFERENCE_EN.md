@@ -366,7 +366,7 @@ both checked by the examples gate on every release.
 | `A0003` | value of an `extern "c"` function or an `llm fn` reaches a `pub fn` result or a trusted sink unverified (`let n = f(x) in verify(n, n >= 0)`, or an `if` on it) | analyser | `A0003_unverified_ai_value` |
 | `A0004` | semantic AST patch names a missing function or a malformed expression | lume agent patch | - |
 | `C0001` | internal: a construct without lowering (a call through a value inside a contract) | compiler | - |
-| `C0002` | internal: a name with no value at code generation | compiler | - |
+| `C0002` | a name with no value where code is generated: the name of a type written where a value is needed (`print int`) | compiler | `C0002_type_name_as_value` |
 | `C0009` | branch or match on a secret value (timing leak) | analyser | `C0009_secret_branch` |
 | `C0010` | emitted code of a `@secret` function branches, divides or reads outside its frame | ltv (lume tv) | - |
 | `C0011` | what a constant-time kernel (`@secret` + `@no_alloc`) cannot lower branch-free | compiler | `C0011_secret_kernel_shift` |
@@ -469,14 +469,15 @@ both checked by the examples gate on every release.
 | `R0209` | a name that would hide a variable the block changes, or a name that cannot change there (a `var` of the top level assigned in a function: use a `cell`, or a parameter and a result) | compiler | `R0209_hides_a_variable`, `R0209_var_of_the_top_level` |
 | `R0210` | an argument or a part by a name that is not there, given twice, or before one by place | compiler | `R0210_no_such_parameter` |
 | `R0211` | `type T = schema "file"` with a file that is missing, does not fit, or holds more than one type | driver | `R0211_schema_file` |
+| `R0300` | `lume agent` (and the interactive session) asked about a file that uses a module that cannot be found: there is no program to answer about | lume agent | `R0300_agent_module_not_found` |
 | `S0001` | spawn outside a scope, or capturing a non-Send or `var` value (an rc in a task, also inside a record, a list or a closure: use arc) | compiler | `S0001_spawn_captures_var` |
 | `T0001` | type error (argument, branch or return of another type) | compiler | `T0001_type_error` |
 | `T0300` | tensor shapes that do not agree | compiler | `T0300_tensor_shape` |
 | `T0400` | an impl leaves out a method of its trait | compiler | `T0400_impl_missing_method` |
 | `T0401` | a method called on a type with no impl of it | compiler | `T0401_method_without_impl` |
 | `T0404` | two impls of a method for types that are the same value when the program runs (`distinct`, `mod N`, their base): a `dyn` value could not be told apart | compiler | `T0404_dyn_same_value` |
-| `T0402` | an impl method that is not in its trait | compiler | - |
-| `T0403` | an impl method whose types differ from the trait | compiler | - |
+| `T0402` | an impl method that is not in its trait | compiler | `T0402_method_not_in_trait` |
+| `T0403` | an impl method whose types differ from the trait | compiler | `T0403_method_parameter_type` |
 | `T0500` | a generic let function used at an incompatible type | compiler | `T0500_polymorphic_let_misuse` |
 | `T0601` | `if` condition that is not a bool | compiler | `T0601_int_condition` |
 | `T0602` | bool returned where int is declared, or the reverse | compiler | `T0602_bool_returned_as_int` |
@@ -486,10 +487,12 @@ both checked by the examples gate on every release.
 | `T0606` | branches of `if` / `match` of different types | compiler | `T0606_branch_types` |
 | `T0607` | a `requires` / `ensures` / law that is not a bool | compiler | `T0607_clause_not_bool` |
 | `T0608` | a value outside its declared type: `u8`, `i16`, a range type, `[T; n]` | compiler, or the program when it runs | - |
-| `T0609` | `as` to a type there is no conversion to | compiler | - |
-| `T0610` | a unit of measure nobody declared, or two different units in a sum, a comparison, an argument or a result | compiler | - |
-| `T0611` | `using` with a value that nothing closes | compiler | - |
+| `T0609` | `as` to a type there is no conversion to | compiler | `T0609_as_into_record` |
+| `T0610` | a unit of measure nobody declared, or two different units in a sum, a comparison, an argument or a result | compiler | `T0610_units_added` |
+| `T0611` | `using` with a value that nothing closes | compiler | `T0611_using_without_close` |
 | `T0612` | a `query` names a column that its rows do not have, that two of its tables have, or that is also a name of the program; or sums where one row is looked at | compiler | `T0612_query_column` |
+| `T0613` | a function declared `-> never` whose last statement may come back | compiler | `T0613_never_comes_back` |
+| `T0614` | a variable made `undefined` that may be read before it has a value | compiler | `T0614_undefined_read` |
 | `T0900` | construct outside the fragment of the chosen target | ltarget | - |
 | `T0901` | source outside the kernel fragment for a bare-metal target | ltarget | - |
 | `T0902` | the lumec front end rejected the source (its diagnostic follows); on `wasm32-web-dom`: the program needs what a page does not have (processes, sockets of the system, hardware) | ltarget, lwasm | - |

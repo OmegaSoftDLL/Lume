@@ -12,18 +12,29 @@ ulimit -s unlimited 2>/dev/null || ulimit -s 524288 2>/dev/null || ulimit -s 655
 # (tests/harness/discover.src, with tests/EXCEPTIONS.txt for what is not run), in the parts trust, memory, code, library, outside and
 # outside-programs, in that order. `run.sh base`: the older sections, and the check that no test is left out. `run.sh PART`: that part
 # alone, with the tools of LUME_BIN_DIR or build/bin, which a run of `base` or a build leaves there. `run.sh list`: what would run, per
-# part, nothing is run. Each part prints its own summary and the exit status is its own. LUME_BATTERY_MORE adds request lines of
+# part, nothing is run. `run.sh check`: only the check that no test is left out, as `base` ends with it. `run.sh found`: only the tests
+# found by folder that the older sections do not run, with the counts added as `all` adds them. Each part prints its own summary and the exit status is its own. LUME_BATTERY_MORE adds request lines of
 # discover.src (`@only GLOB`, `@limit SECONDS`, `@out DIR`), with `;` between them.
 part=${1:-all}
 battery() {
     # battery PART MODE BASE: the discovery over the whole repository; its lines go to standard output, its exit status is the answer
     (cd ../.. && LUME_BATTERY="@root $(pwd);@part $1;@mode $2;@base $3${LUME_BATTERY_MORE:+;$LUME_BATTERY_MORE}" ./lume run tests/harness/discover.src </dev/null)
 }
+battery_found() {
+    # battery_found FILE: everything found by folder that the older sections do not run; its lines go to standard output and to FILE.
+    # It leaves the exit status in _brc and what the parts counted in _bp (passed), _bf (failed), _bs (skipped)
+    { LUME_BIN="${LUME_BIN:-$(cd ../.. && pwd)/build/bin/lume_driver}" battery all run yes 2>&1; echo "$?" >"$1.rc"; } | tee "$1"
+    _brc=$(cat "$1.rc" 2>/dev/null || echo 1)
+    _bp=$(awk '/^part [a-z-]+: [0-9]+ passed, [0-9]+ failed, [0-9]+ skipped/ { p += $3; f += $5; s += $7 } END { printf "%d %d %d", p, f, s }' "$1")
+    _bf=${_bp#* }; _bs=${_bf#* }; _bf=${_bf% *}; _bp=${_bp%% *}
+}
 case "$part" in
     all|base) ;;
     list) battery all list no; exit $? ;;
+    check) battery all list yes; exit $? ;;
+    found) mkdir -p ../../build/battery; battery_found ../../build/battery/found.out; echo "found by folder: $_bp passed, $_bf failed, $_bs skipped (exit status $_brc)"; [ "$_brc" = 0 ] && [ "$_bf" = 0 ]; exit $? ;;
     trust|memory|code|library|outside|outside-programs) battery "$part" run no; exit $? ;;
-    *) echo "usage: run.sh [all|base|trust|memory|code|library|outside|outside-programs|list]" >&2; exit 2 ;;
+    *) echo "usage: run.sh [all|base|check|found|trust|memory|code|library|outside|outside-programs|list]" >&2; exit 2 ;;
 esac
 
 BIN=./lume0
@@ -687,10 +698,6 @@ DEPMAIN
     [ "$(wc -c <"$ntmp/acmp.lz")" -lt "$(($(wc -c <../../compiler/stage1/lumec.src) / 2))" ] || acmpf=1
     if [ "$acmpf" = 0 ]; then ok "compactor: a secret never reaches it ([C0009], secret arena), @bound rejects it ([V0002]), corrupt data stops"; else bad "compactor: fail-closed gates"; cat "$ntmp/acmp_sp.err" "$ntmp/acmp_bp.err" "$ntmp/acmp_sa.err" "$ntmp/acmp_pc.err" 2>/dev/null | tail -n 5; fi
     # the same answers as when every value was a cell: digests of all operations over the boundary values of the word
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/value_matrix_ok.src -o "$ntmp/value_matrix_ok.elf" 2>"$ntmp/vm_build.err"
-    if "$ntmp/value_matrix_ok.elf" 2>&1 | diff -u ../../tests/memory/value_matrix_ok.expected - >"$ntmp/vm.diff"; then ok "values: every operation over the boundary values of the word gives the digests of the cell representation"; else bad "values: value_matrix_ok.src"; head -8 "$ntmp/vm.diff"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/value_edges_ok.src -o "$ntmp/value_edges_ok.elf" 2>"$ntmp/ve_build.err"
-    if "$ntmp/value_edges_ok.elf" 2>&1 | diff -u ../../tests/memory/value_edges_ok.expected - >"$ntmp/ve.diff"; then ok "values: subtraction across 63 bits, quantifiers at the top of int, NUL bytes in order and match"; else bad "values: value_edges_ok.src"; head -8 "$ntmp/ve.diff"; fi
     edgef=0
     LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/chr_range_fail.src -o "$ntmp/chr_range_fail.elf" 2>"$ntmp/crf_build.err" || edgef=1
     "$ntmp/chr_range_fail.elf" >"$ntmp/crf.out" 2>"$ntmp/crf.err"; crf_rc=$?
@@ -721,9 +728,6 @@ DEPMAIN
     LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_budget_fail.src -o "$ntmp/arena_budget_fail.elf" 2>"$ntmp/abg_build.err" || memno "$LINENO"
     "$ntmp/arena_budget_fail.elf" >"$ntmp/abg.out" 2>"$ntmp/abg.err"; abg_rc=$?
     if [ "$abg_rc" != 12 ] || ! grep -q "capacity exceeded" "$ntmp/abg.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_nopin_ok.src -o "$ntmp/arena_nopin_ok.elf" 2>"$ntmp/ap_build.err" || memno "$LINENO"
-    "$ntmp/arena_nopin_ok.elf" >"$ntmp/ap.out" 2>"$ntmp/ap.err"; ap_rc=$?
-    if [ "$ap_rc" != 0 ] || [ "$(cat "$ntmp/ap.out")" != 1000000 ]; then memno "$LINENO"; fi
     LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/gc_cap_ok.src -o "$ntmp/gc_cap_ok.elf" 2>"$ntmp/gcc_build.err" || memno "$LINENO"
     LUME_HEAP_CAP=32m "$ntmp/gc_cap_ok.elf" >"$ntmp/gcc.out" 2>"$ntmp/gcc.err"; gcc_rc=$?
     if [ "$gcc_rc" != 0 ] || [ "$(cat "$ntmp/gcc.out")" != 10000000 ]; then memno "$LINENO"; fi
@@ -731,12 +735,6 @@ DEPMAIN
     if [ "$gco_rc" != 12 ] || ! grep -q "heap cap exceeded" "$ntmp/gco.err"; then memno "$LINENO"; fi
     LUME_GC=bogus "$ntmp/gc_cap_ok.elf" >"$ntmp/gcb.out" 2>"$ntmp/gcb.err"; gcb_rc=$?
     if [ "$gcb_rc" != 12 ] || ! grep -q "invalid LUME_GC" "$ntmp/gcb.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/gc_frag_cap_ok.src -o "$ntmp/gc_frag_cap_ok.elf" 2>"$ntmp/gfc_build.err" || memno "$LINENO"
-    LUME_HEAP_CAP=16m "$ntmp/gc_frag_cap_ok.elf" >"$ntmp/gfc.out" 2>"$ntmp/gfc.err" || memno "$LINENO"
-    if [ "$(cat "$ntmp/gfc.out")" != 1000 ]; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_cap_ok.src -o "$ntmp/arena_cap_ok.elf" 2>"$ntmp/acp_build.err" || memno "$LINENO"
-    LUME_HEAP_CAP=64m "$ntmp/arena_cap_ok.elf" >"$ntmp/acp.out" 2>"$ntmp/acp.err" || memno "$LINENO"
-    if [ "$(cat "$ntmp/acp.out")" != 7 ]; then memno "$LINENO"; fi
     LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/dir_race_ok.src -o "$ntmp/dir_race_ok.elf" 2>"$ntmp/drc_build.err" || memno "$LINENO"
     mkdir -p "$ntmp/racedir"
     ( i=0; while [ "$i" -lt 2000 ] && [ ! -e "$ntmp/racedir.stop" ]; do : > "$ntmp/racedir/entry_with_a_long_enough_name_$i"; i=$((i+1)); done ) &
@@ -744,16 +742,12 @@ DEPMAIN
     "$ntmp/dir_race_ok.elf" "$ntmp/racedir" >"$ntmp/drc.out" 2>"$ntmp/drc.err"; drc_rc=$?
     : > "$ntmp/racedir.stop"; wait "$drc_pid"
     if [ "$drc_rc" != 0 ] || [ "$(cat "$ntmp/drc.out")" != 4000 ]; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/values_ok.src -o "$ntmp/values_ok.elf" 2>"$ntmp/val_build.err" || memno "$LINENO"
-    "$ntmp/values_ok.elf" 2>&1 | diff -u ../../tests/memory/values_ok.expected - >/dev/null || memno "$LINENO"
     LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/type_error_fail.src -o "$ntmp/type_error_fail.elf" 2>"$ntmp/te_build.err" || memno "$LINENO"
     "$ntmp/type_error_fail.elf" >"$ntmp/te.out" 2>"$ntmp/te.err"; te_rc=$?
     if [ "$te_rc" != 3 ] || ! grep -q "needs a string" "$ntmp/te.err"; then memno "$LINENO"; fi
     LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/div_zero_fail.src -o "$ntmp/div_zero_fail.elf" 2>"$ntmp/dz_build.err" || memno "$LINENO"
     "$ntmp/div_zero_fail.elf" >"$ntmp/dz.out" 2>"$ntmp/dz.err"; dz_rc=$?
     if [ "$dz_rc" != 3 ] || ! grep -q "division by zero" "$ntmp/dz.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/int_wrap_ok.src -o "$ntmp/int_wrap_ok.elf" 2>"$ntmp/iw_build.err" || memno "$LINENO"
-    "$ntmp/int_wrap_ok.elf" 2>&1 | diff -u ../../tests/memory/int_wrap_ok.expected - >/dev/null || memno "$LINENO"
     for ovf_expr in 'big() + 1' '0 - big() - 2' 'big() * 2'; do
         printf 'fn big() = 9223372036854775807\nprint %s\n' "$ovf_expr" >"$ntmp/ovf.src"
         "$ntmp/lc" <"$ntmp/ovf.src" >"$ntmp/ovf.s" 2>"$ntmp/ovf.cerr" || memno "$LINENO"
@@ -768,11 +762,8 @@ DEPMAIN
         if [ "$dt_rc" != 3 ] || ! grep -q "$dt_want" "$ntmp/dt.err"; then memno "$LINENO"; fi
         dt_args="$dt_args x"
     done
-    #@covers tests/memory/bool_ok.src tests/memory/handler_lowering_ok.src tests/memory/hof_only_ok.src tests/memory/slicen_ok.src tests/memory/rec_update_ok.src tests/memory/shadow_call_ok.src tests/memory/pattern_int_ok.src tests/memory/comptime_limits_ok.src tests/memory/toint_ok.src
-    for ok_t in bool_ok handler_lowering_ok hof_only_ok slicen_ok rec_update_ok shadow_call_ok pattern_int_ok comptime_limits_ok toint_ok; do
-        LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/$ok_t.src -o "$ntmp/$ok_t.elf" 2>"$ntmp/$ok_t.berr" || memno "$LINENO"
-        "$ntmp/$ok_t.elf" 2>&1 | diff -u ../../tests/memory/$ok_t.expected - >/dev/null || memno "$LINENO"
-    done
+    # the programs of tests/memory with an expected output beside them (NAME.expected) are built, started and compared by the discovery
+    # (tests/harness/discover.src), on every system, in the part `memory`: no line here names them
     for fl_t in "string_index_fail:string index out of bounds" "string_index_neg_fail:string index out of bounds" "index_type_fail:this needs an integer" "at_type_fail:this needs an integer" "slice_type_fail:this needs an integer" "toint_overflow_fail:integer overflow"; do
         fl_n=${fl_t%%:*}; fl_m=${fl_t#*:}
         LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/$fl_n.src -o "$ntmp/$fl_n.elf" 2>"$ntmp/$fl_n.berr" || memno "$LINENO"
@@ -785,15 +776,9 @@ DEPMAIN
     LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/rec_update_fail.src -o "$ntmp/rec_update_fail.elf" 2>"$ntmp/ruf.berr" || memno "$LINENO"
     "$ntmp/rec_update_fail.elf" >"$ntmp/ruf.out" 2>"$ntmp/ruf.err"; ruf_rc=$?
     if [ "$ruf_rc" != 3 ] || ! grep -q "has no field" "$ntmp/ruf.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/fn_values_ok.src -o "$ntmp/fn_values_ok.elf" 2>"$ntmp/fv_build.err" || memno "$LINENO"
-    "$ntmp/fn_values_ok.elf" 2>&1 | diff -u ../../tests/memory/fn_values_ok.expected - >/dev/null || memno "$LINENO"
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/closures_ok.src -o "$ntmp/closures_ok.elf" 2>"$ntmp/cl_build.err" || memno "$LINENO"
-    "$ntmp/closures_ok.elf" 2>&1 | diff -u ../../tests/memory/closures_ok.expected - >/dev/null || memno "$LINENO"
     LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/closure_arity_fail.src -o "$ntmp/closure_arity_fail.elf" 2>"$ntmp/cla_build.err" || memno "$LINENO"
     "$ntmp/closure_arity_fail.elf" >"$ntmp/cla.out" 2>"$ntmp/cla.err"; cla_rc=$?
     if [ "$cla_rc" != 3 ] || ! grep -q "not a function of that many arguments" "$ntmp/cla.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_ok.src -o "$ntmp/list_index_ok.elf" 2>"$ntmp/li_build.err" || memno "$LINENO"
-    "$ntmp/list_index_ok.elf" 2>&1 | diff -u ../../tests/memory/list_index_ok.expected - >/dev/null || memno "$LINENO"
     LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_fail.src -o "$ntmp/list_index_fail.elf" 2>"$ntmp/lif_build.err" || memno "$LINENO"
     "$ntmp/list_index_fail.elf" >"$ntmp/lif.out" 2>"$ntmp/lif.err"; lif_rc=$?
     if [ "$lif_rc" != 3 ] || ! grep -q "out of bounds" "$ntmp/lif.err"; then memno "$LINENO"; fi
@@ -1777,8 +1762,9 @@ EOF
     if grep -q '"ok":true' "$ntmp/gc_proof.out" && grep -q '"kernel_verified":true' "$ntmp/gc_proof.out" && [ -n "$_gp" ] && [ "${_gp% *}" = "${_gp#* }" ] && [ "${_gp% *}" -ge 110 ]; then ok "the collector: ${_gp% *} obligations of gc_proof.src proven and checked by the kernel (lume certify)"; else bad "the collector: lume certify compiler/stage1/gc_proof.src"; tail -c 600 "$ntmp/gc_proof.out"; fi
     ## the memory of a kernel on the machine (QEMU starts each kernel when there is one, the images are built and checked without it), the bound
     ## of a stack that lstack proves, and the image of a kernel for each of its targets: each gate builds its programs and ends with its verdict
-    #@covers tests/harness/kernel_memory_gate.src tests/harness/stack_bound_gate.src tests/harness/kernel_targets_gate.src
-    for gate in kernel_memory_gate stack_bound_gate kernel_targets_gate; do
+    ## (the memory of a kernel, tests/harness/kernel_memory_gate.src, is run by the discovery, which reads from its output which kernels it started)
+    #@covers tests/harness/stack_bound_gate.src tests/harness/kernel_targets_gate.src
+    for gate in stack_bound_gate kernel_targets_gate; do
         (cd ../.. && LUME_BIN_DIR="$ntmp" LUME_BIN="$(pwd)/build/bin/lume_driver" LUME_LSTACK="$(pwd)/build/bin/lstack" ./lume run tests/harness/$gate.src) >"$ntmp/$gate.out" 2>&1
         if [ $? = 0 ] && tail -n 1 "$ntmp/$gate.out" | grep -q "GATE: OK$"; then ok "$gate: $(grep -c '^  ok ' "$ntmp/$gate.out") cases$(grep 'kernels started\|no kernel was started' "$ntmp/$gate.out" | head -n 1 | sed 's/^ */, /')"; else bad "$gate"; grep -v '^  ok ' "$ntmp/$gate.out" | tail -n 12 | cut -c1-600; fi
     done
@@ -1822,15 +1808,8 @@ EOF
     "$ntmp/par_os_ok.elf" >"$ntmp/par_os.out" 2>>"$ntmp/par_os.err"
     if [ "$(cat "$ntmp/par_os.out")" = "par_os=ok distinct_pids=1 val1=21 val2=42 sum=63 map_sum=60 atomic=142" ]; then ok "phase-3 Track S (#193) & K7: real OS multi-process parallelism (fork+pipe+waitpid with distinct kernel PIDs) & hardware atomics (lock xaddq + spinlocks)"; else bad "phase-3 Track S (#193) & K7: real OS multi-process parallelism & hardware atomics"; cat "$ntmp/par_os.err" "$ntmp/par_os.out" 2>/dev/null; fi
 
-    # indexing, count and immediates on the kernel runtime, without an operating system underneath
-    LUME_BIN_DIR="$ntmp" ../../lume compile ../../tests/memory/freestanding_values_ok.src >"$ntmp/fsv.s" 2>"$ntmp/fsv.err"
-    "$ntmp/lasm" <"$ntmp/fsv.s" >"$ntmp/fsv.img" 2>>"$ntmp/fsv.err"
-    if command -v qemu-system-x86_64 >/dev/null 2>&1; then
-        timeout 15s qemu-system-x86_64 -drive format=raw,file="$ntmp/fsv.img" -serial stdio -display none -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 2>/dev/null | tr -d '\r' >"$ntmp/fsv.out" || true
-        if [ "$(tr '\n' ',' <"$ntmp/fsv.out")" = "20116,0,8," ]; then ok "values: xs[i], s[i] and count on the freestanding runtime, in QEMU"; else bad "values: freestanding_values_ok.src"; head -5 "$ntmp/fsv.out" "$ntmp/fsv.err"; fi
-    else
-        skip "values: freestanding_values_ok.src (no qemu-system-x86_64)"
-    fi
+    # indexing, count and immediates on the kernel runtime, without an operating system underneath (tests/memory/freestanding_values_ok.src):
+    # the memory gate of the kernels starts it in QEMU with the others (tests/harness/kernel_memory_gate.src, run by the discovery)
     # 7. Stage 5 Systems & Kernels (#227 K0-K9 & #193 Bare-Metal SMP): Real Bare-Metal x86-64 `lume-os` SMP Kernel Image Booting in QEMU (`-smp 2`):
     LUME_BIN_DIR="$ntmp" ../../lume compile ../../examples/apps/lume_os/kernel_qemu.src >"$ntmp/kernel_qemu.s" 2>"$ntmp/kernel_qemu.err"
     _krn_syscalls=$(grep -c '^[[:space:]]*syscall$' "$ntmp/kernel_qemu.s" || true)
@@ -2517,10 +2496,7 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
         battery all list yes >"$ntmp/battery.out" 2>&1; _brc=$?
         if [ "$_brc" = 0 ] && grep -q '^DISCOVERY: OK$' "$ntmp/battery.out"; then ok "no test is left out: $(grep '^of [0-9]* tests' "$ntmp/battery.out")"; else bad "tests left out, or tests/EXCEPTIONS.txt names what is not there"; grep -v '^  ' "$ntmp/battery.out" | tail -n 60 | cut -c1-400; fi
     else
-        { LUME_BIN="$(cd ../.. && pwd)/build/bin/lume_driver" battery all run yes 2>&1; echo "$?" >"$ntmp/battery.rc"; } | tee "$ntmp/battery.out"
-        _brc=$(cat "$ntmp/battery.rc" 2>/dev/null || echo 1)
-        _bp=$(awk '/^part [a-z-]+: [0-9]+ passed, [0-9]+ failed, [0-9]+ skipped/ { p += $3; f += $5; s += $7 } END { printf "%d %d %d", p, f, s }' "$ntmp/battery.out")
-        _bf=${_bp#* }; _bs=${_bf#* }; _bf=${_bf% *}; _bp=${_bp%% *}
+        LUME_BIN="$(cd ../.. && pwd)/build/bin/lume_driver" battery_found "$ntmp/battery.out"
         pass=$((pass+_bp)); fail=$((fail+_bf)); skip=$((skip+_bs))
         if [ "$_brc" != 0 ] && [ "$_bf" = 0 ]; then bad "the tests found by folder: exit status $_brc with no failure counted"; fi
     fi

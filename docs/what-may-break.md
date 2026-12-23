@@ -33,6 +33,10 @@ Since 2026.51.28.
 - `lume pkg ... -- x` and `lume evolve ... -- x`: the driver stops reading at `--` there too; the words go to the tests these commands start.
 - `lume fmt FILE` of a file with a lex or parse error writes one line `FILE:LINE:COL: CODE: message` on stderr and nothing on stdout. A script that read the JSON reply it printed before (`{"ok":false,"diagnostics":[..]}`) gets it from `lume check --json FILE`.
 - `lume test compiler/stage1/confine.src --own` and the confined tests of lchameleon.src count as skipped what they counted as passed on a machine that cannot run them; with `--no-skip` such a test fails.
+- An `_ok` program with no `fn test_` needs its expected output: `NAME.expected` beside it, or an `@expected` line in `tests/EXCEPTIONS.txt`. Without one the battery fails and names the file ("a program with no test function and no expected output"); before, it was enough that some line of `run.sh` named it.
+- `@covered GLOB | RUNNER` for a file a gate or a self-test runs is now `@ran GLOB | RUNNER`, and the runner must write `  ran PATH` (two spaces in front) for every such file it really ran, or `  not run PATH (why)`. A runner that names a file only in its text fails: "it is the runner of files it did not say it ran".
+- `tests/harness/discover.src` answers 2 and runs nothing when a line of its request (`LUME_BATTERY`, or standard input) is not one of its words; before, such a line was passed over.
+- `run.sh memory` and `run.sh base` no longer build `value_matrix_ok`, `value_edges_ok`, `values_ok`, `int_wrap_ok`, `fn_values_ok`, `closures_ok`, `list_index_ok`, `arena_nopin_ok`, `gc_frag_cap_ok`, `arena_cap_ok`, the nine programs of the old `for ok_t` loop and `freestanding_values_ok` themselves: a script that counted the `ok` lines of those sections sees them under `== part memory` instead. `kernel_memory_gate` left the loop of gates of the older sections for the same reason.
 
 ## 2026.51.28
 

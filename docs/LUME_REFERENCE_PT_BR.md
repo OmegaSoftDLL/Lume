@@ -366,7 +366,7 @@ pelo gate dos exemplos a cada versao.
 | `A0003` | valor de uma funcao `extern "c"` ou de `llm fn` chega sem verificacao ao resultado de `pub fn` ou a um destino confiavel (`let n = f(x) in verify(n, n >= 0)`, ou um `if` sobre ele) | analisador | `A0003_unverified_ai_value` |
 | `A0004` | patch semantico de AST com funcao inexistente ou expressao malformada | lume agent patch | - |
 | `C0001` | interno: construcao sem traducao (chamada por valor dentro de contrato) | compilador | - |
-| `C0002` | interno: nome sem valor na geracao de codigo | compilador | - |
+| `C0002` | nome sem valor onde o codigo e gerado: o nome de um tipo escrito onde se espera um valor (`print int`) | compilador | `C0002_type_name_as_value` |
 | `C0009` | desvio ou match sobre valor secreto (vazamento por tempo) | analisador | `C0009_secret_branch` |
 | `C0010` | codigo emitido de funcao `@secret` desvia, divide ou le fora do seu quadro | ltv (lume tv) | - |
 | `C0011` | o que um kernel de tempo constante (`@secret` + `@no_alloc`) nao traduz sem desvios | compilador | `C0011_secret_kernel_shift` |
@@ -469,14 +469,15 @@ pelo gate dos exemplos a cada versao.
 | `R0209` | um nome que esconderia uma variavel que o bloco muda, ou um nome que nao pode mudar ali (um `var` do nivel de cima atribuido numa funcao: use uma `cell`, ou um parametro e um resultado) | compilador | `R0209_hides_a_variable`, `R0209_var_of_the_top_level` |
 | `R0210` | um argumento ou uma parte por um nome que nao existe, dado duas vezes, ou antes de um por posicao | compilador | `R0210_no_such_parameter` |
 | `R0211` | `type T = schema "arquivo"` com um arquivo que falta, nao serve ou tem mais de um tipo | driver | `R0211_schema_file` |
+| `R0300` | `lume agent` (e a sessao interativa) perguntado sobre um arquivo que usa um modulo que nao foi achado: nao ha programa sobre o qual responder | lume agent | `R0300_agent_module_not_found` |
 | `S0001` | spawn fora de scope, ou capturando valor nao Send ou `var` (um rc numa tarefa, tambem dentro de um registro, lista ou closure: use arc) | compilador | `S0001_spawn_captures_var` |
 | `T0001` | erro de tipo (argumento, ramo ou retorno de outro tipo) | compilador | `T0001_type_error` |
 | `T0300` | formas de tensor que nao concordam | compilador | `T0300_tensor_shape` |
 | `T0400` | impl sem um metodo do trait | compilador | `T0400_impl_missing_method` |
 | `T0401` | metodo chamado em tipo sem impl | compilador | `T0401_method_without_impl` |
 | `T0404` | dois impls de um metodo para tipos que sao o mesmo valor quando o programa roda (`distinct`, `mod N`, a base deles): um valor `dyn` nao seria distinguido | compilador | `T0404_dyn_same_value` |
-| `T0402` | metodo do impl que nao esta no trait | compilador | - |
-| `T0403` | metodo do impl com tipos diferentes do trait | compilador | - |
+| `T0402` | metodo do impl que nao esta no trait | compilador | `T0402_method_not_in_trait` |
+| `T0403` | metodo do impl com tipos diferentes do trait | compilador | `T0403_method_parameter_type` |
 | `T0500` | funcao generica de let usada em tipo incompativel | compilador | `T0500_polymorphic_let_misuse` |
 | `T0601` | condicao de `if` que nao e bool | compilador | `T0601_int_condition` |
 | `T0602` | bool devolvido onde se declarou int, ou o contrario | compilador | `T0602_bool_returned_as_int` |
@@ -486,10 +487,12 @@ pelo gate dos exemplos a cada versao.
 | `T0606` | ramos de `if` / `match` de tipos diferentes | compilador | `T0606_branch_types` |
 | `T0607` | `requires` / `ensures` / law que nao e bool | compilador | `T0607_clause_not_bool` |
 | `T0608` | valor fora do tipo declarado: `u8`, `i16`, um tipo de faixa, `[T; n]` | compilador, ou o programa ao rodar | - |
-| `T0609` | `as` para um tipo sem conversao | compilador | - |
-| `T0610` | unidade de medida nao declarada, ou duas unidades diferentes numa soma, comparacao, argumento ou resultado | compilador | - |
-| `T0611` | `using` com um valor que nada fecha | compilador | - |
+| `T0609` | `as` para um tipo sem conversao | compilador | `T0609_as_into_record` |
+| `T0610` | unidade de medida nao declarada, ou duas unidades diferentes numa soma, comparacao, argumento ou resultado | compilador | `T0610_units_added` |
+| `T0611` | `using` com um valor que nada fecha | compilador | `T0611_using_without_close` |
 | `T0612` | um `query` com uma coluna que as linhas nao tem, que duas tabelas tem, ou que tambem e um nome do programa; ou que soma onde se olha uma linha so | compilador | `T0612_query_column` |
+| `T0613` | funcao declarada `-> never` cujo ultimo comando pode voltar | compilador | `T0613_never_comes_back` |
+| `T0614` | variavel criada `undefined` que pode ser lida antes de ter valor | compilador | `T0614_undefined_read` |
 | `T0900` | construcao fora do fragmento do alvo escolhido | ltarget | - |
 | `T0901` | fonte fora do fragmento de kernel para alvo bare-metal | ltarget | - |
 | `T0902` | o front end lumec recusou a fonte (o diagnostico segue); em `wasm32-web-dom`: o programa precisa do que uma pagina nao tem (processos, sockets do sistema, hardware) | ltarget, lwasm | - |
