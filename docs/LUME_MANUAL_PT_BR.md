@@ -742,11 +742,15 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                    `net_tcp_accept_now(l)` (uma conexao que espera no socket de escuta, -11 se nao ha nenhuma; nunca
                    espera, mesmo com varios processos no mesmo socket, caso em que `net_tcp_accept` pode esperar
                    para sempre no Windows).
-                   `net_tcp_abort(fd)` (fecha na hora: o outro lado ve um reset, e nenhuma porta fica ocupada por minutos).
+                   `net_tcp_abort(fd)` (fecha na hora: o outro lado ve um reset, e nenhuma porta fica ocupada por minutos; 0 quando fd nao e socket).
+                   `net_close` e `net_tcp_abort` respondem 1 quando fecharam e 0 quando o numero nao e um descritor aberto (-1, ou ja fechado).
                    Um laco atendendo muitos clientes: `net_set_nonblocking(fd, ligado)`, `net_send_some(fd, dados)`
                    (bytes aceitos, 0 com o buffer cheio, -1 no erro; sem SIGPIPE), `net_recv_some(fd, max)` -> n > 0 /
                    0 fechado / -2 nada agora / -1 erro, `epoll_add(ep, fd, tag, eventos)`, `epoll_mod`,
                    `epoll_del(ep, fd)`, `epoll_wait_ev(ep, ms)` -> tag (-1 sem nada) e eventos (`epoll_in()`, `epoll_out()`)
+                   Um socket sem epoll: `net_wait(fd, eventos, ms)` -> os eventos prontos, 0 quando nenhum veio em ms
+                   (0 olha, abaixo de 0 espera); um socket que nao e um (-1 de uma conexao que falhou, um numero
+                   fechado) responde `epoll_err()` na hora. `net_tcp_accept_now(-1)` e -9, nunca "nada agora"
                    Connect sem travar o laco: `net_tcp_connect_start(ip, porta)` (fd na hora, connect em andamento;
                    -1 no erro imediato), espere `epoll_out()`, depois `net_tcp_connect_result(fd)` -> 0 conectado,
                    senao o numero do erro (111 recusado, 110 tempo esgotado)
@@ -2344,7 +2348,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
 `[--x <value>]` recebe um valor (`--x v` ou `--x=v`). `lume <comando> --help` imprime a linha do comando e
 `lume help --json` imprime a tabela completa em JSON.
 
-  lume --version|version    [stable]
+  lume --version|version [--json]    [stable]
   lume --help|-h|help [--json] [--all] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
   lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us|ai|for)    [stable]
   lume describe|--describe [--json]    [experimental]

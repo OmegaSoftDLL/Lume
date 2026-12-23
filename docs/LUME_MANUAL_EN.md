@@ -754,11 +754,15 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             `dns_tcp_connect_timeout(host, port, ms)`. Written in Lume on the two primitives below.
             `net_tcp_accept_now(l)` (a connection that waits on the listener, -11 when none does; it never waits, also when
             several processes share the listener, where `net_tcp_accept` may wait for ever on Windows).
-            `net_tcp_abort(fd)` (closes at once: the other side sees a reset, and no port stays in use for minutes).
+            `net_tcp_abort(fd)` (closes at once: the other side sees a reset, and no port stays in use for minutes; 0 when fd is no socket).
+            `net_close` and `net_tcp_abort` answer 1 when they closed and 0 when the number is no open descriptor (-1, or closed before).
             One loop serving many clients: `net_set_nonblocking(fd, on)`, `net_send_some(fd, data)` (bytes taken,
             0 when the buffer is full, -1 on error; no SIGPIPE), `net_recv_some(fd, max)` -> n > 0 / 0 closed /
             -2 nothing now / -1 error, `epoll_add(ep, fd, tag, events)`, `epoll_mod`, `epoll_del(ep, fd)`,
             `epoll_wait_ev(ep, ms)` -> tag (-1 on timeout) and events (`epoll_in()`, `epoll_out()`, err, hup)
+            One socket without an epoll: `net_wait(fd, events, ms)` -> the events that are ready, 0 when none came
+            within ms (0 looks, below 0 waits); a socket that is not one (-1 of a connection that failed, a
+            closed number) answers `epoll_err()` at once. `net_tcp_accept_now(-1)` is -9, never "nothing now"
             Connect without blocking the loop: `net_tcp_connect_start(ip, port)` (fd at once, connect under way;
             -1 on an immediate error), wait for `epoll_out()`, then `net_tcp_connect_result(fd)` -> 0 up, else
             the error number (111 refused, 110 timed out)
@@ -2368,7 +2372,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
 `[--x <value>]` takes a value (`--x v` or `--x=v`). `lume <command> --help` prints the line of one command and
 `lume help --json` prints the whole table as JSON.
 
-  lume --version|version    [stable]
+  lume --version|version [--json]    [stable]
   lume --help|-h|help [--json] [--all] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
   lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us|ai|for)    [stable]
   lume describe|--describe [--json]    [experimental]

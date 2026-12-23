@@ -4,9 +4,13 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes only. When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
-## After 2026.51.27
+## 2026.51.28
+
+Since 2026.51.27.
 
 - `net_wait` of a closed socket number answered 32 on Linux (the system's own bit for a number that is no descriptor); it answers `epoll_err()` now. `net_tcp_accept_now` of a negative number answers -9 (it was -11, "no connection now", on Linux, and -22 on Windows): a loop that went on for ever on -11 ends now.
+- `net_close(fd)` and `net_tcp_abort(fd)` answer 0 when fd is no open descriptor (a negative number such as the -1 of a refused connection, or a number closed before); they answered 1 for anything. A program that added the answers up, or tested `== 1` after closing twice, sees the 0.
+- `password_verify` answers false for a bcrypt hash of cost 17 to 31 without computing it (such a hash was computed, in minutes to days). Where hashes of such a cost are real, call `password_verify_max(stored, pw, 31)`.
 - `lume --version` prints a second line in an installation (`delivery <version> (<hash>), channel <names>`). The first line is as it was; a script that compared the whole output with one line reads the first line now.
 
 ## 2026.51.27
