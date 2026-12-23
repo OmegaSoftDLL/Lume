@@ -277,6 +277,7 @@ fn __gc_sweep(sp) =
     let r2 = __gc_sweep_reset(sym_addr("__gc_cls2"), 86) in
     let run = store64(sym_addr("__gc_run"), 0 - 1) in
     let se = store64(sym_addr("__gc_swe"), load64(sym_addr("__gc_nchunks"))) in
+    let rm = __gc_room(0) in
     let used = __gc_sweep_loop(0, 0) in
     let fl = __gc_flush(load64(sym_addr("__gc_nchunks"))) in
     let ac = store64(sym_addr("__gc_acc"), load64(sym_addr("__gc_acc")) + load64(sym_addr(".Lrt_heap_used")) - used) in
@@ -429,8 +430,8 @@ fn __gc_sweep_zero_tab(tab, i, rc) =
         let z = store64(tab + i * 8, 0) in
         __gc_sweep_zero_tab(tab, i + 1, rc - 1)
 
-## flush the open run of free chunks [run, cur): keep (lazily zeroed, counted in __gc_rfree) as many as the limit
-## allows, hand the rest back to the kernel with madvise(MADV_DONTNEED). A set heap cap skips the keep path.
+## flush the open run of free chunks [run, cur): keep (written with zeros, counted in __gc_rfree) as many as the limit
+## of the next collection allows (__gc_room), hand the rest back to the kernel with madvise(MADV_DONTNEED). A set heap cap skips the keep path.
 fn __gc_flush(cur) =
     let run = load64(sym_addr("__gc_run")) in
     if run < 0 then
@@ -465,8 +466,66 @@ fn __gc_flush_keep(total) =
     if load64(sym_addr(".Lrt_heap_cap")) != 0 then
         0
     else
-        let avail = bit_shr(if load64(sym_addr("__gc_ph")) != 0 then load64(sym_addr("__gc_lim0")) else load64(sym_addr("__gc_limit")), 16) - load64(sym_addr("__gc_rfree")) in
-        gcr_keep(avail, total)
+        gcr_keep(bit_shr(load64(sym_addr("__gc_lim0")), 16) - load64(sym_addr("__gc_rfree")), total)
+
+## How many free chunks stay with the process is decided before the sweep, from what the marking left alive (ledger 616 q): as many as the
+## limit of the NEXT collection holds (gcr_limit of the bytes alive; __gc_lim0 keeps it for __gc_flush). It was the limit of the collection that
+## had just run: a program that let go of 256 MiB kept all of it, written with zeros, and nothing went back to the system. `more` is what was
+## allocated since a collection in pieces began. When more chunks are kept from earlier collections than that (the heap has shrunk), the
+## lowest free chunks stay, as many as the limit holds (the allocator takes the lowest first), and the free ones above them go back. Only
+## then: a chunk that goes back and is kept again later costs a fault at every page when it is written with zeros, so the chunks of a
+## program that goes on at the same size are left as they are. A set heap cap keeps none.
+fn __gc_room(more) =
+    let n = load64(sym_addr("__gc_nchunks")) in
+    let alive = __gc_alive(0, n, 0) + more in
+    let lim = gcr_limit(alive, load64(sym_addr("__gc_step"))) in
+    let a = store64(sym_addr("__gc_lim0"), lim) in
+    let want = (if load64(sym_addr(".Lrt_heap_cap")) != 0 then 0 else bit_shr(lim, 16)) in
+    if load64(sym_addr("__gc_rfree")) <= want then
+        0
+    else
+        let t = __gc_trim(__gc_keep_to(0, n, want), n, 0 - 1) in
+        store64(sym_addr("__gc_rfree"), want)
+## the bytes the sweep will find alive: the same sum as __gc_sweep_loop makes (a chunk taken during a collection in pieces is not in it)
+fn __gc_alive(i, n, used) =
+    if i >= n then
+        used
+    else
+        let e = load64(load64(sym_addr("__gc_tab")) + i * 8) in
+        if e == 0 or e < 0 then
+            __gc_alive(i + 1, n, used)
+        else if __gci_born(i) != 0 then
+            __gc_alive(i + 1, n, used)
+        else
+            __gc_alive_at(i, n, used, e, i * 65536 + load64(sym_addr("__gc_lo")))
+fn __gc_alive_at(i, n, used, e, base) =
+    if e == 2 then
+        __gc_alive(i + (if load64(base + 56) > 0 then load64(base + 56) else 1), n, if gcr_dead(load64(base + 48)) then used else used + load64(base))
+    else
+        __gc_alive(i + 1, n, used + load64(base + 48) * load64(base))
+## the chunk where the first `left` free chunks end
+fn __gc_keep_to(i, n, left) =
+    if left <= 0 or i >= n then
+        i
+    else if load64(load64(sym_addr("__gc_tab")) + i * 8) == 0 then
+        __gc_keep_to(i + 1, n, left - 1)
+    else
+        __gc_keep_to(i + 1, n, left)
+## a free chunk that went back to Windows already (bit 2 of its byte): nothing to give
+fn __gci_gone(i) = if load64(sym_addr("__gc_stp")) == 0 then 0 else bit_and(load8(load64(sym_addr("__gc_stp")) + i), 2)
+## the free chunks from i on go back to the system in runs (`run`: where the open one began, or -1)
+fn __gc_trim(i, n, run) =
+    if i >= n then
+        __gc_trim_run(run, i)
+    else if load64(load64(sym_addr("__gc_tab")) + i * 8) != 0 then
+        let c = __gc_trim_run(run, i) in
+        __gc_trim(i + 1, n, 0 - 1)
+    else if __gci_gone(i) != 0 then
+        let c = __gc_trim_run(run, i) in
+        __gc_trim(i + 1, n, 0 - 1)
+    else
+        __gc_trim(i + 1, n, if run < 0 then i else run)
+fn __gc_trim_run(run, i) = if run < 0 then 0 else __gc_giveback(run * 65536 + load64(sym_addr("__gc_lo")), i - run, run)
 
 fn __gc_flush_zero(p, words) =
     if words == 0 then
@@ -765,6 +824,7 @@ fn __gci_marked() =
     let a = store64(sym_addr("__gc_swi"), 0) in
     let b = store64(sym_addr("__gc_swu"), 0) in
     let r = store64(sym_addr("__gc_run"), 0 - 1) in
+    let rm = __gc_room(load64(sym_addr(".Lrt_heap_used")) - load64(sym_addr("__gc_u0"))) in
     store64(sym_addr("__gc_ph"), 3)
 
 ## a value is about to leave the place it was in (see above). The places that change call it; the compiler writes the test of __gc_mk in line
