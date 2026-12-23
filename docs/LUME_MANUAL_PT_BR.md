@@ -2047,7 +2047,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          o atual). O proprio lexer do compilador le o codigo: textos
                                          e comentarios nunca casam
   lume query outline [--json] <ARQUIVO>  Uma linha por definicao: linha, tipo, nome(parametros), doc
-  lume repl [--kernel|--json]            REPL interativo com verificacao de contratos (`--kernel`: protocolo de kernel Jupyter)
+  lume repl [arq.src] | --kernel        REPL interativo com verificacao de contratos (um arquivo entra com as definicoes dele; `--kernel`: protocolo de kernel Jupyter)
   lume lsp --stdio                       Servidor de linguagem para editores: erros enquanto se escreve (tambem no texto nao salvo),
                                          hover com assinatura, comentario e estado da prova, definicao, referencias, renomear,
                                          completar, assinatura da chamada, simbolos, dobras, formatar, o `use` que falta como correcao
@@ -2067,7 +2067,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume run-verified <bin> [args]         Verificar-antes-de-executar: so roda o binario se o certificado passar; senao recusa
   lume verify-tree <dir>                 Portao zero-trust: verifica todo binario (*.lcert) de um diretorio; falha se algum falhar
   lume cert-attach [--thin] <bin> <src.src>  (Re)gera o <bin>.lcert de um binario JA pronto (ex.: assinado com Authenticode DEPOIS do build), ligando o certificado aos bytes finais
-  lume patch-fn <src> <fn_name> <patch>  Substitui uma unica funcao na AST cirurgicamente
+  lume patch-fn <src> <fn_name> <patch>  Substitui uma unica funcao na AST cirurgicamente (<patch>: um arquivo .src com a funcao nova, ou o texto dela)
   lume trace <src.src>                   Rastreamento estruturado de execucao em JSON
   lume diff-semver <antigo> <novo>       Calcula impacto SemVer (MAJOR/MINOR/PATCH)
   lume symbolize <arq.lsym> <consulta>   Desofusca simbolos e enderecos P33
@@ -2077,7 +2077,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume equiv <spec.src> <fast.src>       Prova equivalencia algoritmica e superotimiza
   lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <arquivo> [-o saida.src] [--json] Escreve um modulo Lume com uma funcao por funcao de fora (6.2.1); sem arquivo: o relatorio de fronteira do ecossistema
   lume morph <file> [-o saida.src] [--json]  Traduz para Lume as funcoes de um arquivo Python, JavaScript / TypeScript, C, Rust, Go, Java, C#, Pascal ou Clipper (6.2.1); um .sql ou OpenAPI da o modulo do `lume adapt` (`lume morph <arquivo_legado>`)
-  lume neural-kernel <src.src>           Sintetiza kernels GPU/FPGA diferenciaveis
+  lume neural-kernel <src.src>           Sintetiza kernels GPU/FPGA diferenciaveis (forward = o primeiro valor que o programa imprime, gradiente = o segundo; `null` quando ele imprime um so)
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|pasta|bundle] Auto-evolucao governada por assinatura Ed25519
 
 ## 8.3 Comandos Transcendentes e Soberanos (Ondas 9 e 10)

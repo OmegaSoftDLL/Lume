@@ -542,8 +542,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             the `requires` and the sized parameters on the way, can the result overflow, can the index leave the buffer?
             Where the kernel proves it cannot, the overflow test is left out of the integer fast path and the range test of
             the index is left out; everywhere else the check stays. `<out>.facts` lists each removed check with its proof
-            term, and `lume verify-cert <out>.facts` proves them again. `LUME_PF=off`, `--critical` and
-            `--keep-proven-checks` turn it off. Such a build takes one more compiler pass and one lcert run and does not use
+            term, and `lume verify-cert <out>.facts` proves them again. `LUME_PF=off` and two options of the build,
+            `--critical` and `--keep-proven-checks`, turn it off. Such a build takes one more compiler pass and one lcert run and does not use
             the build cache. The program prints the same with and without it. No gain in speed was measured (27 of 98 places
             proven in the test programs; the times were within noise). Not used by `--incremental`. The check of the facts is
             in the driver: `lumec` run by hand believes the facts file it is given.
@@ -2050,7 +2050,7 @@ named by LUME_TEST_BROWSERS.
                                          or a directory (default: the current one). The compiler's
                                          own lexer reads the code: strings and comments never match
   lume query outline [--json] <FILE>     One line per definition: line, kind, name(params), doc
-  lume repl [--kernel|--json]            Interactive Read-Eval-Prove-Print Loop (`--kernel`: Jupyter kernel protocol)
+  lume repl [file.src] | --kernel       Interactive Read-Eval-Prove-Print Loop (a file gives its definitions; `--kernel`: Jupyter kernel protocol)
   lume lsp --stdio                       Language server for editors: errors while you write (also in text not saved), hover with
                                          signature, comment and proof status, definition, references, rename, completion,
                                          signature of a call, symbols, folding, format, the missing `use` as a quick fix
@@ -2068,7 +2068,7 @@ named by LUME_TEST_BROWSERS.
   lume build --cert <src.src>            Proof-carrying binary: also write <out>.lcert (binary sha256 + proof + source)
   lume verify-binary [--rebuild] <bin>   Verify a proof-carrying binary (kernel re-binds obligations to the embedded source; cert bound to the exact bytes)
   lume agent <skeleton|cegis|prove> <f>  Compiler-as-Oracle AI synthesis
-  lume patch-fn <src> <fn_name> <patch>  AST surgical single-function hot-patcher
+  lume patch-fn <src> <fn_name> <patch>  AST surgical single-function hot-patcher (<patch>: a .src file with the new function, or its text)
   lume trace <src.src>                   Structured JSON execution trace
   lume diff-semver <old.src> <new.src>   Mathematical SemVer bump analyzer
   lume symbolize <file.lsym> <query>     P33 obfuscated symbol/address resolver
@@ -2079,7 +2079,7 @@ named by LUME_TEST_BROWSERS.
   lume equiv <spec.src> <fast.src>       Formal algorithmic equivalence prover
   lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <file> [-o out.src] [--json] Write a Lume module with one function per foreign function (6.2.1); without a file: the ecosystem's boundary report
   lume morph <file> [-o out.src] [--json]  Translate the functions of a Python, JavaScript / TypeScript, C, Rust, Go, Java, C#, Pascal or Clipper file to Lume (6.2.1); a .sql or OpenAPI file gives the module that `lume adapt sql` / `lume adapt openapi` writes (`lume morph <legacy_file>`)
-  lume neural-kernel <src.src>           GPU/NPU/FPGA RTL differentiable synthesizer
+  lume neural-kernel <src.src>           GPU/NPU/FPGA RTL differentiable synthesizer (forward = the first value the program prints, gradient = the second; `null` when it prints one)
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|dir|bundle] Cryptographically governed self-evolution
 
 ## 8.3 Wave 9 & Wave 10 Sovereign Commands
