@@ -68,7 +68,9 @@ changes, which it reads and which it answers (`bo_*`, own_flow.src; the builtins
 - [O0011]: one buffer given to a call under two parameters when the call changes it through one of them; a buffer a task
   or a turn of a `par for` changes while something else uses it;
 - [O0013]: a change through a second name (`let b = a`) while the first one is still used after it;
-- [O0014]: a change through a parameter written `&b`, here or in a function it is passed to;
+- [O0014]: a change through a parameter written `&b`, here or in a function it is passed to; since 2026.51.29 also through an
+  element of a list written on the spot (`[b]`, `([b])[0]`), in a function value called where it is written, in an arm of
+  `with handler`, and by `r[i] = v` on a `borrow` or a `&` of a buffer (ledger 542);
 - [O0001]: a use of a buffer that went to an `own` parameter.
 
 The answer of a change is the same owner, not a second one (`let b = buf_set(a, 0, 1)`), and `buf_copy(b, 0, b, 2, 4)` inside
