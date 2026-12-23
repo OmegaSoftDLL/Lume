@@ -1,13 +1,13 @@
 # 64. The obligations `lume certify` does not prove, one by one
 
-Ledger 518, 536 and 547a. Made on 2026-12-22 on Windows from the tree of 2026.51.27 plus the prover and kernel steps of
+Ledger 518, 536, 547a and 620 to 629. Made on 2026-12-23 on Windows from the tree of 2026.51.27 plus the prover and kernel steps of
 2026.51.28 that this page names. The list is every tracked source under `compiler/stage1`, `examples`, `tests` and
 `formal/lean/tests` with a `requires`, an `ensures` or a `law` that `lume certify FILE` answers for: 87 files.
 
 How it was made: `lume certify FILE` for each file with the tools of 2026.51.27 (before) and with the tools of this
 change (after); every row of `obligations` whose status is not `proven` was read. The two runs were compared row by row
-(file, name, kind, position): no row that was `proven` before is anything else after (0 lost, 169 more proven); 55 files
-were `Lume Verified` before, 64 after.
+(file, name, kind, position): no row that was `proven` before is anything else after (0 lost, 180 more proven, and 160
+rows that were not there: the `termination` rows of S10); 55 files were `Lume Verified` before, 70 after.
 
 ## Verdicts
 
@@ -18,22 +18,24 @@ were `Lume Verified` before, 64 after.
 - **c**: false. None was found outside the cases of the external certifier, which are false on purpose (**kept**).
 - **d**: outside what the prover decides; the fragment is named in the row. The clause is still checked when the
   program runs (`runtime_checked`), and the certificate lists it under `assumed.not_proven`.
-- **waits for**: provable only with a rule that belongs to another open item (the rules of `terminates`, `@bound`,
-  vacuous rows and contracts that cannot hold are not changed here).
+- **waits for**: provable only with a rule that belongs to another open item (the certificate of a structural
+  recursion over a list, ledger 517).
 
 | verdict | rows |
 |---|---|
-| a | 156 |
+| a | 167 |
 | b | 13 |
 | c | 0 |
-| d | 56 |
-| kept (false, empty or vacuous on purpose, `formal/lean/tests`) | 27 |
-| waits for | 27 |
+| d | 60 |
+| kept (false, empty or vacuous on purpose, `formal/lean/tests`) | 26 |
+| waits for | 3 |
 | d, budget rows (`budget_checked`: cycles and stack) | 1431 |
 
 A row of a module is counted in each file whose certificate carries it (the laws of `std/deflate` are in four
 bundles). `compiler/stage1/levolve.src` and `compiler/stage1/lneural_cartridge.src` had no certificate before (they
-import the amalgamated compiler, which was not there); their rows are those of the run after.
+import the amalgamated compiler, which was not there); their rows are those of the run after, so the ten rows of the
+compiler's scanners that S10 closed in them (`numendn`, `decimalendn`, `numend`, `decimalend`, `findcloseb`, in each)
+are not in the table: they are `proven` in both certificates.
 
 ## The steps (verdict a)
 
@@ -58,6 +60,23 @@ import the amalgamated compiler, which was not there); their rows are those of t
   `(let ?bi.result (call) clause)`, made by `cs_bi_leaf` and made again from the source by `sb_leaf`). A program that
   declares a function with one of the four names is refused ([K0014], `sb_bi_shadow`).
 
+- **S10** (ledger 622) A clause over the result of a recursion over an index. A measure is looked for without a
+  `terminates` clause (`n - i`; also one read from a test of the body, `n - (i + m)`: `tot_gcands`, `tm_part_hyps`); the
+  function gets a `termination` row (`cs_kt_term`), and with that row proven its contract enters the kernel's table
+  (`lk_ct_table_wf`) and is used at the call of itself and at its callers. For that the kernel reads clauses none / one /
+  several, names a call only where it always runs (`lk_ind_ucall`), gives one name to one call over two trees
+  (`lk_ind_srw`), zips a contract of two parts with its tests (`lk_ind_zip`), reads a `let` over a tree that ends in a
+  call (`lk_ind_blet`), a written text as one atom (`lk_text_end`), and a `let` of a text as a name nothing is known of
+  (`lk_prove_let_unk`; in the prover `vlet_text`). The function declares its parameter types and `-> int`; a function
+  with no measure lends nothing (false neighbours in the tests). A measure over `count(s)` is not read: the length is a
+  parameter.
+- **S11** (ledger 623) A name between two written numbers at most 64 apart is tried value by value when nothing else
+  closes the clause (`lk_en_sx`: the law `i < 0 or i > 28 or P(i)`, or the bounds among the hypotheses; one name; the
+  clause without binders). Each value is a proof of its own by the same engine.
+- **S12** (ledger 620) A sum written through the operator of a trait is differentiated under `lume check` as under
+  `lume build` (`cs_n4_trop`): `track_l_domains_ok.src` was refused with [N0400] by lcaas, which the kernel reported as
+  [K0014].
+
 The "what was done" column of a row with verdict a names the step by the form of its term.
 
 ## The showcases
@@ -69,7 +88,7 @@ The "what was done" column of a row with verdict a names the step by the form of
 | `examples/apps/dfe_pix_bacen/main.src` | 7 of 11, not verified | 11 of 11, verified |
 | `examples/apps/omniroute_guard/main.src` | 6 of 8, not verified | 8 of 8, verified |
 | `examples/apps/sovereign_llm_router/main.src` | 19 of 25, not verified | 25 of 25, verified |
-| `examples/apps/agent_desk/main.src` | 158 of 329, not verified | 223 of 329, not verified: 97 budget rows and the 9 rows of `std/deflate` below (d) |
+| `examples/apps/agent_desk/main.src` | 158 of 329, not verified | 225 of 329, not verified: 97 budget rows and the 7 rows of `std/deflate` below (d) |
 | `examples/topics/06_contracts.src` | 3 of 3, not verified | 3 of 3, verified |
 | `compiler/stage1/lume_llm_core.src` | 25 of 31, not verified | 31 of 31, verified |
 | `tests/language/model_ok.src` | 9 of 16, not verified | 9 of 16, not verified: 6 budget rows and `held` (d) |
@@ -84,16 +103,28 @@ A row of `obligations` is bound to the source by the kernel (`sb_bind_ob`) and r
 (`formal/lean`, which is not changed): its fields stay as they are. The reason of each row not proven is on this page,
 and the certificate names the row under `assumed.not_proven`.
 
-## Files not verified with no row left to prove
+Ledger 627: a field for the reason outside the rows (in the entries of `assumed.not_proven`) was looked at and not
+added. The reason is a judgement written by hand on this page, not something the kernel derives: a text in the
+certificate that the kernel cannot work out again from the source would be the only part of it that
+`lume verify-cert --check-source` does not check. The certificate keeps to what is checked.
 
-- `compiler/stage1/track_l_domains_ok.src`: 63 proven (48 before) and 33 budget rows. Not verified: the program
-  differentiates its own functions (`grad(f, x)`, `value_and_grad`), and the kernel's reader of the source refuses the
-  whole program with [K0014] (found by cutting the bundle: without its last lines, which print `grad(..)` and `value_and_grad(..)`, the same 96 rows
-  are verified). Class d: the reader does not read differentiation.
+## Budget rows
+
+A `budget_checked` row is a count of cycles or of stack that the program measures when it runs, against a number
+written in the source. It is not a statement about the text of the program: proving it needs a model of the cost of
+each instruction of the machine, which neither the prover nor the kernel has. The 1431 budget rows stay as they are; a certificate whose only open rows are budgets is
+`Lume Verified` with the count in the badge (`agent_desk`: 97, `model_ok`: 6).
+
+## Files that were not verified with no row left to prove (ledger 620, 621)
+
+- `compiler/stage1/track_l_domains_ok.src`: verified now, 63 proven and 33 budget rows (S12).
 - `examples/06_traits_generics.lume`, `examples/diagnostics/T0607_clause_not_bool.fixed.src`,
   `tests/cli/empty_contract_ok.src`, `tests/kernel/stack_bound.lume`, `tests/runtime/frame_records_ok.src`: 0 rows. A
-  certificate with no row is never verified (`lk_counts_ok`, law `lk_no_rows_is_never_verified`); these files state
-  nothing the certificate counts (a clause that is not a contract row, a kernel, or a fixture of the empty contract).
+  certificate with no row is verified now, and its badge says what that means: `Lume Verified ✓ (no row: this program
+  has no ensures, law, measure or bound to prove; a requires is checked at run time where the function is called; 0
+  obligations; N assumed: see `assumed`)` (`lk_counts_ok`, `lk_badge_empty`; laws
+  `lk_no_rows_is_verified_only_with_no_count`, `lk_no_rows_is_never_verified_when_a_check_failed`). A program the
+  compiler refuses, or an empty certificate whose head counts a proof, is not verified.
 
 ## Every file with a row that was not proven
 
@@ -103,7 +134,7 @@ Before: 2/3, not verified. After: 2/3, not verified. Budget rows (`budget_checke
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
-| `list_sum` | termination | `terminates(list_sum) by strict structural recursion` | waits for | termination row `structural_checked`: the certificate of structural recursion is ledger 517 / 536 (first part), the agents of `terminates` |
+| `list_sum` | termination | `terminates(list_sum) by strict structural recursion` | waits for | termination row `structural_checked`: a recursion over the tail of a list in a `match`. The checker accepts it by the shape of the call (the argument is the tail the pattern bound); no row of arithmetic says it, so the kernel has nothing to replay. The certificate of structural recursion is ledger 517 / 536 (first part) |
 
 ### `compiler/stage1/db.src`
 
@@ -113,20 +144,20 @@ No other row.
 
 ### `compiler/stage1/deflate.src`
 
-Before: 12/22, not verified. After: 13/22, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
+Before: 12/22, not verified. After: 15/22, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
 | `inflate_buf_max` | contract | ` => (or (== (field result ok) 0) (<= (field result n) max_out))` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
 | `inflate_gives_the_bytes_of_the_stream` | law | `(== (df_same (inflate_buf (field z b) (field z off) (field z n)) (rfd_inflate (field z b) (field z off) (field z n))) 1)` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
 | `deflate_stands_for_its_input` | law | `(or (or (< level 0) (> level 9)) (== (df_round (field z b) (field z off) (field z n) (deflate_level (field z b) (field z off) (field z n) level)) 1))` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
-| `lbase_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lbase i) (rfd_lbase i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `lext_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lext i) (rfd_lext i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `dbase_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dbase i) (rfd_dbase i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `dext_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dext i) (rfd_dext i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
+| `lbase_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lbase i) (rfd_lbase i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `lext_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lext i) (rfd_lext i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `dbase_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dbase i) (rfd_dbase i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `dext_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dext i) (rfd_dext i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
 | `clorder_in_range` | law | `(or (or (< i 0) (> i 18)) (and (>= (df_clorder i) 0) (<= (df_clorder i) 18)))` | a | order of elimination and the facts of a written divisor in the test of an `if` (S6, S7): proven |
-| `lbase_in_range` | law | `(or (or (< i 0) (> i 28)) (and (>= (df_lbase i) 3) (<= (df_lbase i) 258)))` | d | bounds of `bit_shl(a, k)` with k from the argument: not linear |
-| `dbase_in_range` | law | `(or (or (< i 0) (> i 29)) (and (>= (df_dbase i) 1) (<= (df_dbase i) 24577)))` | d | bounds of `bit_shl(a, k)` with k from the argument: not linear |
+| `lbase_in_range` | law | `(or (or (< i 0) (> i 28)) (and (>= (df_lbase i) 3) (<= (df_lbase i) 258)))` | a | S11: the name is between two written numbers, each value is tried (`bit_shl(a, k)` with k from the argument): proven |
+| `dbase_in_range` | law | `(or (or (< i 0) (> i 29)) (and (>= (df_dbase i) 1) (<= (df_dbase i) 24577)))` | a | S11: the name is between two written numbers, each value is tried (`bit_shl(a, k)` with k from the argument): proven |
 
 ### `compiler/stage1/gfx.src`
 
@@ -148,41 +179,31 @@ No other row.
 
 ### `compiler/stage1/levolve.src`
 
-Before: , not verified. After: 32/45, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 1.
+Before: , not verified. After: 56/64, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 1.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
-| `numendn` | contract | `(>= i 0) => (>= result i)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `decimalendn` | contract | `(>= i 0) => (>= result i)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `numend` | contract | `(>= i 0) => (>= result i)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `decimalend` | contract | `(>= i 0) => (>= result i)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `decscan` | contract | `(>= i 0) (>= scale 0) (>= digits 0) => (>= (field result scale) scale)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `decscan` | call_requires | `(if (and (and (== coefficient 0) (== digit 0)) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count s)) (and (>= i 0) (and (>=...` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `decscan` | call_requires | `(if (and (< digits 18) (and (== (and (== coefficient 0) (== digit 0)) 0) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count ...` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `findcloseb` | contract | `(>= j 0) => (or (< result 0) (>= result j))` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `parsevariantend` | contract | `(>= ar 0) => (== (isnil (field result items)) 0)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `tifn3` | contract | `(== (len env) (len ps)) => (== (len (field result iptypes)) (len ps))` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `henv0` | contract | `(>= i 0) => (== (len result) (len ps))` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `hbind` | contract | `(>= n 0) => (== (isnil result) 0)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
+| `decscan` | contract | `(>= i 0) (>= scale 0) (>= digits 0) => (>= (field result scale) scale)` | d | the result is a record made at the end of a recursion (`result.scale >= scale`): S10 uses the contract of a function that answers an integer; the body is also over the size the kernel reads in one term |
+| `decscan` | call_requires | `(if (and (and (== coefficient 0) (== digit 0)) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count s)) (and (>= i 0) (and (>=...` | d | the two calls of `decscan` inside itself after `let digit = toint(at(s, i))` owe its `requires`. Tried on the function alone: written types and `requires past >= 0` do not close them; with a written number in place of `count(s)` in the first test both are proven. The path through `i >= count(s)` and the `let` of `toint` together is what is not read; the length as a parameter would be the 7th (the seed takes 6) |
+| `decscan` | call_requires | `(if (and (< digits 18) (and (== (and (== coefficient 0) (== digit 0)) 0) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count ...` | d | the two calls of `decscan` inside itself after `let digit = toint(at(s, i))` owe its `requires`. Tried on the function alone: written types and `requires past >= 0` do not close them; with a written number in place of `count(s)` in the first test both are proven. The path through `i >= count(s)` and the `let` of `toint` together is what is not read; the length as a parameter would be the 7th (the seed takes 6) |
+| `parsevariantend` | contract | `(>= ar 0) => (== (isnil (field result items)) 0)` | d | `isnil(result.items) == 0`: a field of a record that holds a list, made by `parsevariantcons` from a parser result; no integer in the clause |
+| `tifn3` | contract | `(== (len env) (len ps)) => (== (len (field result iptypes)) (len ps))` | d | `len(result.iptypes) == len(ps)` through `tiptypes(env, subst)`, a recursion over a list: needs the length law of `tiptypes` used inside an `ensures`; the term is also over the size the kernel reads |
+| `henv0` | contract | `(>= i 0) => (== (len result) (len ps))` | d | `len(result) == len(ps)` by recursion over the list `ps` in a `match`: induction over a list is done for a `law`, not for the `ensures` of a function |
+| `hbind` | contract | `(>= n 0) => (== (isnil result) 0)` | d | `isnil(result) == 0` over a list the body builds with `Cons`: the clause is about a list, not an integer; the prover and the kernel read constructors only in the induction of a law |
 
 ### `compiler/stage1/lneural_cartridge.src`
 
-Before: , not verified. After: 34/47, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 1.
+Before: , not verified. After: 58/66, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 1.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
-| `numendn` | contract | `(>= i 0) => (>= result i)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `decimalendn` | contract | `(>= i 0) => (>= result i)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `numend` | contract | `(>= i 0) => (>= result i)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `decimalend` | contract | `(>= i 0) => (>= result i)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `decscan` | contract | `(>= i 0) (>= scale 0) (>= digits 0) => (>= (field result scale) scale)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `decscan` | call_requires | `(if (and (and (== coefficient 0) (== digit 0)) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count s)) (and (>= i 0) (and (>=...` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `decscan` | call_requires | `(if (and (< digits 18) (and (== (and (== coefficient 0) (== digit 0)) 0) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count ...` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `findcloseb` | contract | `(>= j 0) => (or (< result 0) (>= result j))` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `parsevariantend` | contract | `(>= ar 0) => (== (isnil (field result items)) 0)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `tifn3` | contract | `(== (len env) (len ps)) => (== (len (field result iptypes)) (len ps))` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `henv0` | contract | `(>= i 0) => (== (len result) (len ps))` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
-| `hbind` | contract | `(>= n 0) => (== (isnil result) 0)` | waits for | a clause over the result of a recursion over an index: it holds by induction on the calls, which the prover takes only from a function with a proven measure (`terminates` / `@bound`, their agents) |
+| `decscan` | contract | `(>= i 0) (>= scale 0) (>= digits 0) => (>= (field result scale) scale)` | d | the result is a record made at the end of a recursion (`result.scale >= scale`): S10 uses the contract of a function that answers an integer; the body is also over the size the kernel reads in one term |
+| `decscan` | call_requires | `(if (and (and (== coefficient 0) (== digit 0)) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count s)) (and (>= i 0) (and (>=...` | d | the two calls of `decscan` inside itself after `let digit = toint(at(s, i))` owe its `requires`. Tried on the function alone: written types and `requires past >= 0` do not close them; with a written number in place of `count(s)` in the first test both are proven. The path through `i >= count(s)` and the `let` of `toint` together is what is not read; the length as a parameter would be the 7th (the seed takes 6) |
+| `decscan` | call_requires | `(if (and (< digits 18) (and (== (and (== coefficient 0) (== digit 0)) 0) (and (== (and (== past 1) (>= scale 18)) 0) (and (!= (at s i) ".") (and (< i (count ...` | d | the two calls of `decscan` inside itself after `let digit = toint(at(s, i))` owe its `requires`. Tried on the function alone: written types and `requires past >= 0` do not close them; with a written number in place of `count(s)` in the first test both are proven. The path through `i >= count(s)` and the `let` of `toint` together is what is not read; the length as a parameter would be the 7th (the seed takes 6) |
+| `parsevariantend` | contract | `(>= ar 0) => (== (isnil (field result items)) 0)` | d | `isnil(result.items) == 0`: a field of a record that holds a list, made by `parsevariantcons` from a parser result; no integer in the clause |
+| `tifn3` | contract | `(== (len env) (len ps)) => (== (len (field result iptypes)) (len ps))` | d | `len(result.iptypes) == len(ps)` through `tiptypes(env, subst)`, a recursion over a list: needs the length law of `tiptypes` used inside an `ensures`; the term is also over the size the kernel reads |
+| `henv0` | contract | `(>= i 0) => (== (len result) (len ps))` | d | `len(result) == len(ps)` by recursion over the list `ps` in a `match`: induction over a list is done for a `law`, not for the `ensures` of a function |
+| `hbind` | contract | `(>= n 0) => (== (isnil result) 0)` | d | `isnil(result) == 0` over a list the body builds with `Cons`: the clause is about a list, not an integer; the prover and the kernel read constructors only in the induction of a law |
 
 ### `compiler/stage1/lsafety_envelope.src`
 
@@ -275,7 +296,7 @@ No other row.
 
 ### `compiler/stage1/track_l_domains_ok.src`
 
-Before: 48/96, not verified. After: 63/96, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 33.
+Before: 48/96, not verified. After: 63/96, verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 33.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
@@ -315,11 +336,11 @@ Before: 0/1, not verified. After: 0/1, not verified. Budget rows (`budget_checke
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
-| `divide` | contract | `(>= a 0) => (if (__lume_bad result) true (let result (__lume_val result) (<= (* result b) a)))` | d | the result is `T ! E`: the clause over a result that may be an error is ledger 291, not in the prover |
+| `divide` | contract | `(>= a 0) => (if (__lume_bad result) true (let result (__lume_val result) (<= (* result b) a)))` | d | `ensures result * b == a or ..` after `a / b` with `b` a parameter: a quotient by a parameter times that parameter. The prover and the kernel know the facts of a quotient by a written number only (`vlin_div_hyps`, `lk_collect_div_hyps`). The `T ! E` result is not the reason: a clause over a `T ! E` result with `a / 2` is proven (test `test_a_clause_over_a_result_that_may_be_an_error`) |
 
 ### `examples/06_traits_generics.lume`
 
-Before: 0/0, not verified. After: 0/0, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
+Before: 0/0, not verified. After: 0/0, verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
 
 ### `examples/07_contracts_defer.lume`
 
@@ -327,27 +348,27 @@ Before: 0/2, not verified. After: 0/2, not verified. Budget rows (`budget_checke
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
-| `Account` | invariant | `(>= balance 0)` | d | an `invariant` of a type: checked where a value is made, no proof rule |
-| `withdraw` | contract | `(> amount 0) => (let _old_acct acct (let _mr_ result (let acct (field _mr_ _1) (let result (field _mr_ _0) (if (__lume_bad result) true (let result (__lume_v...` | d | the result is `T ! E`: the clause over a result that may be an error is ledger 291, not in the prover |
+| `Account` | invariant | `(>= balance 0)` | d | an `invariant` of a record type (`balance >= 0`): it is checked where a value is made and after each `mut` function; a proof needs every function that changes the record to keep it, which is the row of `withdraw` (fields of a record, above) |
+| `withdraw` | contract | `(> amount 0) => (let _old_acct acct (let _mr_ result (let acct (field _mr_ _1) (let result (field _mr_ _0) (if (__lume_bad result) true (let result (__lume_v...` | d | a clause over the fields of a `mut` record with `old()` (`acct.balance == old(acct.balance) - amount`, a `decimal(12,2)`). The kernel proves the term once the fields are integers, but the row carries no type of a field (`lk_term_ints` cannot say `acct.balance` is an integer; adding the types changes the row the certifier in Lean reads), and the kernel`s reader of the source has no records ([K0014] under `--check-source`) |
 
 ### `examples/apps/agent_desk/main.src`
 
-Before: 158/329, not verified. After: 223/329, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 97.
+Before: 158/329, not verified. After: 225/329, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 97.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
 | `inflate_buf_max` | contract | ` => (or (== (field result ok) 0) (<= (__tr_cmp (field result n) max_out) 0))` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
 | `inflate_gives_the_bytes_of_the_stream` | law | `(== (df_same (inflate_buf (field z b) (field z off) (field z n)) (rfd_inflate (field z b) (field z off) (field z n))) 1)` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
 | `deflate_stands_for_its_input` | law | `(or (or (< (__tr_cmp level 0) 0) (> (__tr_cmp level 9) 0)) (== (df_round (field z b) (field z off) (field z n) (deflate_level (field z b) (field z off) (fiel...` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
-| `lbase_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (== (df_lbase i) (rfd_lbase i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `lext_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (== (df_lext i) (rfd_lext i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `dbase_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (== (df_dbase i) (rfd_dbase i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `dext_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (== (df_dext i) (rfd_dext i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
+| `lbase_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (== (df_lbase i) (rfd_lbase i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `lext_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (== (df_lext i) (rfd_lext i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `dbase_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (== (df_dbase i) (rfd_dbase i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `dext_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (== (df_dext i) (rfd_dext i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
 | `lext_in_range` | law | `(and (>= (__tr_cmp (df_lext i) 0) 0) (<= (__tr_cmp (df_lext i) 5) 0))` | b | the table functions `df_lext`, `df_dext` got their written types (`i: int -> int`): proven |
 | `dext_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (and (>= (__tr_cmp (df_dext i) 0) 0) (<= (__tr_cmp (df_dext i) 13) 0)))` | b | the table functions `df_lext`, `df_dext` got their written types (`i: int -> int`): proven |
 | `clorder_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 18) 0)) (and (>= (__tr_cmp (df_clorder i) 0) 0) (<= (__tr_cmp (df_clorder i) 18) 0)))` | a | order of elimination and the facts of a written divisor in the test of an `if` (S6, S7): proven |
-| `lbase_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (and (>= (__tr_cmp (df_lbase i) 3) 0) (<= (__tr_cmp (df_lbase i) 258) 0)))` | d | bounds of `bit_shl(a, k)` with k from the argument: not linear |
-| `dbase_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (and (>= (__tr_cmp (df_dbase i) 1) 0) (<= (__tr_cmp (df_dbase i) 24577) 0)))` | d | bounds of `bit_shl(a, k)` with k from the argument: not linear |
+| `lbase_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (and (>= (__tr_cmp (df_lbase i) 3) 0) (<= (__tr_cmp (df_lbase i) 258) 0)))` | a | S11: the name is between two written numbers, each value is tried (`bit_shl(a, k)` with k from the argument): proven |
+| `dbase_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (and (>= (__tr_cmp (df_dbase i) 1) 0) (<= (__tr_cmp (df_dbase i) 24577) 0)))` | a | S11: the name is between two written numbers, each value is tried (`bit_shl(a, k)` with k from the argument): proven |
 | `length_index_in_range` | law | `(or (or (or (< (__tr_cmp r 0) 0) (< (__tr_cmp (% r 512) 257) 0)) (> (__tr_cmp (% r 512) 285) 0)) (and (>= (__tr_cmp (__tr_sub (% r 512) 257) 0) 0) (<= (__tr_...` | a | law keeps its written parameter types beside an operator `impl` (S5): proven |
 | `peek_in_range` | law | `(or (or (or (< (__tr_cmp p 0) 0) (< (__tr_cmp n 0) 0)) (> (__tr_cmp p (__tr_add (__tr_mul n 8) 48)) 0)) (and (>= (__tr_cmp (__tr_div p 8) 0) 0) (< (__tr_cmp ...` | a | law keeps its written parameter types beside an operator `impl` (S5): proven |
 | `stored_read_in_range` | law | `(or (> (__tr_cmp (__tr_mul (__tr_add (__tr_add i 4) len) 8) (__tr_mul n 8)) 0) (<= (__tr_cmp (__tr_add (__tr_add i 4) len) n) 0))` | a | law keeps its written parameter types beside an operator `impl` (S5): proven |
@@ -468,7 +489,7 @@ Before: 6/7, not verified. After: 7/7, verified. Budget rows (`budget_checked`, 
 
 ### `examples/diagnostics/T0607_clause_not_bool.fixed.src`
 
-Before: 0/0, not verified. After: 0/0, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
+Before: 0/0, not verified. After: 0/0, verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
 
 ### `examples/diagnostics/V0022_model_not_total.fixed.src`
 
@@ -480,22 +501,22 @@ Before: 0/1, not verified. After: 0/1, not verified. Budget rows (`budget_checke
 
 ### `examples/future/13_llm_agent.lume`
 
-Before: 158/329, not verified. After: 223/329, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 97.
+Before: 158/329, not verified. After: 225/329, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 97.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
 | `inflate_buf_max` | contract | ` => (or (== (field result ok) 0) (<= (__tr_cmp (field result n) max_out) 0))` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
 | `inflate_gives_the_bytes_of_the_stream` | law | `(== (df_same (inflate_buf (field z b) (field z off) (field z n)) (rfd_inflate (field z b) (field z off) (field z n))) 1)` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
 | `deflate_stands_for_its_input` | law | `(or (or (< (__tr_cmp level 0) 0) (> (__tr_cmp level 9) 0)) (== (df_round (field z b) (field z off) (field z n) (deflate_level (field z b) (field z off) (fiel...` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
-| `lbase_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (== (df_lbase i) (rfd_lbase i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `lext_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (== (df_lext i) (rfd_lext i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `dbase_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (== (df_dbase i) (rfd_dbase i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `dext_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (== (df_dext i) (rfd_dext i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
+| `lbase_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (== (df_lbase i) (rfd_lbase i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `lext_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (== (df_lext i) (rfd_lext i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `dbase_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (== (df_dbase i) (rfd_dbase i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `dext_is_the_table` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (== (df_dext i) (rfd_dext i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
 | `lext_in_range` | law | `(and (>= (__tr_cmp (df_lext i) 0) 0) (<= (__tr_cmp (df_lext i) 5) 0))` | b | the table functions `df_lext`, `df_dext` got their written types (`i: int -> int`): proven |
 | `dext_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (and (>= (__tr_cmp (df_dext i) 0) 0) (<= (__tr_cmp (df_dext i) 13) 0)))` | b | the table functions `df_lext`, `df_dext` got their written types (`i: int -> int`): proven |
 | `clorder_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 18) 0)) (and (>= (__tr_cmp (df_clorder i) 0) 0) (<= (__tr_cmp (df_clorder i) 18) 0)))` | a | order of elimination and the facts of a written divisor in the test of an `if` (S6, S7): proven |
-| `lbase_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (and (>= (__tr_cmp (df_lbase i) 3) 0) (<= (__tr_cmp (df_lbase i) 258) 0)))` | d | bounds of `bit_shl(a, k)` with k from the argument: not linear |
-| `dbase_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (and (>= (__tr_cmp (df_dbase i) 1) 0) (<= (__tr_cmp (df_dbase i) 24577) 0)))` | d | bounds of `bit_shl(a, k)` with k from the argument: not linear |
+| `lbase_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 28) 0)) (and (>= (__tr_cmp (df_lbase i) 3) 0) (<= (__tr_cmp (df_lbase i) 258) 0)))` | a | S11: the name is between two written numbers, each value is tried (`bit_shl(a, k)` with k from the argument): proven |
+| `dbase_in_range` | law | `(or (or (< (__tr_cmp i 0) 0) (> (__tr_cmp i 29) 0)) (and (>= (__tr_cmp (df_dbase i) 1) 0) (<= (__tr_cmp (df_dbase i) 24577) 0)))` | a | S11: the name is between two written numbers, each value is tried (`bit_shl(a, k)` with k from the argument): proven |
 | `length_index_in_range` | law | `(or (or (or (< (__tr_cmp r 0) 0) (< (__tr_cmp (% r 512) 257) 0)) (> (__tr_cmp (% r 512) 285) 0)) (and (>= (__tr_cmp (__tr_sub (% r 512) 257) 0) 0) (<= (__tr_...` | a | law keeps its written parameter types beside an operator `impl` (S5): proven |
 | `peek_in_range` | law | `(or (or (or (< (__tr_cmp p 0) 0) (< (__tr_cmp n 0) 0)) (> (__tr_cmp p (__tr_add (__tr_mul n 8) 48)) 0)) (and (>= (__tr_cmp (__tr_div p 8) 0) 0) (< (__tr_cmp ...` | a | law keeps its written parameter types beside an operator `impl` (S5): proven |
 | `stored_read_in_range` | law | `(or (> (__tr_cmp (__tr_mul (__tr_add (__tr_add i 4) len) 8) (__tr_mul n 8)) 0) (<= (__tr_cmp (__tr_add (__tr_add i 4) len) n) 0))` | a | law keeps its written parameter types beside an operator `impl` (S5): proven |
@@ -561,20 +582,20 @@ Before: 158/329, not verified. After: 223/329, not verified. Budget rows (`budge
 
 ### `examples/idiomatic/https_server.src`
 
-Before: 223/330, not verified. After: 224/330, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 97.
+Before: 223/330, not verified. After: 226/330, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 97.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
 | `inflate_buf_max` | contract | ` => (or (== (field result ok) 0) (<= (field result n) max_out))` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
 | `inflate_gives_the_bytes_of_the_stream` | law | `(== (df_same (inflate_buf (field z b) (field z off) (field z n)) (rfd_inflate (field z b) (field z off) (field z n))) 1)` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
 | `deflate_stands_for_its_input` | law | `(or (or (< level 0) (> level 9)) (== (df_round (field z b) (field z off) (field z n) (deflate_level (field z b) (field z off) (field z n) level)) 1))` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
-| `lbase_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lbase i) (rfd_lbase i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `lext_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lext i) (rfd_lext i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `dbase_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dbase i) (rfd_dbase i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `dext_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dext i) (rfd_dext i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
+| `lbase_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lbase i) (rfd_lbase i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `lext_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lext i) (rfd_lext i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `dbase_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dbase i) (rfd_dbase i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `dext_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dext i) (rfd_dext i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
 | `clorder_in_range` | law | `(or (or (< i 0) (> i 18)) (and (>= (df_clorder i) 0) (<= (df_clorder i) 18)))` | a | order of elimination and the facts of a written divisor in the test of an `if` (S6, S7): proven |
-| `lbase_in_range` | law | `(or (or (< i 0) (> i 28)) (and (>= (df_lbase i) 3) (<= (df_lbase i) 258)))` | d | bounds of `bit_shl(a, k)` with k from the argument: not linear |
-| `dbase_in_range` | law | `(or (or (< i 0) (> i 29)) (and (>= (df_dbase i) 1) (<= (df_dbase i) 24577)))` | d | bounds of `bit_shl(a, k)` with k from the argument: not linear |
+| `lbase_in_range` | law | `(or (or (< i 0) (> i 28)) (and (>= (df_lbase i) 3) (<= (df_lbase i) 258)))` | a | S11: the name is between two written numbers, each value is tried (`bit_shl(a, k)` with k from the argument): proven |
+| `dbase_in_range` | law | `(or (or (< i 0) (> i 29)) (and (>= (df_dbase i) 1) (<= (df_dbase i) 24577)))` | a | S11: the name is between two written numbers, each value is tried (`bit_shl(a, k)` with k from the argument): proven |
 
 ### `examples/interop/sidecar/payment_core.src`
 
@@ -600,13 +621,13 @@ Before: 3/3, not verified. After: 3/3, verified. Budget rows (`budget_checked`, 
 
 ### `formal/lean/tests/source.src`
 
-Before: 4/9, not verified. After: 4/9, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
+Before: 4/9, not verified. After: 6/10, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
 | `wrongmax` | contract | ` => (and (>= result a) (>= result b))` | kept | a case of the external certifier that is false, empty or vacuous on purpose (`formal/` is not changed) |
 | `imp` | contract | `(> x 0) (< x 0) => (== result 99)` | kept | a case of the external certifier that is false, empty or vacuous on purpose (`formal/` is not changed) |
-| `tri` | contract | `(>= n 0) => (>= result n)` | kept | a case of the external certifier that is false, empty or vacuous on purpose (`formal/` is not changed) |
+| `tri` | contract | `(>= n 0) => (>= result n)` | a | S10: the recursion `n + tri(n - 1)` has the measure `n`, its `termination` row is proven and the contract is used at the call of itself: proven (the certifier in Lean proved this row already) |
 | `tri` | call_requires | `(if (and (!= n 0) (>= n 0)) (>= (- n 1) 0) (== 1 1))` | kept | a case of the external certifier that is false, empty or vacuous on purpose (`formal/` is not changed) |
 | `bad_law` | law | `(== (clamp x 0 10) x)` | kept | a case of the external certifier that is false, empty or vacuous on purpose (`formal/` is not changed) |
 
@@ -641,28 +662,28 @@ Before: 5/27, not verified. After: 5/27, not verified. Budget rows (`budget_chec
 
 ### `tests/cli/empty_contract_ok.src`
 
-Before: 0/0, not verified. After: 0/0, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
+Before: 0/0, not verified. After: 0/0, verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
 
 ### `tests/kernel/stack_bound.lume`
 
-Before: 0/0, not verified. After: 0/0, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
+Before: 0/0, not verified. After: 0/0, verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
 
 ### `tests/language/llm_ok.src`
 
-Before: 222/329, not verified. After: 223/329, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 97.
+Before: 222/329, not verified. After: 225/329, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 97.
 
 | name | kind | term | verdict | what was done |
 |---|---|---|---|---|
 | `inflate_buf_max` | contract | ` => (or (== (field result ok) 0) (<= (field result n) max_out))` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
 | `inflate_gives_the_bytes_of_the_stream` | law | `(== (df_same (inflate_buf (field z b) (field z off) (field z n)) (rfd_inflate (field z b) (field z off) (field z n))) 1)` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
 | `deflate_stands_for_its_input` | law | `(or (or (< level 0) (> level 9)) (== (df_round (field z b) (field z off) (field z n) (deflate_level (field z b) (field z off) (field z n) level)) 1))` | d | a loop over the bytes of a buffer (inflate / deflate round trip): no induction over a buffer in the prover |
-| `lbase_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lbase i) (rfd_lbase i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `lext_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lext i) (rfd_lext i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `dbase_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dbase i) (rfd_dbase i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
-| `dext_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dext i) (rfd_dext i)))` | d | a table compared entry by entry (`bit_shl`, an index into a written list): finite enumeration, outside linear integer arithmetic; checked by `deflate.src` tests at each of its entries |
+| `lbase_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lbase i) (rfd_lbase i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `lext_is_the_table` | law | `(or (or (< i 0) (> i 28)) (== (df_lext i) (rfd_lext i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `dbase_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dbase i) (rfd_dbase i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
+| `dext_is_the_table` | law | `(or (or (< i 0) (> i 29)) (== (df_dext i) (rfd_dext i)))` | d | the law compares the function with an entry of a written list (`df_nth(df_lbase_list(), i)`). Its term carries `(match (_tylist_ ..))` without the index: the kernel reads no `match` over a list, so S11 has no term to try value by value. A term with the index would be a new operator in the rows, which the certifier in Lean reads (`formal/lean` is not changed). Checked by the tests of `deflate.src` at each entry |
 | `clorder_in_range` | law | `(or (or (< i 0) (> i 18)) (and (>= (df_clorder i) 0) (<= (df_clorder i) 18)))` | a | order of elimination and the facts of a written divisor in the test of an `if` (S6, S7): proven |
-| `lbase_in_range` | law | `(or (or (< i 0) (> i 28)) (and (>= (df_lbase i) 3) (<= (df_lbase i) 258)))` | d | bounds of `bit_shl(a, k)` with k from the argument: not linear |
-| `dbase_in_range` | law | `(or (or (< i 0) (> i 29)) (and (>= (df_dbase i) 1) (<= (df_dbase i) 24577)))` | d | bounds of `bit_shl(a, k)` with k from the argument: not linear |
+| `lbase_in_range` | law | `(or (or (< i 0) (> i 28)) (and (>= (df_lbase i) 3) (<= (df_lbase i) 258)))` | a | S11: the name is between two written numbers, each value is tried (`bit_shl(a, k)` with k from the argument): proven |
+| `dbase_in_range` | law | `(or (or (< i 0) (> i 29)) (and (>= (df_dbase i) 1) (<= (df_dbase i) 24577)))` | a | S11: the name is between two written numbers, each value is tried (`bit_shl(a, k)` with k from the argument): proven |
 
 ### `tests/language/model_ok.src`
 
@@ -680,8 +701,8 @@ Before: 5/9, not verified. After: 5/9, not verified. Budget rows (`budget_checke
 |---|---|---|---|---|
 | `tick_left` | contract | `(and (>= (+ (field (field p left) ticks) (field (field p right) ticks)) 0) (<= (+ (field (field p left) ticks) (field (field p right) ticks)) 1000000)) => (=...` | d | sum over fields of a record inside a record (`p.left.ticks`): two levels of fields are not followed |
 | `bag_add_grows` | law | `(== (let __gm_b (bag_add b v) (bag_len (field __gm_b items))) (+ (bag_len (field b items)) 1))` | d | the length of a list held in a record after a call (`bag_len(b.items)`): induction over a list inside a record |
-| `bag_size` | termination | `terminates(bag_size): not recursive` | waits for | termination row `structural_checked`: the certificate of structural recursion is ledger 517 / 536 (first part), the agents of `terminates` |
-| `bag_len` | termination | `terminates(bag_len) by strict structural recursion` | waits for | termination row `structural_checked`: the certificate of structural recursion is ledger 517 / 536 (first part), the agents of `terminates` |
+| `bag_size` | termination | `terminates(bag_size): not recursive` | waits for | termination row `structural_checked`: a recursion over the tail of a list in a `match`. The checker accepts it by the shape of the call (the argument is the tail the pattern bound); no row of arithmetic says it, so the kernel has nothing to replay. The certificate of structural recursion is ledger 517 / 536 (first part) |
+| `bag_len` | termination | `terminates(bag_len) by strict structural recursion` | waits for | termination row `structural_checked`: a recursion over the tail of a list in a `match`. The checker accepts it by the shape of the call (the argument is the tail the pattern bound); no row of arithmetic says it, so the kernel has nothing to replay. The certificate of structural recursion is ledger 517 / 536 (first part) |
 
 ### `tests/prove/builtin_contracts_ok.src`
 
@@ -689,7 +710,7 @@ Before: 4/4, not verified. After: 4/4, verified. Budget rows (`budget_checked`, 
 
 ### `tests/runtime/frame_records_ok.src`
 
-Before: 0/0, not verified. After: 0/0, not verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
+Before: 0/0, not verified. After: 0/0, verified. Budget rows (`budget_checked`, a count of cycles or of stack, measured and not proven: class d, the bound is a fact of the machine): 0.
 
 ### `tests/runtime/io_contract_ok.src`
 

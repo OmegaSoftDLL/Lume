@@ -470,9 +470,26 @@ law implicacao_clamp(x: int, lo: int, hi: int) =
   uma lei com tipos escritos nos parametros num programa que tem `impl` de um operador; paridade (`i % 2 == 1` e `i >= 4` dao
   `i >= 5`); uma lei que chama uma funcao cujo `if` testa um resto; um teste que ele nao le (dois textos comparados): os dois lados
   tem de valer sem ele; o resultado de `buf_len`, `count` (de 0 para cima), `buf_get` (0 a 255) e `buf_bits_write` (a proxima
-  posicao ou -1). Continua fora: uma clausula sobre o resultado de uma recursao sobre um indice (precisa de `terminates` ou
-  `@bound` na chamada de si mesma), lacos sobre buffers, uma tabela comparada entrada por entrada, resultados `T ! E`, entrada e
-  saida. `docs/64-unproven-obligations.md` lista cada linha dessas no repositorio com o motivo.
+  posicao ou -1).
+- Uma clausula sobre o resultado de uma recursao sobre um indice (`fn stop(s: str, n: int, i: int) -> int requires i >= 0 ensures
+  result >= i`, cujo corpo chama `stop(s, n, i + 1)`): procura-se uma medida (`n - i`; tambem uma lida de um teste do corpo,
+  `n - (i + m)` a partir de `if i + m > n`), a funcao ganha uma linha `termination` propria sem a clausula `terminates`, e com essa
+  linha provada o contrato e usado na chamada de si mesma e nas chamadas dela em outras funcoes (`let j = stop(s, n, i) in ..`).
+  Uma busca que responde uma posicao ou -1 (`ensures result < 0 or result >= i`) e lida do mesmo modo. A funcao declara `-> int` e
+  os tipos dos parametros; uma funcao que nunca termina nao tem medida e nao empresta nada. Passe o comprimento como parametro: uma
+  medida sobre `count(s)` nao e lida. Um nome dado a um texto (`let c = at(s, i) in if c == "(" ..`) e um valor do qual nada se
+  sabe; uma funcao que o teste chama (`is_blank(c) == 1`) declara os tipos tambem (`fn is_blank(c: str) -> int`).
+- Um nome entre dois numeros escritos com distancia de ate 64 (`law l(i: int) = i < 0 or i > 28 or P(i)`, ou `requires i >= 0 and
+  i <= 28`) e tentado valor por valor quando nada mais fecha a clausula: a faixa de `bit_shl(a, k)` com k vindo do argumento. Um
+  nome so.
+- Um resultado `T ! E` ou `?T` e lido caminho por caminho: a clausula e devida nos caminhos que respondem um valor.
+- Um programa sem `ensures`, lei, medida nem limite tem um certificado sem linhas (um `requires` sozinho nao acrescenta linha: ele e
+  conferido na execucao onde a funcao e chamada; uma chamada que o quebra com argumentos escritos e uma linha `refuted`). Ele e `Lume Verified`, e o selo diz
+  isso: `Lume Verified ✓ (no row: this program has no ensures, law, measure or bound to prove; a requires is checked at run time where the function is called; 0 obligations; N assumed: ..)`.
+  Um programa que o compilador recusa nunca e verificado, com ou sem linhas.
+- Continua fora: uma recursao sobre uma lista num `match`, lacos sobre buffers, uma tabela lida de uma lista escrita, um quociente
+  por um parametro (`result * b <= a`), clausulas sobre os campos de um registro, entrada e saida.
+  `docs/64-unproven-obligations.md` lista cada linha dessas no repositorio com o motivo.
 - Produtos limitados (QF_NIA por relaxacao): `x * y` com os dois fatores limitados nos `requires` fica preso
   pelas quatro desigualdades de McCormick: `dt * taxa / 1000` com `dt <= 60000` e `taxa <= 10000000000` prova
   `result <= 600000000000` (`lume prove`, e `lume certify` emite o selo); fator sem limite ou limite falso continua

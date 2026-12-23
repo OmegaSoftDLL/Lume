@@ -36,7 +36,7 @@ the changed module and the files that import it run again. The tests of an impor
 file: they are left out of the files that import it when that module is in the list (or belongs to the library, which
 comes tested); a module that is not in the list is tested with the file that uses it. Each line shows the time of every step
 (`ok   a.src  (check 0.030 s, test 0.124 s, prove 0.014 s, fmt 0.017 s, certify 0.027 s)`), so a slow step stands out;
-a file without contracts has nothing to certify and passes that step.
+a file without contracts has nothing to certify and passes that step (its certificate has no row and says `no row`).
 
 Packages: `lume pkg publish [dir] --store=DIR` runs the package's own checks (`lume test` on every file with a
 `fn test_`, `lume prove` on every file with contracts; a package with dependencies is checked beside them, resolved

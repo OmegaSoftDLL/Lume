@@ -478,10 +478,25 @@ law clamp_implication(x: int, lo: int, hi: int) =
   (`v * (a - b) / 10000 >= 0`); a callee whose body is a `let` around an `if`, and a chain of three calls; a law with written
   parameter types in a program that has an `impl` of an operator; parity (`i % 2 == 1` and `i >= 4` give `i >= 5`); a law that calls a
   function whose `if` tests a remainder; a test it cannot read (two texts compared): both sides must hold without it; the result of
-  `buf_len`, `count` (from 0 up), `buf_get` (0 to 255) and `buf_bits_write` (the next position or -1). Still outside: a clause over
-  the result of a recursion over an index (it needs `terminates` or `@bound` at the call of itself), loops over buffers, a table
-  compared entry by entry, `T ! E` results, input and output. `docs/64-unproven-obligations.md` lists every such row of the
-  repository with its reason.
+  `buf_len`, `count` (from 0 up), `buf_get` (0 to 255) and `buf_bits_write` (the next position or -1).
+- A clause over the result of a recursion over an index (`fn stop(s: str, n: int, i: int) -> int requires i >= 0 ensures result >= i`,
+  whose body calls `stop(s, n, i + 1)`): a measure is looked for (`n - i`; also one read from a test of the body, `n - (i + m)` from
+  `if i + m > n`), the function gets a `termination` row of its own without a `terminates` clause, and with that row proven the
+  contract is used at the call of itself and at its calls in other functions (`let j = stop(s, n, i) in ..`). A search that answers
+  a place or -1 (`ensures result < 0 or result >= i`) is read the same way. The function declares `-> int` and its parameter types;
+  a function that never ends has no measure and lends nothing. Give the length as a parameter: a measure over `count(s)` is not read.
+  A name given to a text (`let c = at(s, i) in if c == "(" ..`) is a value nothing is known of; a function the test calls
+  (`is_blank(c) == 1`) declares its types too (`fn is_blank(c: str) -> int`).
+- A name between two written numbers at most 64 apart (`law l(i: int) = i < 0 or i > 28 or P(i)`, or `requires i >= 0 and i <= 28`)
+  is tried value by value when nothing else closes the clause: the range of `bit_shl(a, k)` with k from the argument. One name only.
+- A `T ! E` or `?T` result is read path by path: the clause is owed on the paths that answer a value.
+- A program with no `ensures`, law, measure or bound has a certificate with no row (a `requires` alone adds none: it is checked at
+  run time where the function is called; a call that breaks it with written arguments is a `refuted` row). It is `Lume Verified`, and the badge
+  says so: `Lume Verified ✓ (no row: this program has no ensures, law, measure or bound to prove; a requires is checked at run time where the function is called; 0 obligations; N assumed: ..)`.
+  A program the compiler refuses is never verified, with or without rows.
+- Still outside: a recursion over a list in a `match`, loops over buffers, a table read from a written list, a quotient by a
+  parameter (`result * b <= a`), clauses over the fields of a record, input and output. `docs/64-unproven-obligations.md` lists
+  every such row of the repository with its reason.
 - Bounded products (QF_NIA by relaxation): `x * y` where `requires` bounds both factors (`dt >= 0 and dt <= 60000
   and rate >= 0 and rate <= 10000000000`) is bound by the four McCormick inequalities, so `ensures result <=
   600000000000` of `dt * rate / 1000` is proven by `lume prove` and certified by `lume certify`; a product with an

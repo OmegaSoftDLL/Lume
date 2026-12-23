@@ -36,7 +36,7 @@ uma mudanca so o modulo alterado e os arquivos que o importam rodam de novo. Os 
 vez, com o proprio arquivo: ficam fora dos arquivos que o importam quando o modulo esta na lista (ou e da biblioteca,
 que ja vem testada); um modulo fora da lista e testado com o arquivo que o usa. Cada linha mostra o tempo de cada etapa
 (`ok   a.src  (check 0.030 s, test 0.124 s, prove 0.014 s, fmt 0.017 s, certify 0.027 s)`), entao uma etapa lenta
-aparece; um arquivo sem contratos nao tem o que certificar e passa nessa etapa.
+aparece; um arquivo sem contratos nao tem o que certificar e passa nessa etapa (o certificado dele nao tem linhas e diz `no row`).
 
 Pacotes: `lume pkg publish [dir] --store=DIR` roda as verificacoes do proprio pacote (`lume test` em todo arquivo com
 `fn test_`, `lume prove` em todo arquivo com contratos; um pacote com dependencias e verificado junto delas,
