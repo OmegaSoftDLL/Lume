@@ -53,8 +53,25 @@ module the file uses). It is there to be read; nothing is decided from it.
 
 **After every expansion.** The names are taken twice: from the text of the source, as the kernel reads it, and from the program the
 compiler makes of it after `comptime`, `splice`, the sugar and its own library are in (`lumec_expand`, then the lowering). What only
-the second finds is marked `"by":"expansion"`. It is reaching by names over the whole of the compiler's library, so it lists more
-than runs: one closure brings the words the library needs to call any closure, and the builtins under them.
+the second finds is marked `"by":"expansion"`.
+
+**What can run (ledger 645).** The second reading starts at the functions the obligations reach and follows every call of the
+program the code is generated from. The library of the compiler asks a value what it is before it goes on: a `for` or a `.map` has an
+arm for a list, one for a generator, one for a channel. The values of the library's own kinds (the constructors `Lume..`) are made by
+code and by nothing else, so an arm that asks for one is followed only when the code that was read makes one; a text that names the
+kind counts as making it. A loop over `xs: list[int]` then lists the words of the loop and not the scheduler of tasks. On doubt every
+arm is followed, and every closure of the program with it:
+
+| doubt | why |
+|---|---|
+| a function an obligation is about takes a parameter that is not of a plain written type (`int`, `bool`, `str`, `char`, `decimal`, `f64`, `buf`, the sized integers, a list of those) | its caller may give it a generator, a channel, a closure |
+| the bytes of another process are read back as a value | the value was made by code that was not read |
+| the scheduler of tasks is reached (a `scope` that starts a task) | it runs every task of the program |
+| a global is read and a global holds a value that can change (a cell, an array, a signal, a promise) | any function may have put anything into it |
+
+A global that is a constant is followed where it is made: when one is read, the first value of every global is read too. The list may
+name more than runs, never less: `tests/cli/assumed_ok.src` has the program whose count goes down, the cases of doubt, and the
+certificate with one reached word taken out by hand, which the kernel refuses [K0027].
 
 **How the kernel checks it.** The kernel reads the text of the source and never runs the compiler, so it cannot work out by itself
 what the compiler adds. It checks three things: each row of `builtins` is, field by field, the row of its own table of builtins,

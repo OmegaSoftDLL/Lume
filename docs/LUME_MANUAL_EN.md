@@ -541,7 +541,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   (`trusted.lume`: the version and the delivery of Lume; hashes of lcaas, lcert, lumec, lmod; the kernel lcert is tested, not proven).
   AFTER EVERY EXPANSION: the names are taken from the text and again from the program the compiler makes of it (`comptime`,
   `splice`, a `for`, a sum of decimals, a closure, the `ctfail` of a contract): a builtin nobody wrote has `"by":"expansion"`, and
-  `expansion` names the words of the compiler's own library. It is by names: it lists more than runs, never less than is named.
+  `expansion` names the words of the compiler's own library. It follows what the program can call: an arm of the library for a
+  generator, a channel or a task is followed only when the code that is read makes one, so a loop over `xs: list[int]` does not
+  list the scheduler. On doubt every arm is followed: a parameter without a plain written type, a global that holds a cell, a task,
+  bytes read back as a value. It may list more than runs, never less.
   UNDER THE HASH: the certificate says `"hash_version":2` and `certificate_hash` covers `assumed`; an older certificate is refused
   [K0025]: make it again. What only the command knows (file:line `at`, the `text` of the line, `imported`) is beside it, in
   `assumed_where`. The badge is never alone: `Lume Verified ✓ (N assumed: see `assumed`)`, and with a cycle budget it adds

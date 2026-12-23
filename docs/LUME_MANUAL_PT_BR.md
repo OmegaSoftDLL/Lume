@@ -529,8 +529,10 @@ Garante Worst-Case Execution Time (WCET) em kernels e drivers (`[V0002]`).
   versao e a entrega da Lume; hashes de lcaas, lcert, lumec, lmod; o kernel lcert e testado, nao provado).
   DEPOIS DE TODA EXPANSAO: os nomes sao tirados do texto e de novo do programa que o compilador faz dele (`comptime`, `splice`, um
   `for`, uma soma de decimais, uma closure, o `ctfail` de um contrato): um builtin que ninguem escreveu traz `"by":"expansion"`, e
-  `expansion` nomeia as palavras da biblioteca do proprio compilador. E por nomes: lista mais do que roda, nunca menos do que e
-  nomeado.
+  `expansion` nomeia as palavras da biblioteca do proprio compilador. Segue o que o programa pode chamar: um ramo da biblioteca
+  para gerador, canal ou tarefa so e seguido quando o codigo lido cria um, entao um laco sobre `xs: list[int]` nao lista o
+  escalonador. Na duvida todo ramo e seguido: parametro sem tipo simples escrito, global que guarda uma celula, uma tarefa,
+  bytes lidos de volta como valor. Pode listar mais do que roda, nunca menos.
   DENTRO DO HASH: o certificado diz `"hash_version":2` e o `certificate_hash` cobre `assumed`; um certificado antigo e recusado
   [K0025]: faca-o de novo. O que so o comando sabe (arquivo:linha `at`, o `text` da linha, `imported`) fica ao lado, em
   `assumed_where`. O selo nunca vem sozinho: `Lume Verified ✓ (N assumed: see `assumed`)`, e com orcamento de ciclos ele acrescenta
