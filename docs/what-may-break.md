@@ -26,6 +26,7 @@ Since 2026.51.28.
 - Certificates. In a term, a written text with a blank or a parenthesis in it (`" "`, `"("`) is read as one atom up to its closing quote. A term that compared with such a text was not read before (its row was never proven), so no proven row changes.
 - Certificates. The `termination` row of a recursion on a part of a parameter (`Cons(h, t) => .. f(t)`) and of a function that does not call itself has the status `proven`; it was `structural_checked`. Its term is the same (`(structural f (measure ..) (call ..))`, `nonrecursive(f)`), and `proven_count` counts it where `budget_checked_count` did. A tool that looked for `structural_checked` reads `proven` over one of these two terms. `lume verify-cert` still reads a certificate made before.
 - Certificates. A recursive function that tests `i >= count(s)` and has an `ensures`, typed parameters and `-> int` may get a `termination` row with the measure `count(s) - i`; a `call_requires` row of a call of a function inside itself may be gone (it is proven, and a proven call has no row).
+- `lume test FILE -- x` and `lume debug FILE -- x`: the driver stops reading at `--`. Before, `lume test` read the words after `--` as its own (files and options), and `lume debug` gave the program `--` as its first argument. A script that wrote an option of the driver after `--` must write it before.
 
 ## 2026.51.28
 
