@@ -37,7 +37,99 @@ System: Windows 11, this PC only. Nothing was run on Linux or on macOS for this 
   modules were run).
 - Linux and macOS: nothing.
 
-## Totals by verdict (132 commands, after the corrections of this branch)
+## State after the corrections (ledger 630 to 638; for 2026.51.29)
+
+The tables below this section are the audit as it was made. This section is what the same commands do after the
+corrections of this branch. Everything here was run on Windows, this PC, on tools rebuilt in the worktree; nothing
+of it was run on Linux or on macOS (ledger 639).
+
+| Verdict | at the audit | now | How it is known |
+|---|---|---|---|
+| BROKEN | 0 (6 corrected) | 0 | `scripts/cmdaudit_selftest.src` |
+| MODEL-ONLY | 26 | 0 | one case per command in the self-test, each on two inputs with a value worked out in the script |
+| PARTIAL (research, fixed text around a computed field) | 21 | 0 | the same; `synapse` and `neural-kernel` are rows 633 and 634 |
+| PARTIAL (`package`) | 1 | 1 | no image was started, loaded or installed here |
+| NEEDS-OUTSIDE | 24 | 24 | unchanged: a server, a browser, an installed tree, or a tool an install does not carry (636) |
+| WORKS-NO-TEST | 15 | 0 | 14 cases of group f in the self-test (verify-tree and run-verified share one) |
+
+The self-test: `scripts/cmdaudit_selftest.src`, 69 cases, 69 pass on Windows (`CMDAUDIT SELFTEST: OK`).
+
+### The research commands (631, 632)
+
+Every answer names its input (`"input":{path, bytes, lines, sha256}`). A file that is not there is `lume CMD:
+cannot read PATH` and status 3; an answer with `"ok":false` is status 3. A field is computed from the input,
+measured on the machine, or a parameter shown as one. What cannot be computed on this machine is `null` and named
+in `unavailable` with what it needs; the list is at the end of this section.
+
+- Group A (fa2a38b0): morph-ast, awaken, quantum, bio-dna, cosmic-tmr, hologram, chronos, omega-net, llm-forge.
+- Group B1 (a37749f0): recall, laws, memory, consult, hive, saturate-contracts, fuse-mir-neural, triad-orchestrate.
+- Group B2 (8a8e4a67): self-build, hot-evolve, evolve-all, replicate, daemon-triad, live-cockpit, ui-layout.
+- Groups C1, C2, D (537cf876): bios-core, os-control, multimodal, sensory-cortex, file-indexer, web-research,
+  crypto-engine, interface, wireshark, gfx, reverse-engineer, pingora, egm, ncm, opentpu, continuum, quantum-nexus,
+  chameleon, unified-field, qwenputer, genesis, synapse.
+
+The commit messages say what each computes. The old fixed engines the commands no longer call are removed.
+
+### 633 and 634
+
+- `lume certify FILE` and `lume synapse FILE` of a program that states nothing: status 0, `"ok":true`, the badge
+  says `0 obligations`. A file the compiler refuses fails with the compiler's error. `synapse` also builds the
+  file, counts the symbols lprotect names in that build and runs its tests (`organs.build`, `organs.protect`,
+  `organs.test`).
+- `lume neural-kernel`: the derivative of the first `print NAME(integers)` is computed with `grad` by the oracle;
+  the second value the program prints must equal it; a failure is status 3.
+
+### What the tests of 637 found (ledger 635)
+
+Writing a test for each of the 15 commands that "ran right" showed that six of them did not do what their line
+says. Each was corrected, not its text:
+
+| Command | What it did | What it does now |
+|---|---|---|
+| `mir` | printed one fixed line with the length of the source as its constant; four fields were read off words of the source | lowers the program to an SSA form (blocks, values assigned once, `mir.br` / `mir.phi`, `mir.trap`), checks the form, runs it and compares its output with the reference evaluator (`mir_*`, ltarget.src) |
+| `heal` | wrote a function with the name `__h`, which the compiler refuses: no healed source was ever proven, and `counterexample_resolved` was always true | writes `healed`; `counterexample_resolved` only when the rewritten source is proven |
+| `capsule` | `replay` compared the sealed output with itself and wrote `proof_verified: true`; `open` of a capsule made by `seal -o` answered [C0430] with an empty name; `seal` took any program that ran | `replay` builds and runs the sealed program again, compares the output byte by byte and makes the certificate again; `open` reads the new format; `seal` refuses a program whose certificate does not verify |
+| `equiv` | ran the two functions at nine fixed numbers, ignored `requires`, and called the result a proof (`"proof_method":"QF_LIA+BoundedSymbolic"`) | states the law `SPEC(x) == CANDIDATE(x)` under the `requires` of the spec and asks the prover: proven, refuted with the prover's counterexample, or undecided (`"equivalent":null`, status 3). The nine points run as a second route |
+| `diff-semver` | counted the `requires` and `ensures` lines of each function | asks the prover whether the old `requires` implies the new one and whether the new `ensures` gives the old one; the counterexample is in `reason` |
+| `trace` | described each function from its text; nothing was executed | also builds the program with the call counters of the profiler and runs it: exit status, output, calls of each function, the functions never entered |
+
+`symbolize`, `morph`, `dev`, `registry`, `verify-tree`, `run-verified`, `expand`, `evolve`, `mesh` did what their
+line says; each has its case.
+
+### The small ones (638)
+
+(a) a failed command writes its JSON answer once, on the standard output; (b) with no `~/.lume` the vault is
+`~/.lume_sovereign_memory/private/lume_memory.jsonl` in a folder made private, and no command falls back to a
+shared `/tmp` file; (c) `a_unparsable_output` of `safety-envelope` says what channel A wrote.
+
+### What cannot be computed on this machine, and what each needs (ledger 639)
+
+The command says so at run time (the field is `null` and named in `unavailable`, or the command ends with status
+3); nothing is invented.
+
+| Command | Field or case | Needs |
+|---|---|---|
+| `laws` | `constitution[0]`, `[1]`, `[2]`, `[5]`, `[7]` | five of the eight laws of the core speak of other processes and machines; this process can measure three |
+| `hive` | `active_peer_count` | another machine that runs the hive protocol |
+| `triad-orchestrate` | `nodes_reached` | the three machines of the triad |
+| `replicate` | `triad_nodes_synchronized` | the same |
+| `daemon-triad` | peers | the addresses in LUME_TRIAD_PEERS; with none, no peer is tried |
+| `live-cockpit` | `screen_vision_loop`, `ears` | a screen capture and a microphone |
+| `ui-layout` | `win32_nc_hittest_rax_preserved` | a window on a Windows desktop session |
+| `os-control` | `lan_topology`; `loadavg`, `proc_net_dev` on Windows | a network scan; the /proc files of Linux |
+| `multimodal` | the picture or the recording | an input that is a picture or a WAV file |
+| `sensory-cortex` | `devices`, `voiceprint` | a capture device; a recorded voice |
+| `file-indexer` | the recall | a folder of three entries or more |
+| `bios-core` | the firmware vendor | DMI tables this process may read |
+| `web-research` | a URL | curl and a connection; a saved document works without them |
+| `reverse-engineer` | `semantic_equivalence`, `wcet_budget` | the source of the target; a timing model of its processor |
+| `quantum-nexus` | state vectors | circuits of more than two wires are rewritten, not simulated |
+| `qwenputer` | `toolchain_gates`, `stories260k_in_weights` | the gate tools (636); the weights file |
+| `neural-kernel` | `simulators_agree_with_derivative` | a program that prints the derivative as its second value |
+| `capsule replay` | a program that imports modules outside the library | the capsule holds one source |
+| modules `cap`, `mem` | their tests (tests/kernel/*.lume) | QEMU (the kernel gates) |
+
+## Totals by verdict at the audit (132 commands, after its first corrections, before ledger 631 to 638)
 
 | Verdict | stable | experimental | research | total |
 |---|---|---|---|---|
@@ -231,6 +323,8 @@ interpreter. The status form of the same command is in the MODEL-ONLY table.
 
 ## Smaller findings
 
+All three are corrected (ledger 638; section "State after the corrections").
+
 - A failure with `--json` writes the same JSON to the standard output and to the standard error (`ld_json_fail`,
   lume_driver.src:543): a person at a terminal sees it twice (`check --json`, `certify`, `adapt`, `patch-fn`).
   Ledger 638.
@@ -254,11 +348,33 @@ interpreter. The status form of the same command is in the MODEL-ONLY table.
 Labels: 26 stable, 168 experimental, 10 research. Counted from the sources (`fn test_` in the module and in
 `<module>_ok.src`), not run:
 
-- stable without any test found: `h264`, `jvm`, `utf8` (3 of 26).
-- experimental without any test found (17): `cap`, `data`, `date`, `gc_proof`, `h2wire`, `mem`, `persistent`,
-  `prob`, `report`, `sync`, `tlsd`, `tlsrec`, `ui`, `uidraw_wcom`, `uidraw_win`, `web`, `wire`. Several are
-  exercised through another module's tests (`h2wire`, `tlsd`, `tlsrec` by httpd2_ok; `wire` by the four clients):
-  that was read in CLAUDE.md, not run.
+The first count looked only for `fn test_` in the module and in `<module>_ok.src` and named 20 modules without a
+test. Read again (ledger 637), 17 of them have tests in a file of another name, and the three others have a test
+file now:
+
+| Module | Label | Where its tests are |
+|---|---|---|
+| `h264` | stable | builtins_regress_ok.src, h264_*_ok.src |
+| `jvm` | stable | jvm_win_ok.src |
+| `utf8` | stable | csv_utf8_ok.src |
+| `data` | experimental | tests/language/data_index_ok, data_query_ok, report_form_ok |
+| `date` | experimental | dates_ok.src |
+| `persistent` | experimental | rules_persistent_ok.src |
+| `prob` | experimental | prob_ok.src |
+| `report`, `ui` | experimental | report_form_ok |
+| `sync` | experimental | sharedmem_ok.src, sharing_ok.src |
+| `tlsd` | experimental | httpd2_ok.src, tlscert_ok.src, http_stream_ok.src |
+| `uidraw_wcom`, `uidraw_win` | experimental | uidraw_ok.src, uikit_win_ok.src |
+| `web` | experimental | the tests of html.src, tests/web/*.lume |
+| `cap`, `mem` | experimental | tests/kernel/*.lume under QEMU (the kernel gates) |
+| `gc_proof` | experimental | run.sh: `lume certify compiler/stage1/gc_proof.src`, gc_mutation_gate |
+| `mesh` | experimental | tests/conformance/stage1/semantic_mesh/gate.src (run.sh); `lume mesh` in cmdaudit_selftest |
+| `wire` | experimental | NEW `wire_ok.src`: 221 passed, 0 failed, 24 skipped with its imports (Windows) |
+| `tlsrec` | experimental | NEW `tlsrec_ok.src`: 11 passed (Windows) |
+| `h2wire` | experimental | NEW `h2wire_ok.src`: 39 passed with its imports (Windows) |
+
+The files of the first 17 rows were found by reading; only the three new files were run for this audit.
+
 - research (10), each with tests:
 
 | Module | Lines | Tests | Claim (first line of the module) |
@@ -277,6 +393,9 @@ Labels: 26 stable, 168 experimental, 10 research. Counted from the sources (`fn 
 `lume test FILE --own` on Windows, each of the ten: all pass, 0 failed (48 tests; `capsule` through capsule_ok.src).
 
 ## Proposed order of correction
+
+Items 1, 3 and 4 are done on Windows (section "State after the corrections"); 2 is ledger 636 and waits for the owner;
+5 waits for the three systems (ledger 639).
 
 1. **The 26 MODEL-ONLY commands** (631): one by one, the command runs its engine on the file and a test compares
    two inputs. Start with the seven that already have an engine module.
