@@ -536,15 +536,36 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - `lume certify <file.src> --json`     Emit standalone cryptographic proof certificate.
   WHAT THE RESULT RESTS ON (`assumed`): the certificate lists, worked out from the program each time, all that nobody proved and
   the result depends on: every function of C (`extern`) and every `chameleon_` / `cabi_` call that a function with an obligation
-  reaches, every `unsafe` reached (file and line, the list of `lume audit unsafe`), every builtin they call (its effect, whether its
-  code is Lume or the runtime floor, whether it is tested, whether `lume tv-rt` validated it), every obligation that stayed a check
-  at run time (with `imported: yes` when it belongs to a module the file uses), every cycle budget, and the tools that made it
-  (hashes of lcaas, lcert, lumec, lmod; the kernel lcert is tested, not proven). The badge is never alone: it reads
-  `Lume Verified ✓ (N assumed: see `assumed`)`, and the reply has `assumed_count`. `lume certify --assumed <file.src>` prints the
-  list as text. `lume verify-cert --check-source` works the list out again from the source and refuses a certificate that hides an
-  entry: [K0018] a function of C or a foreign call, [K0019] an `unsafe`, [K0020] a builtin, [K0021] an obligation not proven or a
-  budget, [K0022] a wrong count. Without `--check-source` only the obligations are compared, and the reply says so. Reaching is by
-  names (it may list more than is used, never less for what the text names); calls the compiler adds by itself are not followed.
+  reaches, every `unsafe` reached, every builtin they call (its effect, whether its code is Lume or the runtime floor, whether it is
+  tested, whether `lume tv-rt` validated it), every obligation that stayed a check at run time, every cycle budget, and who made it
+  (`trusted.lume`: the version and the delivery of Lume; hashes of lcaas, lcert, lumec, lmod; the kernel lcert is tested, not proven).
+  AFTER EVERY EXPANSION: the names are taken from the text and again from the program the compiler makes of it (`comptime`,
+  `splice`, a `for`, a sum of decimals, a closure, the `ctfail` of a contract): a builtin nobody wrote has `"by":"expansion"`, and
+  `expansion` names the words of the compiler's own library. It is by names: it lists more than runs, never less than is named.
+  UNDER THE HASH: the certificate says `"hash_version":2` and `certificate_hash` covers `assumed`; an older certificate is refused
+  [K0025]: make it again. What only the command knows (file:line `at`, the `text` of the line, `imported`) is beside it, in
+  `assumed_where`. The badge is never alone: `Lume Verified ✓ (N assumed: see `assumed`)`, and with a cycle budget it adds
+  `, B of them cycle budgets counted by a cost model and not proven`. `lume certify --assumed <file.src>` prints the list as text.
+  `lume verify-cert --check-source` works the list out again from the source and refuses a certificate that hides an entry: [K0018]
+  a function of C or a foreign call, [K0019] an `unsafe`, [K0020] a builtin, [K0021] an obligation not proven or a budget, [K0022] a
+  wrong count, [K0026] a row of a builtin that is not the row of the kernel's table, [K0027] a name the compiler puts in (the
+  command asks the compiler for those names again and gives them to the kernel; the kernel called alone says "not checked here").
+  `lume certify --tv <file.src>` (and `lume build --cert --tv`) runs `lume tv` and `lume tv-rt` for the program first: `translation`
+  then says how many typed integer functions and runtime routines were compared with their x86-64 code and lists, by name, the facts
+  that comparison rests on (A1 to A4, X1 to X10, W1, P1, M1); `validated` is `in part`, never `yes`; a check that refuses makes the
+  certificate refused. Without `--tv` the entry says no comparison ran.
+  THE JUDGES FROM OUTSIDE: `lume certify --outside <file.src>` (also `lume verify-cert --outside`, `lume verify-binary --outside`,
+  `lume verify --outside`) runs the programs of formal/lean, which are Lean 4.14.0 and only judge: LumeCert proves again each term of
+  the certificate; LumeSource proves the contracts and laws from the source; LumeAsm and LumeData (verify-binary, or
+  `--outside=cert,source,asm,data`) prove the assembly lumec writes against the source. The reply has `outside`: per judge its status
+  (agrees, refuses, did not judge, passed its time limit), exit status, counts and the lines it refused. A judge that refuses what
+  Lume accepted makes `ok` false and the status 3, unless a line `@finding` of tests/EXCEPTIONS.txt knows it. Lean is the program
+  LUME_LEAN names, or `lean` on PATH; Lume never downloads it. Without it: `"outside":{"ran":false,"status":"not run (no Lean)"}`,
+  nothing else changes, and it is never a pass. formal/ is not changed: the work is done in build/outside/. An installation has no
+  formal/: LUME_FORMAL names the folder. NOT COVERED by the judges: in the source, tuples, functions as values, `list[i]`, methods,
+  `for` (such a function is left out by name); in the code, closures, methods, functions with too many paths, targets other than
+  x86-64; numbers with a point beyond "the same call, the same answer"; the runtime beyond whole numbers; contracts that stay
+  checks at run time; that a function ends, outside the simple cases. The table is in docs/62, section 2.1.
   What is always trusted, the known holes and every false statement the tools once accepted: docs/62-trust-and-false-statements.md.
 - `lume verify-cert <file.src>`        Replay proof certificate in standalone `lcert` kernel.
 - `lume build --cert <file.src>`       Proof-carrying binary: write `<out>.lcert` beside the binary (binary sha256 + certificate + embedded self-contained source).
@@ -2433,7 +2454,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
-  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
+  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] [--tv] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] [--replay] <source.src> [program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>...    [stable]
@@ -2444,10 +2465,10 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume doc [--json] [--html] [-o <value>] <source.src|folder>    [experimental]
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]    [experimental]
   lume prove [--json] [--lean] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
-  lume certify [--json] [--assumed] [--watch] [--assumed] <source.src>    [stable]
-  lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--watch] <source.src>...    [stable]
-  lume verify-cert [--json] [--check-source] [source.src] <certificate.json>    [experimental]
-  lume verify-binary [--rebuild] [--rebuild] <binary>    [stable]
+  lume certify [--json] [--assumed] [--tv] [--outside] [--outside <value>] [--watch] [--assumed] [--tv] [--outside] <source.src>    [stable]
+  lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--outside] [--outside <value>] [--watch] [--outside] <source.src>...    [stable]
+  lume verify-cert [--json] [--check-source] [--outside] [--outside <value>] [--outside] [--check-source source.src] <certificate.json>    [experimental]
+  lume verify-binary [--rebuild] [--outside] [--outside <value>] [--rebuild] [--outside] <binary>    [stable]
   lume run-verified <binary> [args]    [experimental]
   lume verify-tree <dir>    [experimental]
   lume cert-attach [--thin] <binary> <source.src>    [stable]
