@@ -4,6 +4,10 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes only. When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## After 2026.51.27
+
+- `net_wait` of a closed socket number answered 32 on Linux (the system's own bit for a number that is no descriptor); it answers `epoll_err()` now, as on Windows. `net_tcp_accept_now` of a negative number answers -9 (it was -11, "no connection now", on Linux, and -22 on Windows): a loop that went on for ever on -11 ends now.
+
 ## 2026.51.27
 
 Since 2026.51.26. This version brings breaks outside the first delivery of a week: the owner ordered phases 2 to 4 of the memory audit at once.

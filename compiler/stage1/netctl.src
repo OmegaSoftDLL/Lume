@@ -54,7 +54,9 @@ fn nc_v6(s) = let k = nc_find2(s, 0) in if k < 0 then (let r = nc_part(s, 1) in 
 fn nc_put(b, i, xs) = match xs
     Nil        => b
     Cons(h, t) => let w = buf_set(b, i, h) in nc_put(b, i + 1, t)
-fn nc_le32(v) = Cons(v % 256, Cons((v / 256) % 256, Cons((v / 65536) % 256, Cons((v / 16777216) % 256, Nil))))
+## the low 32 bits of any integer, as the system reads them: a negative number (a socket that was never opened is -1) is its two's
+## complement, never a byte out of 0 to 255
+fn nc_le32(v) = Cons(bit_and(v, 255), Cons(bit_and(bit_shr(v, 8), 255), Cons(bit_and(bit_shr(v, 16), 255), Cons(bit_and(bit_shr(v, 24), 255), Nil))))
 fn nc_get32(b) = buf_get(b, 0) + 256 * buf_get(b, 1) + 65536 * buf_get(b, 2) + 16777216 * buf_get(b, 3)
 ## sockaddr_in (family 2, 16 bytes) or sockaddr_in6 (family 10, 28 bytes), the port in network order
 fn nc_sockaddr(ip, port) = if port < 0 or port > 65535 then {ok: 0, fam: 0, len: 0, buf: buf_new(1)} else if nc_has(ip, ":") then (let a = nc_v6(ip) in if nc_isnil(a) == 1 then {ok: 0, fam: 0, len: 0, buf: buf_new(1)} else {ok: 1, fam: 10, len: 28, buf: nc_put(buf_new(28), 0, nc_app(Cons(10, Cons(0, Cons(port / 256, Cons(port % 256, nc_zeros(4))))), nc_app(a, nc_zeros(4))))}) else let a = nc_v4(ip) in if nc_isnil(a) == 1 then {ok: 0, fam: 0, len: 0, buf: buf_new(1)} else {ok: 1, fam: 2, len: 16, buf: nc_put(buf_new(16), 0, nc_app(Cons(2, Cons(0, Cons(port / 256, Cons(port % 256, Nil)))), nc_app(a, nc_zeros(8))))}
@@ -144,7 +146,7 @@ fn nc_acc_win(l, fam) =
         let x = (if fd < 0 then (unsafe nc_wcall("ws2_32.dll", "closesocket", Cons(s, Nil))) else 0) in fd
 fn nc_waits(l) = let p = nc_put(nc_un_zero(buf_new(8), 0, 8), 0, nc_app(nc_le32(l), Cons(1, Nil))) in (unsafe sys_call(7, buf_addr(p), 1, 0, 0, 0))
 fn net_tcp_accept_now(l) =
-    let w = nc_waits(l) in
+    let w = (if l < 0 then 0 - 9 else nc_waits(l)) in
     if w <= 0 then
         if w == 0 then 0 - 11 else w
     else if os_platform() == "windows" then
@@ -166,8 +168,8 @@ fn net_send_some(fd, data) = if count(data) == 0 then 0 else let b = buf_from_st
 fn net_recv_some(fd, max) = if max <= 0 then {n: 0 - 1, data: ""} else let b = buf_new(max) in let r = (unsafe sys_call(45, fd, buf_addr(b), max, 0, 0)) in if r > 0 then {n: r, data: buf_to_str(b, 0, r)} else if r == 0 then {n: 0, data: ""} else if r == 0 - 11 or r == 0 - 4 then {n: 0 - 2, data: ""} else {n: 0 - 1, data: ""}
 ## net_wait(fd, events, ms) -> what is ready on a socket (epoll_in / epoll_out bits, and epoll_err, epoll_hup), 0 when nothing was within ms; ms 0 looks
 ##     without waiting, below 0 waits as long as it takes. In a task of the language the other tasks go on meanwhile, and it goes on the
-##     moment the system says so
-fn net_wait(fd, events, ms) = nc_ready(fd, events, ms, if ms > 0 then os_monotonic_ns() / 1000000 + ms else 0)
+##     moment the system says so. A socket that is not one (-1 of a connection that failed, a number that was closed) answers epoll_err() at once
+fn net_wait(fd, events, ms) = if fd < 0 then epoll_err() else nc_ready(fd, bit_and(events, 65535), ms, if ms > 0 then os_monotonic_ns() / 1000000 + ms else 0)
 fn nc_ready(fd, events, ms, till) =
     let p = nc_put(buf_new(8), 0, nc_app(nc_le32(fd), nc_app(Cons(events % 256, Cons(events / 256, Nil)), nc_zeros(2)))) in
     let r = (unsafe sys_call(7, buf_addr(p), 1, ms, 0, 0)) in
@@ -177,7 +179,8 @@ fn nc_ready(fd, events, ms, till) =
     else if r <= 0 then
         (if r < 0 then epoll_err() else 0)
     else
-        buf_get(p, 6) + 256 * buf_get(p, 7)
+        let got = buf_get(p, 6) + 256 * buf_get(p, 7) in
+        if bit_and(got, 32) != 0 then epoll_err() else got
 fn nc_le64(v) = nc_app(nc_le32(v % 4294967296), nc_le32(v / 4294967296))
 fn nc_get32at(b, i) = buf_get(b, i) + 256 * buf_get(b, i + 1) + 65536 * buf_get(b, i + 2) + 16777216 * buf_get(b, i + 3)
 ## struct epoll_event (packed): u32 events, u64 data (the tag)
@@ -208,7 +211,7 @@ fn net_local_addr(fd) = nc_name(51, fd)
 ## net_files(want) -> 1 when this process may have so many descriptors open (files, sockets, pipes), 0 when the system gives less; the
 ## limit of the process (RLIMIT_NOFILE, 1024 or 256 at the start) is raised as far as it may be. Windows: always 4096
 fn nc_g32(b, i) = buf_get(b, i) + 256 * buf_get(b, i + 1) + 65536 * buf_get(b, i + 2) + 16777216 * buf_get(b, i + 3)
-fn nc_p32(b, i, v) = buf_set(buf_set(buf_set(buf_set(b, i, v % 256), i + 1, v / 256 % 256), i + 2, v / 65536 % 256), i + 3, v / 16777216)
+fn nc_p32(b, i, v) = buf_set(buf_set(buf_set(buf_set(b, i, bit_and(v, 255)), i + 1, bit_and(bit_shr(v, 8), 255)), i + 2, bit_and(bit_shr(v, 16), 255)), i + 3, bit_and(bit_shr(v, 24), 255))
 fn net_files(want) =
     let b = buf_new(16) in
     let r = (unsafe sys_call(97, 7, buf_addr(b), 0, 0, 0)) in
