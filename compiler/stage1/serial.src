@@ -1,0 +1,514 @@
+## serial.src -- serial ports (RS-232 / RS-485 adapters, USB serial) with one interface on Linux and Windows (`use std/serial`).
+## Written in Lume over the system: Linux = open, termios2 through ioctl (any rate with BOTHER), ppoll; Windows = CreateFileW, DCB,
+## COMMTIMEOUTS, the Comm functions of kernel32 through the layer's generic call (1010 finds dll!name, 1011 calls it). No assembly, no library.
+##
+##   serial_line(baud, bits, parity, stop, flow) -> line     bits 5..8; parity "none" "even" "odd" "mark" "space"; stop 1 | 2 (2 with 5 bits is
+##                                                           1.5, on both systems); flow "none" "rtscts" "xonxoff"
+##   serial_8n1(baud)   serial_8e1(baud)   serial_8o1(baud)  the usual lines, without flow control
+##   serial_line_error(line) -> ""                           or why the line is refused (before the system is asked)
+##   serial_open(name, line) -> port                         name: "COM3", "\\.\COM12" (Windows), "/dev/ttyUSB0", "ttyS0" (Linux: /dev/ is put
+##                                                           in front of a name without a slash). port: {ok, err, name, line, took, ..}.
+##                                                           ok 0: err says why. line: what the PORT reports after it was set; took 1 when
+##                                                           that is the line asked for (rate within 2 %), 0 when the driver kept something else
+##                                                           (a pseudo-terminal keeps 8 bits without parity, an adapter may not know mark / space)
+##   serial_set_line(port, line) -> port                     another line on the open port (new line / took / ok / err)
+##   serial_get_line(port) -> {ok, err, line}                asks the port again
+##   serial_read(port, max, total_ms, gap_ms) -> {n, data, err, gap_us}
+##                                                           up to max bytes. total_ms: the limit of the whole call (0 = only what is there now,
+##                                                           below 0 = no limit). gap_ms: once a byte came, the read ends when no byte follows
+##                                                           within gap_ms (0 = ends with what came at once, below 0 = no such rule: max or
+##                                                           total_ms end it). n 0 = nothing came in time; n -1 = an error (err). data holds
+##                                                           every byte as it came (a text of the language holds any byte)
+##   serial_read_frame(port, max, first_ms, silence_us) -> {n, data, err, gap_us}
+##                                                           one frame ended by silence (Modbus RTU): waits first_ms for the first byte (below
+##                                                           0 = no limit), then ends when silence_us microseconds pass with no byte, measured
+##                                                           with the monotonic clock (os_monotonic_ns), or at max bytes. gap_us: the silence
+##                                                           seen at the end
+##   serial_char_us(line)   serial_rtu_silence_us(line)      the time of one character on the wire; the silence that ends a Modbus RTU frame
+##                                                           (3.5 characters, 1750 microseconds above 19200 baud, as the standard says)
+##   serial_write(port, data) -> int                         writes all of it (waits as long as the port takes); bytes written, -1 on an error
+##   serial_write_wait(port, data, ms) -> int                the same within ms: the bytes that went
+##   serial_drain(port) -> 1 | 0                             waits until everything written has left the machine
+##   serial_flush_input(port)  serial_flush_output(port)  serial_flush(port) -> 1 | 0      throws away what waits
+##   serial_available(port) -> int                           bytes that wait to be read, -1 on an error
+##   serial_wait(port, ms) -> 1 | 0 | -1                     1 when there is something to read within ms (below 0: no limit), 0 when not
+##   serial_fd(port) -> int                                  Linux: the descriptor, for net_wait / loop_fd; Windows: -1 (see below)
+##   serial_lines(port) -> {ok, err, rts, dtr, cts, dsr, dcd, ri}        the modem lines, 1 = on
+##   serial_set_rts(port, on)   serial_set_dtr(port, on) -> 1 | 0
+##   serial_break(port, ms) -> 1 | 0                         the line held in the break state for ms
+##   serial_errors(port) -> {ok, parity, frame, overrun, brk}            what the driver counted since the last call (Linux: how many;
+##                                                           Windows: 1 = some). ok 0: the driver does not tell (a pseudo-terminal)
+##   serial_close(port) -> 1 | 0                             after it every call on that port refuses (also on a copy of the record)
+##   serial_ports() -> list of {name, about}                 the ports of the machine. Linux: /sys/class/tty entries that have a device with a
+##                                                           driver (the empty slots of the legacy 8250 driver are left out); about = the driver.
+##                                                           Windows: the values of HKLM\HARDWARE\DEVICEMAP\SERIALCOMM; about = the device
+##
+## THE LINE. The port is always raw: no echo, no translation of any byte, no signal from a byte. A byte with a wrong parity is delivered as it
+## came on both systems (the protocol's own check, CRC or LRC, decides) and is counted in serial_errors where the driver counts. DTR and RTS are
+## raised when the port is opened (with "rtscts" the driver moves RTS). Linux opens with O_NOCTTY | O_NONBLOCK | O_CLOEXEC and asks TIOCEXCL: a
+## second open by another user fails while this one is open. Any rate goes to the driver as it is (Linux BOTHER, Windows DCB.BaudRate); what the
+## driver made of it is in port.line.baud.
+##
+## WITHOUT STOPPING OTHER WORK. Linux: the descriptor is non-blocking; `net_wait(serial_fd(p), epoll_in(), ms)` (std/netctl) waits for bytes and
+## `loop_fd(l, serial_fd(p), epoll_in(), f)` (std/evloop) puts the port in a loop; then serial_read(p, max, 0, 0) takes what came. Windows: a
+## port handle is no socket, and this module opens it without overlapped I/O. Every wait here is a ReadFile whose total timeout is the time
+## left, at most 1000 ms a piece (the driver ends it the moment a byte comes), so serial_wait / serial_read wait inside the system, not in a
+## loop of the program, and other threads of the program go on meanwhile. In a loop of std/evloop on Windows the port is asked by a timer:
+## `loop_every(l, 5, f)` with serial_read(p, max, 0, 0) in f, or it gets a process of its own with loop_aside. serial_wait keeps the byte it
+## had to take to know that one came; the next read gives it first.
+##
+## THE SILENCE THAT ENDS A FRAME. Linux: the wait is ppoll with a time in nanoseconds (the kernel's high resolution timer: tens of microseconds
+## over the time asked), and the clock is read after each read. Windows: the timeouts of the driver count in ticks of the system (1 to 15.6 ms),
+## so for a silence below 30 ms the module does not wait in the driver: after the first byte it asks the port again and again and reads the
+## monotonic clock each time (one processor is busy for the length of the frame plus the silence); from 30 ms on it waits in the driver. On
+## both systems the true limit is the adapter: a USB adapter hands bytes over in blocks (FTDI: every 16 ms unless its latency timer is set to
+## 1 ms), and a silence shorter than that cannot be seen by any program.
+
+fn srl_win() = os_platform() == "windows"
+
+## --- bytes -------------------------------------------------------------------------------------------------------------------------------
+fn srl_g16(b, o) = buf_get(b, o) + 256 * buf_get(b, o + 1)
+fn srl_g32(b, o) = srl_g16(b, o) + 65536 * srl_g16(b, o + 2)
+fn srl_p16(b, o, v) = buf_set(buf_set(b, o, v % 256), o + 1, (v / 256) % 256)
+fn srl_p32(b, o, v) = srl_p16(srl_p16(b, o, v % 65536), o + 2, (v / 65536) % 65536)
+fn srl_cp(dst, src, n, i) = if i >= n then dst else srl_cp(buf_set(dst, i, buf_get(src, i)), src, n, i + 1)
+fn srl_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => srl_len(t, n + 1)
+fn srl_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => srl_rev(t, Cons(h, acc))
+fn srl_has(s, c, i) = if i >= count(s) then 0 else if ord_at(s, i) == c then 1 else srl_has(s, c, i + 1)
+fn srl_last(s, c, i, found) = if i >= count(s) then found else srl_last(s, c, i + 1, if ord_at(s, i) == c then i else found)
+fn srl_base(s) = slice(s, srl_last(s, 47, 0, 0 - 1) + 1, count(s))
+fn srl_up(c) = if c >= 97 and c <= 122 then c - 32 else c
+fn srl_digits(s, i) = if i >= count(s) then 1 else if ord_at(s, i) < 48 or ord_at(s, i) > 57 then 0 else srl_digits(s, i + 1)
+fn srl_ascii(s, i) = if i >= count(s) then 1 else if ord_at(s, i) < 32 or ord_at(s, i) > 126 then 0 else srl_ascii(s, i + 1)
+fn srl_min(a, b) = if a < b then a else b
+
+## --- the line ----------------------------------------------------------------------------------------------------------------------------
+fn serial_line(baud, bits, parity, stop, flow) = {baud: baud, bits: bits, parity: parity, stop: stop, flow: flow}
+fn serial_8n1(baud) = serial_line(baud, 8, "none", 1, "none")
+fn serial_8e1(baud) = serial_line(baud, 8, "even", 1, "none")
+fn serial_8o1(baud) = serial_line(baud, 8, "odd", 1, "none")
+fn srl_parity_ok(p) = p == "none" or p == "even" or p == "odd" or p == "mark" or p == "space"
+fn srl_flow_ok(f) = f == "none" or f == "rtscts" or f == "xonxoff"
+fn serial_line_error(line) =
+    if line.baud < 1 or line.baud > 20000000 then "serial: the rate must be 1 to 20000000 baud, not " + str(line.baud)
+    else if line.bits < 5 or line.bits > 8 then "serial: data bits must be 5 to 8, not " + str(line.bits)
+    else if srl_parity_ok(line.parity) == false then "serial: parity must be none, even, odd, mark or space, not " + line.parity
+    else if line.stop != 1 and line.stop != 2 then "serial: stop bits must be 1 or 2, not " + str(line.stop)
+    else if srl_flow_ok(line.flow) == false then "serial: flow control must be none, rtscts or xonxoff, not " + line.flow
+    else ""
+## the rate the port reports is the one asked for when it is within 2 % of it
+fn srl_baud_same(a, b) = let d = (if a > b then a - b else b - a) in d * 50 <= a
+fn serial_line_same(asked, got) = srl_baud_same(asked.baud, got.baud) and asked.bits == got.bits and asked.parity == got.parity and asked.stop == got.stop and asked.flow == got.flow
+fn serial_char_bits(line) = 1 + line.bits + (if line.parity == "none" then 0 else 1) + line.stop
+fn serial_char_us(line) = (serial_char_bits(line) * 1000000 + line.baud - 1) / line.baud
+fn serial_rtu_silence_us(line) = if line.baud > 19200 then 1750 else (7 * serial_char_bits(line) * 1000000 + 2 * line.baud - 1) / (2 * line.baud)
+
+## --- the port ----------------------------------------------------------------------------------------------------------------------------
+## st (32 bytes, shared by every copy of the record): 0 RTS as set here, 1 DTR as set here, 2 closed, 3 a byte is kept, 4 that byte,
+## 8 the read timeout the handle has now (Windows; 4294967295 = not set yet), 12 its write timeout, 16 / 20 / 24 / 28 the driver's counts of
+## frame, overrun, parity and break errors at the last serial_errors (Linux)
+fn srl_st() = srl_p32(buf_set(buf_set(buf_new(32), 0, 1), 1, 1), 8, 4294967295)
+fn srl_noline() = serial_line(0, 0, "none", 0, "none")
+fn srl_fail(name, why) = {ok: 0, err: why, name: name, plat: os_platform(), fd: 0 - 1, h: 0, st: buf_set(srl_st(), 2, 1), line: srl_noline(), took: 0, fr: 0, fw: 0, fc: 0}
+fn srl_live(p) = p.ok == 1 and buf_get(p.st, 2) == 0
+fn srl_res(n, b, err, gap) = {n: n, data: (if n > 0 then buf_to_str(b, 0, n) else ""), err: err, gap_us: gap}
+fn srl_closed_res() = {n: 0 - 1, data: "", err: "serial: the port is not open", gap_us: 0}
+
+## ======================================================= Linux ===========================================================================
+fn srl_errname(e) = if e == 2 then "no such port" else if e == 13 then "permission denied" else if e == 16 then "the port is in use" else if e == 25 then "not a serial port" else if e == 5 then "input / output error" else if e == 6 then "no such device" else if e == 19 then "no such device" else if e == 22 then "the driver refuses it" else "error"
+fn srl_errno(r) = ": " + srl_errname(0 - r) + " (errno " + str(0 - r) + ")"
+fn srl_ioctl(fd, req, b) = (unsafe sys_call(16, fd, req, buf_addr(b), 0, 0))
+fn srl_ioctl_n(fd, req, v) = (unsafe sys_call(16, fd, req, v, 0, 0))
+fn srl_lin_path(name) = if count(name) == 0 or srl_has(name, 0, 0) == 1 then "" else if srl_has(name, 47, 0) == 1 then name else "/dev/" + name
+
+## struct termios2 (44 bytes): c_iflag 0, c_oflag 4, c_cflag 8, c_lflag 12, c_line 16, c_cc[19] 17, c_ispeed 36, c_ospeed 40.
+## c_cflag: CS5..CS8 = 0 / 16 / 32 / 48, CSTOPB 64, CREAD 128, PARENB 256, PARODD 512, HUPCL 1024 (kept as it was), CLOCAL 2048,
+## BOTHER 4096 (the rate is the number in c_ospeed), CMSPAR 1073741824 (mark / space), CRTSCTS 2147483648. c_iflag: IXON 1024 | IXOFF 4096.
+## c_cc: VTIME (5) 0, VMIN (6) 1, VSTART (8) 17, VSTOP (9) 19.
+fn srl_tio_cflag(old, line) =
+    let par = (if line.parity == "none" then 0 else if line.parity == "even" then 256 else if line.parity == "odd" then 768 else if line.parity == "mark" then 1073742592 else 1073742080) in
+    4096 + (line.bits - 5) * 16 + (if line.stop == 2 then 64 else 0) + 128 + par + bit_and(old, 1024) + 2048 + (if line.flow == "rtscts" then 2147483648 else 0)
+fn srl_tio(old, line) =
+    let b = srl_cp(buf_new(44), old, 44, 0) in
+    let b1 = srl_p32(srl_p32(b, 0, if line.flow == "xonxoff" then 5120 else 0), 4, 0) in
+    let b2 = srl_p32(srl_p32(b1, 8, srl_tio_cflag(srl_g32(old, 8), line)), 12, 0) in
+    let b3 = buf_set(buf_set(buf_set(buf_set(b2, 22, 0), 23, 1), 25, 17), 26, 19) in
+    srl_p32(srl_p32(b3, 36, line.baud), 40, line.baud)
+fn srl_untio(b) =
+    let c = srl_g32(b, 8) in
+    let i = srl_g32(b, 0) in
+    let par = (if bit_and(c, 256) == 0 then "none" else if bit_and(c, 1073741824) != 0 then (if bit_and(c, 512) != 0 then "mark" else "space") else if bit_and(c, 512) != 0 then "odd" else "even") in
+    let flow = (if bit_and(c, 2147483648) != 0 then "rtscts" else if bit_and(i, 5120) == 5120 then "xonxoff" else "none") in
+    serial_line(srl_g32(b, 40), 5 + bit_and(bit_shr(c, 4), 3), par, if bit_and(c, 64) != 0 then 2 else 1, flow)
+## TCGETS2 2150388778, TCSETS2 1076646955
+fn srl_get_lin(p) =
+    let b = buf_new(44) in
+    let r = srl_ioctl(p.fd, 2150388778, b) in
+    if r < 0 then {ok: 0, err: "serial: cannot read the line of " + p.name + srl_errno(r), line: srl_noline()} else {ok: 1, err: "", line: srl_untio(b)}
+fn srl_set_lin(p, line) =
+    let old = buf_new(44) in
+    let r = srl_ioctl(p.fd, 2150388778, old) in
+    if r < 0 then {p with ok: 0, err: "serial: " + p.name + srl_errno(r)} else
+    let b = srl_tio(old, line) in
+    let s = srl_ioctl(p.fd, 1076646955, b) in
+    if s < 0 then {p with ok: 0, err: "serial: cannot set the line of " + p.name + srl_errno(s)} else
+    let g = srl_get_lin(p) in
+    if g.ok == 0 then {p with ok: 0, err: g.err} else {p with ok: 1, err: "", line: g.line, took: (if serial_line_same(line, g.line) then 1 else 0)}
+## open(2) with O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC = 2 + 256 + 2048 + 524288; TIOCEXCL 21516; close 3
+fn srl_open_lin(name, line) =
+    let path = srl_lin_path(name) in
+    if path == "" then srl_fail(name, "serial: not a port name") else
+    let z = buf_from_str(path + chr(0)) in
+    let za = buf_addr(z) in
+    let fd = (unsafe sys_call(2, za, 526594, 0, 0, 0)) in
+    if fd < 0 or buf_len(z) == 0 then srl_fail(name, "serial: cannot open " + path + srl_errno(fd)) else
+    let p0 = {ok: 1, err: "", name: path, plat: "linux", fd: fd, h: 0, st: srl_st(), line: srl_noline(), took: 0, fr: 0, fw: 0, fc: 0} in
+    let p = srl_set_lin(p0, line) in
+    if p.ok == 0 then (let c = (unsafe sys_call(3, fd, 0, 0, 0, 0)) in srl_fail(name, p.err)) else
+    let x = srl_ioctl_n(fd, 21516, 0) in
+    let e = srl_errs_lin(p) in
+    p
+
+## ppoll (271) of one descriptor: wait_ns below 0 = no limit. Answers the revents (0 = the time passed), below 0 an error
+fn srl_poll(fd, events, wait_ns) =
+    let pf = srl_p16(srl_p32(buf_new(8), 0, fd), 4, events) in
+    let ts = buf_set_u64le(buf_set_u64le(buf_new(16), 0, (if wait_ns > 0 then wait_ns / 1000000000 else 0)), 8, (if wait_ns > 0 then wait_ns % 1000000000 else 0)) in
+    let r = (if wait_ns < 0 then (unsafe sys_call(271, buf_addr(pf), 1, 0, 0, 0)) else (unsafe sys_call(271, buf_addr(pf), 1, buf_addr(ts), 0, 0))) in
+    if r == 0 - 4 then 0 else if r < 0 then r else if r == 0 then (if buf_len(ts) > 0 then 0 else 0) else srl_g16(pf, 6)
+
+## The one reading loop. first: when the wait for the first byte ends (ns of the monotonic clock; below 0 = never). gap: ns without a byte that
+## end the read once one came (below 0 = no such rule). hard: when the whole read ends (below 0 = never). last: when the last byte was seen.
+fn srl_until(off, first, gap, hard, last) =
+    if off == 0 then first
+    else if gap < 0 then hard
+    else if hard < 0 then last + gap
+    else srl_min(last + gap, hard)
+fn srl_gap(off, last, now) = if off == 0 then 0 else (now - last) / 1000
+fn srl_rd_lin(p, b, max, off, t) =
+    let a = buf_addr(b) in
+    let r = (unsafe sys_call(0, p.fd, a + off, max - off, 0, 0)) in
+    let now = os_monotonic_ns() in
+    if r > 0 then (if off + r >= max then srl_res(off + r, b, "", 0) else srl_rd_lin(p, b, max, off + r, {t with last: now}))
+    else if r == 0 then srl_res(off, b, "serial: the port has ended", srl_gap(off, t.last, now))
+    else if r != 0 - 11 and r != 0 - 4 then (if off > 0 then srl_res(off, b, "serial: read" + srl_errno(r), 0) else {n: 0 - 1, data: "", err: "serial: read" + srl_errno(r), gap_us: 0})
+    else
+        let till = srl_until(off, t.first, t.gap, t.hard, t.last) in
+        if till >= 0 and now >= till then srl_res(off, b, "", srl_gap(off, t.last, now))
+        else
+            let w = srl_poll(p.fd, 1, if till < 0 then 0 - 1 else till - now) in
+            if w < 0 then srl_res(off, b, "serial: wait" + srl_errno(w), 0) else srl_rd_lin(p, b, max, off, t)
+
+## write (1) until all went or the time passed; POLLOUT = 4
+fn srl_wr_lin(p, b, n, off, till) =
+    let a = buf_addr(b) in
+    let r = (unsafe sys_call(1, p.fd, a + off, n - off, 0, 0)) in
+    if r >= 0 and off + r >= n then n
+    else if r >= 0 then srl_wr_lin(p, b, n, off + r, till)
+    else if r != 0 - 11 and r != 0 - 4 then (if off > 0 then off else 0 - 1)
+    else
+        let now = os_monotonic_ns() in
+        if till >= 0 and now >= till then off
+        else
+            let w = srl_poll(p.fd, 4, if till < 0 then 0 - 1 else till - now) in
+            if w < 0 then (if off > 0 then off else 0 - 1) else srl_wr_lin(p, b, n, off, till)
+
+## TIOCMGET 21525, TIOCMBIS 21526, TIOCMBIC 21527: DTR 2, RTS 4, CTS 32, DCD 64, RI 128, DSR 256
+fn srl_bit(v, m) = if bit_and(v, m) != 0 then 1 else 0
+fn srl_nolines(why) = {ok: 0, err: why, rts: 0, dtr: 0, cts: 0, dsr: 0, dcd: 0, ri: 0}
+fn srl_lines_lin(p) =
+    let b = buf_new(8) in
+    let r = srl_ioctl(p.fd, 21525, b) in
+    if r < 0 then srl_nolines("serial: the modem lines of " + p.name + srl_errno(r)) else
+    let v = srl_g32(b, 0) in
+    {ok: 1, err: "", rts: srl_bit(v, 4), dtr: srl_bit(v, 2), cts: srl_bit(v, 32), dsr: srl_bit(v, 256), dcd: srl_bit(v, 64), ri: srl_bit(v, 128)}
+fn srl_mset_lin(p, mask, on) = let b = srl_p32(buf_new(8), 0, mask) in let r = srl_ioctl(p.fd, if on != 0 then 21526 else 21527, b) in if r == 0 then 1 else 0
+## TIOCGICOUNT 21597, struct serial_icounter_struct (80 bytes): frame 24, overrun 28, parity 32, brk 36
+fn srl_dif(now, was) = if now >= was then now - was else now + 4294967296 - was
+fn srl_errs_lin(p) =
+    let b = buf_new(80) in
+    let r = srl_ioctl(p.fd, 21597, b) in
+    if r < 0 then {ok: 0, parity: 0, frame: 0, overrun: 0, brk: 0} else
+    let f = srl_g32(b, 24) in
+    let o = srl_g32(b, 28) in
+    let pa = srl_g32(b, 32) in
+    let k = srl_g32(b, 36) in
+    let out = {ok: 1, parity: srl_dif(pa, srl_g32(p.st, 24)), frame: srl_dif(f, srl_g32(p.st, 16)), overrun: srl_dif(o, srl_g32(p.st, 20)), brk: srl_dif(k, srl_g32(p.st, 28))} in
+    let s = srl_p32(srl_p32(srl_p32(srl_p32(p.st, 16, f), 20, o), 24, pa), 28, k) in
+    out
+
+## the ports: /sys/class/tty/NAME/device/driver names the driver; the legacy 8250 driver shows slots with no hardware behind them as devices
+## of the "platform" bus with the driver "serial8250": those are left out. readlink 89
+fn srl_link(path) =
+    let z = buf_from_str(path + chr(0)) in
+    let b = buf_new(512) in
+    let r = (unsafe sys_call(89, buf_addr(z), buf_addr(b), 511, 0, 0)) in
+    if r <= 0 or buf_len(z) == 0 then "" else srl_base(buf_to_str(b, 0, r))
+fn srl_ports_lin(text, i, acc) =
+    if i >= count(text) then srl_rev(acc, Nil) else
+    let e = srl_eol(text, i) in
+    let nm = slice(text, i, e) in
+    let drv = (if count(nm) == 0 then "" else srl_link("/sys/class/tty/" + nm + "/device/driver")) in
+    let bus = (if drv == "serial8250" then srl_link("/sys/class/tty/" + nm + "/device/subsystem") else "") in
+    if drv == "" or (drv == "serial8250" and bus == "platform") then srl_ports_lin(text, e + 1, acc)
+    else srl_ports_lin(text, e + 1, Cons({name: "/dev/" + nm, about: drv}, acc))
+fn srl_eol(text, i) = if i >= count(text) or ord_at(text, i) == 10 then i else srl_eol(text, i + 1)
+
+## ======================================================= Windows =========================================================================
+fn srl_cz(s) = buf_from_str(s + chr(0))
+fn srl_wstr(s) = srl_wput(buf_new(2 * count(s) + 2), s, 0)
+fn srl_wput(b, s, i) = if i >= count(s) then b else srl_wput(buf_set(b, 2 * i, ord_at(s, i)), s, i + 1)
+fn srl_wtext(b, o, lim, acc) = if o + 1 >= lim then acc else let u = srl_g16(b, o) in if u == 0 then acc else srl_wtext(b, o + 2, lim, acc + (if u < 128 then chr(u) else "?"))
+fn srl_args(b, xs, o) = match xs
+    Nil        => b
+    Cons(h, t) => srl_args(buf_set_u64le(b, o, h), t, o + 8)
+fn srl_fn(dll, name) = let d = srl_cz(dll) in let n = srl_cz(name) in let r = (unsafe sys_call(1010, buf_addr(d), buf_addr(n), 0, 0, 0)) in if buf_len(d) + buf_len(n) > 0 then r else 0
+unsafe fn srl_callq(fp, xs) = if fp <= 0 then 0 - 1 else let n = srl_len(xs, 0) in let a = srl_args(buf_new(8 * n + 8), xs, 0) in sys_call(1011, fp, buf_addr(a), n, 0, 0)
+fn srl_call(fp, xs) = bit_and((unsafe srl_callq(fp, xs)), 4294967295)
+fn srl_k32(name, xs) = srl_call(srl_fn("kernel32.dll", name), xs)
+fn srl_gle() = srl_k32("GetLastError", Nil)
+fn srl_wname(e) = if e == 2 then "no such port" else if e == 3 then "no such port" else if e == 5 then "access denied (the port is in use, or not allowed)" else if e == 87 then "the driver refuses it" else if e == 121 then "the device did not answer in time" else if e == 1 or e == 6 or e == 50 then "not a serial port" else "error"
+fn srl_werr(e) = ": " + srl_wname(e) + " (Windows error " + str(e) + ")"
+## "COM3" -> "\\.\COM3"; a name that starts with "\\.\" is kept; anything else is no port name
+fn srl_bs() = chr(92)
+fn srl_is_com(n) = count(n) > 3 and count(n) <= 8 and srl_up(ord_at(n, 0)) == 67 and srl_up(ord_at(n, 1)) == 79 and srl_up(ord_at(n, 2)) == 77 and srl_digits(n, 3) == 1
+fn srl_win_path(name) =
+    let pre = srl_bs() + srl_bs() + "." + srl_bs() in
+    if count(name) == 0 or count(name) > 200 or srl_ascii(name, 0) == 0 then ""
+    else if count(name) > 4 and slice(name, 0, 4) == pre then name
+    else if srl_is_com(name) then pre + name
+    else ""
+
+## DCB (28 bytes): DCBlength 0, BaudRate 4, flags 8, XonLim 14, XoffLim 16, ByteSize 18, Parity 19 (0 none, 1 odd, 2 even, 3 mark, 4 space),
+## StopBits 20 (0 = 1, 1 = 1.5, 2 = 2), XonChar 21, XoffChar 22. flags: fBinary 1, fParity 2, fOutxCtsFlow 4, fDtrControl 16 (enable),
+## fOutX 256, fInX 512, fRtsControl 4096 (enable) or 8192 (handshake). fAbortOnError (16384), fErrorChar, fNull and fDsrSensitivity stay 0:
+## an error on the line never stops the port and no byte is replaced or dropped.
+fn srl_dcb_flags(line, rts, dtr) =
+    1 + (if line.parity == "none" then 0 else 2) + (if line.flow == "rtscts" then 4 else 0) + (if dtr != 0 then 16 else 0) + (if line.flow == "xonxoff" then 768 else 0) + (if line.flow == "rtscts" then 8192 else if rts != 0 then 4096 else 0)
+fn srl_dcb_parity(p) = if p == "odd" then 1 else if p == "even" then 2 else if p == "mark" then 3 else if p == "space" then 4 else 0
+fn srl_dcb(old, line, rts, dtr) =
+    let b = srl_p32(srl_p32(srl_p32(srl_cp(buf_new(28), old, 28, 0), 0, 28), 4, line.baud), 8, srl_dcb_flags(line, rts, dtr)) in
+    let b1 = srl_p16(srl_p16(srl_p16(b, 12, 0), 14, if srl_g16(old, 14) > 0 then srl_g16(old, 14) else 2048), 16, if srl_g16(old, 16) > 0 then srl_g16(old, 16) else 512) in
+    let b2 = buf_set(buf_set(buf_set(b1, 18, line.bits), 19, srl_dcb_parity(line.parity)), 20, if line.stop == 1 then 0 else if line.bits == 5 then 1 else 2) in
+    buf_set(buf_set(b2, 21, 17), 22, 19)
+fn srl_undcb(b) =
+    let f = srl_g32(b, 8) in
+    let pc = buf_get(b, 19) in
+    let par = (if pc == 1 then "odd" else if pc == 2 then "even" else if pc == 3 then "mark" else if pc == 4 then "space" else "none") in
+    let flow = (if bit_and(f, 4) != 0 and bit_and(f, 12288) == 8192 then "rtscts" else if bit_and(f, 768) == 768 then "xonxoff" else "none") in
+    serial_line(srl_g32(b, 4), buf_get(b, 18), par, if buf_get(b, 20) == 0 then 1 else 2, flow)
+fn srl_get_win(p) =
+    let b = srl_p32(buf_new(28), 0, 28) in
+    let ok = srl_k32("GetCommState", [p.h, buf_addr(b)]) in
+    if ok == 0 then {ok: 0, err: "serial: cannot read the line of " + p.name + srl_werr(srl_gle()), line: srl_noline()} else {ok: 1, err: "", line: srl_undcb(b)}
+fn srl_set_win(p, line) =
+    let old = srl_p32(buf_new(28), 0, 28) in
+    let ok = srl_k32("GetCommState", [p.h, buf_addr(old)]) in
+    if ok == 0 then {p with ok: 0, err: "serial: " + p.name + srl_werr(srl_gle())} else
+    let b = srl_dcb(old, line, buf_get(p.st, 0), buf_get(p.st, 1)) in
+    let s = srl_k32("SetCommState", [p.h, buf_addr(b)]) in
+    if s == 0 or buf_len(b) == 0 then {p with ok: 0, err: "serial: cannot set the line of " + p.name + srl_werr(srl_gle())} else
+    let g = srl_get_win(p) in
+    if g.ok == 0 then {p with ok: 0, err: g.err} else {p with ok: 1, err: "", line: g.line, took: (if serial_line_same(line, g.line) then 1 else 0)}
+## COMMTIMEOUTS (20 bytes): ReadIntervalTimeout, ReadTotalTimeoutMultiplier, ReadTotalTimeoutConstant, WriteTotalTimeoutMultiplier,
+## WriteTotalTimeoutConstant. rt 0: (MAXDWORD, 0, 0) = a read answers at once with what is there. rt > 0: (MAXDWORD, MAXDWORD, rt) = a read
+## answers at once when bytes are there, else the moment one comes, else after rt ms. wt 0 = a write has no time limit.
+fn srl_ctm(rt, wt) =
+    let b = srl_p32(buf_new(20), 0, 4294967295) in
+    let b1 = (if rt > 0 then srl_p32(srl_p32(b, 4, 4294967295), 8, rt) else b) in
+    srl_p32(b1, 16, wt)
+fn srl_tm(p, rt, wt) =
+    if srl_g32(p.st, 8) == rt and srl_g32(p.st, 12) == wt then 1 else
+    let b = srl_ctm(rt, wt) in
+    let ok = srl_k32("SetCommTimeouts", [p.h, buf_addr(b)]) in
+    if ok == 0 or buf_len(b) == 0 then 0 else (let s = srl_p32(srl_p32(p.st, 8, rt), 12, wt) in 1)
+## CreateFileW(name, GENERIC_READ | GENERIC_WRITE, no sharing, 0, OPEN_EXISTING, 0, 0); SetupComm: queues of 16384 bytes
+fn srl_open_win(name, line) =
+    let path = srl_win_path(name) in
+    if path == "" then srl_fail(name, "serial: not a port name") else
+    let w = srl_wstr(path) in
+    let cf = srl_fn("kernel32.dll", "CreateFileW") in
+    let gl = srl_fn("kernel32.dll", "GetLastError") in
+    let h = (unsafe srl_callq(cf, [buf_addr(w), 3221225472, 0, 0, 3, 0, 0])) in
+    let e = srl_call(gl, Nil) in
+    if h == 0 or h == 0 - 1 or bit_and(h, 4294967295) == 4294967295 or buf_len(w) == 0 then srl_fail(name, "serial: cannot open " + name + srl_werr(e)) else
+    let p0 = {ok: 1, err: "", name: path, plat: "windows", fd: 0 - 1, h: h, st: srl_st(), line: srl_noline(), took: 0, fr: srl_fn("kernel32.dll", "ReadFile"), fw: srl_fn("kernel32.dll", "WriteFile"), fc: srl_fn("kernel32.dll", "ClearCommError")} in
+    let su = srl_k32("SetupComm", [h, 16384, 16384]) in
+    let p = srl_set_win(p0, line) in
+    if p.ok == 0 then (let c = srl_k32("CloseHandle", [h]) in srl_fail(name, p.err)) else
+    if srl_tm(p, 0, 0) == 0 then (let e2 = srl_gle() in let c = srl_k32("CloseHandle", [h]) in srl_fail(name, "serial: cannot set the timeouts of " + name + srl_werr(e2))) else
+    p
+
+## ClearCommError(h, &errors, &COMSTAT): errors CE_RXOVER 1, CE_OVERRUN 2, CE_RXPARITY 4, CE_FRAME 8, CE_BREAK 16 (kept in st 16 until
+## serial_errors asks); COMSTAT.cbInQue at 4
+fn srl_stat_win(p) =
+    let e = buf_new(8) in
+    let cs = buf_new(16) in
+    let ok = srl_call(p.fc, [p.h, buf_addr(e), buf_addr(cs)]) in
+    if ok == 0 then 0 - 1 else
+    let s = srl_p32(p.st, 16, bit_or(srl_g32(p.st, 16), srl_g32(e, 0))) in
+    srl_g32(cs, 4)
+fn srl_errs_win(p) =
+    let n = srl_stat_win(p) in
+    if n < 0 then {ok: 0, parity: 0, frame: 0, overrun: 0, brk: 0} else
+    let v = srl_g32(p.st, 16) in
+    let s = srl_p32(p.st, 16, 0) in
+    {ok: 1, parity: srl_bit(v, 4), frame: srl_bit(v, 8), overrun: srl_bit(v, 3), brk: srl_bit(v, 16)}
+## the byte serial_wait kept goes first
+fn srl_kept(p, b) = if buf_get(p.st, 3) == 0 then 0 else (let x = buf_set(b, 0, buf_get(p.st, 4)) in let y = buf_set(p.st, 3, 0) in 1)
+## one ReadFile with the read timeout rt: bytes read (0 = none), below 0 an error
+fn srl_rf(p, a, n, rt) =
+    if srl_tm(p, rt, srl_g32(p.st, 12)) == 0 then 0 - 1 else
+    let got = buf_new(8) in
+    let ok = srl_call(p.fr, [p.h, a, n, buf_addr(got), 0]) in
+    if ok == 0 then 0 - 1 else srl_g32(got, 0)
+## how long this piece waits in the driver: 0 = ask and come back (the time has passed, or a silence below 30 ms is measured here with the clock)
+fn srl_piece(off, gap, till, now) =
+    if till >= 0 and now >= till then 0
+    else if off > 0 and gap >= 0 and gap < 30000000 then 0
+    else if till < 0 then 1000
+    else srl_min(1000, (till - now + 999999) / 1000000)
+fn srl_rd_win(p, b, max, off, t) =
+    let a = buf_addr(b) in
+    let now = os_monotonic_ns() in
+    let till = srl_until(off, t.first, t.gap, t.hard, t.last) in
+    let r = srl_rf(p, a + off, max - off, srl_piece(off, t.gap, till, now)) in
+    let now2 = os_monotonic_ns() in
+    if r < 0 then (let e = srl_gle() in if off > 0 then srl_res(off, b, "serial: read" + srl_werr(e), 0) else {n: 0 - 1, data: "", err: "serial: read" + srl_werr(e), gap_us: 0})
+    else if r > 0 then (if off + r >= max then srl_res(off + r, b, "", 0) else srl_rd_win(p, b, max, off + r, {t with last: now2}))
+    else if till >= 0 and now2 >= till then srl_res(off, b, "", srl_gap(off, t.last, now2))
+    else srl_rd_win(p, b, max, off, t)
+fn srl_wr_win(p, b, n, ms) =
+    if srl_tm(p, srl_g32(p.st, 8) % 4294967295, if ms < 0 then 0 else if ms == 0 then 1 else ms) == 0 then 0 - 1 else
+    let wr = buf_new(8) in
+    let ok = srl_call(p.fw, [p.h, buf_addr(b), n, buf_addr(wr), 0]) in
+    if ok == 0 then 0 - 1 else srl_g32(wr, 0)
+## serial_wait: a read of one byte that waits in the driver, in pieces of at most 1000 ms; the byte is kept for the next read
+fn srl_wait_win(p, till) =
+    if buf_get(p.st, 3) == 1 then 1 else
+    let now = os_monotonic_ns() in
+    let a = buf_addr(p.st) in
+    let r = srl_rf(p, a + 4, 1, if till >= 0 and now >= till then 0 else if till < 0 then 1000 else srl_min(1000, (till - now + 999999) / 1000000)) in
+    if r < 0 then 0 - 1
+    else if r > 0 then (let x = buf_set(p.st, 3, 1) in 1)
+    else if till >= 0 and os_monotonic_ns() >= till then 0
+    else srl_wait_win(p, till)
+## GetCommModemStatus: MS_CTS_ON 16, MS_DSR_ON 32, MS_RING_ON 64, MS_RLSD_ON 128. Windows does not tell RTS and DTR back: they are what this
+## module set last (with "rtscts" the driver moves RTS by itself)
+fn srl_lines_win(p) =
+    let b = buf_new(8) in
+    let ok = srl_k32("GetCommModemStatus", [p.h, buf_addr(b)]) in
+    if ok == 0 then srl_nolines("serial: the modem lines of " + p.name + srl_werr(srl_gle())) else
+    let v = srl_g32(b, 0) in
+    {ok: 1, err: "", rts: buf_get(p.st, 0), dtr: buf_get(p.st, 1), cts: srl_bit(v, 16), dsr: srl_bit(v, 32), dcd: srl_bit(v, 128), ri: srl_bit(v, 64)}
+## EscapeCommFunction: SETRTS 3, CLRRTS 4, SETDTR 5, CLRDTR 6, SETBREAK 8, CLRBREAK 9
+fn srl_esc(p, code) = if srl_k32("EscapeCommFunction", [p.h, code]) != 0 then 1 else 0
+
+## HKLM\HARDWARE\DEVICEMAP\SERIALCOMM: each value is a device (its name) and the port it is (its text). RegOpenKeyExW(HKLM = 0x80000002,
+## key, 0, KEY_READ, &h); RegEnumValueW(h, i, name, &chars, 0, &type, data, &bytes) until it answers something else than 0 or 234
+fn srl_ports_win() =
+    let k = srl_wstr("HARDWARE" + srl_bs() + "DEVICEMAP" + srl_bs() + "SERIALCOMM") in
+    let out = buf_new(8) in
+    let rc = srl_call(srl_fn("advapi32.dll", "RegOpenKeyExW"), [0 - 2147483646, buf_addr(k), 0, 131097, buf_addr(out)]) in
+    if rc != 0 or buf_len(k) == 0 then Nil else
+    let h = buf_get_u64le(out, 0) in
+    let xs = srl_ports_go(h, srl_fn("advapi32.dll", "RegEnumValueW"), 0, Nil) in
+    let c = srl_call(srl_fn("advapi32.dll", "RegCloseKey"), [h]) in
+    xs
+fn srl_ports_go(h, ev, i, acc) =
+    if i >= 1024 then srl_rev(acc, Nil) else
+    let nm = buf_new(1026) in
+    let nl = srl_p32(buf_new(8), 0, 512) in
+    let ty = buf_new(8) in
+    let d = buf_new(1026) in
+    let dl = srl_p32(buf_new(8), 0, 1024) in
+    let rc = srl_call(ev, [h, i, buf_addr(nm), buf_addr(nl), 0, buf_addr(ty), buf_addr(d), buf_addr(dl)]) in
+    if rc == 234 then srl_ports_go(h, ev, i + 1, acc)
+    else if rc != 0 then srl_rev(acc, Nil)
+    else if srl_g32(ty, 0) != 1 then srl_ports_go(h, ev, i + 1, acc)
+    else srl_ports_go(h, ev, i + 1, Cons({name: srl_wtext(d, 0, srl_min(1024, srl_g32(dl, 0) + 2), ""), about: srl_wtext(nm, 0, 1024, "")}, acc))
+
+## ======================================================= the interface ===================================================================
+fn serial_open(name, line) =
+    let bad = serial_line_error(line) in
+    if bad != "" then srl_fail(name, bad)
+    else if srl_win() then srl_open_win(name, line)
+    else if os_platform() == "linux" then srl_open_lin(name, line)
+    else srl_fail(name, "serial: no serial ports on " + os_platform() + " yet")
+fn serial_set_line(port, line) =
+    let bad = serial_line_error(line) in
+    if srl_live(port) == false then {port with ok: 0, err: "serial: the port is not open"}
+    else if bad != "" then {port with err: bad, took: 0}
+    else if srl_win() then (let p = srl_set_win(port, line) in {p with ok: 1}) else (let p = srl_set_lin(port, line) in {p with ok: 1})
+fn serial_get_line(port) = if srl_live(port) == false then {ok: 0, err: "serial: the port is not open", line: srl_noline()} else if srl_win() then srl_get_win(port) else srl_get_lin(port)
+fn serial_fd(port) = if srl_live(port) == false then 0 - 1 else port.fd
+
+fn srl_read(port, max, t) =
+    let b = buf_new(max) in
+    if srl_win() then srl_rd_win(port, b, max, srl_kept(port, b), t) else srl_rd_lin(port, b, max, 0, t)
+fn serial_read(port, max, total_ms, gap_ms) =
+    if srl_live(port) == false then srl_closed_res()
+    else if max <= 0 then {n: 0 - 1, data: "", err: "serial: nothing to read into", gap_us: 0}
+    else
+        let now = os_monotonic_ns() in
+        let hard = (if total_ms < 0 then 0 - 1 else now + total_ms * 1000000) in
+        srl_read(port, max, {first: hard, gap: (if gap_ms < 0 then 0 - 1 else gap_ms * 1000000), hard: hard, last: now})
+fn serial_read_frame(port, max, first_ms, silence_us) =
+    if srl_live(port) == false then srl_closed_res()
+    else if max <= 0 or silence_us <= 0 then {n: 0 - 1, data: "", err: "serial: a frame needs room and a silence above 0", gap_us: 0}
+    else
+        let now = os_monotonic_ns() in
+        srl_read(port, max, {first: (if first_ms < 0 then 0 - 1 else now + first_ms * 1000000), gap: silence_us * 1000, hard: 0 - 1, last: now})
+
+fn serial_write_wait(port, data, ms) =
+    if srl_live(port) == false then 0 - 1
+    else if count(data) == 0 then 0
+    else
+        let b = buf_from_str(data) in
+        if srl_win() then srl_wr_win(port, b, count(data), ms) else srl_wr_lin(port, b, count(data), 0, if ms < 0 then 0 - 1 else os_monotonic_ns() + ms * 1000000)
+fn serial_write(port, data) = serial_write_wait(port, data, 0 - 1)
+## Linux: TCSBRK (21513) with 1 = wait until the output has gone. Windows: FlushFileBuffers
+fn serial_drain(port) = if srl_live(port) == false then 0 else if srl_win() then (if srl_k32("FlushFileBuffers", [port.h]) != 0 then 1 else 0) else (if srl_ioctl_n(port.fd, 21513, 1) == 0 then 1 else 0)
+## Linux: TCFLSH (21515) 0 input, 1 output, 2 both. Windows: PurgeComm PURGE_RXCLEAR 8, PURGE_TXCLEAR 4 | PURGE_TXABORT 1
+fn srl_flush(port, what) =
+    if srl_live(port) == false then 0
+    else if srl_win() then (let k = (if what != 1 then buf_set(port.st, 3, 0) else port.st) in if srl_k32("PurgeComm", [port.h, if what == 0 then 8 else if what == 1 then 5 else 13]) != 0 then 1 else 0)
+    else if srl_ioctl_n(port.fd, 21515, what) == 0 then 1 else 0
+fn serial_flush_input(port) = srl_flush(port, 0)
+fn serial_flush_output(port) = srl_flush(port, 1)
+fn serial_flush(port) = srl_flush(port, 2)
+## Linux: FIONREAD 21531
+fn serial_available(port) =
+    if srl_live(port) == false then 0 - 1
+    else if srl_win() then (let n = srl_stat_win(port) in if n < 0 then 0 - 1 else n + buf_get(port.st, 3))
+    else let b = buf_new(8) in let r = srl_ioctl(port.fd, 21531, b) in if r < 0 then 0 - 1 else srl_g32(b, 0)
+fn serial_wait(port, ms) =
+    if srl_live(port) == false then 0 - 1
+    else
+        let till = (if ms < 0 then 0 - 1 else os_monotonic_ns() + ms * 1000000) in
+        if srl_win() then srl_wait_win(port, till)
+        else let w = srl_poll(port.fd, 1, if ms < 0 then 0 - 1 else ms * 1000000) in if w < 0 then 0 - 1 else if w == 0 then 0 else 1
+fn serial_lines(port) = if srl_live(port) == false then srl_nolines("serial: the port is not open") else if srl_win() then srl_lines_win(port) else srl_lines_lin(port)
+fn srl_mset(port, which, on) =
+    if srl_live(port) == false then 0
+    else
+        let r = (if srl_win() then srl_esc(port, if which == 0 then (if on != 0 then 3 else 4) else (if on != 0 then 5 else 6)) else srl_mset_lin(port, if which == 0 then 4 else 2, on)) in
+        if r == 0 then 0 else (let s = buf_set(port.st, which, if on != 0 then 1 else 0) in 1)
+fn serial_set_rts(port, on) = srl_mset(port, 0, on)
+fn serial_set_dtr(port, on) = srl_mset(port, 1, on)
+## Linux: TIOCSBRK 21543, TIOCCBRK 21544
+fn serial_break(port, ms) =
+    if srl_live(port) == false or ms < 0 then 0
+    else if srl_win() then (let a = srl_esc(port, 8) in let z = os_sleep_ms(ms) in let b = srl_esc(port, 9) in if a == 1 and b == 1 then 1 else 0)
+    else let a = srl_ioctl_n(port.fd, 21543, 0) in let z = os_sleep_ms(ms) in let b = srl_ioctl_n(port.fd, 21544, 0) in if a == 0 and b == 0 then 1 else 0
+fn serial_errors(port) = if srl_live(port) == false then {ok: 0, parity: 0, frame: 0, overrun: 0, brk: 0} else if srl_win() then srl_errs_win(port) else srl_errs_lin(port)
+fn serial_close(port) =
+    if srl_live(port) == false then 0
+    else
+        let m = buf_set(port.st, 2, 1) in
+        if srl_win() then (if srl_k32("CloseHandle", [port.h]) != 0 then 1 else 0)
+        else if (unsafe sys_call(3, port.fd, 0, 0, 0, 0)) == 0 then 1 else 0
+fn serial_ports() = if srl_win() then srl_ports_win() else if os_platform() == "linux" then srl_ports_lin(fs_read_dir("/sys/class/tty"), 0, Nil) else Nil
