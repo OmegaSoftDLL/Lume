@@ -232,12 +232,137 @@ fn kprim_eff_rt(cnm) = if cnm == "emit" or cnm == "flush" or cnm == "io_read_byt
 fn kprim_eff(cnm) = let e0 = kprim_eff0(cnm) in if e0 != "" then e0 else kprim_eff_rt(cnm)
 fn kprim_eff0(cnm) = if cnm == "io_read" or cnm == "io_write" or cnm == "os_run_input_capture" or cnm == "print" or cnm == "println" then "io" else if cnm == "fs_list_dir" or cnm == "fs_mkdir_p" or cnm == "fs_open" or cnm == "fs_read" or cnm == "fs_sha256_file" or cnm == "fs_stat_mtime" or cnm == "fs_write" or cnm == "fs_write_file" then "fs" else if cnm == "db_exec" or cnm == "net_accept" or cnm == "net_connect" or cnm == "net_listen" or cnm == "net_recv" or cnm == "net_send" then "net" else if cnm == "alloc_heap" or cnm == "arc_new" or cnm == "arena_alloc" or cnm == "arena_destroy" or cnm == "arena_freeze" or cnm == "arena_new" or cnm == "arena_reset" or cnm == "arena_take" or cnm == "box_new" or cnm == "gc_collect" or cnm == "mem_pack" or cnm == "mem_unpack" or cnm == "rc_new" or cnm == "table_new" then "alloc" else if cnm == "llm_complete" or cnm == "prob_sample" or cnm == "rand_int" then "rand" else if cnm == "observe_lik" or cnm == "sample_dist" then "prob" else if cnm == "llm_prompt" then "llm" else if cnm == "wasm_call_add" or cnm == "wasm_call_host_fs" or cnm == "wasm_load32" or cnm == "wasm_module_new" or cnm == "wasm_store32" then "wasm" else if cnm == "ffi_call" then "ffi" else if cnm == "clock_now" or cnm == "sleep_ms" or cnm == "time_now" then "time" else if cnm == "fail_err" or cnm == "raise_err" then "fail" else if cnm == "panic_msg" then "panic" else if cnm == "async_await" or cnm == "spawn_task" then "async" else ""
 
-fn kinfer_closure_var(vnm, ksigs) = match keffsig_lookup(vnm, ksigs)
-    Cons(ks, r) => keff_diff(ks.effs, Cons("pure", Cons("~row", Nil)))
-    Nil         => Cons("io", Nil)
 
+## -- the function a call answers (ledger 652) -----------------------------------------------------------------------------------------
+## `(mk(f))(x)`, or `let g = mk(f)` and then `g(x)`: what the call of the answer does is what the function `mk` answers does. It is the row
+## written for the answer (`fn mk(..) -> (fn(..) -> T / row)`, kept under `~q~mk` and checked against the body by kq_chk), or it is read
+## from the body of `mk`: a function written there, a function of the program by its name, a parameter of `mk` (then it is what the caller
+## gives, or the row of the parameter), the answer of another call, through `let`, `if` and `match`. Anything else is `?`, not known, and
+## counts as `io` as every call of an unknown function did.
+fn kq_find(nm, ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => if h.nm == nm then ks else kq_find(nm, t)
+## the names of the place stand in front of the signatures of the program, which begin at the line `~p~`
+fn kq_front(nm, ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => if h.nm == "~p~" then Nil else if h.nm == nm then ks else kq_front(nm, t)
+fn kq_isdef(effs) = match effs
+    Cons(h, t) => h == "~call"
+    _          => false
+fn kq_unk() = Cons("?", Nil)
+fn kq_io(inf) = if omem("?", inf) == 1 then keff_add("io", orem("?", inf)) else inf
+fn kq_known(inf) = if omem("?deep", inf) == 1 then kq_unk() else inf
+fn kq_with(q, ks) = {ks: ks, ed: q.ed, fns: q.fns}
+fn kq_letks(nm, v, ksigs, edecls) = match v
+    Call(cnm, args) => if kmemd(edecls) or cnm == "_call" or ostarts(cnm, "__") == 1 then kshadow(Cons(nm, Nil), ksigs) else Cons({nm: nm, effs: Cons("~call", Cons("pure", Cons("io", Nil))), v: v}, ksigs)
+    _               => kshadow(Cons(nm, Nil), ksigs)
+fn kq_lazy(v, q) = match v
+    Call(cnm, args) => kq_call(cnm, args, q, 6)
+    _               => kq_unk()
+fn kq_cvar(m, q) = match m
+    Nil         => Cons("io", Nil)
+    Cons(ks, r) => if kq_isdef(ks.effs) then kq_io(kq_lazy(ks.v, kq_with(q, r))) else keff_diff(ks.effs, Cons("pure", Cons("~row", Nil)))
+fn kq_call(cnm, args, q, d) = if isnil(kq_front(cnm, q.ks)) == 0 then kq_unk() else match kq_qrow(cnm, q.ks)
+    Cons(ks, r) => keff_diff(ks.effs, Cons("pure", Nil))
+    Nil         => if d <= 0 then kq_unk() else if kq_onp("~on~" + cnm, q.ks) then Nil else kq_fn(cnm, vfnlookup(cnm, q.fns), args, q, d)
+## The body of the function that is called is read with its own parameters in front of the signatures of the program: the local names of
+## the caller are not names of the callee. The functions whose bodies are being read stand between the two (`~on~name`): a function that
+## calls itself, alone or through others, answers on that way what it answers on its other ways out, so the call adds nothing (and a body of
+## many ways out that call each other is read once per function, not once per way).
+fn kq_fn(cnm, mf, args, q, d) = match mf
+    Nil        => kq_unk()
+    Cons(f, r) => kq_val(f.body, kq_with(q, kq_bind(f.ps, args, q, Cons({nm: "~on~" + cnm, effs: Nil}, kq_ons(q.ks, q.ks)))), d - 1)
+fn kq_onp(name, ks) = match ks
+    Nil        => false
+    Cons(h, t) => if h.nm == "~p~" then false else if h.nm == name then true else kq_onp(name, t)
+fn kq_ison(nm) = count(nm) > 4 and slice(nm, 0, 4) == "~on~"
+## the functions being read, then the signatures of the program (all of `whole` when it has no line `~p~`)
+fn kq_ons(ks, whole) = match ks
+    Nil        => whole
+    Cons(h, t) => if h.nm == "~p~" then ks else if kq_ison(h.nm) then Cons(h, kq_ons(t, whole)) else kq_ons(t, whole)
+fn kq_bind(ps, args, q, acc) = match ps
+    Nil        => acc
+    Cons(p, t) => match args
+        Nil         => Cons({nm: p, effs: Cons("pure", Cons("io", Nil))}, kq_bind(t, Nil, q, acc))
+        Cons(a, ar) => Cons({nm: p, effs: kq_argrow(kq_val(a, q, 2))}, kq_bind(t, ar, q, acc))
+fn kq_argrow(inf) = if omem("?", inf) == 1 then Cons("pure", Cons("io", Nil)) else Cons("~row", inf)
+fn kq_val(e, q, d) = if d <= 0 then kq_unk() else match e
+    LetIn(nm, v, b)            => kq_val(b, kq_with(q, if kinfer_is_fnval(v) == 1 then Cons({nm: nm, effs: kq_argrow(kq_val(v, q, d - 1))}, q.ks) else kq_letks(nm, v, q.ks, q.ed)), d)
+    VarIn(nm, v, b)            => kq_val(b, kq_with(q, kshadow(Cons(nm, Nil), q.ks)), d)
+    If(c, t, e2)               => if ps_is_tyann_marker(e2) == 1 then kq_val(t, q, d) else kq_ifu(kq_val(t, q, d), e2, q, d)
+    Match(sc, arms)            => kq_arms(arms, q, d)
+    OwnE(inner)                => kq_val(inner, q, d)
+    Var(g)                     => kq_var(g, kq_find(g, q.ks), q)
+    Rec(items)                 => if afn_rec_fnid(items) < 0 then kq_unk() else kq_known(kinfer_rec_fn(items, q.ks, q.ed, q.fns, 8))
+    LambdaE(ps, tys, rt, body) => kq_known(kinfer_effs_e(body, kshadow(ps, q.ks), q.ed, q.fns, 8))
+    Call(cnm, args)            => if cnm == "_call" or ostarts(cnm, "__") == 1 then kq_unk() else kq_call(cnm, args, q, d - 1)
+    _                          => kq_unk()
+fn kq_arms(arms, q, d) = match arms
+    Nil        => Nil
+    Cons(h, t) => kq_armu(kq_val(h.body, kq_with(q, kshadow(oa_pat_names(h.pat), q.ks)), d), t, q, d)
+## one way out that is not known makes the answer not known: the other ways are not read
+fn kq_ifu(a, e2, q, d) = if omem("?", a) == 1 then kq_unk() else keff_union(a, kq_val(e2, q, d))
+fn kq_armu(a, t, q, d) = if omem("?", a) == 1 then kq_unk() else keff_union(a, kq_arms(t, q, d))
+fn kq_var(g, m, q) = match m
+    Cons(ks, r) => if kq_isdef(ks.effs) then kq_lazy(ks.v, kq_with(q, r)) else if kis_shadow(ks.effs) then kq_unk() else keff_diff(ks.effs, Cons("pure", Cons("~row", Nil)))
+    Nil         => if isnil(vfnlookup(g, q.fns)) == 1 then kq_unk() else kq_known(kinfer_call_effs(g, q.ks, q.ed, q.fns, 8))
+## the row written for the answer of a function is a promise: what the body answers has to stay within it
+fn kq_chk(nm, body, ot) = match kq_qrow(nm, ot.ksigs)
+    Nil         => 0
+    Cons(ks, r) => let unk = kunknown_eff(ks.effs, ot.edecls, ot.caps) in if unk != "" then ctfail("lume: effect error [E0200]: unknown effect '" + unk + "' in the row of the function that '" + nm + "' answers\n") else kq_chk2(nm, ks.effs, kq_val(body, {ks: kshadow_f(nm, kfn_ps(vfnlookup(nm, ot.fm)), ot.ksigs), ed: ot.edecls, fns: ot.fm}, 6))
+fn kq_chk2(nm, row, inf) = if omem("?", inf) == 1 then ctfail("lume: effect error [E0200]: what '" + nm + "' answers is not a function known here, so it cannot be shown to stay within the row '/ " + keff_join(row) + "' written for its result (fix-it: answer a function of the program by its name, a function written in place, or a parameter that has a row of its own)\n") else let over = keff_diff(inf, keff_cover(Cons("pure", row))) in if isnil(over) == 0 then ctfail("lume: effect error [E0200]: the function that '" + nm + "' answers performs '{" + keff_join(over) + "}', which the row '/ " + keff_join(row) + "' written for the result of '" + nm + "' does not allow\n") else 0
+## the reason of an effect a function may not have, when it comes from the call of what a call answers
+fn kq_why(body, missing, ksg, ot) = kq_why1(kq_site(body, Nil), missing, {ks: ksg, ed: ot.edecls, fns: ot.fm})
+fn kq_why1(m, missing, q) = match m
+    Nil        => ""
+    Cons(c, r) => kq_why2(c, missing, kq_lazy(c, q))
+fn kq_why2(c, missing, inf) = match c
+    Call(cnm, args) => if omem("?", inf) == 1 and omem("io", missing) == 1 then " (the function that '" + cnm + "' answers is called there, and it is not a function known here, so its call counts as '{{io}}'; fix-it: write the row of the answer, '-> (fn(..) -> T / pure)', or answer a function of the program or one written in place)" else if isnil(kq_both(inf, missing)) == 0 then " (the function that '" + cnm + "' answers is called there, and it performs '{" + keff_join(inf) + "}')" else ""
+    _               => ""
+fn kq_both(xs, ys) = match xs
+    Nil        => Nil
+    Cons(h, t) => if omem(h, ys) == 1 then Cons(h, kq_both(t, ys)) else kq_both(t, ys)
+## the first call of what a call answers in an expression: `(mk(..))(..)`, or a name bound to `mk(..)` by a `let` and then called
+fn kq_site(e, bs) = match e
+    Call(cnm, args)            => if (cnm == "_call" or ostarts(cnm, "__closure_call_") == 1) and isnil(args) == 0 then kq_siteh(ohd_e(args), bs, args) else (let m = kq_bound(cnm, bs) in if isnil(m) == 0 then m else kq_sitel(args, bs))
+    Bin(op, l, r)              => kq_or(kq_site(l, bs), r, bs)
+    If(c, t, e2)               => kq_or(kq_or(kq_site(c, bs), t, bs), e2, bs)
+    LetIn(nm, v, b)            => kq_or(kq_site(v, bs), b, kq_bs(nm, v, bs))
+    VarIn(nm, v, b)            => kq_or(kq_site(v, bs), b, Cons({k: nm, v: Num(0)}, bs))
+    OwnE(inner)                => kq_site(inner, bs)
+    MutE(inner)                => kq_site(inner, bs)
+    AwaitE(inner)              => kq_site(inner, bs)
+    Match(sc, arms)            => let m = kq_site(sc, bs) in if isnil(m) == 0 then m else kq_sitea(arms, bs)
+    Field(o, fld)              => kq_site(o, bs)
+    Rec(items)                 => kq_siter(items, bs)
+    RecT(tn, items)            => kq_siter(items, bs)
+    _                          => Nil
+fn kq_or(m, e, bs) = if isnil(m) == 0 then m else kq_site(e, bs)
+fn kq_bs(nm, v, bs) = match v
+    Call(cnm, args) => Cons({k: nm, v: if cnm == "_call" or ostarts(cnm, "__") == 1 then Num(0) else v}, bs)
+    _               => Cons({k: nm, v: Num(0)}, bs)
+fn kq_bound(nm, bs) = match bs
+    Nil        => Nil
+    Cons(h, t) => if h.k == nm then kq_iscall(h.v) else kq_bound(nm, t)
+fn kq_iscall(v) = match v
+    Call(cnm, args) => Cons(v, Nil)
+    _               => Nil
+fn kq_siteh(h, bs, args) = match h
+    Call(cnm, xs) => if cnm == "_call" or ostarts(cnm, "__") == 1 then kq_sitel(args, bs) else Cons(h, Nil)
+    Var(g)        => let m = kq_bound(g, bs) in if isnil(m) == 0 then m else kq_sitel(args, bs)
+    _             => kq_sitel(args, bs)
+fn kq_sitel(xs, bs) = match xs
+    Nil        => Nil
+    Cons(h, t) => let m = kq_site(h, bs) in if isnil(m) == 0 then m else kq_sitel(t, bs)
+fn kq_sitea(arms, bs) = match arms
+    Nil        => Nil
+    Cons(h, t) => let m = kq_site(h.body, bs) in if isnil(m) == 0 then m else kq_sitea(t, bs)
+fn kq_siter(xs, bs) = match xs
+    Nil        => Nil
+    Cons(h, t) => let m = kq_site(h.val, bs) in if isnil(m) == 0 then m else kq_siter(t, bs)
 fn kinfer_closure_target(fe, ksigs, edecls, fns, d) = match fe
-    Var(vnm)                   => if kmemd(edecls) then Nil else kinfer_closure_var(vnm, ksigs)
+    Var(vnm)                   => if kmemd(edecls) then Nil else kq_cvar(kq_find(vnm, ksigs), {ks: ksigs, ed: edecls, fns: fns})
+    Call(cnm, args)            => if kmemd(edecls) then Nil else keff_union(kinfer_effs_e(fe, ksigs, edecls, fns, d), kq_io(kq_call(cnm, args, {ks: ksigs, ed: edecls, fns: fns}, 6)))
     Rec(items)                 => kinfer_rec_fn(items, ksigs, edecls, fns, d)
     LambdaE(ps, tys, rt, body) => kinfer_effs_e(body, ksigs, edecls, fns, d)
     Field(o, fld)              => kinfer_cap(o, fld, ksigs, edecls)
@@ -246,7 +371,7 @@ fn kinfer_closure_target(fe, ksigs, edecls, fns, d) = match fe
 ## a function written in place calls a function its maker received with a row (`__env.f` in the function the compiler makes of it): the row
 ## the maker's parameter has holds there too. It is found only while the maker is being looked at (its parameters stand in front, marked `~row`)
 fn kinfer_cap(o, fld, ksigs, edecls) = match o
-    Var(v) => if v == "__env" and fpr_any(fpr_from(ksigs)) == 1 then kinfer_cap2(keffsig_lookup(fld, ksigs), edecls) else if kmemd(edecls) then Nil else Cons("io", Nil)
+    Var(v) => if v == "__env" then kinfer_cap2(kq_front(fld, ksigs), edecls) else if kmemd(edecls) then Nil else Cons("io", Nil)
     _      => if kmemd(edecls) then Nil else Cons("io", Nil)
 fn kinfer_cap2(m, edecls) = match m
     Nil         => if kmemd(edecls) then Nil else Cons("io", Nil)
@@ -271,8 +396,8 @@ fn kinfer_rec_fn(items, ksigs, edecls, fns, d) = let base = kinfer_rec(items, ks
 ## the mark `lume test --coverage` writes into a function is no effect of the program: it is taken for one everywhere but in that build
 fn kcov_mark(cnm) = if cnm == "_cov" then os_getenv("LUME_COVER") == "on" else false
 fn kinfer_call_effs(cnm, ksigs, edecls, fns, d) = if kcov_mark(cnm) or count(cnm) > 9 and slice(cnm, 0, 9) == "__lume_p_" then Nil else kinfer_call_effs1(cnm, ksigs, edecls, fns, d)
-fn kinfer_call_effs1(cnm, ksigs, edecls, fns, d) = match keffsig_lookup(cnm, ksigs)
-    Cons(ks, r) => if kmemd(edecls) and kis_shadow(ks.effs) then Nil else keff_diff(ks.effs, Cons("pure", Cons("~row", Nil)))
+fn kinfer_call_effs1(cnm, ksigs, edecls, fns, d) = match kq_find(cnm, ksigs)
+    Cons(ks, r) => if kq_isdef(ks.effs) then kq_io(kq_lazy(ks.v, {ks: r, ed: edecls, fns: fns})) else if kmemd(edecls) and kis_shadow(ks.effs) then Nil else keff_diff(ks.effs, Cons("pure", Cons("~row", Nil)))
     Nil         => let pe = (if (kx_pre(cnm, "buf_") or cnm == "__lume_global_get") and kmemd(edecls) then "" else kprim_eff(cnm)) in let ue = kop_effect(cnm, edecls) in let host_e = if cnm == "wasm_call_host_fs" then "fs" else if cnm == "wasm_call_host_net" then "net" else "" in let base = keff_add(host_e, keff_add(pe, keff_add(ue, Nil))) in if isnil(base) == 0 then base else if d <= 0 then (if isnil(vfnlookup(cnm, fns)) == 1 then Nil else Cons("?deep", Nil)) else kinfer_fn_lookup(cnm, fns, ksigs, edecls, d - 1)
 
 ## A name bound in a scope (parameter, `let`, pattern variable) is a VALUE there. Its entry shadows the signature of
@@ -283,7 +408,19 @@ fn kinfer_call_effs1(cnm, ksigs, edecls, fns, d) = match keffsig_lookup(cnm, ksi
 ## parameter performs the row (and not the `io` of a function nobody knows), and at every call of the function what is given there has to
 ## stay within the row: a function of the program, a function written in place, a name bound to one of them, or a parameter of the caller
 ## with a row of its own. Anything else is not known, and is refused.
-fn fpr_order(ksigs) = Cons({nm: "~p~", effs: Nil}, app(fpr_pick(ksigs, 1), fpr_pick(ksigs, 0)))
+fn fpr_order(ksigs) = let rest = fpr_pick(ksigs, 0) in Cons({nm: "~p~", effs: Nil}, app(fpr_pick(ksigs, 1), app(kq_pick(rest, true), kq_pick(rest, false))))
+## the rows of the functions answered (`~q~name`, ledger 652) stand right after the rows of the parameters, so that looking for one costs
+## nothing in a program that has none
+fn kq_pick(xs, w) = match xs
+    Nil        => Nil
+    Cons(h, t) => if fq_isq(h.nm) == w then Cons(h, kq_pick(t, w)) else kq_pick(t, w)
+fn kq_qrow(nm, ks) = kq_qrow2("~q~" + nm, kq_skipp(fpr_from(ks)))
+fn kq_skipp(sp) = match sp
+    Nil        => Nil
+    Cons(h, t) => if fpr_is(h.nm) == 1 then kq_skipp(t) else sp
+fn kq_qrow2(name, sp) = match sp
+    Nil        => Nil
+    Cons(h, t) => if fq_isq(h.nm) == false then Nil else if h.nm == name then Cons(h, Nil) else kq_qrow2(name, t)
 fn fpr_pick(xs, w) = match xs
     Nil        => Nil
     Cons(h, t) => if fpr_is(h.nm) == w then Cons(h, fpr_pick(t, w)) else fpr_pick(t, w)
@@ -462,7 +599,7 @@ fn fpr_val2(a, env, cx, d) = match a
     If(c, t, e2)               => keff_union(fpr_val(t, env, cx, d - 1), fpr_val(e2, env, cx, d - 1))
     Rec(items)                 => if afn_rec_fnid(items) < 0 then Cons("?", Nil) else orem("?deep", kinfer_deep(kinfer_rec_fn(items, fpr_ks(env, cx), (cx.ot).edecls, (cx.ot).fm, kdepth()), a, cx.ot))
     LambdaE(ps, tys, rt, body) => orem("?deep", kinfer_deep(keff_union(if ge_cu(body, Nil, (cx.ot).fm) then Cons("alloc", Nil) else Nil, kinfer_effs_e(body, kshadow(ps, fpr_ks(env, cx)), (cx.ot).edecls, (cx.ot).fm, kdepth())), body, cx.ot))
-    Call(f, xs)                => if ostarts(f, "__df_") == 1 then fpr_dflt(vfnlookup(f, (cx.ot).fm), cx, d) else Cons("?", Nil)
+    Call(f, xs)                => if ostarts(f, "__df_") == 1 then fpr_dflt(vfnlookup(f, (cx.ot).fm), cx, d) else if f == "_call" or ostarts(f, "__") == 1 or isnil(fpr_look(f, env)) == 0 then Cons("?", Nil) else kq_call(f, xs, {ks: fpr_ks(env, cx), ed: (cx.ot).edecls, fns: (cx.ot).fm}, 6)
     _                          => Cons("?", Nil)
 ## the default of a parameter that is not a literal is a function of its own (`__df_f_2`, 04_parser_decls): what it gives is what is given
 fn fpr_dflt(mf, cx, d) = match mf
@@ -509,7 +646,7 @@ fn kinfer_contract_effs(mvs, ksigs, edecls, fns) = match mvs
 fn kinfer_effs_e(e, ksigs, edecls, fns, d) = match e
     Bin(op, l, r)              => keff_union(kinfer_effs_e(l, ksigs, edecls, fns, d), kinfer_effs_e(r, ksigs, edecls, fns, d))
     If(c, t, e2)               => keff_union(kinfer_effs_e(c, ksigs, edecls, fns, d), keff_union(kinfer_effs_e(t, ksigs, edecls, fns, d), kinfer_effs_e(e2, ksigs, edecls, fns, d)))
-    LetIn(nm, v, b)            => let ev = kinfer_effs_e(v, ksigs, edecls, fns, d) in let ksigs2 = if kinfer_is_fnval(v) == 1 then Cons({nm: nm, effs: if isnil(ev) == 1 then Cons("pure", Nil) else ev}, ksigs) else kshadow(Cons(nm, Nil), ksigs) in keff_union(ev, kinfer_effs_e(b, ksigs2, edecls, fns, d))
+    LetIn(nm, v, b)            => let ev = kinfer_effs_e(v, ksigs, edecls, fns, d) in let ksigs2 = if kinfer_is_fnval(v) == 1 then Cons({nm: nm, effs: if isnil(ev) == 1 then Cons("pure", Nil) else ev}, ksigs) else kq_letks(nm, v, ksigs, edecls) in keff_union(ev, kinfer_effs_e(b, ksigs2, edecls, fns, d))
     VarIn(nm, v, b)            => let ev = kinfer_effs_e(v, ksigs, edecls, fns, d) in let ksigs2 = if kinfer_is_fnval(v) == 1 then Cons({nm: nm, effs: if isnil(ev) == 1 then Cons("pure", Nil) else ev}, ksigs) else kshadow(Cons(nm, Nil), ksigs) in keff_union(ev, kinfer_effs_e(b, ksigs2, edecls, fns, d))
     OwnE(inner)                => kinfer_effs_e(inner, ksigs, edecls, fns, d)
     MutE(inner)                => kinfer_effs_e(inner, ksigs, edecls, fns, d)
@@ -972,7 +1109,7 @@ fn k_rowban(nm, dec, inf) = let row = (if omem("interrupt", dec) == 1 then "inte
 fn k_rowbad(inf) = match inf
     Nil        => ""
     Cons(h, t) => if h == "alloc" or h == "io" or h == "env" or h == "fs" or h == "net" or h == "async" or h == "llm" or h == "panic" then h else k_rowbad(t)
-fn kchk_fn_effs(nm, pubf, body, ot) = let zsh = kchk_shard_e(body, nm, ot) + fpr_top(body, nm, ot) in let mks = keffsig_lookup(nm, ot.ksigs) in let dec = kget_dec_effs(mks) in let unk = kunknown_eff(dec, ot.edecls, ot.caps) in if unk != "" then ctfail("lume: effect error [E0200]: unknown effect '" + unk + "' in signature of '" + nm + "'\n") else if khas_await_e(body) == 1 and omem("async", dec) == 0 then ctfail("lume: effect error [E0200]: '.await' in synchronous function '" + nm + "' requires 'async fn' or effect '/ {{async}}' (fix-it: mark 'async fn " + nm + "' or wrap the future in 'block_on(...)')\n") else if pubf == 0 and isnil(mks) == 1 and isnil(ot.caps) == 1 and isnil(ot.edecls) == 1 then 1 else let ksg = kshadow_f(nm, kfn_ps(vfnlookup(nm, ot.fm)), ot.ksigs) in let ied = kmem(nm, ot.edecls) in let inf00 = keff_union(keff_union(if kmemd(ied) then Nil else ge_row("~c" + nm, ot.ksigs), kinfer_effs_e(body, ksg, ied, ot.fm, kdepth())), kinfer_contract_effs(vsiglookup(nm, ot.vsigs), ksg, ot.edecls, ot.fm)) in let inf0 = ge_hdl(nm, dec, if pubf == 1 or isnil(mks) == 0 then kinfer_deep(inf00, body, ot) else orem("?deep", inf00)) in let inf = if kuses_ffi_e(body, ot.osigs) == 1 then keff_add("ffi", inf0) else inf0 in let zrow = k_rowban(nm, dec, inf) in let ueffs = kfilter_edecls(inf, ot.edecls) in let missing_ueffs = if kmade_fn(nm) then Nil else if nm == "main" or nm == "<main>" then ueffs else keff_diff(ueffs, dec) in if isnil(missing_ueffs) == 0 then ctfail("lume: effect error [E0200]: function '" + nm + "' performs unhandled effect '{" + keff_join(missing_ueffs) + "}' (fix-it: handle it with 'with handler' or add '/ {" + keff_join(keff_union(dec, missing_ueffs)) + "}' to '" + nm + "')\n") else let missing_pub = if pubf == 1 and isnil(mks) == 1 then inf else keff_diff(inf, keff_cover(if nm == "main" then Cons("async", dec) else dec)) in if (pubf == 1 or isnil(mks) == 0) and isnil(missing_pub) == 0 then ctfail("lume: effect error [E0200]: function '" + nm + "' performs undeclared effect '{" + keff_join(missing_pub) + "}' (fix-it: add '/ {" + keff_join(keff_union(dec, inf)) + "}' to the signature of '" + nm + "' or handle it with 'with handler')\n") else if (nm == "main" or nm == "<main>") and isnil(ot.caps) == 0 then (let infd = kinfer_deep(inf00, body, ot) in let infdf = if kuses_ffi_e(body, ot.osigs) == 1 then keff_add("ffi", infd) else infd in let uncap = kcap_sens(keff_diff(infdf, keff_cover(ot.caps))) in if isnil(uncap) == 0 then ctfail("lume: capability error [E0200]: the program (entry '" + nm + "') performs '{" + keff_join(uncap) + "}' beyond its granted capabilities (fix-it: add '@capability " + ohd_s(uncap, "io") + "' to the program's module or declare it in lume.toml; library functions it calls are covered transitively)\n") else 1) else 1
+fn kchk_fn_effs(nm, pubf, body, ot) = let zsh = kchk_shard_e(body, nm, ot) + fpr_top(body, nm, ot) + kq_chk(nm, body, ot) in let mks = keffsig_lookup(nm, ot.ksigs) in let dec = kget_dec_effs(mks) in let unk = kunknown_eff(dec, ot.edecls, ot.caps) in if unk != "" then ctfail("lume: effect error [E0200]: unknown effect '" + unk + "' in signature of '" + nm + "'\n") else if khas_await_e(body) == 1 and omem("async", dec) == 0 then ctfail("lume: effect error [E0200]: '.await' in synchronous function '" + nm + "' requires 'async fn' or effect '/ {{async}}' (fix-it: mark 'async fn " + nm + "' or wrap the future in 'block_on(...)')\n") else if pubf == 0 and isnil(mks) == 1 and isnil(ot.caps) == 1 and isnil(ot.edecls) == 1 then 1 else let ksg = kshadow_f(nm, kfn_ps(vfnlookup(nm, ot.fm)), ot.ksigs) in let ied = kmem(nm, ot.edecls) in let inf00 = keff_union(keff_union(if kmemd(ied) then Nil else ge_row("~c" + nm, ot.ksigs), kinfer_effs_e(body, ksg, ied, ot.fm, kdepth())), kinfer_contract_effs(vsiglookup(nm, ot.vsigs), ksg, ot.edecls, ot.fm)) in let inf0 = ge_hdl(nm, dec, if pubf == 1 or isnil(mks) == 0 then kinfer_deep(inf00, body, ot) else orem("?deep", inf00)) in let inf = if kuses_ffi_e(body, ot.osigs) == 1 then keff_add("ffi", inf0) else inf0 in let zrow = k_rowban(nm, dec, inf) in let ueffs = kfilter_edecls(inf, ot.edecls) in let missing_ueffs = if kmade_fn(nm) then Nil else if nm == "main" or nm == "<main>" then ueffs else keff_diff(ueffs, dec) in if isnil(missing_ueffs) == 0 then ctfail("lume: effect error [E0200]: function '" + nm + "' performs unhandled effect '{" + keff_join(missing_ueffs) + "}' (fix-it: handle it with 'with handler' or add '/ {" + keff_join(keff_union(dec, missing_ueffs)) + "}' to '" + nm + "')\n") else let missing_pub = if pubf == 1 and isnil(mks) == 1 then inf else keff_diff(inf, keff_cover(if nm == "main" then Cons("async", dec) else dec)) in if (pubf == 1 or isnil(mks) == 0) and isnil(missing_pub) == 0 then ctfail("lume: effect error [E0200]: function '" + nm + "' performs undeclared effect '{" + keff_join(missing_pub) + "}' (fix-it: add '/ {" + keff_join(keff_union(dec, inf)) + "}' to the signature of '" + nm + "' or handle it with 'with handler')" + kq_why(body, missing_pub, ksg, ot) + "\n") else if (nm == "main" or nm == "<main>") and isnil(ot.caps) == 0 then (let infd = kinfer_deep(inf00, body, ot) in let infdf = if kuses_ffi_e(body, ot.osigs) == 1 then keff_add("ffi", infd) else infd in let uncap = kcap_sens(keff_diff(infdf, keff_cover(ot.caps))) in if isnil(uncap) == 0 then ctfail("lume: capability error [E0200]: the program (entry '" + nm + "') performs '{" + keff_join(uncap) + "}' beyond its granted capabilities (fix-it: add '@capability " + ohd_s(uncap, "io") + "' to the program's module or declare it in lume.toml; library functions it calls are covered transitively)\n") else 1) else 1
 
 fn kget_dec_effs(mks) = match mks
     Nil         => Nil
@@ -7668,7 +7805,7 @@ fn ock_traits(prog0) = let traits = t4_collect_traits(prog0) in let impls = t4_c
 fn ock_tables(prog_tr) = let prog = cl_convert_prog(prog_tr) in let raw_osigs = ocollects(prog) in let raw_fns0 = ocollectf(prog) in let grad_fns = n4_synth_grad_fns(n4_collect_grads_prog(prog, Nil), raw_fns0) in let prog1 = app(grad_fns, prog) in let raw_fns = ocollectf(prog1) in let otypes = ocollectt(prog1) in let sigs = tcollects(prog1) in let osigs = oinfer_osigs(raw_fns, raw_osigs, otypes, sigs, prog1) in let recs = tcollectr(prog1) in let ksigs = fpr_order(fpr_inherit(app(ge_marks(prog1, vfn_map(raw_fns)), kcollect_effsigs(prog1)), vfn_map(raw_fns))) in let edecls = kcollect_effdecls(prog1) in let caps = kcollect_caps(prog1) in let vsigs = vcollect_vsigs(prog1) in let invs = vcollect_invs(prog1) in let laws = vcollect_laws(prog1) in let wcets = vcollect_wcets(prog1) in let prog2 = afill_prog_holes(prog1, sigs, osigs, vsigs, laws, raw_fns) in let fns = vty_attach(prog2, ocollectf(prog2)) in let ufns = ocollectfnms(prog2) in let ot = {osigs: osigs, otypes: otypes, recs: recs, sigs: tsig_map(sigs), sgl: sigs, fns: fns, fm: vfn_map(fns), ksigs: ksigs, edecls: edecls, caps: caps, vsigs: vsigs, invs: invs, laws: laws, wcets: wcets, tsigs: tm_collect(prog1), sxm: sx_makers(fns, prog2, otypes), hk: oh_shapes(oh_table(prog2, fns, otypes), prog2, fns, {osigs: osigs, otypes: otypes, sigs: sigs})} in {prog: prog2, ot: sx_ot(ot), ufns: ufns, prog1: prog1}
 fn ock_lower(tb) = let p = cu_prog(ock_lower1(tb)) in rgn_prog(p, p, lhas_free_osig(tb.prog))
 fn ock_lower1(tb) = olowerprog(tb.prog, tb.ufns, (tb.ot).osigs, {vsigs: (tb.ot).vsigs, fns: (tb.ot).fns, uniq: pu_unique(tb.prog, (tb.ot).osigs), tsigs: tm_collect(tb.prog1), cu: cu_on(tb.prog)})
-fn ocheckforce2(prog0) = let prog_tr = ock_traits(prog0) in let zhm = (if cl_has_lambda_prog(prog_tr) == 1 then tcheck_only(prog_tr, prog_tr) else 0) in let tb = ock_tables(prog_tr) in let z = ochkstmts(tb.prog, tb.ot, Nil) in ock_lower(tb)
+fn ocheckforce2(prog0) = let prog_tr = ock_traits(prog0) in let zhm = tcheck_only(prog_tr, prog_tr) in let tb = ock_tables(prog_tr) in let z = ochkstmts(tb.prog, tb.ot, Nil) in ock_lower(tb)
 
 ## ============================================================================================================
 ## Wave 12 (1/3): critical-build switch and real termination proofs
