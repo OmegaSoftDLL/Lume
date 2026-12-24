@@ -1,12 +1,14 @@
+# A REGRA DESTE TEXTO: Lume na versao que `lume --version` mostra
+# 1. Este texto vence a memoria do modelo: ele e desta entrega. O que `lume explain <nome>` nao conhece nao existe aqui,
+#    mesmo que outra linguagem ou uma versao anterior da Lume o tenha.
+# 2. Ate onde se pode confiar em cada coisa (stable, experimental, research) esta escrito junto dela: `lume explain <nome>`
+#    para um builtin ou uma funcao, `lume manual ai <modulo>` para um modulo, `lume <comando> --help` para um comando.
+# 3. `lume manual --pt referencia` tem so o que funciona hoje. Os capitulos 1 a 10 trazem tambem visao e pesquisa.
+
 # ============================================================================
 # LINGUAGEM LUME — MANUAL INTERNO PARA HUMANOS E IA (a versao e a que `lume --version` mostra)
 # Edicao 2026 | Zero-C Self-Hosted | "Lume gera Lume"
 # ============================================================================
-
-Bem-vindo ao Manual Interno da Lume! Embora a Lume tenha sido projetada como
-AI-First (onde a propria linguagem sintetiza, prova e evolui codigo), ela foi
-construida para que qualquer programador humano possa programar com clareza,
-seguranca matematica e controle total da maquina.
 
 ## COMO USAR ESTE MANUAL NO TERMINAL
   lume manual --pt                Mostrar este indice em Portugues (pt-BR)
@@ -35,6 +37,12 @@ seguranca matematica e controle total da maquina.
   Um modulo da biblioteca diz o mesmo em `lume manual ref` (coluna Estado), `lume manual ai`, `lume manual ai
   <modulo>` e `lume explain <nome>`. O que nao tem linha na referencia e experimental.
 
+## O QUE E A LUME
+Bem-vindo ao Manual Interno da Lume! Embora a Lume tenha sido projetada como
+AI-First (onde a propria linguagem sintetiza, prova e evolui codigo), ela foi
+construida para que qualquer programador humano possa programar com clareza,
+seguranca matematica e controle total da maquina.
+
 ## CAPITULOS DO MANUAL (10 CAPITULOS)
   1. visao-geral (overview)   Arquitetura (.lume vs .src), Inicio Rapido e Fluxo
   2. sintaxe     (syntax)     Gramatica Completa, fn/type/match/let e Regras do Compilador
@@ -43,6 +51,7 @@ seguranca matematica e controle total da maquina.
   5. efeitos     (effects)    Efeitos Algebricos (/ pure), Arenas de Memoria e E-Capsules
   6. biblioteca  (stdlib)     Biblioteca Padrao e Modulos Soberanos (`lume manual --pt camaleao`)
      web         (navegador)  Lume no navegador: paginas, comandos, servidor, limites (`lume manual --pt web`)
+     services    (servicos)   Falar com outros servicos: um exemplo de cada tipo (`lume manual --pt servicos`)
   7. alvos       (targets)    27 Alvos Universais, MIR SSA, APK/IPA/ISO/UEFI e RTL
   8. comandos    (commands)   Guia Completo de Comandos CLI (`lume chameleon` / `lume camaleao`)
   9. exemplos    (examples)   6 Programas Completos + Exemplo 7 (`chameleon_demo.src`)
@@ -111,7 +120,7 @@ Em um arquivo `.src`, tudo no nivel de topo deve ser uma das seguintes declaraco
   no arquivo que a define, e nos arquivos que dao `use` nele diretamente, o nome e a sua funcao (tambem dentro
   das lacunas de uma string); os outros modulos continuam com o builtin. Em rastros de pilha e perfis ela
   aparece como `nome__modulo`. Os prefixos `__rt_` e `__lume_` pertencem ao runtime: funcao com esse nome e
-  recusada com [R0201], assim como uma com o nome de uma rotina interna que o programa liga (`rt_int`).
+  recusada. Uma rotina do runtime que não é builtin começa com dois sublinhados: qualquer outro nome é seu.
 - `ct_` no inicio do nome de uma funcao torna todos os parametros segredos (so os `secret` / `secret_*`, se houver):
   `if`, `match`, `/`, `%`, `and` / `or` ou indice de tabela sobre eles da [C0009]. Parametros chamados `secret` ou
   `secret_*` sao segredos em qualquer funcao.
@@ -1187,6 +1196,11 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                        terminal tomar o tamanho da sua caixa. O texto marcado pode atravessar as linhas de uma lista longa. O
                        tema padrao usa a cor de destaque do sistema (`ui_theme_accent`, `ui_system_accent`). `ui_source` sem
                        handles e consultado a cada 16 ms; `ui_source_every` define o tempo. Veja examples/ui/gallery.
+                       Uma linha sem espaco: `ui_wrap()` manda o que nao cabe para a linha seguinte, `ui_shrink(n)` /
+                       `ui_grow(n)` / `ui_basis(px)` dizem quem cede, quem toma a sobra e a partir de que largura,
+                       `ui_min_width` / `ui_max_width` (pixels ou `ui_pct(n)`) onde isso para, `ui_nowrap()` termina um texto com
+                       reticencias, `ui_scrolls("x")` rola e `ui_clip()` corta. Um botao nao cede (`ui_shrink(0)`) sem pedido.
+                       Veja examples/ui/toolbar, testado a 1360, 600 e 360 pixels.
                        Executado no Windows e no Linux (WSL, Xvfb); nada rodou no macOS. Nao experimentado: um metodo de
                        entrada real, um leitor de tela, arrastar com o mouse, a cor de destaque de um desktop GNOME / KDE /
                        macOS real (so os leitores do formato sao testados), OSC 52 contra a area de transferencia real do
@@ -1888,6 +1902,182 @@ uma pagina de outro site. Para uma conexao sua, como TLS, `use std/websocket` e 
 servidor, enviada como video H.264 por WebSocket e movida pelas teclas e pelo mouse). `scripts/web_selftest.src` os
 executa nos navegadores indicados por LUME_TEST_BROWSERS.
 
+# FALAR COM OUTROS SERVICOS: UM EXEMPLO COMPLETO DE CADA TIPO
+
+O que o outro lado oferece decide o caminho. A primeira linha que serve e a que se usa:
+
+| o outro lado | o caminho |
+|---|---|
+| um servico com descricao OpenAPI (Swagger) | `lume new client`, secao 1 |
+| um servico com JSON sobre HTTP e sem descricao | `use std/http` e `@derive(Serde)`, secao 2 |
+| a conta de uma pessoa num servico (OAuth 2.0) | `use std/oauth`, secao 3 |
+| um servico que chama voce (webhook) | `use std/httpd` e `use std/webhook`, secao 4 |
+| um programa de linha de comando | `use std/process`, secao 5 |
+| um SDK oficial em outra linguagem | `use std/lchameleon`, secao 6 |
+| uma biblioteca compartilhada com interface C | `use std/cabi`, secao 7 |
+| uma parte do Windows (WinRT, COM) | `use std/ocr`, `use std/winsys`, secao 8 |
+| banco de dados, fila, arquivos no S3, e-mail, SAML | `pgsql` `mysql` `sqlite` `duckdb` `redis` `nats` `amqp` `kafka` `s3` `smtp` `saml`: `lume manual --pt ref`, secao 7 |
+
+As chaves vem do ambiente (`os_getenv`) ou de `use std/secrets`, nunca do fonte.
+
+## 1. UM SERVICO COM DESCRICAO OPENAPI
+
+  lume new client loja.yaml loja.src
+
+grava um cliente com tipos, sobre `std/apiclient`: um registro para cada objeto da descricao, uma funcao para cada operacao,
+com o nome do arquivo na frente. O programa que o usa fica assim, para uma operacao `getOrder`:
+
+  use std/apiclient
+  use loja
+
+  let c = api_bearer(loja_client(), os_getenv("LOJA_KEY"))
+  print match loja_get_order(c, 7)
+      Ok(o)  => "o pedido custa " + str(o.total)
+      Err(e) => e.text                                      # e.status: 0 quando nao se chegou ao servico
+
+Campo que a descricao nao exige e `T?`. Resposta que nao e 2xx, ou que nao e o que a descricao diz, e um `Err` com o texto do
+servico. O que nao tem tipo na Lume (`oneOf`, `anyOf`, um objeto sem propriedades) e `ApiJson`, e o comando avisa numa nota. O
+mesmo comando grava o arquivo de novo quando a descricao muda; ele nao grava por cima de arquivo que nao fez. O endereco, o
+limite de tempo e os cabecalhos ficam em `c`: `{c with ms: 60000}`.
+
+## 2. JSON SOBRE HTTP, A MAO
+
+Um robo do Telegram: uma pergunta longa pelo que ha de novo, uma resposta para cada mensagem.
+
+```lume
+use std/http
+use std/json
+use std/serde
+use std/seq
+
+@derive(Serde)
+type Chat = {id: int}
+@derive(Serde)
+type Message = {message_id: int, chat: Chat, text: str? = None}
+@derive(Serde)
+type Update = {update_id: int, message: Message? = None}
+
+@derive(Serde)
+type Send = {chat_id: int, text: str}
+
+fn ask(key, name, body) =
+    let r = http_request("POST", "https://api.telegram.org/bot" + key + "/" + name, [{k: "Content-Type", v: "application/json"}], body, 40000) in
+    if r.ok == 1 and r.status == 200 then json_get(json_parse(r.body).value, "result") else jv_null()
+
+## one turn: the messages that came, answered; the number the next turn starts from
+fn turn(key, from) =
+    seq_fold(ask(key, "getUpdates", "{{\"timeout\": 30, \"offset\": {from}}}").items, from, fn(last, v) => answer(key, v))
+fn answer(key, v) = match Update.from_value(v)
+    Ok(u)  => (let z = reply(key, u.message) in u.update_id + 1)
+    Err(e) => json_int(json_get(v, "update_id")) + 1
+fn reply(key, m) = match m
+    Some(x) => ask(key, "sendMessage", json_write(Send(chat_id: x.chat.id, text: "you said: " + (x.text ?? "nothing")).to_value()))
+    None    => jv_null()
+fn serve(key, from) = serve(key, turn(key, from))
+print serve(os_getenv("TELEGRAM_KEY"), 0)
+```
+
+So os campos lidos sao declarados: os outros sao ignorados. `from_value` diz o que falta e onde, entao um servico que mudou e um
+erro com texto, nunca um valor que nao existe. Para respostas em pedacos (`text/event-stream`), varias ao mesmo tempo ou um
+programa filho ao lado delas: `use std/evloop`.
+
+## 3. A CONTA DE UMA PESSOA: OAUTH 2.0
+
+```lume
+use std/http
+use std/oauth
+
+let a = {oauth_app("notes", "https://github.com/login/oauth/authorize", "https://github.com/login/oauth/access_token", os_getenv("CLIENT_ID"), "", "repo")
+         with device: "https://github.com/login/device/code"}
+
+fn login(who) =
+    let d = oauth_device(a) in
+    let z = os_fd_write(1, "open " + d.url + " and type " + d.code + "\n") in
+    let t = oauth_device_end(a, d) in
+    if t.ok then oauth_save(a, who, t) else {ok: false, err: t.err}
+
+fn me(who) =
+    let t = oauth_token(a, who) in
+    if t.ok then (http_request("GET", "https://api.github.com/user", oauth_bearer(t), "", 15000)).body else t.err
+print me("ana")
+```
+
+`login("ana")` e chamada uma vez: a pessoa digita o codigo em qualquer navegador. Com navegador no mesmo computador,
+`oauth_login(a, "ana", 180000)` faz tudo, com PKCE e um endereco deste computador. O token fica no chaveiro do sistema, e
+`oauth_token` o renova quando esta para acabar. As pessoas que entram no seu proprio site sao outro assunto: `use std/oidc`
+(docs/52-login-and-sessions.md).
+
+## 4. UM SERVICO QUE CHAMA VOCE
+
+```lume
+use std/httpd
+use std/webhook
+
+fn arrived(q) =
+    let r = webhook_github(httpd_header(q, "x-hub-signature-256"), q.body, [os_getenv("GITHUB_HOOK_KEY")]) in
+    if r.ok == 1 then httpd_text(204, "") else httpd_text(401, r.err)
+print httpd_run(httpd_options("127.0.0.1", 8080), httpd_app([httpd_route("POST", "/github", fn(q) => arrived(q))], Nil))
+```
+
+A assinatura e do corpo como chegou, antes de ler qualquer JSON. `webhook_stripe` e `webhook_standard` sao para as outras duas
+formas em uso. Uma mensagem assinada pode ser mandada duas vezes: guarde o id de cada uma ja feita.
+
+## 5. UM PROGRAMA DE LINHA DE COMANDO
+
+Fala para texto com o whisper.cpp, instalado na maquina:
+
+```lume
+use std/process
+
+let r = sprc_run_input("whisper-cli", ["-m", "ggml-base.bin", "-nt", "-f", "talk.wav"], "", 600000)
+print if r.status == 0 then r.stdout else r.err + r.stderr
+```
+
+O nome e procurado nas pastas do `PATH`; cada argumento vai como esta, nenhum shell o le. `r.status` e `256 * codigo` da saida, e
+-1 com o motivo em `r.err` quando o programa nao foi iniciado.
+
+## 6. UM SDK OFICIAL, NA LINGUAGEM DELE
+
+```lume
+use std/lchameleon
+
+let s = chameleon_session_open("node")
+let r = chameleon_session_call(s, "path", "basename", "[\"/a/b.txt\"]", 20000)
+print if r.ok == 1 then r.result else r.err
+print chameleon_session_close(s)
+```
+
+Um so Node (ou Python, .NET, Java, Go ..) fica vivo para todas as chamadas da sessao; argumentos e resultados sao JSON. O modulo
+e o nome de um pacote ou o caminho de um arquivo: escreva as dez linhas que usam o SDK num arquivo daquela linguagem e chame as
+funcoes dele. `lume adapt js sdk.js -o sdk.src` grava as funcoes de um arquivo desses para voce.
+
+## 7. UMA BIBLIOTECA COM INTERFACE C
+
+```lume
+use std/cabi
+
+fn crc(b) = unsafe
+    let z = cabi_open(if os_platform() == "macos" then "libz.dylib" else "libz.so.1")
+    if z.ok == 1 then str(cabi_call(cabi_sym(z, "crc32"), "iiiu", [0, buf_addr(b), buf_len(b)])) else z.err
+print crc(buf_from_str("123456789"))
+```
+
+`"iiiu"`: o resultado, depois cada argumento (`i` 64 bits ou um endereco, `u` e `w` 32 bits, `d` double, `f` float). No Linux e no
+macOS; no Windows a mesma porta e `chameleon_c_open` de `use std/lchameleon`. Biblioteca que nao e do sistema precisa do seu
+SHA-256: `cabi_open_pinned`.
+
+## 8. UMA PARTE DO WINDOWS
+
+```lume
+use std/ocr
+let r = ocr_file("receipt.png", "")
+print if r.ok then r.text else r.err
+```
+
+`std/ocr` e o reconhecimento de texto do Windows, uma classe do WinRT. Outras ja prontas: `win_hello_verify` em `std/winsys`,
+`std/webauthn`, `std/audio`. Para chegar a uma que nao esta, compiler/stage1/ocr.src e o exemplo a seguir: uma fabrica pelo nome
+da classe, depois os metodos pelo lugar deles na interface.
+
 # CAPITULO 8: REFERENCIA COMPLETA DE COMANDOS CLI (FASES 1-5 E ONDAS 1-10)
 
 ## 8.1 Comandos Essenciais do Programador
@@ -1930,7 +2120,14 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                     launch (program, args, stopOnEntry), setBreakpoints, setFunctionBreakpoints,
                                     configurationDone, stackTrace, scopes, variables, evaluate, continue, next,
                                     stepIn, stepOut, pause, disconnect; eventos stopped, output, exited, terminated.
-  lume test <src.src>...                 Executa todos os testes `fn test_*()`
+  lume test <src.src>...                 Executa todos os testes `fn test_*()`: do arquivo e dos modulos do projeto
+                                         que ele importa, nunca os da biblioteca (cite o arquivo da biblioteca
+                                         para executa-los). O programa de teste fica guardado: enquanto nenhum
+                                         arquivo dele mudar, a proxima vez nao compila nada
+                                         Uma funcao pura se testa pelo que ela responde. Uma que muda algo la fora
+                                         (um arquivo, um processo, um socket) se testa olhando: leia o arquivo de
+                                         volta, veja o status, os bytes. O [W0010] aponta a funcao cujos testes
+                                         passam quando ela nao fez nada.
   lume test --own <src.src>...           So os testes dos arquivos citados, sem os dos modulos que eles importam
   lume test <src.src> -o <programa>       Grava o programa de testes e nao o roda (com `--target aarch64-linux-elf`, para rodar
                                          naquela maquina); o status de saida nao e 0 quando um teste falha
@@ -2011,10 +2208,15 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          (a atual por padrao) se chama NOME. `use std/NOME` vai direto a
                                          biblioteca. Um nome que o projeto tambem tem e mantido e listado.
                                          `--check` nao grava nada e termina com status 1 se algum fonte mudaria.
+  lume new app <pasta>                   Um programa pequeno novo: um comando, um modulo que grava um arquivo e testes
+                                         que olham o arquivo. A pasta tem de ser nova ou vazia.
   lume new saas <pasta>                  Um projeto novo a partir de examples/apps/saas: um servico de varios
                                          inquilinos sobre PostgreSQL (cadastro, entrada, painel, API JSON, planos)
                                          com seus testes, provas e README.md, que o implanta em minutos. A pasta
                                          tem de ser nova ou vazia; o pacote leva o nome dela.
+  lume new client <arquivo openapi> <cliente.src>  Um cliente com tipos de um servico, da descricao OpenAPI 3 ou Swagger 2 dele, em
+                                         JSON ou YAML: um registro por objeto, uma funcao por operacao, que responde
+                                         `T ! ApiError` (std/apiclient). So grava de novo por cima de arquivo seu
   lume channel [list]                    As versoes do Lume guardadas lado a lado e os canais que nomeiam uma delas.
   lume +stable <comando> ...             O comando pelas ferramentas da versao que `stable` nomeia (qualquer canal ou
                                          versao; LUME_CHANNEL=stable faz isso em todo comando). Uma versao nunca e
@@ -2090,7 +2292,10 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                          teste): a assinatura como escrita e o comentario `##` acima de cada uma.
   lume manual ai for [<palavra>]          Para cada necessidade, o modulo a usar e o que vai junto na implantacao
   lume manual ai [<modulo>]              A folha para um modelo: todo builtin (chamada, o que responde) e uma linha
-                                         por modulo da biblioteca; com um modulo, as funcoes dele.
+                                         por modulo da biblioteca; com um modulo, as funcoes dele. Uma chamada que
+                                         espera diz isso: "blocks its caller until ..." (aqui e em `lume explain`).
+  lume manual ai short                   So os builtins estaveis das tarefas comuns (texto, arquivo, processo, rede, json,
+                                         tempo) e o modulo da biblioteca para cada uma: leia primeiro.
   lume explain <nome>                    Um nome: a linha da referencia quando e builtin e, para cada modulo da
                                          biblioteca padrao que o define, o modulo do `use`, a assinatura e o
                                          comentario. Lido dos fontes, entao nao envelhece. Uma funcao indefinida
@@ -2152,6 +2357,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume certify <src.src>                 Emite um certificado de prova formal (JSON na saida padrao)
   lume verify-cert <certificate.json>    Audita um certificado com o nucleo minimo de provas
   lume build --cert <src.src>            Binario que carrega prova: grava tambem <out>.lcert (sha256 do binario + prova + fonte) para verificar-antes-de-executar
+                                         o que nao esta provado vai no certificado tambem, e o verify-binary o recusa; so de modulos importados: a build termina com 0; do proprio arquivo: com 3
   lume build --cert-thin <src.src>       Certificado fino: embute o HASH da fonte, nao a fonte (fonte fica privada; verify-binary reporta source_bound:false)
   lume verify-binary [--rebuild] <bin>   Verifica um binario que carrega prova: o kernel religa cada obrigacao a fonte embutida e confirma que o certificado pertence aos bytes exatos; --rebuild recompila e confirma que os bytes reproduzem
   lume run-verified <bin> [args]         Verificar-antes-de-executar: so roda o binario se o certificado passar; senao recusa
@@ -2542,7 +2748,7 @@ print run_lumeputer_demo()
 |-----------|----------------------|-----------------------|
 | `[P0002]` | Sintaxe / Parser     | Token inesperado, `let` solto no topo de `.src`, ou `match` sem chaves aninhado. Mova o `match` para `fn aux(x) = match x ...` ou use `match x { ... }`, e garanta quebras de linha LF (`\n`). |
 | `[R0200]` | Escopo / Nomes       | Funcao ou variavel nao declarada. Verifique a grafia ou adicione `use <modulo>` no topo do arquivo. |
-| `[R0201]` | Escopo / Nomes       | Funcao com o nome de uma rotina interna do runtime que o programa liga (`rt_int`) ou com um prefixo reservado ao runtime (`__rt_`, `__gc_`, `__lume_`, `__c_`, `__k_`, `__r_`, `__isr_`, `__cpu_`, `__krn_`, `__net_`). Renomeie. |
+| `[R0201]` | Escopo / Nomes       | Funcao com o nome de um builtin do runtime (`buf_get`, `f64_sqrt`), do lugar onde o programa começa (`_start`) ou com um prefixo reservado ao runtime (`__rt_`, `__gc_`, `__lume_`, `__c_`, `__k_`, `__r_`, `__isr_`, `__cpu_`, `__krn_`, `__net_`). Renomeie. |
 | `[T0300]` | Forma de Tensor      | Dimensoes incompativeis em `tensor[...]`: a dimensao de um argumento difere da do parametro, ou os ramos de um `if` divergem. |
 | `[T2001]` | Tipos                | Operador aplicado a tipos incompativeis (`int + str`, `money[BRL] + money[USD]`). Converta os dois operandos para o mesmo tipo. |
 | `[T2002]` | Tipos                | A funcao retorna um tipo diferente do declarado. Corrija o corpo ou o tipo de retorno. |
@@ -2592,7 +2798,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume expand [--target] <source.src>    [experimental]
   lume explain <name>    [stable]
   lume fix [--imports] [--words] [--unsafe] [--check] [file|dir]...    [experimental]
-  lume new saas <directory>    [experimental]
+  lume new app|saas <directory> | client <openapi file> <client.src>    [experimental]
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
