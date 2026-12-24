@@ -84,6 +84,10 @@ Since 2026.51.28.
 - A law such as `law t(x: int) = x >= 0 or x < 0` is `vacuous` and warned with [W0008]: `lume certify` counts it in `budget_checked_count`, not in `proven_count`, and the file is `checked, not verified`, not `Lume Verified`.
 - The rows of kind `termination` and `wcet` of a function whose contract is refused say `refused_empty` (they said `proven`, `structural_checked` or `budget_checked`).
 - `lume verify-cert CERT` without `--check-source` refuses with [K0023] a certificate that calls proven a contract of a function that never returns, and gives the badge `checked, not verified` to one with a law whose term begins with a test that can never hold; a script that looked for `Lume Verified` in that answer finds it only after `--check-source`.
+- std/saml: `saml_check` has other words for an encrypted part: "the assertion is encrypted (EncryptedAssertion), and there is no key to open it: ..", and an `EncryptedID` or `EncryptedAttribute` the same way. A program that compares the text of the message compares its start. std/xmlenc is a new module; `rsa_encrypt_oaep` and `rsa_decrypt_oaep` are new names of std/tlspki, `lcs_aes_cbc_encrypt` and `lcs_aes_cbc_decrypt` of std/lcrypto_tls.
+- `lume test` and `lume verify` may say [W0010] on stderr, and `lume prove` and `lume check` [W0009]. Both are warnings: the answer and the status are the same. `LUME_W0010=off` silences the first.
+- `lume manual`, `lume manual --pt` and `lume manual ai` begin with a few lines that begin with `#` and name the version: a program that reads the first line of one of them reads another.
+- The labels of the runtime in the assembly of a program that were common words begin with `__` now. The builtins keep their names.
 
 ## 2026.51.28
 
