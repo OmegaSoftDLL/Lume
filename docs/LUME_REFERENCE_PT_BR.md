@@ -512,7 +512,7 @@ pelo gate dos exemplos a cada versao.
 | `T0613` | funcao declarada `-> never` cujo ultimo comando pode voltar | compilador | `T0613_never_comes_back` |
 | `T0614` | variavel criada `undefined` que pode ser lida antes de ter valor | compilador | `T0614_undefined_read` |
 | `T0900` | construcao fora do fragmento do alvo escolhido | ltarget | - |
-| `T0901` | fonte fora do fragmento de kernel para alvo bare-metal | ltarget | - |
+| `T0901` | fonte fora do fragmento de kernel para alvo bare-metal; em `aarch64-linux-elf`: o que este alvo nao tem (bibliotecas compartilhadas, `--link`, `--protect`, `-g`, `--tv`) | ltarget, lume_driver | - |
 | `T0902` | o front end lumec recusou a fonte (o diagnostico segue); em `wasm32-web-dom`: o programa precisa do que uma pagina nao tem (processos, sockets do sistema, hardware) | ltarget, lwasm | - |
 | `T0903` | lumec ausente | ltarget | - |
 | `T1001` | construtor que nenhum tipo declara, num programa que declara um tipo proprio | compilador | `T1001_unknown_constructor` |

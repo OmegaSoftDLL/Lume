@@ -511,7 +511,7 @@ both checked by the examples gate on every release.
 | `T0613` | a function declared `-> never` whose last statement may come back | compiler | `T0613_never_comes_back` |
 | `T0614` | a variable made `undefined` that may be read before it has a value | compiler | `T0614_undefined_read` |
 | `T0900` | construct outside the fragment of the chosen target | ltarget | - |
-| `T0901` | source outside the kernel fragment for a bare-metal target | ltarget | - |
+| `T0901` | source outside the kernel fragment for a bare-metal target; on `aarch64-linux-elf`: what this target does not have (shared libraries, `--link`, `--protect`, `-g`, `--tv`) | ltarget, lume_driver | - |
 | `T0902` | the lumec front end rejected the source (its diagnostic follows); on `wasm32-web-dom`: the program needs what a page does not have (processes, sockets of the system, hardware) | ltarget, lwasm | - |
 | `T0903` | lumec is missing | ltarget | - |
 | `T1001` | a constructor no type declares, in a program that declares a type of its own | compiler | `T1001_unknown_constructor` |
