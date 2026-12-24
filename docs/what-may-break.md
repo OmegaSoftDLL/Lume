@@ -14,6 +14,13 @@ Since 2026.51.30.
 - std/qr is a new module, with the names `qr_encode`, `qr_encode_as`, `qr_at`, `qr_rows`, `qr_svg` and `qr_path`: only a program that imports it sees them. A file of a program named `qr` is found first by `use qr`, as always; `use std/qr` is the one of the library.
 - std/winsys has new names (`svc_options`, `svc_install_with`, `svc_config`, `svc_recovery`, `svc_set_recovery`, `svc_set_account`, `svc_allow_logon`, `svc_account_sid`, `svc_set_status_preshutdown`, `win_account_sid`, `win_user_sid`, `fs_acl_sddl`, `fs_service_access`, `fs_write_service_for`, `fs_mkdir_service_for`). A program that uses it and has a function of the same name writes which one it means ([W0003]). `svc_install`, `svc_set_status`, `fs_write_service` and `fs_mkdir_service` do what they did.
 - std/saml has new names: `saml_who`, `saml_logout`, `saml_logout_why`, `saml_logout_request`, `saml_logout_response`, `saml_slo`, `saml_slo_check`, `saml_slo_answer`, `saml_end`, `saml_ended`. A login works as before; nothing of the logout is on until `slo` is set. `saml_new` takes 1 MiB more of shared memory.
+- `?` in a loop of a function that is not declared to fail is [T0605]. It was taken, and the program stopped when it ran and the call failed. Declare the failure (`-> int ! str`) or look at the answer with `match`.
+- `module.name`, where a local variable or a parameter has the name `name` too, is the value of the module. It was the local variable, without a word.
+- `main` is not run again at the end of a program that calls it in a `let` at the top (`let x = main()`): it ran twice.
+- `+` between a list that grew with `push` and something that is no list is [T0604] when it compiles; it stopped when it ran.
+- `jv_f64(x)` of std/json takes an `f64`. An `int` is converted, as for each parameter declared `f64`.
+- std/math has new names: `parse_f64`, `parse_int`, `less`, `less_eq`, `greater`, `greater_eq`. A function of that name in the file that imports it is the one that is meant there, as before; one in another module that both are used from is [W0003].
+- Two new warnings, which stop nothing: [W0010], a task given a function that nobody calls (`LUME_W0010=off`), and [W0011], a number made from bits compared without asking `is_nan` (`LUME_W0011=off`).
 
 ## 2026.51.30
 
