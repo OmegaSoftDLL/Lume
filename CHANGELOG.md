@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 2026.51.29
 
+Found by the last sweep before the delivery:
+
+- `buf_len` of a buffer that was given away with `own`, under any of its names, is [O0001], and so is that name given to a function (ledger 373).
+- std/sqlite, std/pgsql, std/postgres, std/mysql and std/duckdb take the dates of std/date and do not bring its operators into the program (ledger 736).
+- `lume check` knows `law_check(v, c)` as what makes an unverified value a verified one, as the compiler does (ledger 764).
+
 From LumeSCADA (ledger 587): `--target aarch64-linux-elf` is the whole language and the library, for a Raspberry Pi 4 or 5 with a 64-bit system and for ARM servers. EXPERIMENTAL: run under `qemu-aarch64` (Cortex-A72), never on a board.
 
 - `match`, texts, lists, records, enums, closures, the collector, arenas, files, processes, sockets, epoll, HTTP, HTTP/2, TLS 1.3, gRPC, SQLite files, tasks and lanes. `lumec` writes the assembly it writes for x86-64 Linux and the new tool `la64` (la64.src, in Lume) translates it, with a layer in Lume between the program and the system calls and signals of the machine.

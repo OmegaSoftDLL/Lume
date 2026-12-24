@@ -635,8 +635,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - `lume run-verified <bin> [args]`     Verify before execute: run the binary only if its certificate verifies.
 - `lume verify-tree <dir>`             Zero-trust gate: verify every proof-carrying binary in a directory; fails if any fails.
 - `lume cert-attach [--thin] <bin> <src.src>`  (Re)generate <bin>.lcert for an ALREADY-built binary (e.g. one signed with Authenticode AFTER the build) so the certificate binds to the final bytes.
-  What is not proven is written too, as `runtime_checked` in `not_proven`, and `verify-binary` refuses the certificate. When all of it is of imported
-  modules the build ends with 0 and names it; when some is of the file itself it ends with 3 and prints the certificate.
+  What is not proven is written too, as `runtime_checked` in `not_proven`, and `verify-binary` refuses the certificate. When all of it is of the
+  library of Lume the build ends with 0 and names it; when some is of the program, the file or a module of its own, it ends with 3 and prints the certificate.
 - `lume build --cert-thin <src.src>`   Thin certificate: embeds the source HASH instead of the source (source stays private; verify-binary reports source_bound:false).
 - `lume heal <file.src>`               Auto-repair refuted `ensures` contracts from counterexamples: a function whose
   `ensures result >= B` (or `>`, `<=`, `<`, `== B`) is refuted is rewritten so that its result meets the bound (`let healed = <body> in if healed < B
@@ -2374,7 +2374,7 @@ of the class, then the methods by their place in the interface.
   lume certify <src.src>                 Emit a standalone proof certificate (JSON on stdout)
   lume verify-cert <certificate.json>    Verify a certificate with the minimal proof kernel
   lume build --cert <src.src>            Proof-carrying binary: also write <out>.lcert (binary sha256 + proof + source)
-                                         what is not proven is in it too, and verify-binary refuses it; only of imported modules: ends with 0; of the file itself: with 3
+                                         what is not proven is in it too, and verify-binary refuses it; only of the library of Lume: ends with 0; of the program: with 3
   lume verify-binary [--rebuild] <bin>   Verify a proof-carrying binary (kernel re-binds obligations to the embedded source; cert bound to the exact bytes)
   lume agent <skeleton|cegis|prove> <f>  Compiler-as-Oracle AI synthesis
   lume patch-fn <src> <fn_name> <patch>  AST surgical single-function hot-patcher (<patch>: a .src file with the new function, or its text)
@@ -2809,7 +2809,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
 
   lume --version|version [--json]    [stable]
   lume --help|-h|help [--json] [--all] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
-  lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us|ai|for)    [stable]
+  lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us|ai|for|short)    [stable]
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]
   lume exports <source.src>    [stable]
@@ -2817,7 +2817,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume expand [--target] <source.src>    [experimental]
   lume explain <name>    [stable]
   lume fix [--imports] [--words] [--unsafe] [--check] [file|dir]...    [experimental]
-  lume new app|saas <directory> | client <openapi file> <client.src>    [experimental]
+  lume new app|saas <directory> | client <openapi file> <client.src> (values: app|saas|client)    [experimental]
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]

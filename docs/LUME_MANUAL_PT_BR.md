@@ -2368,7 +2368,7 @@ da classe, depois os metodos pelo lugar deles na interface.
   lume certify <src.src>                 Emite um certificado de prova formal (JSON na saida padrao)
   lume verify-cert <certificate.json>    Audita um certificado com o nucleo minimo de provas
   lume build --cert <src.src>            Binario que carrega prova: grava tambem <out>.lcert (sha256 do binario + prova + fonte) para verificar-antes-de-executar
-                                         o que nao esta provado vai no certificado tambem, e o verify-binary o recusa; so de modulos importados: a build termina com 0; do proprio arquivo: com 3
+                                         o que nao esta provado vai no certificado tambem, e o verify-binary o recusa; so da biblioteca do Lume: a build termina com 0; do programa: com 3
   lume build --cert-thin <src.src>       Certificado fino: embute o HASH da fonte, nao a fonte (fonte fica privada; verify-binary reporta source_bound:false)
   lume verify-binary [--rebuild] <bin>   Verifica um binario que carrega prova: o kernel religa cada obrigacao a fonte embutida e confirma que o certificado pertence aos bytes exatos; --rebuild recompila e confirma que os bytes reproduzem
   lume run-verified <bin> [args]         Verificar-antes-de-executar: so roda o binario se o certificado passar; senao recusa
@@ -2801,7 +2801,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
 
   lume --version|version [--json]    [stable]
   lume --help|-h|help [--json] [--all] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us)    [stable]
-  lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us|ai|for)    [stable]
+  lume manual|man|guide|manual-pt|man-pt [--json] [--pt] [--pt-br] [--pt-BR] [--pt_br] [--pt_BR] [--en] [--en-us] [--en-US] [--export <value>] [chapter] (values: pt|pt-BR|pt-br|pt_BR|pt_br|en|en-US|en-us|ai|for|short)    [stable]
   lume describe|--describe [--json]    [experimental]
   lume targets|--targets [--json]    [experimental]
   lume exports <source.src>    [stable]
@@ -2809,7 +2809,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume expand [--target] <source.src>    [experimental]
   lume explain <name>    [stable]
   lume fix [--imports] [--words] [--unsafe] [--check] [file|dir]...    [experimental]
-  lume new app|saas <directory> | client <openapi file> <client.src>    [experimental]
+  lume new app|saas <directory> | client <openapi file> <client.src> (values: app|saas|client)    [experimental]
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
