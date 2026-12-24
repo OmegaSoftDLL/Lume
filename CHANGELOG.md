@@ -109,6 +109,7 @@ From the audit of the commands (ledger 550), run on Windows:
 - Tests (ledger 637): `scripts/cmdaudit_selftest.src` gained 14 cases for the 15 commands that ran right and had no test (mir, symbolize, trace, diff-semver, equiv, morph, capsule, dev, registry, verify-tree, run-verified, expand, heal, evolve, mesh). New test files `compiler/stage1/wire_ok.src` (the address, the numbers, a connection against a server of the test), `tlsrec_ok.src` (RFC 5869 case 1, the first secrets of RFC 8448, records of both suites) and `h2wire_ok.src` (RFC 7541 Appendix C, the table, frames). The audit's list of modules without a test counted only `fn test_` in the module and in `NAME_ok.src`: the other 17 have tests in files of another name, listed in docs/63.
 
 - macOS: `par for` gave zeros (ledger 722): its processes believed that the program that asked for them was gone. A part of a `par` loop that nobody worked now stops the program with a message.
+- macOS: the peak memory of a child process (`os_last_child_maxrss_kb`) was in bytes; it is in KB, as on the other systems (ledger 734).
 
 ### 2026.51.28
 
