@@ -83,7 +83,11 @@ The assertions that were used are kept in memory the processes of the server sha
 A server on several machines, or one that must remember through a restart, gives `{o with once: [fn(id, until) => ..]}`: true when the id was not in the database
 and is from now on (a unique key).
 
-Refused, with its name: an encrypted assertion (`EncryptedAssertion`, `EncryptedID`). Do not give the provider a certificate to encrypt with; the answer comes over https. Not here: single logout, the artifact
+An encrypted assertion (`EncryptedAssertion`, and in it `EncryptedID` and `EncryptedAttribute`) is opened with `{o with decrypt: [xmldsig_signer(key_pem, cert_pem)]}`: RSA
+keys, the new one first while they change; `saml_metadata` then gives the certificate to the provider. AES-GCM of 128 or 256 bits with the key by RSA-OAEP. AES-CBC, which AD FS uses
+unless told otherwise, is read only when the provider signs the whole answer: a changed CBC text cannot be told from a right one, and a server that answers differently for the two
+is a machine to decrypt with. A key by RSA PKCS #1 v1.5 is refused. Without `decrypt` it is all refused with its name: the answer comes over https and is signed, so encryption is only
+for who does not want the browser of the person to read it. Not here: single logout, the artifact
 binding, being the provider. A login begun at the provider, which nobody asked for, is refused unless `unsolicited: true`: a link can then log a person in as somebody else.
 
 ## Sessions

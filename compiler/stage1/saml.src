@@ -33,10 +33,14 @@
 ##   provider (a person can then be logged in as somebody else by a link: leave it false if you can); once: [fn(id, until) => bool], for several
 ##   machines: true when the id was not there, and is from now on (a database with a unique key)
 ##
-##   Not here, and refused with its name: an encrypted assertion (EncryptedAssertion, EncryptedID): do not give the provider a certificate to encrypt with. Not
-##   here: the artifact binding, single logout, being the identity provider.
+##   decrypt: [xmldsig_signer(key_pem, cert_pem)], RSA keys, the new one first while they change: an assertion that comes encrypted (EncryptedAssertion, and in
+##   it EncryptedID and EncryptedAttribute) is opened with them, and saml_metadata gives their certificates to the provider. AES-GCM with RSA-OAEP; AES-CBC, which
+##   AD FS uses unless told otherwise, only when the provider signs the whole answer (std/xmlenc says why). Without `decrypt` an encrypted assertion is
+##   refused with its name. A person comes over https and the assertion is signed: encryption is only for who does not want the browser to read it.
+##   Not here: the artifact binding, single logout, being the identity provider.
 use xml
 use xmldsig
+use xmlenc
 use text
 use encoding
 use deflate
@@ -148,18 +152,26 @@ fn saml_provider_by_hand(entity, url, cert_pem) =
 fn saml_new(s, entity, acs, p) =
     if not p.ok then ctfail("saml: " + p.err + "\n")
     else if entity == "" or not sl_url(acs) then ctfail("saml: the name of this program (entity) and the whole address people come back to (acs) are needed\n")
-    else {s: s, entity: entity, acs: acs, idp: p, signer: Nil, binding: "", format: "", force: false, want: "any", skew: 60, max: 524288, unsolicited: false, once: Nil, mem: shared_box(1048576, {l: Nil, was: ""})}
+    else {s: s, entity: entity, acs: acs, idp: p, signer: Nil, binding: "", format: "", force: false, want: "any", skew: 60, max: 524288, unsolicited: false, once: Nil, decrypt: Nil, mem: shared_box(1048576, {l: Nil, was: ""})}
 priv fn sl_path(url) = let i = str_find(url, "/", str_find(url, "://", 0) + 3) in let p = (if i < 0 then "/" else slice(url, i, count(url))) in str_before(p, "?")
 ## the check of std/session that a request that changes something came from a page of this site, except for the address where the provider's
 ## answer arrives, which is a POST from another site and is checked by saml_back
 fn saml_same_site(o) = let site = session_same_site(Nil) in let acs = sl_path(o.acs) in fn(q, next) => if q.method == "POST" and q.path == acs then next(q) else site(q, next)
 priv fn sl_signer(o) = if o.signer == Nil then {ok: false, l: Nil} else {ok: true, l: [o.signer]}
+## the keys that open what the provider encrypts: only RSA does
+priv fn sl_openers(ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => if h.ok and h.kind == "rsa" then Cons(h, sl_openers(t)) else sl_openers(t)
+priv fn sl_kd(use_, cert, how) = xml_el("md:KeyDescriptor", [xml_at("use", use_)], Cons(xml_el("ds:KeyInfo", [xml_at("xmlns:ds", xmldsig_ns())], [xml_el("ds:X509Data", Nil, [xml_el("ds:X509Certificate", Nil, [xml_t(base64_encode(cert))])])]), how))
+priv fn sl_ekds(ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => if h.cert == "" then sl_ekds(t) else Cons(sl_kd("encryption", h.cert, [xml_el("md:EncryptionMethod", [xml_at("Algorithm", xmlenc_ns11() + "aes256-gcm")], Nil), xml_el("md:EncryptionMethod", [xml_at("Algorithm", xmlenc_ns11() + "aes128-gcm")], Nil), xml_el("md:EncryptionMethod", [xml_at("Algorithm", xmlenc_ns() + "rsa-oaep-mgf1p")], Nil)]), sl_ekds(t))
 fn saml_metadata(o) =
     let g = sl_signer(o) in
-    let kd = (if not g.ok or (g.l[0]).cert == "" then Nil else [xml_el("md:KeyDescriptor", [xml_at("use", "signing")], [xml_el("ds:KeyInfo", [xml_at("xmlns:ds", xmldsig_ns())], [xml_el("ds:X509Data", Nil, [xml_el("ds:X509Certificate", Nil, [xml_t(base64_encode((g.l[0]).cert))])])])])]) in
+    let kd = (if not g.ok or (g.l[0]).cert == "" then Nil else [sl_kd("signing", (g.l[0]).cert, Nil)]) in
     let nf = (if o.format == "" then Nil else [xml_el("md:NameIDFormat", Nil, [xml_t(o.format)])]) in
     let acs = [xml_el("md:AssertionConsumerService", [xml_at("Binding", sl_post()), xml_at("Location", o.acs), xml_at("index", "0"), xml_at("isDefault", "true")], Nil)] in
-    xml_write_doc(xml_el("md:EntityDescriptor", [xml_at("xmlns:md", sl_m()), xml_at("entityID", o.entity)], [xml_el("md:SPSSODescriptor", [xml_at("AuthnRequestsSigned", if g.ok then "true" else "false"), xml_at("WantAssertionsSigned", if o.want == "response" then "false" else "true"), xml_at("protocolSupportEnumeration", sl_p())], sl_app(kd, sl_app(nf, acs)))]))
+    xml_write_doc(xml_el("md:EntityDescriptor", [xml_at("xmlns:md", sl_m()), xml_at("entityID", o.entity)], [xml_el("md:SPSSODescriptor", [xml_at("AuthnRequestsSigned", if g.ok then "true" else "false"), xml_at("WantAssertionsSigned", if o.want == "response" then "false" else "true"), xml_at("protocolSupportEnumeration", sl_p())], sl_app(kd, sl_app(sl_ekds(sl_openers(o.decrypt)), sl_app(nf, acs))))]))
 fn saml_metadata_answer(o) = httpd_answer(200, "application/samlmetadata+xml", saml_metadata(o))
 
 ## --- going ----------------------------------------------------------------------------------------------------------------------------
@@ -286,9 +298,44 @@ priv fn sl_attrsts(es) = match es
 priv fn sl_authn(es, now, skew, u) = match es
     Nil        => {ok: true, u: u}
     Cons(h, t) => let w = sl_when(h, "SessionNotOnOrAfter") in if not w.ok or w.there and now >= w.t + skew then {ok: false, u: 0} else sl_authn(t, now, skew, sl_first(u, w.t))
+## --- what comes encrypted ----------------------------------------------------------------------------------------------------------------------
+priv fn sl_nsat(sc, seen) = match sc
+    Nil        => Nil
+    Cons(h, t) => if h.p == "xml" or sl_words(seen, h.p) then sl_nsat(t, seen) else Cons(xml_at(if h.p == "" then "xmlns" else "xmlns:" + h.p, h.u), sl_nsat(t, Cons(h.p, seen)))
+priv fn sl_noopen(err) = {ok: false, err: err, doc: xml_parse(""), e: xml_none()}
+## the one element (of SAML, called name) that e holds encrypted, with the document it was read in: {ok, err, doc, e}. It is read where it stood, so with
+## the prefixes declared there. signed: a signature that was checked covers e
+priv fn sl_open(o, e, name, signed) =
+    let ks = sl_openers(o.decrypt) in
+    let r = (if ks == Nil then {ok: false, err: "", text: ""} else xmlenc_open(e, ks, signed)) in
+    if ks == Nil then sl_noopen("and there is no key to open it: give the RSA key in `decrypt`, or take the certificate for encryption away at the provider")
+    else if not r.ok then sl_noopen("and " + r.err)
+    else
+        let w = xml_write(xml_el("w", sl_nsat(e.scope, Nil), [xml_t("x")])) in
+        let doc = xml_parse_with(slice(w, 0, count(w) - 5) + r.text + "</w>", {xml_limits() with bytes: o.max, depth: 32, nodes: 20000}) in
+        let es = xml_kids(doc.root) in
+        if not doc.ok then sl_noopen("and what is in it cannot be read")
+        else if sl_len(es, 0) != 1 or not xml_is(es[0], sl_a(), name) then sl_noopen("and what is in it is not one " + name)
+        else {ok: true, err: "", doc: doc, e: es[0]}
+## the attributes of the statements, those that came encrypted too: {err, xs}
+priv fn sl_eattrs(o, es) = match es
+    Nil        => {err: "", xs: Nil}
+    Cons(h, t) =>
+        let r = sl_eattrs(o, t) in
+        if r.err != "" then r
+        else let w = sl_open(o, h, "Attribute", true) in if w.ok then {err: "", xs: sl_app(sl_attrs([w.e]), r.xs)} else {err: "an attribute is encrypted (EncryptedAttribute), " + w.err, xs: Nil}
+priv fn sl_eattrsts(es) = match es
+    Nil        => Nil
+    Cons(h, t) => sl_app(xml_all(h, sl_a(), "EncryptedAttribute"), sl_eattrsts(t))
 priv fn sl_assertion(o, a, want, now) =
     let sub = sl_one(a, sl_a(), "Subject") in
-    let nid = sl_one(sub, sl_a(), "NameID") in
+    let eid = xml_all(sub, sl_a(), "EncryptedID") in
+    ## what is encrypted inside the assertion is under the signature that was checked before this
+    let oid = (if sl_len(eid, 0) == 1 and xml_all(sub, sl_a(), "NameID") == Nil then sl_open(o, eid[0], "NameID", true) else sl_noopen("")) in
+    let nid = (if oid.ok then oid.e else sl_one(sub, sl_a(), "NameID")) in
+    let sts = xml_all(a, sl_a(), "AttributeStatement") in
+    let ea = sl_eattrsts(sts) in
+    let eat = sl_eattrs(o, ea) in
     let cs = xml_all(sub, sl_a(), "SubjectConfirmation") in
     let au = xml_all(a, sl_a(), "AuthnStatement") in
     let at = sl_when(a, "IssueInstant") in
@@ -297,7 +344,10 @@ priv fn sl_assertion(o, a, want, now) =
         if xml_get(a, "Version") != "2.0" or xml_get(a, "ID") == "" then "the assertion is not of SAML 2.0"
         else if sl_txt(sl_one(a, sl_a(), "Issuer")) != (o.idp).entity then "the assertion is from another provider (Issuer)"
         else if not at.there or not at.ok or at.t > now + saml_skew(o.skew) then "the assertion was made in the future (IssueInstant)"
-        else if xml_deep(a, sl_a(), "EncryptedID") != Nil or xml_deep(a, sl_a(), "EncryptedAttribute") != Nil then "a part of the assertion is encrypted (EncryptedID, EncryptedAttribute), which is not read here"
+        else if oid.err != "" then "the name is encrypted (EncryptedID), " + oid.err
+        else if sl_len(xml_deep(a, sl_a(), "EncryptedID"), 0) != (if oid.ok then 1 else 0) then "the assertion has an encrypted name (EncryptedID) in a place where none is read"
+        else if sl_len(xml_deep(a, sl_a(), "EncryptedAttribute"), 0) != sl_len(ea, 0) then "the assertion has an encrypted attribute (EncryptedAttribute) in a place where none is read"
+        else if eat.err != "" then eat.err
         else if sl_txt(nid) == "" then "the assertion does not say who it is (NameID)"
         else let e = sl_confs(o, cs, want, now, "") in if e != "" then e
         else let e2 = sl_conds(o, sl_one(a, sl_a(), "Conditions"), now) in if e2 != "" then e2
@@ -306,29 +356,36 @@ priv fn sl_assertion(o, a, want, now) =
         else ""
     in
     if why != "" then sl_bad(why)
-    else {ok: true, err: "", to: "/", id: sl_txt(nid), format: xml_get(nid, "Format"), issuer: (o.idp).entity, attrs: sl_attrsts(xml_all(a, sl_a(), "AttributeStatement")), session: xml_get(au[0], "SessionIndex"), until: ses.u, assertion: xml_get(a, "ID"), keep: sl_latest(cs, 0) + saml_skew(o.skew), name: ""}
+    else {ok: true, err: "", to: "/", id: sl_txt(nid), format: xml_get(nid, "Format"), issuer: (o.idp).entity, attrs: sl_app(sl_attrsts(sts), eat.xs), session: xml_get(au[0], "SessionIndex"), until: ses.u, assertion: xml_get(a, "ID"), keep: sl_latest(cs, 0) + saml_skew(o.skew), name: ""}
 priv fn sl_signed(doc, e, keys) = if xml_all(e, xmldsig_ns(), "Signature") == Nil then {there: false, ok: false, err: "", e: e} else let v = xmldsig_verify(doc, e, keys) in {there: true, ok: v.ok, err: v.err, e: v.signed}
 ## everything about an answer but whether it was used before: text is the XML, want the number of the request ("" when nobody asked), now the time
 fn saml_check(o, text, want, now) =
     let doc = xml_parse_with(text, {xml_limits() with bytes: o.max, depth: 32, nodes: 20000}) in
     let root = doc.root in
-    let as1 = xml_all(root, sl_a(), "Assertion") in
     let r = (if doc.ok then sl_signed(doc, root, (o.idp).keys) else {there: false, ok: false, err: "", e: root}) in
-    let a = (if as1 == Nil then {there: false, ok: false, err: "", e: root} else sl_signed(doc, as1[0], (o.idp).keys)) in
     if not doc.ok then sl_bad("the answer cannot be read: " + doc.err)
     else if not xml_is(root, sl_p(), "Response") then sl_bad("it is not an answer of SAML (Response)")
     else if r.there and not r.ok then sl_bad("the answer: " + r.err)
     else
         let e = sl_resp(o, r.e, want, now, r.ok) in
         if e != "" then sl_bad(e)
-        else if xml_deep(root, sl_a(), "EncryptedAssertion") != Nil then sl_bad("the assertion is encrypted (EncryptedAssertion), which is not read here: take the certificate for encryption away at the provider")
-        ## one, and right inside the answer: a second one anywhere is how a signature over one is used for the other
-        else if as1 == Nil or sl_len(xml_deep(root, sl_a(), "Assertion"), 0) != 1 or sl_len(xml_deep(root, sl_p(), "Response"), 0) != 1 then sl_bad("the answer must have exactly one assertion, right inside it")
-        else if a.there and not a.ok then sl_bad("the assertion: " + a.err)
+        else
+            ## one, and right inside the answer: a second one anywhere is how a signature over one is used for the other. An encrypted one is the same, opened first;
+            ## when the answer is signed it is taken from the bytes that were signed
+            let ne = sl_len(xml_deep(root, sl_a(), "EncryptedAssertion"), 0) in
+            let np = sl_len(xml_deep(root, sl_a(), "Assertion"), 0) in
+            let ec = xml_all(if r.ok then r.e else root, sl_a(), "EncryptedAssertion") in
+            let pc = xml_all(root, sl_a(), "Assertion") in
+            if ne + np != 1 or sl_len(ec, 0) + sl_len(pc, 0) != 1 or sl_len(xml_deep(root, sl_p(), "Response"), 0) != 1 then sl_bad("the answer must have exactly one assertion, right inside it")
+            else if ne == 1 then (let w = sl_open(o, ec[0], "Assertion", r.ok) in if not w.ok then sl_bad("the assertion is encrypted (EncryptedAssertion), " + w.err) else if sl_len(xml_deep(w.e, sl_a(), "Assertion"), 0) + sl_len(xml_deep(w.e, sl_a(), "EncryptedAssertion"), 0) != 1 then sl_bad("the answer must have exactly one assertion, right inside it") else sl_check2(o, r, sl_signed(w.doc, w.e, (o.idp).keys), w.e, want, now))
+            else sl_check2(o, r, sl_signed(doc, pc[0], (o.idp).keys), xml_child(r.e, sl_a(), "Assertion"), want, now)
+## r: the answer with its signature, a: the assertion with its own, plain: the assertion as the answer has it
+priv fn sl_check2(o, r, a, plain, want, now) =
+        if a.there and not a.ok then sl_bad("the assertion: " + a.err)
         else if not r.ok and not a.ok then sl_bad("neither the answer nor the assertion is signed")
         else if (o.want == "assertion" or o.want == "both") and not a.ok then sl_bad("the assertion is not signed")
         else if (o.want == "response" or o.want == "both") and not r.ok then sl_bad("the answer is not signed")
-        else sl_assertion(o, if a.ok then a.e else xml_child(r.e, sl_a(), "Assertion"), want, now)
+        else sl_assertion(o, if a.ok then a.e else plain, want, now)
 
 ## --- one use ---------------------------------------------------------------------------------------------------------------------------------
 priv fn sl_live(xs, now) = match xs

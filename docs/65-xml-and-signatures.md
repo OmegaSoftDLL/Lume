@@ -77,6 +77,25 @@ does not stop at them: `ana@x.com<!---->.evil.com` is read whole.
 `xmldsig_sign(text, id, signer, after)`, with `xmldsig_signer(key_pem, certificate_pem)`: RSA-SHA256 or ECDSA-SHA256, exclusive. The signature is checked before the
 text is given.
 
+## Encrypted parts
+
+`xmlenc_open(e, keys, signed)` -> `{ok, err, text}`: the bytes inside an `EncryptedData`, or inside an element that holds one, as SAML writes it (XML Encryption 1.1). `keys` are RSA signers
+(`xmldsig_signer`), each tried; `signed` is true when a signature that was checked covers the encrypted text.
+
+| | |
+|---|---|
+| Content | `aes128-gcm`, `aes256-gcm`; `aes128-cbc`, `aes256-cbc` only when `signed` |
+| Key | RSA-OAEP: `rsa-oaep-mgf1p` and `rsa-oaep`, with SHA-1, 256, 384 or 512 |
+
+Why AES-CBC needs the signature: it has no way to tell a changed text, and a server that answers one thing for a text that opens to something and another for one that does not is a machine to
+decrypt with (Jager and Somorovsky, 2011). With the signature checked first, a changed text never comes to the key. RSA PKCS #1 v1.5 (`rsa-1_5`) is refused always (Bleichenbacher, 1998).
+
+Every failure of the numbers (another key, a changed key, a changed text, a wrong size) has the same answer, `xmlenc_no()`. Only what is written in the open, an algorithm that is
+not taken, has a message of its own.
+
+`rsa_decrypt_oaep(key, c, label, hash, mgf)` and `rsa_encrypt_oaep(n, e, msg, label, hash, mgf)` of std/tlspki are RFC 8017 7.1. The decryption looks at the whole block without a branch on what is
+in it, checks the private operation with the public key, and answers `{ok: false, plain: ""}` for every failure (Manger, 2001).
+
 ## What was run
 
 - `xml_ok.src`, `xmldsig_ok.src` on Windows and Linux (2026-12-24): the examples of the W3C texts (Canonical XML 3.1 to 3.4 and 3.6, Exclusive
@@ -85,4 +104,6 @@ text is given.
   OpenJDK: it drops what follows a root element that has nothing inside, and in Canonical XML 1.0 it takes the `xml:lang` of a farther ancestor when there is
   a nearer one. A third program (Python, for the 5700 forms of Canonical XML 1.0) agrees with Lume in all of them.
 - What Lume signs, RSA and ECDSA, was taken by OpenJDK, and refused after a change.
-- Not run: xmlsec1, libxml2, .NET; macOS.
+- Encryption (`saml_ok.src`, macOS, 2026-12-24): six messages encrypted by OpenSSL 3 with RSA-OAEP, SHA-1 to SHA-512, with and without a label; an assertion encrypted by OpenSSL as AES-256-GCM and as AES-128-CBC; the
+  same single answer for thirteen kinds of wrong block. The time of the decryption was not measured.
+- Not run: xmlsec1, libxml2, .NET.

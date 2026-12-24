@@ -1,0 +1,99 @@
+## xmlenc.src -- reading what was encrypted inside XML (`use std/xmlenc`): XML Encryption 1.1 (W3C) as SAML uses it, one element encrypted with a key made
+## for it, and that key encrypted for an RSA key of ours.
+##
+##   let r = xmlenc_open(e, [xmldsig_signer(key_pem, "")], signed) in
+##   if r.ok then use(r.text) else log(r.err)
+##
+##   xmlenc_open(e, keys, signed) -> {ok, err, text}
+##        e: the element that has one EncryptedData right inside it (saml:EncryptedAssertion). keys: private RSA keys, the new one and the old one while they
+##        change (4 at most). signed: true ONLY when a signature that was checked covers e. text: the bytes that were encrypted: read them with
+##        xml_parse, and check them as you would any document: whoever has the certificate can encrypt
+##
+##   Taken: AES-GCM with keys of 128 and 256 bits; the key by RSA-OAEP (rsa-oaep-mgf1p and rsa-oaep; SHA-1, 256, 384 and 512, MGF1 with the same).
+##   Taken only when signed is true: AES-CBC (128, 256). CBC does not notice a text that was changed, and a program that answers one thing for a text it can
+##   read and another for one it cannot is a machine to decrypt with (Jager and Somorovsky, 2011).
+##   REFUSED, with the name: the key by RSA PKCS #1 v1.5 (Bleichenbacher, 1998), triple DES, AES-192, a key wrapped with another key, a text that is elsewhere
+##   (CipherReference).
+##   Whatever goes wrong with the numbers themselves has ONE answer, xmlenc_no(): another key, a key that was changed, a text that was changed. Which it was is
+##   not told, and is not to be guessed from the time (rsa_decrypt_oaep of std/tlspki).
+use xml
+use text
+use encoding
+use lcrypto_tls
+use tlspki
+
+fn xmlenc_ns() = "http://www.w3.org/2001/04/xmlenc#"
+fn xmlenc_ns11() = "http://www.w3.org/2009/xmlenc11#"
+fn xmlenc_no() = "it cannot be decrypted: it is not for this key, or it was changed on the way"
+priv fn xe_ds() = "http://www.w3.org/2000/09/xmldsig#"
+priv fn xe_bad(err) = {ok: false, err: err, text: ""}
+priv fn xe_len(xs, k) = match xs
+    Nil        => k
+    Cons(h, t) => xe_len(t, k + 1)
+priv fn xe_app(a, b) = match a
+    Nil        => b
+    Cons(h, t) => Cons(h, xe_app(t, b))
+## {bytes of the key, gcm}; bytes 0: not taken
+priv fn xe_data(uri) =
+    if uri == xmlenc_ns11() + "aes128-gcm" then {n: 16, gcm: true}
+    else if uri == xmlenc_ns11() + "aes256-gcm" then {n: 32, gcm: true}
+    else if uri == xmlenc_ns() + "aes128-cbc" then {n: 16, gcm: false}
+    else if uri == xmlenc_ns() + "aes256-cbc" then {n: 32, gcm: false}
+    else {n: 0, gcm: false}
+priv fn xe_digest(uri) = if uri == "" or uri == xe_ds() + "sha1" then "sha1" else if uri == xmlenc_ns() + "sha256" then "sha256" else if uri == "http://www.w3.org/2001/04/xmldsig-more#sha384" or uri == xmlenc_ns() + "sha384" then "sha384" else if uri == xmlenc_ns() + "sha512" then "sha512" else ""
+priv fn xe_mgf(uri) = if uri == "" or uri == xmlenc_ns11() + "mgf1sha1" then "sha1" else if uri == xmlenc_ns11() + "mgf1sha256" then "sha256" else if uri == xmlenc_ns11() + "mgf1sha384" then "sha384" else if uri == xmlenc_ns11() + "mgf1sha512" then "sha512" else ""
+## the bytes of CipherData/CipherValue: {ok, bytes}
+priv fn xe_cipher(e) =
+    let v = xml_all(xml_child(e, xmlenc_ns(), "CipherData"), xmlenc_ns(), "CipherValue") in
+    if xe_len(v, 0) != 1 then {ok: false, bytes: ""} else if not xml_leaf(v[0]) then {ok: false, bytes: ""} else let d = base64_decode_mime(xml_text(v[0])) in {ok: d.ok and d.bytes != "", bytes: d.bytes}
+## how an EncryptedKey is to be opened: {err, hash, mgf, label, c}
+priv fn xe_how(k) =
+    let m = xml_child(k, xmlenc_ns(), "EncryptionMethod") in
+    let alg = xml_get(m, "Algorithm") in
+    let old = alg == xmlenc_ns() + "rsa-oaep-mgf1p" in
+    let hash = xe_digest(xml_get(xml_child(m, xe_ds(), "DigestMethod"), "Algorithm")) in
+    let mgf = (if old then "sha1" else xe_mgf(xml_get(xml_child(m, xmlenc_ns11(), "MGF"), "Algorithm"))) in
+    let lb = xml_child(m, xmlenc_ns(), "OAEPparams") in
+    let l = (if xml_found(lb) then base64_decode_mime(xml_text(lb)) else {ok: true, bytes: ""}) in
+    let c = xe_cipher(k) in
+    let err =
+        if alg == xmlenc_ns() + "rsa-1_5" then "the key is encrypted by RSA PKCS #1 v1.5, which is refused (Bleichenbacher): ask the other side for RSA-OAEP"
+        else if not old and alg != xmlenc_ns11() + "rsa-oaep" then "the key is encrypted in a way that is not taken: " + slice(alg, 0, 120)
+        else if hash == "" or mgf == "" or not l.ok then "the key is encrypted by RSA-OAEP with a digest that is not taken"
+        else if not c.ok then "the encrypted key has no bytes (CipherValue)"
+        else ""
+    in
+    {err: err, hash: hash, mgf: mgf, label: l.bytes, c: c.bytes}
+## the first of our keys that opens it to n bytes
+priv fn xe_try(h, keys, n) = match keys
+    Nil        => {ok: false, plain: ""}
+    Cons(k, t) => let r = (if k.ok and k.kind == "rsa" then rsa_decrypt_oaep(k.rsa, h.c, h.label, h.hash, h.mgf) else {ok: false, plain: ""}) in if r.ok and count(r.plain) == n then r else xe_try(h, t, n)
+priv fn xe_key(ks, keys, n, why) = match ks
+    Nil        => {ok: false, plain: "", err: if why == "" then xmlenc_no() else why}
+    Cons(k, t) =>
+        let h = xe_how(k) in
+        let r = (if h.err == "" then xe_try(h, keys, n) else {ok: false, plain: ""}) in
+        if r.ok then {ok: true, plain: r.plain, err: ""} else xe_key(t, keys, n, if why == "" then h.err else why)
+priv fn xe_gcm(key, s) = let n = count(s) in if n < 28 then xe_bad(xmlenc_no()) else let r = lcs_aes_gcm_open(key, slice(s, 0, 12), "", slice(s, 12, n)) in if r.ok == 1 then {ok: true, err: "", text: r.plain} else xe_bad(xmlenc_no())
+## of the padding only the last byte says something (XML Encryption 5.2)
+priv fn xe_cbc(key, s) =
+    let n = count(s) in
+    let p = (if n < 32 or n % 16 != 0 then "" else lcs_aes_cbc_decrypt(key, slice(s, 0, 16), slice(s, 16, n))) in
+    let k = (if p == "" then 0 else ord_at(p, count(p) - 1)) in
+    if k < 1 or k > 16 then xe_bad(xmlenc_no()) else {ok: true, err: "", text: slice(p, 0, count(p) - k)}
+fn xmlenc_open(e, keys, signed) =
+    let ds = xml_all(e, xmlenc_ns(), "EncryptedData") in
+    if xe_len(ds, 0) != 1 then xe_bad("there must be exactly one encrypted text (EncryptedData)")
+    else
+        let d = ds[0] in
+        let alg = xml_get(xml_child(d, xmlenc_ns(), "EncryptionMethod"), "Algorithm") in
+        let a = xe_data(alg) in
+        let ks = xe_app(xml_all(xml_child(d, xe_ds(), "KeyInfo"), xmlenc_ns(), "EncryptedKey"), xml_all(e, xmlenc_ns(), "EncryptedKey")) in
+        let c = xe_cipher(d) in
+        let nk = xe_len(ks, 0) in
+        if a.n == 0 then xe_bad("it is encrypted in a way that is not taken: " + (if alg == "" then "no algorithm" else slice(alg, 0, 120)))
+        else if not a.gcm and not signed then xe_bad("it is encrypted by AES-CBC and no signature covers the encrypted text, so it is refused (a changed text could not be told): ask the other side for AES-GCM, or to sign the whole answer")
+        else if not c.ok then xe_bad("the encrypted text has no bytes (CipherValue)")
+        else if nk == 0 then xe_bad("the key of the encrypted text is not there (EncryptedKey)")
+        else if nk > 4 or xe_len(keys, 0) > 4 then xe_bad("more than four keys")
+        else let k = xe_key(ks, keys, a.n, "") in if not k.ok then xe_bad(k.err) else if a.gcm then xe_gcm(k.plain, c.bytes) else xe_cbc(k.plain, c.bytes)

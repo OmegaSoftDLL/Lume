@@ -9,6 +9,10 @@
 ##   rsa_sign_pss(key, hash, msg)                          a signature of count(key.n) bytes, salt as long as the digest;
 ##                                                          "" when it cannot be made. In constant time, by the Chinese
 ##                                                          remainder theorem; each is checked with the public key first
+##   rsa_encrypt_oaep(n, e, msg, label, hash, mgf)         RSAES-OAEP (RFC 8017 7.1); hash and mgf "sha1" | "sha256" | "sha384" |
+##                                                          "sha512"; "" when the message does not fit or the key is not one
+##   rsa_decrypt_oaep(key, c, label, hash, mgf)            -> {ok, plain}, key from rsa_private. One answer for every failure, and
+##                                                          the work does not depend on which it was (Manger, 2001)
 ##   ecdsa_verify(curve, pub, hash, msg, sig)              curve "p256" | "p384"; pub 04|X|Y; sig DER SEQUENCE{r, s}
 ##   x509_parse(der)                                       -> {ok, err, tbs, sigalg, sig, issuer, subject, nb, na, key,
 ##                                                             ca, dns, ips}  dns: the dNSName names, ips: the
@@ -24,6 +28,7 @@
 use lcrypto_tls
 use bignum
 use datetime
+use hash (hash_raw)
 use netctl
 use pq
 
@@ -177,6 +182,73 @@ fn rsa_sign_pkcs1(k, hash, msg) =
         let m = pki_zeros(1) + pki_byte(1) + pki_ffs(count(k.n) - count(t) - 3) + pki_zeros(1) + t in
         let sig = bn_to_bytes(rk_sp1(k, m), count(k.n)) in
         if rsa_verify_pkcs1(k.n, k.e, hash, msg, sig) then sig else ""
+
+## --- RSAES-OAEP (RFC 8017 7.1) ----------------------------------------------------------------------------------------
+## The private operation as above, but its answer is what must not be told: whether its first byte is zero is all Manger needs. So from the two halves on
+## every number has a fixed width: h q is a Montgomery product modulo n (h q + m2 is below n, so it is that sum itself), and the bytes are taken from
+## the limbs by place. What is read of the answer is read whole, and one bit says at the end whether it was right
+## the k limbs of 30 bits of big-endian bytes, in a time of their count alone
+fn rk_lbgo(s, i, k, j, v, sh, o) =
+    if j >= k then
+        o
+    else if sh >= 30 or i < 0 then
+        rk_lbgo(s, i, k, j + 1, bit_shr(v, 30), if sh >= 30 then sh - 30 else 0, bn_lbset(o, j, bit_and(v, 1073741823)))
+    else
+        rk_lbgo(s, i - 1, k, j, bit_or(v, bit_shl(ord_at(s, i), sh)), sh + 8, o)
+fn rk_lb(s, k) = rk_lbgo(s, count(s) - 1, k, 0, 0, 0, bn_lbnew(k + 2))
+## the n big-endian bytes of a number of k limbs (k + 1 limbs can be read)
+fn rk_outgo(b, k, n, i, o) =
+    if i >= n then
+        o
+    else
+        let j = 8 * i / 30 in
+        let r = 8 * i - 30 * j in
+        let v = (if j >= k then 0 else bit_or(bit_shr(bn_lbget(b, j), r), bit_shl(bn_lbget(b, j + 1), 30 - r))) in
+        rk_outgo(b, k, n, i + 1, buf_set(o, n - 1 - i, bit_and(v, 255)))
+fn rk_dec(k, c) =
+    let ck = k.cp.k in
+    let cn = bn_mont_buf(k.nl) in
+    let m2 = crypto_modexp(c, k.dq, k.qb) in
+    let m2p = (if k.even then bn_ctsubm(rk_lb(m2, ck), k.cp.mb, k.cp) else rk_lb(crypto_modexp(m2, pki_byte(1), k.pb), ck)) in
+    let h = bn_mmb(bn_mmb(bn_ctsubm(rk_lb(crypto_modexp(c, k.dp, k.pb), ck), m2p, k.cp), k.cp.r2b, k.cp), k.qi, k.cp) in
+    let hq = bn_mmb(bn_lbcopy(bn_lbnew(cn.k + 2), h, ck, 0), bn_mmb(bn_fw(k.q, cn.k), cn.r2b, cn), cn) in
+    let m = bn_ctaddgo(bn_lbnew(cn.k + 2), hq, rk_lb(m2, cn.k), 1, cn.k, 0, 0) in
+    buf_to_str(rk_outgo(m, cn.k, count(k.n), 0, buf_new(count(k.n))), 0, count(k.n))
+fn pki_ohl(hash) = if hash == "sha1" then 20 else if hash == "sha256" or hash == "sha384" or hash == "sha512" then pki_hlen(hash) else 0
+fn pki_oh(hash, s) = if hash == "sha1" then hash_raw("sha1", s) else pki_hash(hash, s)
+fn pki_omgfgo(hash, seed, len, c, acc) = if count(acc) >= len then slice(acc, 0, len) else pki_omgfgo(hash, seed, len, c + 1, acc + pki_oh(hash, seed + pki_be32(c)))
+fn pki_omgf(hash, seed, len) = pki_omgfgo(hash, seed, len, 0, "")
+## one byte of the block, all of it secret: look is 1 until the byte 1 that ends the zeros, at is where that was, bad stays 0 while all is right
+fn ct_oaep_at(at, look, b, i) = at + look * ct_eq(b, 1) * i
+fn ct_oaep_bad(bad, look, b) = bit_or(bad, look * (1 - ct_eq(b, 1)) * (1 - ct_eq(b, 0)))
+fn ct_oaep_look(look, b) = look * (1 - ct_eq(b, 1))
+fn pki_oscan(db, n, i, look, at, bad) = if i >= n then {at: at, bad: bit_or(bad, look)} else let b = ord_at(db, i) in pki_oscan(db, n, i + 1, ct_oaep_look(look, b), ct_oaep_at(at, look, b, i), ct_oaep_bad(bad, look, b))
+fn pki_odiff(a, b, n, i, acc) = if i >= n then acc else pki_odiff(a, b, n, i + 1, bit_or(acc, bit_xor(ord_at(a, i), ord_at(b, i))))
+fn rsa_no_plain() = {ok: false, plain: ""}
+fn rsa_decrypt_oaep(k, c, label, hash, mgf) =
+    let hl = pki_ohl(hash) in
+    let n = count(k.n) in
+    if not k.ok or hl == 0 or pki_ohl(mgf) == 0 or n < 2 * hl + 2 or count(c) != n or bn_cmp(bn_from_bytes(c), k.nl) >= 0 then
+        rsa_no_plain()
+    else
+        let em = rk_dec(k, c) in
+        let good = crypto_modexp(em, k.e, k.n) == c in
+        let mdb = slice(em, hl + 1, n) in
+        let seed = pki_xor(slice(em, 1, hl + 1), pki_omgf(mgf, mdb, hl)) in
+        let db = pki_xor(mdb, pki_omgf(mgf, seed, n - hl - 1)) in
+        let r = pki_oscan(db, n - hl - 1, hl, 1, 0, bit_or(ord_at(em, 0), pki_odiff(db, pki_oh(hash, label), hl, 0, 0))) in
+        if r.bad != 0 or not good then rsa_no_plain() else {ok: true, plain: slice(db, r.at + 1, n - hl - 1)}
+fn rsa_encrypt_oaep(n0, e, msg, label, hash, mgf) =
+    let hl = pki_ohl(hash) in
+    let n = pki_strip0(n0) in
+    let k = count(n) in
+    let r = lct_random_bytes_checked(if hl == 0 then 20 else hl) in
+    if hl == 0 or pki_ohl(mgf) == 0 or k < 256 or k > 1024 or count(msg) > k - 2 * hl - 2 or r.ok != 1 then
+        ""
+    else
+        let seed = lcs_l2s(r.bytes) in
+        let db = pki_xor(pki_oh(hash, label) + pki_zeros(k - count(msg) - 2 * hl - 2) + pki_byte(1) + msg, pki_omgf(mgf, seed, k - hl - 1)) in
+        rsa_em(n, e, pki_zeros(1) + pki_xor(seed, pki_omgf(mgf, db, hl)) + db)
 
 ## --- ECDSA on short Weierstrass curves with a = -3 (Jacobian coordinates, Montgomery field) ------------------------
 fn ec_curve(name) =
