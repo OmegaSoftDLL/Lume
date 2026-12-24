@@ -131,7 +131,7 @@ What older work left open, closed (ledger 551 to 554, 559, 560, 565 to 567, 569,
 - A parameter of a law named `on` gave a false [E0201] in a program that imports std/http. A function with no types that answers a number of its parameter through a `match` no longer makes its answer an alias (false [O0001]).
 - `lume verify-cert --check-source` finds a structural descent again in a `match` laid out in lines, and with parameters typed `list[T]`, `[T]` or by the name of an enum; it was [K0014].
 - A program whose only sugar is `shard` links; a method or a value of the top level inside `splice(quote(..))` is found.
-- The list of `lume check` for the library has no refused file: each of the 13 it refused is a fixture with its reason, a part of the compiler, or corrected; `tests/harness/library_check_gate.src` checks every file.
+- Each of the 13 files of the library that the sweep of `lume check` refused is a fixture with its reason, a part of the compiler, or corrected; `tests/harness/library_check_gate.src` checks every file. Open: ai_authoring_ok.src (ledger 764).
 
 From the audit of the commands (ledger 550), run on Windows:
 
