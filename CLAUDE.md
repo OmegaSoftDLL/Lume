@@ -27,22 +27,36 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-23, morning (read this first; what is below is older)
+## State on 2026-12-24, 13:00 (read this first; what is below is older)
 
-- INSTALLED: still 2026.51.28 = 16f5c195 (C:\Lume, Dell G3 Windows and WSL). The two homes of this PC wait for the owner's `_reinstall_homes2.sh`.
-- THE BATTERY OF 2026.51.27 ON THE ACER ENDED: 428 ok, 18 failed, cut by its time limit after tests/cli/incremental_gate.src (ledger 616). What was
-  corrected is ledger 617, in L:\lume-j (the join of 2026.51.29, on c71c5994): the collector gives freed memory back (`__gc_room` in rt_gc.src), a failed
-  write to standard output ends with 3 again (`__rt_wnone`), ltv knows an inlined call as a condition, the gates and examples that were old.
-  NOT yet run on the Acer: run only what failed (`@only GLOB` of tests/harness/discover.src), then the part the limit cut (raise the limit of 10800 s).
-- A RULE OF THE COLLECTOR, measured: keeping a free chunk means writing it with zeros (ledger 352: nothing dead stays); giving it back and taking it again
-  costs a fault at every page. Two other rules were tried and are slower (617). Measure with `%TEMP%\e2\b27\churn.src`, `churn2.src`, `gbmain.src`
-  against the installed version before changing `__gc_flush` / `__gc_room`.
-- IN THE JOIN ALREADY: 557 by agent mb, 555 / 556 / 644 / 645 by agent mg (certificate `hash_version` 2). Version texts of what is joined now go under
-  `2026.51.29` (`%TEMP%\e2\j27\r30.pl` for CHANGELOG / what-may-break conflicts, `cont.sh` to go on with a pick).
-- AGENTS STILL AT WORK (at most 4): mp (629 c, d, e = 517, rebase), mo's last group of commands (then the ~27 commands left, 633, 634, 637, 638),
-  mc (549), mn (`--` for debug --replay / --dap, pkg test, evolve, and its five older items). Then me (548), 542, 563, 587, 588, 589.
-- THE MAC has 7c8b0184 built (28 tools); 16 test files of the items of 2026.51.28 ran there after it.
-- WAITS FOR THE OWNER: qemu-user and qemu-system (riscv, arm) on the Acer for synergy_gate and multi_arch_gate; 598, 602, 603, 609, 636, 642.
+- 2026.51.29 is this tree: the join of every agent's work (all of them ended), delivered to C:\Lume of this PC and to the Dell G3 (Windows and WSL, the package of a user).
+  DELIVERY.txt of each place names the commit. The two homes of this PC follow when the owner runs `_reinstall_homes2.sh`. NOT `stable`: no battery on it, on any system.
+- CHECKED (macOS, the build machine now): fixpoint, 292 ownership fixtures, 62 tools, about 68 test files, examples_gate, cli-parity 0, cert_source_gate, wasm, the seed over
+  lumec.src, the whole sweep of `lume check` compared with 28 (no file 28 takes is refused), `lume prove` of 80 files compared with 28, the 8 programs of LumeDesk (with its 5
+  corrections) built by both. NOT RUN: the battery on Linux and Windows, the sources of LumeSCADA and LumeClaw (the owner has not said where they are).
+- THE LAST SWEEP FOUND what the tests did not: 765 (a name made twice in a function, [O0013]) and 767 (a proof of 1 s became 100 s; kept proofs hid it). Compare with the
+  installed version, with nothing kept, before every install: scripts/regression_gate.src and `/tmp/e2/ac/{swp,cmp,ckc,prv}.sh`.
+- OPEN: 766 (a change through a function value under a second name is not refused), 700 to 709 and 741 to 743 (aarch64, morph), 746, 747, 753, 756, 762, 763, 788, 789, 561.
+- THE ACER: disk C: 100 % full, its WSL read-only, machine checks under load. The Lean judgement of the installed code stopped at 25 of 354 parts. Its owner must free space.
+- HOW A VERSION IS BUILT: on the Mac, ~/lume29 (`git push ricardobueno@100.66.199.59:lume HEAD:refs/heads/j29`, then `fx5.sh`, `seed3.sh`, `trees.sh` of `/tmp/e2/ac`), then
+  `/tmp/e2/chain542.sh HASH` here and `/tmp/e2/g3go29.sh DELIVERY`.
+
+## State on 2026-12-23, 10:30 (read this first; what is below is older)
+
+- THE PC WAS SWITCHED OFF AT 11:00 by the owner. The four agents were told to commit what they had ("wip:" commits in their own worktrees): mo a67f52c2 (L:\lume-mo),
+  mc aa8f7833 (L:\lume-mc), mq a88a92f3 (L:\lume-mq), aarch64 a276b231 (L:\lume-me). Take them up again first.
+- THE WIP COMMITS (each message holds what was run and what is left; nothing of them is joined): lume-mo a1ea3452 (636 and cli-parity open: 5 mismatches, tv-gate and crypto-gate
+  fail in ltv on Windows, the oversize case of lcaas-scale), lume-mc 75d4b6a9 (651, 652, 654), lume-mq 2e5dd63a (542, 563: the assembly of jvm.src differs, not explained;
+  conflicts with mp in lcert.src), lume-me 89f6de6f (587: the last la64 was never run; the arena change is in the x86-64 runtime too: no join before the arena
+  tests, the seed and the fixpoint pass; its scripts are in L:\lume-me\build\a64-scratch).
+- 2026.51.29 IS THE JOIN IN L:\lume-j, HEAD 4dec44b0 (wip): it goes out with everything together, only when all of it is closed. INSTALLED: 2026.51.28.
+- NEW RULE OF THE OWNER: no install before the real projects (LumeDesk, LumeSCADA, LumeClaw) build with the new version beside the installed one, and refusals, time
+  and peak memory were compared (ledger 717, scripts/regression_gate.src, to be written). A regression like 679 and 715 is inadmissible.
+- NEXT, IN ORDER: 715 (false [O0011] of `seq_fold` since 27), 716 (`bo_all` 224 s in one function of the LumeDesk), run 712 / 713, 714 (interpolation in the manual), finish
+  677 (httpd2_ok, httpd3_ok, ML-DSA in certificates and jwt, Node), the comparison with the compiler of before, 710 (XML, XML-DSig, SAML), 687, 717, then the list of an install.
+- LUMEDESK f525d6a, refused by the rule of 2026.51.26 and right to be (its developer changes them): test_inter_prediction, test_inter_skipped, rb_inter (h264_reader: use
+  `fc.fig` everywhere), mfe_encode (the closure given to `wait` holds `e`), vw_compose (`dot` made before another closure writes the same buffer).
+- THE SCRIPTS of this work are copied to build/windows-native/mem/v29 (ld, pq, s22, j27); the working copies are in %TEMP%\e2.
 
 ## State on 2026-12-23, 01:00
 
