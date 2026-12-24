@@ -1512,7 +1512,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     runs under `http_policy(30000, 67108864, "https+loopback")`: https on every hop, an answer of at most 64 MiB.
   `lume adapt <ecosystem>` without a file prints the boundary report of that ecosystem, as `lume chameleon` does.
 - **Pascal and Clipper in `lume morph`**: Free Pascal / Delphi (.pas .pp .dpr .lpr) and Clipper / Harbour / xBase
-  (.prg) files are translated the same way. Pascal: `LongInt` is checked at 32 bits (a value out of them stops the
+  (.prg) files are translated as Python is (below). Pascal: `LongInt` is checked at 32 bits (a value out of them stops the
   program), `Int64` has 64 bits, `Integer` needs `{$mode objfpc}` or `{$mode delphi}` in the file (it has 16 or
   32 bits by the compiler mode, so it is not guessed); `div` / `mod` round toward zero; `and` / `or` / `xor` / `not`
   are logical on Booleans and bitwise on numbers; `for ... to / downto` computes its bound once; `repeat ... until`,
@@ -1527,16 +1527,34 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   `chameleon_build`).
 - **Translation: `lume morph <file> [-o out.src] [--json]`** rewrites the functions of a file in Python (.py),
   JavaScript / TypeScript (.js .ts), C (.c .h), Rust (.rs), Go (.go), Java (.java) or C# (.cs) as Lume functions:
-  no foreign runtime is needed afterwards. Translated: functions over whole numbers, truth values and text --
-  arithmetic, comparisons, conditions, local variables, `while` / `for` loops (each becomes a tail-recursive Lume
-  function, so millions of rounds use no stack), recursion, calls between the functions of the file, `assert` /
-  `raise` / `throw` / `panic` (the program stops with the message). The meaning is kept: Python `//` and `%` round
-  down, C-family `/` and `%` round toward zero, a Java / C# `int` wraps at 32 bits, a Rust `i32` out of its range
-  stops the program, a 64-bit overflow stops the program instead of wrapping; true and false are 1 and 0; text +
-  number is not converted (it stops). What is outside (floating point, unsigned arithmetic, collections, objects,
-  input / output, calls to other libraries) is never guessed: the function is left out and the module names it
-  with the reason; every function written has passed the Lume type check. A `.sql` or OpenAPI file gives the
-  module of `lume adapt sql` / `lume adapt openapi`. A library that must keep running in its own language is bound with `lume adapt <language>`.
+  no foreign runtime is needed afterwards. A loop becomes a tail-recursive Lume function, so millions of rounds use
+  no stack. What cannot be translated is never guessed: the function is left out and the module names it with the
+  reason; every function written has passed the Lume type check. A `.sql` or OpenAPI file gives the module of
+  `lume adapt sql` / `lume adapt openapi`. A library that must keep running in its own language is bound with
+  `lume adapt <language>`.
+- **Go, C, Rust, Java and C# in `lume morph`** (code of a protocol, for example): whole numbers of every width with and
+  without a sign, truth values, text, arrays and slices, structures and enums of the file, constants, several results,
+  functions without a result, `for` / `while` / `do` / `foreach` / `range`, `switch` / `match`, early returns, methods
+  of a structure, C macros. An operation has the width the source gives it: the promotion of C, Java and C#,
+  constants without a type, conversions, shifts, division toward zero, comparisons between signs. Past that width Go,
+  Java and C# wrap, unsigned C wraps, and signed C (undefined there) and Rust (as in a debug build) stop the program; so
+  do an index or a slice out of range (in C too), a division by zero and a shift that C leaves undefined. In C `int`
+  has 32 bits and `long` 64, as on Linux and macOS.
+  What the module is given and gives: bytes (`[]byte`, `uint8_t *`, `byte[]`, `&[u8]`) are a buffer (`buf_new`) and a
+  write in one is seen by who gave it, as in the source; the other arrays are lists; a structure is a record; several
+  results are a tuple `(x, err)` and a Go error is its text, `""` for none; a list or a structure that a function
+  changes comes back after its results. The types are written above each function (`##   []u8, i64 -> u16, error`), and a
+  parameter out of the range of its type stops the program. A `uint64` keeps its 64 bits: above 2^63 - 1 it reads as a
+  negative number.
+  Named and left out: floating point, variables of the file that change, objects and interfaces, closures, `defer`,
+  `goto`, maps, generic functions, two functions of one name, calls to other libraries (known: `encoding/binary`,
+  `errors.New`, `fmt.Errorf` and `fmt.Sprintf` with the plain formats, `bytes.Equal`, `len`, `append`, `copy`; `memcpy`,
+  `memset`; `to_be_bytes` and its family, `wrapping_*`; `Arrays.copyOf`, `System.arraycopy`; `Array.Copy`), an
+  expression whose order C leaves open, and a write in an array that the source would see through a second name.
+- **Python and JavaScript in `lume morph`**: functions over whole numbers, truth values and text -- arithmetic,
+  comparisons, conditions, local variables, loops, recursion, calls between the functions of the file, `assert` /
+  `raise` / `throw` (the program stops with the message). Python `//` and `%` round down, JavaScript `%` toward zero; a
+  64-bit overflow stops the program; true and false are 1 and 0; text + number is not converted (it stops).
 - **What this machine has:** `lume chameleon` reports, under `doors`, what
   the doors find on this machine (`chameleon_doors_json()`): for each language the runtime or compiler on PATH,
   whether the system vouches for it, whether it has a call bridge and a session. The items below describe the

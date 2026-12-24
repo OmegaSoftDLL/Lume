@@ -1505,7 +1505,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     roda sob `http_policy(30000, 67108864, "https+loopback")`: https em todo salto, resposta de ate 64 MiB.
   `lume adapt <ecossistema>` sem arquivo imprime o relatorio de fronteira do ecossistema, como `lume chameleon`.
 - **Pascal e Clipper no `lume morph`**: arquivos Free Pascal / Delphi (.pas .pp .dpr .lpr) e Clipper / Harbour /
-  xBase (.prg) sao traduzidos do mesmo jeito. Pascal: `LongInt` e conferido em 32 bits (um valor fora deles para o
+  xBase (.prg) sao traduzidos como o Python (abaixo). Pascal: `LongInt` e conferido em 32 bits (um valor fora deles para o
   programa), `Int64` tem 64 bits, `Integer` pede `{$mode objfpc}` ou `{$mode delphi}` no arquivo (tem 16 ou 32
   bits conforme o modo do compilador, entao nao e adivinhado); `div` / `mod` arredondam para zero; `and` / `or` /
   `xor` / `not` sao logicos em Boolean e de bits em numeros; `for ... to / downto` calcula o limite uma vez;
@@ -1520,16 +1520,34 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   `chameleon_build`).
 - **Traducao: `lume morph <arquivo> [-o saida.src] [--json]`** reescreve como funcoes Lume as funcoes de um arquivo
   Python (.py), JavaScript / TypeScript (.js .ts), C (.c .h), Rust (.rs), Go (.go), Java (.java) ou C# (.cs):
-  depois disso nenhum runtime de fora e necessario. Traduz: funcoes sobre inteiros, valores verdade e texto --
-  aritmetica, comparacoes, condicoes, variaveis locais, lacos `while` / `for` (cada um vira uma funcao Lume de
-  recursao de cauda, entao milhoes de voltas nao usam pilha), recursao, chamadas entre as funcoes do arquivo,
-  `assert` / `raise` / `throw` / `panic` (o programa para com a mensagem). O significado e mantido: `//` e `%` do
-  Python arredondam para baixo, `/` e `%` da familia C para zero, um `int` de Java / C# da a volta em 32 bits, um
-  `i32` de Rust fora da faixa para o programa, um estouro de 64 bits para o programa em vez de dar a volta;
-  true e false sao 1 e 0; texto + numero nao e convertido (para). O que fica de fora (ponto flutuante, aritmetica
-  sem sinal, colecoes, objetos, entrada / saida, chamadas a outras bibliotecas) nunca e adivinhado: a funcao e
-  deixada de fora e o modulo a cita com o motivo; toda funcao escrita passou pela checagem de tipos de Lume. Um
-  `.sql` ou OpenAPI da o modulo de `lume adapt sql` / `lume adapt openapi`. Biblioteca que deve continuar na linguagem dela e ligada com `lume adapt <linguagem>`.
+  depois disso nenhum runtime de fora e necessario. Um laco vira uma funcao Lume de recursao de cauda, entao milhoes
+  de voltas nao usam pilha. O que nao pode ser traduzido nunca e adivinhado: a funcao e deixada de fora e o modulo a
+  cita com o motivo; toda funcao escrita passou pela checagem de tipos de Lume. Um `.sql` ou OpenAPI da o modulo de
+  `lume adapt sql` / `lume adapt openapi`. Biblioteca que deve continuar na linguagem dela e ligada com
+  `lume adapt <linguagem>`.
+- **Go, C, Rust, Java e C# no `lume morph`** (codigo de um protocolo, por exemplo): inteiros de toda largura com e sem
+  sinal, valores verdade, texto, arrays e slices, structs e enums do arquivo, constantes, varios resultados, funcoes
+  sem resultado, `for` / `while` / `do` / `foreach` / `range`, `switch` / `match`, retornos antecipados, metodos de uma
+  struct, macros de C. Uma operacao tem a largura que a fonte lhe da: a promocao de C, Java e C#, constantes sem
+  tipo, conversoes, deslocamentos, divisao para zero, comparacoes entre sinais. Alem dessa largura Go, Java e C# dao a
+  volta, C sem sinal da a volta, e C com sinal (indefinido la) e Rust (como num build de debug) param o programa; param
+  tambem um indice ou slice fora da faixa (em C tambem), uma divisao por zero e um deslocamento que C deixa indefinido.
+  Em C, `int` tem 32 bits e `long` 64, como no Linux e no macOS.
+  O que o modulo recebe e devolve: bytes (`[]byte`, `uint8_t *`, `byte[]`, `&[u8]`) sao um buffer (`buf_new`) e uma
+  escrita nele e vista por quem o deu, como na fonte; os outros arrays sao listas; uma struct e um registro; varios
+  resultados sao uma tupla `(x, err)` e um error de Go e o seu texto, `""` quando nao ha; uma lista ou struct que a
+  funcao muda volta depois dos resultados. Os tipos estao escritos acima de cada funcao
+  (`##   []u8, i64 -> u16, error`), e um parametro fora da faixa do seu tipo para o programa. Um `uint64` mantem os seus
+  64 bits: acima de 2^63 - 1 e lido como numero negativo.
+  Ficam de fora, com o motivo: ponto flutuante, variaveis do arquivo que mudam, objetos e interfaces, closures, `defer`,
+  `goto`, maps, funcoes genericas, duas funcoes de um nome, chamadas a outras bibliotecas (conhecidas:
+  `encoding/binary`, `errors.New`, `fmt.Errorf` e `fmt.Sprintf` com os formatos simples, `bytes.Equal`, `len`, `append`,
+  `copy`; `memcpy`, `memset`; `to_be_bytes` e familia, `wrapping_*`; `Arrays.copyOf`, `System.arraycopy`; `Array.Copy`),
+  uma expressao cuja ordem C deixa aberta, e uma escrita num array que a fonte veria por um segundo nome.
+- **Python e JavaScript no `lume morph`**: funcoes sobre inteiros, valores verdade e texto -- aritmetica, comparacoes,
+  condicoes, variaveis locais, lacos, recursao, chamadas entre as funcoes do arquivo, `assert` / `raise` / `throw` (o
+  programa para com a mensagem). `//` e `%` do Python arredondam para baixo, `%` do JavaScript para zero; um estouro de
+  64 bits para o programa; true e false sao 1 e 0; texto + numero nao e convertido (para).
 - **O que esta maquina tem:** `lume chameleon` relata, em
   `doors`, o que as portas encontram nesta maquina (`chameleon_doors_json()`): para cada linguagem o runtime ou
   compilador no PATH, se o sistema o garante, se tem ponte de chamada e sessao. Os itens abaixo descrevem as leis
