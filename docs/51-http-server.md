@@ -89,7 +89,8 @@ print httpd_run(o, shop())
 
 `fullchain.pem` has the certificate first and then the ones that sign it, as `certbot` writes it. The key is an EC P-256 key (`BEGIN PRIVATE KEY`, `BEGIN EC PRIVATE KEY`; with certbot, `--key-type ecdsa`, its
 default) or an RSA key of 2048 bits or more (`BEGIN PRIVATE KEY`, `BEGIN RSA PRIVATE KEY`), which signs with RSA-PSS in constant time; an RSA key
-costs about 6 ms of processor a connection, an EC key less than 2. With several certificates the one is taken that has the name the client asks
+costs about 6 ms of processor a connection, an EC key less than 2. An ML-DSA key (FIPS 204, RFC 9881; OpenSSL 3.5 makes one with `openssl genpkey -algorithm ML-DSA-65`) is taken too: for clients that know
+these signatures, beside an EC certificate for the others. With several certificates the one is taken that has the name the client asks
 for, among those whose signature the client takes: an EC and an RSA certificate for the same names serve every client. A missing file, or a key that is not the one of the certificate, is said before the server starts.
 When the files change, the server reads them again within 5 seconds: a renewal needs no restart, and files that cannot be read leave the old
 certificate in its place, with a line on the standard error.
@@ -128,7 +129,7 @@ of a client (extended key usage); its signature over the handshake is checked (E
 lets a client without one in too. `httpd_client_cert(q)` is the certificate the client gave (DER, `x509_parse` of `tlspki` reads it), ""
 when it gave none. A client in Lume gives its own with `tls_identity(cert, key)` and `tls_open_id` / `tls_upgrade_id`.
 
-- TLS 1.3 only, with ChaCha20-Poly1305 or AES-128-GCM and X25519 or P-256. Every browser since 2020 has it; an older client gets the alert
+- TLS 1.3 only, with ChaCha20-Poly1305 or AES-128-GCM and X25519MLKEM768 (and the two other hybrid groups with ML-KEM), X25519 or P-256. Every browser since 2020 has it; an older client gets the alert
   that says so. Session tickets and early data are not there.
 - A browser chooses HTTP/2 by itself (ALPN). Without TLS, HTTP/2 is for a client that knows it beforehand, as a proxy or
   `curl --http2-prior-knowledge`.
