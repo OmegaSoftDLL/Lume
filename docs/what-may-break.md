@@ -11,6 +11,7 @@ Since 2026.51.30.
 - Secrets, [C0009], told in 2026.51.29. A read or a write at a place that a secret tells is refused also in `ord_at(t, s)`, `list[s]`, `buf_get(b, s)`, `buf_set(b, s, v)` and their forms of 8 bytes, `buf_slice`, `buf_to_str`, `buf_copy` and `atomic_xadd64`, as `at(t, s)` and `slice` are. Go over all the entries and keep the one that is wanted with arithmetic. `base64_encode`, `base32_encode`, `lcs_hex` and `password_hash` take a secret as before.
 - Buffers, [O0013]. A function that gives a buffer to a function value it was handed and then uses the buffer by another name (`fn tw(f, b) = let c = b in let z = f(b) in buf_get(c, 0) + z`) is refused where it is called with a function that changes the buffer. Use one name, or make the second with `buf_slice(b, 0, buf_len(b))`.
 - `lume test FILE` of a file with no test of its own checks the file: it ends with 1 when the program does not compile. It ended with 0 and did not look.
+- std/qr is a new module, with the names `qr_encode`, `qr_encode_as`, `qr_at`, `qr_rows`, `qr_svg` and `qr_path`: only a program that imports it sees them. A file of a program named `qr` is found first by `use qr`, as always; `use std/qr` is the one of the library.
 
 ## 2026.51.30
 

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `base64_encode`, `base64url_encode`, `base32_encode` and `lcs_hex` read no table, so a secret may be written with them; base64 takes a third of the time.
 - [O0013] sees a buffer that a function value changes under one name and that is used by another, through any number of functions (ledger 766).
 - `lume test` of a file without tests checks the file (ledger 777).
+- std/qr: QR codes (ISO/IEC 18004, versions 1 to 40, levels L, M, Q, H) as squares, as an SVG or as the path of one, also with `--target wasm32-web-dom` (ledger 797).
 
 ### 2026.51.30
 
