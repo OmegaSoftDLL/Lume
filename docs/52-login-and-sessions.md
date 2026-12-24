@@ -71,7 +71,8 @@ print httpd_run(httpd_options("0.0.0.0", 8080), httpd_app(routes, [saml_same_sit
   that comes after is `Lax`, as always.
 - `r.id` is the NameID, with `r.format`. With the format `..:transient` it is another one at each login: ask for `..:persistent` with
   `{o with format: ".."}`, or use an attribute the provider keeps, `saml_attr(r, "..")`.
-- A provider that wants signed requests (`p.signed`): `{o with signer: xmldsig_signer(key_pem, certificate_pem)}`. The certificate goes into the metadata.
+- A provider that wants signed requests: `{o with signer: xmldsig_signer(key_pem, certificate_pem)}`. The certificate goes into the metadata. `p.signed` is what its
+  metadata says of this; Keycloak says yes always and asks for it only of the programs registered so. Without a signer the request goes unsigned, and the provider decides.
 - When the provider changes its certificate, its new metadata file has both: read it again and start the program again. The metadata has an end (`validUntil`), and after it no login begins.
 
 What is checked: the signature ([docs/65](65-xml-and-signatures.md)), of the answer, of the assertion or of both, and every one that is there must hold; exactly one assertion in the
@@ -162,3 +163,8 @@ ways. On 2026-12-17, with `LUME_TEST_KEYCLOAK`, against Keycloak 26.8.3 on Linux
 and the site knows who it is; what the service says of the person, a new token from the refresh token, a token for the program
 (`client_credentials`), the address to leave, and a wrong password that ends on the page of the service. Keycloak was reached over HTTP on
 the same machine (`transport: "https+loopback"`); no login at a service of the Internet, which needs an account there.
+
+`saml_ok.src` on Windows and Linux (2026-12-24): answers signed by OpenJDK, every check with one thing wrong at a time, the known attacks, and a whole login with a
+server of two processes and a provider written for the test. With `LUME_TEST_SAML_IDP`, against Keycloak 26.8.3 on Linux: a person logs in through its form by an unsigned
+redirect, a signed redirect and a signed form; the same answer a second time, and a changed one, are refused; an encrypted assertion is refused with its message. Not run: Entra ID, AD FS,
+Okta.
