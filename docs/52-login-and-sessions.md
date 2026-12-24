@@ -101,7 +101,8 @@ let o = {saml_new(s, entity, acs, p) with signer: xmldsig_signer(key_pem, cert_p
 fn there(s, q) = json_get(session_get(s, q), "saml")                     # put there at login: jv_field("saml", saml_who(r))
 fn who(o, s, q) = if saml_ended(o, there(s, q)) then "" else json_str(json_get(session_get(s, q), "user"))      # at each request
 
-fn leave(o, s, q) = session_end(s, q, saml_logout(o, q, there(s, q), "/"))                 # POST /logout: this site asks
+fn leave(o, s, q) =                                                        # POST /logout: this site asks
+    session_end(s, q, if saml_logout_why(o, there(s, q)) == "" then saml_logout(o, q, there(s, q), "/") else httpd_redirect(303, "/"))
 
 fn slo(o, s, q) =                                                          # GET and POST /saml/slo: what the provider sends
     let r = saml_slo(o, q) in
@@ -112,11 +113,13 @@ fn slo(o, s, q) =                                                          # GET
 
 - **Ask `saml_ended` at each request.** The provider's request often comes without the session cookie of this site: a browser does not send it with a POST of another site, nor in
   a frame. So `saml_end` writes down who left, where every process of the server sees it, and `saml_ended` is what ends the session. An assertion that was made before the
-  logout and arrives after it begins no session. The list is in memory: a restart forgets it, and a server on several machines does not share it. Give
+  logout and arrives after it begins no session. The list is in memory: a server on several machines does not share it, and a restart forgets it, so a session the provider ended is good again after a restart
+  when its cookie is still in the browser. It holds some 20000 logouts in the time a session may last (`max`); when it is full, every session begun by then ends. Give
   `{o with ends: [{put: fn(key, at, until) => bool, at: fn(key) => int}]}` to keep it in a database, or end the sessions there yourself, by `r.id` and `r.sessions`
   (Nil: all the sessions of that person).
-- `saml_logout_why(o)` says what is missing for a logout at the provider ("" when nothing is): without a key, or with a provider that has no address for it, end
-  the session of here alone.
+- `saml_logout_why(o, who)` says what is missing for a logout at the provider ("" when nothing is): without a key, with a provider that has no address for it, or for a
+  person who came in another way (a password), end the session of here alone.
+- With a `signer` the requests of a login are signed too, and the metadata says so: give the provider the new metadata.
 - `saml_same_site(o)` and `saml_metadata(o)` have the address when `slo` is set before them. The provider's addresses come from its metadata (`SingleLogoutService`, `ResponseLocation`).
 
 What is checked in a message of the provider: the signature, always (of a query over the very bytes that came, before anything is read; of a form over the message
