@@ -539,6 +539,8 @@ both checked by the examples gate on every release.
 | `W0005` | call to a function marked `## Deprecated:` in another module | compiler (warning) | - |
 | `W0008` | an `ensures` that holds whatever the function returns (`result == result`, `1 == 1`): it says nothing, and a contract made only of such clauses has the status `vacuous`, not `proven`. A law that is true by its shape (`true`, `x == x`) or by cases of its own tests (`x >= 0 or x < 0`, `not (a < b and b <= a)`) is `vacuous` the same way; a law that needs a fact of arithmetic (`x * x >= 0`, `a + b == b + a`) or speaks of a function is a law | prove, check (warning) | `W0008_ensures_says_nothing` |
 | `W0009` | a contract that speaks of files (`fs_read_file(p)`, `fs_path_exists(p)`) and is not followed, with the reason: a clause calls another function (`count(fs_read_file(p))`), the body calls one that may change any file (`fs_append_sync`), a file is named by an expression. The contract is `runtime_checked`: the program checks it when it runs | prove, check (warning) | `W0009_files_not_followed` |
+| `W0010` | `s.spawn(fn() => work())`: the task answers a function that nobody calls, so `work` never runs. Write `s.spawn(work())`, or the lines under `s.spawn`. `LUME_W0010=off` silences it |
+| `W0011` | a number made from bits (`f64_from_bits`, `buf_f32_get`) is compared and nobody asked `is_nan`: a NaN there stops the program. `LUME_W0011=off` silences it |
 | `W0010` | a function drops the answer of a call that changes something outside (`let z = fs_write_sync(..) in "saved"`) and no test that reaches it looks at what it did: the test passes when nothing happened. Read the file, look at the status of the process, let the function answer what the call answers, or give it an `ensures`. The tests run all the same; `LUME_W0010=off` silences it | test, verify (warning) | `W0010_test_looks_at_nothing` |
 | `W0020` | a line of `[permissions]` grants a kind that the package does not use | driver (warning) | - |
 | `W0064` | a program without the hosted start-up (a kernel image) for Windows | lumec --win64 | - |
@@ -776,8 +778,8 @@ compares by value. `print` / `str` give the shortest text that reads back to the
 `f64_sqrt`, `f64_abs`, `f64_floor`, `f64_ceil`, `f64_round` (half away from zero), `f64_int` (toward zero, to an
 int), `f64_sin`, `f64_cos`, `f64_tan`, `f64_atan2(y, x)`, `f64_exp`, `f64_log`, `f64_log10`, `f64_pow(x, y)`,
 `f64_is_nan`, `f64_str(x, decimals)`, `f64_bits` / `f64_from_bits`. A literal with a point (`1.5`) is an exact
-decimal, not an f64: write `f64(1.5)` or `f64("1.5")`. A comparison with NaN stops the program (test with
-`f64_is_nan`). A parameter declared `x: f64` converts what it receives with `f64(x)` on entry, so a decimal literal
+decimal, not an f64: write `f64(1.5)` or `f64("1.5")`. **A comparison with NaN stops the program**: see
+below. A parameter declared `x: f64` converts what it receives with `f64(x)` on entry, so a decimal literal
 works there: `fn hyp(a: f64, b: f64) -> f64 = sqrt(a * a + b * b)` and `hyp(3.0, 4.0)`. `use math` gives `sqrt exp log
 log10 pow sin cos tan atan2 floor ceil round abs_f fmin fmax tofloat is_nan is_inf`, `f32(x)` (nearest single
 precision, ties to even) and `buf_f32_get(b, off)` / `buf_f32_set(b, off, x)` (4 bytes, little endian). `lume check`
@@ -803,6 +805,31 @@ true
 -3
 1024.0
 ```
+
+**Numbers from outside.** `f64(text)` and `toint(text)` stop the program when the text is no number. For a text that comes from a file, a
+database or the network use `parse_f64(text) -> f64?` and `parse_int(text) -> int?` of std/math: `Some(x)`, or `None` when it is no number.
+`NaN`, `Infinity`, `-Infinity`, `inf` are read in any case (PostgreSQL writes them so). A number made from bits (`f64_from_bits`,
+`buf_f32_get`) can be NaN too: any of `< > <= >= ==` with a NaN stops the program, on purpose, since IEEE 754 answers false to all of them.
+Ask first with `is_nan(x)`, or compare with `less`, `less_eq`, `greater`, `greater_eq` of std/math, which answer false for a NaN. The check
+and the build warn, [W0011], where a number made from bits is compared and nobody asked.
+```lume
+use std/math
+
+fn level(text: str) -> str = match parse_f64(text)
+    Some(x) => if is_nan(x) then "no reading" else if x > f64(10) then "high" else "fine"
+    None    => "not a number: " + text
+print level("12.5")
+print level("NaN")
+print level("abc")
+print greater(f64("nan"), f64(1))
+```
+```output
+high
+no reading
+not a number: abc
+false
+```
+
 
 ## 5b. Bit vectors, constant time and SIMD
 
@@ -1253,6 +1280,7 @@ AP boot, task switch, `vga_*`) are refused in a hosted program with [K0007].
 | `pgsql` | PostgreSQL, the wire protocol in Lume (no libpq), on every system: `pgsql_open(conninfo, ms)` -> `{ok, db, err}`, `pgsql_exec(db, sql)`, `pgsql_query(db, sql, params)` -> `{ok, cols, rows, changed, err, code}`, `pgsql_query_typed`, `pgsql_query_args` and `pgsql_prepared` (args `pgsql_null()` `pgsql_text` `pgsql_int` `pgsql_bool` `pgsql_bytes`), `pgsql_describe(db, sql)` (types and columns; nothing runs), `pgsql_each(db, sql, args, acc, f)`, `pgsql_many(db, sql, rows)`, `pgsql_copy_rows(db, table, cols, rows)`, `pgsql_copy_in` / `pgsql_copy_out`, `pgsql_tx(db, body)` and `pgsql_tx_level(db, level, tries, body)` -> `{ok, out, err, code}`, `pgsql_listen` / `pgsql_notify` / `pgsql_wait(db, ms)`, `pgsql_cancel`, `pgsql_pool(conninfo, size, ms)` and `pgsql_with(pool, f)`, `pgsql_reopen`, `pgsql_close`, `pgsql_bytea`, `pgsql_array`, `pgsql_ident`. Outside this computer TLS 1.3 with the certificate and the host name checked whatever `sslmode` says, except `disable`; `sslrootcert=FILE` for a private authority; SCRAM-SHA-256 (tied to the TLS connection when the server can), MD5 | experimental |
 | `mysql` | MySQL and MariaDB, the wire protocol in Lume, on every system: `mysql_open(address, ms)` -> `{ok, db, err}`, `mysql_query(db, sql, params)` with `?` -> `{ok, cols, rows, changed, id, err, code, num}`, `mysql_query_typed`, `mysql_query_args`, `mysql_prepared`, `mysql_each`, `mysql_many`, `mysql_exec`, `mysql_tx`, `mysql_tx_level`, `mysql_cancel`, `mysql_pool`, `mysql_with` (docs/49) |
 | `pty` | pseudo-terminal: `pty_open`, `pty_spawn` / `pty_run`, `pty_write`, `pty_read`, `pty_read_wait`, `pty_resize`, `pty_close` | linux + macOS + windows |
+| `qr` | QR codes, ISO/IEC 18004, versions 1 to 40: `qr_encode(text, level)` with the level `"L"`, `"M"`, `"Q"` or `"H"` answers `{ok, err, version, level, mask, size, cells}` with the smallest version and the best mask; a text that does not fit is `ok` false and `err` says how much it holds. `qr_encode_as(text, level, version, mask)` fixes the version (0 the smallest) and the mask (-1 the best). `qr_svg(q, px)` is the picture with its light margin, `qr_path(q)` the attribute `d` of a `<path>` in a `viewBox` of `size + 8` (for std/web), `qr_rows(q)` the rows as texts of 1 and 0, `qr_at(q, x, y)` one square. One mode for the whole text (digits, capitals and signs, or bytes); UTF-8 without an ECI mark. Works with `--target wasm32-web-dom` | experimental |
 | `winsys` | displays, capture, input, windows (own and other programs'), transparent overlay, game controller (XInput), Windows Hello, registry, services, sessions, named pipes. `win_com_start()` starts COM on the thread in the single-threaded form (1; 0 when the thread was already multithreaded; -1): every module of the library that needs COM starts it this way | windows |
 | `audio` | PCM audio through WASAPI: `audio_capture_open(source, rate, channels)` (source "loopback" = what the computer is playing, "mic") -> `{ok, h, err}`, `audio_capture_read(h, frames)` (never blocks), `audio_capture_read_wait(h, frames, timeout_ms)`, `audio_capture_close(h)`; `audio_play_open(rate, channels)`, `audio_play_write(h, pcm)` -> frames, `audio_play_queued(h)`, `audio_play_close(h)`; `audio_set_mute(on)`, `audio_get_mute()`; signed 16-bit interleaved samples, any rate and 1-8 channels (Windows converts) | windows |
 | `cabi` | Linux and macOS run-time C ABI door: `cabi_open(path)`, `cabi_open_pinned(path, sha256_hex)`, `cabi_open_pinned_set(pins)` with `cabi_pin(path, sha256_hex)` (a library and the libraries of its folder it needs), `cabi_sym(lib, name)`, `cabi_call(fp, sig, args)` (sig letters i w u d f v, a dot before variadic arguments, `{..}` a struct by value), `cabi_prepare(sig)` / `cabi_invoke(cif, fp, args)`, `cabi_cstr(s)`, `cabi_str_at(addr, max)`, `cabi_bytes_at(addr, n)`, `cabi_last_error()`; any .so through dlopen and the system libffi. Virtual game controller in `winsys`: `xinput_virtual_open()` -> `{ok, h, err}`, `xinput_virtual_set(h, st)` (st as `xinput_get_state` answers), `xinput_virtual_close(h)`. |
@@ -1282,7 +1310,7 @@ AP boot, task switch, `vga_*`) are refused in a hosted program with [K0007].
 | `xml` | XML from strangers: `xml_parse(text)` -> `{ok, err, line, col, root}` (namespaces, no DTD and no entities of its own, limits in `xml_parse_with(text, {xml_limits() with ..})`), `xml_child(e, uri, name)`, `xml_all`, `xml_deep`, `xml_text`, `xml_get(e, attr)`; to write: `xml_el(name, attrs, kids)`, `xml_at`, `xml_t`, `xml_write`, `xml_write_doc`; `xml_c14n(e, options)`: Canonical XML 1.0 and exclusive; docs/65-xml-and-signatures.md | experimental |
 | `xmldsig` | signatures inside XML (XML-DSig, enveloped): `xmldsig_verify(doc, e, keys)` -> `{ok, err, signed, id, ..}` (believe `signed`, which is read again from the signed bytes, and not the document), `xmldsig_keys(pem)`, `xmldsig_signer(key, cert)`, `xmldsig_sign(text, id, signer, after)`; RSA and ECDSA with SHA-256 and up, SHA-1 refused; docs/65-xml-and-signatures.md | experimental |
 | `xmlenc` | what was encrypted inside XML (XML Encryption 1.1, as in SAML): `xmlenc_open(e, keys, signed)` -> `{ok, err, text}`; AES-GCM with the key by RSA-OAEP; AES-CBC only when a checked signature covers it (`signed`), RSA PKCS #1 v1.5 refused; one answer for every failure of the numbers; docs/65-xml-and-signatures.md | experimental |
-| `saml` | log in with the company by SAML 2.0 (Entra ID, AD FS, Okta, Keycloak): `saml_provider(metadata, entity, keys)`, `saml_new(session, entity, acs, provider)`, `saml_login`, `saml_back`, `saml_done`, `saml_attr(r, name)`, `saml_metadata_answer`, `saml_same_site`; `decrypt: [xmldsig_signer(key, cert)]` opens encrypted assertions; docs/52-login-and-sessions.md | experimental |
+| `saml` | log in with the company by SAML 2.0 (Entra ID, AD FS, Okta, Keycloak): `saml_provider(metadata, entity, keys)`, `saml_new(session, entity, acs, provider)`, `saml_login`, `saml_back`, `saml_done`, `saml_attr(r, name)`, `saml_metadata_answer`, `saml_same_site`; `decrypt: [xmldsig_signer(key, cert)]` opens encrypted assertions; single logout both ways, by redirect and by POST, with `{o with signer: .., slo: address}`: `saml_who(r)` into the session at login, `saml_logout(o, q, who, to)`, `saml_slo(o, q)` for what the provider sends, `saml_end(o, r)`, `saml_slo_answer(o, r, done)`, and `saml_ended(o, who)` at each request; `saml_logout_why(o, who)` says what is missing; docs/52-login-and-sessions.md | experimental |
 | `html` | pages made by a server, as functions that answer a tree: the nodes of `web` and `h_tr`, `h_td`, `h_textarea`, `h_select`, `h_href`, `h_name` ..., `html_each(list, f)`, `html_when`, `h_css`, `html_data(id, value)`, `h_trusted(html)`, `html_head(title)`, `html_page(head, kids)`, `html_text(node)`, `html_nonce()`, `html_csp(nonce)`; no value can become an element, an attribute or a program; docs/53-html.md | experimental |
 | `config` | the settings of a program, with types: `config_load(sources, f)`, `config_try`; `config_text`, `config_int`, `config_port`, `config_bool`, `config_one`, `config_list`, `config_seconds`, `config_bytes`, `config_url`, `config_secret`, `config_json`, `config_as`, `config_maybe`; from `config_env(prefix)`, `config_dir`, `config_file`, `config_file_if`, `config_dotenv`, `config_of`; all that is wrong is told at once, a secret never; docs/54-settings-and-secrets.md | experimental |
 | `vault` | HashiCorp Vault and OpenBao: `vault_open`, `vault_approle`, `vault_kubernetes`, `vault_login`, `vault_get`, `vault_put`, `vault_config`, `vault_read`, `vault_renew`, `vault_revoke`, `vault_token_renew`, `vault_encrypt`, `vault_decrypt` | experimental |
@@ -1305,6 +1333,22 @@ AP boot, task switch, `vga_*`) are refused in a hosted program with [K0007].
 | `webauthn_plugin` | A passkey plugin authenticator for Windows 11 (24H2 / 25H2, build .6725 or later): the machine shows an authenticator of yours in every WebAuthn dialog and hands each request to your program, so the answer can come from a security key on another computer. The plugin program (packaged: MSIX or sparse package that declares the class as a COM server; Windows starts it) calls `webauthn_plugin_serve(clsid, pipe_name, idle_ms)`; the agent takes each request with `webauthn_plugin_next(pipe_name, sddl, timeout_ms)` (kind `make` / `get` / `cancel`, the CTAP2 CBOR request, the transaction, Windows' signature) and answers with `webauthn_plugin_reply(req, hr, response)`. Registration: `webauthn_plugin_supported()`, `webauthn_plugin_info(aaguid)`, `webauthn_plugin_register(clsid, name, rp_id, info)` (hr 0x80073D54 without package identity), `webauthn_plugin_state(clsid)`, `webauthn_plugin_op_public_key(clsid)`, `webauthn_plugin_add_credential(...)`, `webauthn_plugin_remove(clsid)`, `webauthn_plugin_verify(op_public_key, request, signature)` (the signature Windows puts on every request, an ECDSA P-384 key on the machines measured). `webauthn_plugin_manifest(m)` writes the package manifest (AppxManifest.xml: identity, the plugin executable as COM server of the class, a command name that starts the application with the package identity, which registering needs). The user turns the authenticator on once in Settings > Accounts > Passkeys > Advanced options. A Lume executable that defines `pub extern "c" fn` exports those functions (the program finds its own callback with GetProcAddress): that is how the COM methods are Lume code. |
 | `ctap` | FIDO2 security keys spoken to directly, CTAP2 over USB HID, for a ready-made request whose client data is already hashed (one that came from another computer): `ctap_devices()`, `ctap_open(path)`, `ctap_get_info(dev)`, `ctap_pin_retries(dev)`, `ctap_pin_token(dev, pin)` (PIN protocol one), `ctap_request(dev, "make" or "get", request, token, timeout_ms)`, `ctap_cbor(dev, message, timeout_ms)`, `ctap_close(dev)`; the CBOR codec `cbor_encode` / `cbor_decode` (`CbInt`, `CbBytes`, `CbText`, `CbArr`, `CbMap`, `CbBool`, `CbNull`), `ctap_aes256_cbc_encrypt` / `_decrypt`, `ctap_ecdh_x`. Linux: `/dev/hidraw*` (access to the node); Windows: hid.dll, and Windows lets only an elevated process open a FIDO key. Not yet run against a physical key. |
 | `lcrypto_tls` | AES-GCM, ECDSA P-256, X25519, Ed25519, SHA-256 | stable |
+
+A QR code. The second factor of an account, in a page made by the server:
+```lume
+use std/qr
+use std/totp
+
+let q = qr_encode(totp_uri("Lume SCADA", "ana@x.io", totp_key(), 30, 6), "M")
+print if q.ok then qr_svg(q, 4) else q.err
+```
+In a page of std/web the picture is made of its path:
+```lume
+fn code(q) =
+    let w = str(q.size + 8) in
+    h_el("svg", [h_attr("viewBox", "0 0 " + w + " " + w), h_attr("width", "232"), h_style("background:#fff")], [h_el("path", [h_attr("d", qr_path(q))], [])])
+```
+The background must stay light and the squares dark, also in a dark theme. The code of a second factor is as secret as its key: do not log it or keep it. A text under a `secret_` name is refused by `qr_encode` ([C0009]): what is drawn is shown, so give it another name.
 
 ```lume
 use seq

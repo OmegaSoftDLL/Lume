@@ -1029,6 +1029,29 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
             screen, excluded from capture), `win_pump_messages()`, `win_window_destroy(hwnd)`
             `fs_native_path(p)`: the path as Windows APIs and command lines take it (POSIX view /c/x becomes the drive
             form with backslashes; svc_install and win_spawn_as_session apply it to the executable themselves)
+            a service with an account of its own (Windows; on another system `ok` is 0 and `err` is "not windows"):
+            `let o = {svc_options(name, exe) with auto_start: 1, restart_ms: [5000, 60000], on_error: 1}` and
+            `svc_install_with(o)` -> `{ok, err}`, whole or not at all. Fields: name, display, description, exe, args,
+            auto_start, account, password, restart_ms, reset_s, on_error, preshutdown_ms. `account`: "" = the virtual account
+            `NT SERVICE\<name>` (no password, made by Windows, only for this service), "LocalService", "NetworkService",
+            "LocalSystem" (the whole machine), or a user (`user`, `DOMAIN\user`, `user@domain`) with `password`, which is in
+            no error; a user needs the right to log on as a service: `svc_allow_logon(account)`. Do not print the record while
+            it holds a password. `restart_ms`: start it again so many ms after the first, second .. failure in `reset_s`
+            seconds, the last time for all that follow; `on_error: 1` also when it says "stopped" with an exit code other than
+            0. For a service that is there: `svc_set_account(name, account, password)` (from its next start),
+            `svc_set_recovery(name, restart_ms, reset_s, on_error)`; reading: `svc_config(name)` -> `{ok, err, account, command,
+            display, start, preshutdown_ms}`, `svc_recovery(name)` -> `{ok, err, actions: [{kind, delay_ms}], reset_s, on_error,
+            command}`. `svc_set_status_preshutdown(state, exit_code, wait_hint)` instead of `svc_set_status`: Windows then sends
+            "preshutdown" and waits up to `preshutdown_ms` for "stopped"; with `svc_set_status` that event never comes.
+            its files: `fs_mkdir_service_for(path, account, access)`, `fs_write_service_for(path, data, account, access)`,
+            `fs_service_access(path, account, access)` (what is there already) -> `{ok, err}`: SYSTEM and Administrators have all,
+            the account has `access`, nobody else any. access: "read", "run" (read and start programs) or "write" (in a folder
+            also make, rename and remove what is in it; it cannot start it as it was made, but owns the files it makes and could
+            change their permissions). The account may be named before the service is installed. What was already in a folder
+            takes the new permissions too, but keeps its owner and any permission written for itself. `fs_is_private` answers 0 for these paths: a third account reaches them. `fs_acl_sddl(path)` is the owner
+            and the permissions as text. LocalService and NetworkService are shared by many services: a path open to them is
+            open to all of those. `svc_account_sid(name)`, `win_account_sid(account)`, `win_user_sid()`: SIDs. To replace a file
+            as a whole the service needs "write" on the folder, not only on the file.
             screen, capture and input (remote desktop agents and viewers; the process becomes Per-Monitor-V2 DPI
             aware): `win_displays()` (index, name, x, y, width, height, dpi, scale, rotation, primary, refresh,
             monitor), `win_virtual_screen()`; `win_capture_open(index)` (Desktop Duplication through Direct3D 11,
@@ -2789,7 +2812,7 @@ print run_lumeputer_demo()
 | `[D0273]` | Table Schema         | `comptime table_schema(T)`: `T` is not a nominal record type, or a column has an unsupported type or an invalid money currency. |
 | `[K0005]` | Bare-Metal W^X / DMA | `mmio_volatile_write*`, `mem_copy`, or `mem_set` targets `.text`/`.rodata` (`[0x8000..0x6FFFF]`), including symbolic/affine `base + off`. Use a safe DMA RAM buffer (`>= 0x70000`). |
 | `[K0006]` | Kernel Stack Safety  | Unbounded mutual recursion cycle (`f -> g -> f`) in `@freestanding` / `kernel_boot_entry` module. Use tail-loop state or bounded iteration. |
-| `[C0009]` | Constant-Time Crypto | Secret-dependent `if`/`match` branch, variable-latency `/` or `%`, short-circuit `and`/`or`, or secret-indexed memory lookup. Secrets are parameters named `secret` or `secret_*`; in a function whose name starts with `ct_` every parameter is a secret (only the `secret*` ones when it has some), so `fn ct_size(n) = if n == 0 then 1 else 2` fails and `fn size(n) = ...` passes. Use bitwise XOR/OR mask accumulation, or drop the `ct_` prefix when the function handles no secret. |
+| `[C0009]` | Constant-Time Crypto | Secret-dependent `if`/`match` branch, variable-latency `/` or `%`, short-circuit `and`/`or`, or a read or write at a place a secret tells (`at`, `ord_at`, `xs[i]`, `slice`, `buf_get`, `buf_set`, `buf_slice`, `buf_copy`). Secrets are parameters named `secret` or `secret_*`; in a function whose name starts with `ct_` every parameter is a secret (only the `secret*` ones when it has some), so `fn ct_size(n) = if n == 0 then 1 else 2` fails and `fn size(n) = ...` passes. Use bitwise XOR/OR mask accumulation, or drop the `ct_` prefix when the function handles no secret. |
 | `[C0010]` | Machine Constant-Time | `lume tv`: the emitted code of a `@secret fn`, or of a routine it reaches by `call`, holds a conditional branch, a division or a memory access outside frame and stack. Write the function as a constant-time kernel (`@secret` + `@no_alloc`). |
 | `[C0011]` | Constant-Time Kernel | A `@secret` + `@no_alloc` function has a `requires`, an unproven `ensures`, a conditional, comparison, `/` or `%`, a shift by a non-literal, recursion, a non-`int` type or a call of a function that is not a kernel. Use masks, `ct_select(mask, a, b)` and `ct_eq(a, b)`. |
 | `[L0001]` | Lexer / Assembler    | Unterminated string literal in a source file (close it with a double quote); `lasm` uses the same code for an instruction or directive it does not know. |

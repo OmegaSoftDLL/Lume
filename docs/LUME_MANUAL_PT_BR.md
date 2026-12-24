@@ -1022,6 +1022,31 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                   janela de privacidade: `win_privacy_window_create`, `win_pump_messages`, `win_window_destroy`
                   `fs_native_path(p)`: o caminho no formato do Windows (de /c/x para a forma com letra de unidade e
                   barras invertidas); svc_install e win_spawn_as_session ja convertem o executavel
+                  servico com conta propria (Windows; em outro sistema `ok` e 0 e `err` e "not windows"):
+                  `let o = {svc_options(nome, exe) with auto_start: 1, restart_ms: [5000, 60000], on_error: 1}` e
+                  `svc_install_with(o)` -> `{ok, err}`, inteiro ou nada. Campos: name, display, description, exe, args,
+                  auto_start, account, password, restart_ms, reset_s, on_error, preshutdown_ms. `account`: "" = a conta
+                  virtual `NT SERVICE\<nome>` (sem senha, criada pelo Windows, so deste servico), "LocalService",
+                  "NetworkService", "LocalSystem" (a maquina inteira), ou um usuario (`usuario`, `DOMINIO\usuario`,
+                  `usuario@dominio`) com `password`, que nao aparece em nenhum erro; o usuario precisa do direito de fazer logon
+                  como servico: `svc_allow_logon(conta)`. Nao imprima o registro enquanto ele tiver uma senha. `restart_ms`:
+                  inicia de novo tantos ms depois da primeira, segunda .. falha dentro de `reset_s` segundos, a ultima vale para
+                  as seguintes; `on_error: 1` tambem quando ele diz "stopped" com codigo de saida diferente de 0. Para um servico
+                  ja instalado: `svc_set_account(nome, conta, senha)` (a partir do proximo inicio), `svc_set_recovery(nome,
+                  restart_ms, reset_s, on_error)`; leitura: `svc_config(nome)` -> `{ok, err, account, command, display, start,
+                  preshutdown_ms}`, `svc_recovery(nome)` -> `{ok, err, actions: [{kind, delay_ms}], reset_s, on_error, command}`.
+                  `svc_set_status_preshutdown(estado, codigo, espera)` no lugar de `svc_set_status`: o Windows entao manda
+                  "preshutdown" e espera ate `preshutdown_ms` pelo "stopped"; com `svc_set_status` esse evento nunca chega.
+                  os arquivos dele: `fs_mkdir_service_for(caminho, conta, acesso)`, `fs_write_service_for(caminho, dados, conta,
+                  acesso)`, `fs_service_access(caminho, conta, acesso)` (o que ja existe) -> `{ok, err}`: SYSTEM e Administradores
+                  tem tudo, a conta tem `acesso`, ninguem mais tem nada. acesso: "read", "run" (ler e iniciar programas) ou
+                  "write" (em uma pasta tambem criar, renomear e remover o que ha nela; nao pode iniciar o que ha ali como foi
+                  criado, mas e dona dos arquivos que cria e poderia mudar as permissoes deles). A conta pode ser usada antes de o
+                  servico ser instalado. O que ja estava em uma pasta recebe tambem as novas permissoes, mas mantem o dono e as
+                  permissoes escritas para ele mesmo. `fs_is_private` responde 0 para esses caminhos: uma terceira conta os alcanca.
+                  `fs_acl_sddl(caminho)` e o dono e as permissoes em texto. LocalService e NetworkService sao de muitos servicos:
+                  um caminho aberto para elas fica aberto para todos. `svc_account_sid(nome)`, `win_account_sid(conta)`,
+                  `win_user_sid()`: SIDs. Para trocar um arquivo inteiro o servico precisa de "write" na pasta, nao so no arquivo.
                   tela, captura e entrada (agentes e visualizadores de acesso remoto; o processo passa a Per-Monitor-V2):
                   `win_displays()` (indice, nome, x, y, largura, altura, dpi, escala, rotacao, primario, frequencia,
                   monitor), `win_virtual_screen()`; `win_capture_open(indice)` (Desktop Duplication via Direct3D 11,
@@ -2781,7 +2806,7 @@ print run_lumeputer_demo()
 | `[D0273]` | Esquema de Tabela    | `comptime table_schema(T)`: `T` nao e um tipo registro nominal, ou uma coluna tem tipo nao suportado ou moeda invalida. |
 | `[K0005]` | Bare-Metal W^X / DMA | `mmio_volatile_write*`, `mem_copy` ou `mem_set` aponta para `.text`/`.rodata` (`[0x8000..0x6FFFF]`), inclusive `base + off` simbolico. Use endereco seguro de RAM (`>= 0x70000`). |
 | `[K0006]` | Pilha de Kernel      | Ciclo de recursao mutua ilimitada (`f -> g -> f`) em modulo `@freestanding` / `kernel_boot_entry`. Use loop tail-call ou iteracao limitada. |
-| `[C0009]` | Cripto Constant-Time | Branch `if`/`match`, divisao `/` ou `%`, curto-circuito `and`/`or` ou indice de memoria dependente de segredo. Segredos sao parametros chamados `secret` ou `secret_*`; numa funcao cujo nome comeca com `ct_`, todo parametro e segredo (so os `secret*`, se houver), entao `fn ct_tam(n) = if n == 0 then 1 else 2` falha e `fn tam(n) = ...` passa. Use acumulacao bitwise XOR/OR em tempo constante, ou tire o prefixo `ct_` se a funcao nao trata segredo. |
+| `[C0009]` | Cripto Constant-Time | Branch `if`/`match`, divisao `/` ou `%`, curto-circuito `and`/`or` ou leitura ou escrita num lugar dito por um segredo (`at`, `ord_at`, `xs[i]`, `slice`, `buf_get`, `buf_set`, `buf_slice`, `buf_copy`). Segredos sao parametros chamados `secret` ou `secret_*`; numa funcao cujo nome comeca com `ct_`, todo parametro e segredo (so os `secret*`, se houver), entao `fn ct_tam(n) = if n == 0 then 1 else 2` falha e `fn tam(n) = ...` passa. Use acumulacao bitwise XOR/OR em tempo constante, ou tire o prefixo `ct_` se a funcao nao trata segredo. |
 | `[C0010]` | Constant-Time de Maquina | `lume tv`: o codigo emitido de uma `@secret fn`, ou de uma rotina que ela alcanca por `call`, tem desvio condicional, divisao ou acesso a memoria fora de frame e pilha. Escreva a funcao como kernel constant-time (`@secret` + `@no_alloc`). |
 | `[C0011]` | Kernel Constant-Time | Funcao `@secret` + `@no_alloc` com `requires`, `ensures` nao provado, condicional, comparacao, `/` ou `%`, shift por nao-literal, recursao, tipo que nao e `int` ou chamada de funcao que nao e kernel. Use mascaras, `ct_select(mask, a, b)` e `ct_eq(a, b)`. |
 | `[L0001]` | Lexico / Montador    | Literal de string nao terminado em um arquivo fonte (feche com aspas duplas); o `lasm` usa o mesmo codigo para instrucao ou diretiva desconhecida. |
