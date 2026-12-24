@@ -8,6 +8,8 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 Since 2026.51.28.
 
+- Buffers at the top level, [O0013]. `let b = buf_new(4)`, `let c = b`, a change through b (written there, or made by a function that names b) and then a use of c is refused, as it was inside a function. Use one name, make the second name after the change, or copy: `buf_slice(b, 0, buf_len(b))`.
+- Buffers and function values kept in a record. `(r.go)(a, b)` is followed as `go(a, b)` is, where `go` is a parameter: when a and b may be one buffer and one is changed or its address is taken while the other is used, the program looks when it runs, and stops with "'a' and 'b' of 'f' are the same buffer" if they are. A program that gave the same buffer twice through a function in a field ran before and stops now; one that gives two buffers is not changed.
 - A name the file defines (a function, a type, a constructor) is its own there when an imported module defines it too. Before, using it without a module was [W0003]. A program that compiled is not changed; `use m (name)` of a name the file defines too is still refused.
 - `r.f(x)` where the field `f` of `r` holds a function calls that function, also when a function named `f` can be seen: before, it was read as `f(r, x)`. A program with both ran the function of the module; it runs the field now. Write `f(r, x)` for the function.
 - A parameter with no type that a function counts with (`i + 1`) and that is given a buffer stops the program at the start of the function with a message; before, the program was refused by [O0011] or went on.
