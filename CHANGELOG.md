@@ -17,6 +17,7 @@ Found by the last sweep before the delivery:
 - Two names that may be one buffer, made more than once in a function (in two branches, or by the compiler for the operators of tensors): the program is taken
   and looks when it runs; it was refused with [O0013] (ledger 765).
 - `epoll_del` of a number that is no descriptor answers 0 on macOS too (ledger 738).
+- `lume check` of a program with a law that does not hold by induction does not take minutes any more (ledger 767).
 
 From LumeSCADA (ledger 587): `--target aarch64-linux-elf` is the whole language and the library, for a Raspberry Pi 4 or 5 with a 64-bit system and for ARM servers. EXPERIMENTAL: run under `qemu-aarch64` (Cortex-A72), never on a board.
 
