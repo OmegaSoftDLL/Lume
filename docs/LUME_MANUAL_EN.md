@@ -565,6 +565,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   appends every stop to that file as well (readable by its owner only): the program, the process, the time in UTC, the memory, the message
   and the calls, also for the text of `ctfail`. It is for a service, which has no terminal to write to.
 - `lume certify <file.src> --json`     Emit standalone cryptographic proof certificate.
+  A file with nothing to prove (no contract, no law) that the oracle accepts gets a verified certificate with 0 obligations, exit 0.
   WHAT THE RESULT RESTS ON (`assumed`): the certificate lists, worked out from the program each time, all that nobody proved and
   the result depends on: every function of C (`extern`) and every `chameleon_` / `cabi_` call that a function with an obligation
   reaches, every `unsafe` reached, every builtin they call (its effect, whether its code is Lume or the runtime floor, whether it is
@@ -608,8 +609,11 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - `lume verify-tree <dir>`             Zero-trust gate: verify every proof-carrying binary in a directory; fails if any fails.
 - `lume cert-attach [--thin] <bin> <src.src>`  (Re)generate <bin>.lcert for an ALREADY-built binary (e.g. one signed with Authenticode AFTER the build) so the certificate binds to the final bytes.
 - `lume build --cert-thin <src.src>`   Thin certificate: embeds the source HASH instead of the source (source stays private; verify-binary reports source_bound:false).
-- `lume heal <file.src>`               Auto-repair refuted `ensures` contracts from counterexamples.
-- `lume equiv <spec.src> <fast.src>`   Formally prove two implementations equivalent + superoptimize.
+- `lume heal <file.src>`               Auto-repair refuted `ensures` contracts from counterexamples: a function whose
+  `ensures result >= B` (or `>`, `<=`, `<`, `== B`) is refuted is rewritten so that its result meets the bound (`let healed = <body> in if healed < B
+  then B else healed`), and the rewritten source is proven again. `healed: true`, `proof_status: proven` and exit 0 only when that proof
+  passes; a contract of another form is left as it is (`rewritten: false`, exit 3). The source is printed in `healed_source`, the file is not changed.
+- `lume equiv <spec.src> <fast.src>`   Asks the prover whether the first function of each file answers the same for every input the `requires` of the spec accepts. Exit 0 and `equivalent: true` only when the law is proven; a counterexample when it is refuted; `equivalent: null` and exit 3 when the prover cannot decide (nine sample points are run as a second route and reported, never taken for a proof). `superoptimized` is true when the candidate is proven equal and has fewer operations than the spec.
 - `lume agent cegis <file.src>`        Synthesize missing `??` hole expressions via CEGIS.
 
 # CHAPTER 5: ALGEBRAIC EFFECTS, DETERMINISTIC MEMORY, ARENAS & CAPSULES
@@ -713,6 +717,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   - `lume run --memory <file.src>` Measure peak RSS memory in KB
   - `LUME_CPU=plain` in the environment of a program keeps the crypto_ and colour builtins from the AES, SHA and
     vector instructions of the processor (same results, slower; for tests and comparisons).
+  - A compilation that takes more than 20 s says so on the standard error, with the function the compiler is in, and again
+    each 30 s; `LUME_NOTES=off` turns these lines off.
   - Environment of the program: `LUME_HEAP_CAP=<bytes>` (or `512M`, `6G`, `6GB`) stops it with exit 12
     once the heap would pass that size; `LUME_GC_HEADROOM=<bytes>` (same suffixes) bounds how far the
     heap grows past the live bytes before the next collection (by default the next one comes at three
@@ -743,8 +749,12 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 
 ## 5.3 Tamper-Evident E-Capsules (`std.capsule` & `lume capsule`)
 - Seal execution traces, inputs, outputs, and SHA-256 digests into reproducible capsules:
-  - `lume capsule seal <source.src> -o <out.lcaps>`
-  - `lume capsule replay <out.lcaps>`
+  - `lume capsule seal <source.src> -o <out.lcaps>`     builds and runs the program, and seals its source and its output; only a
+    program whose certificate verifies is sealed (`lume certify` says why another is refused)
+  - `lume capsule verify <out.lcaps>`                    the digests of the capsule agree with what it holds
+  - `lume capsule replay <out.lcaps>`                    builds and runs the sealed program again here, compares its output byte by byte
+    with the sealed one (`sealed_stdout_sha`, `replayed_stdout_sha`) and makes its certificate again; exit 3 with `[C0430]` when one differs
+  - `lume capsule open <out.lcaps> <capability>`         prints the sealed program to who holds its capability (`io`, which also grants `pure`)
 
 # CHAPTER 6: BUILTINS, STANDARD LIBRARY & SOVEREIGN MODULES
 
@@ -1533,6 +1543,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   `WS_THICKFRAME` live border resizing and `LBS_NOTIFY | LBS_HASSTRINGS` mouse selection (`1412694337` /
   `0x54340141` for Listbox panes and `1412698308` / `0x543410C4` for multiline Edit panes), guarded by
   `QF_LIA` split-pane geometry conservation (`ui_split_conservation_law`).
+  `lume ui-layout [file|title]` computes the rectangles of the four panes for a window (1400x780 by default) and
+  answers them with the check that the pieces add up to the window; it opens no window.
 - **Formally Verified Generic Collection Invariants (`vec.src`, `decimal.src`, `stdlib/std.lume`):**
   Machine-checked `QF_LIA` bounds and clamping helpers: `vec_clamp_index`, `vec_checked_slice_len`,
   `map_checked_slot`, and `decimal_clamp`.
@@ -1702,14 +1714,19 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   for unbounded multi-megabyte sources without stack overflow, and `lume targets --json`
   reports explicit `subset` classifications (`"full-core"`, `"pe64-gui-template"`,
   `"verified-core-subset"`).
-- `lume mir <target> <source.src>`                  Inspect target-independent SSA `LumeMIR`.
+- `lume mir <target> <source.src>`                  Inspect target-independent SSA `LumeMIR`: `ssa_ir` is the program after the contract checks
+  are placed, one `fn @name` per function and `@main` for the prints, in blocks (`bb0:`) of values assigned once (`mir.add`, `mir.call`,
+  `mir.br`, `mir.phi`, `mir.trap 3` for a contract that does not hold); the same text for every target. The form is run by the tool
+  (`ssa_outputs`) and compared with the reference evaluator (`ssa_agrees_with_reference`); the counts of functions, blocks, phi nodes,
+  calls and contract traps are of that text. For the integer fragment the targets compile ([T0900] outside it).
 - `lume package apk|ipa|iso|uefi <src> -o <out>`    Build store/bootable images in one command. `uefi` of a kernel writes
                                                     an image with a loader written in Lume; OVMF under QEMU starts it in
                                                     Lume's tests.
 - `lume package user [--from <tree>] -o <folder | file.tgz> [--delivery <text>] [--level 1..9]`  The installation of a person
                                                     who writes programs: the tools, the library (`use std/..`), stdlib, the
                                                     examples, the manual and DELIVERY.txt, with MANIFEST.sha256 and
-                                                    VERSION.sha256; no test, no seed, no maintenance script. The package
+                                                    VERSION.sha256; the gate commands (`lume tv-gate`, `lume soak` ..) and what
+                                                    they read; no test of the library, no seed, no maintenance script. The package
                                                     is not signed: give its SHA-256 to `lume self update` with `--sha256`.
 - `lume package docker <src> -o <image.tar>`        A container image with the program, compiled for Linux on any system; no
                                                     Docker is needed to make it. `docker load -i image.tar`, `podman load` and
@@ -1719,7 +1736,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                                                     `--certs FILE|none` (the trusted roots; by default those of this machine).
                                                     The same files give the same bytes. See docs/51-http-server.md.
 - `lume neural-kernel [--json] <source.src>`        Synthesize PTX + SPIR-V + Verilog + VHDL
-                                                    with 3-way hardware equivalence proof.
+                                                    and run them on three simulators that must print the same. The derivative of the first
+                                                    `print NAME(integers)` is computed by the compiler's `grad`; a second printed value must equal it.
 
 # LUME IN THE BROWSER (`use std/web`, `--target wasm32-web-dom`)
 
@@ -2012,6 +2030,8 @@ named by LUME_TEST_BROWSERS.
                                          signature and the comment. Read from the sources, so it cannot go stale.
                                          An undefined function ([R0200]) names the module that really defines it
                                          the same way (fix-it: add `use std/netctl`).
+                                         `lume explain reserved` lists the reserved words and the names with a meaning
+                                         of their own (`secret_*`, `ct_*`, `test_*`); `lume explain own` tells that `own` is one.
   [W0006] (warning, check and build)     `}}` in a text with no open `{` before it writes ONE `}`: write `}` for
                                          one brace and `}}}}` for two (`"]}}"` ends ONE JSON object). The files of
                                          the standard library are not scanned; LUME_W0006=off silences it.
@@ -2069,17 +2089,17 @@ named by LUME_TEST_BROWSERS.
   lume verify-binary [--rebuild] <bin>   Verify a proof-carrying binary (kernel re-binds obligations to the embedded source; cert bound to the exact bytes)
   lume agent <skeleton|cegis|prove> <f>  Compiler-as-Oracle AI synthesis
   lume patch-fn <src> <fn_name> <patch>  AST surgical single-function hot-patcher (<patch>: a .src file with the new function, or its text)
-  lume trace <src.src>                   Structured JSON execution trace
-  lume diff-semver <old.src> <new.src>   Mathematical SemVer bump analyzer
+  lume trace <src.src>                   Each function's flow from the oracle, then a real run: exit status, output, calls per function
+  lume diff-semver <old.src> <new.src>   SemVer bump: removed functions, arity, effects, and the contracts compared by the prover
   lume symbolize <file.lsym> <query>     P33 obfuscated symbol/address resolver
-  lume capsule seal|replay <file>        Tamper-evident execution capsule V2
+  lume capsule seal|verify|replay|open <file>  Tamper-evident execution capsule V2: replay runs the sealed program again and compares its output
   lume pack / lume unpack <in> -o <out>  Compactor for cold arenas and capsules: LZ4 block format behind a 20-byte `LZ1` header (not an LZ4 frame)
-  lume genesis <app_name> [domain]       Full-stack + 8-target autonomous app synthesizer
+  lume genesis <app_name> [domain]       Full-stack app synthesizer; `targets_ready` counts which of the 8 targets compiled the generated source
   lume heal <src.src>                    Counterexample-driven contract self-healer
-  lume equiv <spec.src> <fast.src>       Formal algorithmic equivalence prover
+  lume equiv <spec.src> <fast.src>       The first function of each file, proven equal under the spec's requires (or a counterexample; undecided is exit 3)
   lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <file> [-o out.src] [--json] Write a Lume module with one function per foreign function (6.2.1); without a file: the ecosystem's boundary report
   lume morph <file> [-o out.src] [--json]  Translate the functions of a Python, JavaScript / TypeScript, C, Rust, Go, Java, C#, Pascal or Clipper file to Lume (6.2.1); a .sql or OpenAPI file gives the module that `lume adapt sql` / `lume adapt openapi` writes (`lume morph <legacy_file>`)
-  lume neural-kernel <src.src>           GPU/NPU/FPGA RTL differentiable synthesizer (forward = the first value the program prints, gradient = the second; `null` when it prints one)
+  lume neural-kernel <src.src>           PTX, SPIR-V, Verilog and VHDL of the kernel run on three simulators that must agree; the derivative of the first `print NAME(integers)` is computed by `grad` (`derivative`) and a second value the program prints must equal it
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|dir|bundle] Cryptographically governed self-evolution
 
 ## 8.3 Wave 9 & Wave 10 Sovereign Commands
@@ -2092,20 +2112,28 @@ named by LUME_TEST_BROWSERS.
   lume chronos <src>       runs the program with the first integer of its first print at x-2..x+2: the trace backward, the beginning found again, the counterfactual x+1
   lume omega-net <src>     DEQ + Liquid Neural ODE + 64-expert MoE sized by the call graph of the file; the equilibrium is compared with its closed form
   lume llm-forge <src>     trains a byte-pair tokenizer on the file (decoded again and compared) and one weight by AdamW; RoPE, GQA, SwiGLU, DPO margin
-  lume consult [src]       Living self-consultation & evolutionary agenda
-  lume laws / memory       8 Constitutional Laws + 4-vault indestructible episodic memory
-  lume replicate / hive / daemon-triad / hot-evolve / live-cockpit Triad swarm self-replication & zero-downtime hot-swap
-    - `lume daemon-triad [src]`: Always-on P2P sub-100ms swarm gossip sentinel across Primary PC + Dell G3 + Acer
-    - `lume hot-evolve [src]`:   Zero-downtime autonomous E-Graph self-recompilation & atomic binary hot-swap
-    - `lume live-cockpit [src]`: Real-time continuous 22050 Hz voice + DEQ vision + network/Ring-0 telemetry loop
-  lume ui-layout [src]     Declarative `@ui-layout` 4-pane Win64 PE32+ (`1412694337` / `1412698308`) & Web/WASM lowering (`ui_split_conservation_law`)
-  lume reversa / reverse-engineer / reveng / decompile <target> Unified binary & 7-phase SDD reverse engineering
-  lume pingora / proxy / cdn / load-balancer [target] Pingora-Lume Edge Proxy (TinyUFO, Ketama+P2C, TLS 1.3, 7-phase ProxyHttp)
-  lume egm / elephant-goldfish / goldfish-review / drift-report / heilmeier [target] EGM-Lume Spec-Driven Development & Drift Engine
-  lume ncm / next-concept / ncm-quantize / ncm-generate / ncm-solve [target] NCM-Lume Next-Concept Modeling Coarse-to-Fine Parallel Engine
-  lume opentpu / tpu / otpu-asm / k-smooth / stream-se / tpu-scoreboard [target] OpenTPU-Lume Systolic AI Accelerator & ISA Engine
-  lume continuum / nexus / billion-context / acp / ecc-shield / bend-laws / ai-memory / notebook / doory [target] Lume Continuum Nexus v1.0 (7 Reference Engines)
-  lume quantum-nexus / quantum-zx / quantum-stabilizer / quantum-qec / quantum-vqe / quantum-uncompute / silq / quizx / stim [target] Lume Quantum Nexus v1.0 (Silq qfree, QuiZX, Stim, Surface Code QEC, Catalyst VQE)
+  lume consult <src>       the functions of the file without a contract, what the rewriting rules would change and what the oracle says of it; the agenda is made of those
+  lume laws <src>          asks the oracle about the laws of the file: each proven or refuted with its counterexample; a refuted law is exit 3
+  lume memory <src>        adds one episode keyed by the SHA-256 of the file to the vault of this user and reads the copies back
+  lume recall <src|text>   what the memory keeps under the SHA-256 of the input: the kept answers of check, prove, certify and test
+  lume hive <src>          one round of Krum (n = 4, f = 1) over three thirds of the bytes of the file and one poisoned update; no other machine is contacted
+  lume saturate-contracts <src>  candidate laws for the functions of ints without a contract, each asked to the oracle; the proven ones come back as source
+  lume fuse-mir-neural <src>     a function of one int fused with one equilibrium step, as Lume source that the oracle runs at a point
+  lume triad-orchestrate <src>   compiles the file for every target of this machine in three shards: bytes and SHA-256 per target
+  lume replicate <src>     the capsule of the file written to every sanctuary folder of this machine, read back and verified again; no other machine is contacted
+  lume daemon-triad <src>  one tick of the sentinel: the SHA-256 of the file against the one kept; each peer named in LUME_TRIAD_PEERS (`ip:port,ip:port`) gets one connection of at most 500 ms
+  lume hot-evolve <src>    the rewriting rules give a candidate; when the oracle accepts both, proves as much and prints the same, one rename swaps it in under the memory folder
+  lume live-cockpit <src>  a sentence built from the file, written as a 22050 Hz WAV whose header is read back; the tools and interfaces found on this system; the layout of ui-layout
+  lume self-build <src>    a test module built from the file: each function of 1 to 3 ints is run by the oracle at 0, 1 and 7 and a test pins the answers
+  lume evolve-all <src>    saturate-contracts, fuse-mir-neural and triad-orchestrate on the file, each with its whole answer; the file with the proven laws is staged
+  lume ui-layout [src|title]  the rectangles of the four panes of a studio window, computed from the rows of the file; window styles `1412694337` / `1412698308`; the CSS grid of the same numbers
+  lume reversa / reverse-engineer / reveng / decompile <target>  format, sections, strings and opcode counts of a binary, or the structure of a source; soul.md, a code-city SVG and a reconstructed module under sanctuary/reveng/; the module is asked to the oracle; the SHA-256 of the whole target before and after
+  lume pingora / proxy / cdn / load-balancer [file]  each non-empty line of the file is a request through the 7-phase proxy with one TinyUFO cache: status, HIT or MISS and upstream per request
+  lume egm / elephant-goldfish / goldfish-review / drift-report / heilmeier [file]  the EGM spec-driven engine run on the file (its own source without one); its answer under `egm_telemetry`. This engine, ncm, opentpu and continuum are run twice, on the file and on a fixed reference input: `values_that_differ_from_the_reference_run` counts what came from the file
+  lume ncm / next-concept / ncm-quantize / ncm-generate / ncm-solve [file]  the NCM coarse-to-fine engine run on the file; its answer under `ncm_telemetry`
+  lume opentpu / tpu / otpu-asm / k-smooth / stream-se / tpu-scoreboard [file]  the OpenTPU systolic accelerator and ISA engine run on the file; its answer under `opentpu_telemetry`
+  lume continuum / nexus / billion-context / acp / ecc-shield / bend-laws / ai-memory / notebook / doory [file]  the Continuum Nexus engines run on the file; their answer under `continuum_telemetry`
+  lume quantum-nexus / quantum-zx / quantum-stabilizer / quantum-qec / quantum-vqe / quantum-uncompute / silq / quizx / stim [circuit]  a circuit file, one gate a line (`h x z s sdg t tdg Q`, `rz Q STEPS`, `cx C T`, `cz C T`, `measure Q`): linear check, adjoint, ZX rewriting with the T count, state vectors compared on two wires; without a file the sample circuit of the engine
   lume chameleon|camaleao|polyglot|ffi-bridge [target_or_file] (or `lume chameleon`) Universal Chameleon Polyglot Interop Engine across 9 ecosystems (`c_abi`, `rust_cdylib`, `python_capi`, `node_napi_wasm`, `go_cshared`, `java_jni`, `dotnet_pinvoke`, `sql_relational`, `openapi_rpc`)
   lume unified-field|ufe|subsea [target]             Unified Field & Subsea/Offshore Engine in `std.gfx` (`ufe_dls_lambda_sq_milli`..`ufe_latency_shedder_step`, `subsea_catenary_top_tension_n`, `subsea_viv_screening_ok`, `subsea_miner_fatigue_safe_ok`, `marine_dnv_daf_floor_milli`, `marine_heavy_lift_feasible_ok`, `subsea_hyperbaric_decompression_safe_ok`, `subsea_well_kill_icp_kpa`, `subsea_b31g_corroded_pipe_safe_ok`)
   lume singularity|ote|transition-engine [target]    2nd-Order Dynamical Transition Engine, Singularity Boundary Omega & Bayes-SPC/CPM/k-Anonymity in `lchameleon.src` (`ote_select_damping_regime`..`ote_diagnose_primary_code`, `spc_beta_binomial_posterior_num`, `spc_cusum_upper_step_milli`, `ops_cpm_total_float_hours`, `analytics_k_anonymity_release_ok`, `analytics_pava_monotonic_pair_hi`)
@@ -2113,10 +2141,22 @@ named by LUME_TEST_BROWSERS.
   lume lumeputer|lumepu|qwenputer [target]           LumePuter & LumePU Weight-Compiled `RV32IM_Zba` + Bignum + Vector/Matrix NPU (`VDOT`/`SMAQA`/`VX VMAT`) & Zero-Drift Gated-DeltaNet RAM Engine in `lchameleon.src` (`lumeputer_swiglu_exact_relu_unit`..`lumeputer_compile_rv32_vx_to_weights_layers`)
   lume run compiler/stage1/lume_llm_core.src         Sovereign 1-Bit/Ternary LLM Core, Liquid LFM3 Audio, Colibri MoE Guard & 3-Tier Router (`31/31` proofs)
   lume run examples/apps/sovereign_llm_router/main.src Sovereign Edge/Local/Cloud LLM Router & Anti-Hallucination Price Oracle (`25/25` proofs)
-  lume os-control / bios-core / web-research / crypto-engine
-  lume sensory-cortex / multimodal / file-indexer / interface / self-build
-  lume wireshark / switch-fabric / scada-ics / modbus / dnp3 / iec104 / iec61850
-  lume gfx / render-3d / scada-hmi / ied-protection / recall / synapse / orchestrate
+    `lume unified-field FILE`: lines `name value` give seven measures of the plant (f32_exponent, l4_to_l2_allowed, dcs_readonly, conduit_parity_a, conduit_parity_b, raft_votes, raft_total), shown in `inputs`; a wrong plant is exit 3
+    `lume qwenputer FILE` (no program to run): compiles the file for the two weight targets and checks the arithmetic of the machine value by value (`machine_checks`)
+  lume os-control <src>    this process measured (pid, peak memory, a child's exit status, a file renamed and read back), the tools of the tree and of the system, what the oracle says of the file
+  lume bios-core <src>     the ring-0 builtins the file uses, the file compiled for every bare-metal target, the firmware and kernel interfaces read on this machine
+  lume web-research <file|url>  words, title and byte-pair merges of a document; a URL is fetched with the curl of the system (exit 3 when it cannot)
+  lume crypto-engine <file>     each line of the file is a transaction: Merkle root, a mined block, a wallet from the digest of the file, a signed payment, a refused second spend
+  lume sensory-cortex <file>    a WAV recording measured (samples, rate, rms, zero crossings), or a text said by the synthesizer and measured the same way
+  lume multimodal <file>   reads the input by its first bytes (text, WAV, PNG, BMP) and says one sentence built from it as a WAV; what the input is not stays null
+  lume file-indexer [file|folder]  name, format and bytes of each entry, counts by format, a digest of the index
+  lume interface "message" the staged modules of this home as requests; the words approve / reject of the message decide the pending ones, written to sanctuary/interface/decisions.jsonl
+  lume wireshark / switch-fabric / scada-ics / modbus / dnp3 / iec104 / iec61850 [file]  a pcap or lines of hex, one frame a line: layers, addresses, the SCADA protocol and what the switch does, per frame; without a file six frames it builds and names
+  lume gfx / render-3d / scada-hmi / ied-protection [file]  lines `name value` set the measures of the relay and of the picture (every value used is in `inputs`): protection elements, projected point, HMI drawing
+  lume synapse / orchestrate <src>  runs the prover, the certifier, the build (lmod, lumec, lasm), lprotect over the assembly of that build and the tests of the file, and answers each under `organs`; writes the result on the bus of the memory; `kept_in_memory` says which answers of this digest the memory holds; a file with nothing to prove passes (0 obligations)
+  These commands answer JSON with the input they read (`input` or `target`: path, bytes, sha256). A check that fails is `"ok":false` and exit 3; a file that is
+  missing is `lume CMD: cannot read PATH`, exit 3. A field the command cannot compute on this machine is null and `unavailable` says what it needs. What they
+  write goes under `~/.lume_sovereign_memory/sanctuary/`, never over a source.
 
 ### Wave 11 Certification Commands (Domains `#112..#115`)
   lume tv <src.src> [--fn <f>] [--exec]      Translation validation (`ltv`): per function, the lowered AST against the x86-64 text `lumec` emitted
@@ -2125,6 +2165,8 @@ named by LUME_TEST_BROWSERS.
                                              2oo2 lockstep: native x86-64 (channel A) against the LumePuter RV32IM monitor (channel B)
   lume safety-envelope --gate                Fault-injection gate of the envelope (bit flips, RAM/register/ROM upsets, WCET, certificate)
   lume lumeputer exec <kernel.src> --fn <f> --args <a,b,..>   Run a kernel on the LumePuter RV32IM monitor alone (no vote, no commit)
+  The gate commands below run from an installation too. `multi-arch-gate` and `synergy-gate` also need programs of the system
+  (QEMU, readelf, nm, addr2line); without them they fail and name the one that is missing.
   lume tv-gate [--stride n]                  Codegen mutation gate: `ltv` must reject every behaviour-changing assembly mutant
   lume soak [--rounds n] [--procs n]         Soak battle: collector stress, OS fault injection, concurrent determinism, hash-chained ledger
   lume prover-fuzz [--n k] [--seed s]        False-theorem fuzzer against `lumec`, `lcaas` and the `lcert` kernel
@@ -2247,7 +2289,7 @@ named by LUME_TEST_BROWSERS.
   lume tv-rt-gate [--stride <n>]             Mutation gate of `ltv_rt` (`tv_rt_gate`)
   lume smt-cert-gate [--require-z3] [--solver <none>] [--chameleon] [--sites <n>] [--corpus <dir>]   Gate of `lsmt` (`smt_cert_gate`; z3 is the ground truth when installed)
   lume lcaas-scale-gate [--full] [--modes <a,b>] [--fams <x,y>] [--reps <k>] [--timeout <ms>] [--lcaas <path>]   Complexity regression gate of `lcaas` (`lcaas_scale_gate`)
-  lume cli-parity                            The command-line parity gate alone (needs a source checkout)
+  lume cli-parity                            The command-line parity gate alone; an installation carries the texts it compares
 
 - **`lstack` (worst-case stack)**: for each `@no_alloc` function, the maximum over every path of the control-flow
   graph of the EMITTED text of the bytes used below the entry `%rsp`, return addresses and callees included; the
@@ -2463,7 +2505,7 @@ print run_lumeputer_demo()
 | `[L0010]` | Link                 | A symbol is defined twice in one image, which would otherwise send calls to the wrong routine. |
 | `[L0002]` | String Escape        | Unknown escape sequence in string literal (valid escapes: `\n`, `\r`, `\t`, `\b`, `\f`, `\0`, `\xHH`, `\'`, `\"`, `\\`, `\{`, `\}`, `\$`). |
 | `[W0002]` | P33 Secret Scanner   | Hardcoded private key/token detected before binary emission; move secrets out of source. |
-| `[W0003]` | Duplicate Name       | One name is defined in two modules of the same program, and it is actually used unqualified where two of them are visible (a local `let`, parameter or match binding of that name is not such a use) (a compile error; fully-qualified uses raise none). Rename one, make one `priv`, or write `module.name` (a module writes its own name the same way: `thismodule.name`). |
+| `[W0003]` | Duplicate Name       | One name is defined in two modules of the same program, and it is actually used unqualified where two of them are visible (a local `let`, parameter or match binding of that name is not such a use) (a compile error; fully-qualified uses raise none). A name the file itself defines is its own there, whatever its imports define; only `use m (name)` of the same name has to be chosen. Rename one, make one `priv`, or write `module.name` (a module writes its own name the same way: `thismodule.name`). |
 | `[W0004]` | f64 Meets int        | An arithmetic operator mixes an f64 and an int (a warning: the int is converted at run time). Write `f64(n)` to say so, or `f64_int(x)` for an int result. |
 | `[W0005]` | Deprecated           | The function is marked `## Deprecated: <message>` (comment directly above it) and is called from another module. It keeps working for at least one whole MINOR release (docs/STABILITY.md); move to the replacement the message names. |
 
