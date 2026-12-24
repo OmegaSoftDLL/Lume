@@ -101,6 +101,10 @@ Since 2026.51.28.
 - `lume manual`, `lume manual --pt` and `lume manual ai` begin with a few lines that begin with `#` and name the version: a program that reads the first line of one of them reads another.
 - The labels of the runtime in the assembly of a program that were common words begin with `__` now. The builtins keep their names.
 
+Told now, for a later version:
+
+- [C0009] will refuse a read at a place that a secret tells also in `ord_at(table, s)`, `buf_get(b, s)` and `list[s]`, as it refuses `at(table, s)` and `slice` now (ledger 754). Make the choice with arithmetic over all the entries.
+
 ## 2026.51.28
 
 Since 2026.51.27.
