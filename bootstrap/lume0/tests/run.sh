@@ -163,7 +163,7 @@ if command -v cc >/dev/null 2>&1; then
     if $BIN run ../../compiler/stage1/compiler_in_core.lume ../../compiler/stage1/modtest.src 2>/dev/null | diff -u ../../tests/conformance/stage1/modtest_core.expected - >/dev/null; then ok "ML-core interpreter: modulo + gcd (regression)"; else bad "ML-core interpreter: modulo + gcd"; fi
     if $BIN run ../../compiler/stage1/compiler_in_core.lume ../../compiler/stage1/esc_test.src 2>/dev/null | diff -u ../../tests/conformance/stage1/esc_test_core.expected - >/dev/null; then ok "ML-core lexer: string escapes (quote, backslash, n, t)"; else bad "ML-core lexer: string escapes"; fi
     # close the loop: the core-written compiler emits a full C program -> cc -> native binary
-    $BIN run ../../compiler/stage1/compiler_in_core.lume ../../compiler/stage1/calc_native.src > "$cgtmp/calc.c" 2>/dev/null
+    $BIN run ../../compiler/stage1/compiler_in_core.lume ../../tests/conformance/stage1/calc_native.src > "$cgtmp/calc.c" 2>/dev/null
     if cc -o "$cgtmp/calc" "$cgtmp/calc.c" 2>/dev/null && "$cgtmp/calc" 2>/dev/null | diff -u ../../tests/conformance/stage1/core_native.expected - >/dev/null; then ok "core-written compiler -> C -> native binary"; else bad "core-written compiler -> native"; fi
     # lumec as a file-driven compiler: read .lume -> write .c -> native binary
     $BIN run ../../compiler/stage1/lumec_main.lume ../../compiler/stage1/sample.lume "$cgtmp/s.c" >/dev/null 2>&1
@@ -238,16 +238,16 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
         if [ -x "$ntmp/blk_$blk" ] && "$ntmp/blk_$blk" 2>/dev/null | diff -u ../../tests/conformance/stage1/$exp.expected - >/dev/null; then ok "no-toolchain: block_cc $blk.blk ($feat) -> native"; else bad "no-toolchain: block_cc $blk.blk ($feat) -> native"; fi
     done
     # the seed (interpreter and code generator) runs the first form of decimal / table / query, kept in tests/conformance: the modules of today use what only lumec knows
-    cat ../../tests/conformance/stage1/seed_decimal.src ../../compiler/stage1/decimal_native.src >"$ntmp/decimal_cat.src"
+    cat ../../tests/conformance/stage1/seed_decimal.src ../../tests/conformance/stage1/decimal_native.src >"$ntmp/decimal_cat.src"
     $BIN run ../../compiler/stage1/compiler_in_core.lume "$ntmp/decimal_cat.src" >"$ntmp/decimal_interp.out" 2>"$ntmp/decimal_interp.err"
     $BIN run ../../compiler/stage1/data_cc.lume "$ntmp/decimal_cat.src" "$ntmp/decimal.s" >"$ntmp/decimal_codegen.out" 2>"$ntmp/decimal_codegen.err"
     seed_exe "$ntmp/decimal.s" "$ntmp/decimal" >"$ntmp/decimal_asm.out" 2>"$ntmp/decimal_asm.err"
     if [ -x "$ntmp/decimal" ] && "$ntmp/decimal" >"$ntmp/decimal_native.out" 2>"$ntmp/decimal_native.err" && diff -u ../../tests/conformance/stage1/decimal_native.expected "$ntmp/decimal_interp.out" >/dev/null && diff -u ../../tests/conformance/stage1/decimal_native.expected "$ntmp/decimal_native.out" >/dev/null; then ok "phase-2 D1: exact decimal literals + scale-aware arithmetic agree in interpreter and native"; else bad "phase-2 D1: exact decimal literals + scale-aware arithmetic"; diff -u ../../tests/conformance/stage1/decimal_native.expected "$ntmp/decimal_interp.out" || true; diff -u ../../tests/conformance/stage1/decimal_native.expected "$ntmp/decimal_native.out" || true; cat "$ntmp/decimal_interp.err" "$ntmp/decimal_codegen.err" "$ntmp/decimal_asm.err" "$ntmp/decimal_native.err"; fi
-    cat ../../tests/conformance/stage1/seed_table.src ../../tests/conformance/stage1/seed_decimal.src ../../compiler/stage1/table_test.src >"$ntmp/table_cat.src"
+    cat ../../tests/conformance/stage1/seed_table.src ../../tests/conformance/stage1/seed_decimal.src ../../tests/conformance/stage1/table_test.src >"$ntmp/table_cat.src"
     $BIN run ../../compiler/stage1/compiler_in_core.lume "$ntmp/table_cat.src" >"$ntmp/table_interp.out" 2>"$ntmp/table_interp.err"
     $BIN run ../../compiler/stage1/data_asm_cc.lume "$ntmp/table_cat.src" "$ntmp/table.s" >"$ntmp/table_codegen.out" 2>"$ntmp/table_codegen.err"
     if gnu_exe "$ntmp/table.s" "$ntmp/table" 2>/dev/null && "$ntmp/table" >"$ntmp/table_native.out" 2>"$ntmp/table_native.err" && diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_interp.out" >/dev/null && diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_native.out" >/dev/null; then ok "phase-2 D2: typed CSV table parsing agrees in interpreter and native"; else bad "phase-2 D2: typed CSV table parsing"; diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_interp.out" || true; diff -u ../../tests/conformance/stage1/table_native.expected "$ntmp/table_native.out" || true; cat "$ntmp/table_interp.err" "$ntmp/table_codegen.err" "$ntmp/table_native.err"; fi
-    cat ../../tests/conformance/stage1/seed_table.src ../../tests/conformance/stage1/seed_decimal.src ../../tests/conformance/stage1/seed_query.src ../../compiler/stage1/query_test.src >"$ntmp/query_cat.src"
+    cat ../../tests/conformance/stage1/seed_table.src ../../tests/conformance/stage1/seed_decimal.src ../../tests/conformance/stage1/seed_query.src ../../tests/conformance/stage1/query_test.src >"$ntmp/query_cat.src"
     $BIN run ../../compiler/stage1/compiler_in_core.lume "$ntmp/query_cat.src" >"$ntmp/query_interp.out" 2>"$ntmp/query_interp.err"
     $BIN run ../../compiler/stage1/data_asm_cc.lume "$ntmp/query_cat.src" "$ntmp/query.s" >"$ntmp/query_codegen.out" 2>"$ntmp/query_codegen.err"
     if gnu_exe "$ntmp/query.s" "$ntmp/query" 2>/dev/null && "$ntmp/query" >"$ntmp/query_native.out" 2>"$ntmp/query_native.err" && diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_interp.out" >/dev/null && diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_native.out" >/dev/null; then ok "phase-2 D3: where/order/join/group queries agree in interpreter and native"; else bad "phase-2 D3: where/order/join/group queries"; diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_interp.out" || true; diff -u ../../tests/conformance/stage1/query_native.expected "$ntmp/query_native.out" || true; cat "$ntmp/query_interp.err" "$ntmp/query_codegen.err" "$ntmp/query_native.err"; fi
@@ -275,9 +275,9 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/esc_native.src "$ntmp/en.s" >/dev/null 2>&1
     if seed_exe "$ntmp/en.s" "$ntmp/en" >/dev/null 2>&1 && "$ntmp/en" 2>/dev/null | diff -u ../../tests/conformance/stage1/esc_native_asm.expected - >/dev/null; then ok "no-toolchain: string escapes (\\n \\t \\\" \\\\) -> native"; else bad "no-toolchain: string escapes -> native"; fi
     # top-level `let` -> globals (visible to fns and prints, shadowed by params / let-in / pattern binds); native must equal the pinned expected AND the interpreter
-    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/toplevel_let.src "$ntmp/tl.s" >/dev/null 2>&1
+    $BIN run ../../compiler/stage1/data_asm_cc.lume ../../tests/conformance/stage1/toplevel_let.src "$ntmp/tl.s" >/dev/null 2>&1
     if seed_exe "$ntmp/tl.s" "$ntmp/tl" >/dev/null 2>&1 && "$ntmp/tl" 2>/dev/null | diff -u ../../tests/conformance/stage1/toplevel_let_asm.expected - >/dev/null; then ok "no-toolchain: top-level let (globals) -> native"; else bad "no-toolchain: top-level let (globals) -> native"; fi
-    if $BIN run ../../compiler/stage1/compiler_in_core.lume ../../compiler/stage1/toplevel_let.src 2>/dev/null | diff -u ../../tests/conformance/stage1/toplevel_let_asm.expected - >/dev/null; then ok "interpreter: top-level let (globals) == native expected"; else bad "interpreter: top-level let (globals) == native expected"; fi
+    if $BIN run ../../compiler/stage1/compiler_in_core.lume ../../tests/conformance/stage1/toplevel_let.src 2>/dev/null | diff -u ../../tests/conformance/stage1/toplevel_let_asm.expected - >/dev/null; then ok "interpreter: top-level let (globals) == native expected"; else bad "interpreter: top-level let (globals) == native expected"; fi
     # read(): one line of stdin. native is fed via a PIPE and via a file; the interpreter (lume0 has no stdin builtin; it reads /dev/stdin) only supports a redirected file and the first line
     printf 'hello\nworld\n' >"$ntmp/in1.txt"
     $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/read_line.src "$ntmp/rl.s" >/dev/null 2>&1
@@ -304,7 +304,7 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
         if ! ( seed_exe "$ntmp/lc.s" "$ntmp/lc" >/dev/null 2>&1 && cat "../../compiler/stage1/${pr%%:*}.src" | "$ntmp/lc" >"$ntmp/lcout.s" 2>/dev/null && seed_exe "$ntmp/lcout.s" "$ntmp/lcout" >/dev/null 2>&1 && "$ntmp/lcout" 2>/dev/null | diff -u "../../tests/conformance/stage1/${pr##*:}.expected" - >/dev/null ); then c6=0; echo "  R6c mismatch: ${pr%%:*}"; fi
     done
     if [ "$c6" = 1 ]; then ok "self-host R6c: lumec (native) reads stdin, compiles {nfib,ev,strtest,modtest,bigints} to native, no C"; else bad "self-host R6c: lumec (native) reads stdin, compiles {nfib,ev,strtest,modtest,bigints} to native, no C"; fi
-    cat ../../compiler/stage1/decimal.src ../../compiler/stage1/decimal_lumec.src >"$ntmp/decimal_lumec.src"
+    cat ../../compiler/stage1/decimal.src ../../tests/conformance/stage1/decimal_lumec.src >"$ntmp/decimal_lumec.src"
     if "$ntmp/lc" <"$ntmp/decimal_lumec.src" >"$ntmp/decimal_lumec.s" 2>/dev/null && seed_exe "$ntmp/decimal_lumec.s" "$ntmp/decimal_lumec" >/dev/null 2>&1 && [ -x "$ntmp/decimal_lumec" ] && "$ntmp/decimal_lumec" 2>/dev/null | diff -u ../../tests/conformance/stage1/decimal_lumec.expected - >/dev/null; then ok "phase-2 D1: lumec parses decimal literals and runs the exact decimal API natively"; else bad "phase-2 D1: lumec decimal literal/API pipeline"; fi
     # escape decoding: lumec (native) must decode string-literal escapes exactly like the oracle (data_asm_cc)
     printf 'fn f() = "a\\nb"\nprint f()' >"$ntmp/esc.src"
@@ -868,7 +868,7 @@ DEPMAIN
     # (without that module `table[T]` belongs to std/data, [P0009]: the programs are built with the module, by the driver)
     LUME_BIN_DIR="$ntmp" ../../lume build ../../compiler/stage1/table_generic.src -o "$ntmp/tg.elf" 2>"$ntmp/tg.err"
     if [ -x "$ntmp/tg.elf" ] && "$ntmp/tg.elf" 2>/dev/null | diff -u ../../tests/conformance/stage1/table_generic_asm.expected - >/dev/null; then ok "phase-2 D2: table[T] annotations type-check generic function results"; else bad "phase-2 D2: table[T] annotations type-check generic function results"; cat "$ntmp/tg.err"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../compiler/stage1/table_generic_bad.src -o "$ntmp/tgbad.elf" 2>"$ntmp/tgbad.err"; tgbad=$?
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/conformance/stage1/table_generic_bad.src -o "$ntmp/tgbad.elf" 2>"$ntmp/tgbad.err"; tgbad=$?
     if [ "$tgbad" != 0 ] && [ ! -e "$ntmp/tgbad.elf" ] && grep -q "has type table\[str\] but parameter 'table' expects table\[int\]" "$ntmp/tgbad.err"; then ok "phase-2 D2: table[T] rejects a mismatched generic row type"; else bad "phase-2 D2: table[T] rejects a mismatched generic row type"; cat "$ntmp/tgbad.err"; fi
     mkdir -p "$ntmp/d3_iso"
     printf 'use decimal\nuse table\nuse query\ntype Customer = record id: int, spend: int, city: str\ntype Order = record id: int, customer_id: int\ntype Joined = record orders_id: int, orders_customer_id: int, customers_id: int, customers_spend: int, customers_city: str\ntype Agg = record city: str, count: int, sum: int\nfn q(table: table[Customer]) = query_where(Customer, table, "spend", ">", 4)\nfn o(table: table[Customer]) = query_order(Customer, table, "spend", "desc")\nfn j(a: table[Order], b: table[Customer]) = query_join(Order, Customer, Joined, a, b, "orders", "customers", "customer_id", "id")\nfn g(table: table[Customer]) = query_group(Customer, Agg, table, "city", "spend")\n' >"$ntmp/d3_iso/d3ok.src"
@@ -2481,7 +2481,7 @@ fi
 
 if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     _e1ok=$(../../lume compile --json --run ../../compiler/stage1/e1_sample.src 2>/dev/null)
-    _e1bad=$(../../lume compile --json ../../compiler/stage1/e1_bad.src 2>/dev/null)
+    _e1bad=$(../../lume compile --json ../../tests/conformance/stage1/e1_bad.src 2>/dev/null)
     if printf '%s' "$_e1ok" | grep -q '"ok":true' && printf '%s' "$_e1ok" | grep -q '"ran":true' && printf '%s' "$_e1ok" | grep -q '"run_exit":0' && printf '%s' "$_e1ok" | grep -q 'stdout":"42' && printf '%s' "$_e1bad" | grep -q '"ok":false' && printf '%s' "$_e1bad" | grep -q 'assertion failed'; then ok "phase-2 E1: lume compile --json emits a structured {ok, asm_lines, stdout} result and reports errors"; else bad "phase-2 E1: compile-as-a-service (lume compile --json)"; fi
 else
     skip "phase-2 E1: compile-as-a-service (not x86_64 Linux/macOS, or under ASan)"
