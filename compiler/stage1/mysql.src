@@ -7,13 +7,14 @@
 ##                                  authority
 ##   mysql_close(db)                mysql_reopen(db) -> {ok, db, err}: the same handle over a new connection
 ##   mysql_query(db, sql, params) -> {ok, cols, rows, changed, id, err, code, num}
-##                                  one statement; params: a list of strings, one for each ? of the text, sent apart from it; cols: the names;
+##                                  one statement; params: a list of values, one for each ? of the text, sent apart from it, each as what it is:
+##                                  an int, a float, a decimal, a bool (1 or 0), a buffer as bytes, None as NULL, a text. cols: the names;
 ##                                  rows: lists of strings (NULL is ""); changed: the rows an UPDATE found, or an INSERT or DELETE changed; id:
 ##                                  the first AUTO_INCREMENT made; code: the SQLSTATE of an error, num: its number in MySQL (1062 = duplicate)
 ##   mysql_query_typed(db, sql, params)            the same, a cell is {t, v}: t "null" "int" "float" "numeric" "text" "bytes" "date" "time"
 ##                                  "datetime" "json" "bit"
-##   mysql_query_args(db, sql, args)               the same as _typed with args made by mysql_null(), mysql_text(s), mysql_int(n),
-##                                  mysql_float(x), mysql_bytes(s). LIMIT ? takes only mysql_int
+##   mysql_query_args(db, sql, args)               the same as _typed. An arg here, in params and in rows is a value, or one made by mysql_null(),
+##                                  mysql_text(s), mysql_int(n), mysql_float(x), mysql_bytes(s). LIMIT ? takes only an int
 ##   mysql_prepared(db, sql, args)  the same; the server keeps the statement ready, by its text (the last 256 of a connection)
 ##   mysql_each(db, sql, args, acc, f) -> {ok, acc, changed, err, code, num}       f(acc, row) for each row as it arrives: an answer larger than
 ##                                  memory
@@ -40,6 +41,7 @@
 use wire
 use text
 use hash
+use dbvalue
 
 ## --- small things ---
 fn mq_rev(xs, acc) = match xs
@@ -430,9 +432,22 @@ fn mysql_text(s) = {k: 253, v: mq_wstr(s)}
 fn mysql_bytes(s) = {k: 252, v: mq_wstr(s)}
 fn mysql_int(n) = {k: 8, v: mq_w64(n)}
 fn mysql_float(x) = {k: 5, v: mq_w64(f64_bits(x))}
+## 246: a number written with its digits. k -1: no column holds it
 fn mq_args(ps) = match ps
     Nil        => Nil
-    Cons(h, t) => Cons(mysql_text(h), mq_args(t))
+    Cons(h, t) => Cons(mq_arg(h, dv_of(h)), mq_args(t))
+fn mq_arg(h, d) =
+    if d.k == "text" then mysql_text(d.s)
+    else if d.k == "int" or d.k == "bool" then mysql_int(dv_int(d))
+    else if d.k == "float" then mysql_float(d.v)
+    else if d.k == "decimal" then {k: 246, v: mq_wstr(d.s)}
+    else if d.k == "bytes" then mysql_bytes(buf_to_str(d.v, 0, buf_len(d.v)))
+    else if d.k == "null" then mysql_null()
+    else if __lume_kind(h) == 3 then {k: h.k, v: h.v}
+    else {k: 0 - 1, v: ""}
+fn mq_argbad(args, i) = match args
+    Nil        => ""
+    Cons(h, t) => if h.k < 0 then dv_refusal("other", i) else mq_argbad(t, i + 1)
 fn mq_nulls(args, k, b) = match args
     Nil        => b
     Cons(h, t) => mq_nulls(t, k + 1, if h.k == 6 then buf_set(b, k / 8, bit_or(buf_get(b, k / 8), bit_shl(1, k % 8))) else b)
@@ -488,19 +503,24 @@ fn mq_run(db, r, args, cell, f, acc) =
     else
         let body = (if n == 0 then "" else buf_to_str(mq_nulls(args, 0, buf_new((n + 7) / 8)), 0, (n + 7) / 8) + chr(1) + mq_types(args) + str_join(mq_vals(args), "")) in
         if mq_command(db, chr(23) + mq_w32(r.n) + chr(0) + mq_w32(1) + body) != 1 then mq_fault(db, mq_w0(), acc) else mq_results(db, 1, cell, f, acc, mq_w0())
-## keep 1: the server keeps the statement; 0: it is dropped, which has no answer
-fn mq_fold(db, sql, args, keep, cell, f, acc) =
+## keep 1: the server keeps the statement, one for each list of types (MySQL gives a place the type of its first value: `select ?` with 5 answers an
+## integer to "5" later); 2: one for every row of many, whose columns say the types; 0: it is dropped, which has no answer
+fn mq_fold(db, sql, values, keep, cell, f, acc) =
     let c = mq_shut(db, sql) in
+    let args = mq_args(values) in
+    let bad = mq_argbad(args, 1) in
     if c.err != "" then
         {ok: 0, acc: acc, w: {mq_w0() with err: c.err, code: c.code}}
+    else if bad != "" then
+        {ok: 0, acc: acc, w: {mq_w0() with err: bad, code: "07006"}}
     else
-        let h = (if keep == 1 then slice(lcs_sha256(sql), 0, 16) else "") in
-        let k = (if keep == 1 then mq_find(db, h, 0, mq_min(mq_g(db, 56), mq_kept())) else 0 - 1) in
+        let h = (if keep == 0 then "" else slice(lcs_sha256(if keep == 1 then sql + chr(0) + mq_types(args) else sql), 0, 16)) in
+        let k = (if keep > 0 then mq_find(db, h, 0, mq_min(mq_g(db, 56), mq_kept())) else 0 - 1) in
         let r = (if k >= 0 then {err: "", code: "", num: 0, n: mq_g(db, 1040 + 32 * k), places: mq_g(db, 1048 + 32 * k)} else mq_prepare(db, sql)) in
         if r.err != "" then
             {ok: 0, acc: acc, w: {mq_w0() with err: r.err, code: r.code, num: r.num}}
         else
-            let z = (if keep == 1 and k < 0 then mq_keep(db, h, r) else 0) in
+            let z = (if keep > 0 and k < 0 then mq_keep(db, h, r) else 0) in
             let o = mq_run(db, r, args, cell, f, acc) in
             let d = (if keep == 0 and mq_live(db) then mq_command(db, chr(25) + mq_w32(r.n)) else 1) in
             o
@@ -508,8 +528,8 @@ fn mq_names(cs) = match cs
     Nil        => Nil
     Cons(h, t) => Cons(h.name, mq_names(t))
 fn mq_answer(o) = {ok: o.ok, cols: mq_names(o.w.cols), rows: if o.ok == 1 then mq_rev(o.acc, Nil) else Nil, changed: o.w.changed, id: o.w.id, err: o.w.err, code: o.w.code, num: o.w.num}
-fn mysql_query(db, sql, params) = mq_answer(mq_fold(db, sql, mq_args(params), 0, mq_plain, mq_gather, Nil))
-fn mysql_query_typed(db, sql, params) = mq_answer(mq_fold(db, sql, mq_args(params), 0, mq_typed, mq_gather, Nil))
+fn mysql_query(db, sql, params) = mq_answer(mq_fold(db, sql, params, 0, mq_plain, mq_gather, Nil))
+fn mysql_query_typed(db, sql, params) = mq_answer(mq_fold(db, sql, params, 0, mq_typed, mq_gather, Nil))
 fn mysql_query_args(db, sql, args) = mq_answer(mq_fold(db, sql, args, 0, mq_typed, mq_gather, Nil))
 fn mysql_prepared(db, sql, args) = mq_answer(mq_fold(db, sql, args, 1, mq_typed, mq_gather, Nil))
 fn mysql_each(db, sql, args, acc, f) =
@@ -520,7 +540,7 @@ fn mysql_many(db, sql, rows) =
     {ok: t.ok, changed: if t.ok == 1 then t.out.changed else 0, err: t.err, code: t.code, num: t.num}
 fn mq_manygo(db, sql, rows, n) = match rows
     Nil        => {ok: 1, err: "", changed: n}
-    Cons(h, t) => let o = mq_fold(db, sql, h, 1, mq_plain, mq_drop, Nil) in if o.ok != 1 then {ok: 0, err: o.w.err, changed: 0} else mq_manygo(db, sql, t, n + o.w.changed)
+    Cons(h, t) => let o = mq_fold(db, sql, h, 2, mq_plain, mq_drop, Nil) in if o.ok != 1 then {ok: 0, err: o.w.err, changed: 0} else mq_manygo(db, sql, t, n + o.w.changed)
 
 ## --- transactions ---
 fn mysql_tx(db, body) = mq_tx(db, "", 1, body)
@@ -606,6 +626,10 @@ fn test_mysql_addresses() =
 fn test_mysql_numbers() =
     (mq_num(chr(252) + chr(44) + chr(1), 0)).v == 300 and (mq_num(mq_wnum(70000), 0)).v == 70000 and (mq_num(mq_wnum(20000000), 0)).v == 20000000 and (mq_num(chr(252) + chr(1), 0)).v == 0 - 2 and (mq_str(chr(5) + "abc", 0)).i == 0 - 1 and
     mq_u64(4294967295, 4294967295) == "18446744073709551615" and mq_u64(2147483648, 0) == "9223372036854775808" and mq_l64(mq_w64(0 - 5), 0) == 0 - 5
+fn mq_t_args(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => str(h.k) + ":" + lcs_hex(h.v) + " " + mq_t_args(t)
+fn test_mysql_values_under_their_types() = mq_t_args(mq_args([5, "5", f64(1), 1.50, true, None, buf_from_str("a\x00"), mysql_int(5), mysql_null(), [1]])) == "8:0500000000000000 253:0135 5:000000000000f03f 246:04312e3530 8:0100000000000000 6: 252:026100 8:0500000000000000 6: -1: "
 fn test_mysql_floats() = mq_f32(1066192077) == "1.1" and mq_f32(1078530011) == "3.1415927" and mq_f32(3212836864) == "-1" and mq_f32(1266679808) == "16777216" and mq_f32(0) == "0" and mq_f64(f64_bits(f64("0.1"))) == "0.1" and mq_f64(f64_bits(f64("3"))) == "3"
 ## the two ways to send a password, against values worked out with another program
 fn test_mysql_passwords() = let nonce = "12345678901234567890" in lcs_hex(mq_native("secret", nonce)) == "0f8b9033e0897c0a8338ebe3dea9010dda47ab56" and lcs_hex(mq_caching("secret", nonce)) == "51ecd6dedbd34d5445c0a190d4f51acf0d23b94db66c91f3f789faa9193751cd" and mq_native("", nonce) == "" and mq_caching("", nonce) == ""

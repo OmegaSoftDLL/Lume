@@ -9,12 +9,15 @@
 ##   pgsql_close(db) -> 1/0        pgsql_reopen(db) -> {ok, db, err}: the same handle over a new connection
 ##   pgsql_exec(db, sql) -> {ok, err, code}       statements without results (several, separated by ;)
 ##   pgsql_query(db, sql, params) -> {ok, cols, rows, changed, err, code}
-##                                                one statement; params: a list of strings for $1 $2 ..., sent apart from the
-##                                                text; rows: lists of strings (NULL is ""); code: the SQLSTATE of an error
+##                                                one statement; params: a list of values for $1 $2 ..., sent apart from the
+##                                                text, each as what it is: an int as int4 (int8 when it is larger), a float
+##                                                as float8, a decimal as numeric, a bool, a buffer as bytea, None as NULL; a
+##                                                text takes the type the server finds for its place; rows: lists of strings (NULL is ""); code: the SQLSTATE of an error
 ##   pgsql_query_typed(db, sql, params)           the same, a cell is {t, v}: t "null" "bool" "int" "float" "numeric"
 ##                                                "text" "bytea" "date" "time" "timestamp" "json" "uuid" "other"
-##   pgsql_query_args(db, sql, args)              the same as _typed with args made by pgsql_null(), pgsql_text(s),
-##                                                pgsql_int(n), pgsql_bool(b), pgsql_bytes(s)
+##   pgsql_query_args(db, sql, args)              the same as _typed. An arg here, in params and in rows is a value, or one made
+##                                                by pgsql_null(), pgsql_text(s), pgsql_int(n), pgsql_bool(b), pgsql_bytes(s),
+##                                                which take the type the server finds for their place
 ##   pgsql_prepared(db, sql, args)                the same; the server keeps the statement ready, by its text
 ##   pgsql_each(db, sql, args, acc, f) -> {ok, acc, changed, err, code}
 ##                                                f(acc, row) for each row as it arrives: an answer larger than memory
@@ -44,6 +47,7 @@
 use tls
 use hash
 use encoding
+use dbvalue
 
 ## --- small things ----------------------------------------------------------------------------------------------------
 fn pq_rev(xs, acc) = match xs
@@ -647,9 +651,58 @@ fn pgsql_text(s) = {null: 0, v: s}
 fn pgsql_int(n) = {null: 0, v: str(n)}
 fn pgsql_bool(b) = {null: 0, v: if b then "t" else "f"}
 fn pgsql_bytes(s) = {null: 0, v: "\\x" + hex_encode(s)}
+## a value as it goes: {null, v, ty}; ty is the type the server reads the same value under when it is written in a statement, 0 when the server
+## finds it. null -1: no column holds it
 fn pq_args(xs) = match xs
     Nil        => Nil
-    Cons(h, t) => Cons({null: 0, v: h}, pq_args(t))
+    Cons(h, t) => Cons(pq_arg(h, dv_of(h)), pq_args(t))
+fn pq_arg(h, d) =
+    if d.k == "text" then {null: 0, v: d.s, ty: 0}
+    else if d.k == "int" then {null: 0, v: d.s, ty: if d.v >= 0 - 2147483648 and d.v <= 2147483647 then 23 else 20}
+    else if d.k == "float" then {null: 0, v: d.s, ty: 701}
+    else if d.k == "decimal" then {null: 0, v: d.s, ty: 1700}
+    else if d.k == "bool" then {null: 0, v: if dv_int(d) == 1 then "t" else "f", ty: 16}
+    else if d.k == "bytes" then {null: 0, v: "\\x" + hex_encode(buf_to_str(d.v, 0, buf_len(d.v))), ty: 17}
+    else if d.k == "null" then {null: 1, v: "", ty: 0}
+    else if __lume_kind(h) == 3 then {null: h.null, v: h.v, ty: 0}
+    else {null: 0 - 1, v: "", ty: 0}
+fn pq_argbad(args, i) = match args
+    Nil        => ""
+    Cons(h, t) => if h.null < 0 then dv_refusal("other", i) else pq_argbad(t, i + 1)
+fn pq_argrows(rows) = match rows
+    Nil        => Nil
+    Cons(h, t) => Cons(pq_args(h), pq_argrows(t))
+fn pq_rowsbad(rows) = match rows
+    Nil        => ""
+    Cons(h, t) => let e = pq_argbad(h, 1) in if e != "" then e else pq_rowsbad(t)
+fn pq_tys(args) = match args
+    Nil        => Nil
+    Cons(h, t) => Cons(if h.null == 1 then 0 - 1 else h.ty, pq_tys(t))
+## one type for a place of many rows; -1: only NULL until now
+fn pq_ty2(a, b) =
+    if a == b or b < 0 then a
+    else if a < 0 then b
+    else if a == 0 or b == 0 then 0
+    else if (a == 23 or a == 20) and (b == 23 or b == 20) then 20
+    else if pq_num(a) and pq_num(b) then (if a == 1700 or b == 1700 then 1700 else 701)
+    else 0
+fn pq_num(a) = a == 23 or a == 20 or a == 701 or a == 1700
+fn pq_tysum(a, b) = match a
+    Nil        => b
+    Cons(h, t) => match b
+        Nil         => a
+        Cons(x, bt) => Cons(pq_ty2(h, x), pq_tysum(t, bt))
+fn pq_tyrows(rows, acc) = match rows
+    Nil        => acc
+    Cons(h, t) => pq_tyrows(t, pq_tysum(pq_tys(h), acc))
+fn pq_tysay(tys, any) = match tys
+    Nil        => any
+    Cons(h, t) => pq_tysay(t, if h > 0 then 1 else any)
+fn pq_tyout(tys) = match tys
+    Nil        => ""
+    Cons(h, t) => pq_i32(if h < 0 then 0 else h) + pq_tyout(t)
+## the types of a Parse: none at all when the server finds every one
+fn pq_types(tys) = if pq_tysay(tys, 0) == 0 then pq_i16(0) else pq_i16(pq_len(tys, 0)) + pq_tyout(tys)
 fn pq_type(oid) =
     if oid == 16 then
         "bool"
@@ -769,7 +822,7 @@ fn pgsql_exec(db, sql) = let o = pq_simple(db, sql, pq_w0()) in {ok: o.ok, err: 
 fn pgsql_describe(db, sql) =
     if not pq_up(db) or pq_has0(sql) then
         {ok: 0, params: Nil, cols: Nil, err: (if pq_has0(sql) then "a zero byte in the statement" else pq_why(db)), code: "08003", at: 0}
-    else if not pq_send(db, pq_parse("", sql) + pq_m("D", "S" + chr(0)) + pq_m("S", "")) then
+    else if not pq_send(db, pq_parse("", sql, Nil) + pq_m("D", "S" + chr(0)) + pq_m("S", "")) then
         (let z = pq_down(db, "the server ended the connection") in {ok: 0, params: Nil, cols: Nil, err: pq_why(db), code: "08006", at: 0})
     else
         let o = pq_loop(db, pq_start(db), 1, pq_plain, pq_drop, Nil, pq_w0()) in
@@ -780,18 +833,20 @@ fn pq_argbytes(xs, acc) = match xs
     Cons(h, t) => pq_argbytes(t, Cons(if h.null == 1 then pq_i32(4294967295) else pq_i32(count(h.v)) + h.v, acc))
 ## Bind (everything as text), Execute (all rows)
 fn pq_bind(name, args) = pq_m("B", chr(0) + pq_z(name) + pq_i16(0) + pq_i16(pq_len(args, 0)) + pq_argbytes(args, Nil) + pq_i16(0))
-fn pq_parse(name, sql) = pq_m("P", pq_z(name) + pq_z(sql) + pq_i16(0))
+fn pq_parse(name, sql, tys) = pq_m("P", pq_z(name) + pq_z(sql) + pq_types(tys))
 fn pq_run1(db, name, parse, sql, args, cell, f, acc) =
-    let text = (if parse == 1 then pq_parse(name, sql) else "") + pq_bind(name, args) + pq_m("D", "P" + chr(0)) + pq_m("E", chr(0) + pq_i32(0)) + pq_m("S", "") in
+    let text = (if parse == 1 then pq_parse(name, sql, pq_tys(args)) else "") + pq_bind(name, args) + pq_m("D", "P" + chr(0)) + pq_m("E", chr(0) + pq_i32(0)) + pq_m("S", "") in
     if not pq_send(db, text) then (let z = pq_down(db, "the server ended the connection") in {ok: 0, acc: acc, w: {pq_w0() with err: pq_why(db), code: "08006"}})
     else pq_loop(db, pq_start(db), 1, cell, f, acc, pq_w0())
-fn pq_fold(db, sql, args, keep, cell, f, acc) =
+fn pq_fold(db, sql, values, keep, cell, f, acc) = let args = pq_args(values) in pq_fold1(db, sql, args, pq_argbad(args, 1), keep, cell, f, acc)
+fn pq_fold1(db, sql, args, bad, keep, cell, f, acc) =
     if not pq_up(db) then {ok: 0, acc: acc, w: {pq_w0() with err: pq_why(db), code: "08003"}}
     else if pq_has0(sql) then {ok: 0, acc: acc, w: {pq_w0() with err: "a zero byte in the statement", code: "22021"}}
     else if pq_len(args, 0) > 65535 then {ok: 0, acc: acc, w: {pq_w0() with err: "more than 65535 values in one statement", code: "54000"}}
+    else if bad != "" then {ok: 0, acc: acc, w: {pq_w0() with err: bad, code: "07006"}}
     else if keep == 1 then pq_kept(db, sql, args, cell, f, acc)
     else pq_run1(db, "", 1, sql, args, cell, f, acc)
-## the statements the server keeps: the name is 16 bytes of the SHA-256 of the text, and the handle has the list of them
+## the statements the server keeps: the name is 16 bytes of the SHA-256 of the text and of the types of its values, and the handle has the list of them
 fn pq_keptat(db, key, i, n) =
     if i >= n then
         0 - 1
@@ -800,7 +855,8 @@ fn pq_keptat(db, key, i, n) =
     else
         pq_keptat(db, key, i + 1, n)
 fn pq_kept(db, sql, args, cell, f, acc) =
-    let key = slice(lcs_sha256(sql), 0, 16) in
+    let ty = pq_types(pq_tys(args)) in
+    let key = slice(lcs_sha256(if count(ty) == 2 then sql else sql + chr(0) + ty), 0, 16) in
     let n = pq_g(db, 24) in
     let k = pq_keptat(db, key, 0, n) in
     let name = (if k < 0 and n >= 256 then "" else "lume_" + hex_encode(key)) in
@@ -814,8 +870,8 @@ fn pq_kept(db, sql, args, cell, f, acc) =
     else
         o
 fn pq_rows(o) = {ok: o.ok, cols: pq_names(o.w.cols), rows: if o.ok == 1 then pq_rev(o.acc, Nil) else Nil, changed: o.w.changed, err: o.w.err, code: o.w.code, constraint: o.w.constraint, at: o.w.at}
-fn pgsql_query(db, sql, params) = pq_rows(pq_fold(db, sql, pq_args(params), 0, pq_plain, pq_gather, Nil))
-fn pgsql_query_typed(db, sql, params) = pq_rows(pq_fold(db, sql, pq_args(params), 0, pq_typed, pq_gather, Nil))
+fn pgsql_query(db, sql, params) = pq_rows(pq_fold(db, sql, params, 0, pq_plain, pq_gather, Nil))
+fn pgsql_query_typed(db, sql, params) = pq_rows(pq_fold(db, sql, params, 0, pq_typed, pq_gather, Nil))
 fn pgsql_query_args(db, sql, args) = pq_rows(pq_fold(db, sql, args, 0, pq_typed, pq_gather, Nil))
 fn pgsql_prepared(db, sql, args) = pq_rows(pq_fold(db, sql, args, 1, pq_typed, pq_gather, Nil))
 fn pgsql_each(db, sql, args, acc, f) =
@@ -844,7 +900,9 @@ fn pgsql_many(db, sql, rows) =
     if pq_has0(sql) then
         {ok: 0, changed: 0, err: "a zero byte in the statement", code: "22021"}
     else
-        pq_txout(pgsql_tx(db, fn(d) => pq_batches(d, rows, pq_parse("", sql), 0)))
+        let xs = pq_argrows(rows) in
+        let bad = pq_rowsbad(xs) in
+        if bad != "" then {ok: 0, changed: 0, err: bad, code: "07006"} else pq_txout(pgsql_tx(db, fn(d) => pq_batches(d, xs, pq_parse("", sql, pq_tyrows(xs, Nil)), 0)))
 
 ## --- COPY ----------------------------------------------------------------------------------------------------------------
 fn pq_copysend(db, text, i) =
@@ -899,7 +957,10 @@ fn pq_idents(xs) = match xs
 fn pq_idents2(xs) = match xs
     Nil        => ""
     Cons(h, t) => ", " + pgsql_ident(h) + pq_idents2(t)
-fn pgsql_copy_rows(db, table, cols, rows) = pgsql_copy_in(db, "copy " + pgsql_ident(table) + " (" + pq_idents(cols) + ") from stdin", pq_cprows(rows, Nil))
+fn pgsql_copy_rows(db, table, cols, values) =
+    let rows = pq_argrows(values) in
+    let bad = pq_rowsbad(rows) in
+    if bad != "" then {ok: 0, changed: 0, err: bad, code: "07006"} else pgsql_copy_in(db, "copy " + pgsql_ident(table) + " (" + pq_idents(cols) + ") from stdin", pq_cprows(rows, Nil))
 ## a name inside quotes; a dot parts the schema from the table
 fn pgsql_ident(name) = "\"" + pq_quote(name, 0, "") + "\""
 fn pq_quote(s, i, acc) =
@@ -1095,6 +1156,14 @@ fn pq_t_items(xs) = match xs
 fn pq_t_arr(s) = let a = pgsql_array(s) in if a.ok != 1 then "refused" else pq_t_items(a.items)
 fn test_arrays() = pq_t_arr("\{a,\"b \\\"c\\\\\",NULL,\"NULL\"}") == "<a><b \"c\\><null><NULL>" and pq_t_arr("\{}") == "" and pq_t_arr("[0:1]=\{1,2}") == "<1><2>" and pq_t_arr("\{\{1,2},\{3,4}" + "}") == "<\{1,2}><\{3,4}>" and pq_t_arr("\{\"a}") == "refused" and pq_t_arr("x") == "refused"
 fn test_copy_text() = pq_cprow([pgsql_text("a\tb\\c\nd"), pgsql_null(), pgsql_int(7)], "") == "a\\tb\\\\c\\nd\t\\N\t7\n" and pq_cprow([pgsql_text("")], "") == "\n"
+fn pq_t_args(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => str(h.null) + "," + h.v + "," + str(h.ty) + " " + pq_t_args(t)
+fn test_values_under_their_types() = pq_t_args(pq_args([5, 3000000000, "5", f64(5) / f64(2), 1.50, true, None, buf_from_str("a\x00"), pgsql_int(5), pgsql_null(), Some(6), [1]])) == "0,5,23 0,3000000000,20 0,5,0 0,2.5,701 0,1.50,1700 0,t,16 1,,0 0,\\x6100,17 0,5,0 1,,0 0,6,23 -1,,0 "
+fn test_one_type_for_many_rows() = pq_t_tys(pq_tyrows(pq_argrows([[None, 1, 1, 1, "a", true], [None, None, 5000000000, 2.5, 1, 1], [None, 2, 1, f64(2), "b", false]]), Nil)) == "-1 23 20 1700 0 0 " and pq_types([0, 0 - 1]) == pq_i16(0) and pq_types([0 - 1, 23]) == pq_i16(2) + pq_i32(0) + pq_i32(23)
+fn pq_t_tys(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => str(h) + " " + pq_t_tys(t)
 fn test_names() = pgsql_ident("a\"b") == "\"a\"\"b\"" and pgsql_ident("s.t") == "\"s\".\"t\"" and pq_chan("a.b") == "\"a.b\""
 fn test_bytes_both_ways() =
     let v = pgsql_bytes("a\x00\xff") in

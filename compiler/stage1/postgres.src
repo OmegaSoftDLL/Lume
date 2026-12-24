@@ -17,7 +17,10 @@
 ##   postgres_open_lib(door, lib, conninfo)               the same over a library the program opened itself
 ##   postgres_exec(db, sql) -> {ok, err}                  statements without results (several, separated by ;)
 ##   postgres_query(db, sql, params) -> {ok, cols, rows, changed, err}
-##                                                        one statement; params is a list of strings bound to $1 $2 ...
+##                                                        one statement; params is a list of values bound to $1 $2 ...,
+##                                                        each as what it is: an int as int4 (int8 when it is larger), a
+##                                                        float as float8, a decimal as numeric, a bool, a buffer as bytea,
+##                                                        None as NULL; a text takes the type the server finds for its place
 ##                                                        (sent apart from the SQL text: nothing is spliced into it);
 ##                                                        cols: list of column names; rows: list of rows, a row is a
 ##                                                        list of strings (NULL is ""); changed: the rows an insert,
@@ -27,6 +30,7 @@
 ##                                                        "uuid" "other"; v is the server's text for the value
 ##   postgres_version(db) -> str                          the server's version ("16.4")
 ##   postgres_close(db) -> 1/0
+use dbvalue
 fn pg_fail(err) = {ok: 0, db: {ok: 0, h: 0, door: {ok: 0}, lib: {ok: 0, h: 0, err: ""}}, err: err}
 fn pg_f(db, name) = (db.door.sym)(db.lib, name)
 fn pg_call(db, name, sig, args) = (db.door.call)(pg_f(db, name), sig, args)
@@ -69,16 +73,34 @@ fn pg_len(xs, n) = match xs
 fn pg_rev(xs, acc) = match xs
     Nil        => acc
     Cons(h, t) => pg_rev(t, Cons(h, acc))
+## the parameters as dv_of tells them, and the first that no column holds
+fn pg_args(params) = match params
+    Nil        => Nil
+    Cons(p, t) => Cons(dv_of(p), pg_args(t))
+fn pg_bad(ds, i) = match ds
+    Nil        => ""
+    Cons(d, t) => if d.k == "other" then dv_refusal(d.k, i) else pg_bad(t, i + 1)
+## the type a parameter is sent under, as the server reads the same value written in a statement; 0: the server finds it
+fn pg_oid(d) = if d.k == "int" then (if d.v >= 0 - 2147483648 and d.v <= 2147483647 then 23 else 20) else if d.k == "float" then 701 else if d.k == "decimal" then 1700 else if d.k == "bool" then 16 else if d.k == "bytes" then 17 else 0
 ## the parameters as C strings; the list keeps every one alive until the call has returned
-fn pg_cstrs(db, params, acc) = match params
+fn pg_cstrs(db, ds, acc) = match ds
     Nil        => pg_rev(acc, Nil)
-    Cons(p, t) => pg_cstrs(db, t, Cons((db.door.cstr)(p), acc))
-fn pg_fill(ptrs, hold, off) = match hold
-    Nil        => off
-    Cons(b, t) => let w = buf_set_u64le(ptrs, off, buf_addr(b)) in pg_fill(ptrs, t, off + 8)
-fn pg_held(hold, n) = match hold
+    Cons(d, t) => pg_cstrs(db, t, Cons(if d.k == "bytes" then d.v else (db.door.cstr)(d.s), acc))
+## ptrs: the addresses (0 is NULL); meta: from 0 the types, from 4 * n the lengths, from 8 * n the forms (1: bytes as they are)
+fn pg_w4(b, off, n) = buf_len(buf_set(buf_set(buf_set(buf_set(b, off, n % 256), off + 1, (n / 256) % 256), off + 2, (n / 65536) % 256), off + 3, n / 16777216))
+fn pg_fill(ptrs, meta, ds, hold, i, n) = match hold
+    Nil        => i
+    Cons(b, t) => match ds
+        Nil         => i
+        Cons(d, dt) =>
+            let a = buf_set_u64le(ptrs, 8 * i, if d.k == "null" then 0 else buf_addr(if d.k == "bytes" and buf_len(b) == 0 then ptrs else b)) in
+            let m = pg_w4(meta, 4 * i, pg_oid(d)) + pg_w4(meta, 4 * (n + i), if d.k == "bytes" then buf_len(b) else 0) + pg_w4(meta, 4 * (2 * n + i), if d.k == "bytes" then 1 else 0) in
+            pg_fill(ptrs, meta, dt, t, i + 1, n)
+fn pg_held(ds, hold, n) = match hold
     Nil        => n
-    Cons(b, t) => pg_held(t, n + buf_len(b))
+    Cons(b, t) => match ds
+        Nil         => n
+        Cons(d, dt) => pg_held(dt, t, if d.k == "bytes" or buf_len(b) > 0 then n + 1 else n)
 fn pg_type_name(oid) =
     if oid == 16 then "bool"
     else if oid == 20 or oid == 21 or oid == 23 or oid == 26 then "int"
@@ -128,16 +150,21 @@ fn pg_query(db, sql, params, typed) =
     if db.ok != 1 or db.h == 0 then
         pg_qfail("the database is not open")
     else
-        let n = pg_len(params, 0) in
-        let hold = pg_cstrs(db, params, Nil) in
-        let ptrs = buf_new(8 * n + 8) in
-        let filled = pg_fill(ptrs, hold, 0) in
-        let text = (db.door.cstr)(sql) in
-        let res = pg_call(db, "PQexecParams", "iiiwiiiiw", [db.h, buf_addr(text), n, 0, (if n == 0 then 0 else buf_addr(ptrs)), 0, 0, 0]) in
-        if buf_len(text) == 0 or filled != 8 * n or pg_held(hold, 0) < n or buf_len(ptrs) != 8 * n + 8 then
-            pg_qfail("out of memory")
-        else
-            pg_result(db, res, typed)
+        let ds = pg_args(params) in
+        let bad = pg_bad(ds, 1) in
+        if bad != "" then pg_qfail("bind: " + bad) else pg_run(db, sql, ds, pg_len(ds, 0), typed)
+fn pg_run(db, sql, ds, n, typed) =
+    let hold = pg_cstrs(db, ds, Nil) in
+    let ptrs = buf_new(8 * n + 8) in
+    let meta = buf_new(12 * n + 8) in
+    let filled = pg_fill(ptrs, meta, ds, hold, 0, n) in
+    let text = (db.door.cstr)(sql) in
+    let ma = (if n == 0 then 0 else buf_addr(meta)) in
+    let res = pg_call(db, "PQexecParams", "iiiwiiiiw", [db.h, buf_addr(text), n, ma, (if n == 0 then 0 else buf_addr(ptrs)), (if n == 0 then 0 else ma + 4 * n), (if n == 0 then 0 else ma + 8 * n), 0]) in
+    if buf_len(text) == 0 or filled != n or pg_held(ds, hold, 0) < n or buf_len(ptrs) != 8 * n + 8 or buf_len(meta) != 12 * n + 8 then
+        pg_qfail("out of memory")
+    else
+        pg_result(db, res, typed)
 fn postgres_query(db, sql, params) = pg_query(db, sql, params, 0)
 fn postgres_query_typed(db, sql, params) = pg_query(db, sql, params, 1)
 fn postgres_exec(db, sql) =

@@ -1,12 +1,17 @@
 ## sqlite.src -- SQLite through the chameleon (`use std/sqlite`): the real SQLite library of the system, not a
 ## reimplementation. One module for every system: it is written against a chameleon door value.
 ##     Linux:    use std/cabi      ... sqlite_open(cabi_door(), "app.db")          (libsqlite3.so.0)
+##     macOS:    use std/cabi      ... sqlite_open(cabi_door(), "app.db")          (/usr/lib/libsqlite3.dylib)
 ##     Windows:  use lchameleon    ... sqlite_open(chameleon_door(), "app.db")     (System32\winsqlite3.dll)
 ##
 ##   sqlite_open(door, path) -> {ok, db, err}            path of the database file (created when absent), ":memory:"
 ##   sqlite_open_lib(door, lib, path)                    the same over a library the program opened itself (a pinned one)
 ##   sqlite_exec(db, sql) -> {ok, err}                   statements without results (several, separated by ;)
-##   sqlite_query(db, sql, params) -> {ok, cols, rows, err}   one statement; params is a list of strings bound to ?1 ?2 ...
+##   sqlite_query(db, sql, params) -> {ok, cols, rows, err}   one statement; params is a list of values bound to ?1 ?2 ..., each
+##                                                       as what it is: an int as INTEGER, a float and a decimal as REAL,
+##                                                       a bool as 1 or 0, a buffer as BLOB, None as NULL, a text as TEXT.
+##                                                       A number written as a text stays a text: `n + 0 > ?1` compares
+##                                                       with it as text, and no number is greater than a text
 ##                                                       cols: list of column names; rows: list of rows, a row is a
 ##                                                       list of strings (NULL is "")
 ##   sqlite_query_typed(db, sql, params)                 the same, a cell is {t, v}: t "null" "int" "float" "text" "blob"
@@ -15,8 +20,9 @@
 ##   sqlite_last_id(db) -> int                           rowid of the last insert
 ##   sqlite_version(db) -> str
 ##   sqlite_close(db) -> 1/0
+use dbvalue
 fn sq_fail(err) = {ok: 0, db: {ok: 0, h: 0, door: {ok: 0}, lib: {ok: 0, h: 0, err: ""}}, err: err}
-fn sq_lib_path(door) = if door.os == "windows" then os_getenv("SystemRoot") + chr(92) + "System32" + chr(92) + "winsqlite3.dll" else "libsqlite3.so.0"
+fn sq_lib_path(door) = if door.os == "windows" then os_getenv("SystemRoot") + chr(92) + "System32" + chr(92) + "winsqlite3.dll" else if door.os == "macos" then "/usr/lib/libsqlite3.dylib" else "libsqlite3.so.0"
 fn sq_f(db, name) = (db.door.sym)(db.lib, name)
 fn sq_call(db, name, sig, args) = (db.door.call)(sq_f(db, name), sig, args)
 fn sq_errmsg(db) = (db.door.str_at)(sq_call(db, "sqlite3_errmsg", "ii", [db.h]), 2048)
@@ -45,10 +51,34 @@ fn sqlite_version(db) = if db.ok != 1 then "" else (db.door.str_at)(sq_call(db, 
 fn sq_rev(xs, acc) = match xs
     Nil        => acc
     Cons(h, t) => sq_rev(t, Cons(h, acc))
-## bind every parameter as text (SQLITE_TRANSIENT = -1: SQLite copies it before the call returns)
+## every parameter under its own type (SQLITE_TRANSIENT = -1: SQLite copies a text or a blob before the call returns); "" or what is wrong
 fn sq_bind(db, st, params, i) = match params
-    Nil        => 0
-    Cons(p, t) => let b = (db.door.cstr)(p) in let rc = sq_call(db, "sqlite3_bind_text", "wiwiwi", [st, i, buf_addr(b), count(p), 0 - 1]) in if rc != 0 or buf_len(b) == 0 then rc + 1000 else sq_bind(db, st, t, i + 1)
+    Nil        => ""
+    Cons(p, t) => let e = sq_bind1(db, st, dv_of(p), i) in if e != "" then e else sq_bind(db, st, t, i + 1)
+fn sq_bind1(db, st, d, i) =
+    if d.k == "text" then
+        let b = (db.door.cstr)(d.s) in
+        let rc = sq_call(db, "sqlite3_bind_text", "wiwiwi", [st, i, buf_addr(b), count(d.s), 0 - 1]) in
+        if buf_len(b) == 0 then "out of memory" else sq_bound(db, rc)
+    else if d.k == "int" or d.k == "bool" then
+        sq_bound(db, sq_call(db, "sqlite3_bind_int64", "wiwi", [st, i, dv_int(d)]))
+    else if d.k == "float" then
+        sq_bound(db, sq_call(db, "sqlite3_bind_double", "wiwd", [st, i, f64_bits(d.v)]))
+    else if d.k == "decimal" and (dv_decimal_f64(d.s)).ok == 1 then
+        sq_bound(db, sq_call(db, "sqlite3_bind_double", "wiwd", [st, i, f64_bits((dv_decimal_f64(d.s)).x)]))
+    else if d.k == "null" then
+        sq_bound(db, sq_call(db, "sqlite3_bind_null", "wiw", [st, i]))
+    else if d.k == "bytes" then
+        sq_blob(db, st, d.v, i)
+    else
+        dv_refusal(d.k, i)
+## one byte more, so that a blob with nothing in it has an address and is not NULL
+fn sq_blob(db, st, b, i) =
+    let c = buf_new(buf_len(b) + 1) in
+    let n = buf_copy(c, 0, b, 0, buf_len(b)) in
+    let rc = sq_call(db, "sqlite3_bind_blob", "wiwiwi", [st, i, buf_addr(c), buf_len(b), 0 - 1]) in
+    if buf_len(c) == 0 then "out of memory" else sq_bound(db, rc)
+fn sq_bound(db, rc) = if rc == 0 then "" else sq_errmsg(db)
 fn sq_cols(db, st, i, n, acc) = if i >= n then sq_rev(acc, Nil) else sq_cols(db, st, i + 1, n, Cons((db.door.str_at)(sq_call(db, "sqlite3_column_name", "iiw", [st, i]), 1024), acc))
 fn sq_type_name(t) = if t == 1 then "int" else if t == 2 then "float" else if t == 3 then "text" else if t == 4 then "blob" else "null"
 fn sq_cell_text(db, st, i) = let p = sq_call(db, "sqlite3_column_text", "iiw", [st, i]) in let n = sq_call(db, "sqlite3_column_bytes", "wiw", [st, i]) in if p == 0 or n <= 0 then "" else let b = (db.door.bytes_at)(p, n) in buf_to_str(b, 0, n)
@@ -65,15 +95,16 @@ fn sq_query(db, sql, params, typed) =
         let st = buf_get_u64le(ps, 0) in
         if rc != 0 or st == 0 or buf_len(text) == 0 then
             sq_qfail(sq_errmsg(db))
-        else if sq_bind(db, st, params, 1) != 0 then
-            (let e = sq_errmsg(db) in let f = sq_call(db, "sqlite3_finalize", "wi", [st]) in sq_qfail("bind: " + e))
         else
-            let n = sq_call(db, "sqlite3_column_count", "wi", [st]) in
-            let cols = sq_cols(db, st, 0, n, Nil) in
-            let r = sq_rows(db, st, n, typed, Nil) in
-            let e = (if r.rc == 101 then "" else sq_errmsg(db)) in
-            let f = sq_call(db, "sqlite3_finalize", "wi", [st]) in
-            if r.rc == 101 then {ok: 1, cols: cols, rows: r.rows, err: ""} else sq_qfail(e)
+            let bad = sq_bind(db, st, params, 1) in
+            if bad != "" then (let f = sq_call(db, "sqlite3_finalize", "wi", [st]) in sq_qfail("bind: " + bad)) else sq_ran(db, st, typed)
+fn sq_ran(db, st, typed) =
+    let n = sq_call(db, "sqlite3_column_count", "wi", [st]) in
+    let cols = sq_cols(db, st, 0, n, Nil) in
+    let r = sq_rows(db, st, n, typed, Nil) in
+    let e = (if r.rc == 101 then "" else sq_errmsg(db)) in
+    let f = sq_call(db, "sqlite3_finalize", "wi", [st]) in
+    if r.rc == 101 then {ok: 1, cols: cols, rows: r.rows, err: ""} else sq_qfail(e)
 fn sqlite_query(db, sql, params) = sq_query(db, sql, params, 0)
 fn sqlite_query_typed(db, sql, params) = sq_query(db, sql, params, 1)
 fn sqlite_exec(db, sql) =

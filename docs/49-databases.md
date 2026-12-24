@@ -10,11 +10,14 @@ use std/pgsql
 
 let o = pgsql_open(os_getenv("DATABASE_URL"), 10000)
 let made = pgsql_exec(o.db, "create table if not exists person(id serial primary key, name text, age int)")
-let put = pgsql_query(o.db, "insert into person(name, age) values ($1, $2) returning id", ["Ana", "41"])
-let q = pgsql_query(o.db, "select name, age from person where age > $1", ["40"])
+let put = pgsql_query(o.db, "insert into person(name, age) values ($1, $2) returning id", ["Ana", 41])
+let q = pgsql_query(o.db, "select name, age from person where age > $1", [40])
 print if q.ok == 1 then str(q.rows) else q.err
 ```
 
+- **A value goes as what it is**: `["Ana", 41, true, None, 2.5, buf]` are a text, an integer, a bool, NULL, a number and bytes (std/dbvalue; the
+  same in `sqlite`, `mysql`, `duckdb` and `postgres`). A number written as a text stays a text: PostgreSQL reads it from its place, SQLite compares it
+  as a text, and there no number is greater than a text. `pgsql_int` and the like say a type by name.
 - **Values never enter the SQL text.** `$1 $2` are sent apart. Names of tables and columns that come from outside go
   through `pgsql_ident`.
 - **Errors** are answers, not stops: `ok` 0, `err` the server's message, `code` its SQLSTATE (`23505` is a duplicate key).
@@ -44,8 +47,8 @@ value.
 use std/mysql
 
 fn pay(db) =
-    let a = mysql_query(db, "update accounts set cents = cents - ? where id = ?", ["500", "1"]) in
-    let b = mysql_query(db, "update accounts set cents = cents + ? where id = ?", ["500", "2"]) in
+    let a = mysql_query(db, "update accounts set cents = cents - ? where id = ?", [500, 1]) in
+    let b = mysql_query(db, "update accounts set cents = cents + ? where id = ?", [500, 2]) in
     {ok: if a.changed == 1 and b.changed == 1 then 1 else 0, err: a.err + b.err}
 fn main_() =
     let o = mysql_open("mysql://root@localhost/shop", 10000) in
@@ -57,7 +60,7 @@ print main_()
 - The address is `mysql://user:password@host:3306/shop`, `mysqls://` with TLS 1.3, or `mysql://user@/run/mysqld/mysqld.sock?db=shop`. Another
   computer needs TLS; `?tls=off` gives it up on purpose, `?roots=FILE` names a private authority.
 - The text of a statement and its values travel apart. `mysql_query` gives strings (NULL is `""`), `mysql_query_typed` cells `{t, v}`,
-  `mysql_query_args` takes typed values (`LIMIT ?` wants `mysql_int`). `mysql_each` reads an answer larger than memory row by row.
+  `mysql_query_args` takes typed values; `LIMIT ?` wants a number, not a text. `mysql_each` reads an answer larger than memory row by row.
 - An UPDATE counts the rows it found, also those that had the value already.
 - CREATE, ALTER, DROP and the like end a transaction in MySQL, and so does a deadlock. What the body of `mysql_tx` does after that is refused,
   and the answer says why. `mysql_tx_level(db, level, tries, body)` runs it again after a deadlock or a wait for a lock that ended.
@@ -65,7 +68,8 @@ print main_()
 - The server cannot ask this client for a file (LOAD DATA LOCAL is refused), and gets the password whole only under TLS or a unix socket.
 
 Run on 2026-12-17 with MySQL 8.4.13 on Linux: `mysql_ok.src`, 19 tests (every type, the three ways to log in, TLS 1.3, a deadlock between two
-programs, a statement cut short, 19 MB in one value). **Not run:** MariaDB and Percona, a real server from Windows or macOS.
+programs, a statement cut short, 19 MB in one value). On 2026-12-24 from Windows, against the same server on another
+system: 18 tests, without TLS and the unix socket. **Not run:** MariaDB and Percona, a real server from macOS.
 
 ## Migrations: `lume db`
 

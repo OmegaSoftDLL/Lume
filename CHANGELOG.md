@@ -26,6 +26,10 @@ From LumeSCADA (ledger 670 to 675), run on Windows:
 - A name error, and an error in the `{..}` of a text, is told with its file and line in every program (ledger 712, 713). The manual has the rule of the holes of a text (ledger 714).
 
 - `use std/wasmrun` (ledger 588): WebAssembly modules of others run inside a program, by a machine written in Lume, with limits of instructions, time, memory, table and depth of calls. WebAssembly 2.0 without vectors; functions of the program as imports, several instances linked, programs of WASI preview 1 (`wasi_run`) with their arguments, clocks, random bytes and three streams. The official tests (89 files): 27275 passed, 0 failed; 12200 random modules give what Node 24 gives. A program by Go runs. docs/66, examples/topics/12_plugins.src.
+From LumeClaw (ledger 564, 571, 574 to 581):
+- A parameter of a database goes as what it is (ledger 576): std/sqlite bound every one as TEXT, and `n + 0 > ?1` was false for every number. `[18, "Ana", 2.5, true, None, buffer]` is an INTEGER, a TEXT, a REAL, 1, NULL and a BLOB; the same in std/pgsql, std/postgres, std/mysql and std/duckdb (std/dbvalue). `pgsql_query_args`, `_prepared`, `_each`, `_many`, `pgsql_copy_rows` and their `mysql_` forms take plain values beside `pgsql_int(n)` and the like. A text is bound as before.
+- std/sqlite opens the SQLite of macOS. A pinned set with a library that needs a framework of macOS (libpq needs LDAP) opens again.
+- `"{count()}"` in the header of a `report` was refused with [P0002].
 
 From LumeDesk (ledger 715, 716):
 
