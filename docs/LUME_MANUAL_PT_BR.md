@@ -129,6 +129,22 @@ Em um arquivo `.src`, tudo no nivel de topo deve ser uma das seguintes declaraco
   As duas verificacoes tambem olham dentro dos furos de um texto interpolado.
 - `use std/NOME` nomeia o modulo NOME da biblioteca padrao mesmo quando o projeto tem um NOME.src (`use std/h264`).
 
+## 2.1.2 Texto: Furos `{...}` e Texto Cru `r"..."`
+- Todo texto entre aspas tem furos, com ou sem o `f` na frente: `"n={n}"`, `f"n={n}"` e `"n=${n}"` dao o mesmo
+  texto. O `$` na frente de um furo some, entao um texto de shell ou JavaScript com `${NOME}` pede a variavel NOME.
+- Um `{` comeca um furo quando vem logo depois uma letra, um digito, `(` ou `[` e nao ha `:`, `;`, aspas, `#`, `$`, `@`, barra
+  invertida ou fim de linha antes do `}`. Um furo e uma expressao: `"{r.a} {x + 1} {str(x)}"`. Pode ter formato: `"{x:>5}"`.
+- O que fica como esta escrito: `"{}"`, `"{ }"`, `"{ x }"` (espaco depois da chave), `"{a: 1}"`, `"{x;y}"`, `"${secret:"`, `"$5"`, uma chave
+  que nunca fecha, e JSON com as aspas dele: `"{\"a\": 1}"`. Em `"{\"k\": {x}}"` o `{x}` de dentro e um furo.
+- O que surpreende: `"${secret:X}"` e um furo (`X` e formato, `secret` e nome: [R0200] quando ele nao existe), e tambem `"{SELECT}"`,
+  `"{a b}"` e o `"{0,3}"` de um padrao ([P0002]: nao e expressao).
+- Uma chave do proprio texto: `"{{x}}"`, `"\{x\}"` e `"\${x}"` escrevem {x}, {x} e $5 quando x = 5.
+- `r"..."` e cru: sem furos e sem escapes, cada caractere e ele mesmo. E a forma para SQL, modelos de JSON, expressoes regulares
+  e formatos de outros sistemas: `r"SELECT * FROM t WHERE id = {id}\n"`. Termina na primeira aspa; `r"""..."""` tambem e
+  cru e aceita aspas e varias linhas.
+- `"""..."""` (sem o r) pode ocupar varias linhas e tem furos.
+
+
 ## 2.2 Expressoes, Desestruturacao e Operadores Ergonomicos (DX 10/10)
 - **Lacos**: `for i in lo..hi with acc = init do corpo` e o ultimo valor de `acc`; `corpo` e o proximo valor, `hi` fica de fora.
   `for x in xs with acc = 0 do acc + x` percorre uma lista, `with (a, b) = (0, 1)` guarda dois valores, e sem `with` o
@@ -1404,7 +1420,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
      modulo que importa WASI o recebe sem argumentos, sem ambiente e sem pasta, qualquer outro import e recusado;
      um resultado `i64` alem de 2^53 vem como texto JSON. A funcao `_start` roda um programa WASI (por exemplo um
      feito por `lume build --target wasm32-wasi`): o array JSON sao os argumentos dele e a resposta e
-     `{"exit": codigo, "out": texto}`.
+     `{"exit": codigo, "out": texto}`. Sem Node, com limites de trabalho, tempo e memoria e com funcoes suas
+     como imports: `use std/wasmrun` (docs/66-webassembly-plugins.md).
      SESSOES, um runtime mantido vivo para varias chamadas (`python node javascript typescript dotnet java perl ruby php lua r julia wasm`):
      `let s = chameleon_session_open(ling)` -> `ok, err`; `chameleon_session_call(s, alvo, funcao, args_json,
      limite_ms)` -> `ok, result, err` como `chameleon_call`; `chameleon_session_close(s)` (uma vez). O que um modulo
@@ -1605,7 +1622,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   - **`LatencyMonitor` Deterministico de 1 kHz com Histerese de 100 Ciclos:** `ufe_latency_shedder_step`
     descarta carga nao-critica imediatamente em caso de estouro de janela e exige 100 ciclos
     consecutivos limpos a 1 kHz antes de restaurar a carga.
-  - **Catenaria Submarina, VIV, Heavy-Lift DAF, Buhlmann ZH-L16C, Controle de Poco e ASME B31G (Onda 3):**
+  - **Catenaria Submarina, VIV, Heavy-Lift DAF, Buhlmann ZH-L16C, Controle de Poco e ASME B31G:**
     `subsea_catenary_top_tension_n`, `subsea_catenary_tdp_bend_ok`,
     `subsea_combined_longitudinal_stress_ok` (`DNV-OS-F101`), `subsea_viv_screening_ok` (`DNV-RP-F105`),
     `subsea_miner_fatigue_safe_ok` (`DNV-RP-C203`), `marine_dnv_daf_floor_milli` &
@@ -1631,16 +1648,16 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     (Amostragem $\to$ Atraso/Fronteira $\to$ Ganho $\to$ Inercia):
     `NYQ-ALIAS` $\to$ `NYQ-LIMIT` $\to$ `OMEGA-CROSS` $\to$ `PF-LOW` $\to$ `MF-LOW` $\to$
     `CASCADE-DEEP` $\to$ `ZETA-LOW` $\to$ `ZETA-HIGH` $\to$ `QAMP-HIGH` / `TUNED`.
-  - **SPC Empirical-Bayes Beta-Binomial, CUSUM Bilateral, Folga CPM e PAVA $k$-Anonymous (Onda 3):**
+  - **SPC Empirical-Bayes Beta-Binomial, CUSUM Bilateral, Folga CPM e PAVA $k$-Anonymous:**
     `spc_beta_binomial_posterior_num`, `spc_cusum_upper_step_milli`, `ops_cpm_total_float_hours`,
     `analytics_k_anonymity_release_ok` ($k \ge 5$), e `analytics_pava_monotonic_pair_hi`.
-  - **Motor Tensorial Ponto-Flutuante / Posit-Quire, `QF_FP_Interval` e Assimilador Autonomo de Ecossistemas (Onda 4):**
+  - **Motor Tensorial Ponto-Flutuante / Posit-Quire, `QF_FP_Interval` e Assimilador Autonomo de Ecossistemas:**
     `fp_bf16_is_finite_ok`, `fp_fp16_is_finite_ok`, `fp_quire_exact_dot_accum` (lei de associatividade `Posit-Quire`),
     `fp_interval_add_lo` & `fp_interval_add_hi` (lei de envolvimento `QF_FP_Interval`),
     `fp_tensor_core_mma_m16n8k16_waves` & `fp_flash_attention_o1_sram_tiles` (Tensor Cores GPU PTX/SPIR-V),
     `pkg_assimilate_purity_gate_ok` (bloqueio de backdoor de supply-chain), e
     `pkg_omni_stdlib_btree_split_mid` & `pkg_omni_stdlib_mvcc_visibility_ok` (`Omni-Stdlib` ACID B+Tree/MVCC).
-  - **LumePuter & LumePU VM Neural Compilada nos Pesos `RV32IM_Zba` + Bignum + NPU Vetorial/Matricial (`VDOT`/`SMAQA`/`VX VMAT`) & RAM `Gated DeltaNet` Deriva Zero (Onda 5, `lume lumeputer` / `lume lumepu` / `lume qwenputer`, Integrado nos 17 Modulos Core e 104 Dominios Autonomos):**
+  - **LumePuter & LumePU VM Neural Compilada nos Pesos `RV32IM_Zba` + Bignum + NPU Vetorial/Matricial (`VDOT`/`SMAQA`/`VX VMAT`) & RAM `Gated DeltaNet` Deriva Zero (`lume lumeputer` / `lume lumepu` / `lume qwenputer`, Integrado nos 17 Modulos Core e 104 Dominios Autonomos):**
     `lumeputer_swiglu_exact_relu_unit` (`SiLU(k * b) -> ReLU` para $k \ge 18$),
     `lumeputer_ballast_rmsnorm_guard_ok` (imunidade de absorcao `RMSNorm` `B = 10000`),
     `lumeputer_deltanet_ram_step_exact` (escrita exata `beta = 1` e retencao `beta = 0` com `0%` de deriva BF16),
@@ -1653,25 +1670,25 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     `lume_driver.src`, `lcli.src`, `linteractive.src`, `lmanual.src`, `lume_llm_core.src`,
     `lume_opentpu_engine.src`, `lume_ncm_engine.src`, `lume_continuum_nexus_engine.src`, `claude_audit_gate.src`)
     mais o Evoluidor Autonomo 24/7 de 104 Dominios Soberanos (`#0..#103`, passo coprimo `43 mod 104`).
-  - **Onda 6 Compilador `.lweights` de Pilha Recursiva `LumePuter`, Prover de Lacos Octagono/Intervalo Relacional e Cache Incremental de Assinatura de Interface v2:**
+  - **Compilador `.lweights` de Pilha Recursiva `LumePuter`, Prover de Lacos Octagono/Intervalo Relacional e Cache Incremental de Assinatura de Interface v2:**
     `lumeputer_stack_push_frame_sp` & `lumeputer_compile_src_bundle_lweights` (pilha recursiva `SP` e empacotamento `.lweights` multi-funcao),
     `prover_octagon_transitive_upper` & `prover_loop_ranking_steps_remaining` (dominio abstrato Octagono/Intervalo relacional e funcao de ranking de terminacao de lacos),
     e `incremental_module_iface_digest` & `incremental_can_reuse_downstream_mod` (Cache Incremental Universal v2 baseado em assinatura de interface sem recompilar dependentes).
-  - **Onda 7 Trap/CSR `LumePuter` (`ecall`/`mret`) & Verificador `lcert` nos Pesos, Prover Dual de Farkas + Bit-Shift e Guarda de Epoca de Arena de Callback FFI + Reparo Fuzzy:**
+  - **Trap/CSR `LumePuter` (`ecall`/`mret`) & Verificador `lcert` nos Pesos, Prover Dual de Farkas + Bit-Shift e Guarda de Epoca de Arena de Callback FFI + Reparo Fuzzy:**
     `lumeputer_ecall_save_mepc`, `lumeputer_mret_restore_pc` & `lumeputer_inweights_lcert_check` (roundtrip de interrupcao `ecall`/`mret` CSR e verificacao `lcert` dentro dos pesos),
     `prover_farkas_dual_rhs_sum`, `prover_farkas_unsat_witness_ok` & `prover_bitshift_shl_exact_bound` (testemunha dual de contradicao linear pelo Lema de Farkas e limites exatos de deslocamento de bits),
     e `ffi_callback_arena_epoch_safe`, `diag_fuzzy_repair_distance_score` & `diag_fuzzy_repair_suggest_ok` (`#334` guarda de epoca de arena em callbacks FFI e `#407` reparo fuzzy de simbolos/aridade).
-  - **Onda 8 Otimizador Industrial SSA/Chaitin/AVX-512, Ponte FFI `io_uring` Zero-Copy, Provador Nao-Linear Horner/Grafo Indutivo e Auto-Evoluidor Estrutural de Passes:**
+  - **Otimizador Industrial SSA/Chaitin/AVX-512, Ponte FFI `io_uring` Zero-Copy, Provador Nao-Linear Horner/Grafo Indutivo e Auto-Evoluidor Estrutural de Passes:**
     `ssa_chaitin_register_spill_cost`, `ssa_interprocedural_inline_gain` & `avx512_autovec_loop_speedup_lanes` (alocacao de registradores Chaitin-Briggs $K$-coloravel com zero spill, inlining interprocedural e auto-vetorizacao AVX-512 de 8 pistas),
     `ffi_auto_header_abi_layout_ok` & `io_uring_zero_copy_ring_submit` (verificacao automatica de ABI C/OS/CUDA e anel de submissao DMA zero-copy `io_uring`/IOCP),
     `prover_nonlinear_horner_lower_bound` & `prover_inductive_graph_dag_rank_ok` (limitacao polinomial nao-linear de Horner/Bernstein e prova indutiva de aciclicidade de grafos DAG),
     e `compiler_pass_evolve_verified_promote` (auto-evolucao estrutural de passes do compilador validada por equivalencia `QF_LIA` e reducao estrita de WCET).
-  - **Onda 9 Emissao Real de Codigo de Maquina VEX/EVEX SIMD (`AVX2`/`AVX-512`), Syscalls Reais de Kernel `io_uring` (`425`/`426`/`427`), Provador Quadratico AST Nativo `x * x` de Horner e Pre-Processador Industrial de Headers `.h` (`--preprocess`):**
+  - **Emissao Real de Codigo de Maquina VEX/EVEX SIMD (`AVX2`/`AVX-512`), Syscalls Reais de Kernel `io_uring` (`425`/`426`/`427`), Provador Quadratico AST Nativo `x * x` de Horner e Pre-Processador Industrial de Headers `.h` (`--preprocess`):**
     `simd_add4_i64`, `simd_sub4_i64`, `simd_xor4_i64` & `vex_simd_hardware_add4_sum` (codificacao real VEX `%ymm0..%ymm15` e EVEX `%zmm0..%zmm15` em `lasm.src` + SSE2 `paddq`/`psubq`/`pxor` sobre quatro lanes iguais de 64 bits em `05_codegen.src`, sem exigir AVX2),
     `os_io_uring_setup`, `os_io_uring_enter`, `os_io_uring_register` & `io_uring_kernel_syscall_sqe_batch_safe` (syscalls reais `io_uring` `425`/`426`/`427` do kernel Linux em `05_codegen.src`),
     `ast_native_horner_quadratic_eval` & `ast_native_quadratic_square_completion_law` (completamento de quadrado AST nativo `x * x + 2 * x + 1 >= 0` e `x * x + x >= 0` dentro de `06b_phase3.src` e `lcaas.src`),
     e `c_header_preprocessor_macro_strip_ok` (`lume adapt c --preprocess <header.h>` / `lume adapt c-raw <header.h>` filtrando `#ifdef`/`#define`/`typedef`/`struct`/`__attribute__`/`WINAPI` de headers `.h` reais).
-  - **Onda 10 Suite Critica de Garantia em Producao e Verificacao Independente (Dominios `#108..#111`, 112 Dominios Soberanos no Total `#0..#111`):**
+  - **Suite Critica de Garantia em Producao e Verificacao Independente (Dominios `#108..#111`, dos 122 `#0..#121`):**
     `lasm_vs_gnu_as_differential_byte_eq` & `lasm_differential_Mismatch_rejected_law` (Dominio `#108` `LASM_Differential_Assembler_Oracle`: verificacao diferencial byte-a-byte do montador nativo `lasm` escalar x86-64, AVX2 VEX `0xC5`/`0xC4` e AVX-512 EVEX `0x62` `disp8*N` & `disp32` contra GNU `/usr/bin/as` + `objcopy -O binary`),
     `prover_adversarial_false_theorem_rejected` & `prover_unsound_acceptance_rejected_law` (Dominio `#109` `Adversarial_Prover_False_Theorem_Fuzzer`: PRNG deterministico e 25+ familias de teoremas falsos adversariais em `QF_LIA`, modulo negativo, bit-shifts, wrapping `+%`/`-%`/`*%`, `x*x` nao-linear e quantificadores sombreados sob `let`, provando 0 falsos positivos aceitos em `lumec` e `lcaas`),
     `mutation_testing_kill_ratio_verified` & `mutation_surviving_mutant_rejected_law` (Dominio `#110` `Gate_Mutation_Testing_Kill_Verifier`: harness ativo de mutacao semantica injetando mutantes de contrato, ownership, `@secret`, `/ pure`, registradores SIMD, `void*` em header C e boot-sector ISO, verificando taxa de eliminacao de 100%),
@@ -1685,12 +1702,12 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   - **Qualidade Tri-State e Sentinela Finito `1e12`:** `ot_tristate_quality_code` classifica amostras
     `Good`/`Uncertain`/`Bad` sem interpolacao artificial, e `ot_finite_sentinel_clamp` limita telemetria
     ao intervalo finito `+/- 10^12`.
-  - **Paridade HA Conduite, Anti-Replay GOOSE e Correlacao Postura x Trafego (Onda 3):**
+  - **Paridade HA Conduite, Anti-Replay GOOSE e Correlacao Postura x Trafego:**
     `conduit_admin_timeout_ok` (rejeita sessao infinita `<= 0` e `> 15` min), `conduit_ha_failover_parity_ok`
     (digest sensivel a ordem + `hold >= 3 * hello`), `conduit_severity_escalate_rank`,
     `ot_goose_state_transition_code`, `netsentinel_posture_traffic_confirmed` e
     `netsentinel_broadcast_storm_code`.
-  - **Framing Sovereign Mesh, Dual TokenBucket Atomico sob NAT, Kademlia DHT, Raft e TOFU (Onda 3):**
+  - **Framing Sovereign Mesh, Dual TokenBucket Atomico sob NAT, Kademlia DHT, Raft e TOFU:**
     `mesh_frame_bounds_ok`, `mesh_atomic_dual_rate_deduct` (zero vazamento de tokens sob NAT),
     `mesh_dht_healing_rank` (`Hub < Relay < Agent`), `mesh_raft_quorum_ok` & `mesh_raft_backtrack_index`,
     `mesh_tofu_verify_code` e `mesh_channel_mux_quota_ok`.
@@ -2114,7 +2131,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume check --diagnostics <ARQUIVO>     O que o servidor pergunta: erros, avisos e provas em JSON, sem gerar codigo
   lume manual [--pt] [capitulo]          Abre este Manual Interno da Linguagem Lume
 
-## 8.2 Verificacao Formal, Superpoderes IA e Evolucao (Ondas 1-8)
+## 8.2 Verificacao Formal, Superpoderes IA e Evolucao
   lume prove <src.src>                   Prover matematico `QF_LIA` / Logica de Separacao
   lume prove --lean <src.src>            So o veredicto e as provas (sem AST nem codigo gerado). O que o
                                          `lume check` acabou de provar para o mesmo texto nao e provado de novo.
@@ -2139,7 +2156,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   lume neural-kernel <src.src>           PTX, SPIR-V, Verilog e VHDL do kernel rodados em tres simuladores que tem de concordar; a derivada do primeiro `print NOME(inteiros)` e calculada pelo `grad` (`derivative`) e um segundo valor que o programa imprime tem de ser igual a ela
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|pasta|bundle] Auto-evolucao governada por assinatura Ed25519
 
-## 8.3 Comandos Transcendentes e Soberanos (Ondas 9 e 10)
+## 8.3 Comandos Transcendentes e Soberanos
   lume morph-ast <src>     reescreve x + 0, 0 + x, x * 1, 1 * x, x - 0, v - v, v + v ate o ponto fixo; o oraculo confirma que provas e saida ficam iguais
   lume awaken <src>        conta funcoes, leis, contratos e chamadas do arquivo (Phi e energia livre); faz uma conjectura e pede a prova ao oraculo
   lume quantum <src>       compila o arquivo para OpenQASM 3.0 (alvo qasm3-quantum), conta qubits e portas, roda o circuito e compara com o que o programa imprime
@@ -2195,7 +2212,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   falta e `lume CMD: cannot read PATH`, saida 3. Campo que o comando nao consegue calcular nesta maquina e null e `unavailable` diz o que falta. O que eles
   gravam vai para `~/.lume_sovereign_memory/sanctuary/`, nunca por cima de um fonte.
 
-### Comandos de Certificacao da Onda 11 (Dominios `#112..#115`)
+### Comandos de Certificacao (Dominios `#112..#115`)
   lume tv <src.src> [--fn <f>] [--exec]      Validacao de traducao (`ltv`): por funcao, a AST rebaixada contra o x86-64 que o `lumec` emitiu
   lume mcdc <src.src> [--fn <f>] [--exec]    Obrigacoes de decisao + MC/DC por mascaramento (`lmcdc`); cada testemunha roda no binario real
   lume safety-envelope <kernel.src> --fn <f> --args <a,b,..> [--args ..] [--budget n] [--reset]
@@ -2226,8 +2243,8 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   do watchdog, o canal B parou dentro do orcamento de ciclos (`@bound(cycles: N)` x 16, ou `--budget`) sem trap, o
   `ltv` validou o kernel e as duas palavras sao iguais. Qualquer outro caso trava `SAFE_STATE_TRIP` no log encadeado
   `build/certification/safety_envelope_events.jsonl` ate `--reset`. Nivel real: o canal B e um interpretador RV32IM em
-  software no mesmo host (diversidade de projeto, nao independencia fisica); desde a Onda 14 o canal B compila o
-  kernel com um front-end proprio, clean-room (veja a secao da Onda 14 abaixo), mas os dois canais ainda leem o
+  software no mesmo host (diversidade de projeto, nao independencia fisica); o canal B compila o
+  kernel com um front-end proprio, clean-room (veja o split bundle abaixo), mas os dois canais ainda leem o
   mesmo texto do kernel; o dominio do monitor e i32 (um kernel que sai dele entra em estado seguro).
 - **`lume qualify` (Dominio `#114`)** roda 70 sondas, as baterias de modulo (ltv, lmcdc, estado das provas) e 16 gates,
   confere a matriz de rastreabilidade bidirecional (todo requisito precisa de pai, arquivo-fonte existente, teste
@@ -2237,7 +2254,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
 - **Ledger de soak (Dominio `#113`)**: `build/certification/battle_telemetry_ledger.json` acumula as campanhas do
   `lume soak`; cada entrada carrega o hash da anterior e o gate reverifica a cadeia antes de anexar.
 
-### Comandos Industriais da Onda 12 (Dominios `#116..#121`) e Fechamento da Onda 13
+### Comandos Industriais (Dominios `#116..#121`)
   lume build --dwarf|-g <src.src> [-o <out>]             Nomes, arquivos e linhas para um depurador: DWARF v4 em programas, nos dinamicos e em bibliotecas
                                                          (gdb, lldb, addr2line, atos); no Windows um `.pdb` ao lado do `.exe` ou `.dll` (WinDbg, Visual Studio)
   lume build --keep-proven-checks|--critical <src.src>   Mantem o cheque em runtime de todo `ensures` provado (defesa em profundidade)
@@ -2255,7 +2272,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   imediata de 63 bits, nenhum record, construtor com campos, string ou builtin que aloca, recursao so em posicao de
   cauda. O `realtime_gate` mede o resultado com `heap_stats()`: zero alocacoes nos kernels aceitos. Limites: nada
   e cronometrado; `@bound` e o orcamento de ciclos. A profundidade maxima de pilha em bytes e calculada a parte,
-  sobre o codigo emitido, pelo `lume stack` (secao da Onda 14 abaixo).
+  sobre o codigo emitido, pelo `lume stack` (veja o limite de pilha abaixo).
 - **Kernels constant-time (`@secret` + `@no_alloc`, `[C0011]`)**: uma funcao com os dois atributos e baixada para
   codigo em linha reta sobre inteiros imediatos: sem teste de tag, sem teste de overflow, sem chamada de runtime,
   sem salto. O `[C0011]` rejeita o resto: parametros e resultado `int`; sem `requires` (mascare com `bit_and`; o
@@ -2290,7 +2307,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   o mesmo vale para toda rotina que ela alcanca por `call` (a varredura e transitiva e nomeia a cadeia).
   Limites: testado, nao verificado formalmente; uma funcao `@secret` comum que usa `+` ou operacao de bit e
   rejeitada pelo `[C0010]` (os helpers dela desviam): escreva-a como kernel constant-time;
-  a validacao de cadeia X.509 cobre apenas cadeias Ed25519 (`lume x509 verify`, secao da Onda 14 abaixo).
+  a validacao de cadeia X.509 cobre apenas cadeias Ed25519 (`lume x509 verify`, veja X.509 abaixo).
 - **Cache incremental de provas (Dominio `#120`)**: um registro selado por funcao, indexado pelo SHA-256 do corpo,
   dos contratos, das interfaces dos chamados e da versao do provador. Registro adulterado e recusado (`[PC0002]`),
   modulo refutado pelo provador nunca e gravado (`[PC0003]`), `--require-all-hits` transforma miss em erro (`[PC0005]`).
@@ -2300,12 +2317,14 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   ferramentas, nao uma afirmacao sobre um motor de inferencia em ponto flutuante.
 - **Vinculo de certificado (`lcert --check-source`)**: alem de rederivar cada termo de prova, o kernel le os
   contratos do proprio fonte e recusa um certificado cujas obrigacoes nao sejam as obrigacoes daquele arquivo.
+  Ele le os casos de um `match` entre chaves ou cada um em sua linha, e nomes de tipos e listas ao lado de um parametro.
+  Um termo marcado `checked: false` ao lado de um status que diz provado e recusado, com o fonte ou sem ele.
 - **Evidencia assinada**: o `lume qualify` encadeia as secoes de `QUALIFICATION_EVIDENCE.json` com SHA-256 e grava uma
   assinatura Ed25519 destacada (`QUALIFICATION_EVIDENCE.sig.json`). A chave e uma chave de desenvolvedor guardada em
   arquivo no host (`/root/.lume/keys/qualification_ed25519.seed` ou `--sign-key`): ela mostra quem produziu o
   arquivo, nao e um atestado independente.
 
-### Comandos da Onda 14 (limite de pilha, verificador de certificados, verificador do runtime, X.509, split bundle)
+### Limite de pilha, verificador de certificados, verificador do runtime, X.509 e split bundle
   lume stack <src.src> [--fn <f,g>] [--asm <file.s>] [--critical] [--json]   Bytes de pilha no pior caso das funcoes `@no_alloc`, sobre o x86-64 emitido (`lstack`)
   lume smt-check <cert.smt2>... [--dir <dir>] [--raw] [--budget <n>] [--verbose]   Confere os certificados SMT-LIB2 do `lume tv` com o verificador nativo (`lsmt`)
   lume tv-rt <src.src> [--asm <file.s>] [--canon]   Verifica os helpers inteiros do runtime emitidos contra a especificacao (`ltv_rt`)
@@ -2376,7 +2395,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
 - `lume synapse <arq.src>` (ou `lume orchestrate <arq.src>`): Coordena todos os modulos
   da Lume (`lmod`, `lumec`, `lasm`, `lcaas`, `lcert`, `ltest`, `lprotect`, `lsentience`)
   atraves do barramento compartilhado (`synapse_bus.json`) da memoria de senciencia no diretorio home.
-  Desde a Onda 14 os comandos comuns (`lume build`, `lume run`, `lume test`, `lume check`, `lume prove`,
+  Os comandos comuns (`lume build`, `lume run`, `lume test`, `lume check`, `lume prove`,
   `lume certify`) nao gravam essa memoria: o cache deles e `build/driver-cache` dentro do checkout, e
   `lume check` e `lume prove` compartilham uma resposta do oraculo em cache por bundle.
 - `lume recall <arq.src>`: Consulta a Memoria Soberana Proativa O(1) com selos

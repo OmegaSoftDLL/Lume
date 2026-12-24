@@ -43,7 +43,7 @@ hardware/OS targets without a C toolchain, and inspected interactively.
      web        (navegador)    Lume in the browser: pages, commands, server, limits (`lume manual web`)
   6. stdlib     (biblioteca)   Standard Library & Sovereign Modules (`lume manual chameleon`)
   7. targets    (alvos)        27 Universal Targets, MIR SSA, APK/IPA/ISO/UEFI & Silicon RTL
-  8. commands   (comandos)     Full CLI Reference across Phases 1-5 & Waves 1-10 (`lume chameleon`)
+  8. commands   (comandos)     Full CLI Reference (`lume chameleon`)
   9. examples   (exemplos)     6 Copy-Paste Working Programs + Example 7 (`chameleon_demo.src`)
  10. errors     (erros)        Diagnostic Error Codes ([P0002]..[W0002]) & How to Fix Them
 
@@ -130,6 +130,22 @@ In `.src` files compiled by `lumec`, every top-level item must be one of:
   line, and `m.name` still reaches it. The [W0003] error lists the file and line of each definition and of the use.
   Both checks also look inside the holes of an interpolated text.
 - `use std/NAME` names the standard library's module NAME even when the project has a NAME.src (`use std/h264`).
+
+## 2.1.2 Text: Holes `{...}` and Raw Text `r"..."`
+- Every text between quotes has holes, with or without the `f` in front: `"n={n}"`, `f"n={n}"` and `"n=${n}"` give the same
+  text. The `$` in front of a hole is dropped, so a shell or JavaScript text with `${NAME}` in it asks for the variable NAME.
+- A `{` begins a hole when a letter, a digit, `(` or `[` comes right after it and no `:`, `;`, quote, `#`, `$`, `@`, backslash or
+  line end is found before the `}`. A hole is an expression: `"{r.a} {x + 1} {str(x)}"`. A format may follow a colon: `"{x:>5}"`.
+- What stays as it is written: `"{}"`, `"{ }"`, `"{ x }"` (a blank after the brace), `"{a: 1}"`, `"{x;y}"`, `"${secret:"`, `"$5"`, a brace
+  that is never closed, and JSON written with its quotes: `"{\"a\": 1}"`. In `"{\"k\": {x}}"` the inner `{x}` is a hole.
+- What surprises: `"${secret:X}"` is a hole (`X` is a format, `secret` a name: [R0200] when there is none), and so are `"{SELECT}"`,
+  `"{a b}"` and `"{0,3}"` of a pattern ([P0002]: it is no expression).
+- A brace of the text itself: `"{{x}}"`, `"\{x\}"` and `"\${x}"` write {x}, {x} and $5 for x = 5.
+- `r"..."` is raw: no holes and no escapes, every character is itself. It is the form for SQL, JSON templates, regular expressions
+  and the formats of other systems: `r"SELECT * FROM t WHERE id = {id}\n"`. It ends at the first quote; `r"""..."""` is raw
+  too and holds quotes and several lines.
+- `"""..."""` (without the r) may go over several lines and has holes.
+
 
 ## 2.2 Expressions, Destructuring & Ergonomic Operators (10/10 DX)
 - **Loops**: `for i in lo..hi with acc = init do body` is the last value of `acc`; `body` is its next value, `hi` is left out.
@@ -1259,7 +1275,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
 - `use protect`        P33 control-flow flattening, string encryption, multi-step algebraic MBA
                        prologue (`addq`/`xorq`/`subq` in `lprotect.src`), & `[W0002]` secret scanner
 - `use lgenesis`       Full-stack application & 8-target autonomous synthesizer
-- `use lsentience`     Wave 9-10 Quantum, DNA, HDC, DEQ, LLM-Forge, Triad & Multimodal engine
+- `use lsentience`     Quantum, DNA, HDC, DEQ, LLM-Forge, Triad & Multimodal engine
 - `use lume_llm_core`  Sovereign 1-Bit/Ternary LLM Core & 3-Tier Hybrid Router (`31/31` `QF_LIA` proofs):
                        PrismML `Bonsai` 1-bit (`{-1, +1}`) & `BitNet b1.58` ternary (`{-1, 0, +1}`)
                        zero-float integer MAC + 5-trit byte packing (`3^5 = 243 <= 255`), Liquid AI
@@ -1416,7 +1432,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
      20000)`); a module that imports WASI gets it with no arguments, no environment and no folder, any other
      import is refused; an `i64` result beyond 2^53 comes as a JSON string. The function `_start` runs a WASI
      program (one built by `lume build --target wasm32-wasi`, for example): the JSON array is its arguments and
-     the answer is `{"exit": code, "out": text}`.
+     the answer is `{"exit": code, "out": text}`. Without Node, with limits of work, time and memory and with functions
+     of your own as imports: `use std/wasmrun` (docs/66-webassembly-plugins.md).
      SESSIONS, one runtime kept alive for many calls (`python node javascript typescript dotnet java perl ruby php lua r julia wasm`):
      `let s = chameleon_session_open(lang)` -> `ok, err`; `chameleon_session_call(s, target, function, args_json,
      timeout_ms)` -> `ok, result, err` as `chameleon_call`; `chameleon_session_close(s)` (once). What a module
@@ -1613,7 +1630,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   - **Deterministic 1 kHz `LatencyMonitor` with 100-Cycle Hysteresis:** `ufe_latency_shedder_step`
     sheds non-critical load immediately on budget overrun and requires 100 consecutive clean
     1 kHz cycles before restoring full load.
-  - **Subsea Catenary, VIV, Heavy-Lift DAF, Hyperbaric ZH-L16C, Well Control & ASME B31G (Wave 3):**
+  - **Subsea Catenary, VIV, Heavy-Lift DAF, Hyperbaric ZH-L16C, Well Control & ASME B31G:**
     `subsea_catenary_top_tension_n`, `subsea_catenary_tdp_bend_ok`,
     `subsea_combined_longitudinal_stress_ok` (`DNV-OS-F101`), `subsea_viv_screening_ok` (`DNV-RP-F105`),
     `subsea_miner_fatigue_safe_ok` (`DNV-RP-C203`), `marine_dnv_daf_floor_milli` &
@@ -1639,16 +1656,16 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     (Sampling $\to$ Delay/Boundary $\to$ Gain $\to$ Inertia):
     `NYQ-ALIAS` $\to$ `NYQ-LIMIT` $\to$ `OMEGA-CROSS` $\to$ `PF-LOW` $\to$ `MF-LOW` $\to$
     `CASCADE-DEEP` $\to$ `ZETA-LOW` $\to$ `ZETA-HIGH` $\to$ `QAMP-HIGH` / `TUNED`.
-  - **Empirical-Bayes Beta-Binomial SPC, Bilateral CUSUM, CPM Float & $k$-Anonymous PAVA (Wave 3):**
+  - **Empirical-Bayes Beta-Binomial SPC, Bilateral CUSUM, CPM Float & $k$-Anonymous PAVA:**
     `spc_beta_binomial_posterior_num`, `spc_cusum_upper_step_milli`, `ops_cpm_total_float_hours`,
     `analytics_k_anonymity_release_ok` ($k \ge 5$ privacy gate), and `analytics_pava_monotonic_pair_hi`.
-  - **Verified Floating-Point / Posit-Quire Tensor Engine, `QF_FP_Interval` & Autonomous Ecosystem Assimilator (Wave 4):**
+  - **Verified Floating-Point / Posit-Quire Tensor Engine, `QF_FP_Interval` & Autonomous Ecosystem Assimilator:**
     `fp_bf16_is_finite_ok`, `fp_fp16_is_finite_ok`, `fp_quire_exact_dot_accum` (`Posit-Quire` associativity law),
     `fp_interval_add_lo` & `fp_interval_add_hi` (`QF_FP_Interval` enclosure law),
     `fp_tensor_core_mma_m16n8k16_waves` & `fp_flash_attention_o1_sram_tiles` (PTX/SPIR-V GPU Tensor Cores),
     `pkg_assimilate_purity_gate_ok` (supply-chain backdoor rejection law), and
     `pkg_omni_stdlib_btree_split_mid` & `pkg_omni_stdlib_mvcc_visibility_ok` (`Omni-Stdlib` ACID B+Tree/MVCC).
-  - **LumePuter & LumePU Weight-Compiled `RV32IM_Zba` + Bignum + Vector/Matrix NPU (`VDOT`/`SMAQA`/`VX VMAT`) & Zero-Drift Gated-DeltaNet RAM Engine (Wave 5, `lume lumeputer` / `lume lumepu` / `lume qwenputer`, Integrated Across All 17 Core Modules & 104 Autonomous Domains):**
+  - **LumePuter & LumePU Weight-Compiled `RV32IM_Zba` + Bignum + Vector/Matrix NPU (`VDOT`/`SMAQA`/`VX VMAT`) & Zero-Drift Gated-DeltaNet RAM Engine (`lume lumeputer` / `lume lumepu` / `lume qwenputer`, Integrated Across All 17 Core Modules & 104 Autonomous Domains):**
     `lumeputer_swiglu_exact_relu_unit` (`SiLU(k * b) -> ReLU` for $k \ge 18$),
     `lumeputer_ballast_rmsnorm_guard_ok` (`B = 10000` norm-absorption immunity),
     `lumeputer_deltanet_ram_step_exact` (exact `beta = 1` overwrite & `beta = 0` zero-BF16-drift retention),
@@ -1661,25 +1678,25 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     `lume_driver.src`, `lcli.src`, `linteractive.src`, `lmanual.src`, `lume_llm_core.src`,
     `lume_opentpu_engine.src`, `lume_ncm_engine.src`, `lume_continuum_nexus_engine.src`, `claude_audit_gate.src`)
     plus the 104-Domain 24/7 Autonomous Sanctuary Evolver (`#0..#103`, coprime step `43 mod 104`).
-  - **Wave 6 `LumePuter` Recursive Stack `.lweights` Compiler, Relational Octagon/Interval Loop Prover & Universal Interface-Signature Incremental Cache v2:**
+  - **`LumePuter` Recursive Stack `.lweights` Compiler, Relational Octagon/Interval Loop Prover & Universal Interface-Signature Incremental Cache v2:**
     `lumeputer_stack_push_frame_sp` & `lumeputer_compile_src_bundle_lweights` (recursive call stack frame push/pop and multi-function `.lweights` layer bundling),
     `prover_octagon_transitive_upper` & `prover_loop_ranking_steps_remaining` (Relational Octagon/Interval abstract interpretation and loop termination ranking),
     and `incremental_module_iface_digest` & `incremental_can_reuse_downstream_mod` (Universal Interface-Signature Incremental Cache v2 avoiding downstream rebuilds on body-only edits).
-  - **Wave 7 `LumePuter` Trap/CSR (`ecall`/`mret`) & In-Weights `lcert` Verifier, Farkas Dual + Bit-Shift Prover & Fail-Closed FFI Callback Arena Epoch + Fuzzy Repair:**
+  - **`LumePuter` Trap/CSR (`ecall`/`mret`) & In-Weights `lcert` Verifier, Farkas Dual + Bit-Shift Prover & Fail-Closed FFI Callback Arena Epoch + Fuzzy Repair:**
     `lumeputer_ecall_save_mepc`, `lumeputer_mret_restore_pc` & `lumeputer_inweights_lcert_check` (`ecall`/`mret` CSR trap roundtrip and in-weights proof certificate verification),
     `prover_farkas_dual_rhs_sum`, `prover_farkas_unsat_witness_ok` & `prover_bitshift_shl_exact_bound` (Farkas Lemma linear dual contradiction witness and exact bit-shift bounds),
     and `ffi_callback_arena_epoch_safe`, `diag_fuzzy_repair_distance_score` & `diag_fuzzy_repair_suggest_ok` (`#334` FFI callback arena epoch guard and `#407` AI-first fuzzy symbol/arity repair).
-  - **Wave 8 Industrial SSA/Chaitin Register Allocator/AVX-512 Auto-Vectorizer, Automated `io_uring` Zero-Copy FFI Bridge, Non-Linear Horner/Inductive Graph Prover & Structural Compiler Pass Evolver:**
+  - **Industrial SSA/Chaitin Register Allocator/AVX-512 Auto-Vectorizer, Automated `io_uring` Zero-Copy FFI Bridge, Non-Linear Horner/Inductive Graph Prover & Structural Compiler Pass Evolver:**
     `ssa_chaitin_register_spill_cost`, `ssa_interprocedural_inline_gain` & `avx512_autovec_loop_speedup_lanes` (Chaitin-Briggs $K$-colorable zero-spill register allocation, interprocedural inlining and 8-lane AVX-512 loop auto-vectorization),
     `ffi_auto_header_abi_layout_ok` & `io_uring_zero_copy_ring_submit` (automated C/OS/CUDA ABI layout verification and Linux `io_uring` / Windows IOCP zero-copy DMA submission ring backpressure),
     `prover_nonlinear_horner_lower_bound` & `prover_inductive_graph_dag_rank_ok` (non-linear polynomial Horner/Bernstein bounding and inductive DAG topological rank acyclicity proofs),
     and `compiler_pass_evolve_verified_promote` (autonomous structural compiler pass self-evolution gated by `QF_LIA` equivalence and strict WCET reduction).
-  - **Wave 9 Real x86-64 VEX/EVEX SIMD (`AVX2`/`AVX-512`) Machine-Code Encoding, Real Linux Kernel `io_uring` Syscalls (`425`/`426`/`427`), Native AST `x * x` Quadratic Square-Completion Prover & Industrial C Header Preprocessor (`--preprocess`):**
+  - **Real x86-64 VEX/EVEX SIMD (`AVX2`/`AVX-512`) Machine-Code Encoding, Real Linux Kernel `io_uring` Syscalls (`425`/`426`/`427`), Native AST `x * x` Quadratic Square-Completion Prover & Industrial C Header Preprocessor (`--preprocess`):**
     `simd_add4_i64`, `simd_sub4_i64`, `simd_xor4_i64` & `vex_simd_hardware_add4_sum` (real VEX `%ymm0..%ymm15` and EVEX `%zmm0..%zmm15` encoding in `lasm.src` + SSE2 `paddq`/`psubq`/`pxor` over four equal 64-bit lanes in `05_codegen.src`, no AVX2 needed),
     `os_io_uring_setup`, `os_io_uring_enter`, `os_io_uring_register` & `io_uring_kernel_syscall_sqe_batch_safe` (real Linux kernel `io_uring` syscalls `425`/`426`/`427` in `05_codegen.src`),
     `ast_native_horner_quadratic_eval` & `ast_native_quadratic_square_completion_law` (native AST `x * x + 2 * x + 1 >= 0` and `x * x + x >= 0` square-completion inside `06b_phase3.src` and `lcaas.src`),
     and `c_header_preprocessor_macro_strip_ok` (`lume adapt c --preprocess <header.h>` / `lume adapt c-raw <header.h>` stripping `#ifdef`/`#define`/`typedef`/`struct`/`__attribute__`/`WINAPI` from raw system `.h` headers).
-  - **Wave 10 Critical Production-Assurance & Independent Verification Suite (Domains `#108..#111`, 112 Sovereign Domains Total `#0..#111`):**
+  - **Critical Production-Assurance & Independent Verification Suite (Domains `#108..#111`, of the 122 `#0..#121`):**
     `lasm_vs_gnu_as_differential_byte_eq` & `lasm_differential_Mismatch_rejected_law` (Domain `#108` `LASM_Differential_Assembler_Oracle`: byte-for-byte differential verification of Lume's native `lasm` assembler scalar x86-64, AVX2 VEX `0xC5`/`0xC4`, and AVX-512 EVEX `0x62` compressed `disp8*N` & `disp32` against GNU `/usr/bin/as` + `objcopy -O binary`),
     `prover_adversarial_false_theorem_rejected` & `prover_unsound_acceptance_rejected_law` (Domain `#109` `Adversarial_Prover_False_Theorem_Fuzzer`: deterministic PRNG & 25+ adversarial false-theorem families across `QF_LIA`, negative modulo, bit-shifts, wrapping `+%`/`-%`/`*%`, non-linear `x*x`, and shadowed quantifiers under `let`, proving 0 false positives accepted across `lumec` and `lcaas`),
     `mutation_testing_kill_ratio_verified` & `mutation_surviving_mutant_rejected_law` (Domain `#110` `Gate_Mutation_Testing_Kill_Verifier`: active semantic mutation-kill harness injecting contract, ownership, `@secret`, `/ pure`, SIMD register, C header `void*`, and ISO boot-sector mutants and verifying a 100% mutation kill ratio),
@@ -1693,12 +1710,12 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   - **Tri-State Telemetry Quality & Finite `1e12` Sentinel:** `ot_tristate_quality_code`
     classifies `Good`/`Uncertain`/`Bad` samples without synthetic interpolation, and
     `ot_finite_sentinel_clamp` clamps out-of-range telemetry to `+/- 10^12`.
-  - **Conduite HA ACL Parity, GOOSE Anti-Replay & Posture-Traffic Correlator (Wave 3):**
+  - **Conduite HA ACL Parity, GOOSE Anti-Replay & Posture-Traffic Correlator:**
     `conduit_admin_timeout_ok` (rejects infinite `<= 0` and `> 15` min), `conduit_ha_failover_parity_ok`
     (order-sensitive ACL digest + `hold >= 3 * hello`), `conduit_severity_escalate_rank`,
     `ot_goose_state_transition_code`, `netsentinel_posture_traffic_confirmed`, and
     `netsentinel_broadcast_storm_code`.
-  - **Sovereign Mesh Framing, Atomic NAT Dual TokenBucket, Kademlia Tiered DHT, Raft & TOFU (Wave 3):**
+  - **Sovereign Mesh Framing, Atomic NAT Dual TokenBucket, Kademlia Tiered DHT, Raft & TOFU:**
     `mesh_frame_bounds_ok`, `mesh_atomic_dual_rate_deduct` (zero token leak under shared NAT),
     `mesh_dht_healing_rank` (`Hub < Relay < Agent`), `mesh_raft_quorum_ok` & `mesh_raft_backtrack_index`,
     `mesh_tofu_verify_code`, and `mesh_channel_mux_quota_ok`.
@@ -2118,7 +2135,7 @@ named by LUME_TEST_BROWSERS.
   lume pkg init|check|lock|verify|tree   Content-addressed package manager
   lume registry publish|resolve|discover Verified component registry
 
-## 8.2 Formal Verification, AI Agent & Evolution Commands (Waves 1-8)
+## 8.2 Formal Verification, AI Agent & Evolution Commands
   lume prove [--diff|--share] <src.src>  Run `QF_LIA` / Separation Logic theorem prover
   lume prove --lean <src.src>            The verdict and the proofs only (no AST, no generated code). What
                                          `lume check` just proved for the same text is not proved again.
@@ -2141,7 +2158,7 @@ named by LUME_TEST_BROWSERS.
   lume neural-kernel <src.src>           PTX, SPIR-V, Verilog and VHDL of the kernel run on three simulators that must agree; the derivative of the first `print NAME(integers)` is computed by `grad` (`derivative`) and a second value the program prints must equal it
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|dir|bundle] Cryptographically governed self-evolution
 
-## 8.3 Wave 9 & Wave 10 Sovereign Commands
+## 8.3 Sovereign Commands
   lume morph-ast <src>     rewrites x + 0, 0 + x, x * 1, 1 * x, x - 0, v - v, v + v to a fixed point; the oracle is asked that proofs and output stay the same
   lume awaken <src>        counts functions, laws, contracts and calls of the file (Phi & Free Energy); makes one conjecture and asks the oracle to prove it
   lume quantum <src>       compiles the file to OpenQASM 3.0 (target qasm3-quantum), counts qubits and gates, runs the circuit and compares with what the program prints
@@ -2197,7 +2214,7 @@ named by LUME_TEST_BROWSERS.
   missing is `lume CMD: cannot read PATH`, exit 3. A field the command cannot compute on this machine is null and `unavailable` says what it needs. What they
   write goes under `~/.lume_sovereign_memory/sanctuary/`, never over a source.
 
-### Wave 11 Certification Commands (Domains `#112..#115`)
+### Certification Commands (Domains `#112..#115`)
   lume tv <src.src> [--fn <f>] [--exec]      Translation validation (`ltv`): per function, the lowered AST against the x86-64 text `lumec` emitted
   lume mcdc <src.src> [--fn <f>] [--exec]    Decision + masking MC/DC obligations (`lmcdc`); every witness is run on the real binary
   lume safety-envelope <kernel.src> --fn <f> --args <a,b,..> [--args ..] [--budget n] [--reset]
@@ -2228,8 +2245,8 @@ named by LUME_TEST_BROWSERS.
   its watchdog, channel B halted inside the cycle budget (`@bound(cycles: N)` x 16, or `--budget`) without a trap,
   `ltv` validated the kernel, and the two words are equal. Every other case latches `SAFE_STATE_TRIP` in the
   hash-chained log `build/certification/safety_envelope_events.jsonl` until `--reset`. Real level: channel B is a
-  software RV32IM interpreter on the same host (design diversity, not physical independence); since Wave 14
-  channel B compiles the kernel with its own clean-room front end (see the Wave 14 section below), but both
+  software RV32IM interpreter on the same host (design diversity, not physical independence);
+  channel B compiles the kernel with its own clean-room front end (see the split bundle below), but both
   channels still read the same kernel text; the monitor domain is i32 (a kernel that leaves it trips).
 - **`lume qualify` (Domain `#114`)** runs 70 probes, the module batteries (ltv, lmcdc, proof status) and 16 gates,
   checks the bidirectional traceability matrix (every requirement needs a parent, an existing source file, a passing
@@ -2239,7 +2256,7 @@ named by LUME_TEST_BROWSERS.
 - **Soak ledger (Domain `#113`)**: `build/certification/battle_telemetry_ledger.json` accumulates the campaigns of
   `lume soak`; each entry carries the hash of the previous one and the gate re-verifies the chain before appending.
 
-### Wave 12 Industrial Commands (Domains `#116..#121`) and the Wave 13 Closure
+### Industrial Commands (Domains `#116..#121`)
   lume build [--subsystem windows] [--icon <f.ico>] [--manifest <f.xml>] [--version-info <k=v,...>] <src.src> [-o <out>]   Windows PE resources (GUI subsystem, icon, manifest, VERSIONINFO Details tab)
   lume build --dwarf|-g <src.src> [-o <out>]             Names, files and lines for a debugger: DWARF v4 in programs, dynamic ones and libraries
                                                          (gdb, lldb, addr2line, atos); on Windows a `.pdb` beside the `.exe` or `.dll` (WinDbg, Visual Studio)
@@ -2258,7 +2275,7 @@ named by LUME_TEST_BROWSERS.
   63-bit immediate range, no record, constructor with fields, string or allocating builtin, recursion in tail
   position only. `realtime_gate` measures the result with `heap_stats()`: zero allocations over the accepted
   kernels. Limits: nothing is timed; `@bound` is the cycle budget. The worst-case stack depth in bytes is computed
-  separately, on the emitted code, by `lume stack` (Wave 14 section below).
+  separately, on the emitted code, by `lume stack` (see the stack bound below).
 - **Constant-time kernels (`@secret` + `@no_alloc`, `[C0011]`)**: a function that carries both attributes is lowered
   to straight-line code on immediate integers: no tag test, no overflow test, no runtime call, no jump. `[C0011]`
   rejects everything else: parameters and result are `int`; no `requires` (mask with `bit_and`; the kernel is total
@@ -2297,7 +2314,7 @@ named by LUME_TEST_BROWSERS.
   reaches by `call` (the scan is transitive and names the call chain). Limits: tested, not formally
   verified; a plain `@secret` function that uses `+` or a bit operation is rejected by `[C0010]` (its helpers
   branch): write it as a constant-time kernel; X.509 path validation covers Ed25519 chains only (`lume x509 verify`,
-  Wave 14 section below).
+  X.509 section below).
 - **Incremental proof cache (Domain `#120`)**: one sealed record per function, keyed by the SHA-256 of its body,
   contracts, callee interfaces and prover version. A tampered record is refused (`[PC0002]`), a module the prover
   refutes is never stored (`[PC0003]`), `--require-all-hits` turns a miss into an error (`[PC0005]`).
@@ -2307,12 +2324,14 @@ named by LUME_TEST_BROWSERS.
   chain, not a claim about a floating-point inference engine.
 - **Certificate binding (`lcert --check-source`)**: besides re-deriving every proof term, the kernel reads the
   contracts of the source itself and refuses a certificate whose obligations are not the obligations of that file.
+  It reads the arms of a `match` in braces or each on a line of its own, and names of types and lists beside a parameter.
+  A term marked `checked: false` beside a status that says proven is refused, with the source or without it.
 - **Signed evidence**: `lume qualify` chains the sections of `QUALIFICATION_EVIDENCE.json` with SHA-256 and writes a
   detached Ed25519 signature (`QUALIFICATION_EVIDENCE.sig.json`). The key is a developer key kept in a file on the
   host (`/root/.lume/keys/qualification_ed25519.seed` or `--sign-key`): it shows who produced the file, it is not an
   independent attestation.
 
-### Wave 14 Commands (stack bound, certificate checker, runtime-helper verifier, X.509, split bundle)
+### Stack bound, certificate checker, runtime-helper verifier, X.509 and split bundle
   lume stack <src.src> [--fn <f,g>] [--asm <file.s>] [--critical] [--json]   Worst-case stack bytes of `@no_alloc` functions on the emitted x86-64 text (`lstack`)
   lume smt-check <cert.smt2>... [--dir <dir>] [--raw] [--budget <n>] [--verbose]   Check the SMT-LIB2 certificates of `lume tv` with the native checker (`lsmt`)
   lume tv-rt <src.src> [--asm <file.s>] [--canon]   Verify the emitted integer runtime helpers against their specification (`ltv_rt`)
@@ -2382,7 +2401,7 @@ named by LUME_TEST_BROWSERS.
 - `lume synapse <file.src>` (or `lume orchestrate <file.src>`): Coordinates all Lume
   organs (`lmod`, `lumec`, `lasm`, `lcaas`, `lcert`, `ltest`, `lprotect`, `lsentience`)
   via the shared blackboard (`synapse_bus.json`) of the sentience memory under the home directory.
-  Since Wave 14 the plain commands (`lume build`, `lume run`, `lume test`, `lume check`, `lume prove`,
+  The plain commands (`lume build`, `lume run`, `lume test`, `lume check`, `lume prove`,
   `lume certify`) do not write that memory: their cache is `build/driver-cache` inside the checkout, and
   `lume check` and `lume prove` share one cached oracle answer per bundle.
 - `lume recall <file.src>`: Queries the O(1) content-addressed proactive memory cache
