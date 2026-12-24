@@ -20,29 +20,29 @@
 > wire `sentience_awaken` to these real computations and drop the hand-assembled `"122/122"` label (engine-source +
 > frozen-seed battery, on the Acer/Mac); see docs/45 P1.1. Read "sentience" here as the module/CLI name.
 
-Wave 9 introduced 11 algorithmic capabilities and 3 orchestration leaps in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L55-L275) and [`compiler/stage1/ltarget.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/ltarget.src#L97-L1010):
+Wave 9 introduced 11 algorithmic capabilities and 3 orchestration leaps in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L55-L275) and [`compiler/stage1/ltarget.src`](../compiler/stage1/ltarget.src#L97-L1010):
 
-1. **`lume morph-ast <src>` (`morph_egraph_saturate`, `morph_ast_json` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L55-L64)):**
+1. **`lume morph-ast <src>` (`morph_egraph_saturate`, `morph_ast_json` in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L55-L64)):**
    - Algebraic AST E-Graph equality saturation (`+ 0`, `0 +`, `* 1`, `1 *`, `- 0`, `x - x => 0`, `x + x + x + x => x * 4`, `x + x => x * 2`) iterated to a fixed point (`morph_egraph_loop`) and sealed into an E-Capsule V2 (`capsule_bundle_create2`).
-2. **`lume awaken <src>` (`sentience_awaken`, `sentience_awaken_json` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L65-L70)):**
+2. **`lume awaken <src>` (`sentience_awaken`, `sentience_awaken_json` in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L65-L70)):**
    - Static complexity and contract-coverage analyzer computing `fn_count`, `law_count`, `contract_count`, `epistemic_entropy`, `variational_free_energy`, `phi_integrated_information`, and synthesizing a `QF_LIA` conjecture (`law sentient_auto_conjecture`).
-3. **`lume quantum <src>` & `--target qasm3-quantum` (`quantum_synthesize_json` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L71-L86) and `target_compile_fmt` in [`compiler/stage1/ltarget.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/ltarget.src#L1011)):**
+3. **`lume quantum <src>` & `--target qasm3-quantum` (`quantum_synthesize_json` in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L71-L86) and `target_compile_fmt` in [`compiler/stage1/ltarget.src`](../compiler/stage1/ltarget.src#L1011)):**
    - OpenQASM 3.0 emitter and 2-qubit fixed-point statevector simulator (`qsim_h_q0`, `qsim_cx_01`, `qsim_cz_01`, `qsim_grover_diffuse`) verifying Bell state $|\Phi^+\rangle = \frac{1}{\sqrt{2}}(|00\rangle + |11\rangle)$ entanglement ($50\% + 50\% = 100\%$ fidelity) and Grover phase-oracle + diffusion amplification ($100\%$ target probability on $|11\rangle$).
-4. **`lume bio-dna <src>` & `--target dna-quaternary` (`dna_quaternary_encode`, `dna_quaternary_decode`, `dna_homopolymer_free`, `dna_synthesize_json` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L88-L119) and `tg_dna_encode_bytes` in [`compiler/stage1/ltarget.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/ltarget.src#L1003-L1011)):**
+4. **`lume bio-dna <src>` & `--target dna-quaternary` (`dna_quaternary_encode`, `dna_quaternary_decode`, `dna_homopolymer_free`, `dna_synthesize_json` in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L88-L119) and `tg_dna_encode_bytes` in [`compiler/stage1/ltarget.src`](../compiler/stage1/ltarget.src#L1003-L1011)):**
    - Differential rotating base-3 nucleotide codec (`A, C, G, T`) encoding each byte into a 6-base codon guaranteed free of adjacent homopolymers (`AA`, `CC`, `GG`, `TT` impossible) with verified lossless round-trip decoding (`dec == src`).
-5. **`lume cosmic-tmr <src>` (`cosmic_tmr_vote`, `cosmic_tmr_self_test`, `cosmic_tmr_json` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L121-L130)):**
+5. **`lume cosmic-tmr <src>` (`cosmic_tmr_vote`, `cosmic_tmr_self_test`, `cosmic_tmr_json` in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L121-L130)):**
    - 3-lane Triple-Modular Redundancy (`TMR`) majority voter masking Single-Event Upsets (`SEU`) across all 3 lanes and emitting a `QF_LIA`-verified `tmr_vote` function.
-6. **`lume hologram <src>` (`hdc_vec_gen`, `hdc_bind`, `hdc_bundle3`, `hdc_corrupt_every4`, `hdc_match_bits`, `hdc_hologram_json` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L131-L171)):**
+6. **`lume hologram <src>` (`hdc_vec_gen`, `hdc_bind`, `hdc_bundle3`, `hdc_corrupt_every4`, `hdc_match_bits`, `hdc_hologram_json` in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L131-L171)):**
    - 128-bit Hyperdimensional Computing (`HDC`) associative memory with XOR binding (`hdc_bind`), 3-way majority bundling (`hdc_bundle3`), 25% bit-flip corruption (`hdc_corrupt_every4`), and associative recall similarity measurement (`hdc_match_bits`).
-7. **`lume chronos <src>` (`chronos_timetravel_json` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L173-L176)):**
+7. **`lume chronos <src>` (`chronos_timetravel_json` in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L173-L176)):**
    - Reversible causal trajectory and counterfactual debugger verifying exact inverse step reconstruction (`rev_x0 == x0` and `rev_x_src == x_src`) and counterfactual perturbation (`x0 + 5`).
-8. **`lume omega-net <src>` (`deq_infinite_forward_and_grad`, `ltc_ode_rk4_step`, `morph_neurogenesis`, `moe_route_top2`, `omega_neural_net_json` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L177-L204)):**
+8. **`lume omega-net <src>` (`deq_infinite_forward_and_grad`, `ltc_ode_rk4_step`, `morph_neurogenesis`, `moe_route_top2`, `omega_neural_net_json` in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L177-L204)):**
    - Fixed-point Deep Equilibrium (`DEQ`) contraction solver ($z^* = f_\theta(z^*, x)$ with Lipschitz $|w| < \text{scale}$ and implicit gradients $\frac{\partial z^*}{\partial x}$, $\frac{\partial z^*}{\partial w}$), 4th-order Runge-Kutta (`RK4`) Liquid Time-Constant (`LTC`) ODE integrator, dynamic neurogenesis/apoptosis topology calculation, and 64-expert Top-2 Mixture-of-Experts (`MoE`) router.
-9. **`lume llm-forge <src>` (`llm_bpe_train_and_encode`, `llm_rmsnorm`, `llm_rope_rotate`, `llm_gqa_causal_attention`, `llm_swiglu_ffn`, `llm_adamw_train_loop`, `llm_forge_from_scratch_json` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L206-L230)):**
+9. **`lume llm-forge <src>` (`llm_bpe_train_and_encode`, `llm_rmsnorm`, `llm_rope_rotate`, `llm_gqa_causal_attention`, `llm_swiglu_ffn`, `llm_adamw_train_loop`, `llm_forge_from_scratch_json` in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L206-L230)):**
    - Self-contained integer-scaled Transformer pipeline: BPE pair-frequency tokenizer, Newton-Raphson `llm_isqrt` RMSNorm, 2D `RoPE` rotation, Grouped-Query Attention (`GQA`), `SiLU`/`SwiGLU` FFN, 16-step `AdamW` optimizer loop proving monotonic loss reduction (`600 -> 158`), DPO reward margin calculation, and `QF_LIA`-verified logit filter (`llm_safe_token_filter`).
-10. **`lume consult <src>` & `lume hive <src>` (`sentience_consult_json`, `hive_krum_consensus`, `hive_collective_sync_json` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L252-L263)):**
+10. **`lume consult <src>` & `lume hive <src>` (`sentience_consult_json`, `hive_krum_consensus`, `hive_collective_sync_json` in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L252-L263)):**
     - Codebase self-inspection and Byzantine-resilient Krum gradient consensus (`hive_krum_consensus` rejecting outlier gradient `9999` when $d_{1,b} > d_{1,2} + d_{1,3}$ and averaging the honest cluster `[120, 126, 123] -> 123`).
-11. **3 Evolutionary Leaps (`lume saturate-contracts`, `lume fuse-mir-neural`, `lume triad-orchestrate`, `lume evolve-all` in [`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L265-L280)):**
+11. **3 Evolutionary Leaps (`lume saturate-contracts`, `lume fuse-mir-neural`, `lume triad-orchestrate`, `lume evolve-all` in [`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L265-L280)):**
     - Contract saturation telemetry, SSA `LumeMIR` + `DEQ`/`Transformer` IR fusion, 27-target 3-shard partitioning (`9 + 9 + 9` targets sealed with E-Capsule V2 CIDs), and unified execution (`evolve-all`).
 
 ---
@@ -51,23 +51,23 @@ Wave 9 introduced 11 algorithmic capabilities and 3 orchestration leaps in [`com
 
 During the line-by-line audit of Wave 9, five concrete issues were found and fixed in `compiler/stage1/lsentience.src` and `compiler/stage1/ltarget.src`:
 
-### 2.1. Missing `dl_dw` Record Field in `deq_infinite_forward_and_grad` ([`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L191))
+### 2.1. Missing `dl_dw` Record Field in `deq_infinite_forward_and_grad` ([`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L191))
 - **Bug Found:** `deq_infinite_forward_and_grad(x, w, b, scale)` returned `{z_star, iters, converged, implicit_dz_dx, lipschitz_contractive}`, whereas `sentience_fuse_mir_neural_json` (line 272) and `sentience_evolve_all_json` (line 279) accessed `deq.dl_dw`. Because `dl_dw` was missing from the record, dynamic field lookup returned `0` (`grad_o1=0` / `"deq_implicit_grad_dl_dw":0`) instead of the implicit weight gradient!
 - **Fix Applied:** Computed `let implicit_dl_dw = (eq.z_star * w) / (scale - w)` ($\frac{\partial z^*}{\partial w}$) and added `dl_dw: implicit_dl_dw` to the returned record of `deq_infinite_forward_and_grad`. Now `sentience_fuse_mir_neural_json` and `sentience_evolve_all_json` emit the real implicit weight gradient (`999`).
 
-### 2.2. Real 2-Qubit Linear-Algebraic Statevector Simulation in `quantum_bell_grover_verify` ([`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L73-L86))
+### 2.2. Real 2-Qubit Linear-Algebraic Statevector Simulation in `quantum_bell_grover_verify` ([`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L73-L86))
 - **Audit Finding:** `quantum_bell_grover_verify()` assigned the post-gate amplitudes (`amp_00 = 707`, `amp_11 = 707`, `grover_target_prob = 100`) as constants instead of computing them via gate matrix operators.
 - **Engineering Upgrade:** Implemented `qsim_h_q0` ($H \otimes I$), `qsim_cx_01` ($\text{CNOT}_{0,1}$), `qsim_cz_01` ($\text{CZ}_{0,1}$ phase oracle), and `qsim_grover_diffuse` ($2|s\rangle\langle s| - I$ inversion about the mean), computing the Bell state $|\Phi^+\rangle = \text{CNOT}_{0,1}(H \otimes I)|00\rangle$ and Grover amplification $U_s U_\omega |s\rangle$ directly from initial statevectors.
 
-### 2.3. Real Bytecode-to-DNA Encoding & OpenQASM Lowering in `target_compile_fmt` ([`compiler/stage1/ltarget.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/ltarget.src#L1003-L1011))
+### 2.3. Real Bytecode-to-DNA Encoding & OpenQASM Lowering in `target_compile_fmt` ([`compiler/stage1/ltarget.src`](../compiler/stage1/ltarget.src#L1003-L1011))
 - **Audit Finding:** In `compiler/stage1/ltarget.src`, `target_compile_fmt` for `tp.fmt == "dna4"` (`--target dna-quaternary`) returned a static 14-char string `"ACGTCGATCGATCG"` instead of encoding the compiled `container_lumb(ifns, prints)` bytecode into homopolymer-free quaternary DNA codons.
 - **Engineering Upgrade:** Implemented `tg_dna_next`, `tg_dna_byte`, and `tg_dna_encode_bytes(bs, prev, acc)` in `compiler/stage1/ltarget.src` so `--target dna-quaternary` encodes every byte of the compiled `lumb` bytecode into 6 homopolymer-free nucleotides, and updated `tp.fmt == "qasm3"` to include `fns` and `guards_elided` metadata and the `cz q[0], q[1];` Grover oracle gate.
 
-### 2.4. Large-Source Prefix Rewriting in `morph_egraph_saturate` ([`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L61))
+### 2.4. Large-Source Prefix Rewriting in `morph_egraph_saturate` ([`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L61))
 - **Audit Finding:** When `count(src) > 1024`, `morph_egraph_saturate` skipped `morph_egraph_loop` and returned `morphed: src` unchanged.
 - **Engineering Upgrade:** Updated `morph_egraph_saturate` to run `morph_egraph_loop` on `slice(src, 0, 1024)` and concatenate the rewritten prefix with `rest`, reporting exact `bytes_reduced`.
 
-### 2.5. Input-Parameterized `cosmic-tmr`, `hologram` (`hdc_bundle3`), and `chronos` ([`compiler/stage1/lsentience.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lsentience.src#L127-L176))
+### 2.5. Input-Parameterized `cosmic-tmr`, `hologram` (`hdc_bundle3`), and `chronos` ([`compiler/stage1/lsentience.src`](../compiler/stage1/lsentience.src#L127-L176))
 - **Engineering Upgrade:** Parameterized `cosmic_tmr_json` by `42000 + count(src)`, wired 3-vector majority bundling `hdc_bundle3(bound, bound, noise1)` into `hdc_hologram_json`, and added input-dependent adjoint verification (`rev_x_src == x_src`) to `chronos_timetravel_json`.
 
 ---

@@ -10,15 +10,15 @@
 
 Wave 8 introduced 5 autonomous synthesis, repair, verification, transmutation, and differentiable silicon compilation capabilities across `compiler/stage1/lgenesis.src`, `compiler/stage1/lcaas.src`, `compiler/stage1/ltarget.src`, and `compiler/stage1/lume_driver.src`:
 
-1. **`lume genesis <app_name> [domain]` ([`compiler/stage1/lgenesis.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lgenesis.src#L1-L39)):**
+1. **`lume genesis <app_name> [domain]` ([`compiler/stage1/lgenesis.src`](../compiler/stage1/lgenesis.src#L1-L39)):**
    - Autonomous full-stack and universal 8-target system synthesizer generating a proven `QF_LIA` domain core, B+Tree ACID WAL SQL schema, OpenAPI 3.1 + TLS 1.3 service specification, reactive Web/X11 GUI view tree, and sealed `.lcaps` E-Capsule V2 bundle.
-2. **`lume heal <source.src>` (`caas_auto_heal_json` in [`compiler/stage1/lcaas.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lcaas.src#L3138-L3168)):**
+2. **`lume heal <source.src>` (`caas_auto_heal_json` in [`compiler/stage1/lcaas.src`](../compiler/stage1/lcaas.src#L3138-L3168)):**
    - Counterexample-driven autonomous self-healing engine that repairs refuted `ensures` contracts by synthesizing clamping guards and re-proving the repaired function with `QF_LIA`.
-3. **`lume equiv <spec.src> <fast.src>` (`caas_equiv_superopt_json` in [`compiler/stage1/lcaas.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lcaas.src#L3170-L3203)):**
+3. **`lume equiv <spec.src> <fast.src>` (`caas_equiv_superopt_json` in [`compiler/stage1/lcaas.src`](../compiler/stage1/lcaas.src#L3170-L3203)):**
    - Formal algorithmic equivalence prover and superoptimizer verifying `spec(...) == candidate(...)` via `QF_LIA` + bounded symbolic evaluation and AST operation-count analysis (`spec_ops`, `candidate_ops`, `ops_saved`, `superoptimized`).
-4. **`lume morph <input_file>` (`caas_morph_json` in [`compiler/stage1/lcaas.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lcaas.src#L3205-L3217)):**
+4. **`lume morph <input_file>` (`caas_morph_json` in [`compiler/stage1/lcaas.src`](../compiler/stage1/lcaas.src#L3205-L3217)):**
    - Polyglot transmutator converting legacy SQL (`CREATE TABLE`), Python (`def ...`), C (`int` / `int64_t`), or OpenAPI specifications into `QF_LIA`-verified Lume-Core code.
-5. **`lume neural-kernel <source.src>` (`neural_kernel_synthesize` in [`compiler/stage1/ltarget.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/ltarget.src#L1048-L1060)):**
+5. **`lume neural-kernel <source.src>` (`neural_kernel_synthesize` in [`compiler/stage1/ltarget.src`](../compiler/stage1/ltarget.src#L1048-L1060)):**
    - Differentiable hardware and silicon synthesizer lowering forward + autodiff backward gradient passes into CUDA PTX 8.0, Vulkan SPIR-V 1.6, IEEE 1364-2005 Verilog RTL, and IEEE 1076-2008 VHDL RTL with 3-way GPU/FPGA VM equivalence verification (`ptx_vm_run == spirv_vm_run == hdl_vm_run`).
 
 ---
@@ -27,14 +27,14 @@ Wave 8 introduced 5 autonomous synthesis, repair, verification, transmutation, a
 
 During the line-by-line audit of Wave 8, five structural limitations were identified and upgraded in 100% pure Lume:
 
-### 2.1. Domain-Parameterized SQL/GUI & E-Capsule V2 Sealing in `lume genesis` ([`compiler/stage1/lgenesis.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lgenesis.src#L21-L37))
+### 2.1. Domain-Parameterized SQL/GUI & E-Capsule V2 Sealing in `lume genesis` ([`compiler/stage1/lgenesis.src`](../compiler/stage1/lgenesis.src#L21-L37))
 - **Audit Finding:** `genesis_sql_schema(app_name)` and `genesis_gui_tree(app_name)` did not incorporate the caller's `domain` parameter, and `genesis_synthesize` did not construct a verifiable `LCAPS_V2` bundle via `capsule_seal_v2`.
 - **Engineering Upgrade:**
   - Updated `genesis_sql_schema(app_name, domain)` to embed `domain_profile VARCHAR(64) DEFAULT '<domain>' NOT NULL`.
   - Updated `genesis_gui_tree(app_name, domain)` to include `DomainBadge("<domain>")`.
   - Updated `genesis_synthesize(app_name, domain)` to seal `lcaps_bundle: capsule_seal_v2(clean_app, src, sql, cap.proof_digest)` and added a second unit test `test_genesis_domain_customization_and_capsule_v2()` verifying `capsule_replay_v2(g1.lcaps_bundle)` (`2/2` tests passing).
 
-### 2.2. Generalized Symbolic/Constant Bound Extraction & Column-0 Continuation Flattening in `lume heal` ([`compiler/stage1/lcaas.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lcaas.src#L3148-L3162))
+### 2.2. Generalized Symbolic/Constant Bound Extraction & Column-0 Continuation Flattening in `lume heal` ([`compiler/stage1/lcaas.src`](../compiler/stage1/lcaas.src#L3148-L3162))
 - **Audit Finding:**
   1. `cs_flatten_fn_lines1` only joined indented continuation lines (`" "` or `"\t"`), missing multi-line functions where `= <rhs>` appears at column 0 after indented `requires`/`ensures` contracts.
   2. `cs_heal_fn_line` only checked hardcoded `ensures result >= 0` and `ensures result >= 1`, failing on arbitrary numeric bounds (`ensures result >= 10`, `ensures result <= 100`) or symbolic parameter bounds (`ensures result >= min_bal`).
@@ -42,18 +42,18 @@ During the line-by-line audit of Wave 8, five structural limitations were identi
   - Updated `cs_flatten_fn_lines1` to join continuation lines whose trimmed text starts with `"="` (`at(tnx, 0) == "="`).
   - Implemented `cs_extract_ens_bound(lhs, pat)` and upgraded `cs_heal_fn_line` to extract any constant or symbolic bound `<B>` from `ensures result >= <B>`, `ensures result > <B>`, `ensures result <= <B>`, `ensures result < <B>`, or `ensures result == <B>` and synthesize the exact `QF_LIA`-provable clamping guard (`let __h = <rhs> in if __h < <B> then <B> else __h`, etc.).
 
-### 2.3. Multi-Parameter Environment Binding & Superoptimization Telemetry in `lume equiv` ([`compiler/stage1/lcaas.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lcaas.src#L3185-L3197))
+### 2.3. Multi-Parameter Environment Binding & Superoptimization Telemetry in `lume equiv` ([`compiler/stage1/lcaas.src`](../compiler/stage1/lcaas.src#L3185-L3197))
 - **Audit Finding:** `cs_equiv_eval_at` bound only the first parameter (`cs_hd_str(f1.ps, "x")`). When comparing 2-parameter or N-parameter functions (e.g., `pub fn dist(x: int, y: int)`), parameters beyond the first remained unbound in `cs_veval`, causing false counterexamples.
 - **Engineering Upgrade:**
   - Implemented `cs_equiv_bind_ps(ps, x, idx)` to deterministically bind all parameters in `f1.ps` and `f2.ps` across the symbolic evaluation grid (`idx == 0 => x`, `idx == 1 => x * 3 + 5`, `idx >= 2 => x - idx`).
   - Added `"ops_saved": ops1 - ops2` and `"superoptimized": (chk.ok == 1 and ops2 < ops1)` to `caas_equiv_superopt_json`.
 
-### 2.4. Input-Driven Identifier Parsing in `lume morph` ([`compiler/stage1/lcaas.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/lcaas.src#L3199-L3211))
+### 2.4. Input-Driven Identifier Parsing in `lume morph` ([`compiler/stage1/lcaas.src`](../compiler/stage1/lcaas.src#L3199-L3211))
 - **Audit Finding:** `cs_morph_transmute(lang)` ignored `raw_input`, returning static function/table names regardless of the SQL table name, Python `def <name>`, or C `int <name>` in the input file.
 - **Engineering Upgrade:**
   - Implemented `cs_is_ident_ch`, `cs_scan_ident_end`, and `cs_morph_ident_after(raw, kw, fallback)` and updated `cs_morph_transmute(lang, raw)` to extract the actual SQL table name after `CREATE TABLE `, Python function name after `def `, and C function name after `int64_t ` / `int `, generating a `QF_LIA`-verified Lume-Core program with those exact identifiers.
 
-### 2.5. Dynamic User Kernel Compilation & 3-Way Silicon Output Parsing in `lume neural-kernel` ([`compiler/stage1/ltarget.src`](file:///C:/Users/Ricardo.Bueno/.kimi-work/lume-consol-merge/compiler/stage1/ltarget.src#L1050-L1060))
+### 2.5. Dynamic User Kernel Compilation & 3-Way Silicon Output Parsing in `lume neural-kernel` ([`compiler/stage1/ltarget.src`](../compiler/stage1/ltarget.src#L1050-L1060))
 - **Audit Finding:** `neural_kernel_synthesize(src)` always compiled a hardcoded `fwd_relu_linear` + `bwd_grad_x` string (`44\n7`), even when the caller supplied a custom runnable differentiable kernel with `print` statements.
 - **Engineering Upgrade:**
   - Implemented `nk_parse_int` and `nk_split_two_lines` and updated `neural_kernel_synthesize(src)` so that any user kernel containing `print ` that compiles to `nvptx64-nvidia-cuda` is compiled directly to all 4 targets (`nvptx64-nvidia-cuda`, `spirv64-vulkan-compute`, `verilog-rtl`, `vhdl-rtl`), executed on `ptx_vm_run`, `spirv_vm_run`, and `hdl_vm_run`, checked for 3-way output equality (`vm_ptx.output == vm_spv.output == vm_hdl.output`), and parsed for its dynamic `forward_value` and `backward_grad_dx` (while retaining the reference ReLU-Linear kernel when `src` is a single helper function without `print`).

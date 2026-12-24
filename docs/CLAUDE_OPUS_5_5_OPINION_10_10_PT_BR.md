@@ -1,8 +1,8 @@
 # Relatório Final Consolidado (Rodada 4) — Implementação & Verificação Completa pelo Claude Opus 5.5 (`claude-opus-5-5`)
 
 > **Sessão Auditada:** `7cf7b3bc-344d-4e30-96e5-be308ec84e64` (`claude-opus-5-5`)
-> **Relatório bruto salvo em:** [`scratch/claude_opus_5_5_fix_all_report.md`](file:///C:/Users/Ricardo.Bueno/.gemini/antigravity-cli/brain/baa17f21-fb1f-41cd-9609-fc61e26e74ec/scratch/claude_opus_5_5_fix_all_report.md)
-> **Saída da suíte completa salva em:** [`b5f1p1vq1.output`](file:///C:/Users/Ricardo.Bueno/AppData/Local/Temp/claude/697429def9c5a525/7cf7b3bc-344d-4e30-96e5-be308ec84e64/tasks/b5f1p1vq1.output)
+> **Relatório bruto salvo em:** `scratch/claude_opus_5_5_fix_all_report.md`
+> **Saída da suíte completa salva em:** `b5f1p1vq1.output`
 
 ---
 
