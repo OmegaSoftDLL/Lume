@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NT SERVICE\<name>`, LocalService, NetworkService or a named account, and the actions of recovery; `svc_set_account`, `svc_set_recovery`, `svc_config` and
   `svc_recovery` change and read them. `fs_write_service_for`, `fs_mkdir_service_for` and `fs_service_access` open a path to that account and to nobody else.
 - `svc_set_status_preshutdown`: `svc_set_status` never told Windows that the service takes the event "preshutdown", so it never came (ledger 795).
+- std/saml has the single logout, by redirect and by POST, asked for by this program (`saml_logout`) and by the provider (`saml_slo`, `saml_end`, `saml_ended`, `saml_slo_answer`), with `SingleLogoutService` read from the metadata of the provider and written in ours; the answer to a login has the qualifiers of the NameID (ledger 798, [docs/52](docs/52-login-and-sessions.md)).
 
 ### 2026.51.30
 

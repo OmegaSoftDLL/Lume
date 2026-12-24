@@ -1,35 +1,69 @@
-# saml_server.lume -- a server where people log in with the identity provider of their company (SAML 2.0).
+# saml_server.lume -- a server where people log in with the identity provider of their company (SAML 2.0), and leave there too (single logout).
 #   SESSION_KEYS=...        made once with session_key() of std/session
 #   SITE=https://app.example.com      the address people type
 #   IDP_METADATA=idp.xml    the metadata file the provider gives (Entra ID, AD FS, Okta, Keycloak)
+#   SAML_KEY=key.pem SAML_CERT=cert.pem      this program's own key and its certificate, for the single logout, whose messages must be signed. Without
+#                           them the logout ends only the session of this site
 #   lume run examples/web/saml_server.lume     then give https://app.example.com/saml/metadata to the provider
 use std/httpd
 use std/json
 use std/saml
 use std/session
+use std/xmldsig
 
-fn who(s, q) = json_str(json_get(session_get(s, q), "user"))
+fn said(err) = os_fd_write(2, "saml: " + err + "\n")
+# who the person is at the provider, kept in the session at login
+fn there(s, q) = json_get(session_get(s, q), "saml")
+# "" too for a session that the provider ended
+fn who(o, s, q) = if saml_ended(o, there(s, q)) then "" else json_str(json_get(session_get(s, q), "user"))
 fn back(o, s, q) =
     let r = saml_back(o, q) in
     if r.ok then
-        saml_done(r, session_start(s, q, httpd_redirect(303, r.to), jv_obj([jv_field("user", jv_str(r.id)), jv_field("mail", jv_str(saml_attr(r, "mail")))])))
+        saml_done(r, session_start(s, q, httpd_redirect(303, r.to), jv_obj([jv_field("user", jv_str(r.id)), jv_field("mail", jv_str(saml_attr(r, "mail"))), jv_field("saml", saml_who(r))])))
     else
-        let z = os_fd_write(2, "saml: " + r.err + "\n") in
+        let z = said(r.err) in
         saml_done(r, httpd_text(400, "the login did not work; try again\n"))
-fn home(s, q) = if who(s, q) == "" then httpd_redirect(303, "/login?to=/") else httpd_text(200, "hello, " + who(s, q) + "\n")
+# the button of this site: its session ends at once, and then the person goes to the provider to leave there
+fn leave(o, s, q) = session_end(s, q, if who(o, s, q) != "" and saml_logout_why(o) == "" then saml_logout(o, q, there(s, q), "/bye") else httpd_redirect(303, "/bye"))
+# what the provider sends: the answer to that, or its own request, when the person left somewhere else
+fn slo(o, s, q) =
+    let r = saml_slo(o, q) in
+    if not r.ok then
+        let z = said(r.err) in
+        saml_done(r, httpd_text(400, "the logout at the provider did not work\n"))
+    else if r.kind == "response" then
+        saml_done(r, httpd_redirect(303, if r.partial then "/bye?partial=1" else r.to))
+    else
+        let a = saml_slo_answer(o, r, saml_end(o, r)) in
+        if saml_ended(o, there(s, q)) then session_end(s, q, a) else a
+fn bye(q) = httpd_text(200, if httpd_query(q, "partial") == "1" then "you left, but some other program could not be told: close the browser\n" else "you left\n")
+fn home(o, s, q) =
+    let w = who(o, s, q) in
+    if w == "" then
+        httpd_redirect(303, "/login?to=/")
+    else
+        httpd_text(200, "hello, " + w + "\n")
+fn with_logout(o, site, key, cert) =
+    if key == "" then
+        o
+    else
+        {o with signer: xmldsig_signer(fs_read_file(key), fs_read_file(cert)), slo: site + "/saml/slo"}
 fn main_(site, meta) =
     let p = saml_provider(meta, "", Nil) in
     if not p.ok then
         "IDP_METADATA: " + p.err
     else
         let s = session_new("app", session_keys(os_getenv("SESSION_KEYS"))) in
-        let o = saml_new(s, site + "/saml/metadata", site + "/saml/acs", p) in
+        let o = with_logout(saml_new(s, site + "/saml/metadata", site + "/saml/acs", p), site, os_getenv("SAML_KEY"), os_getenv("SAML_CERT")) in
         httpd_run(httpd_options("127.0.0.1", 8080), httpd_app([
-            httpd_route("GET", "/", fn(q) => home(s, q)),
+            httpd_route("GET", "/", fn(q) => home(o, s, q)),
+            httpd_route("GET", "/bye", fn(q) => bye(q)),
             httpd_route("GET", "/saml/metadata", fn(q) => saml_metadata_answer(o)),
             httpd_route("GET", "/login", fn(q) => saml_login(o, q, httpd_query(q, "to"))),
             httpd_route("POST", "/saml/acs", fn(q) => back(o, s, q)),
-            httpd_route("POST", "/logout", fn(q) => session_end(s, q, httpd_redirect(303, "/")))
+            httpd_route("GET", "/saml/slo", fn(q) => slo(o, s, q)),
+            httpd_route("POST", "/saml/slo", fn(q) => slo(o, s, q)),
+            httpd_route("POST", "/logout", fn(q) => leave(o, s, q))
         ], [saml_same_site(o)]))
 
 print main_(os_getenv("SITE"), fs_read_file(os_getenv("IDP_METADATA")))

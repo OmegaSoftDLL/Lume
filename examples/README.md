@@ -10,7 +10,7 @@
 - `parallel/` -- a picture is taken while the one before it is worked on in another processor (`use std/lane`)
 - `web/` -- applications in a page (`lume serve examples/web/counter.lume`): counter, table, login with its server, and a
   remote screen; `scripts/web_selftest.src` tries them in real browsers (`lume manual web`).
-- `web/saml_server.lume` -- a server where people log in with the identity provider of their company (SAML 2.0).
+- `web/saml_server.lume` -- a server where people log in with the identity provider of their company (SAML 2.0), and leave there too (single logout).
 - `diagnostics/` -- for each diagnostic code, `CODE_name.bad` is a program that gives it (its second line names the
   command) and `CODE_name.fixed.src` is the corrected program.
 

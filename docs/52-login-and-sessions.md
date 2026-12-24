@@ -87,8 +87,41 @@ An encrypted assertion (`EncryptedAssertion`, and in it `EncryptedID` and `Encry
 keys, the new one first while they change; `saml_metadata` then gives the certificate to the provider. AES-GCM of 128 or 256 bits with the key by RSA-OAEP. AES-CBC, which AD FS uses
 unless told otherwise, is read only when the provider signs the whole answer: a changed CBC text cannot be told from a right one, and a server that answers differently for the two
 is a machine to decrypt with. A key by RSA PKCS #1 v1.5 is refused. Without `decrypt` it is all refused with its name: the answer comes over https and is signed, so encryption is only
-for who does not want the browser of the person to read it. Not here: single logout, the artifact
-binding, being the provider. A login begun at the provider, which nobody asked for, is refused unless `unsolicited: true`: a link can then log a person in as somebody else.
+for who does not want the browser of the person to read it. Not here: the artifact
+binding, a logout by SOAP, being the provider. A login begun at the provider, which nobody asked for, is refused unless `unsolicited: true`: a link can then log a person in as somebody else.
+
+### Leaving everywhere (single logout)
+
+A person who leaves this site leaves the provider and its other programs, and one who left there leaves here. By redirect and by POST, both ways. The messages must
+be signed, so it needs a key of this program:
+
+```
+let o = {saml_new(s, entity, acs, p) with signer: xmldsig_signer(key_pem, cert_pem), slo: "https://app.example.com/saml/slo"}
+
+fn there(s, q) = json_get(session_get(s, q), "saml")                     # put there at login: jv_field("saml", saml_who(r))
+fn who(o, s, q) = if saml_ended(o, there(s, q)) then "" else json_str(json_get(session_get(s, q), "user"))      # at each request
+
+fn leave(o, s, q) = session_end(s, q, saml_logout(o, q, there(s, q), "/"))                 # POST /logout: this site asks
+
+fn slo(o, s, q) =                                                          # GET and POST /saml/slo: what the provider sends
+    let r = saml_slo(o, q) in
+    if not r.ok then saml_done(r, httpd_text(400, "the logout did not work\n"))            # r.err is for the log
+    else if r.kind == "response" then saml_done(r, httpd_redirect(303, r.to))              # r.partial: some other program could not be told
+    else let a = saml_slo_answer(o, r, saml_end(o, r)) in if saml_ended(o, there(s, q)) then session_end(s, q, a) else a
+```
+
+- **Ask `saml_ended` at each request.** The provider's request often comes without the session cookie of this site: a browser does not send it with a POST of another site, nor in
+  a frame. So `saml_end` writes down who left, where every process of the server sees it, and `saml_ended` is what ends the session. An assertion that was made before the
+  logout and arrives after it begins no session. The list is in memory: a restart forgets it, and a server on several machines does not share it. Give
+  `{o with ends: [{put: fn(key, at, until) => bool, at: fn(key) => int}]}` to keep it in a database, or end the sessions there yourself, by `r.id` and `r.sessions`
+  (Nil: all the sessions of that person).
+- `saml_logout_why(o)` says what is missing for a logout at the provider ("" when nothing is): without a key, or with a provider that has no address for it, end
+  the session of here alone.
+- `saml_same_site(o)` and `saml_metadata(o)` have the address when `slo` is set before them. The provider's addresses come from its metadata (`SingleLogoutService`, `ResponseLocation`).
+
+What is checked in a message of the provider: the signature, always (of a query over the very bytes that came, before anything is read; of a form over the message
+itself, and only what was signed is read); a parameter that is there twice, or whose name is written in another way, refuses it; `Destination`, issuer, `IssueInstant`, `NotOnOrAfter` (a request
+without it is good for five minutes); each message once; of an answer, `InResponseTo` against the request this browser made, and the status. A name that comes encrypted is opened with `decrypt`.
 
 ## Sessions
 
@@ -172,3 +205,8 @@ the same machine (`transport: "https+loopback"`); no login at a service of the I
 server of two processes and a provider written for the test. With `LUME_TEST_SAML_IDP`, against Keycloak 26.8.3 on Linux: a person logs in through its form by an unsigned
 redirect, a signed redirect and a signed form; the same answer a second time, and a changed one, are refused; an encrypted assertion is refused with its message. Not run: Entra ID, AD FS,
 Okta.
+
+The single logout, in the same file, on Windows (2026-12-24): requests and answers signed by .NET (`SignedXml`) and by Node (zlib and OpenSSL), each check with one thing wrong at a time by both
+bindings, the attacks on the query and on the form, and the whole way with a server of two processes, with the provider written for the test. What this side
+sends was verified once by hand with .NET and Node. Not run: any real provider.
+
