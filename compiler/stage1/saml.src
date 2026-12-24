@@ -15,10 +15,10 @@
 ##
 ##   Make o ONCE, before httpd_run: the assertions that were used are remembered in memory all its processes share.
 ##
-##   saml_back -> {ok, err, to, id, format, issuer, attrs, session, until, assertion, name}     id: the NameID, who it is at that service (with
+##   saml_back -> {ok, err, to, id, format, name_q, sp_q, sp_id, at, issuer, attrs, session, until, assertion, name}     id: the NameID, who it is at that service (with
 ##                                       format "..:transient" it is another at each login). attrs: [{name, friendly, values}]. session: the
-##                                       SessionIndex. until: SessionNotOnOrAfter in seconds, 0 for none. to: the local address given to
-##                                       saml_login, "/" when it was not one of this site
+##                                       SessionIndex. until: SessionNotOnOrAfter in seconds, 0 for none. name_q, sp_q, sp_id: the qualifiers of the
+##                                       NameID; at: when the assertion was made. to: the local address given to saml_login, "/" when it was not one of this site
 ##   saml_attr(r, name) -> text          the first value of an attribute, by its name or friendly name, "" for none; saml_values(r, name) -> [text]
 ##   saml_done(r, answer)                takes away the cookie of the login that ended
 ##   saml_metadata(o) -> text            what this program is, in XML
@@ -37,7 +37,33 @@
 ##   it EncryptedID and EncryptedAttribute) is opened with them, and saml_metadata gives their certificates to the provider. AES-GCM with RSA-OAEP; AES-CBC, which
 ##   AD FS uses unless told otherwise, only when the provider signs the whole answer (std/xmlenc says why). Without `decrypt` an encrypted assertion is
 ##   refused with its name. A person comes over https and the assertion is signed: encryption is only for who does not want the browser to read it.
-##   Not here: the artifact binding, single logout, being the identity provider.
+##
+##   Leaving everywhere (single logout). It needs a signer, because a message of a logout must be signed, and the address where the provider sends its own:
+##   let o = {saml_new(..) with signer: xmldsig_signer(key_pem, cert_pem), slo: "https://scada.com/saml/slo"}       before saml_metadata and saml_same_site
+##   at login keep who it is there: jv_obj([jv_field("user", ..), jv_field("saml", saml_who(r))]), and at each request take the session for none
+##   when saml_ended(o, json_get(session_get(s, q), "saml")): the provider ended it, perhaps by another browser window or another process
+##   httpd_route("POST", "/logout", fn(q) => session_end(s, q, saml_logout(o, q, json_get(session_get(s, q), "saml"), "/")))
+##   httpd_route("GET", "/saml/slo", fn(q) => out(o, s, q)), httpd_route("POST", "/saml/slo", fn(q) => out(o, s, q))
+##   fn out(o, s, q) = let r = saml_slo(o, q) in
+##       if not r.ok then saml_done(r, httpd_text(400, "the logout did not work\n"))                          r.err is for the log
+##       else if r.kind == "response" then saml_done(r, httpd_redirect(303, r.to))                          this program asked, and it is done
+##       else let a = saml_slo_answer(o, r, saml_end(o, r)) in                                             the provider asks
+##           if saml_ended(o, json_get(session_get(s, q), "saml")) then session_end(s, q, a) else a
+##
+##   saml_logout_why(o) -> text          "" when a logout at the provider can be asked for, or what is missing: end only the session of here then
+##   saml_logout(o, q, who, to)          sends the person to the provider to leave there. to: the local address to come back to
+##   saml_slo(o, q) -> {ok, err, kind, to, partial, issuer, id, format, name_q, sp_q, sp_id, sessions, state, request, at, post, name}
+##                                       kind "response": the answer to saml_logout; partial: the provider left, and could not tell every other program.
+##                                       kind "request": the provider says that this person (id, format and its qualifiers) leaves; sessions: the SessionIndex
+##                                       that end, Nil for all of that person. A program that keeps sessions in a database ends them there
+##   saml_end(o, r) -> bool              writes down, for all the processes, that these sessions ended; false when it could not be
+##   saml_ended(o, who) -> bool          was this session ended by the provider. A cookie of this site does not come with a POST of another site nor
+##                                       in a frame, so the session cannot be ended there and then: this is what ends it. The list is in memory, 50000 or so in
+##                                       the time a session may last, and a restart forgets it. {o with ends: [{put: fn(key, at, until) => bool,
+##                                       at: fn(key) => int}]} keeps it in a database: at answers the largest `at` that was put for the key, 0 for none
+##   saml_slo_answer(o, r, done)         the signed answer to the provider. done: whether the sessions were ended
+##   A provider written by hand: {saml_provider_by_hand(..) with slo_redirect: url} (slo_post; back_redirect and back_post when answers go elsewhere)
+##   Not here: the artifact binding, a logout by SOAP, being the identity provider.
 use xml
 use xmldsig
 use xmlenc
@@ -89,12 +115,17 @@ priv fn sl_times(e, now, skew, must, what) =
     else what + " is not good yet"
 
 ## --- the other side ----------------------------------------------------------------------------------------------------------------
-priv fn sl_pbad(err) = {ok: false, err: err, entity: "", redirect: "", post: "", keys: Nil, signed: false, until: 0}
+priv fn sl_pbad(err) = {ok: false, err: err, entity: "", redirect: "", post: "", slo_redirect: "", slo_post: "", back_redirect: "", back_post: "", keys: Nil, signed: false, until: 0}
 priv fn sl_vis(s, i) = i >= count(s) or ord_at(s, i) > 32 and ord_at(s, i) < 127 and ord_at(s, i) != 34 and ord_at(s, i) != 60 and ord_at(s, i) != 62 and ord_at(s, i) != 92 and sl_vis(s, i + 1)
 priv fn sl_url(s) = (slice(s, 0, 8) == "https://" and count(s) > 8 or slice(s, 0, 7) == "http://" and count(s) > 7) and count(s) <= 4096 and str_find(s, "#", 0) < 0 and sl_vis(s, 0)
 priv fn sl_sso(es, binding) = match es
     Nil        => ""
     Cons(h, t) => if xml_get(h, "Binding") == binding then xml_get(h, "Location") else sl_sso(t, binding)
+## the address of a SingleLogoutService; one that is not an address is as if it was not there: the login does not need it. back: where answers go, when
+## that is another place
+priv fn sl_slo(es, binding, back) = match es
+    Nil        => ""
+    Cons(h, t) => if xml_get(h, "Binding") == binding then (let u = xml_get(h, if back then "ResponseLocation" else "Location") in if sl_url(u) then u else "") else sl_slo(t, binding, back)
 priv fn sl_app(a, b) = match a
     Nil        => b
     Cons(h, t) => Cons(h, sl_app(t, b))
@@ -127,8 +158,9 @@ fn saml_provider_at(text, entity, keys, now) =
     let b = sl_when(e, "validUntil") in
     let until = sl_first(a.t, b.t) in
     let sso = xml_all(r, sl_m(), "SingleSignOnService") in
+    let out = xml_all(r, sl_m(), "SingleLogoutService") in
     let ks = sl_keys(xml_all(r, sl_m(), "KeyDescriptor")) in
-    let p = {ok: true, err: "", entity: xml_get(e, "entityID"), redirect: sl_sso(sso, sl_redir()), post: sl_sso(sso, sl_post()), keys: ks, signed: (let w = xml_get(r, "WantAuthnRequestsSigned") in w == "true" or w == "1"), until: until} in
+    let p = {ok: true, err: "", entity: xml_get(e, "entityID"), redirect: sl_sso(sso, sl_redir()), post: sl_sso(sso, sl_post()), slo_redirect: sl_slo(out, sl_redir(), false), slo_post: sl_slo(out, sl_post(), false), back_redirect: sl_slo(out, sl_redir(), true), back_post: sl_slo(out, sl_post(), true), keys: ks, signed: (let w = xml_get(r, "WantAuthnRequestsSigned") in w == "true" or w == "1"), until: until} in
     if not doc.ok then sl_pbad("the metadata cannot be read: " + doc.err)
     else if not v.ok then sl_pbad("the metadata: " + v.err)
     else if es == Nil then sl_pbad("the metadata has no identity provider" + (if entity == "" then "" else " of the name " + slice(entity, 0, 200)))
@@ -146,17 +178,25 @@ fn saml_provider_by_hand(entity, url, cert_pem) =
     if entity == "" then sl_pbad("the provider has no name (entityID)")
     else if not sl_url(url) then sl_pbad("an address of the provider that is not one")
     else if ks == Nil then sl_pbad("the provider has no certificate for signatures that can be used")
-    else {ok: true, err: "", entity: entity, redirect: url, post: "", keys: ks, signed: false, until: 0}
+    else {ok: true, err: "", entity: entity, redirect: url, post: "", slo_redirect: "", slo_post: "", back_redirect: "", back_post: "", keys: ks, signed: false, until: 0}
 
 ## --- this side ----------------------------------------------------------------------------------------------------------------------
 fn saml_new(s, entity, acs, p) =
     if not p.ok then ctfail("saml: " + p.err + "\n")
     else if entity == "" or not sl_url(acs) then ctfail("saml: the name of this program (entity) and the whole address people come back to (acs) are needed\n")
-    else {s: s, entity: entity, acs: acs, idp: p, signer: Nil, binding: "", format: "", force: false, want: "any", skew: 60, max: 524288, unsolicited: false, once: Nil, decrypt: Nil, mem: shared_box(1048576, {l: Nil, was: ""})}
+    else {s: s, entity: entity, acs: acs, idp: p, signer: Nil, binding: "", format: "", force: false, want: "any", skew: 60, max: 524288, unsolicited: false, once: Nil, decrypt: Nil, slo: "", ends: Nil, mem: shared_box(1048576, {l: Nil, was: ""}), outs: shared_words(2 * sl_slots())}
 priv fn sl_path(url) = let i = str_find(url, "/", str_find(url, "://", 0) + 3) in let p = (if i < 0 then "/" else slice(url, i, count(url))) in str_before(p, "?")
 ## the check of std/session that a request that changes something came from a page of this site, except for the address where the provider's
 ## answer arrives, which is a POST from another site and is checked by saml_back
-fn saml_same_site(o) = let site = session_same_site(Nil) in let acs = sl_path(o.acs) in fn(q, next) => if q.method == "POST" and q.path == acs then next(q) else site(q, next)
+## and the one of the logout, which saml_slo checks
+fn saml_same_site(o) =
+    let bad = sl_slo_bad(o) in
+    let site = session_same_site(Nil) in
+    let acs = sl_path(o.acs) in
+    let slo = (if o.slo == "" then acs else sl_path(o.slo)) in
+    if bad != "" then ctfail("saml: " + bad + "\n") else fn(q, next) => if q.method == "POST" and (q.path == acs or q.path == slo) then next(q) else site(q, next)
+## what is wrong with the settings of a logout; "" too when there is none
+priv fn sl_slo_bad(o) = if o.slo == "" then "" else if not sl_url(o.slo) then "slo is the whole address where the provider sends a logout" else if o.signer == Nil then "a logout needs a signer: its messages must be signed" else if not (o.signer).ok then (o.signer).err else ""
 priv fn sl_signer(o) = if o.signer == Nil then {ok: false, l: Nil} else {ok: true, l: [o.signer]}
 ## the keys that open what the provider encrypts: only RSA does
 priv fn sl_openers(ks) = match ks
@@ -171,7 +211,10 @@ fn saml_metadata(o) =
     let kd = (if not g.ok or (g.l[0]).cert == "" then Nil else [sl_kd("signing", (g.l[0]).cert, Nil)]) in
     let nf = (if o.format == "" then Nil else [xml_el("md:NameIDFormat", Nil, [xml_t(o.format)])]) in
     let acs = [xml_el("md:AssertionConsumerService", [xml_at("Binding", sl_post()), xml_at("Location", o.acs), xml_at("index", "0"), xml_at("isDefault", "true")], Nil)] in
-    xml_write_doc(xml_el("md:EntityDescriptor", [xml_at("xmlns:md", sl_m()), xml_at("entityID", o.entity)], [xml_el("md:SPSSODescriptor", [xml_at("AuthnRequestsSigned", if g.ok then "true" else "false"), xml_at("WantAssertionsSigned", if o.want == "response" then "false" else "true"), xml_at("protocolSupportEnumeration", sl_p())], sl_app(kd, sl_app(sl_ekds(sl_openers(o.decrypt)), sl_app(nf, acs))))]))
+    let bad = sl_slo_bad(o) in
+    let one = fn(b) => xml_el("md:SingleLogoutService", [xml_at("Binding", b), xml_at("Location", o.slo)], Nil) in
+    let slo = (if o.slo == "" then Nil else if bad != "" then ctfail("saml: " + bad + "\n") else [one(sl_redir()), one(sl_post())]) in
+    xml_write_doc(xml_el("md:EntityDescriptor", [xml_at("xmlns:md", sl_m()), xml_at("entityID", o.entity)], [xml_el("md:SPSSODescriptor", [xml_at("AuthnRequestsSigned", if g.ok then "true" else "false"), xml_at("WantAssertionsSigned", if o.want == "response" then "false" else "true"), xml_at("protocolSupportEnumeration", sl_p())], sl_app(kd, sl_app(sl_ekds(sl_openers(o.decrypt)), sl_app(slo, sl_app(nf, acs)))))]))
 fn saml_metadata_answer(o) = httpd_answer(200, "application/samlmetadata+xml", saml_metadata(o))
 
 ## --- going ----------------------------------------------------------------------------------------------------------------------------
@@ -195,9 +238,10 @@ fn saml_request(o, id, url, now) =
     xml_write(xml_el("samlp:AuthnRequest", if o.force then sl_app(at, [xml_at("ForceAuthn", "true")]) else at, [xml_el("saml:Issuer", [xml_at("xmlns:saml", sl_a())], [xml_t(o.entity)]), xml_el("samlp:NameIDPolicy", nf, Nil)]))
 priv fn sl_deflated(s) = let b = buf_from_str(s) in let d = deflate_buf(b, 0, buf_len(b)) in buf_to_str(d.buf, 0, d.n)
 ## the address of the redirect binding; what is signed is the text of the query as it is sent (Bindings 3.4.4.1). "" when it cannot be signed
-fn saml_redirect_url(o, url, request, state) =
+fn saml_redirect_url(o, url, request, state) = sl_query_url(o, url, "SAMLRequest", request, state)
+priv fn sl_query_url(o, url, field, text, state) =
     let g = sl_signer(o) in
-    let m = "SAMLRequest=" + sl_pct(base64_encode(sl_deflated(request))) + (if state == "" then "" else "&RelayState=" + sl_pct(state)) in
+    let m = field + "=" + sl_pct(base64_encode(sl_deflated(text))) + (if state == "" then "" else "&RelayState=" + sl_pct(state)) in
     let j = (if str_contains(url, "?") == 1 then "&" else "?") in
     if not g.ok then url + j + m
     else
@@ -205,10 +249,11 @@ fn saml_redirect_url(o, url, request, state) =
         let sig = xmldsig_raw(g.l[0], w) in
         if sig == "" then "" else url + j + w + "&Signature=" + sl_pct(base64_encode(sig))
 priv fn sl_script() = "document.forms[0].submit()"
-priv fn sl_page(url, request, state) =
+priv fn sl_page(url, field, text, state, title) =
     let hid = fn(n, v) => xml_el("input", [xml_at("type", "hidden"), xml_at("name", n), xml_at("value", v)], Nil) in
-    let form = xml_el("form", [xml_at("method", "post"), xml_at("action", url)], [hid("SAMLRequest", base64_encode(request)), hid("RelayState", state), xml_el("button", [xml_at("type", "submit")], [xml_t("Continue")])]) in
-    httpd_with(httpd_html(200, "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Login</title></head><body>" + xml_write(form) + "<script>" + sl_script() + "</script></body></html>"), "Content-Security-Policy", "default-src 'none'; script-src 'sha256-" + base64_encode(lcs_sha256(sl_script())) + "'")
+    let go = [xml_el("button", [xml_at("type", "submit")], [xml_t("Continue")])] in
+    let form = xml_el("form", [xml_at("method", "post"), xml_at("action", url)], Cons(hid(field, base64_encode(text)), if state == "" then go else Cons(hid("RelayState", state), go))) in
+    httpd_with(httpd_html(200, "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>" + title + "</title></head><body>" + xml_write(form) + "<script>" + sl_script() + "</script></body></html>"), "Content-Security-Policy", "default-src 'none'; script-src 'sha256-" + base64_encode(lcs_sha256(sl_script())) + "'")
 fn saml_login(o, q, to) =
     let p = o.idp in
     let now = os_unix_time() in
@@ -234,11 +279,11 @@ fn saml_login(o, q, to) =
         if not sg.ok or u == "" then
             let z = os_fd_write(2, "saml: the request could not be signed: " + sg.err + "\n") in httpd_text(503, "the login service cannot be used now\n")
         else
-            let a = (if post then sl_page(url, sg.text, st) else httpd_redirect(303, u)) in
+            let a = (if post then sl_page(url, "SAMLRequest", sg.text, st, "Login") else httpd_redirect(303, u)) in
             httpd_with(httpd_with(a, "Cache-Control", "no-store"), "Set-Cookie", cookie_set(name, se_seal((o.s).keys, name, json_write(v)), sl_copts((o.s).plain)))
 
 ## --- the answer --------------------------------------------------------------------------------------------------------------------------
-priv fn sl_bad(err) = {ok: false, err: err, to: "/", id: "", format: "", issuer: "", attrs: Nil, session: "", until: 0, assertion: "", keep: 0, name: ""}
+priv fn sl_bad(err) = {ok: false, err: err, to: "/", id: "", format: "", name_q: "", sp_q: "", sp_id: "", at: 0, issuer: "", attrs: Nil, session: "", until: 0, assertion: "", keep: 0, name: ""}
 priv fn sl_one(e, uri, name) = let l = xml_all(e, uri, name) in if sl_len(l, 0) == 1 then l[0] else xml_none()
 priv fn sl_txt(e) = if xml_leaf(e) then str_trim(xml_text(e)) else ""
 priv fn sl_status(root) =
@@ -356,7 +401,7 @@ priv fn sl_assertion(o, a, want, now) =
         else ""
     in
     if why != "" then sl_bad(why)
-    else {ok: true, err: "", to: "/", id: sl_txt(nid), format: xml_get(nid, "Format"), issuer: (o.idp).entity, attrs: sl_app(sl_attrsts(sts), eat.xs), session: xml_get(au[0], "SessionIndex"), until: ses.u, assertion: xml_get(a, "ID"), keep: sl_latest(cs, 0) + saml_skew(o.skew), name: ""}
+    else {ok: true, err: "", to: "/", id: sl_txt(nid), format: xml_get(nid, "Format"), name_q: xml_get(nid, "NameQualifier"), sp_q: xml_get(nid, "SPNameQualifier"), sp_id: xml_get(nid, "SPProvidedID"), at: at.t, issuer: (o.idp).entity, attrs: sl_app(sl_attrsts(sts), eat.xs), session: xml_get(au[0], "SessionIndex"), until: ses.u, assertion: xml_get(a, "ID"), keep: sl_latest(cs, 0) + saml_skew(o.skew), name: ""}
 priv fn sl_signed(doc, e, keys) = if xml_all(e, xmldsig_ns(), "Signature") == Nil then {there: false, ok: false, err: "", e: e} else let v = xmldsig_verify(doc, e, keys) in {there: true, ok: v.ok, err: v.err, e: v.signed}
 ## everything about an answer but whether it was used before: text is the XML, want the number of the request ("" when nobody asked), now the time
 fn saml_check(o, text, want, now) =
@@ -397,13 +442,13 @@ priv fn sl_there(xs, k) = match xs
 priv fn sl_mark(v, k, until, now) =
     let l = sl_live(v.l, now) in
     if sl_there(l, k) then {l: l, was: "used"} else if sl_len(l, 0) >= 6000 then {l: l, was: "full"} else {l: Cons({k: k, t: until}, l), was: "new"}
-## "" when this assertion was not seen before
-priv fn sl_use(o, id, until, now) =
+## "" when this assertion (what) was not seen before
+priv fn sl_use(o, id, until, now, what) =
     let k = slice(base64url_encode(lcs_sha256((o.idp).entity + chr(0) + id)), 0, 22) in
-    if o.once != Nil then (let f = o.once[0] in if f(k, until) then "" else "the assertion was used before")
+    if o.once != Nil then (let f = o.once[0] in if f(k, until) then "" else what + " was used before")
     else
         let w = ((o.mem).update(fn(v) => sl_mark(v, k, until, now))).was in
-        if w == "new" then "" else if w == "full" then "more logins at a time than the memory of used assertions holds: use `once`" else "the assertion was used before"
+        if w == "new" then "" else if w == "full" then "more logins at a time than the memory of used assertions holds: use `once`" else what + " was used before"
 
 ## --- coming back -------------------------------------------------------------------------------------------------------------------------------
 fn saml_back(o, q) =
@@ -420,7 +465,7 @@ fn saml_back(o, q) =
     else if not d.ok or d.bytes == "" then {sl_bad("no answer (SAMLResponse)") with name: cn}
     else
         let r = saml_check(o, d.bytes, if mine then json_str(json_get(p.value, "i")) else "", now) in
-        let e = (if r.ok then sl_use(o, r.assertion, r.keep, now) else r.err) in
+        let e = (if not r.ok then r.err else if saml_ended(o, saml_who(r)) then "the provider ended this session before the answer came (LogoutRequest)" else sl_use(o, r.assertion, r.keep, now, "the assertion")) in
         if e != "" then {sl_bad(e) with name: cn}
         else {r with name: cn, to: if mine then json_str(json_get(p.value, "r")) else if sl_local(st) then st else "/"}
 fn saml_done(r, answer) = let a = httpd_with(answer, "Cache-Control", "no-store") in if r.name == "" then a else httpd_with(a, "Set-Cookie", cookie_clear(r.name, sl_copts(slice(r.name, 0, 7) != "__Host-")))
@@ -429,3 +474,233 @@ priv fn sl_find(xs, n) = match xs
     Cons(h, t) => if h.name == n or h.friendly == n then h.values else sl_find(t, n)
 fn saml_values(r, name) = if name == "" then Nil else sl_find(r.attrs, name)
 fn saml_attr(r, name) = let v = saml_values(r, name) in if v == Nil then "" else v[0]
+
+## --- leaving everywhere: the messages of this side -------------------------------------------------------------------------------------------------
+## who the person is at the provider, for the session of here: what a logout has to say again as it came
+fn saml_who(r) = jv_obj([jv_field("n", jv_str(r.id)), jv_field("f", jv_str(r.format)), jv_field("q", jv_str(r.name_q)), jv_field("s", jv_str(r.sp_q)), jv_field("p", jv_str(r.sp_id)), jv_field("i", jv_str(r.session)), jv_field("t", jv_int(r.at))])
+priv fn sl_w(who, k) = json_str(json_get(who, k))
+priv fn sl_opt(name, v) = if v == "" then Nil else [xml_at(name, v)]
+priv fn sl_logout_el(o, name, id, url, now, extra, kids) = xml_write(xml_el("samlp:" + name, sl_app([xml_at("xmlns:samlp", sl_p()), xml_at("xmlns:saml", sl_a()), xml_at("ID", id), xml_at("Version", "2.0"), xml_at("IssueInstant", dt_iso(now)), xml_at("Destination", url)], extra), Cons(xml_el("saml:Issuer", Nil, [xml_t(o.entity)]), kids)))
+fn saml_logout_request(o, id, url, who, now) =
+    let nid = xml_el("saml:NameID", sl_app(sl_opt("NameQualifier", sl_w(who, "q")), sl_app(sl_opt("SPNameQualifier", sl_w(who, "s")), sl_app(sl_opt("Format", sl_w(who, "f")), sl_opt("SPProvidedID", sl_w(who, "p"))))), [xml_t(sl_w(who, "n"))]) in
+    let ses = (if sl_w(who, "i") == "" then Nil else [xml_el("samlp:SessionIndex", Nil, [xml_t(sl_w(who, "i"))])]) in
+    sl_logout_el(o, "LogoutRequest", id, url, now, [xml_at("NotOnOrAfter", dt_iso(now + 300)), xml_at("Reason", "urn:oasis:names:tc:SAML:2.0:logout:user")], Cons(nid, ses))
+## request: the number of the LogoutRequest it answers
+fn saml_logout_response(o, id, url, request, done, now) = sl_logout_el(o, "LogoutResponse", id, url, now, [xml_at("InResponseTo", request)], [xml_el("samlp:Status", Nil, [xml_el("samlp:StatusCode", [xml_at("Value", sl_st(if done then "Success" else "Responder"))], Nil)])])
+priv fn sl_st(x) = "urn:oasis:names:tc:SAML:2.0:status:" + x
+## the message in the hands of the browser, always signed: {err, a}
+priv fn sl_carry(o, post, url, field, text, id, state) =
+    let g = o.signer in
+    let sg = (if post then xmldsig_sign(text, id, g, {uri: sl_a(), name: "Issuer"}) else {ok: true, err: "", text: text}) in
+    let u = (if post then url else sl_query_url(o, url, field, text, state)) in
+    if not sg.ok or u == "" then {err: "the message could not be signed: " + sg.err, a: httpd_text(503, "")}
+    else {err: "", a: httpd_with(if post then sl_page(url, field, sg.text, state, "Logout") else httpd_redirect(303, u), "Cache-Control", "no-store")}
+## by which binding, and where: {post, url}
+priv fn sl_way(redirect, post, first) = if post != "" and (first == "post" or first == "" and redirect == "") then {post: true, url: post} else {post: false, url: if first == "post" then "" else redirect}
+fn saml_logout_why(o) =
+    let p = o.idp in
+    let w = sl_way(p.slo_redirect, p.slo_post, o.binding) in
+    let bad = sl_slo_bad(o) in
+    if o.slo == "" then "this program has no address for a logout (slo)"
+    else if bad != "" then bad
+    else if not sl_url(w.url) then "the provider has no address for a logout by this binding (SingleLogoutService)"
+    else if p.until > 0 and os_unix_time() >= p.until then "the metadata of the provider has expired"
+    else ""
+priv fn sl_oname(o, state) = (if (o.s).plain then "" else "__Host-") + (o.s).name + "-slo-" + slice(state, 0, 12)
+priv fn sl_nologout(why) = let z = os_fd_write(2, "saml: " + why + "\n") in httpd_text(503, "you left this site, and the login service could not be told\n")
+fn saml_logout(o, q, who, to) =
+    let why = saml_logout_why(o) in
+    let now = os_unix_time() in
+    let w = sl_way((o.idp).slo_redirect, (o.idp).slo_post, o.binding) in
+    let st = sl_rand(32) in
+    let id = "_" + sl_rand(24) in
+    if why != "" then sl_nologout(why)
+    else if sl_w(who, "n") == "" then sl_nologout("the session does not say who the person is at the provider (saml_who)")
+    else
+        let c = sl_carry(o, w.post, w.url, "SAMLRequest", saml_logout_request(o, id, w.url, who, now), id, st) in
+        let v = jv_obj([jv_field("s", jv_str(st)), jv_field("i", jv_str(id)), jv_field("r", jv_str(if sl_local(to) then to else "/")), jv_field("t", jv_int(now))]) in
+        let name = sl_oname(o, st) in
+        if c.err != "" then sl_nologout(c.err) else httpd_with(c.a, "Set-Cookie", cookie_set(name, se_seal((o.s).keys, name, json_write(v)), sl_copts((o.s).plain)))
+
+## --- leaving everywhere: the messages of the provider ----------------------------------------------------------------------------------------------
+priv fn sl_out0(err) = {ok: false, err: err, kind: "", to: "/", partial: false, issuer: "", id: "", format: "", name_q: "", sp_q: "", sp_id: "", sessions: Nil, state: "", request: "", at: 0, post: false, keep: 0, name: ""}
+## a parameter of a query as it was sent: n, how many times it is there; raw, its value with nothing undone; v, the value; ok: false when its name or its
+## value is written so that another reader could read something else
+priv fn sl_param(ps, name) = match ps
+    Nil        => {n: 0, raw: "", v: "", ok: true}
+    Cons(h, t) =>
+        let r = sl_param(t, name) in
+        let k = str_find(h, "=", 0) in
+        let n = (if k < 0 then h else slice(h, 0, k)) in
+        if n != name and (hd_dec(n, true)).s != name then r
+        else let raw = (if k < 0 then "" else slice(h, k + 1, count(h))) in let d = hd_dec(raw, true) in {n: r.n + 1, raw: raw, v: d.s, ok: r.ok and n == name and k > 0 and d.ok == 1}
+priv fn sl_print(s, i) = i >= count(s) or ord_at(s, i) >= 32 and ord_at(s, i) < 127 and sl_print(s, i + 1)
+priv fn sl_anykey(ks, alg, msg, sig) = match ks
+    Nil        => false
+    Cons(h, t) => xmldsig_check(h, alg, msg, sig) or sl_anykey(t, alg, msg, sig)
+priv fn sl_text(err, text) = {err: err, text: text}
+## the message of a query, after its signature was checked over the bytes that came (Bindings 3.4.4.1): never over bytes written again here
+priv fn sl_from_query(o, ps, field, m, rs) =
+    let en = sl_param(ps, "SAMLEncoding") in
+    let al = sl_param(ps, "SigAlg") in
+    let sg = sl_param(ps, "Signature") in
+    let alg = xmldsig_alg(al.v) in
+    let sig = base64_decode_mime(sg.v) in
+    if en.n > 1 or al.n > 1 or sg.n > 1 then sl_text("a parameter that is there twice", "")
+    else if sg.n == 0 or al.n == 0 then sl_text("the message is not signed (Signature, SigAlg)", "")
+    else if not en.ok or not al.ok or not sg.ok then sl_text("a parameter that is not well written", "")
+    else if en.n == 1 and en.v != "urn:oasis:names:tc:SAML:2.0:bindings:URL-Encoding:DEFLATE" then sl_text("an encoding that is not taken (SAMLEncoding)", "")
+    else if alg == "" then sl_text("the signature is of an algorithm that is not taken: " + slice(al.v, 0, 120), "")
+    else if not sig.ok or not sl_anykey((o.idp).keys, alg, field + "=" + m.raw + (if rs.n == 1 then "&RelayState=" + rs.raw else "") + "&SigAlg=" + al.raw, sig.bytes) then sl_text("the signature is not one of the provider", "")
+    else
+        let d = base64_decode_mime(m.v) in
+        let b = buf_from_str(d.bytes) in
+        let r = inflate_buf_max(b, 0, buf_len(b), o.max) in
+        if not d.ok or r.ok == 0 then sl_text("the message cannot be read (DEFLATE)", "") else sl_text("", buf_to_str(r.buf, 0, r.n))
+priv fn sl_idx(es) = match es
+    Nil        => Nil
+    Cons(h, t) => Cons(sl_txt(h), sl_idx(t))
+## what every message of a logout has to say; at: when it was made
+priv fn sl_head(o, e, at, now) =
+    if xml_get(e, "Version") != "2.0" or not xml_id_ok(xml_get(e, "ID")) then "the message is not of SAML 2.0"
+    else if o.slo == "" or xml_get(e, "Destination") != o.slo then "the message was sent to another address (Destination)"
+    else if sl_txt(sl_one(e, sl_a(), "Issuer")) != (o.idp).entity then "the message is from another provider (Issuer)"
+    else if not at.there or not at.ok or at.t > now + saml_skew(o.skew) then "the message was made in the future (IssueInstant)"
+    else ""
+priv fn sl_partial(s) = (xml_get(s, "Value") == sl_st("Success") or xml_get(s, "Value") == sl_st("Responder")) and xml_get(xml_child(s, sl_p(), "StatusCode"), "Value") == sl_st("PartialLogout")
+priv fn sl_is_response(o, e, want, now) =
+    let at = sl_when(e, "IssueInstant") in
+    let h = sl_head(o, e, at, now) in
+    let part = sl_partial(sl_one(sl_one(e, sl_p(), "Status"), sl_p(), "StatusCode")) in
+    let st = (if part then "" else sl_status(e)) in
+    if h != "" then sl_out0(h)
+    else if want == "" or xml_get(e, "InResponseTo") != want then sl_out0("the message is the answer to another request (InResponseTo)")
+    else if not xml_found(sl_one(sl_one(e, sl_p(), "Status"), sl_p(), "StatusCode")) then sl_out0("the message does not say how it went (Status)")
+    else if st != "" then sl_out0(st)
+    else {sl_out0("") with ok: true, kind: "response", partial: part, issuer: (o.idp).entity, request: want, at: at.t}
+priv fn sl_is_request(o, e, now) =
+    let skew = saml_skew(o.skew) in
+    let at = sl_when(e, "IssueInstant") in
+    let end = sl_when(e, "NotOnOrAfter") in
+    let until = (if end.there then end.t else at.t + 300) in
+    let h = sl_head(o, e, at, now) in
+    let time = sl_times(e, now, skew, false, "the message") in
+    let eid = xml_all(e, sl_a(), "EncryptedID") in
+    let ids = sl_len(xml_all(e, sl_a(), "NameID"), 0) + sl_len(eid, 0) + sl_len(xml_all(e, sl_a(), "BaseID"), 0) in
+    let ses = sl_idx(xml_all(e, sl_p(), "SessionIndex")) in
+    if h != "" then sl_out0(h)
+    else if time != "" then sl_out0(time)
+    else if saml_in_time(now, 0, until, skew) == 0 then sl_out0("the message has expired: it does not say until when it is good, and it was made more than five minutes ago")
+    else if ids != 1 then sl_out0("the message must say one name (NameID)")
+    else
+        ## what is encrypted in the message is under the signature that was checked before this
+        let oid = (if eid == Nil then sl_noopen("") else sl_open(o, eid[0], "NameID", true)) in
+        let nid = (if oid.ok then oid.e else sl_one(e, sl_a(), "NameID")) in
+        if oid.err != "" then sl_out0("the name is encrypted (EncryptedID), " + oid.err)
+        else if sl_txt(nid) == "" then sl_out0("the message does not say who leaves (NameID)")
+        else if sl_words(ses, "") then sl_out0("a session that has no number (SessionIndex)")
+        else {sl_out0("") with ok: true, kind: "request", issuer: (o.idp).entity, id: sl_txt(nid), format: xml_get(nid, "Format"), name_q: xml_get(nid, "NameQualifier"), sp_q: xml_get(nid, "SPNameQualifier"), sp_id: xml_get(nid, "SPProvidedID"), sessions: ses, request: xml_get(e, "ID"), at: at.t, keep: until + skew}
+## the signed message of a query (method GET) or of a form (POST), text as it came: {err, answer: is it a LogoutResponse, e, state}
+priv fn sl_message(o, method, text) =
+    let ps = str_split(text, "&") in
+    let a = sl_param(ps, "SAMLRequest") in
+    let b = sl_param(ps, "SAMLResponse") in
+    let rs = sl_param(ps, "RelayState") in
+    let m = (if b.n > 0 then b else a) in
+    let field = (if b.n > 0 then "SAMLResponse" else "SAMLRequest") in
+    let no = fn(err) => {err: err, answer: false, e: xml_none(), state: ""} in
+    if method != "GET" and method != "POST" then no("a logout comes by GET or by POST")
+    else if a.n + b.n == 0 then no("no message (SAMLRequest, SAMLResponse)")
+    else if a.n + b.n > 1 or rs.n > 1 then no("a parameter that is there twice")
+    else if not m.ok or not rs.ok or m.v == "" then no("a parameter that is not well written")
+    else if count(rs.v) > 1024 or not sl_print(rs.v, 0) then no("a RelayState that cannot be sent back")
+    else
+        let d = base64_decode_mime(m.v) in
+        let t = (if method == "GET" then sl_from_query(o, ps, field, m, rs) else if d.ok then sl_text("", d.bytes) else sl_text("the message cannot be read (base64)", "")) in
+        if t.err != "" then no(t.err)
+        else
+            let doc = xml_parse_with(t.text, {xml_limits() with bytes: o.max, depth: 32, nodes: 20000}) in
+            let g = (if doc.ok then sl_signed(doc, doc.root, (o.idp).keys) else {there: false, ok: false, err: "", e: xml_none()}) in
+            if not doc.ok then no("the message cannot be read: " + doc.err)
+            else if not xml_is(doc.root, sl_p(), if b.n > 0 then "LogoutResponse" else "LogoutRequest") then no("it is not a message of a logout")
+            else if g.there and not g.ok then no("the message: " + g.err)
+            else if method == "POST" and not g.ok then no("the message is not signed")
+            else {err: "", answer: b.n > 0, e: g.e, state: rs.v}
+## everything about a message of a logout but whether it came before: want, the number of the request of here that it may be the answer to
+fn saml_slo_check(o, method, text, want, now) =
+    let m = sl_message(o, method, text) in
+    if m.err != "" then sl_out0(m.err)
+    else {(if m.answer then sl_is_response(o, m.e, want, now) else sl_is_request(o, m.e, now)) with state: m.state, post: method == "POST"}
+fn saml_slo(o, q) =
+    let now = os_unix_time() in
+    ## a form of several parts was read already and is not one of SAML
+    let text = (if q.method == "GET" then q.query else if q.form == Nil then q.body else "") in
+    let st = (sl_param(str_split(text, "&"), "RelayState")).v in
+    let name = (if (sl_param(str_split(text, "&"), "SAMLResponse")).n > 0 and count(st) == 43 and ck_name(st, 0) then sl_oname(o, st) else "") in
+    let x = (if name == "" then {ok: false, text: ""} else se_open((o.s).keys, name, cookie_get(httpd_header(q, "cookie"), name))) in
+    let p = json_parse(if x.ok then x.text else "") in
+    let mine = p.ok and json_str(json_get(p.value, "s")) == st and now <= json_int(json_get(p.value, "t")) + 600 in
+    let r = saml_slo_check(o, q.method, text, if mine then json_str(json_get(p.value, "i")) else "", now) in
+    let cn = (if x.ok then name else "") in
+    if name != "" and not mine then {sl_out0("no logout of this browser with that state, or it took more than ten minutes") with name: cn}
+    else if not r.ok then {r with name: cn}
+    else
+        ## a space is in no ID, so these numbers are never those of an assertion
+        let e = (if r.kind == "request" then sl_use(o, "logout " + r.request, r.keep, now, "the message") else sl_use(o, "left " + r.request, now + 660, now, "the message")) in
+        if e != "" then {sl_out0(e) with name: cn} else {r with name: cn, to: if mine then json_str(json_get(p.value, "r")) else "/"}
+fn saml_slo_answer(o, r, done) =
+    let p = o.idp in
+    let rd = (if p.back_redirect == "" then p.slo_redirect else p.back_redirect) in
+    let po = (if p.back_post == "" then p.slo_post else p.back_post) in
+    ## by the way the request came, or by the other when the provider has only that one
+    let w = (if po != "" and (r.post or rd == "") then {post: true, url: po} else {post: false, url: rd}) in
+    let id = "_" + sl_rand(24) in
+    let bad = sl_slo_bad(o) in
+    let c = (if not r.ok or r.kind != "request" then {err: "saml_slo_answer is for a request of the provider", a: httpd_text(503, "")}
+        else if bad != "" or o.slo == "" then {err: "a logout needs `slo` and `signer`", a: httpd_text(503, "")}
+        else if not sl_url(w.url) then {err: "the provider has no address for the answer to its logout (SingleLogoutService)", a: httpd_text(503, "")}
+        else sl_carry(o, w.post, w.url, "SAMLResponse", saml_logout_response(o, id, w.url, r.request, done, os_unix_time()), id, r.state)) in
+    if c.err == "" then c.a else let z = os_fd_write(2, "saml: " + c.err + "\n") in httpd_text(if done then 200 else 503, if done then "you left this site\n" else "the logout did not work\n")
+
+## --- the sessions the provider ended -----------------------------------------------------------------------------------------------------------------
+## A table in memory all the processes share: a place has the key and the time of the logout, by the clock of the provider. A place is taken by putting -1 as
+## its key, then the time, then the key, so who reads never meets a key with the time of another. A person is known by the NameID alone here: to end a session too many is
+## no harm, and providers have been seen to write its qualifiers in one message and not in the other
+priv fn sl_slots() = 65536
+priv fn sl_n56(d, i, acc) = if i == 7 then acc else sl_n56(d, i + 1, acc * 256 + ord_at(d, i))
+priv fn sl_key(o, id, session) = lcs_sha256((o.idp).entity + chr(0) + id + chr(0) + session)
+priv fn sl_look(w: SharedWords, k: int, i: int, n: int, best: int) -> int =
+    let p = i % sl_slots() * 2 in
+    let h = w.load(p) in
+    if n == 64 or h == 0 then best else sl_look(w, k, i + 1, n + 1, if h == k and w.load(p + 1) > best then w.load(p + 1) else best)
+## old: a logout before this time ends no session that could still be alive
+priv fn sl_note(w: SharedWords, k: int, at: int, old: int, i: int, n: int) -> bool =
+    let p = i % sl_slots() * 2 in
+    let h = w.load(p) in
+    if n == 64 then false
+    else if h == k then (let z = w.max(p + 1, at) in w.load(p) == k or sl_note(w, k, at, old, i, n))
+    else if h == 0 or h > 0 and w.load(p + 1) < old then (if w.cas(p, h, 0 - 1) then (let y = w.store(p + 1, at) in let z = w.store(p, k) in true) else sl_note(w, k, at, old, i, n))
+    else sl_note(w, k, at, old, i + 1, n + 1)
+priv fn sl_put(o, id, session, at, now) =
+    let d = sl_key(o, id, session) in
+    let k = sl_n56(d, 0, 0) + 1 in
+    if o.ends != Nil then (let f = (o.ends[0]).put in f(slice(base64url_encode(d), 0, 22), at, now + (o.s).max + 300)) else sl_note(o.outs, k, at, now - (o.s).max - 300, k, 0)
+priv fn sl_at(o, id, session) =
+    let d = sl_key(o, id, session) in
+    let k = sl_n56(d, 0, 0) + 1 in
+    if o.ends != Nil then (let f = (o.ends[0]).at in f(slice(base64url_encode(d), 0, 22))) else sl_look(o.outs, k, k, 0, 0)
+priv fn sl_puts(o, r, xs, now) = match xs
+    Nil        => true
+    Cons(h, t) => let a = sl_put(o, r.id, h, r.at, now) in let b = sl_puts(o, r, t, now) in a and b
+## the mark for a session that never had a number: any logout of the person ends it, since nobody can say that it was another one
+priv fn sl_some() = chr(1)
+fn saml_end(o, r) = r.ok and r.kind == "request" and sl_puts(o, r, if r.sessions == Nil then [""] else Cons(sl_some(), r.sessions), os_unix_time())
+## who: of saml_who; false for a session that did not begin with SAML. The assertion and the logout are both dated by the provider. One session that ended stays
+## ended also when two machines of the provider differ by some seconds; for all the sessions of a person the time is exact, or who comes back at once could not enter
+fn saml_ended(o, who) =
+    let id = sl_w(who, "n") in
+    let t = json_int(json_get(who, "t")) in
+    let one = (if id == "" or sl_w(who, "i") == "" then 0 else sl_at(o, id, sl_w(who, "i"))) in
+    let all = (if id == "" then 0 else sl_at(o, id, "")) in
+    let some = (if id == "" or sl_w(who, "i") != "" then 0 else sl_at(o, id, sl_some())) in
+    one > 0 and t <= one + saml_skew(o.skew) or all > 0 and t <= all or some > 0 and t <= some
