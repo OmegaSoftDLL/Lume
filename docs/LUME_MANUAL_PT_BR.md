@@ -2377,7 +2377,7 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
   linguagem (uma especificacao errada e implementada duas vezes); a mesma equipe escreveu os dois; apenas o
   fragmento de kernel inteiro / bool; dominio i32 no monitor.
 - **Split bundle** (`docs/41-safety-envelope-split-bundle.md`): `--split` grava o canal A como programas x86-64,
-  AArch64 e RV64, o canal B como imagem RV32IM bare-metal, e `manifest.json` com tamanho e SHA-256 de cada um.
+  AArch64 e RV64 (no Windows tambem como `channel_a_x86_64.exe`), o canal B como imagem RV32IM bare-metal, e `manifest.json` com tamanho e SHA-256 de cada um.
   `--split-run` envia um frame de requisicao a cada comando e vota sobre os frames de resposta (CRC, sequencia, id
   do kernel, eco dos argumentos, status, resultado exato); frame ausente, atrasado, malformado ou repetido e trip,
   travado no log de eventos. Nivel real: executado neste host e sob QEMU (`qemu-aarch64`, `qemu-riscv64`,

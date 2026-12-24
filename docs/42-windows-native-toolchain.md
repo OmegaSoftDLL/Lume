@@ -126,7 +126,7 @@ own work (checked against the code, not only the documents):
 | `G-SOAK` | **No as written** | Fault injection uses `/proc/version`, read-only sysfs, uid 0 and 64 forked instances. Needs Windows equivalents. |
 | `G-PFUZZ` | Yes (shipped) | Seeds from `/dev/urandom` go through `BCryptGenRandom`. |
 | `G-SMT`, `G-LASM`, `G-MARCH`, `G-ENV` | Linux-hosted tools | `z3` at `/usr/bin/z3`, GNU `as`, `qemu-aarch64` / `qemu-riscv64` / `qemu-system-riscv32`, and voter commands run as `/bin/sh -c 'ulimit -s 8192; exec timeout 15 ...'` (doc 41 section 5). |
-| HLR-07 safety envelope (LLR-ENV-01/02/03) | Protocol yes, channel A no | The frame protocol of doc 41 (hex words, CRC-32, stdin/stdout) is OS-independent, but channel A is `channel_a_x86_64.elf` (Linux) and the voter launches channels through `/bin/sh`. |
+| HLR-07 safety envelope (LLR-ENV-01/02/03) | Yes | A split made on Windows has channel A as `channel_a_x86_64.exe` too, and the voter starts it without a shell (2026-12-24: `--split`, `--split-verify`, `--split-run` in `lume cli-parity`). |
 | HLR-09 / HLR-10 synergy chain (`G-SYNERGY`, LLR-SYN-01) | Pending Windows qualification | Toolchain Part 5 shipped in `v1.2.0`; running `lume qualify` and the full signed synergy chain natively on Windows remains open (§9 #12). |
 | Signing key custody | Host-specific | The key lives at `/root/.lume/keys/qualification_ed25519.seed`. |
 

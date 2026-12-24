@@ -40,6 +40,7 @@ printf '@root %s\n@src %s\n@fn %s\n@split %s\n' "$PWD" examples/safety_envelope/
 | File | What it is | Tool chain |
 |---|---|---|
 | `channel_a_x86_64.elf` | channel A, x86-64 Linux | lumec + lasm (the frame shell is Lume code appended to the kernel; kept as `channel_a_x86_64.src`) |
+| `channel_a_x86_64.exe` | the same program for Windows, written when the split is made on Windows | lumec + lasm |
 | `channel_a_aarch64.elf` | channel A, AArch64 Linux | lumec must accept the file, then `lkir.src` + `larm64.src` compile the kernel; the frame shell is A64 code |
 | `channel_a_riscv64.elf` | a third program, RV64 Linux | the same through `lriscv.src` |
 | `channel_b_riscv_bare.bin` | channel B, bare-metal RV32IM | the clean-room compiler; load address and entry `0x80000000` |

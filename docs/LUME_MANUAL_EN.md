@@ -2383,7 +2383,7 @@ named by LUME_TEST_BROWSERS.
   wrong specification is implemented twice); the same team wrote both; integer / bool kernel fragment only; i32
   monitor domain.
 - **Split bundle** (`docs/41-safety-envelope-split-bundle.md`): `--split` writes channel A as x86-64, AArch64 and
-  RV64 programs, channel B as a bare-metal RV32IM image, and `manifest.json` with the size and SHA-256 of each.
+  RV64 programs (on Windows as `channel_a_x86_64.exe` too), channel B as a bare-metal RV32IM image, and `manifest.json` with the size and SHA-256 of each.
   `--split-run` sends one request frame to each command and votes on the response frames (CRC, sequence, kernel id,
   argument echo, status, exact result); a missing, late, malformed or replayed frame is a trip, latched in the
   event log. Real level: executed on this host and under QEMU (`qemu-aarch64`, `qemu-riscv64`,
