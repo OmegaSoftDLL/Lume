@@ -35,6 +35,8 @@ From LumeClaw (ledger 564, 571, 574 to 581):
 - `"{count()}"` in the header of a `report` was refused with [P0002].
 - macOS: `pty_resize` right after `pty_spawn` was lost now and then (ledger 757).
 - Windows: the child of `os_fork` ended with status 139 when it used a function of advapi32 or iphlpapi that its parent had used (ledger 755): it loads them again.
+- An error of a `from_value` written by hand over a derived type tells one place, `$.mother.name`, not `$.mother: $.name`.
+- Other services (ledger 581, [docs/50](docs/50-integrations.md), `lume manual services`): std/oauth (PKCE, device code, the token in the keychain, renewed), `lume new client api.yaml client.src` (a typed client from OpenAPI, over std/apiclient), and std/ocr (the text of a picture, Windows).
 - `lume test` keeps the test program (ledger 574): a run after which no file of it changed starts it at once (a module on std/http, std/json, std/sqlite and std/uikit: from 13 s to 0.04 s). A changed module, a file that takes the place of a module, `lume.toml`, a new compiler and an embedded file are seen; `--timings` tells the search. The tests of the library are not run for a file outside its tree, since 2026.51.27.
 
 From LumeDesk (ledger 715, 716):

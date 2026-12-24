@@ -38,8 +38,31 @@ print if r.ok == 1 then "sent " + r.id else r.err
 - Whether a message reaches the inbox depends on SPF, DKIM and DMARC of the domain, which the provider sets up. The module does not
   sign with DKIM.
 
+## An account of a person at a service: `use std/oauth`
+
+OAuth 2.0 for a program without a server of its own (RFC 8252): the authorization code with PKCE comes back to an address of this computer, or the person
+types a short code at another device (RFC 8628). `oauth_login` keeps the token in the keychain of the system; `oauth_token` gives it back and renews it when it
+ends within a minute; `oauth_forget` takes it back at the service and erases it. A web site uses std/oidc.
+
+## A typed client from a description: `lume new client`
+
+`lume new client api.yaml client.src` reads OpenAPI 3 or Swagger 2, in JSON or YAML, and writes records and functions that answer `T ! ApiError`, over
+std/apiclient. What a type of Lume cannot say (`oneOf`, `anyOf`, an object without properties) is `ApiJson`. A file that the command did not write is not
+replaced.
+
+## The text of a picture: `use std/ocr`
+
+The recognizer of Windows 10 and 11, on this computer, for the languages it has installed. On Linux and macOS the answer is the error "absent".
+
+`lume manual services` has a worked integration of each kind: a JSON service, an account, a webhook, a program run beside this one, an official SDK, a C
+library, and Windows itself.
+
 ## What was tested
 
 The signatures against the examples that GitHub, Standard Webhooks and Amazon publish. The conversations against servers written in
 Node that check the signature, the login and the order of the commands by themselves, with refusals and servers that misbehave. The
 mail read by the mail library of Python. Linux and Windows. Not tested with the account of a real provider.
+
+- std/oauth: `oauth_ok.src`, against a service in Node that checks PKCE, the address to go back to, the device code, and that a refresh token is used once.
+- `lume new client`: `scripts/client_selftest.src`, a client written from a description talks with a service in Node that looks at each request.
+- std/ocr: `ocr_ok.src` draws a text with Windows and reads it back, straight and turned. No real provider was asked.

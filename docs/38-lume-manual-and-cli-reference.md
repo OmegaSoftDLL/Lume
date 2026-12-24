@@ -528,6 +528,7 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
 - `lume package apk|ipa|iso|uefi <src> -o <out>`    Build store/bootable images in one command.
 - `lume new app <directory>`                        A new small program from examples/apps/app, with tests that look at what it did.
 - `lume new saas <directory>`                       A new multi-tenant service from examples/apps/saas (its README deploys it).
+- `lume new client <openapi file> <client.src>`     A typed client of a service from its OpenAPI 3 or Swagger 2 description, over std/apiclient.
 - `lume package docker <src> -o <image.tar>`        A container image with the program for Linux, made without Docker (docs/51).
 - `lume neural-kernel [--json] <source.src>`        Synthesize PTX + SPIR-V + Verilog + VHDL
                                                     with 3-way hardware equivalence proof.
