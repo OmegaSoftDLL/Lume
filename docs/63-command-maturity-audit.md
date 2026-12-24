@@ -40,8 +40,9 @@ System: Windows 11, this PC only. Nothing was run on Linux or on macOS for this 
 ## State after the corrections (ledger 630 to 638; for 2026.51.29)
 
 The tables below this section are the audit as it was made. This section is what the same commands do after the
-corrections of this branch. Everything here was run on Windows, this PC, on tools rebuilt in the worktree; nothing
-of it was run on Linux or on macOS (ledger 639).
+corrections of this branch. Everything here was run on Windows, this PC, on tools rebuilt in the worktree.
+On 2026-12-24 the self-test ran on macOS too, 69 of 69 (ledger 780), and the gate commands from an installation there
+(636; tv-gate with every mutant is 788). Linux is left (ledger 639).
 
 | Verdict | at the audit | now | How it is known |
 |---|---|---|---|
@@ -52,7 +53,7 @@ of it was run on Linux or on macOS (ledger 639).
 | NEEDS-OUTSIDE | 24 | 24 | unchanged: a server, a browser, an installed tree, or a tool an install before 2026.51.29 does not carry (636) |
 | WORKS-NO-TEST | 15 | 0 | 14 cases of group f in the self-test (verify-tree and run-verified share one) |
 
-The self-test: `scripts/cmdaudit_selftest.src`, 69 cases, 69 pass on Windows (`CMDAUDIT SELFTEST: OK`).
+The self-test: `scripts/cmdaudit_selftest.src`, 69 cases, 69 pass on Windows (`CMDAUDIT SELFTEST: OK`) and 69 on macOS.
 
 ### The research commands (631, 632)
 
