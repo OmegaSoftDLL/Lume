@@ -87,6 +87,14 @@ def decl : P (String × Decl) := do
       let f ← next; want ":"; fs := fs ++ [(f, ← type_)]
       if (← peek) == "," then let _ ← next
     return (n, { params := ps, fields := fs })
+  -- `type R = record` with its fields on the lines below
+  if (← peek) == "record" then
+    let _ ← next
+    let mut fs := []
+    while (← peek) ≠ "\n" do
+      let f ← next; want ":"; fs := fs ++ [(f, ← type_)]
+      if (← peek) == "," then let _ ← next
+    return (n, { params := ps, fields := fs })
   if (← peek) == "enum" then let _ ← next
   if (← peek) == "|" then let _ ← next
   let mut cs := []
@@ -148,10 +156,31 @@ structure Ctx where
   effects : List (String × Nat × Ty) := []
   /-- a function whose calls are written down among what holds on a way, as `#c` and what it is given -/
   watch : Option String := none
+  /-- whether the ways on which a condition is true are one way, that says so of one of them; and the ways on which it is false -/
+  merged : Bool := false
+  /-- whether a value with no type written may be of every kind in a sum or a comparison of size (`true`), or is read as a number there -/
+  every : Bool := false
+  /-- the constants of the file that are made when the program begins, in their order -/
+  made : List String := []
+  /-- whether what is written in two arms has a type only when both have it -/
+  strict : Bool := false
+
+/-- Ways that end in the same number, as one. What is only the meaning of a name is said on its own. -/
+def oneWay (l : List (List T × Int)) : Option (List T) :=
+  let def_ (h : T) := (h.startsWith "(d" || h.startsWith "(u") && (match h.splitOn " = " with | d :: _ => (d.drop 2).all Char.isDigit | [] => false)
+  match l with
+  | [] => none
+  | [(h, _)] => some h
+  | l => if l.any fun (h, _) => h.any (·.startsWith "#") then none else
+    let ands (h : List T) : T := match h.filter (!def_ ·) with | [] => "True" | h => "(" ++ " ∧ ".intercalate h ++ ")"
+    some (((l.flatMap (·.1)).filter def_).eraseDups ++ ["(" ++ " ∨ ".intercalate (l.map fun (h, _) => ands h) ++ ")"])
 
 def unknown : Ty := .mk "?" []
 def intT : Ty := .mk "int" []
 def listOf (t : Ty) : Ty := .mk "list" [t]
+
+/-- Types that say what their values are: these, and the ones that the file states. Of any other name (`any`, a letter for a type) a value may be of every kind. -/
+def said : List String := ["int", "bool", "str", "f64", "dec", "list", "fn", "tuple", "{}", "#", ""]
 
 partial def valueOf (cx : Ctx) (t : Ty) (c : T) : V :=
   match t with
@@ -160,7 +189,7 @@ partial def valueOf (cx : Ctx) (t : Ty) (c : T) : V :=
     | some d => match d.alias_ with
       | some a => if a == t then .code c t else valueOf cx (Ty.put (d.params.zip l) a) c
       | none => .code c t
-    | none => .code c t
+    | none => .code c (if said.contains n then t else unknown)
 
 /-- A text as a number: another text, another number. -/
 partial def bytes : List Char → List Nat
@@ -208,7 +237,7 @@ def asNum : V → Except String Sum
   | _ => .error "a value that is not a number where a number is asked for"
 
 abbrev Ways (α : Type) := List (List T × α)
-def cap (l : Ways α) : Except String (Ways α) := if l.length > 512 then .error "too many ways through the source" else .ok l
+def cap (l : Ways α) : Except String (Ways α) := if l.length > 3000 then .error "too many ways through the source" else .ok l
 /-- The state of the world outside is a value too: `w0` at the start, `(W_f a w)` after the call `f(a)` in the state `w`. Among what holds on a way, `#w` and a
     state say in what state the way ends. -/
 def worldOf (h : List T) : Option T := (h.reverse.find? (·.startsWith "#w")).map (·.drop 2)
@@ -235,22 +264,53 @@ def longName (x : Sum) : Option (T × T) := let t := x.text; if t.length > 200 &
 def quotS (x y : Sum) : Sum :=
   if y.lit?.isSome && (match x.ts with | (_, c) :: _ => c < 0 | [] => false) then (Sum.name s!"(tdiv {(x.scale (-1)).text} {y.text})").scale (-1) else .name s!"(tdiv {x.text} {y.text})"
 
+/-- An operator of two values that may be of every kind, by the name it has here, and what is known of it: of two whole numbers it is the one of numbers. -/
+def ofOp : List (String × String) := [("+", "plus"), ("-", "fminus"), ("*", "ftimes"), ("/", "fover"), ("%", "frest"), ("neg", "fneg")]
+def sumOf (t : T) : Sum := match (literal? t).orElse fun _ => t.toInt? with | some n => .ofInt n | none => .name t
+def opFact (f : T) (xs : List T) : Option T :=
+  match xs with
+  | [a, b] =>
+    let (x, y) := (sumOf a, sumOf b)
+    let no := s!"¬ {fitsT a} ∨ ¬ {fitsT b}"
+    let v := s!"({f} {a} {b})"
+    match f with
+    | "F_plus" => some s!"({no} ∨ {v} = {(x.add y).text})"
+    | "F_fminus" => some s!"({no} ∨ {v} = {(x.sub y).text})"
+    | "F_ftimes" => some s!"({no} ∨ {v} = {(x.mul y).text})"
+    | "F_fover" => some s!"({no} ∨ {y.text} = 0 ∨ {v} = {(quotS x y).text})"
+    | "F_frest" => some s!"({no} ∨ {y.text} = 0 ∨ {v} = {(x.sub (y.mul (quotS x y))).text})"
+    | "F_forder" => some s!"({no} ∨ ({a} < {b} ∧ {v} < 0) ∨ ({a} = {b} ∧ {v} = 0) ∨ ({a} > {b} ∧ {v} > 0))"
+    | _ => none
+  | [a] => if f == "F_fneg" then some s!"(¬ {fitsT a} ∨ ({f} {a}) = {((sumOf a).scale (-1)).text})" else none
+  | _ => none
+
 /-- A state of the world outside, with a name when it is long: the state, and what the name stands for. -/
 def stateName (t : T) : List T := if t.length > 120 then [s!"(u{hash t} = {t})", s!"#wu{hash t}"] else [s!"#w{t}"]
 
 partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Except String (Ways V)
   | .num n => return [([], .num (.ofInt n))]
   | .tru b => return [([], .num (.ofInt (if b then 1 else 0)))]
-  | .str s => if s.contains '{' then throw "a text with a value in it" else return [([], .code (textCode s) (.mk "str" []))]
+  -- `{x}` in a text is a value; `{` before something that begins no value is only a sign
+  | .str s => if (s.splitOn "{").tail.any fun t => (t.get 0).isAlpha || t.get 0 == '_' || t.get 0 == '(' then throw "a text with a value in it" else return [([], .code (textCode s) (.mk "str" []))]
   | .var v => match env.lookup v with
     | some t => return [([], t)]
     | none => match consOf cx v with
       | some (n, d) => return [([], .con v [] (.mk n (d.params.map fun _ => unknown)))]
-      | none => if v == "Nil" then return [([], .con "Nil" [] (listOf unknown))] else throw s!"the name {v}"
+      | none => if v == "Nil" then return [([], .con "Nil" [] (listOf unknown))] else if cx.made.contains v then return [([], .code s!"(F_the_{v} 0)" unknown)] else throw s!"the name {v}"
   | .not a => do each env (← eval cx deep env a) fun env x => return [([], .num ((Sum.ofInt 1).sub (← asNum x)))]
   | .let_ v a b => do each env (← eval cx deep env a) fun env x => eval cx deep ((v, x) :: env) b
   | .ite c a b => do
-    each env (← eval cx deep env c) fun env x => do
+    let l ← eval cx deep env c
+    let nums := l.filterMap fun (h, x) => match x with | .num s => s.lit?.map (h, ·) | _ => none
+    let l : Ways V := if cx.merged && l.length > 2 && nums.length == l.length then
+        let (t, f) := nums.partition (·.2 ≠ 0)
+        match oneWay t, oneWay f with
+        | some g, some h => [(g, .num (.ofInt 1)), (h, .num (.ofInt 0))]
+        | some g, none => if f.isEmpty then [(g, .num (.ofInt 1))] else l
+        | none, some h => if t.isEmpty then [(h, .num (.ofInt 0))] else l
+        | _, _ => l
+      else l
+    each env l fun env x => do
       let x ← asNum x
       match x.lit? with
       | some k => eval cx deep env (if k ≠ 0 then a else b)
@@ -269,12 +329,18 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
     else each env (← eval cx deep env a) fun env x => do each env (← eval cx deep env b) fun _ y => do
       let two (h g : T) : Ways V := [([h], .num (.ofInt 1)), ([g], .num (.ofInt 0))]
       let real' (v : V) : Bool := match v with | .recd l _ => l.any (·.1 == "coefficient") | .code _ (.mk t []) => t == "f64" || t == "dec" | _ => false
-      if (real' x || real' y) && ["==", "!=", "<", "<=", ">", ">="].contains o then
+      let any_ (v : V) : Bool := cx.every && (match v with | .code _ (.mk "?" []) => true | _ => false)
+      let text (v : V) : Bool := match v with | .code _ (.mk "str" []) => true | _ => false
+      if (real' x || real' y) && ["==", "!="].contains o || (real' x || real' y || ((any_ x || any_ y) && !text x && !text y)) && ["<", "<=", ">", ">="].contains o then
         -- `F_fsame` is 1 or 0 and `F_forder` has the sign that the comparison of the runtime gives
         let e := s!"(F_fsame {codeOf x} {codeOf y})"; let c := s!"(F_forder {codeOf x} {codeOf y})"
         return match o with
           | "==" => two s!"({e} = 1)" s!"({e} = 0)" | "!=" => two s!"({e} = 0)" s!"({e} = 1)"
           | "<" => two s!"({c} < 0)" s!"({c} ≥ 0)" | "<=" => two s!"({c} ≤ 0)" s!"({c} > 0)" | ">" => two s!"({c} > 0)" s!"({c} ≤ 0)" | _ => two s!"({c} ≥ 0)" s!"({c} < 0)"
+      -- the order of two texts is the one that the runtime gives
+      if (text x || text y) && ["<", "<=", ">", ">="].contains o then
+        let c := s!"(F_torder {codeOf x} {codeOf y})"
+        return match o with | "<" => two s!"({c} < 0)" s!"({c} ≥ 0)" | "<=" => two s!"({c} ≤ 0)" s!"({c} > 0)" | ">" => two s!"({c} > 0)" s!"({c} ≤ 0)" | _ => two s!"({c} ≥ 0)" s!"({c} < 0)"
       if o == "==" || o == "!=" then
         unless isNum x == isNum y || (match x, y with | .code _ (.mk "?" []), _ | _, .code _ (.mk "?" []) => true | _, _ => false) do throw "two values of different types compared"
         let e := s!"({codeOf x} = {codeOf y})"; let n := s!"({codeOf x} ≠ {codeOf y})"
@@ -283,13 +349,12 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
       let real (v : V) : Bool := match v with | .recd l _ => l.any (·.1 == "coefficient") | .code _ (.mk t []) => t == "f64" || t == "dec" | _ => false
       -- a record whose type has its own meaning for an operator
       let own (v : V) : Bool := match v with | .recd l _ => !l.any (·.1 == "coefficient") | .code _ (.mk n _) => (match cx.types.lookup n with | some d => !d.fields.isEmpty | none => false) | _ => false
-      if (real x || real y || own x || own y) && ["+", "-", "*", "/", "%"].contains o then
-        let two' := s!"{codeOf x} {codeOf y}"
-        let f64 := V.code
-        let by_ (n : String) : Ways V := [([], f64 s!"(F_{n} {two'})" (.mk "f64" []))]
-        match o with
-        | "+" => return by_ "fplus" | "-" => return by_ "fminus" | "*" => return by_ "ftimes" | "/" => return by_ "fover" | "%" => return by_ "frest"
-        | _ => throw s!"the operator {o} of numbers with a point"
+      if (real x || real y || own x || own y || ((any_ x || any_ y) && !text x && !text y)) && ["+", "-", "*", "/", "%", "neg"].contains o then
+        let two' := if o == "neg" then codeOf y else s!"{codeOf x} {codeOf y}"
+        -- of a number with a point, `-x` is `0 - x`
+        if o == "neg" && real y then return [([], .code s!"(F_fminus {codeOf x} {codeOf y})" (.mk "f64" []))]
+        let t : Ty := if own x || own y || !(real x || real y) then unknown else .mk "f64" []
+        return [([], .code s!"(F_{(ofOp.lookup o).getD "?"} {two'})" t)]
       if o == "+%" || o == "-%" || o == "*%" then
         return [([], .num (.name s!"(F_{if o == "+%" then "wadd" else if o == "-%" then "wsub" else "wmul"} {codeOf x} {codeOf y})"))]
       if o == "+" && !(isNum x || isNum y) then
@@ -303,9 +368,10 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
         | none => [(h, .num r)]
       let sum (r : Sum) : Ways V := named [fits r] r
       let cmp (s n : T) := two s!"({x.text} {s} {y.text})" s!"({x.text} {n} {y.text})"
-      let q := quotS x y
+      -- beside the machine code both sides are written with the same one of the two; of a contract the quotient is asked for as it is written
+      let q := if cx.short then quotS x y else .name s!"(tdiv {x.text} {y.text})"
       match o with
-      | "+" => return sum (x.add y) | "-" => return sum (x.sub y) | "*" => return sum (x.mul y)
+      | "+" => return sum (x.add y) | "-" | "neg" => return sum (x.sub y) | "*" => return sum (x.mul y)
       | "/" => return named [s!"({y.text} ≠ 0)"] q
       | "%" => return named [s!"({y.text} ≠ 0)"] (x.sub (y.mul q))
       | "<" => return cmp "<" "≥" | "<=" => return cmp "≤" ">" | ">" => return cmp ">" "≤" | ">=" => return cmp "≥" "<"
@@ -345,6 +411,11 @@ partial def eval (cx : Ctx) (deep : Nat) (env : List (String × V)) : E → Exce
       (·.map fun (h, x) => (mark ++ h, x)) <$> do
       if f == "Cons" && xs.length == 2 then return [([], .con "Cons" xs (listOf unknown))]
       if let some (n, d) := consOf cx f then return [([], .con f xs (.mk n (d.params.map fun _ => unknown)))]
+      if let some g := env.lookup f then
+        -- a function in a value: what it gives, and what it does to the world, is of it, of what it is given and of the state
+        let w := match env.lookup "#w" with | some (.code w _) => w | _ => "w0"
+        let l := " ".intercalate (codeOf g :: xs.map codeOf ++ [w])
+        return [(if cx.short then stateName s!"(W_apply{xs.length} {l})" else [s!"#w(W_apply{xs.length} {l})"], .code s!"(F_apply{xs.length} {l})" unknown)]
       let made (n : String) (t : Ty) : V := valueOf cx t s!"(F_{n} {" ".intercalate (if xs.isEmpty then ["0"] else xs.map codeOf)})"
       if let some g := if deep > 0 then cx.plain.find? (·.name == f) else none then
         if g.params.length ≠ xs.length then throw s!"{f} with another number of things"
@@ -491,6 +562,19 @@ def callFacts (cx : Ctx) (calls : List (T × List T)) : Except String (List T) :
             out := out ++ [s!"({" ∨ ".intercalate ((w ++ h).map (fun h => s!"(¬ {h})") ++ [s!"({codeOf x} ≠ 0)"])})"]
   return out
 
+/-- `const NAME = ..` of something that is no written number or text: made when the program begins, in the order of the file. -/
+def constants (src : String) (ls : List String := tokens src) : List String := Id.run do
+  let mut out := []; let mut cur : List String := []
+  for w in ls ++ ["\n"] do
+    if w == "\n" then
+      match cur.reverse with
+      | "pub" :: "const" :: n :: "=" :: r | "const" :: n :: "=" :: r => if r.length > 1 then out := n :: out
+      | "pub" :: "const" :: n :: ":" :: _ | "const" :: n :: ":" :: _ => out := n :: out
+      | _ => pure ()
+      cur := []
+    else cur := w :: cur
+  return out.reverse
+
 /-- How many parameters each function of the file has, read or not. -/
 def headers (src : String) (ls : List String := tokens src) : List (String × Nat) := Id.run do
   let mut out := []; let mut cur : List String := []
@@ -558,19 +642,28 @@ def effectsOf (types : List (String × Decl)) (src : String) (read pure : List F
 
 partial def ands : E → List E | .bin "and" a b => ands a ++ ands b | e => [e]
 
+/-- The type of a value that comes from the one or from the other; `!` is the type of what gives no value. -/
+def either (a b : Ty) : Ty := if a == b || b == .mk "!" [] then a else if a == .mk "!" [] then b else match a, b with
+  | .mk "list" _, .mk "list" _ => listOf unknown
+  | _, _ => unknown
+
 /-- The type of what is written, as far as it can be seen. -/
 partial def typeOf (cx : Ctx) (env : List (String × Ty)) : E → Ty
   | .num _ => intT | .tru _ | .not _ => .mk "bool" [] | .str _ => .mk "str" []
   | .var v => (env.lookup v).getD (match consOf cx v with | some (n, d) => .mk n (d.params.map fun _ => unknown) | none => if v == "Nil" then listOf unknown else unknown)
   | .bin o a b =>
     if ["and", "or", "==", "!=", "<", "<=", ">", ">="].contains o then .mk "bool" []
+    else if [typeOf cx env a, typeOf cx env b].any fun t => match t with | .mk n _ => (match cx.types.lookup n with | some d => !d.fields.isEmpty | none => false) then unknown
     else if [typeOf cx env a, typeOf cx env b].any fun t => t == .mk "f64" [] || t == .mk "dec" [] then .mk "f64" []
+    else if cx.every && [typeOf cx env a, typeOf cx env b].any fun t => match t with | .mk "int" [] | .mk "bool" [] | .mk "str" [] => false | _ => true then
+      (if o == "+" && [typeOf cx env a, typeOf cx env b].contains (.mk "str" []) then .mk "str" [] else unknown)
     else if o == "+" then let s := typeOf cx env a; if s == unknown then typeOf cx env b else s
     else intT
-  | .ite _ a b => let s := typeOf cx env a; if s == unknown then typeOf cx env b else s
+  | .ite _ a b => if cx.strict then either (typeOf cx env a) (typeOf cx env b) else let s := typeOf cx env a; if s == unknown then typeOf cx env b else s
   | .let_ v a b => typeOf cx ((v, typeOf cx env a) :: env) b
   | .call f l =>
     if f == "Cons" then listOf unknown else
+    if cx.strict && f == "ctfail" then .mk "!" [] else
     match cx.fns.find? (·.name == f) with
     | some g => g.ret
     | none => match consOf cx f with
@@ -583,7 +676,7 @@ partial def typeOf (cx : Ctx) (env : List (String × Ty)) : E → Ty
   | .list _ => listOf unknown
   | .rec_ l => if l.any (·.1 == "coefficient") then .mk "dec" [] else unknown
   | .upd _ _ => unknown
-  | .mtch _ l => l.foldl (fun t (_, xs, e) => if t == unknown then typeOf cx (xs.map (·, unknown) ++ env) e else t) unknown
+  | .mtch _ l => if cx.strict then l.foldl (fun t (p, xs, e) => either t (typeOf cx ((p :: xs).map (·, unknown) ++ env) e)) (.mk "!" []) else l.foldl (fun t (_, xs, e) => if t == unknown then typeOf cx (xs.map (·, unknown) ++ env) e else t) unknown
 
 /-- A function with no type written for what it gives has the one of its body. The compiler has checked that the ways through it give one type. -/
 def inferred (cx : Ctx) (fs : List Fun) : List Fun := Id.run do
@@ -593,7 +686,16 @@ def inferred (cx : Ctx) (fs : List Fun) : List Fun := Id.run do
     let m := l.map fun f => if f.ret == unknown then { f with ret := typeOf cx (f.params.zip f.types) f.body } else f
     if m.map (·.ret) == l.map (·.ret) then break
     l := m
-  return l
+  -- and it is kept only where every way gives it, the calls being taken to give what is kept
+  for _ in [0:fs.length + 1] do
+    let cx := { cx with fns := l, strict := true }
+    let m := (fs.zip l).map fun (o, f) => if o.ret == unknown && f.ret != unknown then
+        let t := typeOf cx (f.params.zip f.types) f.body
+        if t == f.ret || t == .mk "!" [] then f else { f with ret := match either t f.ret with | .mk "list" a => .mk "list" a | _ => unknown }
+      else f
+    if m.map (·.ret) == l.map (·.ret) then return l
+    l := m
+  return fs
 
 inductive Verdict where | proven (n : Nat) | empty | bad (e : String) | left (e : String)
 

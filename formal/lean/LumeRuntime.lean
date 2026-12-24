@@ -128,6 +128,7 @@ def step (op : String) (a : List String) (p : Path) : R Next := do
     if let some (k, r) := place? d then
       let some o := nameOf (← read p r) | throw s!"the memory {d}"
       let some (t, b) := p.objs.lookup o | throw s!"the memory {d}"
+      if k < 0 || k % 8 ≠ 0 || k + 8 > roomOf o then throw s!"a write to {d}, past the {roomOf o} bytes that were asked for"
       let y ← read p s
       return .go { p with objs := (o, t, (k, y) :: b.filter (·.1 ≠ k)) :: p.objs.filter (·.1 ≠ o) }
     old
@@ -246,7 +247,10 @@ def follow (cs : List (String × Array Line)) (f : String) (p : Path) : R (List 
     let .ins op args := l | todo := next p :: todo; continue
     let enter (g : String) (p : Path) (up : List (String × Nat × List (Int × Sum) × Nat)) : R (List (At × Path) × List (Path × End)) := do
       if stops.contains g then return ([], [(p, .stop g)])
-      if (cs.lookup g).isNone then throw s!"no code of {g}"
+      let some b := cs.lookup g | throw s!"no code of {g}"
+      -- a piece that makes a frame makes it as a function does
+      if b.size > 1 && (match b[0]?, b[1]? with | some (Line.ins "pushq" ["%rbp"]), some (Line.ins "movq" ["%rsp", "%rbp"]) => true | _, _ => false) then
+        if let .error e := framed b 0 stops then throw s!"{e} (in {g})"
       return ([({ f := g, i := 0, up, base := p.stack.length }, { p with slots := [] })], [])
     let to (l : String) (p : Path) : R (List (At × Path) × List (Path × End)) := do
       if l.startsWith ".L" then
@@ -262,13 +266,14 @@ def follow (cs : List (String × Array Line)) (f : String) (p : Path) : R (List 
         | [] => return ([], [(p, .ret)])
         | (g, i, slots, _) :: up => return ([({ f := g, i, up, base := (a.up.head!).2.2.2 }, { p with slots })], [])
       | "call", ["__lume_alloc_a"] =>
-        let (p, o) ← fresh { p with regs := p.regs.filter fun (r, _) => !["rax", "r10"].contains r, cmp := none, exact_ := none, bit := none } "o"
+        let some size := (← readReg p "rdi").lit? | throw "an object with a size that is not written"
+        let (p, o) ← fresh { p with regs := p.regs.filter fun (r, _) => !["rax", "r10"].contains r, cmp := none, exact_ := none, bit := none } s!"s{size}o"
         return ([next (setReg { p with objs := (o, "", []) :: p.objs, par := (o, false) :: p.par, bound := (o, -half, half - 1) :: p.bound, hyps := p.hyps ++ [fitsT o, s!"({o} % 2 = 0)", s!"({o} ≠ 0)"] } "rax" (.name o))], [])
       | "call", [g] => enter g p ((a.f, a.i + 1, p.slots, a.base) :: a.up)
       | _, _ => match ← step op args p with
         | .go p => return ([next p], [])
         | .jump l p => to l p
-        | .again _ _ => throw "a case that is not made here"
+        | .again _ _ | .three _ _ _ => throw "a case that is not made here"
         | .cases p q => return ([next p, next q], [])
         | .fork l y m => let (g, r) ← to l y; return (g ++ [next m], r)
         | .ret _ | .stop => throw "an end that is not seen here" : R (List (At × Path) × List (Path × End))) |> fun x k => match x k with
