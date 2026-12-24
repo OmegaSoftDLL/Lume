@@ -4,6 +4,12 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes only. When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.51.30
+
+Since 2026.51.29.
+
+- Nothing that is known. The proofs of the 80 files with contracts or laws of the repository are the same, one by one, and no source that 2026.51.28 takes is refused.
+
 ## 2026.51.29
 
 Since 2026.51.28.

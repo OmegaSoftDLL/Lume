@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026.51.30
+
+- The prover does not try other orders for a system that has a solution in the integers, and compares rows without making texts of them (ledger 770).
+- The types of a program where no function is held as a value are checked once, not twice (ledger 769).
+- A test of std/httpd that checks a time tells the time it measured (ledger 768).
+
 ### 2026.51.29
 
 Found by the last sweep before the delivery:
