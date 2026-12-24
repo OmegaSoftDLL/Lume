@@ -112,6 +112,11 @@ From the audit of the commands (ledger 550), run on Windows:
 
 - macOS: `par for` gave zeros (ledger 722): its processes believed that the program that asked for them was gone. A part of a `par` loop that nobody worked now stops the program with a message.
 - macOS: the peak memory of a child process (`os_last_child_maxrss_kb`) was in bytes; it is in KB, as on the other systems (ledger 734).
+- std/pln on macOS (ledger 723): a file written with `>` or `>>` is created. The flags of `open` were those of macOS, and the system layer translates those of Linux on every system.
+- `lume mesh` writes a text with braces or control characters as Lume writes it (ledger 770); before, a program with one was refused by the compiler of the projection.
+- The certificate kernel reads a `match` whose arms are each on a line of its own, and the names of types and lists beside a parameter (ledger 772): a law over a list or an enum written that way is bound to its source by `lume verify-cert --check-source` and by `lume build --cert`; before, only the form in braces was, and the certificate was refused with [K0014].
+- The certificate kernel refuses a term marked `"checked":false` beside a status that says proven (ledger 773).
+
 
 ### 2026.51.28
 
