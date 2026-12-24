@@ -997,7 +997,7 @@ thing: E6 is 490, "Lean in the battery" is 502, "the code of lcert" is 503, "not
 | 799 | 0 | Found with 794: a program with `let x = main()` at the top ran `main` twice | done, 2026.51.31 (`mn_look` in 04_parser_decls.src) |
 | 800 | 1 | Found with 790: `?` in a loop of a function that is not declared to fail was taken, and the program stopped when it ran | done, 2026.51.31: [T0605] when it compiles; docs/what-may-break.md |
 | 801 | 0 | LumeSCADA item 33: `module.name` answered the local variable of the same name, without a word: a text of the user was "known" in a list that did not have it | done, 2026.51.31: the value of the module is meant (`ns_qshadow` in lmod.src). `m.total.push(3)` with a local `total` changes a copy: 806 |
-| 802 | 1 | LumeSCADA: `s.spawn(fn() => go())` never runs `go`, and nothing says so | done, 2026.51.31: [W0010] |
+| 802 | 1 | LumeSCADA: `s.spawn(fn() => go())` never runs `go`, and nothing says so | done, 2026.51.31: [W0012] |
 | 803 | 2 | From 796: the step "who changes which buffer" costs about the square of the loops that fill one list | open |
 | 804 | 2 | From 797: std/qr read by a telephone; its tests on aarch64; ECI marks and more than one mode in one code | open |
 | 805 | 1 | From 798: the single logout against Keycloak and Entra ID; an answer by redirect and a signature with ECDSA checked by another program. The list of who left is in memory (about 21000; `ends` moves it to the database). SOAP and artifact are not there | open: needs a provider |

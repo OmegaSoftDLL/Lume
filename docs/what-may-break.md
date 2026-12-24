@@ -20,7 +20,7 @@ Since 2026.51.30.
 - `+` on a list that began as `[]` and grew with `push` is [T0604] when it compiles; it stopped when it ran. `+` never joins lists: `use seq` and `seq_concat(xs, ys)`.
 - `jv_f64(x)` of std/json takes an `f64`. An `int` is converted, as for each parameter declared `f64`.
 - std/math has new names: `parse_f64`, `parse_int`, `less`, `less_eq`, `greater`, `greater_eq`. A function of that name in the file that imports it is the one that is meant there, as before; one in another module that both are used from is [W0003].
-- Two new warnings, which stop nothing: [W0010], a task given a function that nobody calls (`LUME_W0010=off`), and [W0011], a number made from bits compared without asking `is_nan` (`LUME_W0011=off`).
+- Two new warnings, which stop nothing: [W0012], a task given a function that nobody calls (`LUME_W0012=off`), and [W0011], a number made from bits compared without asking `is_nan` (`LUME_W0011=off`).
 
 ## 2026.51.30
 

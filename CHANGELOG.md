@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - std/saml has the single logout, by redirect and by POST, asked for by this program (`saml_logout`) and by the provider (`saml_slo`, `saml_end`, `saml_ended`, `saml_slo_answer`), with `SingleLogoutService` read from the metadata of the provider and written in ours; the answer to a login has the qualifiers of the NameID (ledger 798, [docs/52](docs/52-login-and-sessions.md)).
 - Reported by the LumeSCADA (ledger 748 to 802): `f64("NaN")` and the infinities are read; `parse_f64`, `parse_int`, `less`, `greater` and their `_eq` forms in std/math; `jv_f64` takes
   an `f64`; a list that begins empty and grows is a list for the check; a lambda that may fail works with loops in it; `cell.set` is not taken over by a function named `set`;
-  `return` in an arm of a `let`; `main` runs once and may sleep as often as it wants; `module.name` is not the local variable `name`; [W0010] and [W0011].
+  `return` in an arm of a `let`; `main` runs once and may sleep as often as it wants; `module.name` is not the local variable `name`; [W0011] and [W0012].
 - Many loops that fill one list compile in seconds, and a build that is stopped names the function it was in (ledger 796).
 
 ### 2026.51.30
