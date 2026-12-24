@@ -208,6 +208,10 @@ fn pty_digits(b, i, v) = let c = buf_get(b, i) in if c < 48 or c > 57 then v els
 fn pty_slave_name(n) = if pty_plat() == "macos" then "/dev/ttys" + (if n < 10 then "00" else if n < 100 then "0" else "") + str(n) else "/dev/pts/" + str(n)
 ## macOS takes the size only once the other side is open: the child gives it
 fn pty_size_mac(p, s) = if pty_plat() == "macos" then (let b = pty_winsize(p.cols, p.rows) in (unsafe sys_call(16, s, 21524, buf_addr(b), 0, 0))) else 0
+## macOS keeps the size of a terminal only while a process has its slave side open. So the slave is opened, with its size, before the program starts, and the
+## child inherits it: a pty_resize right after pty_spawn was lost (it answered 0) when the child had not opened the slave yet. -1 on Linux, where the child opens it.
+fn pty_slave_first(p) = if pty_plat() != "macos" then 0 - 1 else let sz = pty_cz(pty_slave_name(p.hpc)) in let s = (unsafe sys_call(2, buf_addr(sz), 258, 0, 0, 0)) in let z = (if s >= 0 then pty_size_mac(p, s) else 0) in s
+fn pty_slave_drop(s, r) = let z = (if s >= 0 then (unsafe sys_call(3, s, 0, 0, 0, 0)) else 0) in r
 fn pty_open_lin(cols, rows) =
   let mz = pty_cz("/dev/ptmx") in
   let mza = buf_addr(mz) in
@@ -230,14 +234,13 @@ fn pty_usual_go(xs, b, a) = match xs
 
 ## In the child: become a session leader (setsid 112), open the slave, make it the controlling tty (TIOCSCTTY
 ## 0x540E), wire it to stdin/stdout/stderr, drop the master, then exec `/bin/sh -c cmdline`.
-fn pty_child_lin(p, cmdline) =
+fn pty_child_lin(p, cmdline, s0) =
   let sg0 = pty_usual_signals() in
   let sid = (unsafe sys_call(112, 0, 0, 0, 0, 0)) in
   let sz = pty_cz(pty_slave_name(p.hpc)) in
   let sza = buf_addr(sz) in
-  let s = (unsafe sys_call(2, sza, 2, 0, 0, 0)) in
+  let s = (if s0 >= 0 then s0 else (unsafe sys_call(2, sza, 2, 0, 0, 0))) in
   let ct = (unsafe sys_call(16, s, 21518, 0, 0, 0)) in
-  let ws = pty_size_mac(p, s) in
   let d0 = (unsafe sys_call(33, s, 0, 0, 0, 0)) in
   let d1 = (unsafe sys_call(33, s, 1, 0, 0, 0)) in
   let d2 = (unsafe sys_call(33, s, 2, 0, 0, 0)) in
@@ -246,7 +249,7 @@ fn pty_child_lin(p, cmdline) =
   let e = os_exec("/bin/sh", pty_pc2("-c", cmdline)) in
   os_exit(127)
 
-fn pty_spawn_lin(p, cmdline) = let pid = (unsafe sys_call(57, 0, 0, 0, 0, 0)) in if pid == 0 then pty_child_lin(p, cmdline) else if pid < 0 then {p with ok: 0} else {p with pid: pid}
+fn pty_spawn_lin(p, cmdline) = let s0 = pty_slave_first(p) in let pid = (unsafe sys_call(57, 0, 0, 0, 0, 0)) in if pid == 0 then pty_child_lin(p, cmdline, s0) else pty_slave_drop(s0, if pid < 0 then {p with ok: 0} else {p with pid: pid})
 ## pty_spawn_as(pty, uid, gid, cmdline) runs the remote shell as a specific user, never as root (owner's rule, LumeDesk
 ## #31b). Linux child: after setsid it opens the pts (as root, which can), makes it the controlling tty and wires it to
 ## 0/1/2, then drops privileges -- setgroups(0) clears supplementary groups, setgid(gid) before setuid(uid) (once the
@@ -254,14 +257,13 @@ fn pty_spawn_lin(p, cmdline) = let pid = (unsafe sys_call(57, 0, 0, 0, 0, 0)) in
 ## is not root) there is no shell: the child ends with status 126. On Windows uid/gid do not apply: the
 ## call REFUSES there ({ok:0}, no process). It used to start the shell as the calling user, which for a service is
 ## SYSTEM: the opposite of what was asked. Windows callers name the user by the WTS session (pty_spawn_as_session).
-fn pty_child_lin_as(p, cmdline, uid, gid) =
+fn pty_child_lin_as(p, cmdline, uid, gid, s0) =
   let sg0 = pty_usual_signals() in
   let sid = (unsafe sys_call(112, 0, 0, 0, 0, 0)) in
   let sz = pty_cz(pty_slave_name(p.hpc)) in
   let sza = buf_addr(sz) in
-  let s = (unsafe sys_call(2, sza, 2, 0, 0, 0)) in
+  let s = (if s0 >= 0 then s0 else (unsafe sys_call(2, sza, 2, 0, 0, 0))) in
   let ct = (unsafe sys_call(16, s, 21518, 0, 0, 0)) in
-  let ws = pty_size_mac(p, s) in
   let d0 = (unsafe sys_call(33, s, 0, 0, 0, 0)) in
   let d1 = (unsafe sys_call(33, s, 1, 0, 0, 0)) in
   let d2 = (unsafe sys_call(33, s, 2, 0, 0, 0)) in
@@ -276,7 +278,7 @@ fn pty_child_lin_as(p, cmdline, uid, gid) =
   else
     let e = os_exec("/bin/sh", pty_pc2("-c", cmdline)) in
     os_exit(127)
-fn pty_spawn_lin_as(p, cmdline, uid, gid) = let pid = (unsafe sys_call(57, 0, 0, 0, 0, 0)) in if pid == 0 then pty_child_lin_as(p, cmdline, uid, gid) else if pid < 0 then {p with ok: 0} else {p with pid: pid}
+fn pty_spawn_lin_as(p, cmdline, uid, gid) = let s0 = pty_slave_first(p) in let pid = (unsafe sys_call(57, 0, 0, 0, 0, 0)) in if pid == 0 then pty_child_lin_as(p, cmdline, uid, gid, s0) else pty_slave_drop(s0, if pid < 0 then {p with ok: 0} else {p with pid: pid})
 fn pty_spawn_as(p, uid, gid, cmdline) = if p.ok == 0 then p else if pty_win() then {p with ok: 0} else pty_spawn_lin_as(p, cmdline, uid, gid)
 fn pty_run_as(cmdline, cols, rows, uid, gid) = if pty_win() then pty_none() else pty_spawn_as(pty_open(cols, rows), uid, gid, cmdline)
 fn pty_write_lin(p, s) = let b = buf_from_str(s) in let r = (unsafe sys_call(1, p.win, buf_addr(b), count(s), 0, 0)) in if r < 0 then 0 - 1 else r
@@ -352,7 +354,11 @@ fn test_pty_ctrl_c_works_when_the_caller_ignores_it() =
         let d = pty_t_sigint(0) in
         let c = pty_close(p) in
         i == 0 and pty_contains(out, "ready") == 1 and e == 1 and same == 1
-fn test_pty_is_a_terminal_of_its_size() = if pty_win() then true else let p = pty_run("stty size < /dev/tty; tty | cut -c1-8", 90, 31) in let out = pty_read_wait(p, 5000) in let z = pty_resize(p, 70, 20) in let c = pty_close(p) in pty_contains(out, "31 90") == 1 and pty_contains(out, "/dev/") == 1 and z == 1
+## the output, in as many pieces as it comes, until it has w (n waits of 100 ms at most)
+fn pty_t_until(p, w, acc, n) = if n == 0 or pty_contains(acc, w) == 1 then acc else pty_t_until(p, w, acc + pty_read_wait(p, 100), n - 1)
+## the size asked for right after the start is the one the program sees
+fn test_pty_resize_right_after_the_start() = if pty_win() then true else let p = pty_run("sleep 0.3; stty size < /dev/tty", 90, 31) in let z = pty_resize(p, 70, 20) in let out = pty_t_until(p, "20 70", "", 50) in let c = pty_close(p) in z == 1 and pty_contains(out, "20 70") == 1
+fn test_pty_is_a_terminal_of_its_size() = if pty_win() then true else let p = pty_run("stty size < /dev/tty; tty | cut -c1-8", 90, 31) in let out = pty_t_until(p, "/dev/", "", 50) in let z = pty_resize(p, 70, 20) in let c = pty_close(p) in pty_contains(out, "31 90") == 1 and pty_contains(out, "/dev/") == 1 and z == 1
 ## as another user: the shell runs as that user when the caller may ask for it, and there is no shell when not (status 126)
 fn test_pty_as_another_user() =
     if pty_win() then
