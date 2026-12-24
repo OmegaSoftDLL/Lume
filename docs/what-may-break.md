@@ -4,6 +4,14 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes only. When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.51.31
+
+Since 2026.51.30.
+
+- Secrets, [C0009], told in 2026.51.29. A read or a write at a place that a secret tells is refused also in `ord_at(t, s)`, `list[s]`, `buf_get(b, s)`, `buf_set(b, s, v)` and their forms of 8 bytes, `buf_slice`, `buf_to_str`, `buf_copy` and `atomic_xadd64`, as `at(t, s)` and `slice` are. Go over all the entries and keep the one that is wanted with arithmetic. `base64_encode`, `base32_encode`, `lcs_hex` and `password_hash` take a secret as before.
+- Buffers, [O0013]. A function that gives a buffer to a function value it was handed and then uses the buffer by another name (`fn tw(f, b) = let c = b in let z = f(b) in buf_get(c, 0) + z`) is refused where it is called with a function that changes the buffer. Use one name, or make the second with `buf_slice(b, 0, buf_len(b))`.
+- `lume test FILE` of a file with no test of its own checks the file: it ends with 1 when the program does not compile. It ended with 0 and did not look.
+
 ## 2026.51.30
 
 Since 2026.51.29.
@@ -109,7 +117,7 @@ Since 2026.51.28.
 
 Told now, for a later version:
 
-- [C0009] will refuse a read at a place that a secret tells also in `ord_at(table, s)`, `buf_get(b, s)` and `list[s]`, as it refuses `at(table, s)` and `slice` now (ledger 754). Make the choice with arithmetic over all the entries.
+- [C0009] will refuse a read at a place that a secret tells also in `ord_at(table, s)`, `buf_get(b, s)` and `list[s]`, as it refuses `at(table, s)` and `slice` now (ledger 754): it does since 2026.51.31. Make the choice with arithmetic over all the entries.
 
 ## 2026.51.28
 

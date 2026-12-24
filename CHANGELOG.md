@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026.51.31 (not delivered yet)
+
+- [C0009] looks at every read and write of memory at a place that a secret tells, not only at `at` and `slice` (ledger 754).
+- `base64_encode`, `base64url_encode`, `base32_encode` and `lcs_hex` read no table, so a secret may be written with them; base64 takes a third of the time.
+- [O0013] sees a buffer that a function value changes under one name and that is used by another, through any number of functions (ledger 766).
+- `lume test` of a file without tests checks the file (ledger 777).
+
 ### 2026.51.30
 
 - The prover does not try other orders for a system that has a solution in the integers, and compares rows without making texts of them (ledger 770).
