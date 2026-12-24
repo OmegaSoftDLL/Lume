@@ -23,6 +23,8 @@ From LumeSCADA (ledger 670 to 675), run on Windows:
 - `lume explain reserved` lists the reserved words, `lume explain own` says what that one is, and [P0002] names the command (ledger 720).
 - A name error, and an error in the `{..}` of a text, is told with its file and line in every program (ledger 712, 713). The manual has the rule of the holes of a text (ledger 714).
 
+- `use std/wasmrun` (ledger 588): WebAssembly modules of others run inside a program, by a machine written in Lume, with limits of instructions, time, memory, table and depth of calls. WebAssembly 2.0 without vectors; functions of the program as imports, several instances linked, programs of WASI preview 1 (`wasi_run`) with their arguments, clocks, random bytes and three streams. The official tests (89 files): 27275 passed, 0 failed; 12200 random modules give what Node 24 gives. A program by Go runs. docs/66, examples/topics/12_plugins.src.
+
 From LumeDesk (ledger 715, 716):
 
 - [O0011] no longer refuses the state of a fold that holds buffers (`seq_fold(xs, state, fn(acc, i) => feed(acc, ..))`), nor a parameter with no type that the function counts with: when such a parameter is a buffer after all, the program stops with a message at the start of the function.

@@ -4,7 +4,7 @@
 
 - `topics/` -- one `.src` file per topic, each runs with `lume test examples/topics/NAME.src`: `01_basics`,
   `02_lists`, `03_records`, `04_types`, `05_strings`, `06_contracts` (also `lume prove`), `07_buffers`, `08_floats`,
-  `09_modules`, `10_files`, `11_xml`.
+  `09_modules`, `10_files`, `11_xml`, `12_plugins` (WebAssembly modules of others, with limits).
 - `data/` -- a table in a file beside PostgreSQL (`lume run examples/data/offline_orders.lume`): orders wait on the shop's computer
   and arrive at the server once.
 - `parallel/` -- a picture is taken while the one before it is worked on in another processor (`use std/lane`)
