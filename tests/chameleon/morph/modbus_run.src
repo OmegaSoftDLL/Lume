@@ -1,0 +1,62 @@
+## modbus_run.src -- a file of Modbus functions in Go (RTU, TCP, requests, answers, coils, registers), the program that
+## prints what Go computes over many frames, and the same calls through the translation (gen_modbus.src). The lines of
+## both are compared: mbx_digest is the SHA-256 of what Go 1.27.5 printed; scripts/morph_selftest.src runs Go again.
+use gen_modbus as m
+use modbus_src
+use text
+
+fn mbx_buf(xs) = let b = buf_new(count(xs)) in let _ = mbx_fill(b, 0, xs) in b
+fn mbx_fill(b, i, xs) = match xs
+    Nil        => 0
+    Cons(h, t) => let _ = buf_set(b, i, h) in mbx_fill(b, i + 1, t)
+## what fmt.Sprint gives: a space between two values when neither is a text
+fn mbx_b(b) = "[" + mbx_bs(b, 0, "") + "]"
+fn mbx_bs(b, i, acc) = if i >= buf_len(b) then acc else mbx_bs(b, i + 1, acc + (if i == 0 then "" else " ") + str(buf_get(b, i)))
+fn mbx_l(xs) = "[" + mbx_ls(xs, "") + "]"
+fn mbx_ls(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => mbx_ls(t, acc + (if acc == "" then "" else " ") + str(h))
+fn mbx_t(v) = if v then "true" else "false"
+fn mbx_tl(xs, acc) = match xs
+    Nil        => "[" + acc + "]"
+    Cons(h, t) => mbx_tl(t, acc + (if acc == "" then "" else " ") + mbx_t(h))
+fn mbx_try(w, n, f) = strb_add(w, n + " " + (if (unsafe __lume_try_begin()) == 0 then (let r = f(0) in let e = __lume_try_end() in r) else "!") + chr(10))
+fn mbx_each(w, xs, f) = match xs
+    Nil        => w
+    Cons(h, t) => let w2 = f(w, h) in mbx_each(w2, t, f)
+fn mbx_words() = [0, 1, 2, 7, 255, 256, 2000, 32768, 65280, 65535]
+fn mbx_bytes() = [0, 1, 2, 3, 4, 5, 6, 7, 15, 16, 127, 128, 131, 255]
+fn mbx_regs(xs) = mbx_regg(xs, 0)
+fn mbx_regg(xs, i) = match xs
+    Nil        => []
+    Cons(h, t) => Cons(h * 256 + bit_and(i, 65535), mbx_regg(t, i + 1))
+fn mbx_frame(r) = str(r.0.Unit) + " " + str(r.0.Function) + " " + mbx_b(r.0.Data) + " " + mbx_t(m.c_Frame_IsException(r.0)) + r.1
+fn mbx_put(p, n) = let b = mbx_buf(p) in let _ = m.putRegister(b, n, 43981) in mbx_b(b)
+fn mbx_one(w, p) =
+    let w = mbx_try(w, "crc", fn(_) => str(m.c_CRC16(mbx_buf(p))) + " " + str(m.c_CRC16Table(mbx_buf(p))) + " " + str(m.c_LRC(mbx_buf(p)))) in
+    let w = mbx_try(w, "rtu", fn(_) => let a = m.c_EncodeRTU(17, mbx_buf(p)) in let r = m.c_DecodeRTU(a.0) in str(r.0) + " " + mbx_b(r.1) + r.2) in
+    let w = mbx_try(w, "ertu", fn(_) => let r = m.c_EncodeRTU(200, mbx_buf(p)) in mbx_b(r.0) + r.1) in
+    let w = mbx_try(w, "drtu", fn(_) => let r = m.c_DecodeRTU(mbx_buf(p)) in str(r.0) + " " + mbx_b(r.1) + r.2) in
+    let w = mbx_try(w, "dhdr", fn(_) => let r = m.c_DecodeHeader(mbx_buf(p)) in let h = r.0 in str(h.Transaction) + " " + str(h.Protocol) + " " + str(h.Length) + " " + str(h.Unit) + " " + r.1) in
+    let w = mbx_try(w, "etcp", fn(_) => mbx_b(m.c_EncodeTCP(65534, 255, mbx_buf(p)))) in
+    let w = mbx_try(w, "dtcp", fn(_) => mbx_frame(m.c_DecodeTCP(mbx_buf(p)))) in
+    let w = mbx_try(w, "dtcp2", fn(_) => mbx_frame(m.c_DecodeTCP(m.c_EncodeTCP(1, 9, mbx_buf(p))))) in
+    let w = mbx_try(w, "regs", fn(_) => let r = m.c_Registers(mbx_buf(p)) in mbx_l(r.0) + r.1) in
+    let w = mbx_each(w, [0 - 1, 0, 1, 7, 8, 9, 16, 33, 9223372036854775807], fn(w, n) =>
+        let w = mbx_try(w, "unpack", fn(_) => let r = m.c_UnpackBits(mbx_buf(p), n) in mbx_tl(r.0, "") + r.1) in
+        let w = mbx_try(w, "repack", fn(_) => let r = m.c_UnpackBits(mbx_buf(p), n) in mbx_b(m.c_PackBits(r.0))) in
+        mbx_try(w, "put", fn(_) => mbx_put(p, n))) in
+    let w = mbx_each(w, mbx_bytes(), fn(w, f) => mbx_try(w, "check", fn(_) => m.c_CheckAnswer(f, mbx_buf(p)))) in
+    mbx_try(w, "wregs", fn(_) => let v = mbx_regs(p) in let r = m.c_WriteRegisters(513, v) in mbx_b(r.0) + r.1 + mbx_l(m.c_SwapWords(v)))
+fn mbx_lines() =
+    let w = mbx_each(strb_new(), mbx_pool(), fn(w, p) => mbx_one(w, p)) in
+    let w = mbx_each(w, mbx_bytes(), fn(w, f) =>
+        let w = mbx_try(w, "exc", fn(_) => m.c_ExceptionText(f)) in
+        mbx_each(w, mbx_words(), fn(w, a) =>
+            let w = mbx_try(w, "size", fn(_) => str(m.c_AnswerSize(f, a))) in
+            mbx_each(w, mbx_words(), fn(w, q) => mbx_try(w, "read", fn(_) => let r = m.c_ReadRequest(f, a, q) in mbx_b(r.0) + r.1)))) in
+    let w = mbx_each(w, mbx_words(), fn(w, a) =>
+        let w = mbx_try(w, "coil", fn(_) => mbx_b(m.c_WriteCoil(a, true)) + " " + mbx_b(m.c_WriteCoil(a, false))) in
+        let w = mbx_try(w, "ehdr", fn(_) => mbx_b(m.c_EncodeHeader({Transaction: a, Protocol: 1, Length: a, Unit: 3}))) in
+        mbx_each(w, mbx_words(), fn(w, q) => mbx_try(w, "i32", fn(_) => str(m.c_Int32(a, q))))) in
+    strb_text(mbx_each(w, [0 - 9223372036854775807 - 1, 0 - 9600, 0 - 1, 0, 1, 300, 9600, 19200, 19201, 9223372036854775807], fn(w, n) => mbx_try(w, "silence", fn(_) => str(m.c_Silence(n)))))
