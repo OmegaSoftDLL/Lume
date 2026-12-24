@@ -40,7 +40,9 @@ another tree: it takes the namespaces it needs with it.
 ## Canonical forms
 
 `xml_c14n(e, o)` and `xml_c14n_doc(d, o)`, with `o = {xml_c14n_options() with exclusive: false, comments: true, prefixes: ["xs"]}`: Exclusive XML
-Canonicalization 1.0 (the one of the options as they come) and Canonical XML 1.0.
+Canonicalization 1.0 (the one of the options as they come) and Canonical XML 1.0. Only of what was read: an element made by `xml_el` is written and read
+first, or the program stops. A form of more than `max` bytes (64 MiB) is not made and the answer is "": a namespace is written again at each element that
+needs it, so a short document made for it can have a form of gigabytes. `xmldsig_verify` takes 1 MiB and 8 times the document.
 
 ## Checking a signature
 
@@ -62,7 +64,7 @@ signature wrapping, where the signed element is kept in a corner and another one
 | Canonicalisation | exclusive and Canonical XML 1.0, with or without comments, `InclusiveNamespaces` |
 | Transforms | `enveloped-signature`, then at most one canonicalisation |
 
-Refused, each with its own message: SHA-1 and MD5; HMAC (a public key used as a secret); XPath, XSLT, base64; a reference to another element
+Refused, each with its own message: SHA-1 and MD5; HMAC (a public key used as a secret); XPath, XSLT, base64; more than 32 prefixes in `InclusiveNamespaces`; a reference to another element
 or address; two references, two signatures, two `SignedInfo`; an `Object`; an ID there twice in the document (`ID`, `Id`, `id`, `xml:id`); a namespace that is a
 relative address. A key or certificate inside the document is never used. A certificate given by the caller is read for its key: its
 dates and who issued it are for the caller to know, as SAML asks.
