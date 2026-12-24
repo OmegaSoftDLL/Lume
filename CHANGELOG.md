@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### 2026.51.31 (not delivered yet)
+### 2026.51.31
 
 - [C0009] looks at every read and write of memory at a place that a secret tells, not only at `at` and `slice` (ledger 754).
 - `base64_encode`, `base64url_encode`, `base32_encode` and `lcs_hex` read no table, so a secret may be written with them; base64 takes a third of the time.

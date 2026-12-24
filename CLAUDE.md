@@ -27,15 +27,16 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-24, 16:30 (read this first; what is below is older)
+## State on 2026-12-24, 19:00 (read this first; what is below is older)
 
-- INSTALLED EVERYWHERE: 2026.51.30 = 2e4a3b63: C:\Lume and the two homes of this PC, the Dell G3 (Windows and WSL). Back: `lume channel set daily 2026.51.29 --back`. NOT `stable`.
-- CHECKED on it: macOS: fixpoint, 292 fixtures, 62 tools, the tests of `fx5.sh`, 80 files of proofs as in 29, the sweep of 1472 files (none that 28 takes is refused), the seed over
+- 2026.51.31 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC are at 2026.51.30 = 2e4a3b63 until
+  the owner runs `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.30 --back`. NOT `stable`.
+- CHECKED on 2026.51.30: macOS: fixpoint, 292 fixtures, 62 tools, the tests of `fx5.sh`, 80 files of proofs as in 29, the sweep of 1472 files (none that 28 takes is refused), the seed over
   lumec.src, `lume check` of the 8 programs of LumeDesk (with its 5 corrections). Windows, from C:\Lume: httpd_ok, netctl_ok, prover_kernel_ok, process_ok, fn_rows_ok, buf_may_alias_ok,
   gc_proof. NOT on 30: the build gate of LumeDesk, cli-parity, examples_gate, wasm. No battery on any system.
-- TRAP: 28 and 29 went out with an old generated `compiler/stage1/lumec.src`, so a program with `use std/lcaas` did not compile. `/tmp/e2/chain543.sh` (it takes the place of chain542)
+- TRAP: 28 and 29 went out with an old generated `compiler/stage1/lumec.src`, so a program with `use std/lcaas` did not compile. `/tmp/e2/chain544.sh` (it takes the place of chain542)
   makes it again and compares it with the one of the Mac.
-- THE NEXT VERSION, 2026.51.31, is in L:\lume-j (not joined, not delivered): 754, 766, 777, base64 without a table. Its texts are in CHANGELOG and docs/what-may-break.md.
+- NEW IN 2026.51.31: 754, 766, 777, base64 without a table. Its texts are in CHANGELOG and docs/what-may-break.md.
 - THE LEDGER was gone through on this day: each row that said "in the join" or "not joined" names the version it went out in. Two rows had the number 770: the one of `lume mesh` is 778.
 - OPEN: 700 to 707, 721, 731, 741 to 743, 746, 747, 753, 756, 762, 763, 768, 770, 788, 789, 561, 717 (folders of LumeSCADA and LumeClaw), 616 / 617 / 641 / 689 (the Acer, disk full).
 
