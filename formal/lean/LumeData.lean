@@ -39,7 +39,7 @@ def dataOf (asm : String) (want : String → Bool) : Data := Id.run do
       if t.startsWith ".quad " then qs := (t.drop 6).trim :: qs
       else if t.startsWith ".asciz \"" then
         if l.startsWith ".Ls_" then d := { d with texts := (l, bytesCode (bytes ((t.drop 8).dropRight 1).toList)) :: d.texts }
-      else if t.startsWith ".balign" || t.startsWith "." then pure ()
+      else if t.isEmpty || t.startsWith "." then pure ()
       else on := false
   if on && !qs.isEmpty then d := { d with quads := (l, qs.reverse) :: d.quads }
   return d
@@ -49,6 +49,8 @@ structure World where
   data : Data
   /-- all the functions that are read -/
   fns : List Fun
+  /-- functions that have a second version, `__rsr_f`, that is given the parts of a value in place of the value: which parameters, in their order, and for each the constructor or the shape -/
+  apart : List (String × List (Nat × String)) := []
 
 def con? (l : String) : Option (String × Nat) :=
   if l.startsWith "__c_" then
@@ -57,6 +59,101 @@ def con? (l : String) : Option (String × Nat) :=
     | some n => some ("_".intercalate p.dropLast, n)
     | none => none
   else none
+
+/-- `__rsr_f` is `f`. -/
+def base (f : String) : String := if f.startsWith "__rsr_" then f.drop 6 else f
+
+/-- The names of the parts of an object, in the order they lie in. -/
+def partsOf (w : World) (l : String) : Option (List String) := if l == "@one" then some ["0"] else match con? l with
+  | some (_, n) => some ((List.range n).map toString)
+  | none => if l.startsWith "#" then some ((l.drop 1).splitOn ",") else (w.data.quads.lookup l).map fun qs => (qs.drop 2).map (·.drop 4)
+
+/-- What `__rsr_f` is given, as what `f` is given. -/
+def together (w : World) (f : String) (xs : List T) : List T := Id.run do
+  if base f == f then return xs
+  let some put := w.apart.lookup (base f) | return xs
+  let mut out := []; let mut rest := xs; let mut n := 0
+  for (k, l) in put do
+    let some fs := partsOf w l | return xs
+    out := out ++ rest.take (k - n); rest := rest.drop (k - n); n := k + 1
+    let part := rest.take fs.length
+    rest := rest.drop fs.length
+    let v := if l == "@one" then s!"(F_con_Cons {part.headD "0"} (F_con_Nil 0))" else match con? l with
+      | some (c, _) => s!"(F_con_{c} {" ".intercalate part})"
+      | none => let l := ((fs.zip part).toArray.qsort (fun a b => a.1 < b.1)).toList; s!"(F_mk_{"_".intercalate (l.map (·.1))} {" ".intercalate (l.map (·.2))})"
+    out := out ++ [v]
+  return out ++ rest
+
+/-- The second versions, from the code: `f` looks whether the value has the shape, reads its parts, and goes to `__rsr_f`. That it gives these parts is seen in `step`. -/
+partial def apartOf (cs : List (String × Array Line)) (fns : List Fun) (d : Data) : List (String × List (Nat × String)) :=
+  cs.filterMap fun (n, c) => if !cs.any (·.1 == "__rsr_" ++ n) then none else (seen n c).orElse fun _ => guess n
+where
+  /-- With no such look in the code, which value it is is guessed: a parameter whose fields the source reads, and a shape that has them and as many as are given.
+      A wrong guess proves nothing: the second version is judged as given that shape, and whoever calls it is read as giving it that. -/
+  guess (n : String) : Option (String × List (Nat × String)) := do
+    let f ← fns.find? (·.name == n)
+    let c ← cs.lookup ("__rsr_" ++ n)
+    let put := (c.toList.filterMap fun l => match l with | .ins "movq" [s, d] => if ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].contains s && d.startsWith "-" then some s else none | _ => none).eraseDups.length
+    let up := (c.toList.flatMap fun l => match l with | .ins _ a => a.filter fun s => s.endsWith "(%rbp)" && !s.startsWith "-" && s ≠ "(%rbp)" | _ => []).eraseDups.length
+    -- how many things more are given than there are parameters
+    let more := (if up > 0 then 6 + up else put) - f.params.length
+    -- the fields that the source reads of a parameter, and those that the code of the first version reads of it
+    let ls := (cs.lookup n).getD #[]
+    let at_ (i : Nat) : String × List String := match ls[i]? with | some (.ins o a) => (o, a) | _ => ("", [])
+    let read (k : Nat) : List String := (List.range ls.size).filterMap fun i =>
+      if at_ i == ("movq", [s!"-{8 * (k + 1)}(%rbp)", "%rdi"]) && at_ (i + 1) == ("testq", ["$7", "%rdi"]) then
+        (List.range 14).findSome? fun j => match at_ (i + j) with | ("leaq", [l, "%rsi"]) => if l.startsWith "__k_" then some ((l.drop 4).dropRight 6) else none | _ => none
+      else none
+    let can : List (Nat × String × Nat) := (f.params.zip (List.range f.params.length)).flatMap fun (x, k) =>
+      let used := (fieldsOf x f.body ++ read k).eraseDups
+      if used.isEmpty then [] else
+      d.quads.filterMap fun (l, qs) => if l.startsWith "__r_" && used.all fun g => qs.contains s!"__k_{g}" then some (k, l, qs.length - 3) else none
+    -- a record that is never made in the code has no shape there: its fields, as they are read
+    let bare := (f.params.zip (List.range f.params.length)).filterMap fun (x, k) =>
+      let used := (fieldsOf x f.body).eraseDups
+      if used.length != more + 1 then none else
+      -- they lie in the order in which the source writes such a record, where it writes one; else in the order they are read
+      let order := ((fns.flatMap (recsOf ·.body)).find? fun l => l.length == used.length && l.all used.contains).getD used
+      some (k, "#" ++ ",".intercalate order, more)
+    let can := can ++ bare
+    match can.find? fun (_, _, m) => m == more with
+    | some (k, l, _) => some (n, [(k, l)])
+    | none => can.findSome? fun (k, l, m) => (can.find? fun (k', _, m') => k < k' && m + m' == more).map fun (k', l', _) => (n, [(k, l), (k', l')])
+  recsOf : E → List (List String)
+    | .field a _ | .not a => recsOf a
+    | .num _ | .var _ | .tru _ | .str _ => []
+    | .bin _ a b | .let_ _ a b => recsOf a ++ recsOf b
+    | .ite a b c => recsOf a ++ recsOf b ++ recsOf c
+    | .call _ l | .list l => l.flatMap recsOf
+    | .rec_ l => l.map (·.1) :: l.flatMap fun (_, e) => recsOf e
+    | .upd e l => recsOf e ++ l.flatMap fun (_, e) => recsOf e
+    | .mtch e l => recsOf e ++ l.flatMap fun (_, _, e) => recsOf e
+  fieldsOf (x : String) : E → List String
+    | .field (.var y) g => if x == y then [g] else []
+    | .num _ | .var _ | .tru _ | .str _ => []
+    | .bin _ a b | .let_ _ a b => fieldsOf x a ++ fieldsOf x b
+    | .not a | .field a _ => fieldsOf x a
+    | .ite a b c => fieldsOf x a ++ fieldsOf x b ++ fieldsOf x c
+    | .call _ l => l.flatMap (fieldsOf x)
+    | .list l => l.flatMap (fieldsOf x)
+    | .rec_ l => l.flatMap fun (_, e) => fieldsOf x e
+    | .upd e l => fieldsOf x e ++ l.flatMap fun (_, e) => fieldsOf x e
+    | .mtch e l => fieldsOf x e ++ l.flatMap fun (_, _, e) => fieldsOf x e
+  seen (n : String) (c : Array Line) : Option (String × List (Nat × String)) := Id.run do
+    let mut l := []
+    -- a list of one thing, given as that thing
+    for i in [0:c.size] do
+      if let (some (.ins "movq" [s, "%rax"]), some (.ins "leaq" ["__c_Cons_2(%rip)", "%rcx"]), some (.ins "cmpq" ["%rcx", "(%rax)"]), some (.ins "movq" ["16(%rax)", "%rax"]), some (.ins "leaq" ["__c_Nil_0(%rip)", "%rcx"]), some (.ins "cmpq" ["%rcx", "%rax"])) :=
+          (c[i]?, c[i+5]?, c[i+6]?, c[i+8]?, c[i+9]?, c[i+10]?) then
+        if let some k := (s.dropRight 6).toInt? then if k < 0 then return some (n, [(((-k) / 8 - 1).toNat, "@one")])
+      if (match c[i]? with | some (.ins "call" [t]) => t != "__rt_cond" | _ => false) then break
+    for i in [0:c.size] do
+      if let (some (.ins "movq" [s, "%rax"]), some (.ins "leaq" [t, "%rcx"]), some (.ins "cmpq" ["%rcx", "(%rax)"])) := (c[i]?, c[i+5]?, c[i+6]?) then
+        if s.endsWith "(%rbp)" && t.endsWith "(%rip)" then if let some k := (s.dropRight 6).toInt? then
+          if k < 0 then l := l ++ [(((-k) / 8 - 1).toNat, t.dropRight 6)]
+      let on := match c[i]? with | some (.ins "jmp" [t]) => t == "__rsr_" ++ n | some (.ins "call" [t]) => t == "__rsr_" ++ n | _ => false
+      if on || (match c[i]? with | some (.ins "call" [t]) => t != "__rt_cond" | _ => false) then break
+    return if l.isEmpty then none else some (n, (l.eraseDups.toArray.qsort fun a b => a.1 < b.1).toList)
 
 /-- The constructors of the type that has this one, and which it is. -/
 def tagOf (w : World) (c : String) : Except String Nat :=
@@ -228,6 +325,9 @@ def plain (p : Path) (x : Sum) : Option Sum :=
   | some v => some v
   | none => if x.k % 2 ≠ 0 then x.shift? 2 else none
 
+/-- A value, and where it is the name of what the bits of two numbers gave, that. -/
+def whole (p : Path) (x : Sum) : T := match (nameOf x).bind p.defs.lookup with | some t => if t.startsWith "(F_bit_" then t else x.text | none => x.text
+
 def halts : List String := ["__rt_shc", "ctfail", "__rt_no_match", "__rt_not_bool", "__rt_need_int", "__gcv_fail"]
 
 /-- One instruction, for what is not only of whole numbers; the rest is LumeAsm.instr. -/
@@ -263,7 +363,8 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
       let x ← read p ((s.drop 3).dropRight 1)
       if odd? p x == some true && (p.rep.contains (fits x) || p.sums.any (·.1 == x)) then
         let y := x.sub (.ofInt 1)
-        return .go { (← write p d y) with need := p.need ++ [fits y] }
+        -- to be proven from what is known here; from then on it is known
+        return .go { (← write p d y) with owed := p.owed ++ [(p.hyps ++ p.rep, fits y)], rep := p.rep ++ [fits y] }
     old p
   | "pushq", [s] => if s == "%rbp" then return .go p else
       let (p, x) ← value p (← read p s); return .go { p with stack := x :: p.stack }
@@ -295,6 +396,7 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
       let some o := nameOf x | throw s!"the memory {d}"
       let some (tag, fs) := p.objs.lookup o | throw s!"a write to {d}"
       if p.shut.contains o then throw "a change of a value that was given away"
+      if k < 0 || k % 8 ≠ 0 || k + 8 > roomOf o then throw s!"a write to {d}, past the {roomOf o} bytes that were asked for"
       if k = 0 then
         let some l := addr y | throw "an object with no constructor"
         return .go { p with objs := (o, l, fs) :: p.objs.filter (·.1 ≠ o) }
@@ -311,13 +413,22 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
     let y ← if (place? s).isSome then throw s!"cmpq {s}" else read p s
     if let some l := addr y then
       -- which constructor
-      let some (c, _) := con? l | throw "a comparison of shapes"
+      let some (c, _) := con? l
+        | do
+          let some (0, b) := place? d | throw "a comparison of shapes"
+          let b ← read p b
+          let (p, b) ← value p b
+          let yes (p : Path) (x y : Sum) : Next := .go { p with cmp := some (x, y), cmpTag := none, exact_ := none, bit := none }
+          if let some (tag, _) := (nameOf b).bind p.objs.lookup then return yes p (.ofInt (if tag == l then 0 else 1)) (.ofInt 0)
+          let (p, v) ← den w p b
+          return yes p (.name s!"(F_shape {v.text})") (.ofInt (hash l).toNat)
       let k ← tagOf w c
       let b ← match place? d with | some (0, b) => read p b | some _ => throw s!"cmpq {d}" | none => read p d
       let (p, b) ← value p b
       if (match (nameOf b).bind p.objs.lookup with | some _ => true | _ => false) then throw "a match on a value made here"
       let (p, v) ← den w p b
       let some n := nameOf b | throw "a match on a number"
+      if (place? d).isSome && !(known (tyOf p v) && !isInt (tyOf p v)) && !p.hyps.contains s!"((F_tag {v.text}) ≠ -1)" then throw "a constructor asked of a word that may be no address"
       return .go { p with cmp := some (.name s!"(F_tag {v.text})", .ofInt k), cmpTag := some (n, l), exact_ := none, bit := none }
     if (place? d).isSome then throw s!"cmpq {d}"
     let x ← read p d
@@ -380,7 +491,7 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
     if odd? p x == some false && p.rep.contains (fits x) then
       let y := x.add (.ofInt 1)
       let q ← write p d y
-      return .go (quiet { q with need := p.need ++ [fits y] })
+      return .go (quiet { q with owed := p.owed ++ [(p.hyps ++ p.rep, fits y)], rep := p.rep ++ [fits y] })
     old p
   | "andq", [s, d] =>
     let x ← read p d; let y ← read p s
@@ -390,34 +501,48 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
     forked x fun p => match split p y with
       | some (a, b) => return .again a b
       | none => do
-        let raw := (odd? p x).isNone && (odd? p y).isNone
+        let raw := (odd? p x).isNone || (odd? p y).isNone
         match ← old p with
-        | .go q => if raw then return .go { q with rep := q.rep ++ [s!"({(← read q d).text} = (F_bit_and {x.text} {y.text}))"] } else return .go q
+        | .go q => if raw then return .go { q with defs := (match nameOf (← read q d) with | some a => [(a, s!"(F_bit_and {whole p x} {whole p y})")] | none => []) ++ q.defs, rep := q.rep ++ [s!"({(← read q d).text} = (F_bit_and {x.text} {y.text}))"] } else return .go q
         | n => return n
   | "orq", [s, d] | "xorq", [s, d] =>
     let x ← read p d; let y ← read p s
-    if op == "xorq" && (s == d || y.lit?.isSome) then return ← old p
+    if op == "xorq" && s == d then return ← old p
+    if op == "xorq" && y.lit? == some 0 then return .go (quiet { p with rep := p.rep ++ [s!"((F_bit_xor {x.text} {y.text}) = {x.text})"] })
+    if op == "xorq" && y.lit? == some (-1) then
+      match ← old p with
+      | .go q => return .go { q with rep := q.rep ++ [s!"((F_bit_xor {x.text} (-1 : Int)) = -1 - {x.text})"] }
+      | n => return n
     if (p.ghost.lookup x).isSome || (p.ghost.lookup y).isSome then return ← (if op == "xorq" then old p else throw "orq")
     let (p, r) ← fresh p "b"
     let kind := if op == "orq" then "or" else "xor"
     let more := if op == "xorq" then [s!"({y.text} ≠ 0 ∨ {r} = {x.text})", s!"({y.text} ≠ -1 ∨ {r} = -1 - {x.text})"] else []
     let q ← write p d (.name r)
-    return .go (quiet { q with bound := (r, -half, half - 1) :: p.bound, rep := p.rep ++ [fitsT r, s!"({r} = (F_bit_{kind} {x.text} {y.text}))"] ++ more })
+    return .go (quiet { q with defs := (r, s!"(F_bit_{kind} {whole p x} {whole p y})") :: p.defs, bound := (r, -half, half - 1) :: p.bound, rep := p.rep ++ [fitsT r, s!"({r} = (F_bit_{kind} {x.text} {y.text}))"] ++ more })
   | "jmp", [l] => if halts.contains l then return .stop else return .jump l p
   | "sarq", ["%cl", d] | "salq", ["%cl", d] | "shlq", ["%cl", d] =>
     -- a shift by a number that is not written: what the processor makes of the two
     let x ← read p d; let y ← read p "%rcx"
     if (p.ghost.lookup x).isSome || (p.ghost.lookup y).isSome then throw s!"{op} of a word"
+    -- the processor looks only at the last six bits of the count: that there are no others is to be proven
+    let p := { p with need := p.need ++ [s!"((0 : Int) ≤ {y.text} ∧ {y.text} < 64)"] }
     let (p, r) ← fresh p "b"
     let q ← write p d (.name r)
-    return .go (quiet { q with bound := (r, -half, half - 1) :: p.bound, rep := p.rep ++ [fitsT r, s!"({r} = (F_bit_{if op == "sarq" then "shr" else "shl"} {x.text} {y.text}))"] })
+    return .go (quiet { q with defs := (r, s!"(F_bit_{if op == "sarq" then "shr" else "shl"} {x.text} {y.text})") :: p.defs, bound := (r, -half, half - 1) :: p.bound, rep := p.rep ++ [fitsT r, s!"({r} = (F_bit_{if op == "sarq" then "shr" else "shl"} {x.text} {y.text}))"] })
   | "call", [f] =>
     if halts.contains f then return .stop
     -- where a program has its own meaning for an operator, the runtime asks first which one is meant; for numbers and texts it is the same
-    let f := ([("__tr_add", "addv"), ("__tr_sub", "__rt_sub"), ("__tr_mul", "__rt_mul"), ("__tr_div", "__rt_div"), ("__tr_rem", "__rt_mod"), ("__tr_eq", "eqv"), ("__tr_cmp", "cmpv")].lookup f).getD f
+    let given₀ := f
+    -- the operator of a type, called by its name
+    let f := match f.splitOn "_" |>.filter (· ≠ "") with
+      | ["impl", t, o] => if (match w.cx.types.lookup t with | some d => !d.fields.isEmpty | none => false) && ["add", "sub", "mul", "div", "rem", "neg"].contains o then s!"__tr_{o}" else f
+      | _ => f
+    let f := ([("__tr_radd", "addv"), ("__tr_rsub", "__rt_sub"), ("__tr_rmul", "__rt_mul"), ("__tr_rdiv", "__rt_div"), ("__tr_rrem", "__rt_mod"), ("__tr_add", "addv"), ("__tr_sub", "__rt_sub"), ("__tr_mul", "__rt_mul"), ("__tr_div", "__rt_div"), ("__tr_rem", "__rt_mod"), ("__tr_show", "str")].lookup f).getD f
     let arg (p : Path) (r : String) : R (Path × Sum) := do let (p, x) ← value p (← read p r); den w p x
+    -- `__tr_radd` is given the two the other way round
+    let turned := ["__tr_radd", "__tr_rsub", "__tr_rmul", "__tr_rdiv", "__tr_rrem"].contains given₀
     let two : R (Path × Sum × Sum) := do
-      let (p, x) ← arg p "%rdi"; let (p, y) ← arg p "%rsi"; return (p, x, y)
+      let (p, x) ← arg p "%rdi"; let (p, y) ← arg p "%rsi"; return if turned then (p, y, x) else (p, x, y)
     let answer (p : Path) (v : Sum) (t : Ty) : R Next := do
       let (p, r) ← word w (callSaved p) v t
       return .go (setReg p "rax" r)
@@ -430,9 +555,11 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
       return { p with rep := p.rep ++ l.filterMap fun x => if x.lit?.isSome then none else some (fits x) }
     let own (t : Ty) : Bool := match t with | .mk n _ => match w.cx.types.lookup n with | some d => !d.fields.isEmpty | none => false
     let real (p : Path) (v : Sum) : Bool := (own (tyOf p v) && !["cmpv", "eqv"].contains f) || tyOf p v == .mk "f64" [] || tyOf p v == .mk "dec" [] || ((nameOf v).map (·.startsWith "(F_mk_coefficient_precision_scale ")).getD false
-    if let some n := [("addv", "fplus"), ("__rt_sub", "fminus"), ("__rt_mul", "ftimes"), ("__rt_div", "fover"), ("__rt_mod", "frest"), ("cmpv", "forder"), ("eqv", "fsame")].lookup f then
+    if let some n := [("addv", "plus"), ("__rt_sub", "fminus"), ("__rt_mul", "ftimes"), ("__rt_div", "fover"), ("__rt_mod", "frest"), ("cmpv", "forder"), ("eqv", "fsame")].lookup f then
       let (q, x, y) ← two
-      if real q x || real q y then
+      let some_ (v : Sum) : Bool := w.cx.every && !known (tyOf q v)
+      let str (v : Sum) : Bool := tyOf q v == .mk "str" []
+      if real q x || real q y || (f != "eqv" && (some_ x || some_ y) && !str x && !str y) then
         let v := s!"(F_{n} {x.text} {y.text})"
         if f == "cmpv" then
           let (q, c) ← fresh (callSaved q) "c"
@@ -440,7 +567,25 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
         if f == "eqv" then
           let q := callSaved q
           return .cases (setReg { q with hyps := q.hyps ++ [s!"({v} = 1)"] } "rax" (.ofInt 1)) (setReg { q with hyps := q.hyps ++ [s!"({v} = 0)"] } "rax" (.ofInt 0))
-        return ← answer q (.name v) (.mk "f64" [])
+        return ← answer q (.name v) (if own (tyOf q x) || own (tyOf q y) || !(real q x || real q y) then unknown else .mk "f64" [])
+    if f == "__tr_neg" then
+      let (q, x) ← arg p "%rdi"
+      if own (tyOf q x) || (w.cx.every && !known (tyOf q x)) then return ← answer q (.name s!"(F_fneg {x.text})") unknown
+      if real q x then return ← answer q (.name s!"(F_fminus {(Sum.ofInt 0).text} {x.text})") (.mk "f64" [])
+      return ← answer (← nums q [x]) ((Sum.ofInt 0).sub x) intT
+    -- these two give a word: 1 or 0, and -1, 0 or 1
+    if f == "__tr_eq" || f == "__tr_cmp" then
+      let (q, x, y) ← two
+      let q := callSaved q
+      let on (h : T) (n : Int) : Path := setReg { q with hyps := q.hyps ++ [h] } "rax" (.ofInt n)
+      if f == "__tr_eq" then
+        let e := s!"(F_fsame {x.text} {y.text})"
+        return if real q x || real q y then .cases (on s!"({e} = 1)" 3) (on s!"({e} = 0)" 1) else .cases (on s!"({x.text} = {y.text})" 3) (on s!"({x.text} ≠ {y.text})" 1)
+      let t := tyOf q x; let u := tyOf q y
+      let some_ (t : Ty) : Bool := w.cx.every && !known t && t != .mk "str" [] && u != .mk "str" []
+      let c := if real q x || real q y || some_ t || (t != .mk "str" [] && some_ u) then some s!"(F_forder {x.text} {y.text})" else if t == .mk "str" [] || u == .mk "str" [] then some s!"(F_torder {x.text} {y.text})" else none
+      let (a, b) := match c with | some c => (c, "((0 : Int))") | none => (x.text, y.text)
+      return .three (on s!"({a} < {b})" (-1)) (on s!"({a} = {b})" 1) (on s!"({a} > {b})" 3)
     match f with
     | "__rt_wadd" => let (p, x, y) ← two; answer p (.name s!"(F_wadd {x.text} {y.text})") intT
     | "__rt_wsub" => let (p, x, y) ← two; answer p (.name s!"(F_wsub {x.text} {y.text})") intT
@@ -458,9 +603,16 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
     | "__rt_mul" => let (p, x, y) ← two; answer (← nums p [x, y]) (x.mul y) intT
     | "__rt_div" => let (p, x, y) ← two; let p ← nums p [x, y]; answer { p with rep := p.rep ++ [s!"({y.text} ≠ 0)"] } (quot x y) intT
     | "__rt_mod" => let (p, x, y) ← two; let p ← nums p [x, y]; answer { p with rep := p.rep ++ [s!"({y.text} ≠ 0)"] } (x.sub (y.mul (quot x y))) intT
-    | "mkint" => let x ← read p "%rdi"; answer p x intT
+    | "mkint" =>
+      let x ← read p "%rdi"
+      -- what the bits of two numbers gave is written as in the source
+      let x := match (nameOf x).bind fun a => p.defs.lookup a with | some t => if t.startsWith "(F_bit_" then .name t else x | none => x
+      answer p x intT
     | "cmpv" =>
       let (p, x, y) ← two
+      if tyOf p x == .mk "str" [] || tyOf p y == .mk "str" [] then
+        let (q, c) ← fresh (callSaved p) "c"
+        return .go (setReg { q with signs := (c, .name s!"(F_torder {x.text} {y.text})", .ofInt 0) :: q.signs } "rax" (.name c))
       for v in [x, y] do
         let t := tyOf p v
         if known t && !isInt t then throw "an order of values that are not numbers"
@@ -471,7 +623,9 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
       let p := callSaved p
       return .cases (setReg { p with hyps := p.hyps ++ [s!"({x.text} = {y.text})"] } "rax" (.ofInt 1)) (setReg { p with hyps := p.hyps ++ [s!"({x.text} ≠ {y.text})"] } "rax" (.ofInt 0))
     | "alloc" | "__lume_alloc_a" =>
-      let (p, o) ← fresh (callSaved p) "o"
+      -- how many bytes were asked for is in the name: nothing is written past them (`roomOf`)
+      let some size := (← read p "%rdi").lit? | throw "an object with a size that is not written"
+      let (p, o) ← fresh (callSaved p) s!"s{size}o"
       return .go (setReg { p with objs := (o, "", []) :: p.objs, par := (o, false) :: p.par, rep := p.rep ++ [s!"({o} % 2 = 0)", fitsT o] } "rax" (.name o))
     | "__rt_cond" =>
       -- the word in %rax is even: true or false as an object, or a number on the heap
@@ -487,11 +641,35 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
       let (p, x) ← den w p (← read p "%rax"); let (p, y) ← den w p (← read p "%rcx")
       let p ← nums (quiet p) [x, y]
       return .go (setReg (setReg p "rax" x) "rcx" y)
+    | "lidx" =>
+      -- the first thing of a list that is known to have one
+      let (p, x) ← arg p "%rdi"
+      if (← read p "%rsi").lit? != some 1 || !p.hyps.contains s!"((F_tag {x.text}) = {(Sum.ofInt 1).text})" then throw "a place in a list"
+      answer p (.name s!"(F_part_Cons_0 {x.text})") (partTy w "Cons" 0 (tyOf p x))
     | "ord_at" => let (p, x, y) ← two; answer p (.name s!"(F_ord (F_at {x.text} {y.text}))") intT
     | "slicen" =>
       let (p, x) ← arg p "%rdi"; let (p, y) ← arg p "%rdx"; let (p, z) ← arg p "%rcx"
       answer p (.name s!"(F_slice {x.text} {y.text} {z.text})") (tyOf p x)
     | _ =>
+      let g := base f
+      let more := if g == f then 0 else ((w.apart.lookup g).map fun l => l.foldl (fun n (_, l) => n + ((partsOf w l).map (·.length)).getD 0 - 1) 0).getD 0
+      -- `__tr_NAME_aN` asks which of the functions of this name is meant; `__impl_T_OP` is the operator of the type `T`
+      let g := match (if g.startsWith "__tr_" then (g.drop 5).splitOn "_a" else []) with | [n, k] => if k.toNat?.isSome then n else g | _ => g
+      if let some k := (if f.startsWith "__closure_call_" then (f.drop 15).toNat? else none) then
+        if k > 5 then throw s!"the call {f} with things on the stack"
+        let mut p := p; let mut xs := []
+        for r in ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].take (k + 1) do
+          let (q, x) ← arg p r
+          p := q; xs := xs ++ [x.text]
+        let l := " ".intercalate (xs ++ [p.world])
+        return ← answer (inState p s!"(W_apply{k} {l})") (.name s!"(F_apply{k} {l})") unknown
+      if f == "__lume_global_get" then
+        let some n := (← read p "%rdi").lit? | throw "a constant with a place that is not written"
+        let some c := w.cx.made[((n - 1) / 2).toNat]? | throw "a constant that is not known"
+        return ← answer p (.name s!"(F_the_{c} 0)") unknown
+      if f == "__lume_try_begin" then throw "the start of a `try` in another form"
+      if g ≠ f && !f.startsWith "__tr_" && (w.apart.lookup g).isNone then throw s!"the call {f}"
+      let given := f; let f := g
       let some (n, t) := (match w.cx.effects.lookup f with | some (n, t) => some (n, t) | none => match w.cx.fns.find? (·.name == f) with
         | some g => some (g.params.length, g.ret)
         | none => match f with
@@ -501,6 +679,7 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
           | "at" | "contains" | "starts_with" | "ends_with" => (builtins.lookup f).map (2, ·)
           | "slice" => some (3, ((readReg p "rdi").toOption.bind (plain p)).map (tyOf p) |>.getD unknown)
           | _ => none) | throw s!"the call {f}"
+      let n := n + more
       let mut p := p; let mut xs := []
       let regs6 := ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"]
       for r in ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].take n do
@@ -512,6 +691,7 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
         let (q, y) ← value p y
         let (q, x) ← den w q y
         p := q; xs := xs ++ [x.text]
+      xs := together w given xs
       let state := (w.cx.effects.lookup f).isSome
       let l := " ".intercalate (if state then xs ++ [p.world] else if xs.isEmpty then ["0"] else xs)
       let c := s!"(F_{f} {l})"
@@ -568,7 +748,7 @@ partial def instr (w : World) (op : String) (a : List String) (p : Path) : R Nex
     if op == "jo" || op == "jno" then
       -- where the sum did fit, nothing more is said of the word it would have been
       if let some (e, some v) := p.exact_ then
-        let clean (q : Path) := { q with sums := (e, -half, half - 1) :: q.sums, rep := q.rep.filter fun h => !(namesIn [v] h).contains v }
+        let clean (q : Path) := { q with sums := (e, -half, half - 1) :: q.sums, rep := (q.rep.filter fun h => !(namesIn [v] h).contains v) ++ (if (longName e).isSome || e.text.contains 'd' then [fits e] else []) }
         match ← old p with
         | .fork l y n => return if op == "jno" then .fork l (clean y) n else .fork l y (clean n)
         | n => return n
@@ -595,11 +775,28 @@ def fastField (c : Array Line) (i : Nat) : Option (String × String × Nat) := I
     "call __rt_recget_ic", done_ ++ ":"]
   if (List.range 15).map show_ == should then return some (key.drop 4, "%rdi", i + 15) else return none
 
+/-- The start of a `try` as `lumec` writes it: the registers that belong to the caller are put away, `__lume_try_begin` is called, and they are taken back. It comes
+    back a second time when something fails on the way, with another answer. What was put in a place of the frame before may then not be changed after: `after` is seen to by
+    who asks. Gives the line after it. -/
+def tryAt (c : Array Line) (i : Nat) : Option Nat := Id.run do
+  let show_ (k : Nat) : String := match c[i + k]? with
+    | some (.ins o a) => s!"{o} {",".intercalate a}"
+    | some (.lab l) => l ++ ":"
+    | none => ""
+  let place := ["movq %rcx,%r11", "salq $2,%rcx", "addq %r11,%rcx", "salq $3,%rcx", "leaq __rt_try_regs(%rip),%r11", "addq %r11,%rcx"]
+  let regs := [("%rbx", "(%rcx)"), ("%r12", "8(%rcx)"), ("%r13", "16(%rcx)"), ("%r14", "24(%rcx)"), ("%r15", "32(%rcx)")]
+  let l := (show_ 30).drop 4
+  let should := ["movq __rt_try_n(%rip),%rcx"] ++ place ++ regs.map (fun (r, m) => s!"movq {r},{m}") ++ ["call __lume_try_begin", "movq %rax,%rcx", "shrq $1,%rcx",
+    "movq __rt_try_n(%rip),%r11", "addq %r11,%rcx", "subq $1,%rcx"] ++ place ++ regs.map (fun (r, m) => s!"movq {m},{r}") ++
+    ["cmpq $3,%rax", s!"jne {l}", "movq %rax,%rdi", "call __rt_wipe_keep", l ++ ":"]
+  if (List.range should.length).map show_ == should then return some (i + should.length) else return none
+
 /-- How many registers a call reads. In doubt, all. -/
 def reads (w : World) (f : String) : Nat :=
+  if let some k := (if f.startsWith "__closure_call_" then (f.drop 15).toNat? else none) then min 6 (k + 1) else
   match w.fns.find? (·.name == f) with
   | some g => g.params.length
-  | none => if let some (n, _) := w.cx.effects.lookup f then n else ([("__tr_add", 2), ("__tr_sub", 2), ("__tr_mul", 2), ("__tr_div", 2), ("__tr_rem", 2), ("__tr_eq", 2), ("__tr_cmp", 2), ("__rt_wadd", 2), ("__rt_wmul", 2), ("__rt_wsub", 2), ("slicen", 4), ("toint", 1), ("addv", 2), ("__rt_sub", 2), ("__rt_mul", 2), ("__rt_div", 2), ("__rt_mod", 2), ("cmpv", 2), ("eqv", 2), ("mkint", 1), ("alloc", 1), ("__lume_alloc_a", 1),
+  | none => if f.startsWith "__rsr_" then 6 else if let some (n, _) := w.cx.effects.lookup f then n else ([("__tr_add", 2), ("__tr_sub", 2), ("__tr_mul", 2), ("__tr_div", 2), ("__tr_rem", 2), ("__tr_radd", 2), ("__tr_rsub", 2), ("__tr_rmul", 2), ("__tr_rdiv", 2), ("__tr_rrem", 2), ("__tr_eq", 2), ("__tr_cmp", 2), ("__tr_neg", 1), ("__lume_global_get", 1), ("__rt_wadd", 2), ("__rt_wmul", 2), ("__rt_wsub", 2), ("slicen", 4), ("toint", 1), ("addv", 2), ("__rt_sub", 2), ("__rt_mul", 2), ("__rt_div", 2), ("__rt_mod", 2), ("cmpv", 2), ("eqv", 2), ("mkint", 1), ("alloc", 1), ("__lume_alloc_a", 1),
       ("count", 1), ("str", 1), ("chr", 1), ("ord", 1), ("at", 2), ("ord_at", 2), ("slice", 3), ("contains", 2), ("starts_with", 2), ("ends_with", 2), ("__lume_bool", 1),
       ("__rt_cond", 0), ("__rt_recget_ic", 3), ("ctfail", 1)].lookup f).getD 6
 
@@ -644,6 +841,32 @@ def live (w : World) (c : Array Line) (i : Nat) (r : String) : Bool := Id.run do
       todo := (i + 1) :: todo
   return false
 
+/-- The same of a place of the frame. -/
+def liveSlot (c : Array Line) (i : Nat) (k : Int) : Bool := Id.run do
+  let here := s!"{k}(%rbp)"
+  let mut todo := [i]; let mut done_ : List Nat := []
+  while !todo.isEmpty do
+    let i :: rest := todo | break
+    todo := rest
+    if done_.contains i then continue
+    done_ := i :: done_
+    match c[i]? with
+    | none => return true
+    | some (.lab _) => todo := (i + 1) :: todo
+    | some (.ins op a) =>
+      if op == "ret" then continue
+      if op.startsWith "j" then
+        let l := a.headD ""
+        if !halts.contains l then
+          let some j := c.findIdx? (isLab l) | return true
+          todo := j :: todo
+        if op ≠ "jmp" then todo := (i + 1) :: todo
+        continue
+      if op == "movq" && a.length == 2 && a.getLast? == some here && a.head? != some here then continue
+      if a.contains here then return true
+      todo := (i + 1) :: todo
+  return false
+
 /-- A jump back to a line that was come to before, there with the parameters `n_..` in some places: it is a new call of the function, with what is in these
     places now. For that, every place that is read from there on has to hold now what it held then, with the new values for the old ones, and to be as well known. -/
 def back (w : World) (f : Fun) (c : Array Line) (j : Nat) (e p : Path) : Except String (Path × Sum) := do
@@ -672,9 +895,10 @@ def back (w : World) (f : Fun) (c : Array Line) (j : Nat) (e p : Path) : Except 
   for n in f.params do
     let some v := vals.lookup n | throw s!"a loop that loses {n}"
     xs := xs ++ [v.text]
-  let state := (w.cx.effects.lookup f.name).isSome
+  let state := (w.cx.effects.lookup (base f.name)).isSome
+  xs := together w f.name xs
   let l := " ".intercalate (if state then xs ++ [p.world] else if xs.isEmpty then ["0"] else xs)
-  return (if state then inState out s!"(W_{f.name} {l})" else out, .name s!"(F_{f.name} {l})")
+  return (if state then inState out s!"(W_{base f.name} {l})" else out, .name s!"(F_{base f.name} {l})")
 
 /-- One step from line `i`: where it goes on, and what it gives when it ends in a `ret` or in a new turn of the function. -/
 partial def step (w : World) (f : Fun) (c : Array Line) (seen : List (Nat × Path)) (i : Nat) (p : Path) : R (List (Nat × Path) × List (Path × Sum)) := do
@@ -683,6 +907,7 @@ partial def step (w : World) (f : Fun) (c : Array Line) (seen : List (Nat × Pat
     | some a => if a.startsWith "&" then constant w p (a.drop 1) else pure (p, r)
     | none => pure (p, r)
   let to (l : String) (p : Path) : R (List (Nat × Path) × List (Path × Sum)) := do
+    if l == "__rt_no_match" then return ([], [(p, .name "no match")])
     if halts.contains l then return ([], [])
     let some j := c.findIdx? (isLab l) | throw s!"no label {l}"
     if j ≤ i then
@@ -698,28 +923,52 @@ partial def step (w : World) (f : Fun) (c : Array Line) (seen : List (Nat × Pat
         if ((nameOf x).bind p.objs.lookup).isSome then let (q, _) ← den w p x; p := q
       return ([], [← back w f c j e p])
     return ([(j, p)], [])
+  if let some j := tryAt c i then
+    -- a place of the frame that has something in it now is not written to any more
+    for k in [j:c.size] do
+      if let some (.ins o a) := c[k]? then
+        if !["cmpq", "testq", "pushq", "jmp", "call"].contains o then if let some d := a.getLast? then if let some n := slot? d then if (p.slots.lookup n).isSome then throw "a `try` with a place that is changed after"
+    if p.stack.length > 0 then throw "a `try` with things on the stack"
+    let l := s!"{p.world}"
+    let q := inState (callSaved p) s!"(W___lume_try_begin {l})"
+    let (q, r) ← word w q (.name s!"(F___lume_try_begin {l})") unknown
+    return ([(j, setReg q "rax" r)], [])
   if let some (g, r, j) := fastField c i then
     let (p, x) ← field w p (← read p r) g
     return ([(j, setReg (callSaved p) "rax" x)], [])
-  match l with
-  | .lab _ => return ([(i + 1, p)], [])
-  | .ins "subq" [n, "%rsp"] =>
-    -- room for the things of a call; what is taken before the first label is the frame
-    if (c.toList.take i).any (fun l => match l with | .lab _ => true | _ => false) then
-      let some n := lit? n | throw "subq of the stack"
-      return ([(i + 1, { p with stack := List.replicate (n / 8).toNat (.name "nothing") ++ p.stack })], [])
-    return ([(i + 1, p)], [])
-  | .ins "addq" [n, "%rsp"] =>
-    let some n := lit? n | throw "addq of the stack"
-    if (n / 8).toNat > p.stack.length then throw "more taken from the stack than put there"
-    return ([(i + 1, { p with stack := p.stack.drop (n / 8).toNat })], [])
-  | .ins "call" ["__rt_recget_ic"] => throw "a field read in another way"
-  | .ins op a =>
+  -- what the second version is given, and what has to be known for it to be this function
+  let given (l : List (Nat × String)) : Option (List T) := do
+    let out ← (f.params.zip (List.range f.params.length)).mapM fun (y, k) => match l.lookup k with
+      | none => some [s!"n_{y}"]
+      | some "@one" => some [s!"(F_part_Cons_0 n_{y})"]
+      | some s => (partsOf w s).map (·.map fun g => match con? s with | some (c, _) => s!"(F_part_{c}_{g} n_{y})" | none => s!"(F_fld_{g} n_{y})")
+    return out.flatten
+  let isShape (p : Path) (l : List (Nat × String)) : Bool := !l.isEmpty && l.all fun (k, s) =>
+    let x := s!"n_{f.params.getD k "?"}"
+    if s == "@one" then p.hyps.contains s!"((F_tag {x}) = {(Sum.ofInt 1).text})" && p.hyps.contains s!"((F_tag (F_part_Cons_1 {x})) = {(Sum.ofInt 0).text})" else
+    match con? s with
+    | some (c, _) => match tagOf w c with | .ok k => p.hyps.contains s!"((F_tag {x}) = {(Sum.ofInt k).text})" | .error _ => false
+    | none => p.hyps.contains s!"((F_shape {x}) = {(Sum.ofInt (hash s).toNat).text})"
+  let plainStep (p : Path) : R (List (Nat × Path) × List (Path × Sum)) := do
+    let .ins op a := l | throw "a label"
+    if op == "call" && a == ["__rt_recget_ic"] then throw "a field read in another way"
+    -- two words compared, one odd and one even, and no `eqv` asked after that: the compiler takes the values to be different, and so does this file
+    let asks := match c[i + 2]? with | some (.ins "testb" ["$1", _]) => true | _ => false
+    let apart (q : Path) : R Path := do
+      let [s, d] := a | return q
+      if op != "cmpq" || asks || q.cmp != some (.ofInt 1, .ofInt 0) then return q
+      let (.ok x, .ok y) := (read q d, read q s) | return q
+      if odd? q x == odd? q y || (odd? q x).isNone || (odd? q y).isNone then return q
+      let (some u, some v) := (plain q x, plain q y) | return q
+      -- said as the other way says it, where both words are small numbers: so the two ways can go on as one
+      let h := s!"({u.text} ≠ {v.text})"
+      return { q with hyps := if q.hyps.contains h then q.hyps else q.hyps ++ [h] }
     let still := op.startsWith "j" || op.startsWith "set" || ["movq", "movabsq", "leaq", "movzbq", "pushq", "popq", "ret"].contains op
     match ← instr w op a (if still then p else { p with zero := none }) with
-    | .go p => return ([(i + 1, p)], [])
+    | .go p => return ([(i + 1, ← apart p)], [])
     | .jump l p => to l p
     | .cases p q => return ([(i + 1, p), (i + 1, q)], [])
+    | .three p q r => return ([(i + 1, p), (i + 1, q), (i + 1, r)], [])
     -- the same instruction again, with one thing more known
     | .again p q =>
       let (g, r) ← step w f c seen i p; let (h, t) ← step w f c seen i q
@@ -729,14 +978,66 @@ partial def step (w : World) (f : Fun) (c : Array Line) (seen : List (Nat × Pat
       let (g, r) ← to l { y with zero := z }
       return (g ++ [(i + 1, { m with zero := z.map (!·) })], r)
     | .ret p => let (p, r) ← whole p (← read p "%rax"); let (p, v) ← den w p r; return ([], [(p, v)])
-    | .stop => return ([], [])
+    -- a stop because no arm of a `match` fits: in `judge` it is proven that the source gives no value there either
+    | .stop => return ([], if a.contains "__rt_no_match" then [(p, .name "no match")] else [])
+  match l with
+  | .lab _ => return ([(i + 1, p)], [])
+  | .ins "subq" [n, "%rsp"] =>
+    -- room for the things of a call; what is taken in the opening is the frame
+    if i ≥ opening c then
+      let some n := lit? n | throw "subq of the stack"
+      return ([(i + 1, { p with stack := List.replicate (n / 8).toNat (.name "nothing") ++ p.stack })], [])
+    return ([(i + 1, p)], [])
+  | .ins "addq" [n, "%rsp"] =>
+    let some n := lit? n | throw "addq of the stack"
+    if (n / 8).toNat > p.stack.length then throw "more taken from the stack than put there"
+    return ([(i + 1, { p with stack := p.stack.drop (n / 8).toNat })], [])
+  | .ins "jmp" [l] =>
+    if l != "__rsr_" ++ f.name then return ← plainStep p
+    -- on to the second version, with the parts of a parameter in place of it. That version is judged on its own: here, that it is given the right things
+    let some put := w.apart.lookup f.name | throw s!"the jump {l}"
+    let some should := given put | throw s!"the jump {l}"
+    if should.length > 6 then throw s!"the jump {l} with things on the stack"
+    if !isShape p put then throw s!"the jump {l} with a value that may be another"
+    if p.world != "w0" then throw s!"the jump {l} after an effect"
+    let mut p := p
+    for (r, y) in ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].zip should do
+      let (q, v) ← den w p (← read p r)
+      p := q
+      if v.text != y then throw s!"the jump {l} is given {v.text} for {y}"
+    let .ret _ ← instr w "ret" [] p | throw "ret"
+    return ([], [])
+  | .ins "call" [l] =>
+    if l != "__rsr_" ++ f.name || p.world != "w0" then return ← plainStep p
+    -- the same with things on the stack: a call, and what it gives is what this function has to give
+    let .ok (some (q, n)) := (do
+        let some put := w.apart.lookup f.name | throw ""
+        let some should := given put | throw ""
+        let mut p := p
+        for i in [0:should.length] do
+          let x ← if i < 6 then read p (["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"].getD i "") else match p.stack[i - 6]? with | some x => pure x | none => throw ""
+          let (q, v) ← den w p x
+          p := q
+          if v.text != should.getD i "" then throw ""
+        return if isShape p put then some (p, should.length) else none : Except String (Option (Path × Nat))) | plainStep p
+    let _ := n
+    return ([(i + 1, setReg (callSaved q) "rax" (.name "itself"))], [])
+  | .ins "ret" [] =>
+    if (readReg p "rax").toOption.bind nameOf == some "itself" then
+      if p.world != "w0" then throw "an effect after the second version"
+      let .ret _ ← instr w "ret" [] p | throw "ret"
+      return ([], [])
+    plainStep p
+  | _ => plainStep p
 
 /-- `(a = k)` and `(a ≠ k)`, or `(a = k)` and `(a = l)`: the two are never true together. -/
 def cut (t : T) : Option (T × Bool × Int) :=
+  if (t.splitOn " ∨ ").length > 1 || (t.splitOn " ∧ ").length > 1 then none else
+  let num (k : T) : Option Int := match k.toInt? with | some n => some n | none => (literal? k).orElse fun _ => literal? ((k.drop 1).dropRight 1)
   match (t.dropRight 1).splitOn " = " with
-  | [a, k] => k.toInt?.map (a, true, ·)
+  | [a, k] => (num k).map (a, true, ·)
   | _ => match (t.dropRight 1).splitOn " ≠ " with
-    | [a, k] => k.toInt?.map (a, false, ·)
+    | [a, k] => (num k).map (a, false, ·)
     | _ => none
 def clash (h g : T × Bool × Int) : Bool := h.1 == g.1 && ((h.2.1 && g.2.1 && h.2.2 ≠ g.2.2) || (h.2.1 != g.2.1 && h.2.2 = g.2.2))
 def against (hs gs : List T) : Bool := let g := gs.filterMap cut; (hs.filterMap cut).any fun h => g.any (clash h)
@@ -762,16 +1063,20 @@ def join (w : World) (c : Array Line) (i : Nat) (p q : Path) : R (Option Path) :
   let mut made : List ((Sum × Sum) × Sum) := []
   let one (out : Path) (made : List ((Sum × Sum) × Sum)) (x' y' : Sum) : R (Option (Path × List ((Sum × Sum) × Sum) × Sum)) := do
     let x := x'; let y := y'
-    if x == y then return some (out, made, x)
+    if x == y then
+      -- the same word, but each knows in its own words that the number fits: what both know is kept
+      let some v := if x.k % 2 ≠ 0 && x.ts.length > 0 then x.shift? 2 else none | return some (out, made, x)
+      let knows (a : Path) : Bool := [fits x, fits v, smallT v.text].any (known? a).contains
+      if out.rep.contains (fits v) || out.rep.contains (fits x) || out.rep.contains (smallT v.text) || !(knows p && knows q) then return some (out, made, x)
+      return some ({ out with rep := out.rep ++ [fits v], owed := out.owed ++ [(known? p ++ p.need, fits v), (known? q ++ q.need, fits v)].filter fun (h, g) => !h.contains g }, made, x)
     if let some z := made.lookup (x, y) then return some (out, made, z)
     let some u := plain p x | return none
     let some v := plain q y | return none
     if u != v then
       -- on one of the two the sum was made as of numbers: that is what `F_plus` is, of two numbers
-      let plus? (v : Sum) : Option (T × T) := (nameOf v).bind fun t => if t.startsWith "(F_plus " then match (callsIn t).getLast? with | some (_, [a, b]) => some (a, b) | _ => none else none
+      let plus? (v : Sum) : Option T := (nameOf v).bind fun t => if ofOp.any fun (_, n) => t.startsWith s!"(F_{n} " then (callsIn t).getLast?.bind fun (f, xs) => opFact f xs else none
       for (a, s, v) in [(p, u, v), (q, v, u)] do
-        if let some (x, y) := plus? v then
-          let is : T := s!"(¬ {fitsT x} ∨ ¬ {fitsT y} ∨ (F_plus {x} {y}) = {x} + {y})"
+        if let some is := plus? v then
           let same := s!"({s.text} = {v.text})"
           -- a claim, so nothing is taken on trust here but what `F_plus` is
           let (o, z) ← word w { out with owed := (known? a ++ [is], same) :: out.owed } v unknown
@@ -779,11 +1084,14 @@ def join (w : World) (c : Array Line) (i : Nat) (p q : Path) : R (Option Path) :
       return none
     -- a word seen as `2n+1` on one of the two
     let was (a : Path) (x : Sum) (b : Path) : Bool := match nameOf x with | some n => a.vars.contains n && b.vars.contains n && b.par.lookup n == some true && a.ghost.contains (x, u) | none => false
-    if was p x q then return some (out, ((x, y), x) :: made, x)
-    if was q y p then return some (out, ((x, y), y) :: made, y)
+    -- that the number fits is known on both, each in its own words
+    let fit (o : Path) : Path := if tyOf o u != intT || u.lit?.isSome || o.rep.contains (fits u) then o else
+      { o with rep := o.rep ++ [fits u], owed := o.owed ++ [(known? p ++ p.need, fits u), (known? q ++ q.need, fits u)].filter fun (h, g) => !h.contains g }
+    if was p x q then return some (fit out, ((x, y), x) :: made, x)
+    if was q y p then return some (fit out, ((x, y), y) :: made, y)
     let t := match nameOf u with | some a => (out.tys.lookup a).getD unknown | none => if u.ts.isEmpty && u.k ≥ half then .mk "str" [] else intT
-    let owe := if t == intT && u.lit?.isNone then [(known? p, fits u), (known? q, fits u)] else if t == .mk "bool" [] then
-      let b := s!"({u.text} = 0 ∨ {u.text} = 1)"; [(known? p, b), (known? q, b)] else []
+    let owe := if t == intT && u.lit?.isNone then [(known? p ++ p.need, fits u), (known? q ++ q.need, fits u)] else if t == .mk "bool" [] then
+      let b := s!"({u.text} = 0 ∨ {u.text} = 1)"; [(known? p ++ p.need, b), (known? q ++ q.need, b)] else []
     -- a text or an object is never written as a small number
     if known t && !isInt t then
       if ((nameOf x).bind p.par.lookup) != some false || ((nameOf y).bind q.par.lookup) != some false then return none
@@ -801,7 +1109,7 @@ def join (w : World) (c : Array Line) (i : Nat) (p q : Path) : R (Option Path) :
     if let some y := q.slots.lookup r then
       match ← one out made x y with
       | some (o, m, z) => out := o; made := m; slots := slots ++ [(r, z)]
-      | none => if (plain p x).isSome || (plain q y).isSome then return none
+      | none => if (plain p x).isSome || (plain q y).isSome || liveSlot c i r then return none
   let mut stack := []
   for (x, y) in p.stack.zip q.stack do
     let some (o, m, z) ← one out made x y | return none
@@ -861,21 +1169,30 @@ def follow (w : World) (f : Fun) (c : Array Line) (p : Path) : R (List (Path × 
             if d != v then
               let y := (d.scale 2).add (.ofInt 1)
               let f (z : Sum) := if z == x then y else z
-              p := { q with regs := q.regs.map fun (k, z) => (k, f z), slots := q.slots.map fun (k, z) => (k, f z), stack := q.stack.map f }
+              -- that the word fits is known of the value by its name too: the two are the same number
+              let fit? := p.rep.contains (fits x) || p.hyps.contains (fits x) || p.sums.any fun (e, l, h) => e == x && -half ≤ l && h < half
+              p := { q with regs := q.regs.map fun (k, z) => (k, f z), slots := q.slots.map fun (k, z) => (k, f z), stack := q.stack.map f,
+                            rep := if fit? && !q.rep.contains (fits y) then q.rep ++ [fits y] else q.rep }
         return p
     for p in ps do
       n := n + 1
-      if n > 4 * c.size + 8000 then throw "more ways through the code than are followed"
+      if n > 40 * c.size + 80000 then throw "more ways through the code than are followed"
       let (more, done_) ← fun k => match step w f c seen i p k with
         | .error e => .error s!"{e} ({match c[i]? with | some (.ins o a) => s!"{o} {", ".intercalate a}" | _ => ""}, line {i})"
         | r => r
       -- a way whose own facts are against each other is no way
-      let more := more.filter fun (_, q) => q.hyps.length == p.hyps.length || !against (q.hyps.drop p.hyps.length) q.hyps
+      let no (q : Path) : Bool := (q.hyps.length ≠ p.hyps.length || q.rep.length ≠ p.rep.length) && against (q.hyps.drop p.hyps.length ++ (q.rep.filter fun h => !p.rep.contains h)) (known? q)
+      let (none_, more) := more.partition fun (_, q) => no q
+      -- what was claimed on the way to it has to be proven all the same, from what was known before
+      if !none_.isEmpty && !(p.need.isEmpty && p.owed.isEmpty) then out := (p, .name "no way") :: out
       out := done_ ++ out
-      if more.any fun (_, q) => q.rep.length > p.rep.length && (q.rep.getLast?.getD "").length > 6000 then throw "a value too long to write"
+      if more.any fun (_, q) => q.rep.length > p.rep.length && (q.rep.getLast?.getD "").length > 60000 then throw "a value too long to write"
       todo := more ++ todo
-    if out.length > 300 || todo.length > 300 then throw "more than 300 paths"
+    if out.length > 3000 || todo.length > 3000 then throw "more than 3000 paths"
   return out.reverse
+
+/-- The quotients in a text, as `callsIn` gives the calls. -/
+def quotsIn (t : T) : List (T × List T) := (callsIn (t.replace "(tdiv " "(F_tdiv ")).filterMap fun (f, xs) => if f == "F_tdiv" then some ("tdiv", xs.map (·.replace "(F_tdiv " "(tdiv ")) else none
 
 /-- `given` implies `goal`, for all the numbers and functions that are named. -/
 def prove (i : Nat) (all given : List T) (goal : T) (vars : List String) (by_ := "asm_auto") (beats := 400000) : CommandElabM (Except String Unit) := do
@@ -884,7 +1201,15 @@ def prove (i : Nat) (all given : List T) (goal : T) (vars : List String) (by_ :=
   let used := ((callsIn text).map fun (n, l) => (if n.startsWith "W_" then n else n.drop 2, l.length)).eraseDups
   LumeAsm.prove i used (namesIn vars text) (qualified (String.join (given.map (· ++ " → ")) ++ goal)) by_ beats
 
-def judge (w : World) (f : Fun) (c : Array Line) (seconds : Nat) : CommandElabM (Except String Nat) := do
+def judge (w : World) (f₀ : Fun) (c : Array Line) (seconds : Nat) (second := false) : CommandElabM (Except String Nat) := do
+  -- the second version has the parts of a parameter in place of it
+  let parts : List (String × String × List (String × Ty)) := if !second then [] else ((w.apart.lookup f₀.name).getD []).filterMap fun (k, l) => do
+    let fs ← partsOf w l
+    let t := f₀.types.getD k unknown
+    return (f₀.params.getD k "?", l, (List.range fs.length).zip fs |>.map fun (i, g) => (g, if l == "@one" then partTy w "Cons" 0 t else match con? l with | some (c, _) => partTy w c i t | none => fieldTy w g t))
+  let f := if parts.isEmpty then f₀ else
+      let l := (f₀.params.zip f₀.types).flatMap fun (q, t) => match parts.lookup q with | some (_, fs) => fs.map fun (g, u) => (s!"{q}__{g}", u) | none => [(q, t)]
+      { f₀ with name := "__rsr_" ++ f₀.name, params := l.map (·.1), types := l.map (·.2) }
   let start ← IO.monoMsNow
   let late : CommandElabM Bool := return (← IO.monoMsNow) - start > 1000 * seconds
   let regs := ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
@@ -892,11 +1217,17 @@ def judge (w : World) (f : Fun) (c : Array Line) (seconds : Nat) : CommandElabM 
   let first : Path := { regs := kept.map fun r => (r, .name s!"old_{r}"), vars := "w0" :: kept.map (s!"old_{·}"),
                         rep := kept.map fun r => fitsT s!"old_{r}", bound := kept.map fun r => (s!"old_{r}", -half, half - 1) }
   let r := (do
-    let ps := (f.params.zip f.types).map fun (p, t) => (p, valueOf w.cx t s!"n_{p}")
+    let ps := (f₀.params.zip f₀.types).map fun (p, t) => match parts.lookup p with
+      | some (l, fs) =>
+        let vs := fs.map fun (g, u) => (g, valueOf w.cx u s!"n_{p}__{g}")
+        (p, if l == "@one" then .con "Cons" (vs.map (·.2) ++ [.con "Nil" [] t]) t else match con? l with | some (c, _) => .con c (vs.map (·.2)) t | none => .recd vs t)
+      | none => (p, valueOf w.cx t s!"n_{p}")
     -- a function that is read, that does not call itself and that this code never calls, had its body put in the place of the call
-    let calls := c.toList.filterMap fun l => match l with | .ins "call" [g] => some g | _ => none
-    let cx := { w.cx with onCon := false, short := true, plain := w.fns.filter fun g => !calls.contains g.name && g.name ≠ f.name && !(callsOf g.body).contains g.name }
-    let ways ← eval cx 4 ps f.body
+    let calls := c.toList.flatMap fun l => match l with | .ins "call" [g] => base g :: (if g.startsWith "__tr_" then [((g.drop 5).splitOn "_a").headD ""] else []) | _ => []
+    let cx := { w.cx with onCon := false, short := true, plain := w.fns.filter fun g => !calls.contains g.name && g.name ≠ f₀.name && !(callsOf g.body).contains g.name }
+    let ways ← match eval cx 4 ps f.body with
+      | .error "too many ways through the source" => eval { cx with merged := true } 4 ps f.body
+      | r => r
     let mut p := first
     for ((q, t), k) in ((f.params.zip f.types).zip (List.range f.params.length)).drop 6 do
       let (p', x) ← word w { p with vars := p.vars ++ [s!"n_{q}"] } (.name s!"n_{q}") t
@@ -904,12 +1235,17 @@ def judge (w : World) (f : Fun) (c : Array Line) (seconds : Nat) : CommandElabM 
     for ((q, t), r) in (f.params.zip f.types).zip regs do
       let (p', x) ← word w { p with vars := p.vars ++ [s!"n_{q}"] } (.name s!"n_{q}") t
       p := setReg p' r x
+    framed c f.params.length halts
     let paths ← follow w f c p
     return (ways.map fun (h, v) => (h, (codeOf v, (worldOf h).getD "w0")), paths) : R _).run' 0
   match r with
   | .error e => return .error s!"not read: {e}"
   | .ok (ways, paths) =>
-    if paths.isEmpty then return .error "not read: no path gives an answer"
+    -- a function that only stops, in the source and in the code: what is claimed on the way is still to be proven
+    if !ways.isEmpty && paths.all fun (_, v) => v.text == "no way" || v.text == "no match" then
+      if !paths.isEmpty then return .error "not read: no path gives an answer"
+      if !second && (w.apart.lookup f.name).isSome then return .ok 0
+      return .error "not read: no path gives an answer"
     -- the names of long values, from the source and from the code: one name, one value
     let isDef (h : T) : Bool := (h.startsWith "(d" || h.startsWith "(u") && match h.splitOn " = " with
       | d :: rest => d.drop 2 == s!"{hash ((" = ".intercalate rest).dropRight 1)}"
@@ -931,8 +1267,9 @@ def judge (w : World) (f : Fun) (c : Array Line) (seconds : Nat) : CommandElabM 
     for (p, v) in paths do
       let p := { p with vars := (p.vars ++ names.map (·.1)).eraseDups }
       let all := ways
-      let ways := (ways.filter fun (h, _) => !against p.hyps h).map fun (h, x) => (h, Sum.name x.1, x.2)
-      if ways.isEmpty then return .error s!"path {i} of {paths.length}: no way through the source is like it: {p.hyps} against {all.map (·.1)}"
+      let ways := if v.text == "no way" then [] else (ways.filter fun (h, _) => !against p.hyps h).map fun (h, x) => (h, Sum.name x.1, x.2)
+      if all.isEmpty && v.text ≠ "no way" && v.text ≠ "no match" then return .error s!"path {i} of {paths.length} gives an answer where the source gives none"
+      if ways.isEmpty && v.text ≠ "no way" && v.text ≠ "no match" then return .error s!"path {i} of {paths.length}: no way through the source is like it: {p.hyps} against {all.map (·.1)}"
       let sc := (ways.flatMap fun (h, x, u) => (x.text :: u :: h).flatMap callsIn).eraseDups
       let hyps := (known? p).eraseDups
       let mc := ((v.text :: p.world :: hyps).flatMap callsIn).eraseDups
@@ -948,9 +1285,10 @@ def judge (w : World) (f : Fun) (c : Array Line) (seconds : Nat) : CommandElabM 
         let ds := defsOf (g :: close)
         if !ds.isEmpty then if let .ok _ ← prove i (close ++ ds ++ [g]) (close ++ ds) g p.vars "asm_auto" 200000 then continue
         let given := given ++ defsOf (g :: given)
-        if let .error e ← prove i (given ++ [g]) given g p.vars then return .error s!"path {i} of {paths.length}, a claim on the way not proven: {g} :: {e}"
+        if let .ok _ ← prove i (given ++ [g]) given g p.vars then continue
+        if let .error e ← prove i (close ++ [g]) close g p.vars "asm_auto" 4000000 then return .error s!"path {i} of {paths.length}, a claim on the way not proven: {g} :: {e}"
       -- the same value, and the world outside left in the same state
-      for (h, g) in ways.flatMap fun (h, x, u) => (h, s!"({x.text} = {v.text})") :: if u == "w0" && p.world == "w0" then [] else [(h, s!"({u} = {p.world})")] do
+      for (h, g) in ways.flatMap fun (h, x, u) => if v.text == "no match" then [(h, "False")] else (h, s!"({x.text} = {v.text})") :: if u == "w0" && p.world == "w0" then [] else [(h, s!"({u} = {p.world})")] do
         if g == s!"({v.text} = {v.text})" || g == s!"({p.world} = {p.world})" then
           -- the same value, written the same way
           if let .error e ← prove i (h ++ [g]) [] g p.vars then return .error s!"path {i} of {paths.length} not proven: {g} :: {e}"
@@ -958,9 +1296,7 @@ def judge (w : World) (f : Fun) (c : Array Line) (seconds : Nat) : CommandElabM 
         if ← late then return .error s!"not read: longer than {seconds} seconds"
         let h := h.filter (!hyps.contains ·)
         -- of two numbers, `F_plus` is the sum
-        let plus := ((g :: h ++ hyps).flatMap callsIn).eraseDups.filterMap fun (f, xs) => match f, xs with
-          | "F_plus", [a, b] => some s!"(¬ {fitsT a} ∨ ¬ {fitsT b} ∨ (F_plus {a} {b}) = {a} + {b})"
-          | _, _ => none
+        let plus := ((g :: h ++ hyps).flatMap callsIn).eraseDups.filterMap fun (f, xs) => opFact f xs
         -- first with what is known of the values only; then with how they are written; then with all
         let quick := "(intros; omega)"
         let first := p.hyps ++ h ++ plus
@@ -973,11 +1309,14 @@ def judge (w : World) (f : Fun) (c : Array Line) (seconds : Nat) : CommandElabM 
         let hyps := hyps ++ defsOf (g :: h ++ hyps)
         if let .ok _ ← prove i (hyps ++ h ++ [g]) (hyps ++ h) g p.vars then continue
         -- the same function of the same things gives the same
+        -- also a quotient by a number that is not written
+        let over (l : List T) := (l.flatMap quotsIn).eraseDups.filter fun (_, xs) => (literal? (xs.getD 1 "")).isNone && (literal? (((xs.getD 1 "").drop 1).dropRight 1)).isNone
+        let sc := sc ++ over (g :: h); let mc := mc ++ over (v.text :: hyps)
         let facts := sc.flatMap fun (f, xs) => mc.filterMap fun (g, ys) =>
           if f == g && xs ≠ ys && xs.length == ys.length then some s!"({" ∨ ".intercalate ((xs.zip ys).map fun (x, y) => s!"{x} ≠ {y}")} ∨ ({f} {" ".intercalate xs}) = ({g} {" ".intercalate ys}))" else none
         if let .error e ← prove i (hyps ++ h ++ facts ++ [g]) (hyps ++ h ++ facts) g p.vars then return .error s!"path {i} of {paths.length} not proven: {g} :: {e}"
       i := i + 1
-    return .ok paths.length
+    return .ok (max paths.length 1)
 
 elab "#lume_data" : command => do
   let some s ← liftIO (IO.getEnv "LUME_SRC") | logInfo "LUME_SRC and LUME_ASM name the source and the code"; return
@@ -985,6 +1324,7 @@ elab "#lume_data" : command => do
   let only := ((← liftIO (IO.getEnv "LUME_ONLY")).getD "").splitOn "," |>.filter (· ≠ "")
   let seconds := ((← liftIO (IO.getEnv "LUME_SECONDS")).bind String.toNat?).getD 120
   let show_ ← liftIO (IO.getEnv "LUME_SHOW")
+  let full := (← liftIO (IO.getEnv "LUME_FULL")).isSome
   let src ← liftIO (IO.FS.readFile s)
   let asm ← liftIO (IO.FS.readFile a)
   let ls := tokens src
@@ -993,10 +1333,20 @@ elab "#lume_data" : command => do
   let types := decls src ls
   let read := fs.toList.filterMap fun (_, r) => match r with | .ok f => some f | .error _ => none
   let types := types ++ loose types read
-  let read := inferred { types, fns := read, plain := [] } read
+  let read₀ := read
+  let every := (← liftIO (IO.getEnv "LUME_NUMBERS")).isNone
+  let made := constants src ls
+  let read := inferred { types, fns := read₀, plain := [], every } read₀
   let fns := pure_ types read
-  let w : World := { cx := { types, fns, plain := [], effects := effectsOf types src read fns ls }, fns := read,
-                     data := dataOf asm fun l => l.startsWith ".Ls_" || l.startsWith "__r_" || l.startsWith "__cr_" }
+  let data := dataOf asm fun l => l.startsWith ".Ls_" || l.startsWith "__r_" || l.startsWith "__cr_" || l.startsWith "__cl_"
+  let w : World := { cx := { types, fns, plain := [], effects := effectsOf types src read fns ls, every, made }, fns := read,
+                     apart := apartOf cs read data
+                     data }
+  -- the same world, where a value with no type written is read as a number in a sum and in a comparison of size: for what is not proven of every value
+  let readN := inferred { types, fns := read₀, plain := [] } read₀
+  let fnsN := pure_ types readN
+  let wN : World := { w with cx := { types, fns := fnsN, plain := [], effects := effectsOf types src readN fnsN ls, made }, fns := readN }
+  let mut numbers := 0
   let mut ok := 0; let mut paths := 0; let mut left := #[]; let mut bad := #[]
   for (n, r) in fs do
     if !only.isEmpty && !only.contains n then continue
@@ -1008,15 +1358,32 @@ elab "#lume_data" : command => do
       | none => left := left.push s!"{n}: it has no code of its own"
       | some c =>
         let t0 ← IO.monoMsNow
-        let j ← judge w f c seconds
+        let both (w : World) : CommandElabM (Except String Nat) := do
+          let f := (w.fns.find? (·.name == n)).getD f
+          let mut j ← judge w f c seconds
+          -- a loop that gives a parameter a word of which less is known: proven for a parameter of every kind, which says more
+          if let .error e := j then if (e.splitOn "a loop with another kind of word").length > 1 && (w.apart.lookup n).isNone then
+            for k in List.range f.params.length do
+              if let .error _ := j then if known (f.types.getD k unknown) then
+                if let .ok m ← judge w { f with types := f.types.set k unknown } c seconds then j := .ok m
+          let (.ok k, some d) := (j, if (w.apart.lookup n).isSome then cs.lookup ("__rsr_" ++ n) else none) | return j
+          match ← judge w f d seconds (second := true) with
+            | .ok m => return .ok (k + m)
+            | .error e => return if e.startsWith "not read: " then .error s!"not read: the second version: {e.drop 10}" else .error s!"the second version: {e}"
+        let mut j ← both w
+        let mut only_ := !every   -- asked for numbers from the start: it is said in what is printed
+        if every then if let .error e := j then
+          let k ← both wN
+          if let .ok _ := k then j := k; only_ := true
+          else if !e.startsWith "not read" || (e.splitOn "longer than").length > 1 then pure () else j := k
         let t1 ← IO.monoMsNow
-        if let some h := show_ then liftIO <| (IO.FS.withFile h .append fun o => o.putStrLn s!"{n}: {match j with | .ok k => s!"proven {k}" | .error e => e.take 300} ({t1 - t0} ms)")
+        if let some h := show_ then liftIO <| (IO.FS.withFile h .append fun o => o.putStrLn s!"{n}: {match j with | .ok k => s!"proven {k}{if only_ then " for numbers" else ""}" | .error e => e.take 300} ({t1 - t0} ms)")
         match j with
-        | .ok k => ok := ok + 1; paths := paths + k; logInfo m!"proven {n}, {k} paths"
+        | .ok k => ok := ok + 1; paths := paths + k; if only_ then numbers := numbers + 1; logInfo m!"proven {n}, {k} paths{if only_ then ", its values with no type being numbers in sums and orders" else ""}"
         | .error e => if e.startsWith "not read" then left := left.push s!"{n}: {e.drop 10}" else bad := bad.push s!"{n}: {e}"
-  for b in bad do logError m!"NOT PROVEN {b}"
+  for b in bad do logError m!"NOT PROVEN {if full then b else b.take 2500}"
   for l in left do logInfo m!"left out {l}"
-  logInfo m!"{s}: {ok} functions proven on {paths} paths, {bad.size} not proven, {left.size} left out"
+  logInfo m!"{s}: {ok} functions proven on {paths} paths ({numbers} of them for numbers only), {bad.size} not proven, {left.size} left out"
 
 end LumeData
 

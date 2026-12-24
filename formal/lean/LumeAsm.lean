@@ -48,7 +48,7 @@ structure Fun where
   defaults : List (Option E) := []
   deriving Inhabited
 
-/-- Words of a source. A line that begins with a space, or with `=`, goes on with the one before. -/
+/-- Words of a source. A line that begins with a space, with `=` or with `}`, goes on with the one before. -/
 partial def words (s : List Char) (w : String) (a : Array String) : Array String :=
   let push := if w.isEmpty then a else a.push w
   match s with
@@ -58,6 +58,7 @@ partial def words (s : List Char) (w : String) (a : Array String) : Array String
   | '"' :: r => text r "\"" push
   | '\n' :: ' ' :: r => words r "" push
   | '\n' :: '=' :: r => words ('=' :: r) "" push
+  | '\n' :: '}' :: r => words ('}' :: r) "" push
   | '\n' :: r => words r "" (push.push "\n")
   | c :: r =>
     if c.isWhitespace then words r "" push
@@ -126,7 +127,11 @@ partial def fields : P (List (String × E)) := do
 /-- The arms of a `match`: `Name(a, b) => e`, `Name => e`, `_ => e`, `3 => e`. A `match` in an arm has to be in parentheses, or be the last one. -/
 partial def arms : P (List (String × List String × E)) := do
   let mut l := []
+  -- `match x { A => .., B(y) => .. }`: with braces it is plain where it ends, and it may stand in an arm
+  let braces := (← peek) == "{"
+  if braces then let _ ← next
   while true do
+    if braces && (← peek) == "}" then break
     if (← peek) == "|" then let _ ← next
     let st ← get
     let p ← next
@@ -145,8 +150,10 @@ partial def arms : P (List (String × List String × E)) := do
       let _ ← next
     if (← peek) ≠ "=>" then set st; break
     let _ ← next
-    if (← peek) == "match" then throw "a match inside an arm"
+    if (← peek) == "match" && !braces then throw "a match inside an arm"
     l := l ++ [(p, xs, ← expr)]
+    if braces && (← peek) == "," then let _ ← next
+  if braces then want "}"
   if l.isEmpty then throw "a match with no arm that is read"
   return l
 partial def expr : P E := do
@@ -205,7 +212,7 @@ partial def head : P E := do
     let a ← expr
     if (← peek) == "," then throw "a tuple"
     want ")"; return a
-  if t == "-" then return .bin "-" (.num 0) (← atom)
+  if t == "-" then return .bin "neg" (.num 0) (← atom)
   if t == "true" then return .tru true
   if t == "false" then return .tru false
   if let some n := t.toNat? then
@@ -312,7 +319,7 @@ def nested (src : String) : String := Id.run do
     let last := parts.getLast!
     let before := " match ".intercalate parts.dropLast
     -- the arms of this `match` are on the lines below, and it stands in an arm itself
-    if (last.splitOn "=>").length > 1 || (before.splitOn "=>").length < 2 then continue
+    if last.trimRight.endsWith "{" || (last.splitOn "=>").length > 1 || (before.splitOn "=>").length < 2 then continue
     let mut j := i
     for m in [i+1:ls.size] do
       let t := code ls[m]!
@@ -325,11 +332,28 @@ def nested (src : String) : String := Id.run do
   return "\n".intercalate ls.toList
 
 /-- The functions of a file: each one read, or the reason why not. -/
-def tokens (src : String) : List String := (words (nested src).toList "" #[]).toList
+def tokens (src : String) : List String := Id.run do
+  let ls := (words (nested src).toList "" #[]).toList
+  -- a constant that is a written number or text is put where its name stands
+  let mut cs : List (String × String) := []; let mut cur : List String := []
+  for w in ls ++ ["\n"] do
+    if w == "\n" then
+      if let ["const", n, "=", v] := (match cur.reverse with | "const" :: n :: ":" :: _ :: r => "const" :: n :: r | l => l) then
+        if (n.get 0).isUpper && (v.toNat?.isSome || (v.startsWith "\"" && !v.contains '{')) then cs := (n, v) :: cs
+      cur := []
+    else if cur.length < 8 then cur := w :: cur
+  if cs.isEmpty then return ls
+  let mut out := []; let mut last := ""
+  for w in ls do
+    out := (if last == "." || last == "const" then w else (cs.lookup w).getD w) :: out
+    last := w
+  return out.reverse
 def funs (src : String) (laws := false) (ls : List String := tokens src) : Array (String × Except String Fun) := Id.run do
   let mut out := #[]
   let mut cur : List String := []
   for w in ls ++ ["\n"] do
+    -- after `=` the body is still to come
+    if w == "\n" && cur.head? == some "=" then continue
     if w == "\n" then
       let c := cur.reverse
       let c := if c.head? == some "pub" then c.tail else c
@@ -469,7 +493,7 @@ partial def value (env : List (String × Sum)) (open_ : List Fun × Nat := ([], 
         let cmp (s n : T) := [(hg ++ [s!"({x.text} {s} {y.text})"], Sum.ofInt 1), (hg ++ [s!"({x.text} {n} {y.text})"], Sum.ofInt 0)]
         let sum (r : Sum) := [(hg ++ [fits r], r)]
         out := out ++ (← match o with
-          | "+" => pure (sum (x.add y)) | "-" => pure (sum (x.sub y)) | "*" => pure (sum (x.mul y))
+          | "+" => pure (sum (x.add y)) | "-" | "neg" => pure (sum (x.sub y)) | "*" => pure (sum (x.mul y))
           | "/" => pure [(hg ++ [s!"({y.text} ≠ 0)"], .name s!"(tdiv {x.text} {y.text})")]
           | "%" => pure [(hg ++ [s!"({y.text} ≠ 0)"], x.sub (y.mul (.name s!"(tdiv {x.text} {y.text})")))]
           | "==" => pure (cmp "=" "≠") | "!=" => pure (cmp "≠" "=") | "<" => pure (cmp "<" "≥") | "<=" => pure (cmp "≤" ">")
@@ -525,7 +549,15 @@ def range (p : Path) (x : Sum) : Int × Int :=
   p.sums.foldl (init := own) fun (l, h) (y, l', h') =>
     -- `x` is `c * y + k`
     match x.ts, y.ts with
-    | (a, m) :: _, (b, n) :: _ => if a != b || n = 0 || m % n ≠ 0 then (l, h) else
+    | (a, m) :: _, (b, n) :: _ => if a != b || n = 0 || m = 0 then (l, h) else
+      if m % n ≠ 0 then
+        -- `y` is `c * x + k`
+        if n % m ≠ 0 then (l, h) else
+        let c := n / m
+        match (y.sub (x.scale c)).lit? with
+        | some k => if c > 0 then (max l (-(-(l' - k) / c)), min h ((h' - k) / c)) else (max l (-((h' - k) / -c)), min h (-(l' - k) / -c))
+        | none => (l, h)
+      else
       let c := m / n
       match (x.sub (y.scale c)).lit? with
       | some k => if c > 0 then (max l (c * l' + k), min h (c * h' + k)) else (max l (c * h' + k), min h (c * l' + k))
@@ -573,6 +605,7 @@ inductive Next where
   | cases (p q : Path)
   /-- two cases of what is known before the instruction, that is then done on each -/
   | again (p q : Path)
+  | three (p q r : Path)
   | ret (p : Path)
   /-- the program stops here -/
   | stop
@@ -702,7 +735,11 @@ def instr (arity : List (String × Nat)) (op : String) (a : List String) (p : Pa
     -- after `setX %al`, that is read below as all of %rax
     return .go p
   | "jmp", [l] => return .jump l p
-  | "ret", [] => return .ret p
+  | "ret", [] =>
+    -- the registers that belong to the one that called have what they had
+    for r in ["rbx", "r12", "r13", "r14", "r15"] do
+      if p.regs.lookup r != some (.name s!"old_{r}") then throw s!"the register {r} is not given back"
+    return .ret p
   | "call", [f] =>
     let two : R (Path × Sum × Sum) := do
       let (p, x) := ghost p (← read p "%rdi")
@@ -782,7 +819,8 @@ def code (asm : String) : List (String × Array Line) := Id.run do
     if t.isEmpty then continue
     if t.endsWith ":" then
       let n := t.dropRight 1
-      if n.startsWith ".L" then cur := cur.push (.lab n)
+      -- `.Lmain_top` is where the program itself starts: it is no part of the function written before it
+      if n.startsWith ".L" && n ≠ ".Lmain_top" then cur := cur.push (.lab n)
       else out := (name, cur) :: out; name := n; cur := #[]
     else if t.startsWith "." then continue
     else
@@ -791,6 +829,42 @@ def code (asm : String) : List (String × Array Line) := Id.run do
   return (name, cur) :: out
 
 def isLab (l : String) : Line → Bool | .lab m => m == l | _ => false
+
+/-- How many bytes were asked for, from the name of an object made here: `s24o7`. -/
+def roomOf (o : T) : Int := if o.startsWith "s" then (((o.drop 1).splitOn "o").headD "").toInt?.getD 0 else 0
+
+/-- Where the opening of a function ends: after `pushq %rbp; movq %rsp, %rbp`, room is taken and things are put away with `movq`, nothing else. -/
+def opening (c : Array Line) : Nat := Id.run do
+  let mut i := 2
+  while (match c[i]? with
+      | some (.ins "subq" [_, "%rsp"]) => true
+      | some (.ins "movq" [s, d]) => s ≠ "%rsp" && d ≠ "%rsp" && d ≠ "%rbp" | _ => false) do i := i + 1
+  return i
+
+/-- The frame of a function, looked at line by line: it is opened at the start and nowhere else, it is closed right before each way out (a `ret`, or a jump to
+    other code), and every place of it that is named lies in what was taken for it. `args` is how many things the function is given. -/
+def framed (c : Array Line) (args : Nat) (halt : List String := []) : Except String Unit := do
+  let at_ (i : Nat) : String × List String := match c[i]? with | some (.ins o a) => (o, a) | _ => ("", [])
+  if at_ 0 ≠ ("pushq", ["%rbp"]) || at_ 1 ≠ ("movq", ["%rsp", "%rbp"]) then throw "a frame that is not opened as it should be"
+  let mut size : Int := 0; let i := 2; let e := opening c
+  for j in [i:c.size] do
+    let (o, a) := at_ j
+    if j < e && o == "subq" then
+      let some n := lit? (a.headD "") | throw "a frame of a size that is not written"
+      if n < 0 || n % 8 ≠ 0 then throw s!"a frame of {n} bytes"
+      size := size + n; continue
+    for s in a do
+      if s.endsWith "(%rbp)" then
+        let some k := slot? s | throw s!"the place {s}"
+        if k % 8 ≠ 0 || k < -size || (k > -8 && k < 16) || k ≥ 16 + 8 * ((args - 6 : Nat) : Int) then throw s!"the place {s} is not in the frame of {size} bytes"
+      else if (s.splitOn "%rbp").length > 1 || (s.splitOn "%ebp").length > 1 || (s.splitOn "%bp").length > 1 then
+        if !((o == "movq" && a == ["%rbp", "%rsp"] && at_ (j + 1) == ("popq", ["%rbp"])) || (o == "popq" && at_ (j - 1) == ("movq", ["%rbp", "%rsp"]))) then throw s!"{o} {", ".intercalate a}"
+      else if s == "%rsp" then
+        let some n := lit? (a.headD "") | if (o == "movq" && a == ["%rbp", "%rsp"]) then continue else throw s!"{o} {", ".intercalate a}"
+        if !(["addq", "subq"].contains o) || n < 0 || n % 8 ≠ 0 then throw s!"{o} {", ".intercalate a}"
+    let out := o == "ret" || (o == "jmp" && !((a.headD "").startsWith ".L") && !halt.contains (a.headD ""))
+    if out && (at_ (j - 1) ≠ ("popq", ["%rbp"]) || at_ (j - 2) ≠ ("movq", ["%rbp", "%rsp"])) then throw s!"{o} with the frame not closed"
+    if at_ (j - 1) == ("popq", ["%rbp"]) && j > i && !out then throw "a frame closed before the end"
 
 /-- Every path from line `i`, to a `ret` or to a new turn of the function. -/
 partial def follow (f : Fun) (arity : List (String × Nat)) (c : Array Line) (i : Nat) (p : Path) (n : Nat) : R (List (Path × Sum)) := do
@@ -813,11 +887,20 @@ partial def follow (f : Fun) (arity : List (String × Nat)) (c : Array Line) (i 
     follow f arity c j p (n - 1)
   match l with
   | .lab _ => follow f arity c (i + 1) p n
+  | .ins "subq" [k, "%rsp"] =>
+    if i < opening c then return ← follow f arity c (i + 1) p (n - 1)
+    let some k := lit? k | throw "subq of the stack"
+    if k < 0 || k % 8 ≠ 0 then throw "subq of the stack"
+    follow f arity c (i + 1) { p with stack := List.replicate (k / 8).toNat (.name "nothing") ++ p.stack } (n - 1)
+  | .ins "addq" [k, "%rsp"] =>
+    let some k := lit? k | throw "addq of the stack"
+    if k < 0 || k % 8 ≠ 0 || (k / 8).toNat > p.stack.length then throw "more taken from the stack than put there"
+    follow f arity c (i + 1) { p with stack := p.stack.drop (k / 8).toNat } (n - 1)
   | .ins op a =>
     match ← instr arity op a p with
     | .go p => follow f arity c (i + 1) p (n - 1)
     | .jump l p => to l p
-    | .again _ _ => throw "a case that is not made here"
+    | .again _ _ | .three _ _ _ => throw "a case that is not made here"
     | .cases p q => return (← follow f arity c (i + 1) p (n - 1)) ++ (← follow f arity c (i + 1) q (n - 1))
     | .fork l y m => return (← to l y) ++ (← follow f arity c (i + 1) m (n - 1))
     | .ret p => let (p, v) := ghost p (← read p "%rax"); return [(p, v)]
@@ -853,7 +936,7 @@ def prove (i : Nat) (fs : List (String × Nat)) (vars : List String) (stmt : T) 
       let first := (msgs.toList.filter (·.severity == .error)).head?
       let m ← match first with | some m => m.data.toString | none => pure "?"
       set before
-      return .error (m.take 1500)
+      return .error (m.take 30000)
     let ns ← getCurrNamespace
     let axs ← liftCoreM (collectAxioms (ns ++ Name.mkSimple id))
     set before
@@ -918,6 +1001,7 @@ def judge (f : Fun) (arity : List (String × Nat)) (c : Array Line) : CommandEla
               ghost := (.name w, .name v) :: p.ghost, par := (w, false) :: p.par, bound := (v, -half, half - 1) :: (w, -half, half - 1) :: p.bound }]
   let r := (do
     let ways ← value (f.params.map fun p => (p, .name s!"n_{p}")) ([], 0) f.body
+    framed c f.params.length
     let mut paths := []
     for p in starts do
       paths := paths ++ (← follow f arity c 0 p 4000)
