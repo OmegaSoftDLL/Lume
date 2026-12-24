@@ -77,19 +77,16 @@ Horner_Bernstein · 103 Pass_Self_Evolver · 106 AST_Horner_Quadratic.
 Trap_Ecall_Mret.
 
 ### P2 work items
-- [ ] **P2.1 Triage** all 49 into: (a) convert to real now, (b) convert later, (c) stays a labelled model. Record
-  the bucket next to each index. (Labelling via P1.2 already removes the "lies by omission" half of the problem.)
-- [ ] **P2.2 Convert the claim-bearing few first**, against a reference oracle:
-  - [~] 13 **IAPWS_IF97** — Region 1 DONE: real steam/thermo from the IF97 Region 1 basic equation (Gibbs gamma
-    + derivatives, 34 Table-2 coefficients) in `compiler/stage1/iapws_if97.src`, computing v/h/u/s/cp/w and checked
-    against the published verification values (Table 5) at the three standard points; `test_` fails on a stub.
-    Validated on the native Windows port (4/4). Remaining: Regions 2/3/4/5 (still the region-selector model).
-    Region 2 was drafted (ideal + 43-coefficient residual) and is self-consistent (finite-difference matches the
-    analytic tau-derivatives), and its ideal part matches the two low-pressure Table-15 points; but the 700 K/30 MPa
-    point (where the residual dominates) disagrees with the published v/h (confirmed by an independent implementation:
-    v=0.00542946619, h=2631.49474), so there is a residual-coefficient transcription error. NOT shipped: validating it
-    needs the authoritative residual coefficients from the official IF97 release (Tables 34/35), not a from-memory or
-    garbled-secondary table. Finish Region 2 only against that trusted source.
+- [x] **P2.1 Triage** all 49 — done by the conversion: all of them went to (a), convert to real now; the list below is the record.
+- [x] **P2.2 Convert the claim-bearing few first**, against a reference oracle:
+  - [x] 13 **IAPWS_IF97** — DONE: the properties of water and steam in all five regions of the standard, in
+    `compiler/stage1/iapws_if97.src`: the basic equations of regions 1, 2, 3 and 5, the saturation line both ways (region 4), the
+    boundary of regions 2 and 3, and `if97_props(t_k, p_mpa)`, which finds the region. The coefficients were read on 2026-12-24 from
+    the release itself (R7-97(2012), iapws.org; the draft of region 2 made before had an error of transcription and was not
+    shipped). Oracle: every value the release prints for the verification of programs (tables 5, 15, 33, 35, 36, 42 and the
+    point of the B23 equation) to a part in a million; and the regions meet at their borders inside the differences the
+    release allows. 24 tests, run on Windows and macOS. Not there: the supplementary equation of the metastable vapour, T(p,h) and
+    T(p,s).
   - [x] 102 **Horner_Bernstein** + 106 **AST_Horner_Quadratic** — DONE: real polynomial evaluation in
     `compiler/stage1/horner_bernstein.src`. Both shared one model (`lsentience.src` lp_horner_quad = x*x+2x+1+c0, a
     single hardcoded quadratic). The real module evaluates an ARBITRARY polynomial by Horner's method, by synthetic
@@ -390,9 +387,9 @@ Trap_Ecall_Mret.
   **P2.2 COMPLETE: all 39 model-only domains converted to real computation (0–4, 5, 6, 9, 10, 12, 13, 14, 15, 16, 17,
   18, 27, 32, 33, 34, 35, 62, 63, 64, 65, 66, 74, 76, 78, 79, 86, 97, 98, 99, 100, 101, 102, 103, 106). Every one has
   a standalone `compiler/stage1/*.src` module with a self-verifiable oracle (no memorized constant tables) and a
-  `test_` that fails on a stub, all validated on the native Windows port. IAPWS Regions 2–5 remain the one partial
-  (Region 1 done; the rest need the authoritative IF97 residual tables).**
-- [~] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
+  `test_` that fails on a stub, all validated on the native Windows port. The one partial, IAPWS regions 2 to 5, was finished on
+  2026-12-24 (13 above). All the modules this page names were run again that day on macOS: 0 failed (ledger 522).**
+- [x] **P2.3 Convert the 10 mixed** cores to the real algorithm, same oracle test.
   - [x] 7 **DeFi_AMM_UTXO_Merkle** — DONE: real Merkle inclusion proofs in `compiler/stage1/merkle_proof.src`. The
     AMM constant-product swap was already real, but the integer Merkle was a toy (merkle_leaf_tag = 257v+17,
     merkle_node_combine linear — invertible, not collision-resistant, and no inclusion proof). The real module uses
@@ -478,17 +475,17 @@ Trap_Ecall_Mret.
   Each toy core is now a standalone `compiler/stage1/*.src` module with a self-verifiable oracle and a `test_` that
   fails on a stub, validated on the native Windows port. Together with P2.2 (39/39), ALL 49 model-only + mixed
   sovereign domains now compute what their name claims.**
-- [ ] **P2.4** Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
+- [~] **P2.4** (each conversion has its tests; the column of the audit map, a file outside the repository, was not changed) Each conversion lands with a `test_` that fails on a stub, and (where applicable) a `certify`
   obligation, and flips the domain's Natureza M→R in the audit map.
 
 ## P3 — Performance debt (measured gaps, not cosmetic)
 
-- [ ] **P3.1** **#24 `bn_modexp` 60× slow** (`compiler/stage1/bignum.src`): rewrite buffer-backed bignums (32/64-bit
+- [x] **P3.1** (ledger 33, done 2026-12-17: `crypto_mont_mul` in the runtime, constant time; on the Acer an RSA-2048 signature is checked in under 10 ms, it took 160) **#24 `bn_modexp` 60× slow** (`compiler/stage1/bignum.src`): rewrite buffer-backed bignums (32/64-bit
   limbs) + Montgomery + sliding window. *Done:* < 10 ms on the dev's target; TLS/SRP/crypto tests still pass. (Big,
   delicate — validate with the crypto/TLS suite.) Related to domain 34/94.
 - [ ] **P3.2** **Hot builtins within 1.5× of asm** — close the ones still over (printval/showval and the rest of
   RUNTIME QUEUE item 3). *Done:* measured X25519 and a `buf_set` loop within target before/after.
-- [ ] **P3.3** **GC minimum collection limit 64 MiB > the agent's 15 MB target** — lower the floor without
+- [x] **P3.3** (ledger 36: the first limit is 8 MiB, and `LUME_GC_HEADROOM` sets how far past the live bytes the next goes: a peak of 8.7 MB went to 392 KB with 64K, `scripts/gc_headroom_selftest.src`) **GC minimum collection limit 64 MiB > the agent's 15 MB target** — lower the floor without
   regressing alloc (8 ns today). *Done:* the LumeDesk loop's peak RSS ≤ 15 MB.
 - [ ] **P3.4** **SIMD + unboxed loops** (lasm packed-integer encodings + `--raw` vector intrinsics; type-directed
   loops) to close the 16 ms/1080p-frame budget. *Done:* `buf_bgra_to_i420` within the frame budget with SIMD.

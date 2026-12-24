@@ -116,6 +116,8 @@ From the audit of the commands (ledger 550), run on Windows:
 - `lume mesh` writes a text with braces or control characters as Lume writes it (ledger 770); before, a program with one was refused by the compiler of the projection.
 - The certificate kernel reads a `match` whose arms are each on a line of its own, and the names of types and lists beside a parameter (ledger 772): a law over a list or an enum written that way is bound to its source by `lume verify-cert --check-source` and by `lume build --cert`; before, only the form in braces was, and the certificate was refused with [K0014].
 - The certificate kernel refuses a term marked `"checked":false` beside a status that says proven (ledger 773).
+- std/iapws_if97 has the five regions of IAPWS-IF97 (ledger 54, 522): `if97_props(t_k, p_mpa)` finds the region and answers the volume, the enthalpy, the energy, the entropy, the heat capacity and the speed of sound of water and steam up to 2273.15 K and 100 MPa; `if97_psat` and `if97_tsat` are the saturation line. It had region 1 only.
+- `lume build`: a program whose assembly has no `_start` says how much the compiler wrote and where the text is (ledger 686).
 
 
 ### 2026.51.28
