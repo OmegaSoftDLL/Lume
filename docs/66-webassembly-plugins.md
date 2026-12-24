@@ -115,5 +115,5 @@ About 1.4 thousand million instructions of WebAssembly a second there.
 ## What it is not
 
 It is an interpreter in the process of the program: a defect in it would be a defect in the wall. For a second wall run the program that loads plugins under
-`std/confine`. It does not hide time: a plugin sees the clocks if it has WASI, and the time of its own calls. Code on aarch64 does not have the machine yet: the
-builtins are of x86-64 (Linux, Windows, macOS on Intel or under Rosetta), and a program for another target that uses this module is refused when it is built.
+`std/confine`. It does not hide time: a plugin sees the clocks if it has WASI, and the time of its own calls. It was run on x86-64 only
+(Linux, Windows, macOS on Intel); for aarch64 see ledger 721. A program for another target that uses this module is refused when it is built.
