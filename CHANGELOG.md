@@ -18,6 +18,7 @@ From LumeSCADA (ledger 587): `--target aarch64-linux-elf` is the whole language 
 - Refused with the reason, [T0901]: shared libraries and C headers, `--link` and `extern "c"`, `--protect`, `-g`, `--tv`. `--profile release|ship` builds without the protection and says so.
 - Arenas ask the system for the size of its page (Raspberry Pi 5: 16 KiB).
 - std/httpd, every system: a process at work for longer than `wait` no longer cuts a client whose bytes had arrived in time (it answered 408), and an answer of HTTP/2 is not ended while a large upload on the same connection is still being read (it was cut with RST_STREAM 8: a short answer) [708].
+- std/acme with `tls-alpn-01` (the default): the server gets its certificate again. Since the hardening of 2026-12-19 it refused the certificate of its own proof, so no name was proven that way.
 - std/httpd, HTTP/3: a connection the server ended is known for its closing time (RFC 9000, 10.2), so the client reads the reason of the end and not a reset. A body that stops half way is answered 408 and an answer nobody takes is ended after `wait`, as over HTTP/1.1 and HTTP/2: over HTTP/3 neither happened [709].
 - `scripts/a64_selftest.src` builds each program for both machines and compares output, exit status and messages; `tests/a64` holds the programs that stop.
 
