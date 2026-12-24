@@ -71,6 +71,13 @@ property of a shipped crypto binary.
 `scripts/pcb_selftest.src` (run with `lume run`) writes a proven program, `build --cert`s it, `verify-binary`s it
 (expects verified), tampers the bytes (expects rejected), and checks a binary without a certificate is refused.
 
+## What is not proven
+
+A program that `lume build` accepts always gets its certificate. An obligation the prover left open is in it as `runtime_checked` (the program checks it when it
+runs) and in `assumed.not_proven`; the certificate says `"ok":false` and `verify-binary`, `run-verified` and `verify-tree` refuse it. `lume build --cert` ends
+with 0 when every open obligation is of an imported module, and names them, as `lume verify` does; with 3 when one is of the file itself, has a counterexample,
+or `--tv` refused the translation.
+
 ## The four phases (all implemented)
 
 1. **Constant-time certified** — `verify-binary` reports `constant_time_fns` (the program's `ct_` functions, which by
