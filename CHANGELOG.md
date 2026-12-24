@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 2026.51.29
 
+From LumeSCADA (ledger 587): `--target aarch64-linux-elf` is the whole language and the library, for a Raspberry Pi 4 or 5 with a 64-bit system and for ARM servers. EXPERIMENTAL: run under `qemu-aarch64` (Cortex-A72), never on a board.
+
+- `match`, texts, lists, records, enums, closures, the collector, arenas, files, processes, sockets, epoll, HTTP, HTTP/2, TLS 1.3, gRPC, SQLite files, tasks and lanes. `lumec` writes the assembly it writes for x86-64 Linux and the new tool `la64` (la64.src, in Lume) translates it, with a layer in Lume between the program and the system calls and signals of the machine.
+- `lume test FILE [--own] --target aarch64-linux-elf -o tests` writes the test program without starting it, to be run on the machine of the target. `lume test FILE -o PROGRAM` works for this machine and for the other hosted systems too.
+- `lume package docker app.src -o app.tar --platform linux/arm64` makes the image of an ARM machine. `when target.os` in an image is Linux on every system now (on Windows and macOS it was the system of the machine that made the image).
+- `@stack_bound` is measured on the assembly of the program for this target too.
+- Refused with the reason, [T0901]: shared libraries and C headers, `--link` and `extern "c"`, `--protect`, `-g`, `--tv`. `--profile release|ship` builds without the protection and says so.
+- Arenas ask the system for the size of its page (Raspberry Pi 5: 16 KiB).
+- `scripts/a64_selftest.src` builds each program for both machines and compares output, exit status and messages; `tests/a64` holds the programs that stop.
+
 From LumeSCADA (ledger 670 to 675), run on Windows:
 
 - `lume morph` translates protocol code in Go, C, Rust, Java and C# (ledger 589): whole numbers of every width with the rules of each language, bytes, arrays and slices, structures, enums, several results, functions without a result, `for`, `switch`, early returns, C macros. What stays out is named with its reason. A Modbus RTU / TCP file in Go: 23 of 25 functions (the two others use a float and a network connection). The translations were run beside the originals built by the real compilers of the five languages, with no value different (tests/chameleon/morph).
