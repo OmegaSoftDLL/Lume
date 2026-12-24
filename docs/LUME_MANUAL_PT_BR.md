@@ -1571,8 +1571,19 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   funcao muda volta depois dos resultados. Os tipos estao escritos acima de cada funcao
   (`##   []u8, i64 -> u16, error`; `h as changed` para o que volta), e um parametro fora da faixa do seu tipo para o programa. Um `uint64` mantem os seus
   64 bits: acima de 2^63 - 1 e lido como numero negativo.
-  Ficam de fora, com o motivo: ponto flutuante, variaveis do arquivo que mudam, objetos e interfaces, closures, `defer`,
-  `goto`, maps, funcoes genericas, duas funcoes de um nome, chamadas a outras bibliotecas (conhecidas:
+  Go tambem: `float32` / `float64` com `math.Float32bits` e familia, maps com chave inteira, texto ou valor verdade,
+  `defer` no nivel da funcao, uma funcao guardada num nome e chamada ali, ponteiros para uma struct (tambem como resultado,
+  com `nil`), uma struct com arrays ou structs mudada por um ponteiro. Rust tambem: `Option`, `Result`, `?`, enums com
+  valores, `match` com condicoes e padroes de structs e tuplas, `if let`, `while let`, `let else`, `&mut` de um numero, um
+  `Vec` ou uma struct, `From` / `TryFrom` / `into`, `chunks`, `f32` / `f64` com `to_bits` / `from_bits` / `from_be_bytes`.
+  No modulo, um ponteiro que pode ser `nil` e um `Option` sao uma lista com um valor ou nenhum; um `Result` e
+  `{v: [x], e: []}` ou `{v: [], e: [err]}`; um enum sem valores e o seu numero, um com valores
+  `{t: o seu lugar no enum, v_NOME: [os valores]}`; um map e `{made, kv}`, `kv` a lista dos pares `{k, v}`. A mensagem de um
+  panic de Rust nao e guardada: o programa para. Uma conversao de Go de um float que o inteiro nao comporta (cada maquina
+  da outro numero) para o programa.
+  Ficam de fora, com o motivo: ponto flutuante em C, Java e C#, variaveis do arquivo que mudam, objetos e interfaces, closures
+  usadas como valor, `goto`, um `for` sobre um map, iteradores (`iter().map(..)`), `format!`, uma escrita por um nome que um
+  padrao da, funcoes genericas, duas funcoes de um nome, chamadas a outras bibliotecas (conhecidas:
   `encoding/binary`, `errors.New`, `fmt.Errorf` e `fmt.Sprintf` com os formatos simples, `bytes.Equal`, `len`, `append`,
   `copy`; `memcpy`, `memset`; `to_be_bytes` e familia, `wrapping_*`; `Arrays.copyOf`, `System.arraycopy`; `Array.Copy`),
   uma expressao cuja ordem C deixa aberta, e uma escrita num array que a fonte veria por um segundo nome.

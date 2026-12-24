@@ -1580,8 +1580,19 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   changes comes back after its results. The types are written above each function (`##   []u8, i64 -> u16, error`; `h as changed` for what
   comes back), and a parameter out of the range of its type stops the program. A `uint64` keeps its 64 bits: above 2^63 - 1 it reads as a
   negative number.
-  Named and left out: floating point, variables of the file that change, objects and interfaces, closures, `defer`,
-  `goto`, maps, generic functions, two functions of one name, calls to other libraries (known: `encoding/binary`,
+  Go also: `float32` / `float64` with `math.Float32bits` and its family, maps with a whole number, a text or a truth value as
+  key, `defer` at the level of the function, a function kept under a name and called there, pointers to a structure (as
+  results too, with `nil`), a structure that holds arrays or structures changed through a pointer. Rust also: `Option`,
+  `Result`, `?`, enums with values, `match` with conditions and patterns of structures and tuples, `if let`, `while let`,
+  `let else`, `&mut` of a number, a `Vec` or a structure, `From` / `TryFrom` / `into`, `chunks`, `f32` / `f64` with
+  `to_bits` / `from_bits` / `from_be_bytes`. In the module a pointer that may be `nil` and an `Option` are a list with one value
+  or none; a `Result` is `{v: [x], e: []}` or `{v: [], e: [err]}`; an enum without values is its number, one with values
+  `{t: its place in the enum, v_NAME: [its values]}`; a map is `{made, kv}`, `kv` the list of its pairs `{k, v}`. The
+  message of a Rust panic is not kept: the program stops. A Go conversion of a float that the whole number does not hold
+  (each machine gives another number) stops the program.
+  Named and left out: floating point in C, Java and C#, variables of the file that change, objects and interfaces, closures
+  used as values, `goto`, a `for` over a map, iterators (`iter().map(..)`), `format!`, a write through a name a pattern gives,
+  generic functions, two functions of one name, calls to other libraries (known: `encoding/binary`,
   `errors.New`, `fmt.Errorf` and `fmt.Sprintf` with the plain formats, `bytes.Equal`, `len`, `append`, `copy`; `memcpy`,
   `memset`; `to_be_bytes` and its family, `wrapping_*`; `Arrays.copyOf`, `System.arraycopy`; `Array.Copy`), an
   expression whose order C leaves open, and a write in an array that the source would see through a second name.
