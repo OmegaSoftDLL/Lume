@@ -12,6 +12,7 @@ Since 2026.51.30.
 - Buffers, [O0013]. A function that gives a buffer to a function value it was handed and then uses the buffer by another name (`fn tw(f, b) = let c = b in let z = f(b) in buf_get(c, 0) + z`) is refused where it is called with a function that changes the buffer. Use one name, or make the second with `buf_slice(b, 0, buf_len(b))`.
 - `lume test FILE` of a file with no test of its own checks the file: it ends with 1 when the program does not compile. It ended with 0 and did not look.
 - std/qr is a new module, with the names `qr_encode`, `qr_encode_as`, `qr_at`, `qr_rows`, `qr_svg` and `qr_path`: only a program that imports it sees them. A file of a program named `qr` is found first by `use qr`, as always; `use std/qr` is the one of the library.
+- std/winsys has new names (`svc_options`, `svc_install_with`, `svc_config`, `svc_recovery`, `svc_set_recovery`, `svc_set_account`, `svc_allow_logon`, `svc_account_sid`, `svc_set_status_preshutdown`, `win_account_sid`, `win_user_sid`, `fs_acl_sddl`, `fs_service_access`, `fs_write_service_for`, `fs_mkdir_service_for`). A program that uses it and has a function of the same name writes which one it means ([W0003]). `svc_install`, `svc_set_status`, `fs_write_service` and `fs_mkdir_service` do what they did.
 
 ## 2026.51.30
 

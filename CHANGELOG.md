@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [O0013] sees a buffer that a function value changes under one name and that is used by another, through any number of functions (ledger 766).
 - `lume test` of a file without tests checks the file (ledger 777).
 - std/qr: QR codes (ISO/IEC 18004, versions 1 to 40, levels L, M, Q, H) as squares, as an SVG or as the path of one, also with `--target wasm32-web-dom` (ledger 797).
+- std/winsys installs a Windows service with an account of its own (LumeSCADA, ledger 795): `svc_install_with(svc_options(name, exe))` takes the virtual account
+  `NT SERVICE\<name>`, LocalService, NetworkService or a named account, and the actions of recovery; `svc_set_account`, `svc_set_recovery`, `svc_config` and
+  `svc_recovery` change and read them. `fs_write_service_for`, `fs_mkdir_service_for` and `fs_service_access` open a path to that account and to nobody else.
+- `svc_set_status_preshutdown`: `svc_set_status` never told Windows that the service takes the event "preshutdown", so it never came (ledger 795).
 
 ### 2026.51.30
 

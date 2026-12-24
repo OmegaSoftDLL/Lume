@@ -1,0 +1,121 @@
+# svc_account_selftest.src -- the whole round of a Windows service with an account of its own (std/winsys), on a real machine.
+#   Usage, as administrator:  lume run scripts/svc_account_selftest.src install-a-service-here
+#   IT INSTALLS A SERVICE of this computer, starts it, makes it fail twice and removes it, with its folder. Without that word, and
+#   without the rights of an administrator, it does nothing. Never part of a battery. About 20 seconds.
+#   The service (this same program, copied) runs as `NT SERVICE\<its name>`. It writes who it is, and:
+#     start 1: ends without a word to Windows (a crash)         -> Windows starts it again (the action of recovery)
+#     start 2: says "stopped" with the exit code 7              -> the same, by the flag for failures that are no crash
+#     start 3: runs until it is stopped
+use std/winsys
+use std/text
+
+fn sv_word() = "install-a-service-here"
+fn sv_arg(i) = if os_arg_count() > i then os_arg_at(i) else ""
+fn sv_mark(name, ok, why) =
+    let z = os_fd_write(1, (if ok then "  ok      " else "  FAILED  ") + name + (if ok then "" else ": " + why) + "\n") in
+    if ok then
+        0
+    else
+        1
+fn sv_done(name, r) = sv_mark(name, r.ok == 1, r.err)
+fn sv_starts(s) = count(s) / 2
+fn sv_lines(n) = if n <= 0 then "" else "x\n" + sv_lines(n - 1)
+fn sv_wrote(path, data) = if fs_write_sync(path, data) == 1 then 1 else 0
+
+## --- the service: sv_serve(name, folder) ---
+fn sv_until_stop(fd) =
+    let e = svc_next_event(fd) in
+    if e.ok == 1 and (e.kind == "stop" or e.kind == "shutdown" or e.kind == "preshutdown") then
+        e.kind
+    else
+        let z = if e.ok == 1 then 0 else os_sleep_ms(50) in
+        sv_until_stop(fd)
+fn sv_until_start(fd, left) =
+    let e = svc_next_event(fd) in
+    if e.ok == 1 then
+        e.kind
+    else if left <= 0 then
+        "none"
+    else
+        let z = os_sleep_ms(50) in
+        sv_until_start(fd, left - 1)
+fn sv_stopped(code) = let a = svc_set_status("stopped", code, 0) in let b = svc_finish() in os_sleep_ms(200)
+fn sv_serve(name, dir) =
+    let d = svc_dispatch_start(name) in
+    let k = sv_until_start(d.fd, 600) in
+    if k != "start" then
+        "not started by Windows: " + k
+    else
+        let r = svc_set_status_preshutdown("running", 0, 0) in
+        let n = sv_starts(fs_read_file(dir + "/data/starts")) + 1 in
+        let who = fs_write_sync(dir + "/data/who", win_user_sid()) in
+        let text = fs_write_sync(dir + "/data/config", fs_read_file(dir + "/config.txt")) in
+        ## it may read its configuration and write its data; not change its configuration, its program or its folder
+let wrong = sv_wrote(dir + "/config.txt", "changed") + sv_wrote(dir + "/planted.exe", "x") in let told = fs_write_sync(dir + "/data/wrong", str(wrong)) in let c = fs_write_sync(dir + "/data/starts", sv_lines(n)) in if n == 1 then os_exit(9) else if n == 2 then let z = sv_stopped(7) in "failed" else let e = sv_until_stop(d.fd) in let w = fs_write_sync(dir + "/data/end", e) in let z = sv_stopped(0) in e
+
+## --- the round ---
+fn sv_wait(f, left) = f() or left > 0 and (let z = os_sleep_ms(100) in sv_wait(f, left - 1))
+fn sv_acts(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => h.kind + " " + str(h.delay_ms) + ";" + sv_acts(t)
+fn sv_look(name, dir) =
+    let sid = svc_account_sid(name) in
+    let q = svc_config(name) in
+    let r = svc_recovery(name) in
+    let a = sv_mark("the account read back", ws_lower(q.account) == ws_lower(ws_virtual() + name), q.account + q.err) in
+    let b = sv_mark("the recovery read back", sv_acts(r.actions) == "restart 1000;restart 1500;" and r.reset_s == 3600 and r.on_error == 1, str(r)) in
+    let c = sv_mark("the wait before a shutdown read back", q.preshutdown_ms == 45000, str(q.preshutdown_ms)) in
+    let d = sv_done("started", svc_start(name)) in
+    let e = sv_mark("started again after a crash and after an exit code", sv_wait(fn() => sv_starts(fs_read_file(dir + "/data/starts")) >= 3, 300), str(sv_starts(fs_read_file(dir + "/data/starts"))) + " starts") in
+    let f = sv_mark("it runs as its own account", fs_read_file(dir + "/data/who") == sid, fs_read_file(dir + "/data/who") + " is not " + sid) in
+    let g = sv_mark("it reads its configuration", fs_read_file(dir + "/data/config") == "a setting", fs_read_file(dir + "/data/config")) in
+    let h = sv_mark("it changes nothing but its data", fs_read_file(dir + "/data/wrong") == "0" and fs_read_file(dir + "/config.txt") == "a setting" and fs_path_exists(dir + "/planted.exe") == 0, fs_read_file(dir + "/data/wrong")) in
+    let i = sv_done("asked to stop", svc_stop(name)) in
+    let j = sv_mark("stopped", sv_wait(fn() => svc_state(name) == "stopped", 100) and fs_read_file(dir + "/data/end") == "stop", svc_state(name) + " " + fs_read_file(dir + "/data/end")) in
+    let k = sv_done("the account changed to LocalService", svc_set_account(name, "LocalService", "")) in
+    let l = sv_mark("which is read back", (svc_config(name)).account == "NT AUTHORITY\\LocalService", (svc_config(name)).account) in
+    let m = sv_done("the recovery taken away", svc_set_recovery(name, Nil, 0, 0)) in
+    let n = sv_mark("which is read back too", ws_len((svc_recovery(name)).actions, 0) == 0 and (svc_recovery(name)).on_error == 0, str(svc_recovery(name))) in
+    a + b + c + d + e + f + g + h + i + j + k + l + m + n
+fn sv_clean(dir) =
+    let a = fs_remove(dir + "/data/starts") + fs_remove(dir + "/data/who") + fs_remove(dir + "/data/config") + fs_remove(dir + "/data/wrong") + fs_remove(dir + "/data/end") + fs_remove(dir + "/planted.exe") in
+    let b = fs_rmdir(dir + "/data") + fs_remove(dir + "/config.txt") in
+    ## Windows lets go of the file of a program a little after its end
+    let c = sv_wait(fn() => fs_remove(dir + "/service.exe") == 1, 50) in
+    sv_mark("nothing is left", fs_rmdir(dir) == 1, dir)
+fn sv_round() =
+    let name = "LumeSelftest" + str(os_getpid()) in
+    let dir = os_getenv("ProgramData") + "/" + name in
+    let acct = ws_virtual() + name in
+    let a = sv_done("the folder", fs_mkdir_service_for(dir, acct, "run")) in
+    let b = sv_done("the folder of the data", fs_mkdir_service_for(dir + "/data", acct, "write")) in
+    let c = sv_done("the configuration", fs_write_service_for(dir + "/config.txt", "a setting", acct, "read")) in
+    let d = sv_done("the program", fs_write_service_for(dir + "/service.exe", fs_read_file(os_arg_at(0)), acct, "run")) in
+    let o = {svc_options(name, dir + "/service.exe") with display: "Lume self-test " + name, description: "made and removed by scripts/svc_account_selftest.src", args: "serve " + name + " \"" + fs_native_path(dir) + "\"", restart_ms: [1000, 1500], reset_s: 3600, on_error: 1, preshutdown_ms: 45000} in
+    let made = (if a + b + c + d > 0 then {ok: 0, err: "not tried"} else svc_install_with(o)) in
+    let e = sv_done("installed", made) in
+    let f = (if made.ok == 0 then 0 else sv_look(name, dir)) in
+    let z = (if made.ok == 0 or svc_state(name) == "stopped" then 0 else (svc_stop(name)).ok + (if sv_wait(fn() => svc_state(name) == "stopped", 100) then 1 else 0)) in
+    let g = (if made.ok == 0 then 0 else sv_done("removed", svc_remove(name))) in
+    a + b + c + d + e + f + g + sv_clean(dir)
+fn sv_main() =
+    if sv_arg(1) == "serve" then
+        let s = sv_serve(sv_arg(2), sv_arg(3)) in
+        0
+    else if os_platform() != "windows" then
+        let z = os_fd_write(1, "this is a test of Windows\n") in
+        2
+    else if sv_arg(1) != sv_word() then
+        let z = os_fd_write(1, "nothing was done. This INSTALLS A SERVICE of this computer, starts it and removes it. To run it, as administrator:\n  lume run scripts/svc_account_selftest.src " + sv_word() + "\n") in
+        2
+    else if win_is_elevated() == 0 then
+        let z = os_fd_write(1, "nothing was done: this asks for the rights of an administrator\n") in
+        2
+    else
+        let bad = sv_round() in
+        let z = os_fd_write(1, if bad == 0 then "all passed\n" else str(bad) + " FAILED\n") in
+        if bad == 0 then
+            0
+        else
+            1
+let ended = os_exit(sv_main())
