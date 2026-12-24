@@ -91,7 +91,7 @@ What ledger 557 left open, closed. Each line names what was run, on Windows only
 - `lume check FILE` of a library module named by another spelling of its path (a short Windows name, another case of the drive letter) no longer reads the module twice [653].
 
 
-What older work left open, closed (ledger 551 to 554, 559, 560, 565 to 567, 569, 570, 730), run on macOS and partly on Windows:
+What older work left open, closed (ledger 551 to 554, 559, 560, 565 to 567, 569, 570, 730, 760, 761), run on macOS and partly on Windows:
 
 - std/saml reads encrypted assertions, names and attributes with `{o with decrypt: [xmldsig_signer(key, cert)]}`, and gives the encryption certificate in its metadata. New: std/xmlenc, `rsa_encrypt_oaep` and `rsa_decrypt_oaep` in std/tlspki (one answer for every failure), `lcs_aes_cbc_encrypt` / `_decrypt` in std/lcrypto_tls. AES-CBC is read only when the answer that holds it is signed; a key by RSA PKCS #1 v1.5 is refused.
 - [W0010], a warning of `lume test` and `lume verify`: a function drops the answer of a call that changes something outside, and no test that reaches it looks at what it did. None of the 1933 sources of the repository has it.
@@ -101,6 +101,8 @@ What older work left open, closed (ledger 551 to 554, 559, 560, 565 to 567, 569,
 - The routines of the runtime that are no builtins have names that begin with two underscores: a function of a program may be called `rx`, `es`, `rt_int` or `slice1`; it was [R0201].
 - `--check-passes` covers the releases of `LUME_VS=on`, the line marks and the alignment of code, and says "not checked" for the fast path of numbers.
 - A parameter of a law named `on` gave a false [E0201] in a program that imports std/http. A function with no types that answers a number of its parameter through a `match` no longer makes its answer an alias (false [O0001]).
+- `lume verify-cert --check-source` finds a structural descent again in a `match` laid out in lines, and with parameters typed `list[T]`, `[T]` or by the name of an enum; it was [K0014].
+- A program whose only sugar is `shard` links; a method or a value of the top level inside `splice(quote(..))` is found.
 - The list of `lume check` for the library has no refused file: each of the 13 it refused is a fixture with its reason, a part of the compiler, or corrected; `tests/harness/library_check_gate.src` checks every file.
 
 From the audit of the commands (ledger 550), run on Windows:
