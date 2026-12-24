@@ -64,7 +64,7 @@ What a module gives as an address is a number somebody else chose: these calls a
 A module that grows its memory or table over the limit gets -1, as WebAssembly says; one that begins with more is refused by `wasm_new`.
 
 The time of `wasm_load` and `wasm_new` grows with the size of the file (0.17 s for each megabyte of a Go program on the machine below; the worst module we could
-write took 3 s for one), and is not under `ms`: look at the size of a file before you load it.
+write took between 1 and 3 s for one), and is not under `ms`: look at the size of a file before you load it.
 
 ## After a failure
 
