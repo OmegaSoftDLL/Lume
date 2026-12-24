@@ -83,7 +83,7 @@ Trap_Ecall_Mret.
     `compiler/stage1/iapws_if97.src`: the basic equations of regions 1, 2, 3 and 5, the saturation line both ways (region 4), the
     boundary of regions 2 and 3, and `if97_props(t_k, p_mpa)`, which finds the region. The coefficients were read on 2026-12-24 from
     the release itself (R7-97(2012), iapws.org; the draft of region 2 made before had an error of transcription and was not
-    shipped). Oracle: every value the release prints for the verification of programs (tables 5, 15, 33, 35, 36, 42 and the
+    shipped). Oracle: every value the release prints for the verification of these equations (tables 5, 15, 33, 35, 36, 42 and the
     point of the B23 equation) to a part in a million; and the regions meet at their borders inside the differences the
     release allows. 24 tests, run on Windows and macOS. Not there: the supplementary equation of the metastable vapour, T(p,h) and
     T(p,s).

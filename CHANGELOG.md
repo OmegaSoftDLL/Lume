@@ -159,6 +159,7 @@ From the audit of the commands (ledger 550), run on Windows:
 - The certificate kernel reads a `match` whose arms are each on a line of its own, and the names of types and lists beside a parameter (ledger 772): a law over a list or an enum written that way is bound to its source by `lume verify-cert --check-source` and by `lume build --cert`; before, only the form in braces was, and the certificate was refused with [K0014].
 - The certificate kernel refuses a term marked `"checked":false` beside a status that says proven (ledger 773).
 - `lume safety-envelope` on Windows (776): `--ltv build/bin/ltv` finds `ltv.exe`, `--split` writes channel A as `channel_a_x86_64.exe` too, and `lume smt-cert-gate` runs there.
+- `pub extern "c" fn NAME(..) -> T` without a body is a function of C that other modules see (775); it was built as an export and ended in [L0001].
 - std/iapws_if97 has the five regions of IAPWS-IF97 (ledger 54, 522): `if97_props(t_k, p_mpa)` finds the region and answers the volume, the enthalpy, the energy, the entropy, the heat capacity and the speed of sound of water and steam up to 2273.15 K and 100 MPa; `if97_psat` and `if97_tsat` are the saturation line. It had region 1 only.
 - `lume build`: a program whose assembly has no `_start` says how much the compiler wrote and where the text is (ledger 686).
 
