@@ -28,7 +28,7 @@ A document that is not well formed is refused, with the line and the column (cou
 - **Any DTD** (`<!DOCTYPE`), and so every entity a document declares: no file or address is opened (XXE), nothing grows without end (billion
   laughs). `&amp; &lt; &gt; &quot; &apos;` and `&#..;` are read.
 - An encoding that is not UTF-8, and XML 1.1.
-- More than the limits: 4 MiB, 100 levels, 200000 nodes, 64 attributes in an element, 128 namespaces in sight.
+- More than the limits: 4 MiB, 100 levels, 200000 nodes, 64 attributes in an element, 128 namespaces and 128 attributes `xml:..` in sight.
   `xml_parse_with(text, {xml_limits() with depth: 20})` changes them.
 
 ## Writing
