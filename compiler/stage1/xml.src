@@ -1,0 +1,553 @@
+## xml.src -- XML 1.0 with namespaces (`use std/xml`): a strict reader made for documents that come from strangers, a writer that escapes, and
+## the canonical forms that signatures are made over (Canonical XML 1.0 and Exclusive XML Canonicalization 1.0).
+##
+##   xml_parse(text) -> doc          {ok, err, line, col, root, before, after, text, nodes}. On an error ok is false, err says what and
+##                                   "line L, column C", and root is xml_none(). UTF-8 only. before and after: the comments and processing
+##                                   instructions outside the root. text: what was read, its line ends as "\n"; places in it are byte numbers
+##   xml_parse_with(text, limits)    {xml_limits() with depth: 20}: bytes (4194304), depth (100), nodes (200000: elements, texts, comments,
+##                                   instructions and attributes), attrs (64, of one element), scope (128 namespaces in sight)
+##   REFUSED, always: any <!DOCTYPE (so no entity of the document, no outside file, no "billion laughs"), an entity that is not one of the
+##   five of XML, another encoding, XML 1.1, a prefix nobody declared, an attribute twice (also by namespace), a character XML does not have.
+##
+##   A node is XmlElement(e), XmlText(s), XmlComment(s) or XmlPi(target, data). A CDATA section is text, and texts that touch are one.
+##   e: {name, prefix, uri, attrs: [{name, prefix, uri, value}], ns: [{p, u}] declared here, kids: [node], id: its number in the document}
+##   xml_kids(e) -> [e]              the elements inside e, one level
+##   xml_all(e, uri, name) -> [e]    those of that namespace and name; xml_deep(e, uri, name): at any depth, e itself too
+##   xml_child(e, uri, name) -> e    the first of them, or xml_none(); xml_found(e): is it there
+##   xml_is(e, uri, name)            is e that element. Always ask with the namespace: the prefix is the choice of who wrote the document
+##   xml_get(e, name) -> text        an attribute without prefix, "" when it is not there; xml_has(e, name); xml_get_ns(e, uri, name)
+##   xml_text(e) -> text             all the text inside e, in order, whole: a comment in the middle does not cut it
+##   xml_leaf(e)                     true when e has no element inside
+##   xml_place(doc, e) -> {line, col}
+##
+##   xml_el(name, attrs, kids) -> node     xml_el("a:b", [xml_at("xmlns:a", "urn:x"), xml_at("n", "1")], [xml_t("text")])
+##   xml_write(node) -> text               everything escaped; what XML cannot hold becomes U+FFFD. A name that is not one, a prefix that is not
+##                                         declared or an attribute twice stops the program. A node that was read may be written, also inside
+##                                         another: it takes the namespaces it needs with it. xml_write_doc(node): with <?xml ..?> in front
+##
+##   xml_c14n(e, o) -> text          the canonical form of e with all that is inside. o = xml_c14n_options() = {exclusive: true, comments:
+##                                   false, prefixes: Nil, skip: -1}; exclusive false: Canonical XML 1.0. prefixes: the PrefixList of
+##                                   InclusiveNamespaces, "#default" for the one without a name. skip: the number (id) of an element that is
+##                                   left out, as the enveloped signature is
+##   xml_c14n_doc(doc, o) -> text    of the whole document
+use text
+
+type XmlNode = enum XmlElement(any) | XmlText(str) | XmlComment(str) | XmlPi(str, str)
+
+fn xml_ns_xml() = "http://www.w3.org/XML/1998/namespace"
+priv fn xm_ns_xmlns() = "http://www.w3.org/2000/xmlns/"
+fn xml_limits() = {bytes: 4194304, depth: 100, nodes: 200000, attrs: 64, scope: 128}
+fn xml_none() = {name: "", prefix: "", uri: "", attrs: Nil, ns: Nil, scope: Nil, xa: Nil, kids: Nil, id: 0 - 1, at: 0, open: 0, shut: 0, stop: 0, known: true, depth: 0}
+fn xml_found(e) = e.id >= 0
+
+## --- characters -----------------------------------------------------------------------------------------------------------
+priv fn xm_b(s, i) = if i < count(s) then ord_at(s, i) else 0 - 1
+priv fn xm_more(s, i) = let c = xm_b(s, i) in if c >= 128 and c < 192 then c - 128 else 0 - 1
+## the character at i as code * 8 + how many bytes; -1 for what is not UTF-8 in its one right form
+priv fn xm_cp(s, i) =
+    let c = ord_at(s, i) in
+    if c < 128 then
+        c * 8 + 1
+    else if c < 194 or c > 244 then
+        0 - 1
+    else if c < 224 then
+        (let a = xm_more(s, i + 1) in if a < 0 then 0 - 1 else ((c - 192) * 64 + a) * 8 + 2)
+    else if c < 240 then
+        let a = xm_more(s, i + 1) in
+        let b = xm_more(s, i + 2) in
+        let v = (c - 224) * 4096 + a * 64 + b in
+        if a < 0 or b < 0 or v < 2048 then 0 - 1 else v * 8 + 3
+    else
+        let a = xm_more(s, i + 1) in
+        let b = xm_more(s, i + 2) in
+        let d = xm_more(s, i + 3) in
+        let v = (c - 240) * 262144 + a * 4096 + b * 64 + d in
+        if a < 0 or b < 0 or d < 0 or v < 65536 or v > 1114111 then 0 - 1 else v * 8 + 4
+## Char of XML 1.0
+fn xml_char(c: int) -> bool = c >= 32 and c <= 55295 or c == 9 or c == 10 or c == 13 or c >= 57344 and c <= 65533 or c >= 65536 and c <= 1114111
+## the first place that holds no character of XML; -1: none
+priv fn xm_bad(s, i, n) =
+    if i >= n then
+        0 - 1
+    else
+        let c = ord_at(s, i) in
+        if c >= 32 and c < 128 or c == 10 or c == 9 or c == 13 then
+            xm_bad(s, i + 1, n)
+        else
+            let v = xm_cp(s, i) in
+            if v < 0 or not xml_char(v / 8) then i else xm_bad(s, i + v % 8, n)
+priv fn xm_in(c, a, b) = c >= a and c <= b
+priv fn xm_start(c) = xm_in(c, 97, 122) or xm_in(c, 65, 90) or c == 95 or c >= 192 and (xm_in(c, 192, 214) or xm_in(c, 216, 246) or xm_in(c, 248, 767) or xm_in(c, 880, 893) or xm_in(c, 895, 8191) or xm_in(c, 8204, 8205) or xm_in(c, 8304, 8591) or xm_in(c, 11264, 12271) or xm_in(c, 12289, 55295) or xm_in(c, 63744, 64975) or xm_in(c, 65008, 65533) or xm_in(c, 65536, 983039))
+priv fn xm_part(c) = xm_start(c) or xm_in(c, 48, 57) or c == 45 or c == 46 or c == 183 or xm_in(c, 768, 879) or xm_in(c, 8255, 8256)
+## where the name without a colon that begins at i ends; i when there is none
+priv fn xm_nc(s, i, n, first) =
+    if i >= n then
+        i
+    else
+        let c = ord_at(s, i) in
+        if c < 128 then
+            (if xm_start(c) or not first and xm_part(c) then xm_nc(s, i + 1, n, false) else i)
+        else
+            let v = xm_cp(s, i) in
+            if v > 0 and (xm_start(v / 8) or not first and xm_part(v / 8)) then xm_nc(s, i + v % 8, n, false) else i
+## a name with at most one colon: where it ends, or i
+priv fn xm_name(s, i, n) =
+    let a = xm_nc(s, i, n, true) in
+    if a == i or xm_b(s, a) != 58 then a else let b = xm_nc(s, a + 1, n, true) in if b == a + 1 or xm_b(s, b) == 58 then i else b
+fn xml_name_ok(q: str) -> bool = count(q) > 0 and xm_name(q, 0, count(q)) == count(q)
+## a name with no colon, as an ID must be (NCName)
+fn xml_id_ok(s: str) -> bool = count(s) > 0 and xm_nc(s, 0, count(s), true) == count(s)
+priv fn xm_ws(s, i) = let c = xm_b(s, i) in if c == 32 or c == 10 or c == 9 or c == 13 then xm_ws(s, i + 1) else i
+
+## --- pieces of the reader: {at, why, ..}; why "" when it went well, else at is where it did not ------------------------------
+priv fn xm_no(at, why) = {at: at, why: why, t: ""}
+priv fn xm_yes(at, t) = {at: at, why: "", t: t}
+priv fn xm_digit(c, hex) = if c >= 48 and c <= 57 then c - 48 else if not hex then 0 - 1 else if c >= 97 and c <= 102 then c - 87 else if c >= 65 and c <= 70 then c - 55 else 0 - 1
+## &#..; : the code, or -1. More than a character can have ends it: a long row of digits is not computed
+priv fn xm_num(s, i, e, hex, acc) = if i >= e then acc else let d = xm_digit(ord_at(s, i), hex) in if d < 0 or acc > 1114111 then 0 - 1 else xm_num(s, i + 1, e, hex, acc * (if hex then 16 else 10) + d)
+priv fn xm_semi(s, i, k) = if k == 0 or i >= count(s) then 0 - 1 else if ord_at(s, i) == 59 then i else xm_semi(s, i + 1, k - 1)
+## what begins with & at i; at of the answer is after the ;
+priv fn xm_ref(s, i) =
+    let e = xm_semi(s, i + 1, 64) in
+    let w = (if e < 0 then "" else slice(s, i + 1, e)) in
+    if e < 0 then xm_no(i, "a '&' that begins no reference: write &amp;")
+    else if w == "amp" then xm_yes(e + 1, "&")
+    else if w == "lt" then xm_yes(e + 1, "<")
+    else if w == "gt" then xm_yes(e + 1, ">")
+    else if w == "quot" then xm_yes(e + 1, "\"")
+    else if w == "apos" then xm_yes(e + 1, "'")
+    else if xm_b(w, 0) == 35 then
+        let hex = xm_b(w, 1) == 120 in
+        let from = (if hex then 2 else 1) in
+        let c = (if count(w) <= from then 0 - 1 else xm_num(w, from, count(w), hex, 0)) in
+        if xml_char(c) then xm_yes(e + 1, utf8_chr(c)) else xm_no(i, "a reference to a character XML does not have")
+    else if xml_name_ok(w) then xm_no(i, "the entity '" + w + "' is not one of XML, and no document may declare its own here")
+    else xm_no(i, "a '&' that begins no reference: write &amp;")
+## the first of & (and, in an attribute, tab and line end) from i on
+priv fn xm_spec(s, i, e, attr) = if i >= e then e else let c = ord_at(s, i) in if c == 38 or attr and (c == 10 or c == 9) then i else xm_spec(s, i + 1, e, attr)
+priv fn xm_undo(s, i, e, attr) = let k = xm_spec(s, i, e, attr) in if k == e then xm_yes(e, slice(s, i, e)) else xm_undo2(s, i, k, e, attr, strb_new())
+priv fn xm_undo2(s, i, k, e, attr, b) =
+    if k >= e then
+        xm_yes(e, strb_text(strb_add(b, slice(s, i, e))))
+    else
+        let b1 = strb_add(b, slice(s, i, k)) in
+        if ord_at(s, k) != 38 then
+            xm_undo2(s, k + 1, xm_spec(s, k + 1, e, attr), e, attr, strb_add(b1, " "))
+        else
+            let r = xm_ref(s, k) in
+            if r.why != "" then r
+            else if r.at > e then xm_no(k, "a '&' that begins no reference: write &amp;")
+            else xm_undo2(s, r.at, xm_spec(s, r.at, e, attr), e, attr, strb_add(b1, r.t))
+## where the text that begins at `from` ends (the next <, or the end); a "]]>" in it: - its place - 1
+priv fn xm_run(s, i, n, from) =
+    if i >= n then
+        n
+    else
+        let c = ord_at(s, i) in
+        if c == 60 then i
+        else if c == 62 and i - 2 >= from and ord_at(s, i - 1) == 93 and ord_at(s, i - 2) == 93 then 0 - (i - 2) - 1
+        else xm_run(s, i + 1, n, from)
+priv fn xm_quote(s, i, q) = if i >= count(s) then 0 - 1 else let c = ord_at(s, i) in if c == q then i else if c == 60 then 0 - 1 - i else xm_quote(s, i + 1, q)
+priv fn xm_begins(s, i, w) = i + count(w) <= count(s) and slice(s, i, i + count(w)) == w
+## <!-- at i
+priv fn xm_comment(s, i) =
+    let e = str_find(s, "--", i + 4) in
+    if e < 0 then xm_no(i, "a comment that does not end")
+    else if xm_b(s, e + 2) != 62 then xm_no(e, "'--' inside a comment")
+    else xm_yes(e + 3, slice(s, i + 4, e))
+priv fn xm_lowxml(w) = count(w) == 3 and bit_or(ord_at(w, 0), 32) == 120 and bit_or(ord_at(w, 1), 32) == 109 and bit_or(ord_at(w, 2), 32) == 108
+## <?target data?> at i: t is the target, d the data
+priv fn xm_pi(s, i) =
+    let a = xm_nc(s, i + 2, count(s), true) in
+    let e = str_find(s, "?>", a) in
+    let w = xm_ws(s, a) in
+    if a == i + 2 then {at: i, why: "an instruction without a name", t: "", d: ""}
+    else if xm_lowxml(slice(s, i + 2, a)) then {at: i, why: "<?xml ..?> may only be the first thing of a document", t: "", d: ""}
+    else if e < 0 then {at: i, why: "an instruction that does not end", t: "", d: ""}
+    else if e != a and w == a then {at: a, why: "a character that no name has", t: "", d: ""}
+    else {at: e + 2, why: "", t: slice(s, i + 2, a), d: if w >= e then "" else slice(s, w, e)}
+
+## --- names and their namespaces ---------------------------------------------------------------------------------------------
+priv fn xm_look(sc, p) = match sc
+    Nil        => ""
+    Cons(h, t) => if h.p == p then h.u else xm_look(t, p)
+priv fn xm_len(xs, k) = match xs
+    Nil        => k
+    Cons(h, t) => xm_len(t, k + 1)
+priv fn xm_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => xm_rev(t, Cons(h, acc))
+priv fn xm_join(a, b) = xm_onto(xm_rev(a, Nil), b)
+priv fn xm_onto(r, b) = match r
+    Nil        => b
+    Cons(h, t) => xm_onto(t, Cons(h, b))
+priv fn xm_colon(q) = let i = str_find(q, ":", 0) in if i < 0 then {p: "", n: q} else {p: slice(q, 0, i), n: slice(q, i + 1, count(q))}
+## the attributes of a tag as written, in order: [{q, v, at}]
+priv fn xm_attrs(s, i, k, acc) =
+    let w = xm_ws(s, i) in
+    let c = xm_b(s, w) in
+    if c == 62 or c == 47 then
+        {at: w, why: "", l: xm_rev(acc, Nil)}
+    else if c < 0 then
+        {at: w, why: "the document ends inside a tag", l: Nil}
+    else if w == i then
+        {at: i, why: "a space, '>' or '/>' is expected here", l: Nil}
+    else if k == 0 then
+        {at: w, why: "more attributes in one element than the limit", l: Nil}
+    else
+        let e = xm_name(s, w, count(s)) in
+        let q = xm_ws(s, e) in
+        let v = xm_ws(s, q + 1) in
+        let d = xm_b(s, v) in
+        if e == w then
+            {at: w, why: "the name of an attribute is expected here", l: Nil}
+        else if xm_b(s, q) != 61 or d != 34 and d != 39 then
+            {at: q, why: "an attribute is written name=\"value\"", l: Nil}
+        else
+            let z = xm_quote(s, v + 1, d) in
+            if z == 0 - 1 then {at: v, why: "the value of an attribute that does not end", l: Nil}
+            else if z < 0 then {at: 0 - 1 - z, why: "'<' in the value of an attribute: write &lt;", l: Nil}
+            else
+                let t = xm_undo(s, v + 1, z, true) in
+                if t.why != "" then {at: t.at, why: t.why, l: Nil} else xm_attrs(s, z + 1, k - 1, Cons({q: slice(s, w, e), v: t.t, at: w}, acc))
+priv fn xm_atq(xs, q) = match xs
+    Nil        => 0
+    Cons(h, t) => if h.q == q then h.at else xm_atq(t, q)
+priv fn xm_hasq(xs, q) = match xs
+    Nil        => false
+    Cons(h, t) => h.q == q or xm_hasq(t, q)
+priv fn xm_nsbad(q, p, v) =
+    if p == "xmlns" then "the prefix xmlns cannot be declared"
+    else if p == "xml" then (if v == xml_ns_xml() then "" else "the prefix xml has one namespace and no other")
+    else if v == xml_ns_xml() or v == xm_ns_xmlns() then "a namespace that belongs to XML itself"
+    else if p != "" and v == "" then "a prefix cannot be undeclared"
+    else ""
+## the namespaces a tag declares: {why, at, ns}
+priv fn xm_decls(xs, seen, acc) = match xs
+    Nil        => {why: "", at: 0, ns: xm_rev(acc, Nil)}
+    Cons(h, t) =>
+        let c = xm_colon(h.q) in
+        let is = h.q == "xmlns" or c.p == "xmlns" in
+        let p = (if c.p == "xmlns" then c.n else "") in
+        let bad = (if is then xm_nsbad(h.q, p, h.v) else "") in
+        if xm_hasq(t, h.q) then {why: "the attribute '" + h.q + "' is there twice", at: xm_atq(t, h.q), ns: Nil}
+        else if bad != "" then {why: bad, at: h.at, ns: Nil}
+        else xm_decls(t, seen, if is then Cons({p: p, u: h.v}, acc) else acc)
+priv fn xm_hasa(xs, uri, name) = match xs
+    Nil        => false
+    Cons(h, t) => h.name == name and h.uri == uri or xm_hasa(t, uri, name)
+priv fn xm_plain(xs, sc, acc) = match xs
+    Nil        => {why: "", at: 0, l: xm_rev(acc, Nil)}
+    Cons(h, t) =>
+        let c = xm_colon(h.q) in
+        if h.q == "xmlns" or c.p == "xmlns" then
+            xm_plain(t, sc, acc)
+        else
+            let u = (if c.p == "" then "" else xm_look(sc, c.p)) in
+            if c.p != "" and u == "" then {why: "the prefix '" + c.p + "' is not declared", at: h.at, l: Nil}
+            else if c.p != "" and xm_hasa(acc, u, c.n) then {why: "the attribute '" + c.n + "' of one namespace is there twice", at: h.at, l: Nil}
+            else xm_plain(t, sc, Cons({name: c.n, prefix: c.p, uri: u, value: h.v}, acc))
+## the attributes xml:.. in effect inside an element: its own over those from outside
+priv fn xm_xml_of(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.uri == xml_ns_xml() then Cons(h, xm_xml_of(t)) else xm_xml_of(t)
+priv fn xm_over(mine, out) = match out
+    Nil        => mine
+    Cons(h, t) => if xm_hasa(mine, h.uri, h.name) then xm_over(mine, t) else Cons(h, xm_over(mine, t))
+## a start tag at i, in the scope sc: {at: after it, why, e, q, empty, n: how many attributes}
+priv fn xm_tag(s, i, lim, sc, xa, depth) =
+    let a = xm_name(s, i + 1, count(s)) in
+    let l = (if a == i + 1 then {at: i, why: "the name of an element is expected after '<'", l: Nil} else xm_attrs(s, a, lim.attrs, Nil)) in
+    let d = (if l.why != "" then {why: l.why, at: l.at, ns: Nil} else xm_decls(l.l, 0, Nil)) in
+    if d.why != "" then
+        xm_tno(d.at, d.why)
+    else
+        let sc1 = xm_join(d.ns, sc) in
+        let c = xm_colon(slice(s, i + 1, a)) in
+        let u = xm_look(sc1, c.p) in
+        let p = xm_plain(l.l, sc1, Nil) in
+        let empty = xm_b(s, l.at) == 47 in
+        if c.p == "xmlns" or c.p != "" and u == "" then xm_tno(i, if c.p == "xmlns" then "an element cannot have the prefix xmlns" else "the prefix '" + c.p + "' is not declared")
+        else if p.why != "" then xm_tno(p.at, p.why)
+        else if empty and xm_b(s, l.at + 1) != 62 then xm_tno(l.at, "'/' must be followed by '>'")
+        else if d.ns != Nil and xm_len(sc1, 0) > lim.scope then xm_tno(i, "more namespaces in sight than the limit")
+        else {at: if empty then l.at + 2 else l.at + 1, why: "", q: slice(s, i + 1, a), empty: empty, n: xm_len(l.l, 0), e: {name: c.n, prefix: c.p, uri: u, attrs: p.l, ns: d.ns, scope: sc1, xa: xa, kids: Nil, id: 0, at: i, open: l.at + 1, shut: l.at, stop: 0, known: true, depth: depth}}
+priv fn xm_tno(at, why) = {at: at, why: why, q: "", empty: false, n: 0, e: xml_none()}
+
+## --- the document ---------------------------------------------------------------------------------------------------------
+## the line and the column (characters) of a place
+priv fn xm_lc(s, i, at, line, col) = if i >= at or i >= count(s) then {line: line, col: col} else let c = ord_at(s, i) in if c == 10 then xm_lc(s, i + 1, at, line + 1, 1) else xm_lc(s, i + 1, at, line, if c >= 128 and c < 192 then col else col + 1)
+priv fn xm_fail(s, at, why) = let p = xm_lc(s, 0, at, 1, 1) in {ok: false, err: "line " + str(p.line) + ", column " + str(p.col) + ": " + why, line: p.line, col: p.col, root: xml_none(), before: Nil, after: Nil, text: s, nodes: 0}
+fn xml_place(doc, e) = xm_lc(doc.text, 0, e.at, 1, 1)
+## texts that touch become one; ks is in the wrong order, the answer in the right one
+priv fn xm_glue(ks, run, acc) = match ks
+    Nil        => xm_unrun(run, acc)
+    Cons(h, t) => match h
+        XmlText(x) => xm_glue(t, Cons(x, run), acc)
+        _          => xm_glue(t, Nil, Cons(h, xm_unrun(run, acc)))
+priv fn xm_unrun(run, acc) = match run
+    Nil        => acc
+    Cons(h, t) => let x = (if t == Nil then h else str_join(run, "")) in if x == "" then acc else Cons(XmlText(x), acc)
+priv fn xm_close(f, shut, stop) = XmlElement({f.e with kids: xm_glue(f.ks, Nil, Nil), shut: shut, stop: stop})
+## one step of the inside: i the place, up the elements that are open around f, f the one we are in, n how many nodes there are
+priv fn xm_go(s, lim, i, up, f, n) =
+    if i >= count(s) then
+        xm_fail(s, i, "the document ends inside <" + f.q + ">")
+    else if n > lim.nodes then
+        xm_fail(s, i, "more nodes than the limit")
+    else if ord_at(s, i) != 60 then
+        let e = xm_run(s, i, count(s), i) in
+        let t = (if e < 0 then xm_no(0 - e - 1, "']]>' in a text: write ]]&gt;") else xm_undo(s, i, e, false)) in
+        if t.why != "" then xm_fail(s, t.at, t.why) else xm_go(s, lim, e, up, {f with ks: Cons(XmlText(t.t), f.ks)}, n + 1)
+    else
+        let c = xm_b(s, i + 1) in
+        if c == 47 then
+            let a = i + 2 + count(f.q) in
+            let z = xm_ws(s, a) in
+            if not xm_begins(s, i + 2, f.q) or xm_b(s, z) != 62 then xm_fail(s, i, "</" + f.q + "> is expected here")
+            else match up
+                Nil        => xm_end(s, lim, z + 1, xm_close(f, i, z + 1), n)
+                Cons(g, t) => xm_go(s, lim, z + 1, t, {g with ks: Cons(xm_close(f, i, z + 1), g.ks)}, n)
+        else if c == 33 then
+            if xm_begins(s, i, "<!--") then
+                (let r = xm_comment(s, i) in if r.why != "" then xm_fail(s, r.at, r.why) else xm_go(s, lim, r.at, up, {f with ks: Cons(XmlComment(r.t), f.ks)}, n + 1))
+            else if xm_begins(s, i, "<![CDATA[") then
+                (let e = str_find(s, "]]>", i + 9) in if e < 0 then xm_fail(s, i, "a CDATA section that does not end") else xm_go(s, lim, e + 3, up, {f with ks: Cons(XmlText(slice(s, i + 9, e)), f.ks)}, n + 1))
+            else
+                xm_fail(s, i, "'<!' begins nothing that may be here")
+        else if c == 63 then
+            (let r = xm_pi(s, i) in if r.why != "" then xm_fail(s, r.at, r.why) else xm_go(s, lim, r.at, up, {f with ks: Cons(XmlPi(r.t, r.d), f.ks)}, n + 1))
+        else
+            let t = xm_tag(s, i, lim, f.e.scope, f.inner, f.e.depth + 1) in
+            let g = {q: t.q, e: {t.e with id: n}, ks: Nil, inner: if t.n == 0 then f.inner else xm_over(xm_xml_of(t.e.attrs), f.inner)} in
+            if t.why != "" then xm_fail(s, t.at, t.why)
+            else if t.e.depth > lim.depth then xm_fail(s, i, "elements inside elements deeper than the limit")
+            else if t.empty then xm_go(s, lim, t.at, up, {f with ks: Cons(xm_close(g, t.at, t.at), f.ks)}, n + 1 + t.n)
+            else xm_go(s, lim, t.at, Cons(f, up), g, n + 1 + t.n)
+## comments, instructions and white space outside the root: {at, why, l}
+priv fn xm_misc(s, i, acc) =
+    let w = xm_ws(s, i) in
+    if xm_begins(s, w, "<!--") then
+        (let r = xm_comment(s, w) in if r.why != "" then {at: r.at, why: r.why, l: Nil} else xm_misc(s, r.at, Cons(XmlComment(r.t), acc)))
+    else if xm_begins(s, w, "<?") then
+        (let r = xm_pi(s, w) in if r.why != "" then {at: r.at, why: r.why, l: Nil} else xm_misc(s, r.at, Cons(XmlPi(r.t, r.d), acc)))
+    else
+        {at: w, why: "", l: xm_rev(acc, Nil)}
+priv fn xm_end(s, lim, i, root, n) =
+    let m = xm_misc(s, i, Nil) in
+    if m.why != "" then xm_fail(s, m.at, m.why)
+    else if m.at < count(s) then xm_fail(s, m.at, "something after the end of the document")
+    else match root
+        XmlElement(e) => {ok: true, err: "", line: 0, col: 0, root: e, before: Nil, after: m.l, text: s, nodes: n}
+        _             => xm_fail(s, i, "no element")
+priv fn xm_low(s, i, acc) = if i >= count(s) then acc else let c = ord_at(s, i) in xm_low(s, i + 1, acc + chr(if c >= 65 and c <= 90 then c + 32 else c))
+## <?xml version="1.0" encoding="UTF-8" standalone="yes"?> at i: {at, why}
+priv fn xm_decl(s, i) =
+    let e = str_find(s, "?>", i) in
+    let l = (if e < 0 then {at: i, why: "<?xml that does not end", l: Nil} else xm_attrs(slice(s, 0, e) + ">", i + 5, 3, Nil)) in
+    if l.why != "" then xm_no(l.at, l.why) else let why = xm_declbad(l.l, 0) in if l.at != e then xm_no(l.at, "<?xml that is not well written") else if why != "" then xm_no(i, why) else xm_yes(e + 2, "")
+priv fn xm_declbad(l, k) = match l
+    Nil        => if k == 0 then "<?xml without a version" else ""
+    Cons(h, t) =>
+        if k == 0 then (if h.q != "version" then "<?xml begins with its version" else if h.v != "1.0" then "only XML 1.0 is read" else xm_declbad(t, 1))
+        else if k == 1 and h.q == "encoding" then (let v = xm_low(slice(h.v, 0, 20), 0, "") in if v == "utf-8" or v == "utf8" or v == "us-ascii" then xm_declbad(t, 2) else "only UTF-8 is read, and this says it is another encoding")
+        else if k <= 2 and h.q == "standalone" then (if h.v == "yes" or h.v == "no" then xm_declbad(t, 3) else "standalone is yes or no")
+        else "<?xml has version, encoding and standalone, in this order"
+priv fn xm_f0(e) = {q: "", e: e, ks: Nil, inner: Nil}
+fn xml_parse(text) = xml_parse_with(text, xml_limits())
+fn xml_parse_with(text, lim) =
+    if count(text) > lim.bytes then
+        xm_fail("", 0, "a document of more bytes than the limit")
+    else
+        let s0 = (if xm_begins(text, 0, "\xEF\xBB\xBF") then slice(text, 3, count(text)) else text) in
+        let s = (if str_find(s0, "\r", 0) < 0 then s0 else str_replace(str_replace(s0, "\r\n", "\n"), "\r", "\n")) in
+        let bad = xm_bad(s, 0, count(s)) in
+        let d = (if bad < 0 and xm_begins(s, 0, "<?xml") and (let c = xm_b(s, 5) in c == 32 or c == 10 or c == 9) then xm_decl(s, 0) else xm_yes(0, "")) in
+        let m = (if bad < 0 and d.why == "" then xm_misc(s, d.at, Nil) else {at: d.at, why: d.why, l: Nil}) in
+        if bad >= 0 then xm_fail(s, bad, "a byte that is not UTF-8, or a character XML does not have")
+        else if m.why != "" then xm_fail(s, m.at, m.why)
+        else if m.at >= count(s) then xm_fail(s, m.at, "no element")
+        else if xm_begins(s, m.at, "<!DOCTYPE") then xm_fail(s, m.at, "a document with a DTD (<!DOCTYPE) is refused")
+        else if ord_at(s, m.at) != 60 then xm_fail(s, m.at, "text outside the root element")
+        else
+            let t = xm_tag(s, m.at, lim, [{p: "xml", u: xml_ns_xml()}], Nil, 1) in
+            let f = {q: t.q, e: t.e, ks: Nil, inner: xm_xml_of(t.e.attrs)} in
+            if t.why != "" then xm_fail(s, t.at, t.why)
+            else
+                let r = (if t.empty then xm_end(s, lim, t.at, xm_close(f, t.at, t.at), 1 + t.n) else xm_go(s, lim, t.at, Nil, f, 1 + t.n)) in
+                {r with before: if r.ok then m.l else Nil}
+
+## --- looking ---------------------------------------------------------------------------------------------------------------
+fn xml_is(e, uri, name) = e.id >= 0 and e.name == name and e.uri == uri
+priv fn xm_els(ks, acc) = match ks
+    Nil        => xm_rev(acc, Nil)
+    Cons(h, t) => match h
+        XmlElement(e) => xm_els(t, Cons(e, acc))
+        _             => xm_els(t, acc)
+fn xml_kids(e) = xm_els(e.kids, Nil)
+priv fn xm_of(es, uri, name, acc) = match es
+    Nil        => xm_rev(acc, Nil)
+    Cons(h, t) => xm_of(t, uri, name, if xml_is(h, uri, name) then Cons(h, acc) else acc)
+fn xml_all(e, uri, name) = xm_of(xml_kids(e), uri, name, Nil)
+fn xml_child(e, uri, name) = match xml_all(e, uri, name)
+    Nil        => xml_none()
+    Cons(h, t) => h
+fn xml_deep(e, uri, name) = xm_rev(xm_deep1(e, uri, name, Nil), Nil)
+priv fn xm_deep1(e, uri, name, acc) = xm_deepk(xml_kids(e), uri, name, if xml_is(e, uri, name) then Cons(e, acc) else acc)
+priv fn xm_deepk(es, uri, name, acc) = match es
+    Nil        => acc
+    Cons(h, t) => xm_deepk(t, uri, name, xm_deep1(h, uri, name, acc))
+priv fn xm_geta(xs, uri, name) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.name == name and h.uri == uri then h.value else xm_geta(t, uri, name)
+fn xml_get(e, name) = xm_geta(e.attrs, "", name)
+fn xml_get_ns(e, uri, name) = xm_geta(e.attrs, uri, name)
+fn xml_has(e, name) = xm_hasa(e.attrs, "", name)
+fn xml_leaf(e) = xml_kids(e) == Nil
+fn xml_text(e) = strb_text(xm_txt(e.kids, strb_new()))
+priv fn xm_txt(ks, b) = match ks
+    Nil        => b
+    Cons(h, t) => match h
+        XmlText(x)    => xm_txt(t, strb_add(b, x))
+        XmlElement(e) => xm_txt(t, xm_txt(e.kids, b))
+        _             => xm_txt(t, b)
+
+## --- escaping --------------------------------------------------------------------------------------------------------------
+priv fn xm_ent(c, attr) =
+    if c > 62 then ""
+    else if c == 38 then "&amp;"
+    else if c == 60 then "&lt;"
+    else if c == 13 then "&#xD;"
+    else if attr then (if c == 34 then "&quot;" else if c == 9 then "&#x9;" else if c == 10 then "&#xA;" else "")
+    else if c == 62 then "&gt;"
+    else ""
+priv fn xm_esc(b, s, attr, from, i) =
+    if i >= count(s) then
+        strb_add(b, if from == 0 then s else slice(s, from, i))
+    else
+        let w = xm_ent(ord_at(s, i), attr) in
+        if w == "" then xm_esc(b, s, attr, from, i + 1) else xm_esc(strb_add(strb_add(b, slice(s, from, i)), w), s, attr, i + 1, i + 1)
+## bytes that XML cannot hold as U+FFFD
+priv fn xm_fix(s) = let k = xm_bad(s, 0, count(s)) in if k < 0 then s else xm_fix2(s, 0, k, strb_new())
+priv fn xm_fix2(s, i, k, b) =
+    if k < 0 then
+        strb_text(strb_add(b, slice(s, i, count(s))))
+    else
+        let v = xm_cp(s, k) in
+        let j = k + (if v < 0 then 1 else v % 8) in
+        xm_fix2(s, j, xm_bad(s, j, count(s)), strb_add(strb_add(b, slice(s, i, k)), "\xEF\xBF\xBD"))
+
+## --- canonical forms --------------------------------------------------------------------------------------------------------
+fn xml_c14n_options() = {exclusive: true, comments: false, prefixes: Nil, skip: 0 - 1}
+## before in the order of the bytes, which in UTF-8 is that of the characters
+priv fn xm_less(a, b, i) =
+    if i >= count(b) then false
+    else if i >= count(a) then true
+    else let x = ord_at(a, i) in let y = ord_at(b, i) in if x == y then xm_less(a, b, i + 1) else x < y
+priv fn xm_hasp(xs, p) = match xs
+    Nil        => false
+    Cons(h, t) => h.p == p or xm_hasp(t, p)
+priv fn xm_nsin(x, xs) = match xs
+    Nil        => [x]
+    Cons(h, t) => if xm_less(x.p, h.p, 0) then Cons(x, xs) else Cons(h, xm_nsin(x, t))
+priv fn xm_atin(x, xs) = match xs
+    Nil        => [x]
+    Cons(h, t) => if (if x.uri == h.uri then xm_less(x.name, h.name, 0) else xm_less(x.uri, h.uri, 0)) then Cons(x, xs) else Cons(h, xm_atin(x, t))
+priv fn xm_atsort(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => xm_atsort(t, xm_atin(h, acc))
+## the prefix p of e, put among those to be written when what e sees is not what the last written element around it said
+priv fn xm_see(p, sc, out, acc) =
+    let v = xm_look(sc, p) in
+    if p == "xml" or p != "" and v == "" or v == xm_look(out, p) or xm_hasp(acc, p) then acc else xm_nsin({p: p, u: v}, acc)
+priv fn xm_see_attrs(xs, sc, out, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => xm_see_attrs(t, sc, out, if h.prefix == "" then acc else xm_see(h.prefix, sc, out, acc))
+priv fn xm_see_names(xs, sc, out, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => xm_see_names(t, sc, out, xm_see(if h == "#default" then "" else h, sc, out, acc))
+priv fn xm_see_all(xs, sc, out, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => xm_see_all(t, sc, out, xm_see(h.p, sc, out, acc))
+priv fn xm_put_ns(b, xs) = match xs
+    Nil        => b
+    Cons(h, t) => xm_put_ns(strb_add(xm_esc(strb_add(strb_add(b, if h.p == "" then " xmlns" else " xmlns:" + h.p), "=\""), h.u, true, 0, 0), "\""), t)
+priv fn xm_q(p, n) = if p == "" then n else p + ":" + n
+priv fn xm_put_attrs(b, xs) = match xs
+    Nil        => b
+    Cons(h, t) => xm_put_attrs(strb_add(xm_esc(strb_add(strb_add(strb_add(b, " "), xm_q(h.prefix, h.name)), "=\""), h.value, true, 0, 0), "\""), t)
+priv fn xm_can(b, e, out, o, apex) =
+    let new = (if o.exclusive then xm_see_names(o.prefixes, e.scope, out, xm_see_attrs(e.attrs, e.scope, out, xm_see(e.prefix, e.scope, out, Nil))) else xm_see_all(if apex then e.scope else e.ns, e.scope, out, Nil)) in
+    let q = xm_q(e.prefix, e.name) in
+    let ats = (if apex and not o.exclusive then xm_over(e.attrs, e.xa) else e.attrs) in
+    let b1 = strb_add(xm_put_attrs(xm_put_ns(strb_add(strb_add(b, "<"), q), new), xm_atsort(ats, Nil)), ">") in
+    strb_add(strb_add(strb_add(xm_cank(b1, e.kids, xm_join(new, out), o), "</"), q), ">")
+priv fn xm_can1(b, k, out, o) = match k
+    XmlText(x)    => xm_esc(b, x, false, 0, 0)
+    XmlElement(e) => if e.id == o.skip then b else xm_can(b, e, out, o, false)
+    XmlComment(x) => if o.comments then strb_add(strb_add(strb_add(b, "<!--"), x), "-->") else b
+    XmlPi(t, d)   => strb_add(strb_add(strb_add(b, "<?"), if d == "" then t else t + " " + d), "?>")
+priv fn xm_cank(b, ks, out, o) = match ks
+    Nil        => b
+    Cons(h, t) => xm_cank(xm_can1(b, h, out, o), t, out, o)
+fn xml_c14n(e, o) = strb_text(xm_can(strb_new(), e, Nil, o, true))
+priv fn xm_shown(k, o) = match k
+    XmlComment(x) => o.comments
+    _             => true
+priv fn xm_side(b, ks, o, after) = match ks
+    Nil        => b
+    Cons(h, t) => if not xm_shown(h, o) then xm_side(b, t, o, after) else xm_side(if after then xm_can1(strb_add(b, "\n"), h, Nil, o) else strb_add(xm_can1(b, h, Nil, o), "\n"), t, o, after)
+fn xml_c14n_doc(doc, o) = strb_text(xm_side(xm_can(xm_side(strb_new(), doc.before, o, false), doc.root, Nil, o, true), doc.after, o, true))
+
+## --- writing ----------------------------------------------------------------------------------------------------------------
+fn xml_at(name, value) = {q: name, v: value, at: 0}
+fn xml_t(s) = XmlText(s)
+priv fn xm_names_ok(xs) = match xs
+    Nil        => ""
+    Cons(h, t) => if xml_name_ok(h.q) then xm_names_ok(t) else h.q
+priv fn xm_made(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => let c = xm_colon(h.q) in if h.q == "xmlns" or c.p == "xmlns" then xm_made(t) else Cons({name: c.n, prefix: c.p, uri: "", value: h.v}, xm_made(t))
+fn xml_el(name, attrs, kids) =
+    let bad = xm_names_ok(attrs) in
+    let d = xm_decls(attrs, 0, Nil) in
+    let c = xm_colon(name) in
+    if not xml_name_ok(name) or bad != "" then ctfail("xml: not a name: " + slice(if xml_name_ok(name) then bad else name, 0, 60) + "\n")
+    else if d.why != "" then ctfail("xml: <" + name + ">: " + d.why + "\n")
+    else XmlElement({xml_none() with name: c.n, prefix: c.p, attrs: xm_made(attrs), ns: d.ns, kids: kids, known: false})
+## what a node that was read needs and the place where it is written does not have
+priv fn xm_need(p, u, sc, acc) = if p == "xml" or xm_hasp(acc, p) or xm_look(sc, p) == u then acc else Cons({p: p, u: u}, acc)
+priv fn xm_needs(xs, sc, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => xm_needs(t, sc, if h.prefix == "" then acc else xm_need(h.prefix, h.uri, sc, acc))
+priv fn xm_unknown(e, xs, sc) =
+    if e.prefix != "" and e.prefix != "xml" and xm_look(sc, e.prefix) == "" then e.prefix
+    else xm_unk2(xs, sc)
+priv fn xm_unk2(xs, sc) = match xs
+    Nil        => ""
+    Cons(h, t) => if h.prefix != "" and h.prefix != "xml" and xm_look(sc, h.prefix) == "" then h.prefix else xm_unk2(t, sc)
+priv fn xm_fixed(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({h with value: xm_fix(h.value)}, xm_fixed(t))
+priv fn xm_nsfixed(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({p: h.p, u: xm_fix(h.u)}, xm_nsfixed(t))
+priv fn xm_wel(b, e, out) =
+    let sc = xm_join(e.ns, out) in
+    let extra = (if e.known then xm_needs(e.attrs, sc, xm_need(e.prefix, e.uri, sc, Nil)) else Nil) in
+    let un = (if e.known then "" else xm_unknown(e, e.attrs, sc)) in
+    if un != "" then ctfail("xml: the prefix '" + un + "' is not declared: xml_at(\"xmlns:" + un + "\", the namespace)\n")
+    else
+        let q = xm_q(e.prefix, e.name) in
+        let b1 = xm_put_attrs(xm_put_ns(strb_add(strb_add(b, "<"), q), xm_nsfixed(xm_join(e.ns, extra))), xm_fixed(e.attrs)) in
+        if e.kids == Nil then strb_add(b1, "/>") else strb_add(strb_add(strb_add(xm_wks(strb_add(b1, ">"), e.kids, xm_join(extra, sc)), "</"), q), ">")
+priv fn xm_wks(b, ks, out) = match ks
+    Nil        => b
+    Cons(h, t) => xm_wks(xm_w1(b, h, out), t, out)
+priv fn xm_w1(b, k, out) = match k
+    XmlText(x)    => xm_esc(b, xm_fix(x), false, 0, 0)
+    XmlElement(e) => xm_wel(b, e, out)
+    XmlComment(x) => if str_find(x + "-", "--", 0) >= 0 then ctfail("xml: '--' in a comment\n") else strb_add(strb_add(strb_add(b, "<!--"), xm_fix(x)), "-->")
+    XmlPi(t, d)   => if not xml_id_ok(t) or xm_lowxml(t) or str_find(d, "?>", 0) >= 0 then ctfail("xml: an instruction that cannot be written\n") else strb_add(strb_add(strb_add(b, "<?"), if d == "" then t else t + " " + xm_fix(d)), "?>")
+fn xml_write(node) = strb_text(xm_w1(strb_new(), node, [{p: "xml", u: xml_ns_xml()}]))
+fn xml_write_doc(node) = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" + xml_write(node)
