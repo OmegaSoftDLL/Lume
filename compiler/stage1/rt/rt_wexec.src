@@ -1,0 +1,584 @@
+## rt_wexec.src - the executor of WebAssembly: the part of std/wasmrun that runs the code it made (rt_lume_wexec: only a program that uses that module gets
+## it). std/wasmrun reads a module, checks it whole, and writes each function as a row of instructions for the machine below; nothing here checks
+## the code again, so the two words of this file are `unsafe` and only std/wasmrun calls them.
+##
+## One instruction is one step routine (__rt_st_..., see rw_isstep in 05_codegen.src): the word at p is the address of its routine, its fields follow. The
+## five values that stay in registers: p the instruction, f the frame of the function (its parameters, its locals, then its operands, 8 bytes each),
+## m the memory of the instance, s its size in bytes, c the context. An i32 or an f32 is the low half of its place; the high half says nothing.
+##   context: 0 fuel | 8 p | 16 f | 24 m | 32 s | 40 top of the calls | 48 end of the calls | 56 end of the frames | 64 the code | 72 the globals
+##            80 where each global of the instance is | 88 the tables (address, size) | 96 the functions of the store (type, instance, place in the code)
+##            104 this instance | 112, 120 what is asked | 128 the types of the module in the store
+##   a call pushes 16 bytes (where to go on, the frame); the frame of the function called begins at its first argument
+## The machine never calls Lume code and never makes a value: whatever needs more ends it with a number, p and f in the context, and it goes on when
+## it is entered again. 0 the function ended | 1 no fuel for this instruction (what it wants in 112) | 2 a function of the host (112 which, 120
+## the place of the arguments from f) | 3 the same, through a table (112 its number in the store) | 4 another request | 16 .. a trap:
+##   16 divide by zero, 17 integer overflow, 18 undefined element, 19 out of bounds memory access, 20 uninitialized element, 21 indirect call type mismatch,
+##   22 invalid conversion to integer, 23 unreachable, 24 call stack exhausted
+
+fn __lume_wx_run(b) = let n = rtb_ck(b) in mkint(__rt_wx_go(b + 8))
+fn __rt_wx_go(c) = __rt_wx_in(load64(c + 8), load64(c + 16), load64(c + 24), load64(c + 32), c)
+fn __rt_wx_in(p, f, m, s, c) = step(p, f, m, s, c)
+## what a step writes before it ends the machine
+fn __rt_wx_sv(c, p, f, k) =
+    let a = store64(c + 8, p) in
+    let b = store64(c + 16, f) in
+    k
+fn __rt_wx_out(c, p, f, k, a, b) =
+    let x = store64(c + 112, a) in
+    let y = store64(c + 120, b) in
+    __rt_wx_sv(c, p, f, k)
+
+## --- the parts of the steps ---------------------------------------------------------------------------------------------
+## the operand whose place is the field at o, as 32 bits (zeros above) and as 64; the low half with its sign; the order of numbers without a sign
+fn __rt_xm_w4(o) = load32(f + load32(p + o))
+fn __rt_xm_w8(o) = load64(f + load32(p + o))
+fn __rt_xm_wsx(v) = bit_shr(bit_shl(v, 32), 32)
+fn __rt_xm_wu(v) = bit_xor(v, bit_shl(1, 63))
+## the answer goes to the place of the field at 8, and the next step
+fn __rt_xm_wput(v) = let z = store64(f + load32(p + 8), v) in step(p + 24, f, m, s, c)
+fn __rt_xm_wput1(v) = let z = store64(f + load32(p + 8), v) in step(p + 16, f, m, s, c)
+## a step that changes the way pays, in the field at o, for the instructions before it
+fn __rt_xm_wsv(k) = let x = store64(c + 8, p) in let y = store64(c + 16, f) in step_out(k)
+fn __rt_xm_wpoor(o) = let x = store64(c + 112, load32(p + o)) in __rt_xm_wsv(1)
+fn __rt_xm_wpay(o, e) = let u = load64(c) - load32(p + o) in if u < 0 then __rt_xm_wpoor(o) else let z = store64(c, u) in e
+fn __rt_xm_wbr(t, n) = __rt_xm_wpay(12, if t then step(p + load64(p + 16), f, m, s, c) else step(p + n, f, m, s, c))
+
+## --- the work of the rarer steps ----------------------------------------------------------------------------------------
+fn __rt_wx_rol4(x, k) = let n = bit_and(k, 31) in bit_or(bit_shl(x, n), bit_shru(x, 32 - n))
+fn __rt_wx_rol8(x, k) = let n = bit_and(k, 63) in bit_or(bit_shl(x, n), bit_shru(x, bit_and(0 - n, 63)))
+fn __rt_wx_clz4(x) = if x == 0 then 32 else clz64(x) - 32
+fn __rt_wx_clz8(x) = if x == 0 then 64 else clz64(x)
+fn __rt_wx_ctz(x, n) = if x == 0 then n else 63 - clz64(bit_and(x, 0 - x))
+fn __rt_wx_pop(x) =
+    let a = x - bit_and(bit_shru(x, 1), 6148914691236517205) in
+    let b = bit_and(a, 3689348814741910323) + bit_and(bit_shru(a, 2), 3689348814741910323) in
+    let d = bit_and(b + bit_shru(b, 4), 1085102592571150095) in
+    bit_shru(d * 72340172838076673, 56)
+## the division of numbers without a sign, with the machine's division of numbers with one
+fn __rt_wx_udiv(a, b) =
+    if b < 0 then
+        if bit_xor(a, bit_shl(1, 63)) >= bit_xor(b, bit_shl(1, 63)) then 1 else 0
+    else if a >= 0 then
+        a / b
+    else
+        let q = bit_shl(bit_shru(a, 1) / b, 1) in
+        let r = a - q * b in
+        if bit_xor(r, bit_shl(1, 63)) >= bit_xor(b, bit_shl(1, 63)) then q + 1 else q
+fn __rt_wx_urem(a, b) = a - __rt_wx_udiv(a, b) * b
+## without a branch on what is asked
+fn __rt_wx_pick(t, a, b) = let k = bit_shr(0 - t, 63) in bit_or(bit_and(a, k), bit_and(b, bit_xor(k, 0 - 1)))
+fn __rt_wx_zero(p, e) = if p >= e then 0 else let z = store64(p, 0) in __rt_wx_zero(p + 8, e)
+fn __rt_wx_fill(p, v, n) = __rt_wx_fill8(p, v * 72340172838076673, p + n)
+fn __rt_wx_fill8(p, w, e) =
+    if p + 8 <= e then
+        let z = store64(p, w) in
+        __rt_wx_fill8(p + 8, w, e)
+    else if p < e then
+        let z = store8(p, w) in
+        __rt_wx_fill1(p + 1, w, e)
+    else
+        0
+fn __rt_wx_fill1(p, w, e) = if p >= e then 0 else let z = store8(p, w) in __rt_wx_fill1(p + 1, w, e)
+## n bytes from a to d; the two may cover each other
+fn __rt_wx_move(d, a, n) = if d <= a or d >= a + n then __rt_wx_up(d, a, a + n) else __rt_wx_down(d + n, a + n, a)
+fn __rt_wx_up(d, a, e) =
+    if a + 8 <= e then
+        let z = store64(d, load64(a)) in
+        __rt_wx_up(d + 8, a + 8, e)
+    else if a < e then
+        let z = store8(d, load8(a)) in
+        __rt_wx_up(d + 1, a + 1, e)
+    else
+        0
+fn __rt_wx_down(d, a, e) =
+    if a - 8 >= e then
+        let z = store64(d - 8, load64(a - 8)) in
+        __rt_wx_down(d - 8, a - 8, e)
+    else if a > e then
+        let z = store8(d - 1, load8(a - 1)) in
+        __rt_wx_down(d - 1, a - 1, e)
+    else
+        0
+
+## --- floating point, on the 64 bits of a double; an f32 is worked on as the double of the same value and rounded once ----------------------------
+fn __rt_wx_abs(x) = bit_and(x, 9223372036854775807)
+fn __rt_wx_sign(x) = bit_and(x, bit_shl(1, 63))
+fn __rt_wx_isnan(x) = if __rt_wx_abs(x) > 9218868437227405312 then 1 else 0
+## a whole number already (2^52 and more), an infinity or a NaN: as it is, a NaN made quiet
+fn __rt_wx_whole(x) = if __rt_wx_isnan(x) == 1 then bit_or(x, 2251799813685248) else x
+fn __rt_wx_near(x) = if __rt_wx_abs(x) >= 4841369599423283200 then __rt_wx_whole(x) else bit_or(fp_sub(fp_add(__rt_wx_abs(x), 4841369599423283200), 4841369599423283200), __rt_wx_sign(x))
+fn __rt_wx_floor(x) = if __rt_wx_abs(x) >= 4841369599423283200 then __rt_wx_whole(x) else let t = __rt_wx_near(x) in if fp_cmp(t, x) == 1 then fp_sub(t, 4607182418800017408) else t
+fn __rt_wx_ceil(x) = if __rt_wx_abs(x) >= 4841369599423283200 then __rt_wx_whole(x) else let t = __rt_wx_near(x) in if fp_cmp(t, x) == 0 - 1 then bit_or(fp_add(t, 4607182418800017408), __rt_wx_sign(x)) else t
+fn __rt_wx_trunc(x) = if x < 0 then __rt_wx_ceil(x) else __rt_wx_floor(x)
+fn __rt_wx_min(a, b) = let k = fp_cmp(a, b) in if k == 2 then fp_add(a, b) else if k == 0 then bit_or(a, b) else if k == 1 then b else a
+fn __rt_wx_max(a, b) = let k = fp_cmp(a, b) in if k == 2 then fp_add(a, b) else if k == 0 then bit_and(a, b) else if k == 1 then a else b
+## what becomes of the double x as a whole number of the kind k (0 i32, 1 u32, 2 i64, 3 u64): 0 it fits, 1 a NaN, 2 too low, 3 too high
+fn __rt_wx_trok(x, k) =
+    if __rt_wx_isnan(x) == 1 then
+        1
+    else if k == 2 then
+        (if fp_cmp(x, 0 - 4332462841530417152) == 0 - 1 then 2 else if fp_cmp(x, 4890909195324358656) >= 0 then 3 else 0)
+    else if fp_cmp(x, if k == 0 then 0 - 4476578029604175872 else 0 - 4616189618054758400) <= 0 then
+        2
+    else if fp_cmp(x, if k == 0 then 4746794007248502784 else if k == 1 then 4751297606875873280 else 4895412794951729152) >= 0 then
+        3
+    else
+        0
+fn __rt_wx_trv(x, k) = if k == 3 and fp_cmp(x, 4890909195324358656) >= 0 then bit_xor(fp_trunc(fp_sub(x, 4890909195324358656)), bit_shl(1, 63)) else fp_trunc(x)
+fn __rt_wx_trsat(x, k) =
+    let r = __rt_wx_trok(x, k) in
+    if r == 0 then
+        __rt_wx_trv(x, k)
+    else if r == 1 then
+        0
+    else if r == 2 then
+        (if k == 0 then 2147483648 else if k == 2 then bit_shl(1, 63) else 0)
+    else if k == 0 then
+        2147483647
+    else if k == 2 then
+        9223372036854775807
+    else
+        0 - 1
+fn __rt_wx_u2d(x) = if x >= 0 then fp_of_int(x) else let d = fp_of_int(bit_or(bit_shru(x, 1), bit_and(x, 1))) in fp_add(d, d)
+## to an f32 through a double without rounding twice: what does not fit in 53 bits is noted in one bit far below the last bit of the f32
+fn __rt_wx_i2f(x) = if x < 9007199254740992 and x > 0 - 9007199254740992 then fp_to32(fp_of_int(x)) else fp_to32(fp_of_int(bit_or(bit_and(x, 0 - 2048), if bit_and(x, 2047) == 0 then 0 else 2048)))
+fn __rt_wx_u2f(x) = if x >= 0 then __rt_wx_i2f(x) else let d = fp_of32(__rt_wx_i2f(bit_or(bit_shru(x, 1), bit_and(x, 1)))) in fp_to32(fp_add(d, d))
+
+## --- the steps ----------------------------------------------------------------------------------------------------------
+fn __rt_st_i4eq(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) == __rt_xm_w4(16))
+fn __rt_st_i4eqi(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) == load64(p + 16))
+fn __rt_st_bi4eq(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w4(8) == __rt_xm_w4(24), 32)
+fn __rt_st_bi4eqi(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w4(8) == load64(p + 24), 32)
+fn __rt_st_i4ne(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) != __rt_xm_w4(16))
+fn __rt_st_i4nei(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) != load64(p + 16))
+fn __rt_st_bi4ne(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w4(8) != __rt_xm_w4(24), 32)
+fn __rt_st_bi4nei(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w4(8) != load64(p + 24), 32)
+fn __rt_st_i4lts(p, f, m, s, c) = __rt_xm_wput(bit_shl(__rt_xm_w8(12), 32) < bit_shl(__rt_xm_w8(16), 32))
+fn __rt_st_i4ltsi(p, f, m, s, c) = __rt_xm_wput(bit_shl(__rt_xm_w8(12), 32) < load64(p + 16))
+fn __rt_st_bi4lts(p, f, m, s, c) = __rt_xm_wbr(bit_shl(__rt_xm_w8(8), 32) < bit_shl(__rt_xm_w8(24), 32), 32)
+fn __rt_st_bi4ltsi(p, f, m, s, c) = __rt_xm_wbr(bit_shl(__rt_xm_w8(8), 32) < load64(p + 24), 32)
+fn __rt_st_i4ltu(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) < __rt_xm_w4(16))
+fn __rt_st_i4ltui(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) < load64(p + 16))
+fn __rt_st_bi4ltu(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w4(8) < __rt_xm_w4(24), 32)
+fn __rt_st_bi4ltui(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w4(8) < load64(p + 24), 32)
+fn __rt_st_i4gtsi(p, f, m, s, c) = __rt_xm_wput(bit_shl(__rt_xm_w8(12), 32) > load64(p + 16))
+fn __rt_st_bi4gtsi(p, f, m, s, c) = __rt_xm_wbr(bit_shl(__rt_xm_w8(8), 32) > load64(p + 24), 32)
+fn __rt_st_i4gtui(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) > load64(p + 16))
+fn __rt_st_bi4gtui(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w4(8) > load64(p + 24), 32)
+fn __rt_st_i4les(p, f, m, s, c) = __rt_xm_wput(bit_shl(__rt_xm_w8(12), 32) <= bit_shl(__rt_xm_w8(16), 32))
+fn __rt_st_bi4les(p, f, m, s, c) = __rt_xm_wbr(bit_shl(__rt_xm_w8(8), 32) <= bit_shl(__rt_xm_w8(24), 32), 32)
+fn __rt_st_i4leu(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) <= __rt_xm_w4(16))
+fn __rt_st_bi4leu(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w4(8) <= __rt_xm_w4(24), 32)
+fn __rt_st_i8eq(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) == __rt_xm_w8(16))
+fn __rt_st_i8eqi(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) == load64(p + 16))
+fn __rt_st_bi8eq(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w8(8) == __rt_xm_w8(24), 32)
+fn __rt_st_bi8eqi(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w8(8) == load64(p + 24), 32)
+fn __rt_st_i8ne(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) != __rt_xm_w8(16))
+fn __rt_st_i8nei(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) != load64(p + 16))
+fn __rt_st_bi8ne(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w8(8) != __rt_xm_w8(24), 32)
+fn __rt_st_bi8nei(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w8(8) != load64(p + 24), 32)
+fn __rt_st_i8lts(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) < __rt_xm_w8(16))
+fn __rt_st_i8ltsi(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) < load64(p + 16))
+fn __rt_st_bi8lts(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w8(8) < __rt_xm_w8(24), 32)
+fn __rt_st_bi8ltsi(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w8(8) < load64(p + 24), 32)
+fn __rt_st_i8ltu(p, f, m, s, c) = __rt_xm_wput(__rt_xm_wu(__rt_xm_w8(12)) < __rt_xm_wu(__rt_xm_w8(16)))
+fn __rt_st_i8ltui(p, f, m, s, c) = __rt_xm_wput(__rt_xm_wu(__rt_xm_w8(12)) < load64(p + 16))
+fn __rt_st_bi8ltu(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_wu(__rt_xm_w8(8)) < __rt_xm_wu(__rt_xm_w8(24)), 32)
+fn __rt_st_bi8ltui(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_wu(__rt_xm_w8(8)) < load64(p + 24), 32)
+fn __rt_st_i8gtsi(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) > load64(p + 16))
+fn __rt_st_bi8gtsi(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w8(8) > load64(p + 24), 32)
+fn __rt_st_i8gtui(p, f, m, s, c) = __rt_xm_wput(__rt_xm_wu(__rt_xm_w8(12)) > load64(p + 16))
+fn __rt_st_bi8gtui(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_wu(__rt_xm_w8(8)) > load64(p + 24), 32)
+fn __rt_st_i8les(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) <= __rt_xm_w8(16))
+fn __rt_st_bi8les(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w8(8) <= __rt_xm_w8(24), 32)
+fn __rt_st_i8leu(p, f, m, s, c) = __rt_xm_wput(__rt_xm_wu(__rt_xm_w8(12)) <= __rt_xm_wu(__rt_xm_w8(16)))
+fn __rt_st_bi8leu(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_wu(__rt_xm_w8(8)) <= __rt_xm_wu(__rt_xm_w8(24)), 32)
+fn __rt_st_i4add(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) + __rt_xm_w4(16))
+fn __rt_st_i4addi(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) + load64(p + 16))
+fn __rt_st_i4sub(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) - __rt_xm_w4(16))
+fn __rt_st_i4mul(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) * __rt_xm_w4(16))
+fn __rt_st_i4muli(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w4(12) * load64(p + 16))
+fn __rt_st_i4and(p, f, m, s, c) = __rt_xm_wput(bit_and(__rt_xm_w4(12), __rt_xm_w4(16)))
+fn __rt_st_i4andi(p, f, m, s, c) = __rt_xm_wput(bit_and(__rt_xm_w4(12), load64(p + 16)))
+fn __rt_st_i4or(p, f, m, s, c) = __rt_xm_wput(bit_or(__rt_xm_w4(12), __rt_xm_w4(16)))
+fn __rt_st_i4ori(p, f, m, s, c) = __rt_xm_wput(bit_or(__rt_xm_w4(12), load64(p + 16)))
+fn __rt_st_i4xor(p, f, m, s, c) = __rt_xm_wput(bit_xor(__rt_xm_w4(12), __rt_xm_w4(16)))
+fn __rt_st_i4xori(p, f, m, s, c) = __rt_xm_wput(bit_xor(__rt_xm_w4(12), load64(p + 16)))
+fn __rt_st_i4shl(p, f, m, s, c) = __rt_xm_wput(bit_shl(__rt_xm_w4(12), bit_and(__rt_xm_w4(16), 31)))
+fn __rt_st_i4shli(p, f, m, s, c) = __rt_xm_wput(bit_shl(__rt_xm_w4(12), load64(p + 16)))
+fn __rt_st_i4shrs(p, f, m, s, c) = __rt_xm_wput(bit_shr(__rt_xm_wsx(__rt_xm_w8(12)), bit_and(__rt_xm_w4(16), 31)))
+fn __rt_st_i4shrsi(p, f, m, s, c) = __rt_xm_wput(bit_shr(__rt_xm_wsx(__rt_xm_w8(12)), load64(p + 16)))
+fn __rt_st_i4shru(p, f, m, s, c) = __rt_xm_wput(bit_shru(__rt_xm_w4(12), bit_and(__rt_xm_w4(16), 31)))
+fn __rt_st_i4shrui(p, f, m, s, c) = __rt_xm_wput(bit_shru(__rt_xm_w4(12), load64(p + 16)))
+fn __rt_st_i4rotl(p, f, m, s, c) = __rt_xm_wput(__rt_wx_rol4(__rt_xm_w4(12), __rt_xm_w4(16)))
+fn __rt_st_i4rotli(p, f, m, s, c) = __rt_xm_wput(__rt_wx_rol4(__rt_xm_w4(12), load64(p + 16)))
+fn __rt_st_i4rotr(p, f, m, s, c) = __rt_xm_wput(__rt_wx_rol4(__rt_xm_w4(12), 32 - bit_and(__rt_xm_w4(16), 31)))
+fn __rt_st_i8add(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) + __rt_xm_w8(16))
+fn __rt_st_i8addi(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) + load64(p + 16))
+fn __rt_st_i8sub(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) - __rt_xm_w8(16))
+fn __rt_st_i8mul(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) * __rt_xm_w8(16))
+fn __rt_st_i8muli(p, f, m, s, c) = __rt_xm_wput(__rt_xm_w8(12) * load64(p + 16))
+fn __rt_st_i8and(p, f, m, s, c) = __rt_xm_wput(bit_and(__rt_xm_w8(12), __rt_xm_w8(16)))
+fn __rt_st_i8andi(p, f, m, s, c) = __rt_xm_wput(bit_and(__rt_xm_w8(12), load64(p + 16)))
+fn __rt_st_i8or(p, f, m, s, c) = __rt_xm_wput(bit_or(__rt_xm_w8(12), __rt_xm_w8(16)))
+fn __rt_st_i8ori(p, f, m, s, c) = __rt_xm_wput(bit_or(__rt_xm_w8(12), load64(p + 16)))
+fn __rt_st_i8xor(p, f, m, s, c) = __rt_xm_wput(bit_xor(__rt_xm_w8(12), __rt_xm_w8(16)))
+fn __rt_st_i8xori(p, f, m, s, c) = __rt_xm_wput(bit_xor(__rt_xm_w8(12), load64(p + 16)))
+fn __rt_st_i8shl(p, f, m, s, c) = __rt_xm_wput(bit_shl(__rt_xm_w8(12), bit_and(__rt_xm_w8(16), 63)))
+fn __rt_st_i8shli(p, f, m, s, c) = __rt_xm_wput(bit_shl(__rt_xm_w8(12), load64(p + 16)))
+fn __rt_st_i8shrs(p, f, m, s, c) = __rt_xm_wput(bit_shr(__rt_xm_w8(12), bit_and(__rt_xm_w8(16), 63)))
+fn __rt_st_i8shrsi(p, f, m, s, c) = __rt_xm_wput(bit_shr(__rt_xm_w8(12), load64(p + 16)))
+fn __rt_st_i8shru(p, f, m, s, c) = __rt_xm_wput(bit_shru(__rt_xm_w8(12), bit_and(__rt_xm_w8(16), 63)))
+fn __rt_st_i8shrui(p, f, m, s, c) = __rt_xm_wput(bit_shru(__rt_xm_w8(12), load64(p + 16)))
+fn __rt_st_i8rotl(p, f, m, s, c) = __rt_xm_wput(__rt_wx_rol8(__rt_xm_w8(12), __rt_xm_w8(16)))
+fn __rt_st_i8rotli(p, f, m, s, c) = __rt_xm_wput(__rt_wx_rol8(__rt_xm_w8(12), load64(p + 16)))
+fn __rt_st_i8rotr(p, f, m, s, c) = __rt_xm_wput(__rt_wx_rol8(__rt_xm_w8(12), 0 - __rt_xm_w8(16)))
+fn __rt_st_i4divs(p, f, m, s, c) = let b = __rt_xm_wsx(__rt_xm_w8(16)) in if b == 0 then __rt_xm_wsv(16) else let q = __rt_xm_wsx(__rt_xm_w8(12)) / b in if q == 2147483648 then __rt_xm_wsv(17) else __rt_xm_wput(q)
+fn __rt_st_i4divu(p, f, m, s, c) = let b = __rt_xm_w4(16) in if b == 0 then __rt_xm_wsv(16) else __rt_xm_wput(__rt_xm_w4(12) / b)
+fn __rt_st_i4rems(p, f, m, s, c) = let b = __rt_xm_wsx(__rt_xm_w8(16)) in if b == 0 then __rt_xm_wsv(16) else __rt_xm_wput(__rt_xm_wsx(__rt_xm_w8(12)) % b)
+fn __rt_st_i4remu(p, f, m, s, c) = let b = __rt_xm_w4(16) in if b == 0 then __rt_xm_wsv(16) else __rt_xm_wput(__rt_xm_w4(12) % b)
+fn __rt_st_i8divs(p, f, m, s, c) = let b = __rt_xm_w8(16) in if b == 0 then __rt_xm_wsv(16) else if b == 0 - 1 then (let a = __rt_xm_w8(12) in if a == bit_shl(1, 63) then __rt_xm_wsv(17) else __rt_xm_wput(0 - a)) else __rt_xm_wput(__rt_xm_w8(12) / b)
+fn __rt_st_i8divu(p, f, m, s, c) = let b = __rt_xm_w8(16) in if b == 0 then __rt_xm_wsv(16) else __rt_xm_wput(__rt_wx_udiv(__rt_xm_w8(12), b))
+fn __rt_st_i8rems(p, f, m, s, c) = let b = __rt_xm_w8(16) in if b == 0 then __rt_xm_wsv(16) else if b == 0 - 1 then __rt_xm_wput(0) else __rt_xm_wput(__rt_xm_w8(12) % b)
+fn __rt_st_i8remu(p, f, m, s, c) = let b = __rt_xm_w8(16) in if b == 0 then __rt_xm_wsv(16) else __rt_xm_wput(__rt_wx_urem(__rt_xm_w8(12), b))
+fn __rt_st_i4clz(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_clz4(__rt_xm_w4(12)))
+fn __rt_st_i4ctz(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_ctz(__rt_xm_w4(12), 32))
+fn __rt_st_i4pop(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_pop(__rt_xm_w4(12)))
+fn __rt_st_i8clz(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_clz8(__rt_xm_w8(12)))
+fn __rt_st_i8ctz(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_ctz(__rt_xm_w8(12), 64))
+fn __rt_st_i8pop(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_pop(__rt_xm_w8(12)))
+fn __rt_st_ext8(p, f, m, s, c) = __rt_xm_wput1(bit_shr(bit_shl(__rt_xm_w8(12), 56), 56))
+fn __rt_st_ext16(p, f, m, s, c) = __rt_xm_wput1(bit_shr(bit_shl(__rt_xm_w8(12), 48), 48))
+fn __rt_st_ext32(p, f, m, s, c) = __rt_xm_wput1(bit_shr(bit_shl(__rt_xm_w8(12), 32), 32))
+fn __rt_st_zext(p, f, m, s, c) = __rt_xm_wput1(__rt_xm_w4(12))
+fn __rt_st_mov(p, f, m, s, c) = __rt_xm_wput1(__rt_xm_w8(12))
+fn __rt_st_f4eq(p, f, m, s, c) = __rt_xm_wput(fp_cmp(fp_of32(__rt_xm_w4(12)), fp_of32(__rt_xm_w4(16))) == 0)
+fn __rt_st_f4ne(p, f, m, s, c) = __rt_xm_wput(fp_cmp(fp_of32(__rt_xm_w4(12)), fp_of32(__rt_xm_w4(16))) != 0)
+fn __rt_st_f4lt(p, f, m, s, c) = __rt_xm_wput(fp_cmp(fp_of32(__rt_xm_w4(12)), fp_of32(__rt_xm_w4(16))) == 0 - 1)
+fn __rt_st_f4le(p, f, m, s, c) = __rt_xm_wput(fp_cmp(fp_of32(__rt_xm_w4(12)), fp_of32(__rt_xm_w4(16))) <= 0)
+fn __rt_st_f4add(p, f, m, s, c) = __rt_xm_wput(fp_to32(fp_add(fp_of32(__rt_xm_w4(12)), fp_of32(__rt_xm_w4(16)))))
+fn __rt_st_f4sub(p, f, m, s, c) = __rt_xm_wput(fp_to32(fp_sub(fp_of32(__rt_xm_w4(12)), fp_of32(__rt_xm_w4(16)))))
+fn __rt_st_f4mul(p, f, m, s, c) = __rt_xm_wput(fp_to32(fp_mul(fp_of32(__rt_xm_w4(12)), fp_of32(__rt_xm_w4(16)))))
+fn __rt_st_f4div(p, f, m, s, c) = __rt_xm_wput(fp_to32(fp_div(fp_of32(__rt_xm_w4(12)), fp_of32(__rt_xm_w4(16)))))
+fn __rt_st_f4min(p, f, m, s, c) = __rt_xm_wput(fp_to32(__rt_wx_min(fp_of32(__rt_xm_w4(12)), fp_of32(__rt_xm_w4(16)))))
+fn __rt_st_f4max(p, f, m, s, c) = __rt_xm_wput(fp_to32(__rt_wx_max(fp_of32(__rt_xm_w4(12)), fp_of32(__rt_xm_w4(16)))))
+fn __rt_st_f4cps(p, f, m, s, c) = __rt_xm_wput(bit_or(bit_and(__rt_xm_w4(12), 2147483647), bit_and(__rt_xm_w4(16), 2147483648)))
+fn __rt_st_f4abs(p, f, m, s, c) = __rt_xm_wput1(bit_and(__rt_xm_w4(12), 2147483647))
+fn __rt_st_f4neg(p, f, m, s, c) = __rt_xm_wput1(bit_xor(__rt_xm_w4(12), 2147483648))
+fn __rt_st_f4ceil(p, f, m, s, c) = __rt_xm_wput1(fp_to32(__rt_wx_ceil(fp_of32(__rt_xm_w4(12)))))
+fn __rt_st_f4flr(p, f, m, s, c) = __rt_xm_wput1(fp_to32(__rt_wx_floor(fp_of32(__rt_xm_w4(12)))))
+fn __rt_st_f4trc(p, f, m, s, c) = __rt_xm_wput1(fp_to32(__rt_wx_trunc(fp_of32(__rt_xm_w4(12)))))
+fn __rt_st_f4near(p, f, m, s, c) = __rt_xm_wput1(fp_to32(__rt_wx_near(fp_of32(__rt_xm_w4(12)))))
+fn __rt_st_f4sqrt(p, f, m, s, c) = __rt_xm_wput1(fp_to32(fp_sqrt(fp_of32(__rt_xm_w4(12)))))
+fn __rt_st_f8eq(p, f, m, s, c) = __rt_xm_wput(fp_cmp(__rt_xm_w8(12), __rt_xm_w8(16)) == 0)
+fn __rt_st_f8ne(p, f, m, s, c) = __rt_xm_wput(fp_cmp(__rt_xm_w8(12), __rt_xm_w8(16)) != 0)
+fn __rt_st_f8lt(p, f, m, s, c) = __rt_xm_wput(fp_cmp(__rt_xm_w8(12), __rt_xm_w8(16)) == 0 - 1)
+fn __rt_st_f8le(p, f, m, s, c) = __rt_xm_wput(fp_cmp(__rt_xm_w8(12), __rt_xm_w8(16)) <= 0)
+fn __rt_st_f8add(p, f, m, s, c) = __rt_xm_wput((fp_add(__rt_xm_w8(12), __rt_xm_w8(16))))
+fn __rt_st_f8sub(p, f, m, s, c) = __rt_xm_wput((fp_sub(__rt_xm_w8(12), __rt_xm_w8(16))))
+fn __rt_st_f8mul(p, f, m, s, c) = __rt_xm_wput((fp_mul(__rt_xm_w8(12), __rt_xm_w8(16))))
+fn __rt_st_f8div(p, f, m, s, c) = __rt_xm_wput((fp_div(__rt_xm_w8(12), __rt_xm_w8(16))))
+fn __rt_st_f8min(p, f, m, s, c) = __rt_xm_wput((__rt_wx_min(__rt_xm_w8(12), __rt_xm_w8(16))))
+fn __rt_st_f8max(p, f, m, s, c) = __rt_xm_wput((__rt_wx_max(__rt_xm_w8(12), __rt_xm_w8(16))))
+fn __rt_st_f8cps(p, f, m, s, c) = __rt_xm_wput(bit_or(bit_and(__rt_xm_w8(12), 9223372036854775807), bit_and(__rt_xm_w8(16), bit_shl(1, 63))))
+fn __rt_st_f8abs(p, f, m, s, c) = __rt_xm_wput1(bit_and(__rt_xm_w8(12), 9223372036854775807))
+fn __rt_st_f8neg(p, f, m, s, c) = __rt_xm_wput1(bit_xor(__rt_xm_w8(12), bit_shl(1, 63)))
+fn __rt_st_f8ceil(p, f, m, s, c) = __rt_xm_wput1((__rt_wx_ceil(__rt_xm_w8(12))))
+fn __rt_st_f8flr(p, f, m, s, c) = __rt_xm_wput1((__rt_wx_floor(__rt_xm_w8(12))))
+fn __rt_st_f8trc(p, f, m, s, c) = __rt_xm_wput1((__rt_wx_trunc(__rt_xm_w8(12))))
+fn __rt_st_f8near(p, f, m, s, c) = __rt_xm_wput1((__rt_wx_near(__rt_xm_w8(12))))
+fn __rt_st_f8sqrt(p, f, m, s, c) = __rt_xm_wput1((fp_sqrt(__rt_xm_w8(12))))
+fn __rt_st_tri4sf4(p, f, m, s, c) = let x = fp_of32(__rt_xm_w4(12)) in let r = __rt_wx_trok(x, 0) in if r == 0 then __rt_xm_wput1(__rt_wx_trv(x, 0)) else if r == 1 then __rt_xm_wsv(22) else __rt_xm_wsv(17)
+fn __rt_st_tsi4sf4(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_trsat(fp_of32(__rt_xm_w4(12)), 0))
+fn __rt_st_tri4sf8(p, f, m, s, c) = let x = __rt_xm_w8(12) in let r = __rt_wx_trok(x, 0) in if r == 0 then __rt_xm_wput1(__rt_wx_trv(x, 0)) else if r == 1 then __rt_xm_wsv(22) else __rt_xm_wsv(17)
+fn __rt_st_tsi4sf8(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_trsat(__rt_xm_w8(12), 0))
+fn __rt_st_tri4uf4(p, f, m, s, c) = let x = fp_of32(__rt_xm_w4(12)) in let r = __rt_wx_trok(x, 1) in if r == 0 then __rt_xm_wput1(__rt_wx_trv(x, 1)) else if r == 1 then __rt_xm_wsv(22) else __rt_xm_wsv(17)
+fn __rt_st_tsi4uf4(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_trsat(fp_of32(__rt_xm_w4(12)), 1))
+fn __rt_st_tri4uf8(p, f, m, s, c) = let x = __rt_xm_w8(12) in let r = __rt_wx_trok(x, 1) in if r == 0 then __rt_xm_wput1(__rt_wx_trv(x, 1)) else if r == 1 then __rt_xm_wsv(22) else __rt_xm_wsv(17)
+fn __rt_st_tsi4uf8(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_trsat(__rt_xm_w8(12), 1))
+fn __rt_st_tri8sf4(p, f, m, s, c) = let x = fp_of32(__rt_xm_w4(12)) in let r = __rt_wx_trok(x, 2) in if r == 0 then __rt_xm_wput1(__rt_wx_trv(x, 2)) else if r == 1 then __rt_xm_wsv(22) else __rt_xm_wsv(17)
+fn __rt_st_tsi8sf4(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_trsat(fp_of32(__rt_xm_w4(12)), 2))
+fn __rt_st_tri8sf8(p, f, m, s, c) = let x = __rt_xm_w8(12) in let r = __rt_wx_trok(x, 2) in if r == 0 then __rt_xm_wput1(__rt_wx_trv(x, 2)) else if r == 1 then __rt_xm_wsv(22) else __rt_xm_wsv(17)
+fn __rt_st_tsi8sf8(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_trsat(__rt_xm_w8(12), 2))
+fn __rt_st_tri8uf4(p, f, m, s, c) = let x = fp_of32(__rt_xm_w4(12)) in let r = __rt_wx_trok(x, 3) in if r == 0 then __rt_xm_wput1(__rt_wx_trv(x, 3)) else if r == 1 then __rt_xm_wsv(22) else __rt_xm_wsv(17)
+fn __rt_st_tsi8uf4(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_trsat(fp_of32(__rt_xm_w4(12)), 3))
+fn __rt_st_tri8uf8(p, f, m, s, c) = let x = __rt_xm_w8(12) in let r = __rt_wx_trok(x, 3) in if r == 0 then __rt_xm_wput1(__rt_wx_trv(x, 3)) else if r == 1 then __rt_xm_wsv(22) else __rt_xm_wsv(17)
+fn __rt_st_tsi8uf8(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_trsat(__rt_xm_w8(12), 3))
+fn __rt_st_f4i4s(p, f, m, s, c) = __rt_xm_wput1(fp_to32(fp_of_int(__rt_xm_wsx(__rt_xm_w8(12)))))
+fn __rt_st_f4i4u(p, f, m, s, c) = __rt_xm_wput1(fp_to32(fp_of_int(__rt_xm_w4(12))))
+fn __rt_st_f4i8s(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_i2f(__rt_xm_w8(12)))
+fn __rt_st_f4i8u(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_u2f(__rt_xm_w8(12)))
+fn __rt_st_f4f8(p, f, m, s, c) = __rt_xm_wput1(fp_to32(__rt_xm_w8(12)))
+fn __rt_st_f8i4s(p, f, m, s, c) = __rt_xm_wput1(fp_of_int(__rt_xm_wsx(__rt_xm_w8(12))))
+fn __rt_st_f8i4u(p, f, m, s, c) = __rt_xm_wput1(fp_of_int(__rt_xm_w4(12)))
+fn __rt_st_f8i8s(p, f, m, s, c) = __rt_xm_wput1(fp_of_int(__rt_xm_w8(12)))
+fn __rt_st_f8i8u(p, f, m, s, c) = __rt_xm_wput1(__rt_wx_u2d(__rt_xm_w8(12)))
+fn __rt_st_f8f4(p, f, m, s, c) = __rt_xm_wput1(fp_of32(__rt_xm_w4(12)))
+fn __rt_st_ld32(p, f, m, s, c) = let x = __rt_xm_w4(12) + load64(p + 16) in if x > s - 4 then __rt_xm_wsv(19) else __rt_xm_wput(load32(m + x))
+fn __rt_st_ld64(p, f, m, s, c) = let x = __rt_xm_w4(12) + load64(p + 16) in if x > s - 8 then __rt_xm_wsv(19) else __rt_xm_wput(load64(m + x))
+fn __rt_st_ld8s(p, f, m, s, c) = let x = __rt_xm_w4(12) + load64(p + 16) in if x > s - 1 then __rt_xm_wsv(19) else __rt_xm_wput(bit_shr(bit_shl(load8(m + x), 56), 56))
+fn __rt_st_ld8u(p, f, m, s, c) = let x = __rt_xm_w4(12) + load64(p + 16) in if x > s - 1 then __rt_xm_wsv(19) else __rt_xm_wput(load8(m + x))
+fn __rt_st_ld16s(p, f, m, s, c) = let x = __rt_xm_w4(12) + load64(p + 16) in if x > s - 2 then __rt_xm_wsv(19) else __rt_xm_wput(bit_shr(bit_shl(load16(m + x), 48), 48))
+fn __rt_st_ld16u(p, f, m, s, c) = let x = __rt_xm_w4(12) + load64(p + 16) in if x > s - 2 then __rt_xm_wsv(19) else __rt_xm_wput(load16(m + x))
+fn __rt_st_ld32s(p, f, m, s, c) = let x = __rt_xm_w4(12) + load64(p + 16) in if x > s - 4 then __rt_xm_wsv(19) else __rt_xm_wput(bit_shr(bit_shl(load32(m + x), 32), 32))
+fn __rt_st_st32(p, f, m, s, c) = let x = __rt_xm_w4(8) + load64(p + 16) in if x > s - 4 then __rt_xm_wsv(19) else let z = store32(m + x, __rt_xm_w8(12)) in step(p + 24, f, m, s, c)
+fn __rt_st_st64(p, f, m, s, c) = let x = __rt_xm_w4(8) + load64(p + 16) in if x > s - 8 then __rt_xm_wsv(19) else let z = store64(m + x, __rt_xm_w8(12)) in step(p + 24, f, m, s, c)
+fn __rt_st_st8(p, f, m, s, c) = let x = __rt_xm_w4(8) + load64(p + 16) in if x > s - 1 then __rt_xm_wsv(19) else let z = store8(m + x, __rt_xm_w8(12)) in step(p + 24, f, m, s, c)
+fn __rt_st_st16(p, f, m, s, c) = let x = __rt_xm_w4(8) + load64(p + 16) in if x > s - 2 then __rt_xm_wsv(19) else let z = store16(m + x, __rt_xm_w8(12)) in step(p + 24, f, m, s, c)
+fn __rt_st_msize(p, f, m, s, c) = let z = store64(f + load32(p + 8), bit_shru(s, 16)) in step(p + 16, f, m, s, c)
+fn __rt_st_mfill(p, f, m, s, c) = let g = f + load32(p + 8) in let d = load32(g) in let n = load32(g + 16) in if d + n > s then __rt_xm_wsv(19) else let w = __rt_wx_fill(m + d, bit_and(load32(g + 8), 255), n) in let u = store64(c, load64(c) - bit_shr(n, 3)) in step(p + 16, f, m, s, c)
+fn __rt_st_mcopy(p, f, m, s, c) = let g = f + load32(p + 8) in let d = load32(g) in let a = load32(g + 8) in let n = load32(g + 16) in if d + n > s or a + n > s then __rt_xm_wsv(19) else let w = __rt_wx_move(m + d, m + a, n) in let u = store64(c, load64(c) - bit_shr(n, 3)) in step(p + 16, f, m, s, c)
+fn __rt_st_const(p, f, m, s, c) = let z = store64(f + load32(p + 8), load64(p + 16)) in step(p + 24, f, m, s, c)
+fn __rt_st_sel(p, f, m, s, c) = let z = store64(f + load32(p + 8), __rt_wx_pick(__rt_xm_w4(20), __rt_xm_w8(12), __rt_xm_w8(16))) in step(p + 24, f, m, s, c)
+fn __rt_st_gget(p, f, m, s, c) = let z = store64(f + load32(p + 8), load64(load64(c + 72) + load32(load64(c + 80) + load32(p + 12)))) in step(p + 16, f, m, s, c)
+fn __rt_st_gset(p, f, m, s, c) = let z = store64(load64(c + 72) + load32(load64(c + 80) + load32(p + 12)), __rt_xm_w8(8)) in step(p + 16, f, m, s, c)
+fn __rt_st_copyn(p, f, m, s, c) = let w = __rt_wx_move(f + load32(p + 8), f + load32(p + 12), load64(p + 16)) in step(p + 24, f, m, s, c)
+fn __rt_st_br(p, f, m, s, c) = __rt_xm_wpay(8, step(p + load64(p + 16), f, m, s, c))
+fn __rt_st_brnz(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w4(8) != 0, 24)
+fn __rt_st_brz(p, f, m, s, c) = __rt_xm_wbr(__rt_xm_w4(8) == 0, 24)
+fn __rt_st_brtab(p, f, m, s, c) = __rt_xm_wpay(12, let i = __rt_xm_w4(8) in if i < load64(p + 16) then step(p + load64(p + 24 + i * 8), f, m, s, c) else step(p + load64(p + 24 + load64(p + 16) * 8), f, m, s, c))
+fn __rt_st_call(p, f, m, s, c) = __rt_xm_wpay(12, let r = load64(c + 40) in if r >= load64(c + 48) then __rt_xm_wsv(24) else let y = store64(r, p + 24) in let w = store64(r + 8, f) in let v = store64(c + 40, r + 16) in step(p + load64(p + 16), f + load32(p + 8), m, s, c))
+fn __rt_st_callx(p, f, m, s, c) = __rt_xm_wpay(12, let i = __rt_xm_w4(20) in let t = load64(c + 88) + bit_shl(load32(p + 16), 4) in if i >= load64(t + 8) then __rt_xm_wsv(18) else let q = load64(load64(t) + i * 8) in if q == 0 then __rt_xm_wsv(20) else let e = load64(c + 96) + bit_shl(q, 5) in if load64(e) != load64(load64(c + 128) + load64(p + 24)) then __rt_xm_wsv(21) else if load64(e + 8) != load64(c + 104) then step_out(__rt_wx_out(c, p + 32, f, 3, q, load32(p + 8))) else let r = load64(c + 40) in if r >= load64(c + 48) then __rt_xm_wsv(24) else let y = store64(r, p + 32) in let w = store64(r + 8, f) in let v = store64(c + 40, r + 16) in step(load64(c + 64) + load64(e + 16), f + load32(p + 8), m, s, c))
+fn __rt_st_callh(p, f, m, s, c) = __rt_xm_wpay(12, step_out(__rt_wx_out(c, p + 24, f, 2, load64(p + 16), load32(p + 8))))
+fn __rt_st_enter(p, f, m, s, c) = if f + load64(p + 16) > load64(c + 56) then __rt_xm_wsv(24) else if load32(p + 8) < load32(p + 12) then (let w = __rt_wx_zero(f + load32(p + 8), f + load32(p + 12)) in step(p + 24, f, m, s, c)) else step(p + 24, f, m, s, c)
+fn __rt_st_ret(p, f, m, s, c) = __rt_xm_wpay(12, let r = load64(c + 40) - 16 in let v = store64(c + 40, r) in step(load64(r), load64(r + 8), m, s, c))
+fn __rt_st_ret1(p, f, m, s, c) = __rt_xm_wpay(12, let z = store64(f, __rt_xm_w8(8)) in let r = load64(c + 40) - 16 in let v = store64(c + 40, r) in step(load64(r), load64(r + 8), m, s, c))
+fn __rt_st_retn(p, f, m, s, c) = __rt_xm_wpay(12, let w = __rt_wx_move(f, f + load32(p + 8), load64(p + 16)) in let r = load64(c + 40) - 16 in let v = store64(c + 40, r) in step(load64(r), load64(r + 8), m, s, c))
+fn __rt_st_trap(p, f, m, s, c) = __rt_xm_wsv(load32(p + 8))
+fn __rt_st_fuel(p, f, m, s, c) = __rt_xm_wpay(12, step(p + 16, f, m, s, c))
+fn __rt_st_exit(p, f, m, s, c) = __rt_xm_wsv(0)
+fn __rt_st_misc(p, f, m, s, c) = step_out(__rt_wx_out(c, p + 24, f, 4, load64(p + 8), load64(p + 16)))
+
+## the address of each step at its number, for the code std/wasmrun writes: a plain instruction of WebAssembly has its own number, with a constant 256 more, a
+## comparison that is a branch 512 more, or 768 with a constant; from 1024 on, the steps WebAssembly has no number for
+fn __lume_wx_tab(b) = if rtb_ck(b) < 8448 then __rt_die3(0, 0, 0, 0, sym_addr("__rt_boob_msg")) else let z = __rt_wx_tab(b + 8) in b
+fn __rt_wx_tab(t) =
+    let z = store64(t + 320, sym_addr("__rt_st_ld32")) in
+    let z = store64(t + 328, sym_addr("__rt_st_ld64")) in
+    let z = store64(t + 336, sym_addr("__rt_st_ld32")) in
+    let z = store64(t + 344, sym_addr("__rt_st_ld64")) in
+    let z = store64(t + 352, sym_addr("__rt_st_ld8s")) in
+    let z = store64(t + 360, sym_addr("__rt_st_ld8u")) in
+    let z = store64(t + 368, sym_addr("__rt_st_ld16s")) in
+    let z = store64(t + 376, sym_addr("__rt_st_ld16u")) in
+    let z = store64(t + 384, sym_addr("__rt_st_ld8s")) in
+    let z = store64(t + 392, sym_addr("__rt_st_ld8u")) in
+    let z = store64(t + 400, sym_addr("__rt_st_ld16s")) in
+    let z = store64(t + 408, sym_addr("__rt_st_ld16u")) in
+    let z = store64(t + 416, sym_addr("__rt_st_ld32s")) in
+    let z = store64(t + 424, sym_addr("__rt_st_ld32")) in
+    let z = store64(t + 432, sym_addr("__rt_st_st32")) in
+    let z = store64(t + 440, sym_addr("__rt_st_st64")) in
+    let z = store64(t + 448, sym_addr("__rt_st_st32")) in
+    let z = store64(t + 456, sym_addr("__rt_st_st64")) in
+    let z = store64(t + 464, sym_addr("__rt_st_st8")) in
+    let z = store64(t + 472, sym_addr("__rt_st_st16")) in
+    let z = store64(t + 480, sym_addr("__rt_st_st8")) in
+    let z = store64(t + 488, sym_addr("__rt_st_st16")) in
+    let z = store64(t + 496, sym_addr("__rt_st_st32")) in
+    let z = store64(t + 504, sym_addr("__rt_st_msize")) in
+    let z = store64(t + 560, sym_addr("__rt_st_i4eq")) in
+    let z = store64(t + 568, sym_addr("__rt_st_i4ne")) in
+    let z = store64(t + 576, sym_addr("__rt_st_i4lts")) in
+    let z = store64(t + 584, sym_addr("__rt_st_i4ltu")) in
+    let z = store64(t + 608, sym_addr("__rt_st_i4les")) in
+    let z = store64(t + 616, sym_addr("__rt_st_i4leu")) in
+    let z = store64(t + 648, sym_addr("__rt_st_i8eq")) in
+    let z = store64(t + 656, sym_addr("__rt_st_i8ne")) in
+    let z = store64(t + 664, sym_addr("__rt_st_i8lts")) in
+    let z = store64(t + 672, sym_addr("__rt_st_i8ltu")) in
+    let z = store64(t + 696, sym_addr("__rt_st_i8les")) in
+    let z = store64(t + 704, sym_addr("__rt_st_i8leu")) in
+    let z = store64(t + 728, sym_addr("__rt_st_f4eq")) in
+    let z = store64(t + 736, sym_addr("__rt_st_f4ne")) in
+    let z = store64(t + 744, sym_addr("__rt_st_f4lt")) in
+    let z = store64(t + 760, sym_addr("__rt_st_f4le")) in
+    __rt_wx_tab1(t)
+fn __rt_wx_tab1(t) =
+    let z = store64(t + 776, sym_addr("__rt_st_f8eq")) in
+    let z = store64(t + 784, sym_addr("__rt_st_f8ne")) in
+    let z = store64(t + 792, sym_addr("__rt_st_f8lt")) in
+    let z = store64(t + 808, sym_addr("__rt_st_f8le")) in
+    let z = store64(t + 824, sym_addr("__rt_st_i4clz")) in
+    let z = store64(t + 832, sym_addr("__rt_st_i4ctz")) in
+    let z = store64(t + 840, sym_addr("__rt_st_i4pop")) in
+    let z = store64(t + 848, sym_addr("__rt_st_i4add")) in
+    let z = store64(t + 856, sym_addr("__rt_st_i4sub")) in
+    let z = store64(t + 864, sym_addr("__rt_st_i4mul")) in
+    let z = store64(t + 872, sym_addr("__rt_st_i4divs")) in
+    let z = store64(t + 880, sym_addr("__rt_st_i4divu")) in
+    let z = store64(t + 888, sym_addr("__rt_st_i4rems")) in
+    let z = store64(t + 896, sym_addr("__rt_st_i4remu")) in
+    let z = store64(t + 904, sym_addr("__rt_st_i4and")) in
+    let z = store64(t + 912, sym_addr("__rt_st_i4or")) in
+    let z = store64(t + 920, sym_addr("__rt_st_i4xor")) in
+    let z = store64(t + 928, sym_addr("__rt_st_i4shl")) in
+    let z = store64(t + 936, sym_addr("__rt_st_i4shrs")) in
+    let z = store64(t + 944, sym_addr("__rt_st_i4shru")) in
+    let z = store64(t + 952, sym_addr("__rt_st_i4rotl")) in
+    let z = store64(t + 960, sym_addr("__rt_st_i4rotr")) in
+    let z = store64(t + 968, sym_addr("__rt_st_i8clz")) in
+    let z = store64(t + 976, sym_addr("__rt_st_i8ctz")) in
+    let z = store64(t + 984, sym_addr("__rt_st_i8pop")) in
+    let z = store64(t + 992, sym_addr("__rt_st_i8add")) in
+    let z = store64(t + 1000, sym_addr("__rt_st_i8sub")) in
+    let z = store64(t + 1008, sym_addr("__rt_st_i8mul")) in
+    let z = store64(t + 1016, sym_addr("__rt_st_i8divs")) in
+    let z = store64(t + 1024, sym_addr("__rt_st_i8divu")) in
+    let z = store64(t + 1032, sym_addr("__rt_st_i8rems")) in
+    let z = store64(t + 1040, sym_addr("__rt_st_i8remu")) in
+    let z = store64(t + 1048, sym_addr("__rt_st_i8and")) in
+    let z = store64(t + 1056, sym_addr("__rt_st_i8or")) in
+    let z = store64(t + 1064, sym_addr("__rt_st_i8xor")) in
+    let z = store64(t + 1072, sym_addr("__rt_st_i8shl")) in
+    let z = store64(t + 1080, sym_addr("__rt_st_i8shrs")) in
+    let z = store64(t + 1088, sym_addr("__rt_st_i8shru")) in
+    let z = store64(t + 1096, sym_addr("__rt_st_i8rotl")) in
+    let z = store64(t + 1104, sym_addr("__rt_st_i8rotr")) in
+    __rt_wx_tab2(t)
+fn __rt_wx_tab2(t) =
+    let z = store64(t + 1112, sym_addr("__rt_st_f4abs")) in
+    let z = store64(t + 1120, sym_addr("__rt_st_f4neg")) in
+    let z = store64(t + 1128, sym_addr("__rt_st_f4ceil")) in
+    let z = store64(t + 1136, sym_addr("__rt_st_f4flr")) in
+    let z = store64(t + 1144, sym_addr("__rt_st_f4trc")) in
+    let z = store64(t + 1152, sym_addr("__rt_st_f4near")) in
+    let z = store64(t + 1160, sym_addr("__rt_st_f4sqrt")) in
+    let z = store64(t + 1168, sym_addr("__rt_st_f4add")) in
+    let z = store64(t + 1176, sym_addr("__rt_st_f4sub")) in
+    let z = store64(t + 1184, sym_addr("__rt_st_f4mul")) in
+    let z = store64(t + 1192, sym_addr("__rt_st_f4div")) in
+    let z = store64(t + 1200, sym_addr("__rt_st_f4min")) in
+    let z = store64(t + 1208, sym_addr("__rt_st_f4max")) in
+    let z = store64(t + 1216, sym_addr("__rt_st_f4cps")) in
+    let z = store64(t + 1224, sym_addr("__rt_st_f8abs")) in
+    let z = store64(t + 1232, sym_addr("__rt_st_f8neg")) in
+    let z = store64(t + 1240, sym_addr("__rt_st_f8ceil")) in
+    let z = store64(t + 1248, sym_addr("__rt_st_f8flr")) in
+    let z = store64(t + 1256, sym_addr("__rt_st_f8trc")) in
+    let z = store64(t + 1264, sym_addr("__rt_st_f8near")) in
+    let z = store64(t + 1272, sym_addr("__rt_st_f8sqrt")) in
+    let z = store64(t + 1280, sym_addr("__rt_st_f8add")) in
+    let z = store64(t + 1288, sym_addr("__rt_st_f8sub")) in
+    let z = store64(t + 1296, sym_addr("__rt_st_f8mul")) in
+    let z = store64(t + 1304, sym_addr("__rt_st_f8div")) in
+    let z = store64(t + 1312, sym_addr("__rt_st_f8min")) in
+    let z = store64(t + 1320, sym_addr("__rt_st_f8max")) in
+    let z = store64(t + 1328, sym_addr("__rt_st_f8cps")) in
+    let z = store64(t + 1344, sym_addr("__rt_st_tri4sf4")) in
+    let z = store64(t + 1352, sym_addr("__rt_st_tri4uf4")) in
+    let z = store64(t + 1360, sym_addr("__rt_st_tri4sf8")) in
+    let z = store64(t + 1368, sym_addr("__rt_st_tri4uf8")) in
+    let z = store64(t + 1376, sym_addr("__rt_st_ext32")) in
+    let z = store64(t + 1384, sym_addr("__rt_st_zext")) in
+    let z = store64(t + 1392, sym_addr("__rt_st_tri8sf4")) in
+    let z = store64(t + 1400, sym_addr("__rt_st_tri8uf4")) in
+    let z = store64(t + 1408, sym_addr("__rt_st_tri8sf8")) in
+    let z = store64(t + 1416, sym_addr("__rt_st_tri8uf8")) in
+    let z = store64(t + 1424, sym_addr("__rt_st_f4i4s")) in
+    let z = store64(t + 1432, sym_addr("__rt_st_f4i4u")) in
+    __rt_wx_tab3(t)
+fn __rt_wx_tab3(t) =
+    let z = store64(t + 1440, sym_addr("__rt_st_f4i8s")) in
+    let z = store64(t + 1448, sym_addr("__rt_st_f4i8u")) in
+    let z = store64(t + 1456, sym_addr("__rt_st_f4f8")) in
+    let z = store64(t + 1464, sym_addr("__rt_st_f8i4s")) in
+    let z = store64(t + 1472, sym_addr("__rt_st_f8i4u")) in
+    let z = store64(t + 1480, sym_addr("__rt_st_f8i8s")) in
+    let z = store64(t + 1488, sym_addr("__rt_st_f8i8u")) in
+    let z = store64(t + 1496, sym_addr("__rt_st_f8f4")) in
+    let z = store64(t + 1536, sym_addr("__rt_st_ext8")) in
+    let z = store64(t + 1544, sym_addr("__rt_st_ext16")) in
+    let z = store64(t + 1552, sym_addr("__rt_st_ext8")) in
+    let z = store64(t + 1560, sym_addr("__rt_st_ext16")) in
+    let z = store64(t + 1568, sym_addr("__rt_st_ext32")) in
+    let z = store64(t + 2608, sym_addr("__rt_st_i4eqi")) in
+    let z = store64(t + 2616, sym_addr("__rt_st_i4nei")) in
+    let z = store64(t + 2624, sym_addr("__rt_st_i4ltsi")) in
+    let z = store64(t + 2632, sym_addr("__rt_st_i4ltui")) in
+    let z = store64(t + 2640, sym_addr("__rt_st_i4gtsi")) in
+    let z = store64(t + 2648, sym_addr("__rt_st_i4gtui")) in
+    let z = store64(t + 2696, sym_addr("__rt_st_i8eqi")) in
+    let z = store64(t + 2704, sym_addr("__rt_st_i8nei")) in
+    let z = store64(t + 2712, sym_addr("__rt_st_i8ltsi")) in
+    let z = store64(t + 2720, sym_addr("__rt_st_i8ltui")) in
+    let z = store64(t + 2728, sym_addr("__rt_st_i8gtsi")) in
+    let z = store64(t + 2736, sym_addr("__rt_st_i8gtui")) in
+    let z = store64(t + 2896, sym_addr("__rt_st_i4addi")) in
+    let z = store64(t + 2912, sym_addr("__rt_st_i4muli")) in
+    let z = store64(t + 2952, sym_addr("__rt_st_i4andi")) in
+    let z = store64(t + 2960, sym_addr("__rt_st_i4ori")) in
+    let z = store64(t + 2968, sym_addr("__rt_st_i4xori")) in
+    let z = store64(t + 2976, sym_addr("__rt_st_i4shli")) in
+    let z = store64(t + 2984, sym_addr("__rt_st_i4shrsi")) in
+    let z = store64(t + 2992, sym_addr("__rt_st_i4shrui")) in
+    let z = store64(t + 3000, sym_addr("__rt_st_i4rotli")) in
+    let z = store64(t + 3040, sym_addr("__rt_st_i8addi")) in
+    let z = store64(t + 3056, sym_addr("__rt_st_i8muli")) in
+    let z = store64(t + 3096, sym_addr("__rt_st_i8andi")) in
+    let z = store64(t + 3104, sym_addr("__rt_st_i8ori")) in
+    let z = store64(t + 3112, sym_addr("__rt_st_i8xori")) in
+    let z = store64(t + 3120, sym_addr("__rt_st_i8shli")) in
+    __rt_wx_tab4(t)
+fn __rt_wx_tab4(t) =
+    let z = store64(t + 3128, sym_addr("__rt_st_i8shrsi")) in
+    let z = store64(t + 3136, sym_addr("__rt_st_i8shrui")) in
+    let z = store64(t + 3144, sym_addr("__rt_st_i8rotli")) in
+    let z = store64(t + 3584, sym_addr("__rt_st_tsi4sf4")) in
+    let z = store64(t + 3592, sym_addr("__rt_st_tsi4sf8")) in
+    let z = store64(t + 3600, sym_addr("__rt_st_tsi4uf4")) in
+    let z = store64(t + 3608, sym_addr("__rt_st_tsi4uf8")) in
+    let z = store64(t + 3616, sym_addr("__rt_st_tsi8sf4")) in
+    let z = store64(t + 3624, sym_addr("__rt_st_tsi8sf8")) in
+    let z = store64(t + 3632, sym_addr("__rt_st_tsi8uf4")) in
+    let z = store64(t + 3640, sym_addr("__rt_st_tsi8uf8")) in
+    let z = store64(t + 4656, sym_addr("__rt_st_bi4eq")) in
+    let z = store64(t + 4664, sym_addr("__rt_st_bi4ne")) in
+    let z = store64(t + 4672, sym_addr("__rt_st_bi4lts")) in
+    let z = store64(t + 4680, sym_addr("__rt_st_bi4ltu")) in
+    let z = store64(t + 4704, sym_addr("__rt_st_bi4les")) in
+    let z = store64(t + 4712, sym_addr("__rt_st_bi4leu")) in
+    let z = store64(t + 4744, sym_addr("__rt_st_bi8eq")) in
+    let z = store64(t + 4752, sym_addr("__rt_st_bi8ne")) in
+    let z = store64(t + 4760, sym_addr("__rt_st_bi8lts")) in
+    let z = store64(t + 4768, sym_addr("__rt_st_bi8ltu")) in
+    let z = store64(t + 4792, sym_addr("__rt_st_bi8les")) in
+    let z = store64(t + 4800, sym_addr("__rt_st_bi8leu")) in
+    let z = store64(t + 6704, sym_addr("__rt_st_bi4eqi")) in
+    let z = store64(t + 6712, sym_addr("__rt_st_bi4nei")) in
+    let z = store64(t + 6720, sym_addr("__rt_st_bi4ltsi")) in
+    let z = store64(t + 6728, sym_addr("__rt_st_bi4ltui")) in
+    let z = store64(t + 6736, sym_addr("__rt_st_bi4gtsi")) in
+    let z = store64(t + 6744, sym_addr("__rt_st_bi4gtui")) in
+    let z = store64(t + 6792, sym_addr("__rt_st_bi8eqi")) in
+    let z = store64(t + 6800, sym_addr("__rt_st_bi8nei")) in
+    let z = store64(t + 6808, sym_addr("__rt_st_bi8ltsi")) in
+    let z = store64(t + 6816, sym_addr("__rt_st_bi8ltui")) in
+    let z = store64(t + 6824, sym_addr("__rt_st_bi8gtsi")) in
+    let z = store64(t + 6832, sym_addr("__rt_st_bi8gtui")) in
+    let z = store64(t + 8192, sym_addr("__rt_st_mov")) in
+    let z = store64(t + 8200, sym_addr("__rt_st_mfill")) in
+    let z = store64(t + 8208, sym_addr("__rt_st_mcopy")) in
+    let z = store64(t + 8216, sym_addr("__rt_st_const")) in
+    let z = store64(t + 8224, sym_addr("__rt_st_sel")) in
+    __rt_wx_tab5(t)
+fn __rt_wx_tab5(t) =
+    let z = store64(t + 8232, sym_addr("__rt_st_gget")) in
+    let z = store64(t + 8240, sym_addr("__rt_st_gset")) in
+    let z = store64(t + 8248, sym_addr("__rt_st_copyn")) in
+    let z = store64(t + 8256, sym_addr("__rt_st_br")) in
+    let z = store64(t + 8264, sym_addr("__rt_st_brnz")) in
+    let z = store64(t + 8272, sym_addr("__rt_st_brz")) in
+    let z = store64(t + 8280, sym_addr("__rt_st_brtab")) in
+    let z = store64(t + 8288, sym_addr("__rt_st_call")) in
+    let z = store64(t + 8296, sym_addr("__rt_st_callx")) in
+    let z = store64(t + 8304, sym_addr("__rt_st_callh")) in
+    let z = store64(t + 8312, sym_addr("__rt_st_enter")) in
+    let z = store64(t + 8320, sym_addr("__rt_st_ret")) in
+    let z = store64(t + 8328, sym_addr("__rt_st_ret1")) in
+    let z = store64(t + 8336, sym_addr("__rt_st_retn")) in
+    let z = store64(t + 8344, sym_addr("__rt_st_trap")) in
+    let z = store64(t + 8352, sym_addr("__rt_st_fuel")) in
+    let z = store64(t + 8360, sym_addr("__rt_st_exit")) in
+    let z = store64(t + 8368, sym_addr("__rt_st_misc")) in
+    0
