@@ -1754,7 +1754,7 @@ fn bo_e(e, env, s, c) = match e
     Rec(items)       => bo_items(items, env, s, c)
     RecT(tn, items)  => bo_items(items, env, s, c)
     Match(sc, arms)  => let a = bo_e(sc, env, s, c) in bo_arms(arms, a.v, env, a.s, c)
-    Call(nm, args)   => bo_call0(nm, args, env, s, c)
+    Call(nm, args)   => if bq_made(nm, args) == 1 then bo_r(Nil, s) else bo_call0(nm, args, env, s, c)
     LambdaE(ps, tys, rt, body) => bo_lam(ps, body, env, s, c)
     OwnE(x)          => bo_e(x, env, s, c)
     MutE(x)          => bo_e(x, env, s, c)
@@ -2373,12 +2373,89 @@ fn bo_sigs(prog, m) = match prog
     Cons(h, t) => match h
         OSig(nm, pb, fr, pl, rt, fp) => bo_sigs(t, if bo_any_cf(pl) == 1 then sm_put(m, nm, pl) else m)
         _                            => bo_sigs(t, m)
-fn bo_fns(prog, sg, m) = bo_fns1(prog, sg, m, bo_tym(prog, Nil))
+fn bo_fns(prog, sg, m) = bq_all(bo_fns1(prog, sg, m, bo_tym(prog, Nil)), prog)
+## --- a channel whose values are numbers and texts (`chan[int]`, `chan[Task]` of a record with only such fields) holds no buffer --------------------
+## The channel refuses every other value when the program runs (`__lume_p_chok`; the parser writes "=Task" for such a record), so it is no place of a
+## buffer. A loop and a function inside a function take the channel as a parameter `__cap_..` that has no written type: the rule saw a value that may be
+## anything there, a table of std\/data too, and refused two tasks that read one channel (ledger 687, examples\/future\/15_multi_agent.lume). Such a parameter
+## counts as a number when every call of the program gives it such a channel: all are taken for that first, and one that is given another value is taken out,
+## until nothing changes. bad: {m: "fn|i" for a parameter i that is given another value, "fn" for a function that is used as a value; n: how many}
+fn bq_ty(y) = if y == "int" or y == "str" or y == "bool" then 1 else of_starts(y, "=")
+fn bq_made(nm, args) = if nm != "__lume_p_chan" and nm != "__lume_p_chan2" then 0 else match args
+    Nil        => 0
+    Cons(h, t) => match h
+        Str(y) => bq_ty(y)
+        _      => 0
+fn bq_is(e, env) = match e
+    Var(x)         => of_mem(x, env)
+    Field(o, f)    => bq_is(o, env)
+    Call(nm, args) => bq_made(nm, args)
+    _              => 0
+fn bq_put(k, b) = if sm_has(b.m, k) == 1 then b else {m: sm_put(b.m, k, 1), n: b.n + 1}
+fn bq_e(e, env, b, fns) = match e
+    Num(n)          => b
+    Str(x)          => b
+    Var(x)          => if of_starts(x, "__") == 1 and sm_has(fns, x) == 1 then bq_put(x, b) else b
+    LetIn(x, v, r)  => bq_e(r, if bq_is(v, env) == 1 then Cons(x, env) else of_rem(x, env), bq_e(v, env, b, fns), fns)
+    Bin(op, l, r)   => bq_e(r, env, bq_e(l, env, b, fns), fns)
+    If(q, t, e2)    => bq_e(e2, env, bq_e(t, env, bq_e(q, env, b, fns), fns), fns)
+    Field(o, f)     => bq_e(o, env, b, fns)
+    Rec(items)      => bq_i(items, env, b, fns)
+    RecT(tn, items) => bq_i(items, env, b, fns)
+    Match(sc, arms) => bq_a(arms, env, bq_e(sc, env, b, fns), fns)
+    Call(f, args)   => bq_l(args, env, if of_starts(f, "__") == 1 and sm_has(fns, f) == 1 then bq_args(f, args, (bo_one(sm_get(fns, f))).ps, {i: 0, env: env, b: b}) else b, fns)
+    _               => bq_l(ex_kids(e), Nil, b, fns)
+fn bq_l(xs, env, b, fns) = match xs
+    Nil        => b
+    Cons(h, t) => bq_l(t, env, bq_e(h, env, b, fns), fns)
+fn bq_i(xs, env, b, fns) = match xs
+    Nil        => b
+    Cons(h, t) => bq_i(t, env, bq_e(h.val, env, b, fns), fns)
+fn bq_a(xs, env, b, fns) = match xs
+    Nil        => b
+    Cons(h, t) => bq_a(t, env, bq_e(h.body, bq_unpat(env, h.pat), b, fns), fns)
+fn bq_unpat(env, p) = match env
+    Nil        => Nil
+    Cons(h, t) => if opat_binds(h, p) == 1 then bq_unpat(t, p) else Cons(h, bq_unpat(t, p))
+fn bq_args(f, args, ps, z) = match ps
+    Nil        => z.b
+    Cons(p, r) => bq_args(f, bo_tl(args), r, {i: z.i + 1, env: z.env, b: if of_starts(p, "__cap_") == 1 and (match args
+        Nil        => 0
+        Cons(a, s) => bq_is(a, z.env)) == 0 then bq_put(f + "|" + str(z.i), z.b) else z.b})
+fn bq_good(f, ps, i, b) = match ps
+    Nil        => Nil
+    Cons(p, r) => if of_starts(p, "__cap_") == 1 and sm_has(b.m, f) == 0 and sm_has(b.m, f + "|" + str(i)) == 0 then Cons(p, bq_good(f, r, i + 1, b)) else bq_good(f, r, i + 1, b)
+fn bq_round(prog, b, fns) = match prog
+    Nil        => b
+    Cons(h, t) => match h
+        Fn(nm, ps, x)    => bq_round(t, bq_e(x, bq_good(nm, ps, 0, b), b, fns), fns)
+        Print(x)         => bq_round(t, bq_e(x, Nil, b, fns), fns)
+        ExprS(x)         => bq_round(t, bq_e(x, Nil, b, fns), fns)
+        ConstDecl(nm, x) => bq_round(t, bq_e(x, Nil, b, fns), fns)
+        _                => bq_round(t, b, fns)
+fn bq_fix(prog, b, fns) = let r = bq_round(prog, b, fns) in if r.n == b.n then r else bq_fix(prog, r, fns)
+fn bq_pt(ps, ts, good) = match ps
+    Nil        => Nil
+    Cons(p, r) => Cons(if of_mem(p, good) == 1 then TyName("int") else match ts
+        Nil        => TyAny
+        Cons(h, t) => h, bq_pt(r, bo_tl(ts), good))
+fn bq_set(prog, b, m) = match prog
+    Nil        => m
+    Cons(h, t) => match h
+        Fn(nm, ps, x) => bq_set(t, b, bq_set1(nm, bq_good(nm, ps, 0, b), bo_one(sm_get(m, nm)), m))
+        _             => bq_set(t, b, m)
+fn bq_set1(nm, good, f, m) = match good
+    Nil => m
+    _   => sm_put(m, nm, {nm: f.nm, ps: f.ps, pt: bq_pt(f.ps, f.pt, good), cf: f.cf, body: f.body})
+fn bq_all(m, prog) = if sm_has(m, "__lume_p_chan") == 0 then m else bq_set(prog, bq_fix(prog, {m: Nil, n: 0}, m), m)
 fn bo_fns1(prog, sg, m, tm) = match prog
     Nil        => m
     Cons(h, t) => match h
         Fn(nm, ps, b) => bo_fns1(t, sg, sm_put(m, nm, {nm: nm, ps: ps, pt: bo_one(sm_get(tm, nm)), cf: bo_cfs(bo_one(sm_get(sg, nm))), body: b}), tm)
         _             => bo_fns1(t, sg, m, tm)
+fn bo_tl(xs) = match xs
+    Nil        => Nil
+    Cons(h, t) => t
 fn bo_one(xs) = match xs
     Nil        => Nil
     Cons(h, t) => h
