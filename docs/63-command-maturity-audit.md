@@ -49,7 +49,7 @@ of it was run on Linux or on macOS (ledger 639).
 | MODEL-ONLY | 26 | 0 | one case per command in the self-test, each on two inputs with a value worked out in the script |
 | PARTIAL (research, fixed text around a computed field) | 21 | 0 | the same; `synapse` and `neural-kernel` are rows 633 and 634 |
 | PARTIAL (`package`) | 1 | 1 | no image was started, loaded or installed here |
-| NEEDS-OUTSIDE | 24 | 24 | unchanged: a server, a browser, an installed tree, or a tool an install does not carry (636) |
+| NEEDS-OUTSIDE | 24 | 24 | unchanged: a server, a browser, an installed tree, or a tool an install before 2026.51.29 does not carry (636) |
 | WORKS-NO-TEST | 15 | 0 | 14 cases of group f in the self-test (verify-tree and run-verified share one) |
 
 The self-test: `scripts/cmdaudit_selftest.src`, 69 cases, 69 pass on Windows (`CMDAUDIT SELFTEST: OK`).
@@ -394,7 +394,7 @@ The files of the first 17 rows were found by reading; only the three new files w
 
 ## Proposed order of correction
 
-Items 1, 3 and 4 are done on Windows (section "State after the corrections"); 2 is ledger 636 and waits for the owner;
+Items 1, 3 and 4 are done on Windows (section "State after the corrections"); 2 is ledger 636, approved by the owner and in 2026.51.29;
 5 waits for the three systems (ledger 639).
 
 1. **The 26 MODEL-ONLY commands** (631): one by one, the command runs its engine on the file and a test compares
