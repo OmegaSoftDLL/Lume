@@ -1078,9 +1078,12 @@ fn hh_late(s, c) =
         hh_fail(s, c, 0, if c.buf != "" or z.cont != Nil then "half a frame" else "nothing to do")
     else
         hh_late2(s, c, l)
+## The word that an answer was taken comes behind all that the client sends on the same connection, a large upload for one. While that is still
+## being read, the client is not late with it; 4 times `wait` more at the most, so that nobody holds an answer by sending for ever
+fn hh_held(s, c, x) = c.st == 5 and x.st == 3 and (c.z[0]).heard + 1000 >= s.now and s.now < x.until + 4 * s.o.wait
 fn hh_late2(s, c, l) = match l
     Nil        => if c.st == 5 then hh_pump(s, c) else s
-    Cons(x, t) => if c.st != 5 then s else let g = (if x.until >= s.now then s else if x.st == 7 then hh_awake(s, c, x) else if x.st == 3 then hh_reset(s, c, hh_sid(x), 8) else hd_refuse(s, x, 408)) in let d = hd_mget(g.cs, c.fd) in hh_late2(g, d[0], t)
+    Cons(x, t) => if c.st != 5 then s else let g = (if x.until >= s.now or hh_held(s, c, x) then s else if x.st == 7 then hh_awake(s, c, x) else if x.st == 3 then hh_reset(s, c, hh_sid(x), 8) else hd_refuse(s, x, 408)) in let d = hd_mget(g.cs, c.fd) in hh_late2(g, d[0], t)
 
 ## --- HTTP/3 (RFC 9114) over QUIC ---------------------------------------------------------------------------------------------------
 ## All the processes read one UDP socket. The first byte of the identifier in a packet says whose connection it is (modulo the number of
@@ -1461,12 +1464,20 @@ fn hq_pump(s, c) =
     let n = hq_send(s.o.q[0].u, o.q.ip, o.q.port, o.ds) in
     let a = hh_setss(s, c.fd, g.l) in
     let d = {c with z: [{z with q: o.q, rd: g.rd}], until: if g.l == Nil then z.at + (if o.q.up then s.o.idle else s.o.wait) else hh_soon(g.l, s.now + s.o.wait)} in
-    if o.q.st != 0 then
+    if o.q.st == 3 or o.q.st != 0 and s.stop then
         hd_gone(hd_keepc(a, d), d)
+    else if o.q.st != 0 then
+        hq_shut(a, d)
     else if o.ds != Nil and o.q.more == 0 then
         hq_pump(a, d)
     else
         hq_wake(a, d)
+## A connection that ended is known for three times the time of an answer more (RFC 9000, 10.2): what the client had sent before it heard of the end
+## is told the end again. Forgotten at once, it was answered as a connection nobody knows, and that word could be read before the reason of the end
+fn hq_shut(s, c) =
+    let z = c.z[0] in
+    let a = hh_drops(hh_ss(s, c.fd)) in
+    hq_wake({s with ss: hq_cut(s.ss, c.fd)}, {c with until: s.now + s.o.wait, z: [{z with rd: Nil, un: Nil}]})
 fn hq_settings(s, z) = let u = qc_uni(z.q) in if u.id < 0 then {z with q: qc_close(u.q, 257, "no stream for the settings")} else {z with ctl: u.id, q: qc_write(u.q, u.id, qw_v(0) + h3_settings(s.o.head), false)}
 fn hq_late(s, c) = let l = hh_ss(s, c.fd) in if l == Nil then hd_gone(s, c) else hh_late2(s, c, l)
 fn hq_gone(s, c) =
@@ -1810,20 +1821,28 @@ fn hd_late1(s, v) = match v
     Cons(c, t) => if c.st == 8 then hw_late(s, c) else if c.st == 6 then hq_late(s, c) else if c.st == 5 then hh_late(s, c) else if c.st == 1 or c.st == 2 then hd_refuse(s, c, 408) else if c.st == 0 and c.buf != "" then hd_refuse(s, {c with h: hd_bad(408), from: 0}, 408) else hd_gone(s, c)
 fn hd_top(o, date) = "Date: " + date + "\r\n" + (if o.q == Nil then "" else "Alt-Svc: h3=\":" + str(o.q[0].port) + "\"; ma=86400\r\n")
 fn hd_date(sec) = dt_format(sec, 0, "%a, %d %b %Y %H:%M:%S GMT")
+## The times that are over are looked at after what came was read (hd_lates): this process may have been at work for longer than a client is
+## waited for, and what the client sent in that time is there already. Looked at first, it cut a client that was not late
 fn hd_clock(s) =
     let now = hd_ms() in
     if now < s.sweep then
         {s with now: now}
     else
         let sec = os_unix_time() in
-        let g = hd_listen({s with now: now, sweep: now + 500, sec: sec, date: if sec == s.sec then s.date else hd_date(sec), top: if sec == s.sec then s.top else hd_top(s.o, hd_date(sec))}) in
-        let l = hd_late(if hd_istls(g.o) and now >= g.klook then hd_rekeys(g) else g, hd_mlate(g.cs, now, Nil)) in
+        let g = hd_listen({s with now: now, sweep: now + 500, due: true, sec: sec, date: if sec == s.sec then s.date else hd_date(sec), top: if sec == s.sec then s.top else hd_top(s.o, hd_date(sec))}) in
+        if hd_istls(g.o) and now >= g.klook then hd_rekeys(g) else g
+fn hd_lates(s) =
+    if not s.due then
+        s
+    else
+        let now = s.now in
+        let l = hd_late({s with due: false}, hd_mlate(s.cs, now, Nil)) in
         let m = (if l.ticks then (let t = hd_msoon(l.cs, l.sweep) in {l with sweep: if t <= now then now + 1 else t}) else l) in
         if hd_orphan(m) then hd_stop(m) else if m.grace > 0 and now >= m.grace then hd_quiet({m with grace: 0}, hd_mlate(m.cs, 0 - 1, Nil)) else m
 fn hd_wait(s) = let n = (unsafe sys_call(232, s.ep, buf_addr(s.ev), 64, hd_waits(s), 0)) in if n < 0 then 0 else n
 fn hd_loop(s) =
     let n = hd_wait(s) in
-    let g = hd_publish(hq_ticks(hd_way(hw_casts(hd_events(hd_clock(s), 0, n))), 10000)) in
+    let g = hd_publish(hq_ticks(hd_way(hw_casts(hd_lates(hd_events(hd_clock(s), 0, n)))), 10000)) in
     if g.stop and (g.n == 0 or g.now > g.end) then 0 else hd_loop(g)
 fn hd_serve(o, app, l, pipe, k) =
     let sl = stack_limit(o.stack) in
@@ -1841,7 +1860,7 @@ fn hd_serve(o, app, l, pipe, k) =
     let sec = os_unix_time() in
     let wk = (if o.hub == Nil then 0 - 1 else hw_nth(o.wks, k)) in
     let wa = (if wk < 0 then 0 else epoll_add(ep, wk, wk, 1) + __lume_sh_store((o.hub[0]).mem, 9 + 3 * k, 0) + __lume_sh_store((o.hub[0]).mem, 10 + 3 * k, 0)) in
-    hd_loop({wsf: Nil, hr: 0 - 1, hn: 0, wk: wk, k: k, u: u, ui: ui, qi: Nil, qh: Nil, half: 0, o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, ticks: false, sec: sec, date: hd_date(sec), top: hd_top(o, hd_date(sec)), env: env, paused: false, way: 0, most: 1, stop: false, grace: 0, end: 0, again: 0 - 1, keys: (hd_allkeys(o)).ks, kat: hd_stamp(o), klook: 0, ca: if o.clients == "" then Nil else tlsd_roots(fs_read_file(o.clients))})
+    hd_loop({wsf: Nil, hr: 0 - 1, hn: 0, wk: wk, k: k, u: u, ui: ui, qi: Nil, qh: Nil, half: 0, o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, due: false, ticks: false, sec: sec, date: hd_date(sec), top: hd_top(o, hd_date(sec)), env: env, paused: false, way: 0, most: 1, stop: false, grace: 0, end: 0, again: 0 - 1, keys: (hd_allkeys(o)).ks, kat: hd_stamp(o), klook: 0, ca: if o.clients == "" then Nil else tlsd_roots(fs_read_file(o.clients))})
 
 ## --- WebSocket (RFC 6455) on a route: HTTP/1.1, plain or under TLS; st 8 -----------------------------------------------------------
 ## c.w: [{h (what the program gave), rd (the reader of std/websocket), heard (when something came), pinged (when a ping went that has no answer yet; 0: none),

@@ -1732,6 +1732,16 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
 ## 7.1 Compilacao Cruzada Direta (`lume build --target <alvo> <arq.src> -o <saida>`)
 - Desktop/Servidor: `x86_64-linux-elf`, `aarch64-linux-elf`, `riscv64-linux-elf`,
                     `x86_64-windows-pe` (PE64 nativo com IAT `kernel32.dll`), `aarch64-macos-macho`
+- Linux AArch64: `aarch64-linux-elf` (tambem `aarch64-linux`, `linux-aarch64`, `arm64-linux`) e a linguagem inteira e a
+                    biblioteca, para um Raspberry Pi 4 ou 5 com sistema de 64 bits e para servidores ARM. EXPERIMENTAL: rodou
+                    sob `qemu-aarch64` (Cortex-A72), ainda nao numa placa fisica. `lume build agente.src --target
+                    aarch64-linux-elf -o agente` grava um arquivo estatico: copie e rode. O `lumec` escreve o mesmo assembly
+                    do x86-64 e o `la64` o traduz (la64.src, em Lume), com uma camada em Lume entre o programa e as chamadas
+                    de sistema e os sinais da maquina. Os testes: `lume test ARQ --own --target aarch64-linux-elf -o testes`
+                    grava o programa de testes, para rodar la. Recusados com o motivo ([T0901]): biblioteca compartilhada ou
+                    cabecalho C, `--link` e `extern "c"` (o programa e estatico), `--protect`, `-g`, `--tv`. AES, SHA-256 e as
+                    conversoes de cor rodam na forma portavel, mais lenta que no x86-64. O ultimo bit de `f64_sin`,
+                    `f64_exp`, `f64_log`, `f64_pow` e afins pode diferir do x86-64; + - * / e a raiz nao diferem.
 - Windows GUI Nativo: `x86_64-windows-gui` e `x86_64-windows-gui-protected` (`PE32+` Win32 GUI nativo
                     com IAT `KERNEL32.dll`, `USER32.dll`, `GDI32.dll`, `COMDLG32.dll`, `SHELL32.dll`,
                     lowering declarativo `@ui-layout` de 4 paineis com `WS_THICKFRAME` + `LBS_NOTIFY | LBS_HASSTRINGS`
@@ -1782,6 +1792,8 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                                                   `--expose 8080`, `--env NAME=value` e `--add FROM:TO` (arquivo ou pasta,
                                                   repetida para mais), `--user 65532:65532` (o padrao: nao e root),
                                                   `--certs FILE|none` (os certificados raiz; por padrao os desta maquina).
+                                                  `--platform linux/arm64` faz a imagem de uma maquina ARM (um Raspberry Pi com
+                                                  sistema de 64 bits); o padrao e `linux/amd64`.
                                                   Os mesmos arquivos dao os mesmos bytes. Veja docs/51-http-server.md.
 - `lume neural-kernel [--json] <arq.src>`         Sintetiza PTX + SPIR-V + Verilog + VHDL
                                                   e os roda em tres simuladores que tem de imprimir o mesmo. A derivada do primeiro
@@ -1920,6 +1932,8 @@ executa nos navegadores indicados por LUME_TEST_BROWSERS.
                                     stepIn, stepOut, pause, disconnect; eventos stopped, output, exited, terminated.
   lume test <src.src>...                 Executa todos os testes `fn test_*()`
   lume test --own <src.src>...           So os testes dos arquivos citados, sem os dos modulos que eles importam
+  lume test <src.src> -o <programa>       Grava o programa de testes e nao o roda (com `--target aarch64-linux-elf`, para rodar
+                                         naquela maquina); o status de saida nao e 0 quando um teste falha
   lume test --filter <texto> <src.src>.. So os testes cujo nome contem <texto> (tambem `--filter=<texto>`);
                                          um filtro que nao casa nenhum teste e erro
   lume test --jobs <n> <src.src>...      n processos ao mesmo tempo: os testes de um arquivo (teste i no
@@ -2585,7 +2599,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] [--tv] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] [--replay] <source.src> [program-arguments] [-- program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
-  lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [--target <value>] <source.src>... [-- arguments-of-the-test-programs]    [stable]
+  lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [-o <value>] [--target <value>] <source.src>... [-- arguments-of-the-test-programs]    [stable]
   lume fuzz [--time <value>] [--runs <value>] [--jobs <value>] [--seed <value>] [--filter <value>] [--corpus <value>] [--replay <value>] [--max <value>] [--hang <value>] [--coverage <value>] <source.src>    [experimental]
   lume check [--json] [--diagnostics] [--timings] [--lex] [--changed] [--if-changed] [--full] [--undecided] [--watch] <source.src>    [stable]
   lume compile [--json] [--run] <source.src>    [experimental]
@@ -2619,7 +2633,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [experimental]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [experimental]
   lume pack|unpack [-o <value>] <in>    [experimental]
-  lume package <apk|ipa|iso|uefi|docker|user> [-o <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--from <value>] [--delivery <value>] [--level <value>] <source.src>    [experimental]
+  lume package <apk|ipa|iso|uefi|docker|user> [-o <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--platform <value>] [--from <value>] [--delivery <value>] [--level <value>] <source.src>    [experimental]
   lume mir <target> <source.src>    [experimental]
   lume genesis <app-name> [domain]    [research]
   lume neural-kernel [--json] <source.src>    [research]

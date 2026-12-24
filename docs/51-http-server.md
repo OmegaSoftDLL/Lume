@@ -65,7 +65,7 @@ The middlewares of these routes run before the body is read: a client that may n
 |---|---|---|
 | `workers` | processes; 0 is one for each processor the program may use (`cpu_limit()`: the limit of the container counts) | 0 |
 | `body`, `head` | the longest body kept in memory, the longest head | 1 MiB, 32 KiB |
-| `wait` | ms for a request to arrive or an answer to be taken; a body must also come at 1 KB a second | 20000 |
+| `wait` | ms for a request to arrive or an answer to be taken; a body must also come at 1 KB a second; over HTTP/2 up to 5 times as long for an answer while the client is still sending on the same connection | 20000 |
 | `idle`, `conns` | ms a connection may stay silent; connections of each process | 60000, 10000 |
 | `backlog` | connections the system holds for the server before a process takes them (Linux holds at most `net.core.somaxconn`) | 4096 |
 | `hub` | `[httpd_ws_hub(bytes)]`: what `httpd_ws_cast` writes to, for WebSockets in every process (below) | none |
