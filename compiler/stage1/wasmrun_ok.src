@@ -1,0 +1,291 @@
+## wasmrun_ok.src -- std/wasmrun: what WebAssembly means, bit by bit; the modules that must be refused, and why; every limit; the functions of the host;
+## several instances; WASI; and modules made to do harm. The modules are bytes written here: nothing else is needed, on any system.
+## The official tests are read by scripts/wasm_spec.src; scripts/wasm_fuzz.src compares with Node.
+use wasmrun
+use text
+
+fn wq_leb(v) = if v < 128 then chr(v) else chr(v % 128 + 128) + wq_leb(v / 128)
+fn wq_sleb(v) = let b = bit_and(v, 127) in let r = bit_shr(v, 7) in if r == 0 and b < 64 or r == 0 - 1 and b >= 64 then chr(b) else chr(b + 128) + wq_sleb(r)
+fn wq_dig(c) = if c < 58 then c - 48 else c - 87
+## "41 05 6a" as bytes; spaces are for the eye
+fn wq_h(s) = wq_hg(s, 0, Nil)
+fn wq_hg(s, i, acc) = if i >= count(s) then str_join(wq_rev(acc, Nil), "") else if at(s, i) == " " then wq_hg(s, i + 1, acc) else wq_hg(s, i + 2, Cons(chr(wq_dig(ord_at(s, i)) * 16 + wq_dig(ord_at(s, i + 1))), acc))
+fn wq_rev(xs, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => wq_rev(t, Cons(h, acc))
+fn wq_rep(s, n) = if n <= 0 then "" else if n % 2 == 1 then s + wq_rep(s, n - 1) else let h = wq_rep(s, n / 2) in h + h
+fn wq_str(s) = wq_leb(count(s)) + s
+fn wq_vec(xs) = wq_leb(wq_len(xs, 0)) + str_join(xs, "")
+fn wq_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => wq_len(t, n + 1)
+fn wq_sec(id, xs) = if xs == Nil then "" else let b = wq_vec(xs) in chr(id) + wq_str(b)
+fn wq_head() = wq_h("00 61 73 6d 01 00 00 00")
+fn wq_vt(l) = if l == "i" then chr(127) else if l == "I" then chr(126) else if l == "f" then chr(125) else if l == "F" then chr(124) else if l == "r" then chr(112) else chr(111)
+fn wq_vts(s, i, acc) = if i >= count(s) then acc else wq_vts(s, i + 1, acc + wq_vt(at(s, i)))
+fn wq_ty(ps, rs) = chr(96) + wq_str(wq_vts(ps, 0, "")) + wq_str(wq_vts(rs, 0, ""))
+fn wq_ex(name, k, i) = wq_str(name) + chr(k) + wq_leb(i)
+## one function `f`, a memory of 1 to 3 pages
+fn wq_one(ps, rs, code) = wq_head() + wq_sec(1, [wq_ty(ps, rs)]) + wq_sec(3, [chr(0)]) + wq_sec(5, [wq_h("01 01 03")]) + wq_sec(7, [wq_ex("f", 0, 0), wq_ex("m", 2, 0)]) + wq_sec(10, [wq_body("", code)])
+## locals: the letters of what the function keeps besides its parameters
+fn wq_body(ls, code) = wq_str(wq_leb(count(ls)) + wq_locs(ls, 0, "") + wq_h(code) + chr(11))
+fn wq_locs(ls, i, acc) = if i >= count(ls) then acc else wq_locs(ls, i + 1, acc + chr(1) + wq_vt(at(ls, i)))
+fn wq_load(s) = wasm_load(buf_from_str(s))
+fn wq_say(name, got, want) = if got == want then true else let z = os_fd_write(2, name + "\n  got:  " + slice(got, 0, 600) + "\n  want: " + slice(want, 0, 600) + "\n") in false
+fn wq_all(xs) = match xs
+    Nil        => true
+    Cons(h, t) => if h then wq_all(t) else false
+fn wq_bits(bs) = match bs
+    Nil        => ""
+    Cons(h, t) => str(h) + (if t == Nil then "" else " ") + wq_bits(t)
+fn wq_res(r) = if r.ok == 1 then "ok " + wq_bits(r.bits) else r.kind + ": " + r.err
+fn wq_lim() = {wasm_limits() with fuel: 10000000, ms: 20000}
+fn wq_new(s, imps) = let m = wq_load(s) in if m.ok == 0 then ctfail("refused at " + str(m.at) + ": " + m.err + "\n") else wasm_new(m.mod, imps, wq_lim())
+fn wq_do(s, args) = let p = wq_new(s, Nil) in if p.ok == 0 then p.kind + ": " + p.err else wq_res(wasm_call_bits(p.inst, "f", args))
+fn wq_t(name, s, args, want) = wq_say(name, wq_do(s, args), want)
+
+## --- numbers: each row is an opcode, its operands and what it gives --------------------------------------------------------------------------------
+fn wq_gets(n, i) = if i >= n then "" else "20 0" + str(i) + " " + wq_gets(n, i + 1)
+fn wq_ops(ps, rs, xs) = match xs
+    Nil        => true
+    Cons(x, t) => let ok = wq_t(ps + " " + x.op + " " + wq_bits(x.a), wq_one(ps, rs, wq_gets(count(ps), 0) + x.op), x.a, x.w) in let r = wq_ops(ps, rs, t) in ok and r
+fn wq_im() = 0 - 2147483648
+fn wq_lm() = 0 - 9223372036854775807 - 1
+fn test_i32_two() = wq_ops("ii", "i", [{op: "6a", a: [2147483647, 1], w: "ok -2147483648"}, {op: "6b", a: [wq_im(), 1], w: "ok 2147483647"}, {op: "6c", a: [65537, 65537], w: "ok 131073"}, {op: "6d", a: [0 - 7, 2], w: "ok -3"}, {op: "6d", a: [wq_im(), 0 - 1], w: "trap: integer overflow"}, {op: "6d", a: [1, 0], w: "trap: integer divide by zero"}, {op: "6e", a: [0 - 1, 2], w: "ok 2147483647"}, {op: "6e", a: [1, 0], w: "trap: integer divide by zero"}, {op: "6f", a: [wq_im(), 0 - 1], w: "ok 0"}, {op: "6f", a: [0 - 7, 2], w: "ok -1"}, {op: "70", a: [0 - 1, 10], w: "ok 5"}, {op: "70", a: [1, 0], w: "trap: integer divide by zero"}, {op: "71", a: [12, 10], w: "ok 8"}, {op: "72", a: [12, 10], w: "ok 14"}, {op: "73", a: [12, 10], w: "ok 6"}, {op: "74", a: [1, 33], w: "ok 2"}, {op: "75", a: [wq_im(), 31], w: "ok -1"}, {op: "76", a: [wq_im(), 31], w: "ok 1"}, {op: "77", a: [wq_im(), 1], w: "ok 1"}, {op: "78", a: [1, 1], w: "ok -2147483648"}, {op: "48", a: [0 - 1, 0], w: "ok 1"}, {op: "49", a: [0 - 1, 0], w: "ok 0"}, {op: "4e", a: [0 - 1, 0], w: "ok 0"}, {op: "4f", a: [0 - 1, 0], w: "ok 1"}])
+fn test_i32_one() = wq_ops("i", "i", [{op: "67", a: [0], w: "ok 32"}, {op: "67", a: [1], w: "ok 31"}, {op: "68", a: [0], w: "ok 32"}, {op: "68", a: [wq_im()], w: "ok 31"}, {op: "69", a: [0 - 1], w: "ok 32"}, {op: "45", a: [0], w: "ok 1"}, {op: "c0", a: [128], w: "ok -128"}, {op: "c1", a: [32768], w: "ok -32768"}])
+fn test_i64_two() = wq_ops("II", "I", [{op: "7c", a: [9223372036854775807, 1], w: "ok -9223372036854775808"}, {op: "7e", a: [4294967297, 4294967297], w: "ok 8589934593"}, {op: "7f", a: [wq_lm(), 0 - 1], w: "trap: integer overflow"}, {op: "80", a: [0 - 1, 2], w: "ok 9223372036854775807"}, {op: "80", a: [0 - 1, 0 - 2], w: "ok 1"}, {op: "81", a: [wq_lm(), 0 - 1], w: "ok 0"}, {op: "82", a: [0 - 1, 10], w: "ok 5"}, {op: "82", a: [5, 0 - 1], w: "ok 5"}, {op: "82", a: [5, 0], w: "trap: integer divide by zero"}, {op: "86", a: [1, 65], w: "ok 2"}, {op: "87", a: [wq_lm(), 63], w: "ok -1"}, {op: "88", a: [wq_lm(), 63], w: "ok 1"}, {op: "89", a: [wq_lm(), 1], w: "ok 1"}, {op: "8a", a: [1, 1], w: "ok -9223372036854775808"}])
+fn test_i64_one() = wq_all([wq_ops("I", "I", [{op: "79", a: [0], w: "ok 64"}, {op: "7a", a: [wq_lm()], w: "ok 63"}, {op: "7b", a: [0 - 1], w: "ok 64"}, {op: "c2", a: [255], w: "ok -1"}, {op: "c3", a: [65535], w: "ok -1"}, {op: "c4", a: [4294967295], w: "ok -1"}]), wq_ops("I", "i", [{op: "a7", a: [4294967297], w: "ok 1"}, {op: "50", a: [4294967296], w: "ok 0"}]), wq_ops("i", "I", [{op: "ac", a: [0 - 1], w: "ok -1"}, {op: "ad", a: [0 - 1], w: "ok 4294967295"}]), wq_ops("II", "i", [{op: "53", a: [0 - 1, 0], w: "ok 1"}, {op: "54", a: [0 - 1, 0], w: "ok 0"}, {op: "5a", a: [0 - 1, 0], w: "ok 1"}])])
+## f32: 3f800000 is 1065353216; a sum is rounded to 24 bits, half to even
+fn test_f32_two() = wq_ops("ff", "f", [{op: "92", a: [1266679808, 1065353216], w: "ok 1266679808"}, {op: "92", a: [1266679808, 1077936128], w: "ok 1266679810"}, {op: "94", a: [2139095039, 1073741824], w: "ok 2139095040"}, {op: "95", a: [1065353216, 1077936128], w: "ok 1051372203"}, {op: "95", a: [0, 0], w: "ok 4290772992"}, {op: "96", a: [0, 2147483648], w: "ok 2147483648"}, {op: "97", a: [2147483648, 0], w: "ok 0"}, {op: "96", a: [2143289344, 1065353216], w: "ok 2143289344"}, {op: "97", a: [1065353216, 2143289344], w: "ok 2143289344"}, {op: "98", a: [1065353216, 2147483648], w: "ok 3212836864"}, {op: "94", a: [1, 1056964608], w: "ok 0"}, {op: "94", a: [3, 1056964608], w: "ok 2"}])
+fn test_f32_one() = wq_ops("f", "f", [{op: "90", a: [1056964608], w: "ok 0"}, {op: "90", a: [1069547520], w: "ok 1073741824"}, {op: "90", a: [1075838976], w: "ok 1073741824"}, {op: "90", a: [3204448256], w: "ok 2147483648"}, {op: "8d", a: [3204448256], w: "ok 2147483648"}, {op: "8e", a: [3204448256], w: "ok 3212836864"}, {op: "8f", a: [3217031168], w: "ok 3212836864"}, {op: "91", a: [1073741824], w: "ok 1068827891"}, {op: "8b", a: [3212836864], w: "ok 1065353216"}, {op: "8c", a: [2143289344], w: "ok 4290772992"}])
+fn test_f64() = wq_all([wq_ops("FF", "F", [{op: "a0", a: [4845873199050653696, 4607182418800017408], w: "ok 4845873199050653696"}, {op: "a3", a: [4607182418800017408, 0], w: "ok 9218868437227405312"}, {op: "a4", a: [0, wq_lm()], w: "ok -9223372036854775808"}, {op: "a5", a: [wq_lm(), 0], w: "ok 0"}, {op: "a6", a: [4607182418800017408, wq_lm()], w: "ok -4616189618054758400"}]), wq_ops("F", "F", [{op: "9e", a: [4602678819172646912], w: "ok 0"}, {op: "9e", a: [4612811918334230528], w: "ok 4611686018427387904"}, {op: "9f", a: [4611686018427387904], w: "ok 4609047870845172685"}]), wq_ops("FF", "i", [{op: "61", a: [9221120237041090560, 9221120237041090560], w: "ok 0"}, {op: "62", a: [9221120237041090560, 0], w: "ok 1"}, {op: "63", a: [wq_lm(), 0], w: "ok 0"}, {op: "65", a: [wq_lm(), 0], w: "ok 1"}])])
+## between kinds: 16777217 is half way between two f32, the i64 one shows that nothing is rounded twice
+fn test_conversions() = wq_all([wq_ops("i", "f", [{op: "b2", a: [16777217], w: "ok 1266679808"}, {op: "b3", a: [0 - 1], w: "ok 1333788672"}]), wq_ops("I", "f", [{op: "b4", a: [9007199791611905], w: "ok 1509949441"}, {op: "b5", a: [0 - 1], w: "ok 1602224128"}]), wq_ops("I", "F", [{op: "ba", a: [0 - 1], w: "ok 4895412794951729152"}, {op: "bf", a: [5], w: "ok 5"}]), wq_ops("F", "f", [{op: "b6", a: [4607182419068452864], w: "ok 1065353216"}, {op: "b6", a: [5183643170835005439], w: "ok 2139095039"}, {op: "b6", a: [5183643170835005440], w: "ok 2139095040"}, {op: "b6", a: [9218868437227405311], w: "ok 2139095040"}]), wq_ops("f", "F", [{op: "bb", a: [1], w: "ok 3936146074321813504"}]), wq_ops("f", "i", [{op: "a8", a: [1325400064], w: "trap: integer overflow"}, {op: "a8", a: [3472883712], w: "ok -2147483648"}, {op: "a8", a: [2143289344], w: "trap: invalid conversion to integer"}, {op: "a9", a: [3211159142], w: "ok 0"}, {op: "a9", a: [3212836864], w: "trap: integer overflow"}, {op: "fc 00", a: [1325400064], w: "ok 2147483647"}, {op: "fc 00", a: [2143289344], w: "ok 0"}, {op: "fc 01", a: [3212836864], w: "ok 0"}, {op: "fc 01", a: [2139095040], w: "ok -1"}]), wq_ops("F", "I", [{op: "b0", a: [4890909195324358656], w: "trap: integer overflow"}, {op: "b1", a: [4890909195324358656], w: "ok -9223372036854775808"}, {op: "fc 06", a: [4890909195324358656], w: "ok 9223372036854775807"}, {op: "fc 07", a: [4895412794951729152], w: "ok -1"}])])
+
+## --- the flow of a program ------------------------------------------------------------------------------------------------------------------------------
+fn test_br_table() = let m = wq_one("i", "i", "02 40 02 40 02 40 20 00 0e 02 00 01 02 0b 41 0a 0f 0b 41 14 0f 0b 41 1e") in wq_all([wq_t("0", m, [0], "ok 10"), wq_t("1", m, [1], "ok 20"), wq_t("2", m, [2], "ok 30"), wq_t("-1", m, [0 - 1], "ok 30")])
+## the sum of 1 to n in a loop, with n in the parameter and the sum in a local
+fn wq_sum() = wq_head() + wq_sec(1, [wq_ty("i", "i")]) + wq_sec(3, [chr(0)]) + wq_sec(7, [wq_ex("f", 0, 0)]) + wq_sec(10, [wq_body("i", "02 40 03 40 20 00 45 0d 01 20 01 20 00 6a 21 01 20 00 41 01 6b 21 00 0c 00 0b 0b 20 01")])
+fn test_loop() = wq_t("sum", wq_sum(), [1000], "ok 500500")
+## a block that takes two values and gives two, left by a branch in the middle
+fn test_several_values() =
+    let m = wq_head() + wq_sec(1, [wq_ty("i", "Ii"), wq_ty("iI", "Ii")]) + wq_sec(3, [chr(0)]) + wq_sec(7, [wq_ex("f", 0, 0)]) + wq_sec(10, [wq_body("iI", "41 07 42 09 02 01 21 02 21 01 20 02 20 01 20 00 0d 00 1a 1a 42 01 41 02 0b")]) in
+    wq_all([wq_t("branch", m, [1], "ok 9 7"), wq_t("fall", m, [0], "ok 1 2")])
+fn test_select_and_tee() = wq_all([wq_t("select", wq_one("i", "i", "41 05 41 06 20 00 1b"), [0], "ok 6"), wq_t("typed", wq_one("i", "I", "42 05 42 06 20 00 1c 01 7e"), [3], "ok 5"), wq_t("tee", wq_one("i", "i", "41 05 22 00 20 00 6a"), [3], "ok 10")])
+## a value read before the local changes keeps the old one
+fn test_old_values_stay() = wq_t("old", wq_one("i", "i", "20 00 41 05 21 00 20 00 6b"), [3], "ok -2")
+fn test_unreachable() = wq_t("unreachable", wq_one("", "", "00"), Nil, "trap: unreachable")
+## a table of two functions and a place that is empty; the third function has another type
+fn wq_ind() = wq_head() + wq_sec(1, [wq_ty("i", "i"), wq_ty("", "i")]) + wq_sec(3, [chr(0), chr(0), chr(1), chr(0)]) + wq_sec(4, [wq_h("70 00 04")]) + wq_sec(7, [wq_ex("f", 0, 3), wq_ex("t", 1, 0)]) + wq_sec(9, [wq_h("00 41 00 0b 03 00 01 02")]) + wq_sec(10, [wq_body("", "20 00 41 01 6a"), wq_body("", "20 00 41 02 6c"), wq_body("", "41 07"), wq_body("", "41 15 20 00 11 00 00")])
+fn test_call_indirect() = wq_all([wq_t("0", wq_ind(), [0], "ok 22"), wq_t("1", wq_ind(), [1], "ok 42"), wq_t("type", wq_ind(), [2], "trap: indirect call type mismatch"), wq_t("empty", wq_ind(), [3], "trap: uninitialized element"), wq_t("outside", wq_ind(), [4], "trap: undefined element")])
+
+## --- memory, tables ----------------------------------------------------------------------------------------------------------------------------------------
+fn test_memory_edges() = wq_all([wq_t("last", wq_one("i", "i", "20 00 28 02 00"), [65532], "ok 0"), wq_t("over", wq_one("i", "i", "20 00 28 02 00"), [65533], "trap: out of bounds memory access"), wq_t("minus", wq_one("i", "i", "20 00 2d 00 00"), [0 - 1], "trap: out of bounds memory access"), wq_t("offset", wq_one("i", "i", "20 00 2d 00 ff ff ff ff 0f"), [0 - 1], "trap: out of bounds memory access"), wq_t("store", wq_one("i", "", "20 00 42 01 37 03 00"), [65529], "trap: out of bounds memory access"), wq_t("narrow", wq_one("", "I", "41 08 42 7f 3d 01 00 41 08 34 02 00"), Nil, "ok 65535"), wq_t("sign", wq_one("", "i", "41 08 41 80 01 3a 00 00 41 08 2c 00 00"), Nil, "ok -128")])
+fn test_memory_grow() = wq_all([wq_t("grow", wq_one("i", "i", "20 00 40 00 3f 00 41 0a 6c 6a"), [2], "ok 31"), wq_t("over its maximum", wq_one("i", "i", "20 00 40 00"), [3], "ok -1"), wq_t("huge", wq_one("i", "i", "20 00 40 00"), [0 - 1], "ok -1"), wq_t("new bytes are 0", wq_one("i", "i", "20 00 40 00 1a 41 80 80 04 28 02 00"), [1], "ok 0")])
+## 1 2 3 4 at 0; a copy over itself moves the old bytes
+fn wq_data() = wq_head() + wq_sec(1, [wq_ty("iii", ""), wq_ty("i", "I")]) + wq_sec(3, [chr(0), chr(0), chr(0), chr(1), chr(0)]) + wq_sec(5, [wq_h("01 01 01")]) + wq_sec(7, [wq_ex("copy", 0, 0), wq_ex("fill", 0, 1), wq_ex("init", 0, 2), wq_ex("get", 0, 3), wq_ex("drop", 0, 4)]) + wq_h("0c 01 02") + wq_sec(10, [wq_body("", "20 00 20 01 20 02 fc 0a 00 00"), wq_body("", "20 00 20 01 20 02 fc 0b 00"), wq_body("", "20 00 20 01 20 02 fc 08 01 00"), wq_body("", "20 00 29 03 00"), wq_body("", "fc 09 01")]) + wq_sec(11, [wq_h("00 41 00 0b 04 01 02 03 04"), wq_h("01 03 07 08 09")])
+fn wq_step(i, xs) = match xs
+    Nil        => ""
+    Cons(x, t) => let r = wasm_call_bits(i, x.f, x.a) in wq_res(r) + "; " + wq_step(i, t)
+fn test_bulk_memory() = let p = wq_new(wq_data(), Nil) in wq_say("bulk", wq_step(p.inst, [{f: "copy", a: [1, 0, 4]}, {f: "get", a: [0]}, {f: "copy", a: [0, 1, 4]}, {f: "get", a: [0]}, {f: "init", a: [0, 1, 2]}, {f: "get", a: [0]}, {f: "init", a: [0, 2, 2]}, {f: "drop", a: [0, 0, 0]}, {f: "init", a: [0, 0, 1]}, {f: "init", a: [0, 0, 0]}, {f: "fill", a: [0, 255, 7]}, {f: "get", a: [0]}, {f: "fill", a: [65535, 1, 2]}, {f: "copy", a: [65535, 0, 2]}, {f: "copy", a: [65536, 0, 0]}, {f: "copy", a: [65537, 0, 0]}]), "ok ; ok 17230332161; ok ; ok 17247175169; ok ; ok 17247176968; trap: out of bounds memory access; ok ; trap: out of bounds memory access; ok ; ok ; ok 72057594037927935; trap: out of bounds memory access; trap: out of bounds memory access; ok ; trap: out of bounds memory access; ")
+fn wq_tabs() = wq_head() + wq_sec(1, [wq_ty("i", "e"), wq_ty("ie", ""), wq_ty("ei", "i"), wq_ty("iei", ""), wq_ty("iii", ""), wq_ty("", "i")]) + wq_sec(3, [chr(0), chr(1), chr(2), chr(3), chr(4), chr(5)]) + wq_sec(4, [wq_h("6f 01 04 08")]) + wq_sec(7, [wq_ex("get", 0, 0), wq_ex("set", 0, 1), wq_ex("grow", 0, 2), wq_ex("fill", 0, 3), wq_ex("copy", 0, 4), wq_ex("size", 0, 5)]) + wq_sec(10, [wq_body("", "20 00 25 00"), wq_body("", "20 00 20 01 26 00"), wq_body("", "20 00 20 01 fc 0f 00"), wq_body("", "20 00 20 01 20 02 fc 11 00"), wq_body("", "20 00 20 01 20 02 fc 0e 00 00"), wq_body("", "fc 10 00")])
+fn test_tables() = let p = wq_new(wq_tabs(), Nil) in wq_say("tables", wq_step(p.inst, [{f: "get", a: [0]}, {f: "set", a: [1, 5]}, {f: "set", a: [2, 6]}, {f: "copy", a: [2, 1, 2]}, {f: "get", a: [2]}, {f: "get", a: [3]}, {f: "get", a: [4]}, {f: "set", a: [4, 1]}, {f: "grow", a: [9, 3]}, {f: "get", a: [6]}, {f: "size", a: Nil}, {f: "grow", a: [9, 2]}, {f: "fill", a: [5, 1, 2]}, {f: "get", a: [6]}, {f: "fill", a: [6, 1, 2]}, {f: "copy", a: [6, 0, 2]}]), "ok 0; ok ; ok ; ok ; ok 5; ok 6; trap: out of bounds table access; trap: out of bounds table access; ok 4; ok 9; ok 7; ok -1; ok ; ok 1; trap: out of bounds table access; trap: out of bounds table access; ")
+
+## --- the host ------------------------------------------------------------------------------------------------------------------------------------------------------
+fn wq_vals(vs) = match vs
+    Nil        => ""
+    Cons(v, t) => (match v
+        I32(n)       => "i" + str(n)
+        I64(n)       => "I" + str(n)
+        F32(x)       => "f" + f64_str(x, 3)
+        F64(x)       => "F" + f64_str(x, 3)
+        FuncRef(n)   => "r" + str(n)
+        ExternRef(n) => "e" + str(n)) + " " + wq_vals(t)
+fn wq_val(r) = if r.ok == 1 then wq_vals(r.vals) else r.kind + ": " + r.err
+## f(i32, i64, f32, f64, externref) gives h.h of them
+fn wq_hostm(ps, rs) = wq_head() + wq_sec(1, [wq_ty(ps, rs)]) + wq_sec(2, [wq_str("h") + wq_str("h") + chr(0) + chr(0)]) + wq_sec(3, [chr(0)]) + wq_sec(5, [wq_h("00 01")]) + wq_sec(7, [wq_ex("f", 0, 1), wq_ex("m", 2, 0)]) + wq_sec(10, [wq_body("", wq_gets(count(ps), 0) + "10 00")])
+fn test_host_values() =
+    let seen = cell("") in
+    let p = wq_new(wq_hostm("iIfFe", "FfIie"), [wasm_import("h", "h", wasm_fn("iIfFe:FfIie", fn(m, vs) => let z = seen.set(wq_vals(vs)) in [F64(f64("0.1")), F32(f64("0.1")), I64(0 - 5), I32(4294967295), ExternRef(0 - 1)]))]) in
+    let r = wasm_call(p.inst, "f", [I32(0 - 3), I64(9223372036854775807), F32(f64("1.5")), F64(f64("-2.25")), ExternRef(12)]) in
+    wq_all([wq_say("seen", seen.get(), "i-3 I9223372036854775807 f1.500 F-2.250 e12 "), wq_say("given", wq_val(r), "F0.100 f0.100 I-5 i-1 e-1 "), wq_say("the f32 is rounded", wq_bits(r.bits), "4591870180066957722 1036831949 -5 -1 0")])
+fn test_host_memory() =
+    let p = wq_new(wq_hostm("ii", "i"), [wasm_import("h", "h", wasm_fn("ii:i", fn(m, vs) => match wasm_mem_text(m, wq_int(vs, 0), wq_int(vs, 1))
+        Nil        => [I32(0 - 1)]
+        Cons(s, t) => [I32(count(s) + wasm_mem_put_text(m, 100, s + "!"))]))]) in
+    let a = wasm_mem_put_text(p.inst, 10, "plugin") in
+    let r = wasm_call(p.inst, "f", [I32(10), I32(6)]) in
+    let q = wasm_call(p.inst, "f", [I32(65535), I32(2)]) in
+    wq_all([a == 1, wq_say("in", wq_val(r), "i7 "), wq_say("outside", wq_val(q), "i-1 "), wasm_mem_text(p.inst, 100, 7) == ["plugin!"], wasm_mem_put_text(p.inst, 65535, "ab") == 0, wasm_mem_put_text(p.inst, 0 - 1, "ab") == 0, wasm_mem_text(p.inst, 0, 0 - 1) == Nil, wasm_mem_u32(p.inst, 65533) == 0 - 1, wasm_mem_set_u32(p.inst, 65532, 0 - 2) == 1, wasm_mem_u32(p.inst, 65532) == 4294967294, wasm_mem_size(p.inst) == 65536])
+fn wq_int(vs, k) = match vs
+    Nil        => ctfail("no value\n")
+    Cons(v, t) => if k > 0 then wq_int(t, k - 1) else match v
+        I32(n) => bit_and(n, 4294967295)
+        _      => 0
+## a function of the host that stops ends the call; the program and the instance go on
+fn test_host_that_stops() =
+    let p = wq_new(wq_hostm("i", "i"), [wasm_import("h", "h", wasm_fn("i:i", fn(m, vs) => let n = wq_int(vs, 0) in if n == 1 then ctfail("no such sensor\n") else if n == 2 then [] else if n == 3 then [I64(1)] else if n == 4 then [I32(1), I32(2)] else if n == 5 then [I32(10 / (n - 5))] else [I32(n)]))]) in
+    wq_say("stops", wq_step(p.inst, [{f: "f", a: [1]}, {f: "f", a: [2]}, {f: "f", a: [3]}, {f: "f", a: [4]}, {f: "f", a: [9]}]), "host: no such sensor; host: the function of the host gave 0 results, not 1; host: the result 0 of the function of the host is not i32; host: the function of the host gave more than 1 results; ok 9; ") and slice(wq_res(wasm_call_bits(p.inst, "f", [5])), 0, 5) == "host:" and wq_res(wasm_call_bits(p.inst, "f", [6])) == "ok 6"
+fn test_exit() = let p = wq_new(wq_hostm("i", "i"), [wasm_import("h", "h", wasm_fn("i:i", fn(m, vs) => wasm_exit(m, wq_int(vs, 0))))]) in let r = wasm_call(p.inst, "f", [I32(7)]) in r.kind == "exit" and r.code == 7 and wasm_dead(p.inst) == ""
+## a function of the host may call the instance again, not without end
+fn test_host_calls_back() =
+    let deepest = cell(0) in
+    let p = wq_new(wq_hostm("i", "i"), [wasm_import("h", "h", wasm_fn("i:i", fn(m, vs) =>
+        let n = wq_int(vs, 0) in
+        let z = if n > deepest.get() then deepest.set(n) else 0 in
+        let r = wasm_call_bits(m, "f", [n + 1]) in
+        if r.ok == 1 then [I32(n)] else [I32(1000 + n)]))]) in
+    let r = wasm_call_bits(p.inst, "f", [1]) in
+    wq_res(r) == "ok 1" and deepest.get() >= 4 and deepest.get() < 64
+fn test_wrong_calls() =
+    let p = wq_new(wq_sum(), Nil) in
+    wq_all([wq_say("no export", wq_val(wasm_call(p.inst, "g", Nil)), "use: no function is exported as 'g'"), wq_say("few", wq_val(wasm_call(p.inst, "f", Nil)), "use: the function takes 1 values, not 0"), wq_say("many", wq_val(wasm_call(p.inst, "f", [I32(1), I32(2)])), "use: the function takes 1 values, not 2"), wq_say("type", wq_val(wasm_call(p.inst, "f", [I64(1)])), "use: the value 1 is not i32"), wq_say("range", wq_val(wasm_call(p.inst, "f", [I32(4294967296)])), "use: the value 1 is not i32"), wq_val(wasm_call(p.inst, "f", [I32(4)])) == "i10 "])
+fn test_imports_wanted() =
+    let m = wq_load(wq_hostm("iI", "f")) in
+    let w = wasm_imports(m.mod) in
+    let e = wasm_exports(m.mod) in
+    let a = wasm_new(m.mod, Nil, wq_lim()) in
+    let b = wasm_new(m.mod, [wasm_import("h", "h", wasm_fn("i:f", fn(x, y) => Nil))], wq_lim()) in
+    wq_all([w == [{mod: "h", name: "h", kind: "func", sig: "iI:f"}], e == [{name: "f", kind: "func", sig: "iI:f"}, {name: "m", kind: "memory", sig: ""}], wq_say("none", a.kind + ": " + a.err, "link: unknown import h.h"), wq_say("other", b.kind + ": " + b.err, "link: incompatible import type: h.h is to be a func iI:f")])
+## a global that both sides change
+fn test_globals() =
+    let s = wq_head() + wq_sec(1, [wq_ty("", "I")]) + wq_sec(2, [wq_str("h") + wq_str("g") + wq_h("03 7e 01")]) + wq_sec(3, [chr(0)]) + wq_sec(6, [wq_h("7f 00 41 05 0b"), wq_h("7e 01 42 08 0b")]) + wq_sec(7, [wq_ex("f", 0, 0), wq_ex("g", 3, 0), wq_ex("k", 3, 1), wq_ex("v", 3, 2)]) + wq_sec(10, [wq_body("", "23 00 42 01 7c 24 00 23 02 42 01 7c 24 02 23 00")]) in
+    let st = wasm_store(wq_lim()) in
+    let g = wasm_global(st, I64(41), true) in
+    let m = wq_load(s) in
+    let a = wasm_new_in(st, m.mod, [wasm_import("h", "g", g)]) in
+    let b = wasm_new_in(st, m.mod, [wasm_import("h", "g", g)]) in
+    let c = wasm_new_in(st, m.mod, [wasm_import("h", "g", wasm_global(st, I64(41), false))]) in
+    wq_all([wq_res(wasm_call_bits(a.inst, "f", Nil)) == "ok 42", wq_res(wasm_call_bits(b.inst, "f", Nil)) == "ok 43", wasm_global_get(a.inst, "g") == [I64(43)], wasm_global_get(a.inst, "v") == [I64(9)], wasm_global_set(a.inst, "g", I64(1)) == 1, wasm_global_bits(b.inst, "g") == [1], wasm_global_set(a.inst, "k", I32(1)) == 0, wasm_global_set(a.inst, "g", I32(1)) == 0, wasm_global_get(a.inst, "none") == Nil, c.ok == 0 and c.kind == "link"])
+
+## --- several instances ----------------------------------------------------------------------------------------------------------------------------------------------
+## each instance of a module has a memory of its own
+fn test_instances_apart() =
+    let m = wq_load(wq_data()) in
+    let a = wasm_new(m.mod, Nil, wq_lim()) in
+    let b = wasm_new(m.mod, Nil, wq_lim()) in
+    let x = wasm_call_bits(a.inst, "fill", [0, 1, 8]) in
+    let d = wasm_call_bits(a.inst, "drop", [0, 0, 0]) in
+    wq_all([wq_step(a.inst, [{f: "get", a: [0]}]) == "ok 72340172838076673; ", wq_step(b.inst, [{f: "get", a: [0]}, {f: "init", a: [0, 0, 3]}, {f: "get", a: [0]}]) == "ok 67305985; ok ; ok 67700743; "])
+## B calls A by an import and by the table of A; what A does wrong ends the call of B, and both may be used again
+fn wq_a() = wq_head() + wq_sec(1, [wq_ty("i", "i")]) + wq_sec(3, [chr(0)]) + wq_sec(4, [wq_h("70 00 02")]) + wq_sec(5, [wq_h("00 01")]) + wq_sec(7, [wq_ex("f", 0, 0), wq_ex("t", 1, 0), wq_ex("m", 2, 0)]) + wq_sec(9, [wq_h("00 41 00 0b 01 00")]) + wq_sec(10, [wq_body("", "41 2a 20 00 6d 41 00 41 00 28 02 00 41 01 6a 36 02 00")])
+fn wq_b() = wq_head() + wq_sec(1, [wq_ty("i", "i")]) + wq_sec(2, [wq_str("a") + wq_str("f") + wq_h("00 00"), wq_str("a") + wq_str("t") + wq_h("01 70 00 02"), wq_str("a") + wq_str("m") + wq_h("02 00 01")]) + wq_sec(3, [chr(0), chr(0)]) + wq_sec(7, [wq_ex("f", 0, 1), wq_ex("g", 0, 2)]) + wq_sec(9, [wq_h("00 41 01 0b 01 01")]) + wq_sec(10, [wq_body("", "20 00 10 00 41 e4 00 6a"), wq_body("", "20 00 41 00 11 00 00 41 00 28 02 00 6a")])
+fn test_linked() =
+    let st = wasm_store(wq_lim()) in
+    let a = wasm_new_in(st, (wq_load(wq_a())).mod, Nil) in
+    let b = wasm_new_in(st, (wq_load(wq_b())).mod, [wasm_import("a", "f", wasm_export(a.inst, "f")), wasm_import("a", "t", wasm_export(a.inst, "t")), wasm_import("a", "m", wasm_export(a.inst, "m"))]) in
+    let other = wasm_new(((wq_load(wq_b())).mod), [wasm_import("a", "f", wasm_export(a.inst, "f")), wasm_import("a", "t", wasm_export(a.inst, "t")), wasm_import("a", "m", wasm_export(a.inst, "m"))], wq_lim()) in
+    wq_all([wq_say("linked", wq_step(b.inst, [{f: "f", a: [2]}, {f: "g", a: [6]}, {f: "f", a: [0]}, {f: "g", a: [0]}, {f: "g", a: [7]}]), "ok 121; ok 9; trap: integer divide by zero; trap: integer divide by zero; ok 9; "), wq_step(a.inst, [{f: "f", a: [1]}]) == "ok 42; ", wasm_mem_u32(a.inst, 0) == 4, other.kind == "link"])
+fn test_start_and_segments() =
+    let trap = wq_new(wq_head() + wq_sec(1, [wq_ty("", "")]) + wq_sec(3, [chr(0)]) + wq_h("08 01 00") + wq_sec(10, [wq_body("", "00")]), Nil) in
+    let out = wq_new(wq_head() + wq_sec(5, [wq_h("00 01")]) + wq_sec(11, [wq_h("00 41 ff ff 03 0b 02 01 02")]), Nil) in
+    wq_say("start", trap.kind + ": " + trap.err, "trap: unreachable") and wq_say("data", out.kind + ": " + out.err, "trap: out of bounds memory access")
+
+## --- limits ------------------------------------------------------------------------------------------------------------------------------------------------------------
+fn wq_loop() = wq_one("", "", "03 40 0c 00 0b")
+fn wq_in(s, lim, args) = let p = wasm_new((wq_load(s)).mod, Nil, lim) in if p.ok == 0 then p.kind + ": " + p.err else let r = wasm_call_bits(p.inst, "f", args) in let q = wasm_call_bits(p.inst, "f", args) in wq_res(r) + " | " + wq_res(q)
+fn test_fuel() =
+    let r = wq_in(wq_loop(), {wasm_limits() with fuel: 100000}, Nil) in
+    let p = wasm_new((wq_load(wq_sum())).mod, Nil, {wasm_limits() with fuel: 20000}) in
+    let a = wasm_call_bits(p.inst, "f", [1000]) in
+    let b = wasm_call_bits(p.inst, "f", [1000]) in
+    let exact = wasm_new((wq_load(wq_sum())).mod, Nil, {wasm_limits() with fuel: a.used}) in
+    let short = wasm_new((wq_load(wq_sum())).mod, Nil, {wasm_limits() with fuel: a.used - 1}) in
+    wq_all([wq_say("fuel", r, "fuel: the limit of instructions was reached | dead: the store is dead: a call reached the limit of fuel"), a.ok == 1 and a.used > 10000 and a.used < 20000, b.ok == 1 and b.used == a.used, (wasm_call_bits(exact.inst, "f", [1000])).ok == 1, (wasm_call_bits(short.inst, "f", [1000])).kind == "fuel"])
+fn test_time() =
+    let t = os_monotonic_ns() in
+    let r = wq_in(wq_loop(), {wasm_limits() with fuel: 1000000000000000, ms: 50}, Nil) in
+    let e = (os_monotonic_ns() - t) / 1000000 in
+    wq_say("time", r, "time: the limit of time was reached | dead: the store is dead: a call reached the limit of time") and e >= 50 and e < 5000
+## the time of a function of the host counts
+fn test_time_of_the_host() = let p = wasm_new((wq_load(wq_hostm("i", "i"))).mod, [wasm_import("h", "h", wasm_fn("i:i", fn(m, vs) => let z = os_sleep_ms(80) in vs))], {wasm_limits() with ms: 30}) in (wasm_call_bits(p.inst, "f", [1])).kind == "time"
+fn test_depth() =
+    let s = wq_one("", "", "10 00") in
+    let p = wq_new(s, Nil) in
+    let a = wasm_call_bits(p.inst, "f", Nil) in
+    let b = wasm_call_bits(p.inst, "f", Nil) in
+    wq_res(a) == "trap: call stack exhausted" and wq_res(b) == "trap: call stack exhausted" and a.used < 100000
+## many locals in each call: the values have a limit too
+fn test_depth_of_big_frames() = let s = wq_head() + wq_sec(1, [wq_ty("", "")]) + wq_sec(3, [chr(0)]) + wq_sec(7, [wq_ex("f", 0, 0)]) + wq_sec(10, [wq_str(chr(1) + wq_leb(50000) + chr(127) + wq_h("10 00 0b"))]) in wq_do(s, Nil) == "trap: call stack exhausted"
+fn test_pages() =
+    let small = {wasm_limits() with pages: 2} in
+    let g = wq_in(wq_one("i", "i", "20 00 40 00"), small, [1]) in
+    let h = wq_in(wq_one("i", "i", "20 00 40 00"), small, [2]) in
+    let big = wasm_new((wq_load(wq_head() + wq_sec(5, [wq_h("00 03")]))).mod, Nil, small) in
+    let free = wasm_new((wq_load(wq_head() + wq_sec(5, [wq_h("00 80 80 04")]))).mod, Nil, small) in
+    wq_all([wq_say("grow", g, "ok 1 | ok -1"), wq_say("over", h, "ok -1 | ok -1"), wq_say("start", big.kind + ": " + big.err, "link: the module starts with 3 pages of memory, over the limit of the store"), free.kind == "link"])
+fn test_table_places() =
+    let s = wq_head() + wq_sec(1, [wq_ty("i", "i")]) + wq_sec(3, [chr(0)]) + wq_sec(4, [wq_h("70 00 01")]) + wq_sec(7, [wq_ex("f", 0, 0)]) + wq_sec(10, [wq_body("", "d0 70 20 00 fc 0f 00")]) in
+    let big = wasm_new((wq_load(wq_head() + wq_sec(4, [wq_h("70 00 ff ff ff ff 0f")]))).mod, Nil, wasm_limits()) in
+    wq_say("table", wq_in(s, {wasm_limits() with table: 5}, [3]), "ok 1 | ok -1") and big.kind == "link"
+## a call inside a call shares what is left of the outer one, and a limit in it is the end of both
+fn test_limits_inside() = let p = wasm_new((wq_load(wq_head() + wq_sec(1, [wq_ty("", "")]) + wq_sec(2, [wq_str("h") + wq_str("h") + wq_h("00 00")]) + wq_sec(3, [chr(0), chr(0)]) + wq_sec(7, [wq_ex("f", 0, 1), wq_ex("g", 0, 2)]) + wq_sec(10, [wq_body("", "10 00"), wq_body("", "03 40 0c 00 0b")]))).mod, [wasm_import("h", "h", wasm_fn(":", fn(m, vs) => let r = wasm_call_bits(m, "g", Nil) in Nil))], {wasm_limits() with fuel: 100000}) in let r = wasm_call_bits(p.inst, "f", Nil) in wq_say("inside", r.kind, "fuel") and wasm_dead(p.inst) == "fuel"
+
+## --- what is refused ----------------------------------------------------------------------------------------------------------------------------------------------------
+fn wq_no(name, s, want) = let m = wq_load(s) in wq_say(name, if m.ok == 1 then "taken" else str(m.at) + ": " + m.err, want)
+fn wq_bad(name, code, want) = let m = wq_load(wq_one("i", "i", code)) in wq_say(name, if m.ok == 1 then "taken" else m.err, want)
+fn test_not_a_module() = wq_all([wq_no("empty", "", "0: magic header not detected"), wq_no("text", "#!/bin/sh", "0: magic header not detected"), wq_no("version", wq_h("00 61 73 6d 02 00 00 00"), "4: unknown binary version"), wq_no("component", wq_h("00 61 73 6d 0d 00 01 00"), "4: components are not supported, only modules"), wq_no("section", wq_head() + wq_h("0f 00"), "8: malformed section id"), wq_no("long section", wq_head() + wq_h("01 7f 00"), "10: length out of bounds"), wq_no("order", wq_head() + wq_h("03 01 00 01 01 00"), "11: unexpected content after last section"), wq_no("leb", wq_head() + wq_h("01 80 80 80 80 80 00"), "14: integer representation too long")])
+fn test_refused_code() = wq_all([wq_no("ref.func", wq_head() + wq_sec(1, [wq_ty("", "")]) + wq_sec(3, [chr(0)]) + wq_sec(10, [wq_body("", "d2 00 1a")]), "23: undeclared function reference"), wq_bad("no value", "", "type mismatch: an operand is missing, i32 is needed"), wq_bad("type", "42 00", "type mismatch: i64 where i32 is needed"), wq_bad("two", "41 00 41 00", "type mismatch: more operands than the block gives"), wq_bad("local", "20 09", "unknown local 9"), wq_bad("label", "0c 05", "unknown label 5"), wq_bad("call", "10 05", "unknown function 5"), wq_bad("global", "23 00", "unknown global 0"), wq_bad("align", "41 00 28 03 00", "alignment must not be larger than natural"), wq_bad("table", "41 00 25 00", "unknown table 0"), wq_bad("if", "41 00 04 7f 41 00 0b", "type mismatch: an if without else gives what it takes")])
+fn test_features_named() = wq_all([wq_bad("simd", "fd 0c", "vectors (SIMD) are not supported"), wq_bad("threads", "fe 10 02 00", "threads (atomic instructions) are not supported"), wq_bad("tail", "20 00 12 00", "tail calls are not supported"), wq_no("shared", wq_head() + wq_sec(5, [wq_h("03 01 02")]), "11: shared memories (threads) are not supported"), wq_no("memory64", wq_head() + wq_sec(5, [wq_h("04 01")]), "11: 64-bit memories are not supported"), wq_no("memories", wq_head() + wq_sec(5, [wq_h("00 01"), wq_h("00 01")]), "15: multiple memories are not supported"), wq_no("v128", wq_head() + wq_sec(1, [wq_h("60 01 7b 00")]), "13: vectors (SIMD) are not supported"), wq_no("tags", wq_head() + wq_h("0d 00"), "8: exceptions (a section of tags) are not supported")])
+fn wq_prefix(s, i) = if i >= count(s) then true else if i == 8 then wq_prefix(s, i + 1) else let m = wq_load(slice(s, 0, i)) in if m.ok == 1 and wq_whole(s, i) == false then wq_say("the first " + str(i) + " bytes", "taken", "refused") else wq_prefix(s, i + 1)
+## a cut between two sections may be a module still
+fn wq_whole(s, n) = wq_cuts(s, 8, n)
+fn wq_cuts(s, i, n) = i == n or i < n and i < count(s) and wq_cuts(s, i + 2 + ord_at(s, i + 1), n)
+fn test_cut_short() = wq_prefix(wq_data(), 0) and wq_prefix(wq_b(), 0) and wq_prefix(wq_tabs(), 0)
+## each byte changed to several others: the answer is a module or a refusal, and what is taken runs within its limits
+fn wq_change(b, i, vs) = if i >= buf_len(b) then true else let old = buf_get(b, i) in let z = wq_change1(b, i, vs) in let y = buf_set(b, i, old) in wq_change(b, i + 1, vs)
+fn wq_change1(b, i, vs) = match vs
+    Nil        => 0
+    Cons(v, t) =>
+        let z = buf_set(b, i, v) in
+        let m = wasm_load(b) in
+        let r = (if m.ok == 1 then wq_tryall(wasm_new(m.mod, [wasm_import("h", "h", wasm_fn("i:i", fn(x, y) => y))], {wasm_limits() with fuel: 20000, pages: 4, table: 100, depth: 50}), wasm_exports(m.mod)) else 0) in
+        wq_change1(b, i, t)
+fn wq_tryall(p, es) = if p.ok == 0 then 0 else match es
+    Nil        => 0
+    Cons(e, t) => let r = (if e.kind == "func" then (wasm_call_bits(p.inst, e.name, wq_threes(e.sig, 0, Nil))).ok else 0) in wq_tryall(p, t)
+fn wq_threes(s, i, acc) = if at(s, i) == ":" then acc else wq_threes(s, i + 1, Cons(3, acc))
+fn test_changed_bytes() = let vs = [0, 1, 2, 11, 64, 65, 112, 127, 128, 255] in wq_change(buf_from_str(wq_data()), 8, vs) and wq_change(buf_from_str(wq_ind()), 8, vs) and wq_change(buf_from_str(wq_hostm("i", "i")), 8, vs) and wq_change(buf_from_str(wq_tabs()), 8, vs)
+## modules made to take the time or the memory of who reads them
+fn test_made_to_harm() =
+    let deep = wq_one("", "", "") in
+    let v0 = wq_ty("", "") in
+    let mk = |tys, code| wq_head() + wq_sec(1, tys) + wq_sec(3, [chr(0)]) + wq_sec(10, [wq_str(code)]) in
+    let wide = chr(96) + chr(0) + wq_leb(1000) + wq_rep(chr(127), 1000) in
+    let t = os_monotonic_ns() in
+    let ok = wq_all([
+        wq_say("many functions said, none there", (wq_load(wq_head() + wq_h("01 04 01 60 00 00 03 05 ff ff ff ff 0f"))).err, "unexpected end: more items than the module has bytes"),
+        wq_say("too deep", (wq_load(mk([v0], chr(0) + wq_rep(wq_h("02 40"), 30000) + wq_rep(chr(11), 30001)))).err, "blocks more than 20000 deep"),
+        wq_say("too many operands", (wq_load(mk([v0], chr(0) + wq_rep(wq_h("41 00"), 70000) + wq_rep(chr(26), 70000) + chr(11)))).err, "more than 65536 operands"),
+        wq_say("too many locals", (wq_load(mk([v0], chr(2) + wq_h("ff ff ff ff 0f 7f 01 7f 0b")))).err, "too many locals"),
+        wq_say("wide blocks", (wq_load(mk([v0, wide], chr(0) + wq_rep(wq_h("02 01 00 0b 00"), 60000) + chr(11)))).err, "the module is too complex: its check would take too long"),
+        (wq_load(mk([v0], chr(0) + wq_rep(wq_h("02 40"), 15000) + wq_rep(chr(11), 15001)))).ok == 1]) in
+    ok and os_monotonic_ns() - t < 60000000000
+
+## --- WASI --------------------------------------------------------------------------------------------------------------------------------------------------------------------
+fn wq_wasi(k, name) = wq_str("wasi_snapshot_preview1") + wq_str(name) + chr(0) + chr(k)
+## a program: what it wants, its code (which sees the functions in that order), text at 100 of its memory
+fn wq_prog(imps, n, code, text) = wq_head() + wq_sec(1, [wq_ty("iiii", "i"), wq_ty("i", ""), wq_ty("ii", "i"), wq_ty("iIi", "i"), wq_ty("iiiiiIIii", "i"), wq_ty("", "")]) + wq_sec(2, imps) + wq_sec(3, [chr(5)]) + wq_sec(5, [wq_h("00 01")]) + wq_sec(7, [wq_ex("_start", 0, n), wq_ex("memory", 2, 0)]) + wq_sec(10, [wq_body("ii", code)]) + wq_sec(11, [wq_h("00 41 e4 00 0b") + wq_str(text)])
+fn wq_wrun(s, o, lim) = let m = wq_load(s) in if m.ok == 0 then ctfail("refused at " + str(m.at) + ": " + m.err + "\n") else wasi_run(m.mod, o, lim)
+## iov at 0: the address in local 0, the length in local 1
+fn wq_iov() = "41 00 20 00 36 02 00 41 04 20 01 36 02 00 "
+fn test_wasi_write_and_exit() =
+    let s = wq_prog([wq_wasi(0, "fd_write"), wq_wasi(1, "proc_exit")], 2, "41 e4 00 21 00 41 03 21 01 " + wq_iov() + "41 01 41 00 41 01 41 08 10 00 1a 41 02 41 00 41 01 41 08 10 00 1a 41 05 10 01 00", "hi!") in
+    let r = wq_wrun(s, wasi_options(), wq_lim()) in
+    wq_say("write", str(r.ok) + " " + str(r.code) + " " + r.out + " " + r.errs + " " + r.kind, "1 5 hi! hi! ")
+fn test_wasi_output_has_a_limit() =
+    let s = wq_prog([wq_wasi(0, "fd_write")], 1, "41 e4 00 21 00 41 03 21 01 " + wq_iov() + "03 40 41 01 41 00 41 01 41 08 10 00 45 0d 00 0b", "abc") in
+    let r = wq_wrun(s, {wasi_options() with out: 100}, wq_lim()) in
+    r.ok == 1 and r.cut == 1 and count(r.out) == 99
+## the errno goes to the output as a letter: 'A' + it
+fn wq_errno(imps, code) = let r = wq_wrun(wq_prog([wq_wasi(0, "fd_write"), imps], 2, code + " 41 c1 00 6a 21 01 41 90 01 20 01 3a 00 00 41 90 01 21 00 41 01 21 01 " + wq_iov() + "41 01 41 00 41 01 41 08 10 00 1a", ""), {wasi_options() with args: ["p", "xy"], stdin: "typed"}, wq_lim()) in if r.kind != "" then r.kind + r.err else str(ord_at(r.out, 0) - 65)
+fn test_wasi_errors() =
+    let fdw = wq_wasi(0, "fd_write") in
+    wq_all([wq_say("bad fd", wq_errno(fdw, "41 09 41 00 41 00 41 08 10 01"), "8"), wq_say("wild list", wq_errno(fdw, "41 01 41 7c 41 01 41 08 10 01"), "21"), wq_say("wild answer", wq_errno(fdw, "41 01 41 00 41 00 41 7f 10 01"), "21"), wq_say("a million pieces", wq_errno(fdw, "41 01 41 00 41 c0 84 3d 41 08 10 01"), "28"), wq_say("no file", wq_errno(wq_wasi(4, "path_open"), "41 03 41 00 41 00 41 00 41 00 42 00 42 00 41 00 41 08 10 01"), "52"), wq_say("args", wq_errno(wq_wasi(2, "args_sizes_get"), "41 20 41 24 10 01 41 20 28 02 00 6a 41 24 28 02 00 6a"), "7"), wq_say("wild args", wq_errno(wq_wasi(2, "args_get"), "41 7f 41 00 10 01"), "21"), wq_say("read", wq_errno(wq_wasi(0, "fd_read"), "41 00 41 32 36 02 00 41 04 41 14 36 02 00 41 00 41 00 41 01 41 08 10 01 41 08 28 02 00 6a"), "5"), wq_say("clock", wq_errno(wq_wasi(3, "clock_time_get"), "41 01 42 00 41 10 10 01 41 10 29 03 00 50 6a"), "0"), wq_say("no such clock", wq_errno(wq_wasi(3, "clock_time_get"), "41 09 42 00 41 10 10 01"), "28")])
+fn test_wasi_random() =
+    let s = wq_prog([wq_wasi(0, "fd_write"), wq_wasi(2, "random_get")], 2, "41 80 08 41 20 10 01 1a 41 80 08 21 00 41 20 21 01 " + wq_iov() + "41 01 41 00 41 01 41 08 10 00 1a", "") in
+    let a = wq_wrun(s, wasi_options(), wq_lim()) in
+    let b = wq_wrun(s, wasi_options(), wq_lim()) in
+    count(a.out) == 32 and count(b.out) == 32 and a.out != b.out
+fn test_a_program_that_traps() = let r = wq_wrun(wq_prog([wq_wasi(0, "fd_write")], 1, "00", ""), wasi_options(), wq_lim()) in r.ok == 0 and r.kind == "trap" and r.err == "unreachable"
+fn test_f32_bits() = wq_all([wasm_f32_bits(f64("0.1")) == 1036831949, wasm_f32_bits(wasm_f32_of(1)) == 1, wasm_f32_bits(wasm_f32_of(8388607)) == 8388607, wasm_f32_bits(wasm_f32_of(4286578688)) == 4286578688, wasm_f32_bits(f64("1e39")) == 2139095040, wasm_f32_bits(f64("1e-50")) == 0, wasm_f32_bits(wasm_f32_of(2143289345)) == 2143289345])
