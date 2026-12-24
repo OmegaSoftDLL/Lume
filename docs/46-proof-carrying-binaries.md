@@ -75,8 +75,8 @@ property of a shipped crypto binary.
 
 A program that `lume build` accepts always gets its certificate. An obligation the prover left open is in it as `runtime_checked` (the program checks it when it
 runs) and in `assumed.not_proven`; the certificate says `"ok":false` and `verify-binary`, `run-verified` and `verify-tree` refuse it. `lume build --cert` ends
-with 0 when every open obligation is of an imported module, and names them, as `lume verify` does; with 3 when one is of the file itself, has a counterexample,
-or `--tv` refused the translation.
+with 0 when every open obligation is of a module of the library of Lume, and names them; with 3 when one is of the program (the file or a module of its own),
+has a counterexample, or `--tv` refused the translation.
 
 ## The four phases (all implemented)
 
