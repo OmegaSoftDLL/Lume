@@ -17,15 +17,20 @@
 ##   fnv1a32(s)  FNV-1a 32-bit, an int;  fnv1a64(s)  FNV-1a 64-bit as 16 hex digits
 ##   hex32(n)    an int as 8 lowercase hex digits
 ## For hex and base64 text see std/encoding.
+##
+## A SECRET may be given to every digest, HMAC and PBKDF2 here (a parameter `secret_key` passes [C0009]): their time depends on the lengths, never on
+## the bytes. The checksums (crc32, crc32c, adler32, fnv1a) are not for secrets.
 
 fn hs_add(a, b) = bit_and(a + b, 4294967295)
 fn hs_rotl(x, n) = bit_and(bit_or(bit_shl(x, n), bit_shr(x, 32 - n)), 4294967295)
 fn hs_not(x) = bit_xor(x, 4294967295)
-fn hs_hexd(d) = at("0123456789abcdef", d)
+## the code of a hexadecimal digit, by arithmetic: a table would be read at a place that the digit tells
+fn hs_hexc(d) = 48 + d + bit_and(bit_shr(9 - d, 8), 39)
 fn hex32(n) = hs_hexn(n, 8)
-fn hs_hexn(n, k) = if k == 0 then "" else hs_hexn(bit_shr(n, 4), k - 1) + hs_hexd(bit_and(n, 15))
-## little-endian hex of a 32-bit word (MD5 prints its state words byte by byte, low byte first)
-fn hs_hexle(n) = hs_hexn(bit_and(n, 255), 2) + hs_hexn(bit_and(bit_shr(n, 8), 255), 2) + hs_hexn(bit_and(bit_shr(n, 16), 255), 2) + hs_hexn(bit_and(bit_shr(n, 24), 255), 2)
+fn hs_hexn(n, k) = let b = buf_new(k) in buf_to_str(hs_hexw(b, n, k), 0, k)
+fn hs_hexw(b, n, k) = if k == 0 then b else let z = buf_set(b, k - 1, hs_hexc(bit_and(n, 15))) in hs_hexw(b, bit_shr(n, 4), k - 1)
+## a 32-bit word into 4 bytes of b, the low one first
+fn hs_le32(b, o, v) = let a = buf_set(b, o, bit_and(v, 255)) in let c = buf_set(b, o + 1, bit_and(bit_shr(v, 8), 255)) in let d = buf_set(b, o + 2, bit_and(bit_shr(v, 16), 255)) in buf_set(b, o + 3, bit_and(bit_shr(v, 24), 255))
 
 ## --- CRC-32 (reflected, polynomial 0xEDB88320) -----------------------------------------------------------------------
 fn hs_crcbit(c, k) =
@@ -67,7 +72,7 @@ fn adler32(s) = let b = buf_from_str(s) in adler32_buf(b, 0, buf_len(b))
 ## --- padding shared by MD5, SHA-1 and SHA-256: the message, 0x80, zeros, the bit length (64 bits) -------------------------
 fn hs_pad(s, big) =
     let b = buf_from_str(s) in
-    let n = buf_len(b) in
+    let n = count(s) in
     let total = (n + 9 + 63) / 64 * 64 in
     let p = buf_new(total) in
     let c = buf_copy(p, 0, b, 0, n) in
@@ -79,6 +84,8 @@ fn hs_len(p, total, bits, k, big) =
     else
         let w = buf_set(p, if big == 1 then total - 1 - k else total - 8 + k, bit_and(bit_shr(bits, k * 8), 255)) in
         hs_len(p, total, bits, k + 1, big)
+## how long the padded text of s is
+fn hs_padded(s) = (count(s) + 9 + 63) / 64 * 64
 fn hs_wle(p, o) = buf_get(p, o) + buf_get(p, o + 1) * 256 + buf_get(p, o + 2) * 65536 + buf_get(p, o + 3) * 16777216
 fn hs_wbe(p, o) = buf_get(p, o) * 16777216 + buf_get(p, o + 1) * 65536 + buf_get(p, o + 2) * 256 + buf_get(p, o + 3)
 
@@ -139,10 +146,16 @@ fn hs_md5blk(p, o, n, st) =
     else
         let r = hs_md5r(p, o, 0, st) in
         hs_md5blk(p, o + 64, n, {a: hs_add(st.a, r.a), b: hs_add(st.b, r.b), c: hs_add(st.c, r.c), d: hs_add(st.d, r.d)})
-fn md5(s) =
+fn md5(s) = hs_hexs(hs_md5raw(s))
+fn hs_md5raw(s) =
     let p = hs_pad(s, 0) in
-    let st = hs_md5blk(p, 0, buf_len(p), {a: 1732584193, b: 4023233417, c: 2562383102, d: 271733878}) in
-    hs_hexle(st.a) + hs_hexle(st.b) + hs_hexle(st.c) + hs_hexle(st.d)
+    let st = hs_md5blk(p, 0, hs_padded(s), {a: 1732584193, b: 4023233417, c: 2562383102, d: 271733878}) in
+    let b = buf_new(16) in
+    let w = hs_le32(b, 0, st.a) in
+    let z = hs_le32(b, 4, st.b) in
+    let y = hs_le32(b, 8, st.c) in
+    let x = hs_le32(b, 12, st.d) in
+    buf_to_str(b, 0, 16)
 
 ## --- SHA-1 -------------------------------------------------------------------------------------------------------------
 fn hs_sw(w, i) = buf_get(w, i * 4) * 16777216 + buf_get(w, i * 4 + 1) * 65536 + buf_get(w, i * 4 + 2) * 256 + buf_get(w, i * 4 + 3)
@@ -181,53 +194,35 @@ fn hs_s1blk(p, o, n, w, st) =
         let s = hs_s1sched(p, o, w, 0) in
         let r = hs_s1r(w, 0, st) in
         hs_s1blk(p, o + 64, n, w, {a: hs_add(st.a, r.a), b: hs_add(st.b, r.b), c: hs_add(st.c, r.c), d: hs_add(st.d, r.d), e: hs_add(st.e, r.e)})
-fn sha1(s) =
+fn sha1(s) = hs_hexs(hs_s1raw(s))
+fn hs_s1raw(s) =
     let p = hs_pad(s, 1) in
-    let st = hs_s1blk(p, 0, buf_len(p), buf_new(320), {a: 1732584193, b: 4023233417, c: 2562383102, d: 271733878, e: 3285377520}) in
-    hex32(st.a) + hex32(st.b) + hex32(st.c) + hex32(st.d) + hex32(st.e)
+    let st = hs_s1blk(p, 0, hs_padded(s), buf_new(320), {a: 1732584193, b: 4023233417, c: 2562383102, d: 271733878, e: 3285377520}) in
+    let b = buf_new(20) in
+    let y = hs_ssw(b, 0, st.a) in
+    let x = hs_ssw(b, 1, st.b) in
+    let v = hs_ssw(b, 2, st.c) in
+    let u = hs_ssw(b, 3, st.d) in
+    let t = hs_ssw(b, 4, st.e) in
+    buf_to_str(b, 0, 20)
 
 ## --- SHA-256 -----------------------------------------------------------------------------------------------------------
-fn hs_rotr(x, n) = bit_and(bit_or(bit_shr(x, n), bit_shl(x, 32 - n)), 4294967295)
-fn hs_k256() = [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
-fn hs_ktab(t, xs, i) = match xs
-    Nil        => t
-    Cons(h, r) => let z = hs_ssw(t, i, h) in hs_ktab(t, r, i + 1)
-fn hs_s2sched(p, o, w, i) =
-    if i >= 64 then
-        w
-    else
-        let v = if i < 16 then hs_wbe(p, o + i * 4) else let x = hs_sw(w, i - 15) in let y = hs_sw(w, i - 2) in hs_add(hs_add(hs_add(hs_sw(w, i - 16), bit_xor(bit_xor(hs_rotr(x, 7), hs_rotr(x, 18)), bit_shr(x, 3))), hs_sw(w, i - 7)), bit_xor(bit_xor(hs_rotr(y, 17), hs_rotr(y, 19)), bit_shr(y, 10))) in
-        let z = hs_ssw(w, i, v) in
-        hs_s2sched(p, o, w, i + 1)
-fn hs_s2r(w, k, i, st) =
-    if i >= 64 then
-        st
-    else
-        let s1 = bit_xor(bit_xor(hs_rotr(st.e, 6), hs_rotr(st.e, 11)), hs_rotr(st.e, 25)) in
-        let ch = bit_xor(bit_and(st.e, st.f), bit_and(hs_not(st.e), st.g)) in
-        let t1 = hs_add(hs_add(hs_add(hs_add(st.h, s1), ch), hs_sw(k, i)), hs_sw(w, i)) in
-        let s0 = bit_xor(bit_xor(hs_rotr(st.a, 2), hs_rotr(st.a, 13)), hs_rotr(st.a, 22)) in
-        let mj = bit_xor(bit_xor(bit_and(st.a, st.b), bit_and(st.a, st.c)), bit_and(st.b, st.c)) in
-        let t2 = hs_add(s0, mj) in
-        hs_s2r(w, k, i + 1, {a: hs_add(t1, t2), b: st.a, c: st.b, d: st.c, e: hs_add(st.d, t1), f: st.e, g: st.f, h: st.g})
-fn hs_s2add(x, y) = {a: hs_add(x.a, y.a), b: hs_add(x.b, y.b), c: hs_add(x.c, y.c), d: hs_add(x.d, y.d), e: hs_add(x.e, y.e), f: hs_add(x.f, y.f), g: hs_add(x.g, y.g), h: hs_add(x.h, y.h)}
-fn hs_s2blk(p, o, n, w, k, st) =
-    if o >= n then
-        st
-    else
-        let s = hs_s2sched(p, o, w, 0) in
-        hs_s2blk(p, o + 64, n, w, k, hs_s2add(st, hs_s2r(w, k, 0, st)))
-fn sha256(s) =
+## SHA-256 and SHA-224: the blocks by the runtime (crypto_sha256_blocks: 8 words of the machine, the low byte first), the end here
+fn hs_s2raw(s, start, n) =
+    let st = buf_new(32) in
+    let z = hs_s2iv(st, start, 0) in
     let p = hs_pad(s, 1) in
-    let st = hs_s2blk(p, 0, buf_len(p), buf_new(256), hs_ktab(buf_new(256), hs_k256(), 0), {a: 1779033703, b: 3144134277, c: 1013904242, d: 2773480762, e: 1359893119, f: 2600822924, g: 528734635, h: 1541459225}) in
-    hex32(st.a) + hex32(st.b) + hex32(st.c) + hex32(st.d) + hex32(st.e) + hex32(st.f) + hex32(st.g) + hex32(st.h)
-## SHA-224: SHA-256 with its own initial state, cut to 7 words
-fn sha224(s) =
-    let p = hs_pad(s, 1) in
-    let st = hs_s2blk(p, 0, buf_len(p), buf_new(256), hs_ktab(buf_new(256), hs_k256(), 0), {a: 3238371032, b: 914150663, c: 812702999, d: 4144912697, e: 4290775857, f: 1750603025, g: 1694076839, h: 3204075428}) in
-    hex32(st.a) + hex32(st.b) + hex32(st.c) + hex32(st.d) + hex32(st.e) + hex32(st.f) + hex32(st.g)
+    let y = crypto_sha256_blocks(st, buf_to_str(p, 0, hs_padded(s)), 0, hs_padded(s)) in
+    buf_to_str(hs_s2out(st, buf_new(32), 0), 0, n)
+fn hs_s2iv(b, xs, i) = match xs
+    Nil        => 0
+    Cons(h, t) => let z = hs_le32(b, i, h) in hs_s2iv(b, t, i + 4)
+fn hs_s2out(st, o, i) = if i >= 8 then o else let z = hs_ssw(o, i, hs_wle(st, i * 4)) in hs_s2out(st, o, i + 1)
+fn sha256(s) = hs_hexs(hs_s256raw(s))
+fn sha224(s) = hs_hexs(hs_s224raw(s))
+fn hs_s256raw(s) = hs_s2raw(s, [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225], 32)
+fn hs_s224raw(s) = hs_s2raw(s, [3238371032, 914150663, 812702999, 4144912697, 4290775857, 1750603025, 1694076839, 3204075428], 28)
 
-## --- SHA-512 and SHA-384: 64-bit words held in a native int (the bits of an unsigned word; + is done in halves) ---------
 fn hs_m32v() = 4294967295
 fn hs_w64(hi, lo) = bit_or(bit_shl(hi, 32), lo)
 fn hs_hi(x) = bit_and(bit_shr(x, 32), 4294967295)
@@ -241,22 +236,22 @@ fn hs_rotr64(x, n) = bit_or(hs_lshr(x, n), bit_shl(x, 64 - n))
 fn hs_not64(x) = bit_xor(x, 0 - 1)
 fn hs_hex64(x) = hex32(hs_hi(x)) + hex32(hs_lo(x))
 ## SHA-384 and SHA-512 are a routine of the runtime written in Lume (rt/rt_slh.src), of 64-bit words
-fn sha512(s) = hs_hexs(crypto_sha2(512, s), 0, "")
-fn sha384(s) = hs_hexs(crypto_sha2(384, s), 0, "")
+fn sha512(s) = hs_hexs(crypto_sha2(512, s))
+fn sha384(s) = hs_hexs(crypto_sha2(384, s))
 ## SHA-3 and SHAKE (FIPS 202): the sponge of the runtime (rt/rt_pq.src). The first number is the block in bytes, the second what tells SHA-3 (6) from
 ## SHAKE (31)
-fn sha3_224(s) = hs_hexs(crypto_shake(144, 6, s, 28), 0, "")
-fn sha3_256(s) = hs_hexs(crypto_shake(136, 6, s, 32), 0, "")
-fn sha3_384(s) = hs_hexs(crypto_shake(104, 6, s, 48), 0, "")
-fn sha3_512(s) = hs_hexs(crypto_shake(72, 6, s, 64), 0, "")
+fn sha3_224(s) = hs_hexs(crypto_shake(144, 6, s, 28))
+fn sha3_256(s) = hs_hexs(crypto_shake(136, 6, s, 32))
+fn sha3_384(s) = hs_hexs(crypto_shake(104, 6, s, 48))
+fn sha3_512(s) = hs_hexs(crypto_shake(72, 6, s, 64))
 fn shake128_raw(s, n) = crypto_shake(168, 31, s, n)
 fn shake256_raw(s, n) = crypto_shake(136, 31, s, n)
-fn shake128(s, n) = hs_hexs(shake128_raw(s, n), 0, "")
-fn shake256(s, n) = hs_hexs(shake256_raw(s, n), 0, "")
+fn shake128(s, n) = hs_hexs(shake128_raw(s, n))
+fn shake256(s, n) = hs_hexs(shake256_raw(s, n))
 
 ## --- raw digests, HMAC (RFC 2104) and PBKDF2 (RFC 8018) -------------------------------------------------------------------
 ## the bytes of a lowercase hex text
-fn hs_unhexd(c) = if c <= 57 then c - 48 else c - 87
+fn hs_unhexd(c) = c - 48 - bit_and(bit_shr(57 - c, 8), 39)
 fn hs_unhex(h) = let n = count(h) / 2 in let b = buf_new(n) in buf_to_str(hs_unhexgo(h, b, 0, n), 0, n)
 fn hs_unhexgo(h, b, i, n) =
     if i >= n then
@@ -266,25 +261,25 @@ fn hs_unhexgo(h, b, i, n) =
         hs_unhexgo(h, b, i + 1, n)
 fn hs_byname(name, s) =
     if name == "md5" then
-        md5(s)
+        hs_md5raw(s)
     else if name == "sha1" then
-        sha1(s)
+        hs_s1raw(s)
     else if name == "sha224" then
-        sha224(s)
+        hs_s224raw(s)
     else if name == "sha256" then
-        sha256(s)
+        hs_s256raw(s)
     else if name == "sha384" then
-        sha384(s)
+        crypto_sha2(384, s)
     else if name == "sha512" then
-        sha512(s)
+        crypto_sha2(512, s)
     else if name == "sha3-224" then
-        sha3_224(s)
+        crypto_shake(144, 6, s, 28)
     else if name == "sha3-256" then
-        sha3_256(s)
+        crypto_shake(136, 6, s, 32)
     else if name == "sha3-384" then
-        sha3_384(s)
+        crypto_shake(104, 6, s, 48)
     else if name == "sha3-512" then
-        sha3_512(s)
+        crypto_shake(72, 6, s, 64)
     else
         ctfail("hash: unknown digest '" + name + "' (md5, sha1, sha224, sha256, sha384, sha512, sha3-224, sha3-256, sha3-384, sha3-512)\n")
 fn hs_block(name) =
@@ -300,8 +295,8 @@ fn hs_block(name) =
         72
     else
         64
-fn hash_raw(name, s) = hs_unhex(hs_byname(name, s))
-fn hash_hex(name, s) = hs_byname(name, s)
+fn hash_raw(name, s) = hs_byname(name, s)
+fn hash_hex(name, s) = hs_hexs(hs_byname(name, s))
 fn hs_xorpad(k, v, n) = let b = buf_new(n) in buf_to_str(hs_xp(k, v, b, 0, n), 0, n)
 fn hs_xp(k, v, b, i, n) =
     if i >= n then
@@ -313,12 +308,16 @@ fn hmac_raw(name, key, msg) =
     let bs = hs_block(name) in
     let k = if count(key) > bs then hash_raw(name, key) else key in
     hash_raw(name, hs_xorpad(k, 92, bs) + hash_raw(name, hs_xorpad(k, 54, bs) + msg))
-fn hmac_hex(name, key, msg) = hs_hexs(hmac_raw(name, key, msg), 0, "")
-fn hs_hexs(s, i, acc) =
-    if i >= count(s) then
-        acc
+fn hmac_hex(name, key, msg) = hs_hexs(hmac_raw(name, key, msg))
+fn hs_hexs(s) = let n = count(s) in let b = buf_new(2 * n) in buf_to_str(hs_hexb(s, b, 0, n), 0, 2 * n)
+fn hs_hexb(s, b, i, n) =
+    if i >= n then
+        b
     else
-        hs_hexs(s, i + 1, acc + hs_hexd(ord_at(s, i) / 16) + hs_hexd(ord_at(s, i) % 16))
+        let c = ord_at(s, i) in
+        let x = buf_set(b, 2 * i, hs_hexc(bit_shr(c, 4))) in
+        let y = buf_set(b, 2 * i + 1, hs_hexc(bit_and(c, 15))) in
+        hs_hexb(s, b, i + 1, n)
 fn hmac_md5(key, msg) = hmac_hex("md5", key, msg)
 fn hmac_sha1(key, msg) = hmac_hex("sha1", key, msg)
 fn hmac_sha256(key, msg) = hmac_hex("sha256", key, msg)
@@ -333,7 +332,7 @@ fn hs_xs(a, b, o, i, n) =
         let w = buf_set(o, i, bit_xor(ord_at(a, i), ord_at(b, i))) in
         hs_xs(a, b, o, i + 1, n)
 ## PBKDF2 with HMAC-name: dklen bytes as lowercase hex
-fn pbkdf2_hex(name, pass, salt, iters, dklen) = hs_hexs(slice(hs_pbk(name, pass, salt, iters, dklen, 1, ""), 0, dklen), 0, "")
+fn pbkdf2_hex(name, pass, salt, iters, dklen) = hs_hexs(slice(hs_pbk(name, pass, salt, iters, dklen, 1, ""), 0, dklen))
 fn hs_pbk(name, pass, salt, iters, dklen, i, acc) =
     if count(acc) >= dklen then
         acc
