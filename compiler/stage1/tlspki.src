@@ -25,6 +25,7 @@ use lcrypto_tls
 use bignum
 use datetime
 use netctl
+use pq
 
 ## --- digests --------------------------------------------------------------------------------------------------------
 fn pki_sha256(s) = lcs_sha256(s)
@@ -340,8 +341,15 @@ fn x509_sigalg(h) =
         "ecdsa-sha384"
     else if h == "2a8648ce3d040304" then
         "ecdsa-sha512"
+    else if pki_dsaoid(h) != 0 then
+        "mldsa" + str(pki_dsaoid(h))
     else
         "unsupported"
+## ML-DSA (RFC 9881): one identifier for the key and for the signature, with no parameters; the context of a signature is empty.
+## 0: the identifier is not one of the three sets
+fn pki_dsaoid(h) = if h == "608648016503040311" then 44 else if h == "608648016503040312" then 65 else if h == "608648016503040313" then 87 else 0
+## the set a kind of key names ("mldsa65": 65), 0 for a key of another kind
+fn pki_dsaset(kind) = if kind == "mldsa44" then 44 else if kind == "mldsa65" then 65 else if kind == "mldsa87" then 87 else 0
 ## time: UTCTime YYMMDDHHMMSSZ or GeneralizedTime YYYYMMDDHHMMSSZ
 fn x509_d2(s, i) = (ord_at(s, i) - 48) * 10 + ord_at(s, i + 1) - 48
 fn x509_time(s, e) =
@@ -365,6 +373,8 @@ fn x509_key(s, spki) =
         let kb = slice(s, bits.start + 1, bits.end) in
         if oid == "2a864886f70d010101" then
             x509_rsakey(kb)
+        else if pki_dsaoid(oid) != 0 then
+            (let p = pki_dsaoid(oid) in {kind: if der_len_list(aks) == 1 and count(kb) == (mldsa_sizes(p)).pk then "mldsa" + str(p) else "unsupported", n: "", e: "", curve: "", pub: kb})
         else if oid == "2a8648ce3d0201" then
             {kind: "ec", n: "", e: "", curve: if oid_hex(s, der_nth(aks, 1)) == "2a8648ce3d030107" then "p256" else if oid_hex(s, der_nth(aks, 1)) == "2b81040022" then "p384" else "unsupported", pub: kb}
         else
@@ -500,6 +510,8 @@ fn pki_sigcheck(key, alg, data, sig) =
         key.kind == "rsa" and rsa_verify_pkcs1(key.n, key.e, slice(alg, 4, 10), data, sig)
     else if alg == "ecdsa-sha256" or alg == "ecdsa-sha384" or alg == "ecdsa-sha512" then
         key.kind == "ec" and key.curve != "unsupported" and ecdsa_verify(key.curve, key.pub, "sha" + slice(alg, 9, 12), data, sig)
+    else if pki_dsaset(alg) != 0 then
+        key.kind == alg and mldsa_verify(pki_dsaset(alg), key.pub, data, "", sig)
     else
         false
 
@@ -509,7 +521,8 @@ fn pki_pem_body(t, name) =
     let b = (if a < 0 then 0 - 1 else pki_find(t, "-----END " + name + "-----", a)) in
     if b < 0 then "" else pki_b64(slice(t, a + count(name) + 16, b))
 ## --- a private key in PEM: EC P-256 ("PRIVATE KEY", "EC PRIVATE KEY") or RSA ("PRIVATE KEY", "RSA PRIVATE KEY")
-## pki_private_key(text) -> {kind: "ec" and d (32 bytes), or "rsa" and rsa (rsa_private)}; kind "" when the text holds no key that can be
+## or ML-DSA ("PRIVATE KEY", RFC 9881: the seed, the whole key, or both, which must then agree)
+## pki_private_key(text) -> {kind: "ec" and d (32 bytes), "mldsa44" | "mldsa65" | "mldsa87" and d (the whole key), or "rsa" and rsa (rsa_private)}; kind "" when the text holds no key that can be
 ## used, err then says why if it is known
 fn pki_private_key(text) =
     let p8 = pki_pem_body(text, "PRIVATE KEY") in
@@ -532,10 +545,24 @@ fn pkk_pkcs8(s) =
             pkk_ec("")
         else if pkk_isrsa(s, der_nth(as2, 0)) then
             pkk_rsa(der_body(s, oct))
+        else if pki_dsaoid(lcs_hex(der_body(s, der_nth(as2, 0)))) != 0 then
+            pkk_dsa(pki_dsaoid(lcs_hex(der_body(s, der_nth(as2, 0)))), der_body(s, oct))
         else if der_len_list(as2) != 2 or not pkk_isp256(s, der_nth(as2, 1)) then
             pkk_ec("")
         else
             pkk_ec(pkk_sec1(der_body(s, oct), false))
+## the three forms of an ML-DSA key: [0] the seed, an OCTET STRING with the whole key, a SEQUENCE of both
+fn pkk_dsa(p, s) =
+    let e = der_at(s, 0) in
+    let both = (if e.tag == 48 then der_kids(s, e.start, e.end) else Nil) in
+    let seed = (if e.tag == 128 then der_body(s, e) else if der_len_list(both) == 2 and (der_nth(both, 0)).tag == 4 then der_body(s, der_nth(both, 0)) else "") in
+    let whole = (if e.tag == 4 then der_body(s, e) else if der_len_list(both) == 2 and (der_nth(both, 1)).tag == 4 then der_body(s, der_nth(both, 1)) else "") in
+    let made = (if count(seed) == 32 then (mldsa_from_seed(p, seed)).sk else "") in
+    if e.end != count(s) or made == "" and count(whole) != (mldsa_sizes(p)).sk or e.tag == 48 and (made == "" or lcs_ct_diff(pki_same_len(made, whole), whole, 0, 0) != 0) then
+        {kind: "", d: "", rsa: rk_bad(""), err: "it is not an ML-DSA-" + str(p) + " key of RFC 9881"}
+    else
+        {kind: "mldsa" + str(p), d: if made != "" then made else whole, rsa: rk_bad(""), err: ""}
+fn pki_same_len(a, b) = if count(a) == count(b) then a else pki_zeros(count(b))
 ## alone the key must name its curve; inside PKCS #8 the name is outside
 fn pkk_sec1(s, alone) =
     let ks = pkk_kids(s) in
@@ -547,8 +574,8 @@ fn pkk_sec1(s, alone) =
         if k.tag != 4 or k.end - k.start != 32 or alone and (c.tag != 160 or not pkk_isp256(s, der_at(s, c.start))) then "" else der_body(s, k)
 
 ## --- a certificate and its key, for either side of TLS
-## pki_identity(cert, key) -> {ok, err, certs, leaf, kind, d, rsa}: the chain (texts of PEM files) and its key, EC P-256 or RSA; the key must be
-## that of the first certificate, and an RSA key must make a signature it opens
+## pki_identity(cert, key) -> {ok, err, certs, leaf, kind, d, rsa}: the chain (texts of PEM files) and its key, EC P-256, ML-DSA or RSA; the key must be
+## that of the first certificate, and an ML-DSA or RSA key must make a signature it opens
 fn pki_noid(err) = {ok: 0, err: err, certs: Nil, leaf: x509_bad(""), d: "", kind: "", rsa: rk_bad("")}
 fn pki_identity(cert, key) =
     let cs = pki_pem_certs(cert) in
@@ -561,14 +588,30 @@ fn pki_identity(cert, key) =
             pki_noid("the certificate cannot be read: " + leaf.err)
         else if leaf.key.kind == "rsa" then
             pkk_rsaid(cs, leaf, k)
+        else if pki_dsaset(leaf.key.kind) != 0 then
+            pkk_dsaid(cs, leaf, k)
         else if leaf.key.kind != "ec" or leaf.key.curve != "p256" then
-            pki_noid("the certificate must be of an EC P-256 key or of an RSA key")
+            pki_noid("the certificate must be of an EC P-256 key, of an ML-DSA key or of an RSA key")
         else if k.kind != "ec" then
             pki_noid("the key cannot be read: the EC P-256 key of the certificate in PEM is expected")
         else if lcs_p256_public(k.d) != leaf.key.pub then
             pki_noid("the key is not that of the certificate")
         else
             {ok: 1, err: "", certs: cs, leaf: leaf, d: k.d, kind: "ec", rsa: rk_bad("")}
+fn pkk_dsaid(cs, leaf, k) =
+    if k.kind == "" or pki_dsaset(k.kind) == 0 then
+        pki_noid(if k.err != "" then "the key: " + k.err else "the key cannot be read: the ML-DSA key of the certificate in PEM is expected")
+    else if k.kind != leaf.key.kind or not mldsa_verify(pki_dsaset(k.kind), leaf.key.pub, "lume", "", mldsa_sign(pki_dsaset(k.kind), k.d, "lume", "")) then
+        pki_noid("the key is not that of the certificate")
+    else
+        {ok: 1, err: "", certs: cs, leaf: leaf, d: k.d, kind: k.kind, rsa: rk_bad("")}
+## the signature of TLS 1.3 an identity makes: its number (RFC 8446 4.2.3; 0x0904 to 0x0906 are ML-DSA), its bit in what the other side takes
+## (1 ECDSA P-256, 2 RSA-PSS with SHA-256, 4, 8, 16 ML-DSA-44, 65, 87), and the signature itself ("" when it cannot be made)
+fn pki_scheme(kind) = if kind == "ec" then 1027 else if kind == "rsa" then 2052 else if kind == "mldsa44" then 2308 else if kind == "mldsa65" then 2309 else if kind == "mldsa87" then 2310 else 0
+fn pki_schemebit(kind) = if kind == "ec" then 1 else if kind == "rsa" then 2 else if kind == "mldsa44" then 4 else if kind == "mldsa65" then 8 else if kind == "mldsa87" then 16 else 0
+fn pki_idsign(id, what) = if id.kind == "rsa" then rsa_sign_pss(id.rsa, "sha256", what) else if id.kind == "ec" then lcs_p256_sign(id.d, what) else if pki_dsaset(id.kind) != 0 then mldsa_sign(pki_dsaset(id.kind), id.d, what, "") else ""
+## the ML-DSA signature with the number alg of TLS, checked under a key of that same set
+fn pki_dsacheck(key, alg, what, sig) = alg >= 2308 and alg <= 2310 and pki_scheme(key.kind) == alg and mldsa_verify(pki_dsaset(key.kind), key.pub, what, "", sig)
 fn pkk_rsaid(cs, leaf, k) =
     if k.kind != "rsa" then
         pki_noid(if k.err != "" then "the key: " + k.err else "the key cannot be read: the RSA key of the certificate in PEM is expected")

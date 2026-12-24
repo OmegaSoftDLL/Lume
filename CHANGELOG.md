@@ -14,6 +14,18 @@ From LumeSCADA (ledger 670 to 675), run on Windows:
 - Argon2id (`password_hash`, `password_verify`, `crypto_argon2id`) works in vectors where the processor has SSSE3: a verification of the default settings took 600 ms and takes 47 ms. `password_hash_with(pw, m, t)` and `password_needs_rehash_with(stored, m, t)` take other settings.
 - `base32_encode`, `base32_encode_nopad`, `base32_decode` in std/encoding, and std/totp: the codes of a second factor (RFC 4226, RFC 6238), their verification with a window, and the text of the QR code.
 - [C0009] names the secret, says why it is one, and points at the branch. A name of the file is its own when an imported module has it too. `use ../users` from `api/users.src` works. A build over a program that is running says that the file is in use.
+- Post-quantum cryptography (ledger 677): std/pq has ML-KEM 512 / 768 / 1024 (FIPS 203), ML-DSA 44 / 65 / 87 (FIPS 204) and SLH-DSA (FIPS 205), with the vectors of NIST. TLS 1.3 (std/tls, std/tlsd, std/httpd) has the groups X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024, and certificates signed with ML-DSA (RFC 9881) for a server and for a client. std/jwt signs and verifies `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` (keys of the kind `AKP`).
+- TLS: a client sends a chain of certificates longer than 16 KB in as many records as it needs; it was one record that the other side refused.
+- The time to compile doubled with each `?` of a function in a program that uses `cell`: 18 lines took 6.3 s and take 0.07 s (ledger 718). A program that takes more than 20 s to compile says so on stderr, with the function the compiler is in, and again each 30 s (`LUME_NOTES=off`: nothing); the message of a compiler ended by its time names the function too.
+- `ctx.record(1, 2)` calls the function in the field `record` of `ctx` (ledger 719); it was read as `record(ctx, 1, 2)`.
+- `lume explain reserved` lists the reserved words, `lume explain own` says what that one is, and [P0002] names the command (ledger 720).
+- A name error, and an error in the `{..}` of a text, is told with its file and line in every program (ledger 712, 713). The manual has the rule of the holes of a text (ledger 714).
+
+From LumeDesk (ledger 715, 716):
+
+- [O0011] no longer refuses the state of a fold that holds buffers (`seq_fold(xs, state, fn(acc, i) => feed(acc, ..))`), nor a parameter with no type that the function counts with: when such a parameter is a buffer after all, the program stops with a message at the start of the function.
+- The rule of one owner took 224 s in one function of LumeDesk; the whole program with that function compiles in 15 s on an Intel Mac, with the same answers.
+- `scripts/regression_gate.src OLD NEW LIST` builds and checks real programs with two toolchains and compares refusals, time and memory (ledger 717): no version is installed without it.
 
 What ledger 557 left open, closed. Each line names what was run, on Windows only.
 
