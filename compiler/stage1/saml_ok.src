@@ -330,3 +330,59 @@ fn test_saml_used_ones_are_kept_as_long_as_needed() =
     let o = {so_o() with once: [fn(k, until) => until == so_t("2026-12-23T12:06:00Z")]} in
     let r = saml_check(o, so_1(), "_q1", so_now()) in
     r.ok and r.keep == so_t("2026-12-23T12:06:00Z") and saml_in_time(100, 0, 100, 0) == 0 and saml_in_time(99, 0, 100, 0) == 1 and saml_in_time(100, 161, 200, 60) == 0 and saml_in_time(100, 160, 200, 60) == 1 and saml_skew(0 - 5) == 0 and saml_skew(301) == 300
+
+## --- against a real provider: Keycloak (LUME_TEST_SAML_IDP = the address of its metadata, LUME_TEST_SAML_LOGIN = "user,password"). It has three clients
+## that may come back to http://127.0.0.1:*: lume-saml (answer and assertion signed, redirect), lume-saml-signed (wants signed requests, with the
+## certificate so_rsa) and lume-saml-enc (encrypts the assertion). The site and the browser are the ones of here; the form is that of the provider.
+fn kc_site(port, meta) =
+    let s = {so_s() with plain: true} in
+    let base = "http://127.0.0.1:" + str(port) in
+    let p = saml_provider((so_get(meta, Nil)).body, "", Nil) in
+    let mk = fn(entity, way) => {saml_new(s, entity, base + "/acs" + way, p) with binding: if way == "3" then "post" else "redirect"} in
+    let g = xmldsig_signer(so_rsa_key(), so_rsa()) in
+    let a = mk("lume-saml", "1") in
+    let b = {mk("lume-saml-signed", "2") with signer: g, want: "both"} in
+    let c = {mk("lume-saml-signed", "3") with signer: g} in
+    let e = mk("lume-saml-enc", "4") in
+    let rt = fn(o, n) => [httpd_route("GET", "/login" + n, fn(q) => saml_login(o, q, "/done" + n)), httpd_route("POST", "/acs" + n, fn(q) => so_back(o, s, q))] in
+    httpd_run({httpd_options("127.0.0.1", port) with workers: 2, log: 0}, httpd_app([httpd_health("/healthz"), httpd_route("GET", "/idp", fn(q) => httpd_text(200, p.err + p.entity + " " + str(count(p.keys)))), httpd_route("GET", "/me", fn(q) => httpd_text(200, json_str(json_get(session_get(s, q), "user")))),
+        (rt(a, "1"))[0], (rt(a, "1"))[1], (rt(b, "2"))[0], (rt(b, "2"))[1], (rt(c, "3"))[0], (rt(c, "3"))[1], (rt(e, "4"))[0], (rt(e, "4"))[1]], Nil))
+fn so_get(url, hs) = ht_go("GET", url, hs, "", http_policy(8000, 0, "any"), 5)
+fn so_unesc(s) = str_replace(str_replace(str_replace(str_replace(s, "&#x2B;", "+"), "&#x3D;", "="), "&quot;", "\""), "&amp;", "&")
+fn kc_value(html, name) = let i = str_find(html, "name=\"" + name + "\"", 0) in if i < 0 then "" else let j = str_find(html, "value=\"", i) in str_replace(so_unesc(slice(html, j + 7, str_find(html, "\"", j + 7))), "&#x2F;", "/")
+fn kc_action(html) = let i = str_ifind(html, "action=\"", 0) in if i < 0 then "" else so_unesc(slice(html, i + 8, str_find(html, "\"", i + 8)))
+fn kc_form(url, body, jar) = ht_go("POST", url, [{k: "Cookie", v: jar}, {k: "Content-Type", v: "application/x-www-form-urlencoded"}], body, http_policy(8000, 0, "any"), 5)
+fn str_ifind(s, w, i) = str_find(ht_lower(s), w, i)
+## a login with the client n: {r: the answer of the site, x: what the provider sent, state, c, at: where to}
+fn kc_login(p, n) =
+    let k = str_split(os_getenv("LUME_TEST_SAML_LOGIN"), ",") in
+    let a = so_go("GET", p, "/login" + n, Nil, "") in
+    let c = (so_cookies(a.headers))[0] in
+    let b = (if a.status == 303 then so_get(http_header(a, "location"), Nil) else kc_form(kc_action(a.body), "SAMLRequest=" + so_pct(kc_value(a.body, "SAMLRequest")) + "&RelayState=" + kc_value(a.body, "RelayState"), "")) in
+    let b2 = (if b.status == 302 or b.status == 303 then so_get(http_header(b, "location"), [{k: "Cookie", v: str_join(so_cookies(b.headers), "; ")}]) else b) in
+    let jar = str_join(so_cookies(b.headers), "; ") + "; " + str_join(so_cookies(b2.headers), "; ") in
+    let f = kc_form(kc_action(b2.body), "username=" + k[0] + "&password=" + str_replace(k[1], " ", "+") + "&credentialId=", jar) in
+    let x = kc_value(f.body, "SAMLResponse") in
+    let st = kc_value(f.body, "RelayState") in
+    if x == "" then {r: f, x: "", state: str(a.status) + " " + str(b.status) + " " + str(b2.status) + " " + str(f.status), c: c}
+    else {r: so_send(p, "/acs" + n, (base64_decode_mime(x)).bytes, st, c), x: (base64_decode_mime(x)).bytes, state: st, c: c}
+fn kc_see(p, n, want) =
+    let x = kc_login(p, n) in
+    let cs = so_cookies((x.r).headers) in
+    let me = (if cs == Nil or (x.r).status != 303 then "" else (so_go("GET", p, "/me", [{k: "Cookie", v: cs[0]}], "")).body) in
+    so_see("client " + n + " " + (if x.x == "" then x.state else ""), str((x.r).status) + " " + http_header(x.r, "location") + " " + slice(me, 0, 3) + (if (x.r).status == 400 then (x.r).body else ""), want) and
+    ((x.r).status != 303 or so_see("again " + n, (so_send(p, "/acs" + n, x.x, x.state, x.c)).body, "the assertion was used before") and so_see("changed " + n, str((so_send(p, "/acs" + n, str_replace(x.x, ">ana<", ">eva<"), x.state, x.c)).status), "400"))
+fn test_saml_with_keycloak() =
+    let meta = os_getenv("LUME_TEST_SAML_IDP") in
+    if meta == "" then
+        skip_test("LUME_TEST_SAML_IDP is not set")
+    else
+        let p = so_port() in
+        let pid = (unsafe os_fork()) in
+        if pid == 0 then
+            (let r = kc_site(p, meta) in let e = os_exit(0) in false)
+        else
+            let r = so_up(p, 200) and kc_see(p, "1", "303 /done1 ana") and kc_see(p, "2", "303 /done2 ana") and kc_see(p, "3", "303 /done3 ana") and kc_see(p, "4", "400  the assertion is encrypted (EncryptedAssertion), which is not read here: take the certificate for encryption away at the provider") in
+            let z = (if r then 0 else os_fd_write(2, (so_go("GET", p, "/idp", Nil, "")).body + "\n")) in
+            let y = os_kill(pid, 9) + os_waitpid(pid) in
+            r

@@ -1,6 +1,6 @@
 # 52. Login, sessions and tokens
 
-Four modules, for the server of [docs/51](51-http-server.md): `cookie`, `session`, `jwt` and `oidc`. All of it is Lume: no library of the
+Five modules, for the server of [docs/51](51-http-server.md): `cookie`, `session`, `jwt`, `oidc` and `saml`. All of it is Lume: no library of the
 system takes part.
 
 ## Log in with a service
@@ -43,6 +43,47 @@ comes from its API, asked with `r.access`.
   login (`nonce`).
 - The key of the program goes to one address, over https, and no redirect is followed there.
 - After the login the person goes to an address of this site only.
+
+## Log in with the company: SAML 2.0
+
+For a provider that speaks SAML (Entra ID, AD FS, Okta, Keycloak): `use std/saml`. The whole program is
+[examples/web/saml_server.lume](../examples/web/saml_server.lume).
+
+```
+let p = saml_provider(fs_read_file("idp.xml"), "", Nil)                                 # the metadata file of the provider; look at p.ok, p.err
+let o = saml_new(s, "https://app.example.com/saml/metadata", "https://app.example.com/saml/acs", p)     # once, before httpd_run
+
+fn back(o, s, q) =
+    let r = saml_back(o, q) in
+    if r.ok then
+        saml_done(r, session_start(s, q, httpd_redirect(303, r.to), jv_obj([jv_field("user", jv_str(r.id))])))
+    else
+        saml_done(r, httpd_text(400, "the login did not work; try again\n"))
+
+let routes = [httpd_route("GET", "/saml/metadata", fn(q) => saml_metadata_answer(o)),   # to give to the provider
+              httpd_route("GET", "/login", fn(q) => saml_login(o, q, httpd_query(q, "to"))),
+              httpd_route("POST", "/saml/acs", fn(q) => back(o, s, q))]
+print httpd_run(httpd_options("0.0.0.0", 8080), httpd_app(routes, [saml_same_site(o)]))
+```
+
+- **`saml_same_site(o)`, not `session_same_site(Nil)`**: the provider's answer is a POST from another site, and it lets that one address pass. For the same
+  reason the cookie of a login that began (ten minutes, nothing of the person in it) is `SameSite=None; Secure`, so the site must be on https. The session
+  that comes after is `Lax`, as always.
+- `r.id` is the NameID, with `r.format`. With the format `..:transient` it is another one at each login: ask for `..:persistent` with
+  `{o with format: ".."}`, or use an attribute the provider keeps, `saml_attr(r, "..")`.
+- A provider that wants signed requests (`p.signed`): `{o with signer: xmldsig_signer(key_pem, certificate_pem)}`. The certificate goes into the metadata.
+- When the provider changes its certificate, its new metadata file has both: read it again and start the program again. The metadata has an end (`validUntil`), and after it no login begins.
+
+What is checked: the signature ([docs/65](65-xml-and-signatures.md)), of the answer, of the assertion or of both, and every one that is there must hold; exactly one assertion in the
+document, and only what was signed is read; status; issuer; `Destination`, `Recipient`; `InResponseTo`, against the request this browser made; audience;
+`NotBefore`, `NotOnOrAfter`, `SessionNotOnOrAfter`, with 60 s between the clocks (`skew`, 300 at most); a condition that is not known refuses; each assertion once.
+
+The assertions that were used are kept in memory the processes of the server share, as long as they could still be used: 6000 at a time, past that a login is refused.
+A server on several machines, or one that must remember through a restart, gives `{o with once: [fn(id, until) => ..]}`: true when the id was not in the database
+and is from now on (a unique key).
+
+Refused, with its name: an encrypted assertion (`EncryptedAssertion`, `EncryptedID`). Do not give the provider a certificate to encrypt with; the answer comes over https. Not here: single logout, the artifact
+binding, being the provider. A login begun at the provider, which nobody asked for, is refused unless `unsolicited: true`: a link can then log a person in as somebody else.
 
 ## Sessions
 
