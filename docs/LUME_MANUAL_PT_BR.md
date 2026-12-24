@@ -1532,12 +1532,13 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   tipo, conversoes, deslocamentos, divisao para zero, comparacoes entre sinais. Alem dessa largura Go, Java e C# dao a
   volta, C sem sinal da a volta, e C com sinal (indefinido la) e Rust (como num build de debug) param o programa; param
   tambem um indice ou slice fora da faixa (em C tambem), uma divisao por zero e um deslocamento que C deixa indefinido.
-  Em C, `int` tem 32 bits e `long` 64, como no Linux e no macOS.
+  Em C, `int` tem 32 bits e `long` 64, como no Linux e no macOS; um `char` simples fora de 0 a 127 para o programa, pois o
+  sinal dele depende da maquina (escreva `signed char` ou `unsigned char`).
   O que o modulo recebe e devolve: bytes (`[]byte`, `uint8_t *`, `byte[]`, `&[u8]`) sao um buffer (`buf_new`) e uma
   escrita nele e vista por quem o deu, como na fonte; os outros arrays sao listas; uma struct e um registro; varios
   resultados sao uma tupla `(x, err)` e um error de Go e o seu texto, `""` quando nao ha; uma lista ou struct que a
   funcao muda volta depois dos resultados. Os tipos estao escritos acima de cada funcao
-  (`##   []u8, i64 -> u16, error`), e um parametro fora da faixa do seu tipo para o programa. Um `uint64` mantem os seus
+  (`##   []u8, i64 -> u16, error`; `h as changed` para o que volta), e um parametro fora da faixa do seu tipo para o programa. Um `uint64` mantem os seus
   64 bits: acima de 2^63 - 1 e lido como numero negativo.
   Ficam de fora, com o motivo: ponto flutuante, variaveis do arquivo que mudam, objetos e interfaces, closures, `defer`,
   `goto`, maps, funcoes genericas, duas funcoes de um nome, chamadas a outras bibliotecas (conhecidas:

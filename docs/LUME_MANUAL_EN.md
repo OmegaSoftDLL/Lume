@@ -1539,12 +1539,13 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   constants without a type, conversions, shifts, division toward zero, comparisons between signs. Past that width Go,
   Java and C# wrap, unsigned C wraps, and signed C (undefined there) and Rust (as in a debug build) stop the program; so
   do an index or a slice out of range (in C too), a division by zero and a shift that C leaves undefined. In C `int`
-  has 32 bits and `long` 64, as on Linux and macOS.
+  has 32 bits and `long` 64, as on Linux and macOS; a plain `char` outside 0 to 127 stops the program, since its sign
+  depends on the machine (write `signed char` or `unsigned char`).
   What the module is given and gives: bytes (`[]byte`, `uint8_t *`, `byte[]`, `&[u8]`) are a buffer (`buf_new`) and a
   write in one is seen by who gave it, as in the source; the other arrays are lists; a structure is a record; several
   results are a tuple `(x, err)` and a Go error is its text, `""` for none; a list or a structure that a function
-  changes comes back after its results. The types are written above each function (`##   []u8, i64 -> u16, error`), and a
-  parameter out of the range of its type stops the program. A `uint64` keeps its 64 bits: above 2^63 - 1 it reads as a
+  changes comes back after its results. The types are written above each function (`##   []u8, i64 -> u16, error`; `h as changed` for what
+  comes back), and a parameter out of the range of its type stops the program. A `uint64` keeps its 64 bits: above 2^63 - 1 it reads as a
   negative number.
   Named and left out: floating point, variables of the file that change, objects and interfaces, closures, `defer`,
   `goto`, maps, generic functions, two functions of one name, calls to other libraries (known: `encoding/binary`,
