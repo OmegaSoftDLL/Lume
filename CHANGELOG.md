@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Eight of the ten open obligations of std/deflate are proven. The kernel tries a law value by value also in a program that has a contract of its own (ledger 812).
 - `lume verify-binary --except=..` takes a program that uses std/http: the kernel reads `unsafe` before the two lane intrinsics it has an equation for, recomputes the cycles of a function that answers written texts, and reads a parameter that has the name of a value of the top of the program (ledger 756).
 - The dot of a password field is round in std/uisoft (ledger 813).
+- `httpd` tells a client why its certificate was refused before it closes, also when the client had sent more (ledger 816).
 
 ### 2026.51.31
 

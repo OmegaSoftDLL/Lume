@@ -27,7 +27,20 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-24, 21:40 (read this first; what is below is older)
+## State on 2026-12-25 (read this first; what is below is older)
+
+- 2026.51.32 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC follow when the owner
+  runs `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.31 --back`. NOT `stable`: no battery on it, on any system.
+- IN IT: ledger 808 to 813 (the client of std/tls gives the certificate of the server, std/crl, std/ocsp, TLS 1.2 when asked for, `verify-binary --except=`, the dot of a password), 756, 815, 816.
+- CHECKED: macOS: fixpoint, 304 ownership fixtures, 62 tools, the tests of `fx5.sh`, the sweep of 1518 files against 31, examples_gate, cli-parity 0, proofs of `prv2.sh`, the 8 programs of
+  LumeDesk (with its 5 corrections) checked and built by both (time and memory as in 31). Windows and Linux: the family of TLS and HTTP. The compiler is byte for byte the one of 31.
+- THE SWEEP FOUND 815: a parameter that is a function, with no row written, counts as `{io}`, and one deep in std/tlspki changed the effects of every HTTPS request. When a library
+  function begins to receive a function, write its row; `/tmp/e2/w3/eff.pl DRIVER SRCDIR ROW MODULE..` compares the effects of the public functions of two versions.
+- FOR 2026.51.33, in L:\lume-k (b566507a, not joined): [W0013] (806, 814) and the marks of lmod (817). It changes the compiler: the seed, the sweep, the fixtures again.
+- HOW IT IS BUILT: on the Mac `/tmp/pp/all32.sh` (every check, about 90 min), `trees30.sh`; here `/tmp/e2/chain545.sh HASH`, `/tmp/e2/g3go32.sh DELIVERY`.
+- OPEN: 700 to 707, 721, 731, 741 to 743, 746, 747, 753, 762, 763, 768, 770, 788, 789, 803 to 805, 807, 818, 561, 717 (folders of LumeSCADA and LumeClaw), 616 / 617 / 641 / 689 (the Acer, disk full).
+
+## State on 2026-12-24, 21:40 (older)
 
 - INSTALLED: 2026.51.31 = cef993c7 in C:\Lume of this PC (0 differ, channel `daily`) and on the Dell G3 (Windows and WSL, `self verify` passes on both). The two homes of this PC
   are at 2026.51.30 until the owner runs `_reinstall_homes2.sh`: L:\lume stays at cef993c7 until then. Not `stable`: no battery on it, on any system.
