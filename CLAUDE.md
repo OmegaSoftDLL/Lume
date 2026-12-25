@@ -27,7 +27,19 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-25, afternoon (read this first; what is below is older)
+## State on 2026-12-25, evening (read this first; what is below is older)
+
+- 2026.51.34 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC are at 2026.51.33 = 202ffb92 until
+  the owner runs `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.33 --back`. NOT `stable`: no battery on it, on any system.
+- IN IT: LumeSCADA 35 to 46 (ledger 827 to 834, 853 to 875) and LumeOS 1 to 22 (841 to 857, 877 to 882): the kernel language (std/kernel: threads, processors, programs of a user, `@exception`,
+  the map of memory, the screen, `buf_*`, `crypto_*`, f64), W^X and addresses that change in ELF and PE, the disc that starts by BIOS and by UEFI, NaN, tuples, constructors by module, `lume explain CODE`.
+- THE IMAGE OF A KERNEL IS CUT (compiler/stage1/kprune.src): what the start does not reach goes out. A label found by arithmetic needs a root there (`__krn_exc_*`) and keeps its `.p2align`.
+- NOT DONE of LumeOS 14 b (856): `lume tv` does not read a function that calls itself, nor one that reads or writes the memory of a device. 852: a public release needs the owner's order.
+- INSTALLED BEFORE THE LONG CHECKS, by the owner's rule: what was run on the last hash is said in the ledger; the sweep, the gate of the real projects and the battery come after.
+- HOW IT IS BUILT: on the Mac `/tmp/pp/all34.sh`, `trees30.sh`; here `/tmp/e2/chain547.sh HASH`, `/tmp/e2/g3go34.sh DELIVERY`.
+- OPEN: 700 to 707, 721, 731, 741 to 743, 746, 747, 753, 762, 763, 768, 770, 788, 789, 804, 805, 807, 821, 822, 824, 835 to 837, 840, 852, 856, 876, 561, 717, 616 / 617 / 641 / 689 (the Acer, disk full).
+
+## State on 2026-12-25, afternoon (older)
 
 - 2026.51.34 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC follow when the owner runs
   `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.33 --back`. NOT `stable`: no battery on it, on any system.

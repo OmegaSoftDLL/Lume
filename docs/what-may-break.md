@@ -23,6 +23,7 @@ Since 2026.51.33.
 - The field `fix` of `lume check --json` is empty when there is nothing concrete to say (it repeated the message). `edit` holds the change to make, when there is one.
 - `lume prove` writes `proven` and `not_proven` after `ok`, and the names without a proof on the error output. The status is the same; `--strict` makes it fail.
 - Kernels: an exception that nothing catches writes its name, the address and the calls, and stops (the machine started again without a word). Writing to the code of the kernel, or running its data, is a page fault. A write to an address inside the image of the kernel is [K0005] or a stop. What asks an operating system is [K0028] in `lume check`, with its line; it was a name missing at the link. [K0006] refuses only the recursion a kernel reaches, and takes it in the last place.
+- `Cons(x, none)` in a pattern gives the rest of the list the name `none`. It was the constructor `None`, which never matched.
 
 ## 2026.51.33
 

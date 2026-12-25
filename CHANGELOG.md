@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Messages (LumeSCADA 42 to 46, ledger 841, 858, 859, 866 to 875): a function kept in a record is checked against its arguments; `edit` in `lume check --json` is a change a program can apply; [W0014], [W0015], [W0016], [K0028]; `lume explain CODE`; `lume prove --strict` and the count of what is proven.
 - `lume` finds its installation when `cmd` or another program starts it as `lume` (ledger 853).
 
+- `f64`, numbers with a fraction, `math_f32bits` and `list.push` work in a kernel; the function of an interrupt or an exception keeps the SSE registers of what it stopped.
+- `lume fmt` keeps the line after a comment inside its function, and changes nothing when the program it would write is not the one it read.
+- `Cons(x, none)`: `none` is a name there, since the rest of a list is never a `None`.
+
 ### 2026.51.33
 
 - [W0013]: a list, a map or a set changed by a call whose answer nothing takes (`xs.push(4)` as a statement on a parameter or a `let`, `m.total.push(3)`): the change is lost (ledger 806, 814).
