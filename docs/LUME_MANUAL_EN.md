@@ -631,11 +631,13 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   What is always trusted, the known holes and every false statement the tools once accepted: docs/62-trust-and-false-statements.md.
 - `lume verify-cert <file.src>`        Replay proof certificate in standalone `lcert` kernel.
 - `lume build --cert <file.src>`       Proof-carrying binary: write `<out>.lcert` beside the binary (binary sha256 + certificate + embedded self-contained source).
-- `lume verify-binary [--rebuild] <bin>` Verify a proof-carrying binary: kernel re-binds every obligation to the embedded source; cert bound to the exact bytes; reports toolchain_match, constant_time_verified (ct_ fns), and with --rebuild source_binary_match.
-- `lume run-verified <bin> [args]`     Verify before execute: run the binary only if its certificate verifies.
+- `lume verify-binary [--rebuild] [--except=NAME,NAME] <bin>` Verify a proof-carrying binary: kernel re-binds every obligation to the embedded source; cert bound to the exact bytes; reports toolchain_match, constant_time_verified (ct_ fns), and with --rebuild source_binary_match.
+- `lume run-verified [--except=NAME,NAME] <bin> [args]`     Verify before execute: run the binary only if its certificate verifies.
 - `lume verify-tree <dir>`             Zero-trust gate: verify every proof-carrying binary in a directory; fails if any fails.
 - `lume cert-attach [--thin] <bin> <src.src>`  (Re)generate <bin>.lcert for an ALREADY-built binary (e.g. one signed with Authenticode AFTER the build) so the certificate binds to the final bytes.
-  What is not proven is written too, as `runtime_checked` in `not_proven`, and `verify-binary` refuses the certificate. When all of it is of the
+  What is not proven is written too, as `runtime_checked` in `not_proven`, and `verify-binary` refuses the certificate. Who checks may accept
+  obligations by name: `--except=NAME,NAME`; the answer is then `verified-except` with `kernel_verified: false` and the names, and all else must be proven.
+  A program with std/http or std/deflate has two: `--except=inflate_gives_the_bytes_of_the_stream,deflate_stands_for_its_input`. When all of it is of the
   library of Lume the build ends with 0 and names it; when some is of the program, the file or a module of its own, it ends with 3 and prints the certificate.
 - `lume build --cert-thin <src.src>`   Thin certificate: embeds the source HASH instead of the source (source stays private; verify-binary reports source_bound:false).
 - `lume heal <file.src>`               Auto-repair refuted `ensures` contracts from counterexamples: a function whose
@@ -2398,7 +2400,7 @@ of the class, then the methods by their place in the interface.
   lume verify-cert <certificate.json>    Verify a certificate with the minimal proof kernel
   lume build --cert <src.src>            Proof-carrying binary: also write <out>.lcert (binary sha256 + proof + source)
                                          what is not proven is in it too, and verify-binary refuses it; only of the library of Lume: ends with 0; of the program: with 3
-  lume verify-binary [--rebuild] <bin>   Verify a proof-carrying binary (kernel re-binds obligations to the embedded source; cert bound to the exact bytes)
+  lume verify-binary [--rebuild] [--except=NAME,NAME] <bin>   Verify a proof-carrying binary (kernel re-binds obligations to the embedded source; cert bound to the exact bytes)
   lume agent <skeleton|cegis|prove> <f>  Compiler-as-Oracle AI synthesis
   lume patch-fn <src> <fn_name> <patch>  AST surgical single-function hot-patcher (<patch>: a .src file with the new function, or its text)
   lume trace <src.src>                   Each function's flow from the oracle, then a real run: exit status, output, calls per function
@@ -2858,8 +2860,8 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume certify [--json] [--assumed] [--tv] [--outside] [--outside <value>] [--watch] [--assumed] [--tv] [--outside] <source.src>    [stable]
   lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--outside] [--outside <value>] [--watch] [--outside] <source.src>...    [stable]
   lume verify-cert [--json] [--check-source] [--outside] [--outside <value>] [--outside] [--check-source source.src] <certificate.json>    [experimental]
-  lume verify-binary [--rebuild] [--outside] [--outside <value>] [--rebuild] [--outside] <binary>    [stable]
-  lume run-verified <binary> [args]    [experimental]
+  lume verify-binary [--rebuild] [--except <value>] [--outside] [--outside <value>] [--rebuild] [--except=NAME,NAME] [--outside] <binary>    [stable]
+  lume run-verified [--except <value>] [--except=NAME,NAME] <binary> [args]    [experimental]
   lume verify-tree <dir>    [experimental]
   lume cert-attach [--thin] <binary> <source.src>    [stable]
   lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]    [experimental]

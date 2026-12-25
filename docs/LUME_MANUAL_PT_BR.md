@@ -2394,9 +2394,10 @@ da classe, depois os metodos pelo lugar deles na interface.
   lume verify-cert <certificate.json>    Audita um certificado com o nucleo minimo de provas
   lume build --cert <src.src>            Binario que carrega prova: grava tambem <out>.lcert (sha256 do binario + prova + fonte) para verificar-antes-de-executar
                                          o que nao esta provado vai no certificado tambem, e o verify-binary o recusa; so da biblioteca do Lume: a build termina com 0; do programa: com 3
+                                         quem confere pode aceitar pelo nome: --except=NOME,NOME (a resposta e verified-except, kernel_verified false; o resto tem de estar provado)
   lume build --cert-thin <src.src>       Certificado fino: embute o HASH da fonte, nao a fonte (fonte fica privada; verify-binary reporta source_bound:false)
-  lume verify-binary [--rebuild] <bin>   Verifica um binario que carrega prova: o kernel religa cada obrigacao a fonte embutida e confirma que o certificado pertence aos bytes exatos; --rebuild recompila e confirma que os bytes reproduzem
-  lume run-verified <bin> [args]         Verificar-antes-de-executar: so roda o binario se o certificado passar; senao recusa
+  lume verify-binary [--rebuild] [--except=NAME,NAME] <bin>   Verifica um binario que carrega prova: o kernel religa cada obrigacao a fonte embutida e confirma que o certificado pertence aos bytes exatos; --rebuild recompila e confirma que os bytes reproduzem
+  lume run-verified [--except=NOME,NOME] <bin> [args]         Verificar-antes-de-executar: so roda o binario se o certificado passar; senao recusa
   lume verify-tree <dir>                 Portao zero-trust: verifica todo binario (*.lcert) de um diretorio; falha se algum falhar
   lume cert-attach [--thin] <bin> <src.src>  (Re)gera o <bin>.lcert de um binario JA pronto (ex.: assinado com Authenticode DEPOIS do build), ligando o certificado aos bytes finais
   lume patch-fn <src> <fn_name> <patch>  Substitui uma unica funcao na AST cirurgicamente (<patch>: um arquivo .src com a funcao nova, ou o texto dela)
@@ -2852,8 +2853,8 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume certify [--json] [--assumed] [--tv] [--outside] [--outside <value>] [--watch] [--assumed] [--tv] [--outside] <source.src>    [stable]
   lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--outside] [--outside <value>] [--watch] [--outside] <source.src>...    [stable]
   lume verify-cert [--json] [--check-source] [--outside] [--outside <value>] [--outside] [--check-source source.src] <certificate.json>    [experimental]
-  lume verify-binary [--rebuild] [--outside] [--outside <value>] [--rebuild] [--outside] <binary>    [stable]
-  lume run-verified <binary> [args]    [experimental]
+  lume verify-binary [--rebuild] [--except <value>] [--outside] [--outside <value>] [--rebuild] [--except=NAME,NAME] [--outside] <binary>    [stable]
+  lume run-verified [--except <value>] [--except=NAME,NAME] <binary> [args]    [experimental]
   lume verify-tree <dir>    [experimental]
   lume cert-attach [--thin] <binary> <source.src>    [stable]
   lume proof-cache <self-test|check|store> [--require-all-hits] [source.src] [cache-dir]    [experimental]
