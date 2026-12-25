@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security: std/pgsql and the clients on std/wire took a host that only begins with `127.` for this computer and went without TLS (ledger 834).
 - On Windows a drawing of std/uidraw reads the tables of the system without a search by name for each (ledger 827).
 - The line in a stack trace is the one of the statement also inside a loop, an `if` and a block without `in` (ledger 838).
+- Kernels (LumeOS, ledger 842 to 865, 877): std/kernel gives the map of the memory, the screen, threads, processors, programs of a user and page tables; `@exception` and `@syscall`; buffers, std/hash, std/map, `try`, random numbers and the `crypto_*` routines work in a kernel; `mem.within` and `mem.attempt` give heap back; the code cannot be written and the data cannot be run; a disc starts by BIOS and by UEFI with no limit of 61440 bytes. The image carries only what the kernel reaches: a kernel that says hello went from 87040 to 37376 bytes.
+- `lume tv --image FILE SRC` validates the code inside the image of a kernel, and `lume tv` reads a shift by a count that is not written in the program (ledger 856, 857).
+- An installation has the judges in Lean (`formal/`); Lean itself is installed apart (ledger 855).
+- Messages (LumeSCADA 42 to 46, ledger 841, 858, 859, 866 to 875): a function kept in a record is checked against its arguments; `edit` in `lume check --json` is a change a program can apply; [W0014], [W0015], [W0016], [K0028]; `lume explain CODE`; `lume prove --strict` and the count of what is proven.
+- `lume` finds its installation when `cmd` or another program starts it as `lume` (ledger 853).
 
 ### 2026.51.33
 
