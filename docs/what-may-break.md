@@ -4,6 +4,13 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes only. When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.51.35
+
+Since 2026.51.34.
+
+- [T0001] a buffer given where a number, a text or a truth value is written is refused: `fn f(a: int) = a` with `f(buf_new(4))`, `let n: int = b`, also through a function without types, a field or a closure. It compiled, and what came back was a second name of the buffer that the rule of one owner did not see. Write the type of what it is (`a: buf`), or leave the type out. A number that stands beside a buffer in a record is a number, as before.
+- `lume tv` tells more functions `validated` or `rejected` that it told `unsupported`: those that call themselves, and those that read or write a device. A script that counts the unsupported ones finds fewer.
+
 ## 2026.51.34
 
 Since 2026.51.33.

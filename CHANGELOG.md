@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026.51.35
+
+- A buffer given where a number or a text is written is [T0001]: it was a second owner that nobody saw (ledger 821).
+- `lume tv` validates a function that calls itself, also when the call is a jump back and the function has a specialized body beside the general one, and a function that reads or writes the memory of a device or a port: the same operations, on the same places, in the same order (ledger 856). Two calls of a function that is not pure arithmetic are no longer taken for one value.
+- The installer takes away the stages of a build and the launcher that an install long ago left beside the tools (ledger 824).
+
 ### 2026.51.34
 
 - An executable of Linux (x86-64) has its code in memory that cannot be written and its data in memory that cannot be run, and the system chooses where it stands, in each run, on Linux and on Windows. It runs in a service of systemd with `MemoryDenyWriteExecute=yes` (LumeSCADA, ledger 833).
