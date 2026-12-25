@@ -623,8 +623,8 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   (agrees, refuses, did not judge, passed its time limit), exit status, counts and the lines it refused. A judge that refuses what
   Lume accepted makes `ok` false and the status 3, unless a line `@finding` of tests/EXCEPTIONS.txt knows it. Lean is the program
   LUME_LEAN names, or `lean` on PATH; Lume never downloads it. Without it: `"outside":{"ran":false,"status":"not run (no Lean)"}`,
-  nothing else changes, and it is never a pass. formal/ is not changed: the work is done in build/outside/. An installation has no
-  formal/: LUME_FORMAL names the folder. NOT COVERED by the judges: in the source, tuples, functions as values, `list[i]`, methods,
+  nothing else changes, and it is never a pass. formal/ is not changed: the work is done in build/outside/. An installation has
+  formal/; Lean 4.14.0 itself is installed apart. LUME_FORMAL names another folder. NOT COVERED by the judges: in the source, tuples, functions as values, `list[i]`, methods,
   `for` (such a function is left out by name); in the code, closures, methods, functions with too many paths, targets other than
   x86-64; numbers with a point beyond "the same call, the same answer"; the runtime beyond whole numbers; contracts that stay
   checks at run time; that a function ends, outside the simple cases. The table is in `docs/62-trust-and-false-statements.md`, section 2.1.
@@ -1269,6 +1269,27 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                        cleanup costs a few writes in the frame of the function. Resources are followed through `[H]`, `H?`,
                        `H ! E`, `?`, `??`, `catch` and names of the whole program; an `rc` inside an enum or a global may not
                        reach a task.
+- std/kernel, in a program of `@target(freestanding)`: what the machine gave the kernel, and the pieces of processes.
+  - `kernel.memory_map()` (E820 or GetMemoryMap), `kernel.free_memory()` (what nobody has), `kernel.screen()` (`Some` with the
+    address, width, height, pitch and the place of each colour), `kernel.acpi_rsdp()`, `kernel.started_by()` ("bios" or "uefi").
+    All the memory below 4 GiB is mapped, and what there is above it.
+  - `@target(freestanding, heap: 33554432, stack: 262144, screen: "1024x768")` chooses the heap, the stack and, for a BIOS, the
+    screen. `unsafe kernel.heap_at(at, size)` gives the language another heap. The image is loaded at 16 MiB when it does not fit below 1 MiB.
+  - Threads: `kernel.ctx_new(at, size, fn(me) => ..)`, `kernel.ctx_switch(from, to)`, `kernel.ctx_main()`. Processors:
+    `kernel.cpu_start(apic, ctx)`, `kernel.cpu_number()`. A program of a user: `kernel.space_new`, `kernel.space_map`,
+    `kernel.user_enter(entry, stack, arg)`, and `@syscall fn NAME(frame) -> int`, whose answer the user finds in rax.
+  - `@exception(vector: n) fn NAME(frame)` for the vectors 0 to 31. An exception nobody takes writes its name, the address, the error code,
+    the registers and the calls on the serial line, and the kernel stops. The double fault has a stack of its own.
+  - `kernel.cpu_rdrand()` and `kernel.cpu_rdseed()` answer `None` when the processor has no such instruction or it failed.
+  - `buf_*`, std/hash, std/map, loops over a list, `str` and the `crypto_*` routines work in a kernel. So do `f64`, numbers with a fraction and `xs.push(v)`. `kernel.buf_at(at, size)` is a buffer
+    over the memory of a driver, with no copy; `kernel.crc32c_at(at, size, crc)` uses the instruction of SSE4.2.
+  - `mem.within(fn() => ..)` gives back what the work made and keeps its answer; `mem.attempt(fn() => ..)` answers `None` when the
+    heap gets full, and the kernel goes on. `try`, `os_monotonic_ns` and `os_sleep_ms` work too.
+  - The code cannot be written and the data cannot be run (WP and NXE are on, by BIOS and by UEFI). What needs an operating system is
+    [K0028] in `lume check`, with its line. [K0006] and [K0007] are only for what the kernel reaches, and two functions that call each
+    other in the last place are taken.
+  - The image carries only the functions, routines and texts that the kernel reaches from its start; `LUME_DCE=off` keeps everything.
+- `lume explain K0028` (any code of the list of errors): what it is, a wrong program and the same program right.
 - Kernels and targets. `--target x86_64-none-ihex` of a `@target(freestanding)` program writes its disk image (the one of
                        `-o NAME.kernel`) as Intel HEX from address 0. `--target x86_64-uefi-pe` and `lume package uefi` write a
                        UEFI image of a kernel with a loader written in Lume; OVMF under QEMU starts it in Lume's tests
@@ -1840,6 +1861,8 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
 - `lume package apk|ipa|iso|uefi <src> -o <out>`    Build store/bootable images in one command. `uefi` of a kernel writes
                                                     an image with a loader written in Lume; OVMF under QEMU starts it in
                                                     Lume's tests.
+- `lume package iso <kernel.src> -o <out.iso> [--protect none|standard|hardened|max]`  A disc that starts by a BIOS and
+                                                    by UEFI, of any size the kernel has; `max` when nothing is said.
 - `lume package user [--from <tree>] -o <folder | file.tgz> [--delivery <text>] [--level 1..9]`  The installation of a person
                                                     who writes programs: the tools, the library (`use std/..`), stdlib, the
                                                     examples, the manual and DELIVERY.txt, with MANIFEST.sha256 and
@@ -2238,10 +2261,14 @@ of the class, then the methods by their place in the interface.
                                          `--full` does everything again each time, without the kept answer, and
                                          a large program is divided among up to three processes here too.
   --json on check, prove, build, run, test and verify: one shape for every command, {"ok":bool,
-    "diagnostics":[{"code","severity","file","line","col","message","fix"}], ...} plus the
+    "diagnostics":[{"code","severity","file","line","col","message","fix","edit"}], ...} plus the
     command's own fields (build: source, output, exit, ms, log; run: exit, ms, stdout, stderr; verify:
     files with status, cached, detail). The diagnostics are the compiler's own (the real parser and
-    checks); `fix` is the concrete fix-it of the message.
+    checks); `fix` is the fix-it of the message, empty when it has none. `edit` is there when one change of
+    the text answers the diagnostic: {"file","line","col","end_line","end_col","replace_with","safe"}, to put
+    `replace_with` in place of the text from line:col up to, not with, end_line:end_col. `safe` is true
+    when it is what the compiler asks for word for word (`own`, an effect in the row, the name of an
+    attribute), false when it is a guess of what was meant (a name that looks like the one written).
   lume check --lex <file>...             Lexical check only (strings, escapes, comments), FILE:LINE:COL
   lume fix --words [--check] [<file|dir>...]  A name that became a form of the language (`when`, `macro`, `embed`)
                                          is renamed NAME_ in every source of the folders given (the current one by
@@ -2400,6 +2427,9 @@ of the class, then the methods by their place in the interface.
   lume prove [--diff|--share] <src.src>  Run `QF_LIA` / Separation Logic theorem prover
   lume prove --lean <src.src>            The verdict and the proofs only (no AST, no generated code). What
                                          `lume check` just proved for the same text is not proved again.
+  lume prove --strict <src.src>          Fails (exit 1) when a contract or a law is left without a proof. Without
+                                         it the answer begins with `proven` and `not_proven`, how many there are of
+                                         each, and the names without a proof go to the error output.
   lume certify <src.src>                 Emit a standalone proof certificate (JSON on stdout)
   lume verify-cert <certificate.json>    Verify a certificate with the minimal proof kernel
   lume build --cert <src.src>            Proof-carrying binary: also write <out>.lcert (binary sha256 + proof + source)
@@ -2477,6 +2507,8 @@ of the class, then the methods by their place in the interface.
   write goes under `~/.lume_sovereign_memory/sanctuary/`, never over a source.
 
 ### Certification Commands (Domains `#112..#115`)
+  lume tv --image <file> <src.src>          The same, over the code inside a file `lume build` made of that source (a kernel too): the
+                                             file is built again, and its bytes have to be the same
   lume tv <src.src> [--fn <f>] [--exec]      Translation validation (`ltv`): per function, the lowered AST against the x86-64 text `lumec` emitted
   lume mcdc <src.src> [--fn <f>] [--exec]    Decision + masking MC/DC obligations (`lmcdc`); every witness is run on the real binary
   lume safety-envelope <kernel.src> --fn <f> --args <a,b,..> [--args ..] [--budget n] [--reset]
@@ -2860,7 +2892,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume fmt [--check] [--stdout] <source.src>...    [stable]
   lume doc [--json] [--html] [-o <value>] <source.src|folder>    [experimental]
   lume query <defs|callers|calls|outline> [--json] <NAME|FILE> [PATH]    [experimental]
-  lume prove [--json] [--lean] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
+  lume prove [--json] [--strict] [--lean] [--diff] [--share] [--compositional] [--watch] <source.src> [new.src]    [stable]
   lume certify [--json] [--assumed] [--tv] [--outside] [--outside <value>] [--watch] [--assumed] [--tv] [--outside] <source.src>    [stable]
   lume verify [--jobs <value>] [--json] [--build-timeout-ms <value>] [--outside] [--outside <value>] [--watch] [--outside] <source.src>...    [stable]
   lume verify-cert [--json] [--check-source] [--outside] [--outside <value>] [--outside] [--check-source source.src] <certificate.json>    [experimental]
@@ -2887,7 +2919,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [experimental]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [experimental]
   lume pack|unpack [-o <value>] <in>    [experimental]
-  lume package <apk|ipa|iso|uefi|docker|user> [-o <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--platform <value>] [--from <value>] [--delivery <value>] [--level <value>] <source.src>    [experimental]
+  lume package <apk|ipa|iso|uefi|docker|user> [-o <value>] [--protect <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--platform <value>] [--from <value>] [--delivery <value>] [--level <value>] <source.src>    [experimental]
   lume mir <target> <source.src>    [experimental]
   lume genesis <app-name> [domain]    [research]
   lume neural-kernel [--json] <source.src>    [research]
@@ -2898,7 +2930,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume heal <source.src>    [research]
   lume equiv <spec.src> <fast.src>    [experimental]
   lume morph [--json] [-o <value>] [--output <value>] <legacy-file> [-o <out.src>]    [experimental]
-  lume tv|translation-validate [--fn <value>] [--exec] [--json] <source.src>    [experimental]
+  lume tv|translation-validate [--fn <value>] [--exec] [--json] [--image <value>] <source.src>    [experimental]
   lume mcdc [--fn <value>] [--budget <value>] [--exec] [--json] <source.src>    [experimental]
   lume bundle <source.src>    [experimental]
   lume safety-envelope|lockstep [--fn <value>] [--args <value>] [--budget <value>] [--timeout-ms <value>] [--ltv <value>] [--ltv-timeout-ms <value>] [--log <value>] [--work <value>] [--inject <value>] [--reset] [--gate] [--split <value>] [--split-run] [--manifest <value>] [--seq <value>] [--cmd-a <value>] [--cmd-b <value>] [--cmd-c <value>] [--frame-timeout-ms <value>] [--split-verify <value>] [kernel.src]    [experimental]

@@ -425,6 +425,15 @@ pelo gate dos exemplos a cada versao.
 | `K0016` | tipo de obrigacao fora do fragmento | lcert | - |
 | `K0017` | declaracao ou entrada de certificado repetida | lcert | - |
 | `K0023` | contrato cujo `requires` nunca vale, contrato cujo termo nao afirma o `ensures` em nenhum caminho (a funcao nunca retorna), ou lei que supoe o que nunca vale, dado como provado por um certificado; uma linha `refused_empty`. Sem o fonte, uma lei cujo termo comeca por um teste que nunca vale nao e recusada: o selo e `checked, not verified` e o `--check-source` decide | lcert | - |
+| `K0018` | o certificado nao lista uma funcao de C, ou uma chamada de codigo de fora, que o codigo sob as suas obrigacoes chama | lcert | - |
+| `K0019` | o certificado esconde um `unsafe` que o fonte tem | lcert | - |
+| `K0020` | o certificado esconde um builtin que o codigo sob as suas obrigacoes chama | lcert | - |
+| `K0021` | o certificado esconde uma obrigacao que foi suposta ou deixada para a execucao | lcert | - |
+| `K0022` | o certificado tem duas listas `assumed`, ou a contagem nao e o numero de entradas | lcert | - |
+| `K0025` | certificado da forma antiga, cujo hash nao cobre a lista `assumed`: gere de novo com `lume certify` | lcert | - |
+| `K0026` | o certificado lista um builtin que a tabela nao tem, ou diz dele outra coisa | lcert | - |
+| `K0027` | o compilador poe uma chamada no programa e o certificado nao a lista | lcert | - |
+| `K0028` | uma funcao que o kernel alcanca chama algo do sistema operacional (arquivos, processos, rede, argumentos do programa); o `lume check` diz, com a funcao | compilador | `K0028_system_call_in_a_kernel` |
 | `K0024` | um certificado cita, em `uses`, uma lei ou um contrato que nao esta provado antes da linha que o usa | lcert | - |
 | `K0400` | corpo de kernel GPU fora de aritmetica escalar, let e if | lume agent kernel | `K0400_kernel_outside_fragment` |
 | `L0001` | string nao terminada | compilador | `L0001_unterminated_string` |
@@ -538,12 +547,17 @@ pelo gate dos exemplos a cada versao.
 | `W0003` | um nome (funcao, construtor) que dois modulos importados definem usado sem escolher um | compilador (erro) | `W0003_duplicate_name` |
 | `W0004` | f64 e int misturados numa expressao | compilador (aviso) | `W0004_f64_int_mix` |
 | `W0005` | chamada a funcao marcada `## Deprecated:` em outro modulo | compilador (aviso) | - |
+| `W0006` | um `}}` num texto que nao fecha nada (escreva um `}` so); ou um modulo que existe como `NOME.lume` e como `NOME.src`: vale o `.lume` | driver (aviso) | `W0006_brace_that_closes_nothing` |
+| `W0007` | com `lume check --undecided`: a conferencia nao soube o tipo de um valor que vai para um tipo declarado, e um valor errado ali so aparece quando o programa roda | driver (aviso) | - |
 | `W0008` | um `ensures` que vale seja o que for que a funcao devolva (`result == result`, `1 == 1`): nao diz nada, e um contrato feito so dessas clausulas tem o estado `vacuous`, nao `proven`. Uma lei verdadeira pela forma (`true`, `x == x`) ou por casos dos proprios testes (`x >= 0 or x < 0`, `not (a < b and b <= a)`) e `vacuous` do mesmo jeito; uma lei que precisa de um fato da aritmetica (`x * x >= 0`, `a + b == b + a`) ou fala de uma funcao e uma lei | prove, check (aviso) | `W0008_ensures_says_nothing` |
 | `W0009` | um contrato que fala de arquivos (`fs_read_file(p)`, `fs_path_exists(p)`) e nao e acompanhado, com o motivo: uma clausula chama outra funcao (`count(fs_read_file(p))`), o corpo chama uma que pode mudar qualquer arquivo (`fs_append_sync`), um arquivo e nomeado por uma expressao. O contrato fica `runtime_checked`: o programa o confere quando roda | prove, check (aviso) | `W0009_files_not_followed` |
 | `W0010` | uma funcao joga fora a resposta de uma chamada que muda algo la fora (`let z = fs_write_sync(..) in "salvo"`) e nenhum teste que chega a ela olha o que ela fez: o teste passa quando nada aconteceu. Leia o arquivo, olhe o status do processo, faca a funcao responder o que a chamada responde, ou de a ela um `ensures`. Os testes rodam do mesmo jeito; `LUME_W0010=off` silencia | test, verify (aviso) | `W0010_test_looks_at_nothing` |
 | `W0011` | um numero feito de bits (`f64_from_bits`, `buf_f32_get`) e comparado e ninguem perguntou `is_nan`: com um NaN ali a comparacao responde falso, e um limite nunca e passado. `LUME_W0011=off` silencia |
 | `W0012` | `s.spawn(fn() => work())`: a tarefa responde uma funcao que ninguem chama, entao `work` nunca roda. Escreva `s.spawn(work())`, ou as linhas embaixo de `s.spawn`. `LUME_W0012=off` silencia |
 | `W0013` | `xs.push(4)` como comando sobre um parametro, um `let` ou o valor de um modulo: a chamada responde uma lista nova, ninguem a pega e `xs` fica como estava. Use `var`, ou pegue a resposta: `let more = xs.push(4)`. O mesmo para `append`, `insert`, `remove`, `add` e `extend` da biblioteca, nunca para uma funcao do programa. `LUME_W0013=off` silencia |
+| `W0014` | um `match` com os bracos de um `enum` sobre um valor que pode ser um registro de outro tipo, porque nada diz o tipo dele: escreva o tipo do parametro. `LUME_W0014=off` silencia | compilador (aviso) | `W0014_match_over_no_type` |
+| `W0015` | `{k: 1}` onde `k` e um valor do lugar: faz um registro com um campo chamado `k`. Para um mapa com o valor de `k` como chave escreva `{(k): 1}`. `LUME_W0015=off` silencia | compilador (aviso) | `W0015_field_named_as_a_value` |
+| `W0016` | um laco de um kernel cria um valor (registro, texto, variante) a cada volta: um kernel nao tem coletor, entao o heap enche. Ponha o laco em `mem.within`, use `mem.turns`, ou trabalhe num buffer criado uma vez. `LUME_W0016=off` silencia | compilador (aviso) | `W0016_kernel_loop_that_allocates` |
 | `W0020` | uma linha de `[permissions]` concede um tipo que o pacote nao usa | driver (aviso) | - |
 | `W0064` | programa sem a partida hospedada (imagem de kernel) para Windows | lumec --win64 | - |
 | `W0065` | programa sem a partida hospedada (imagem de kernel) para macOS | lumec --darwin | - |

@@ -424,6 +424,15 @@ both checked by the examples gate on every release.
 | `K0016` | obligation kind outside the fragment | lcert | - |
 | `K0017` | duplicate declaration or certificate entry | lcert | - |
 | `K0023` | a contract whose `requires` can never hold, a contract whose term states its `ensures` on no path (the function never returns), or a law that assumes what can never hold, called proven by a certificate; a row `refused_empty`. Without the source a law whose term begins with a test that can never hold is not refused: the badge is `checked, not verified` and `--check-source` decides | lcert | - |
+| `K0018` | the certificate does not list a function of C, or a call of foreign code, that the code under its obligations calls | lcert | - |
+| `K0019` | the certificate hides an `unsafe` that the source has | lcert | - |
+| `K0020` | the certificate hides a builtin that the code under its obligations calls | lcert | - |
+| `K0021` | the certificate hides an obligation that was assumed or left to the run | lcert | - |
+| `K0022` | the certificate has two lists `assumed`, or its count is not the number of the entries | lcert | - |
+| `K0025` | a certificate of the older form, whose hash does not cover the list `assumed`: make it again with `lume certify` | lcert | - |
+| `K0026` | the certificate lists a builtin that the table does not have, or says another thing of it than the table does | lcert | - |
+| `K0027` | the compiler puts a call into the program and the certificate does not list it | lcert | - |
+| `K0028` | a function that a kernel reaches calls something of an operating system (files, processes, the network, the arguments of a program); `lume check` says it, with the function | compiler | `K0028_system_call_in_a_kernel` |
 | `K0024` | a certificate names, in `uses`, a law or a contract that is not proven before the row that uses it | lcert | - |
 | `K0400` | a GPU kernel body outside scalar arithmetic, let and if | lume agent kernel | `K0400_kernel_outside_fragment` |
 | `L0001` | unterminated string literal | compiler | `L0001_unterminated_string` |
@@ -537,12 +546,17 @@ both checked by the examples gate on every release.
 | `W0003` | a name (a function, a constructor) that two imported modules define is used without choosing one | compiler (error) | `W0003_duplicate_name` |
 | `W0004` | f64 and int mixed in one expression | compiler (warning) | `W0004_f64_int_mix` |
 | `W0005` | call to a function marked `## Deprecated:` in another module | compiler (warning) | - |
+| `W0006` | a `}}` in a text that closes nothing (write one `}`); or a module that exists as `NAME.lume` and as `NAME.src`: the `.lume` is used | driver (warning) | `W0006_brace_that_closes_nothing` |
+| `W0007` | with `lume check --undecided`: the check could not tell the type of a value that goes to a declared type, so a wrong value there is found only when the program runs | driver (warning) | - |
 | `W0008` | an `ensures` that holds whatever the function returns (`result == result`, `1 == 1`): it says nothing, and a contract made only of such clauses has the status `vacuous`, not `proven`. A law that is true by its shape (`true`, `x == x`) or by cases of its own tests (`x >= 0 or x < 0`, `not (a < b and b <= a)`) is `vacuous` the same way; a law that needs a fact of arithmetic (`x * x >= 0`, `a + b == b + a`) or speaks of a function is a law | prove, check (warning) | `W0008_ensures_says_nothing` |
 | `W0009` | a contract that speaks of files (`fs_read_file(p)`, `fs_path_exists(p)`) and is not followed, with the reason: a clause calls another function (`count(fs_read_file(p))`), the body calls one that may change any file (`fs_append_sync`), a file is named by an expression. The contract is `runtime_checked`: the program checks it when it runs | prove, check (warning) | `W0009_files_not_followed` |
 | `W0010` | a function drops the answer of a call that changes something outside (`let z = fs_write_sync(..) in "saved"`) and no test that reaches it looks at what it did: the test passes when nothing happened. Read the file, look at the status of the process, let the function answer what the call answers, or give it an `ensures`. The tests run all the same; `LUME_W0010=off` silences it | test, verify (warning) | `W0010_test_looks_at_nothing` |
 | `W0011` | a number made from bits (`f64_from_bits`, `buf_f32_get`) is compared and nobody asked `is_nan`: with a NaN there the comparison answers false, so a limit is never passed. `LUME_W0011=off` silences it |
 | `W0012` | `s.spawn(fn() => work())`: the task answers a function that nobody calls, so `work` never runs. Write `s.spawn(work())`, or the lines under `s.spawn`. `LUME_W0012=off` silences it |
 | `W0013` | `xs.push(4)` as a statement on a parameter, a `let` or the value of a module: the call answers a new list, nothing takes it and `xs` stays as it was. Make it a `var`, or take the answer: `let more = xs.push(4)`. The same for `append`, `insert`, `remove`, `add` and `extend` of the library, never for a function of the program. `LUME_W0013=off` silences it |
+| `W0014` | a `match` with the arms of an `enum` over a value that may be a record of another kind, because nothing says its type: write the type of the parameter. `LUME_W0014=off` silences it | compiler (warning) | `W0014_match_over_no_type` |
+| `W0015` | `{k: 1}` where `k` is a value of the place: it makes a record with a field named `k`. For a map with the value of `k` as its key write `{(k): 1}`. `LUME_W0015=off` silences it | compiler (warning) | `W0015_field_named_as_a_value` |
+| `W0016` | a loop of a kernel makes a value (a record, a text, a variant) at each turn: a kernel has no collector, so the heap fills. Put the loop in `mem.within`, use `mem.turns`, or work on a buffer made once. `LUME_W0016=off` silences it | compiler (warning) | `W0016_kernel_loop_that_allocates` |
 | `W0020` | a line of `[permissions]` grants a kind that the package does not use | driver (warning) | - |
 | `W0064` | a program without the hosted start-up (a kernel image) for Windows | lumec --win64 | - |
 | `W0065` | a program without the hosted start-up (a kernel image) for macOS | lumec --darwin | - |
