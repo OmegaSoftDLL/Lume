@@ -1,0 +1,134 @@
+## ocsp.src -- the answer of an authority about one certificate (OCSP, RFC 6960) in Lume (`use std/ocsp`): good, revoked or unknown, signed and with
+## dates. In TLS the server brings it with its certificate (stapled): std/tls asks for it with {tls_options() with staple: ..}, std/tlsd gives it.
+##   ocsp_look(der, c, i, now)          "" when the answer says that the certificate c is good, else the reason. c, and i, the one of its
+##                                      authority, are what x509_parse of std/tlspki gives
+##   ocsp_until(der, c)                 until when the answer says that c is good (unix seconds); 0: it does not say that. The signature is not looked at
+##   ocsp_must(c)                       true when the certificate says that its server always brings an answer (RFC 7633, "must staple")
+## An answer counts when the authority signed it, or a certificate of that authority made for this alone (the purpose OCSPSigning); its first day
+## came and its next update did not pass. Not here: asking an authority over the network (the program brings the answer:
+## `openssl ocsp -issuer .. -cert .. -url .. -respout FILE`), and whether the certificate that signs answers was itself revoked.
+use tlspki
+use crl
+
+fn oc_kids(s, e) = der_kids(s, e.start, e.end)
+fn oc_no(err) = {err: "the answer of the authority (OCSP) " + err, tbs: "", sigalg: "", sig: "", der: "", certs: Nil, answers: Nil}
+fn oc_drop(xs, tag) = match xs
+    Nil        => Nil
+    Cons(h, t) => if h.tag == tag then t else xs
+fn oc_status(n) = if n == 1 then "malformedRequest" else if n == 2 then "internalError" else if n == 3 then "tryLater" else if n == 5 then "sigRequired" else if n == 6 then "unauthorized" else str(n)
+## {err, tbs, sigalg, sig, der, certs, answers}: certs, the DER of each certificate it brings; answers: the elements of each SingleResponse, places in der
+fn oc_read(der) =
+    let c = der_at(der, 0) in
+    let top = (if c.tag != 48 or c.end != count(der) then Nil else oc_kids(der, c)) in
+    let st = der_nth(top, 0) in
+    let rb = der_nth(top, 1) in
+    if st.tag != 10 or st.end - st.start != 1 then
+        oc_no("cannot be read")
+    else if ord_at(der, st.start) != 0 then
+        oc_no("is an error: " + oc_status(ord_at(der, st.start)))
+    else
+        let q = (if rb.tag == 160 then der_at(der, rb.start) else {tag: 0 - 1, start: 0, end: 0}) in
+        let ks = (if q.tag == 48 then oc_kids(der, q) else Nil) in
+        let body = der_nth(ks, 1) in
+        if oid_hex(der, der_nth(ks, 0)) != "2b0601050507300101" or body.tag != 4 then oc_no("is of a kind that is not known") else oc_basic(der_body(der, body))
+fn oc_basic(der) =
+    let c = der_at(der, 0) in
+    let top = (if c.tag != 48 or c.end != count(der) then Nil else oc_kids(der, c)) in
+    let tbs = der_nth(top, 0) in
+    let sa = der_nth(top, 1) in
+    let sg = der_nth(top, 2) in
+    let cs = der_nth(top, 3) in
+    if tbs.tag != 48 or sa.tag != 48 or sg.tag != 3 or sg.end <= sg.start or ord_at(der, sg.start) != 0 or der_len_list(top) > 4 or der_len_list(top) == 4 and cs.tag != 160 then
+        oc_no("cannot be read")
+    else
+        let ks = oc_drop(oc_kids(der, tbs), 160) in
+        let who = der_nth(ks, 0) in
+        let xs = der_nth(ks, 2) in
+        let ex = der_nth(ks, 3) in
+        let why = (if der_len_list(ks) == 3 then "" else if der_len_list(ks) == 4 and ex.tag == 161 then crl_exts(der, ex) else "it cannot be read") in
+        if who.tag != 161 and who.tag != 162 or (der_nth(ks, 1)).tag != 24 or xs.tag != 48 then
+            oc_no("cannot be read")
+        else if why != "" then
+            oc_no("cannot be used: " + why)
+        else
+            let sq = (if cs.tag == 160 then der_at(der, cs.start) else {tag: 0 - 1, start: 0, end: 0}) in
+            {err: "", tbs: slice(der, tbs.at, tbs.end), sigalg: x509_sigalg(oid_hex(der, der_nth(oc_kids(der, sa), 0))), sig: slice(der, sg.start + 1, sg.end), der: der, certs: if sq.tag == 48 then oc_ders(der, oc_kids(der, sq)) else Nil, answers: oc_kids(der, xs)}
+fn oc_ders(der, ks) = match ks
+    Nil        => Nil
+    Cons(h, t) => Cons(slice(der, h.at, h.end), oc_ders(der, t))
+## one SingleResponse: {ok, hash, name, key, serial, state, from, until, ext}; state: 128 good, 161 revoked (0 for what is unknown); until 0: it is not said
+fn oc_one(der, e) =
+    let ks = oc_kids(der, e) in
+    let id = der_nth(ks, 0) in
+    let st = der_nth(ks, 1) in
+    let from = der_nth(ks, 2) in
+    let r = oc_from(ks, 3) in
+    let nx = (if (der_nth(r, 0)).tag == 160 then der_at(der, (der_nth(r, 0)).start) else {tag: 0 - 1, start: 0, end: 0}) in
+    let r2 = oc_drop(r, 160) in
+    let x = der_nth(r2, 0) in
+    let is = (if id.tag == 48 then oc_kids(der, id) else Nil) in
+    let alg = (if (der_nth(is, 0)).tag == 48 then oid_hex(der, der_nth(oc_kids(der, der_nth(is, 0)), 0)) else "") in
+    let ok = e.tag == 48 and der_len_list(is) == 4 and (der_nth(is, 1)).tag == 4 and (der_nth(is, 2)).tag == 4 and (der_nth(is, 3)).tag == 2 and from.tag == 24 and (r2 == Nil or x.tag == 161 and der_len_list(r2) == 1) in
+    if not ok then
+        {ok: false, hash: "", name: "", key: "", serial: "", state: 0, from: 0 - 1, until: 0, ext: ""}
+    else
+        {ok: true, hash: oc_hash(alg), name: der_body(der, der_nth(is, 1)), key: der_body(der, der_nth(is, 2)), serial: pki_strip0(der_body(der, der_nth(is, 3))), state: if st.tag == 128 or st.tag == 161 then st.tag else 0, from: x509_time(der, from), until: if nx.tag == 24 then x509_time(der, nx) else 0, ext: if r2 == Nil then "" else crl_exts(der, x)}
+fn oc_from(xs, n) = if n == 0 or xs == Nil then xs else oc_from(crl_tail(xs), n - 1)
+fn oc_hash(h) = if h == "2b0e03021a" then "sha1" else if h == "608648016503040201" then "sha256" else if h == "608648016503040202" then "sha384" else if h == "608648016503040203" then "sha512" else ""
+## the bits of the public key of a certificate, whose hash names its authority in an answer
+fn oc_keybits(tbs) = let k = der_nth(crl_ckids(tbs), 5) in let b = der_nth(der_kids(tbs, k.start, k.end), 1) in if b.tag != 3 then "" else slice(tbs, b.start + 1, b.end)
+fn oc_is(a, c, i) = a.ok and a.hash != "" and a.serial == crl_num(c.tbs) and a.name == pki_oh(a.hash, i.subject) and a.key == pki_oh(a.hash, oc_keybits(i.tbs))
+
+fn ocsp_look(der, c, i, now) =
+    let r = oc_read(der) in
+    if r.err != "" then
+        r.err
+    else if not oc_signed(r, i, now) then
+        "the answer of the authority (OCSP) is not signed by it"
+    else
+        oc_go(r.der, r.answers, c, i, now, false, "the answer of the authority (OCSP) is about another certificate")
+fn oc_go(der, xs, c, i, now, good, why) = match xs
+    Nil        => if good then "" else why
+    Cons(h, t) =>
+        let a = oc_one(der, h) in
+        if not oc_is(a, c, i) then
+            oc_go(der, t, c, i, now, good, why)
+        else if a.ext != "" then
+            oc_go(der, t, c, i, now, good, "the answer of the authority (OCSP) cannot be used: " + a.ext)
+        else if a.state == 161 then
+            "the certificate was revoked"
+        else if a.state != 128 then
+            "the authority does not know the certificate (OCSP)"
+        else if a.from < 0 or now < a.from then
+            oc_go(der, t, c, i, now, good, "the answer of the authority (OCSP) is not valid yet")
+        else if a.until <= 0 then
+            oc_go(der, t, c, i, now, good, "the answer of the authority (OCSP) does not say until when it is good")
+        else if now > a.until then
+            oc_go(der, t, c, i, now, good, "the answer of the authority (OCSP) is out of date")
+        else
+            oc_go(der, t, c, i, now, true, why)
+## by the authority itself, or by a certificate it made for this
+fn oc_signed(r, i, now) = pki_sigcheck(i.key, r.sigalg, r.tbs, r.sig) or oc_bydeputy(r, r.certs, i, now)
+fn oc_bydeputy(r, cs, i, now) = match cs
+    Nil        => false
+    Cons(h, t) => let d = x509_parse(h) in d.ok == 1 and d.issuer == i.subject and oc_has(d.eku, "2b06010505070309") and pki_timeok(d, now) and pki_sigcheck(i.key, d.sigalg, d.tbs, d.sig) and pki_sigcheck(d.key, r.sigalg, r.tbs, r.sig) or oc_bydeputy(r, t, i, now)
+fn oc_has(xs, v) = match xs
+    Nil        => false
+    Cons(h, t) => h == v or oc_has(t, v)
+fn ocsp_until(der, c) = let r = oc_read(der) in if r.err != "" then 0 else oc_when(r.der, r.answers, crl_num(c.tbs))
+fn oc_when(der, xs, serial) = match xs
+    Nil        => 0
+    Cons(h, t) => let a = oc_one(der, h) in if a.ok and a.serial == serial and a.state == 128 and a.until > 0 then a.until else oc_when(der, t, serial)
+## the extension of the features of TLS, with status_request (5) in it
+fn ocsp_must(c) = oc_feat(c.tbs, crl_ckids(c.tbs))
+fn oc_feat(s, ks) = match ks
+    Nil        => false
+    Cons(h, t) => if h.tag != 163 then oc_feat(s, t) else let q = der_at(s, h.start) in oc_feat1(s, der_kids(s, q.start, q.end))
+fn oc_feat1(s, xs) = match xs
+    Nil        => false
+    Cons(h, t) =>
+        let ks = der_kids(s, h.start, h.end) in
+        if oid_hex(s, der_nth(ks, 0)) != "2b06010505070118" then oc_feat1(s, t) else let v = der_nth(ks, der_len_list(ks) - 1) in let q = der_at(s, v.start) in oc_five(s, der_kids(s, q.start, q.end))
+fn oc_five(s, xs) = match xs
+    Nil        => false
+    Cons(h, t) => h.tag == 2 and pki_strip0(der_body(s, h)) == chr(5) or oc_five(s, t)

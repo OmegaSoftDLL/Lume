@@ -5,6 +5,9 @@
 ##                                      root (fullchain.pem), and its key: EC P-256 ("PRIVATE KEY" or "EC PRIVATE KEY") or RSA of 2048 bits
 ##                                      or more ("PRIVATE KEY" or "RSA PRIVATE KEY"). The two must match; an RSA key signs once to be taken.
 ##                                      openssl ecparam -name prime256v1 -genkey -noout -out key.pem       openssl genrsa -out key.pem 3072
+##   tlsd_staple(k, der) -> {ok, err, key}      the key with the answer of its authority about the certificate (OCSP, the DER that `openssl ocsp -respout`
+##                                      writes): a client that asks for it gets it, until the day it says. It must be about this certificate, say that it is
+##                                      good and, when the certificate of the authority is in the chain, be signed by it
 ##   tlsd_new(keys, protocols) -> t     a connection. Of the keys whose signature the client takes, the first whose certificate has the name
 ##                                      the client asked for, else the first of them (an EC key and an RSA key may serve the same names). protocols: the names of ALPN, the preferred first (["h2", "http/1.1"]); a client that
 ##                                      names only others is refused
@@ -34,6 +37,12 @@ use crl
 ## --- the certificate and its key -------------------------------------------------------------------------------------------------
 ## the work is in tlspki (pki_identity): a client gives its certificate the same way
 fn tlsd_key(cert, key) = pki_identity(cert, key)
+fn tlsd_staple(k, der) =
+    let now = os_unix_time() in
+    let until = (if k.ok == 1 then ocsp_until(der, k.leaf) else 0) in
+    let i = (if crl_tail(k.certs) == Nil then x509_bad("") else x509_parse(k.certs[1])) in
+    let why = (if k.ok != 1 then k.err else if i.ok == 1 then ocsp_look(der, k.leaf, i, now) else if until == 0 then "it does not say that this certificate is good" else if until < now then "the answer of the authority (OCSP) is out of date" else "") in
+    if why != "" then {ok: 0, err: why, key: k} else {ok: 1, err: "", key: {k with staple: der, until: until}}
 
 ## --- the state -------------------------------------------------------------------------------------------------------------------
 ## st: 0 the first hello, 1 the second (after a HelloRetryRequest), 5 the Certificate of the client, 6 its CertificateVerify, 2 its Finished,
@@ -42,7 +51,7 @@ fn tlsd_key(cert, key) = pki_identity(cert, key)
 ## rk, wk: the keys of what is read and written; rs, ws: the secrets they come from; hs: bytes of messages that are not whole;
 ## tr: the messages so far; want: the Finished the client has to send; skip: how much early data may still be thrown away
 fn td_nok() = {key: "", iv: "", seq: 0}
-fn tlsd_new(keys, protocols) = {qp: "", qr: "", qo: "", hr: "", hw: "", alert: 0, prove: Nil, ask: false, crls: Nil, ca: Nil, need: false, fk: "", peer: "", sg: 0, open: 0, closed: 0, err: "", alpn: "", sni: "", st: 0, keys: keys, protos: protocols, buf: "", hs: "", tr: "", suite: 0, g: 0, rnd: "", sid: "", rk: td_nok(), wk: td_nok(), rs: "", ws: "", next: "", want: "", skip: 65536, ccs: 0, empties: 0, kupd: 0, eof: 0, o: Nil, d: Nil}
+fn tlsd_new(keys, protocols) = {oc: false, qp: "", qr: "", qo: "", hr: "", hw: "", alert: 0, prove: Nil, ask: false, crls: Nil, ca: Nil, need: false, fk: "", peer: "", sg: 0, open: 0, closed: 0, err: "", alpn: "", sni: "", st: 0, keys: keys, protos: protocols, buf: "", hs: "", tr: "", suite: 0, g: 0, rnd: "", sid: "", rk: td_nok(), wk: td_nok(), rs: "", ws: "", next: "", want: "", skip: 65536, ccs: 0, empties: 0, kupd: 0, eof: 0, o: Nil, d: Nil}
 fn tlsd_clients(t, roots, required) = tlsd_ask(t, pki_pem_certs(roots), required)
 ## a name is being proven (ACME, RFC 8737): to a client that names only the protocol acme-tls/1, f(name) gives the certificate of the proof, [key] as
 ## tlsd_key makes it, or Nil. t.alpn is then "acme-tls/1": the connection is closed, nothing is said on it
@@ -343,7 +352,7 @@ fn td_hello2(t, m, h) =
         let x = (if sh.a < 0 or sh.b != ks[0].b then {ok: false, g: 0, key: ""} else td_shares(m, sh.a, sh.b, kx_groups())) in
         let g = td_group(m, gs, kx_groups(), x.g) in
         let peer = (if g == x.g then x.key else "") in
-        let u = {t with suite: suite, g: g, alpn: alpn, sni: td_sni(m, sn), sid: h.sid, rnd: slice(m, 6, 38), sg: td_sigs(m, ss), qr: if t.qp == "" then "" else let qx = td_ext(h.xs, 57) in slice(m, qx[0].a, qx[0].b)} in
+        let u = {t with oc: td_ext(h.xs, 5) != Nil, suite: suite, g: g, alpn: alpn, sni: td_sni(m, sn), sid: h.sid, rnd: slice(m, 6, 38), sg: td_sigs(m, ss), qr: if t.qp == "" then "" else let qx = td_ext(h.xs, 57) in slice(m, qx[0].a, qx[0].b)} in
         if not x.ok then
             td_stop(t, 50, "the keys of the hello cannot be read")
         else if g == 0 then
@@ -387,7 +396,9 @@ fn td_flight(t, tr1, shared) =
     let named = td_pick(usable, t.sni) in
     let k = (if named == Nil then usable[0] else named[0]) in
     let ee = td_msg(8, tl_vec16((if t.alpn == "" then "" else tl_ext(16, tl_vec16(tl_vec8(t.alpn)))) + (if t.qp == "" then "" else tl_ext(57, t.qp)))) in
-    let cs = td_certs(k.certs, Nil) in
+    let st = (if t.oc and k.staple != "" and os_unix_time() <= k.until then tl_ext(5, tl_byte(1) + tl_u24(count(k.staple)) + k.staple) else "") in
+    let c0 = k.certs[0] in
+    let cs = tl_u24(count(c0)) + c0 + tl_vec16(st) + td_certs(crl_tail(k.certs), Nil) in
     let ce = td_msg(11, tl_byte(0) + tl_u24(count(cs)) + cs) in
     let cr = (if not t.ask then "" else td_msg(13, tl_byte(0) + tl_vec16(tl_ext(13, tl_vec16(td_csigs()))))) in
     let tr2 = tr1 + ee + cr + ce in
