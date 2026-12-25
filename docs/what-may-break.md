@@ -4,6 +4,18 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes only. When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.51.34
+
+Since 2026.51.33.
+
+- A comparison with a NaN no longer stops the program: `< > <= >= ==` answer false, `!=` answers true. A program that counted on the stop asks `is_nan(x)` first; [W0011] shows where a number made from bits is compared and nobody asked.
+- `t[0]` on a tuple reads its first part. It stopped the program.
+- A line that begins with `(`, `{` or `-` after a complete `let` is a line of its own. If it was meant to go on with the line before, put the operator or the open parenthesis at the end of that line.
+- An executable of Linux (x86-64) or Windows stands at another address in each run. `readelf -h` says `DYN`, no longer `EXEC`. An address written down in one run (a log, a script of a debugger) means nothing in the next: build with `-g` and give the debugger the file. A tool that asks for 0x400000 in the file does not find it.
+- Its code can no longer be written, nor its data run (Linux). A program that wrote over its own code with `unsafe` ends with a fault.
+- std/web has the new name `h_on_keys`. A program that imports it and has a function of that name writes which one it means ([W0003]).
+- A place of std/pgsql, std/redis, std/nats, std/amqp, std/kafka and std/mysql that only begins with `127.` (`127.evil.com`) is no longer taken for this computer: TLS is asked for.
+
 ## 2026.51.33
 
 - Nothing is refused that 2026.51.32 takes. [W0013] is a new warning: a statement such as `xs.push(4)` on a parameter or a `let` changes nothing, since `push` answers the

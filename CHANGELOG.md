@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026.51.34
+
+- An executable of Linux (x86-64) has its code in memory that cannot be written and its data in memory that cannot be run, and the system chooses where it stands, in each run, on Linux and on Windows. It runs in a service of systemd with `MemoryDenyWriteExecute=yes` (LumeSCADA, ledger 833).
+- A comparison with a NaN answers false and the program goes on (LumeSCADA, ledger 829).
+- `t[0]` reads the place of a tuple (ledger 828), a line that begins with `{` after a `let` is another line (ledger 831), and a function without a name keeps the type f64 (ledger 832).
+- std/web: `h_on_keys` prevents the usual action of the keys it names, so Tab goes on working (ledger 830).
+- Security: std/pgsql and the clients on std/wire took a host that only begins with `127.` for this computer and went without TLS (ledger 834).
+- On Windows a drawing of std/uidraw reads the tables of the system without a search by name for each (ledger 827).
+- The line in a stack trace is the one of the statement also inside a loop, an `if` and a block without `in` (ledger 838).
+
 ### 2026.51.33
 
 - [W0013]: a list, a map or a set changed by a call whose answer nothing takes (`xs.push(4)` as a statement on a parameter or a `let`, `m.total.push(3)`): the change is lost (ledger 806, 814).
