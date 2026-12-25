@@ -27,7 +27,19 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-24, 19:00 (read this first; what is below is older)
+## State on 2026-12-24, 21:40 (read this first; what is below is older)
+
+- INSTALLED: 2026.51.31 = cef993c7 in C:\Lume of this PC (0 differ, channel `daily`) and on the Dell G3 (Windows and WSL, `self verify` passes on both). The two homes of this PC
+  are at 2026.51.30 until the owner runs `_reinstall_homes2.sh`: L:\lume stays at cef993c7 until then. Not `stable`: no battery on it, on any system.
+- CHECKED BEFORE THE INSTALL (macOS): fixpoint, the seed over lumec.src, 304 fixtures, the sweep of 1484 files, 80 proofs the same, wasm with Node, cli-parity 0, LumeDesk's 8 programs
+  checked and built by 30 and 31 (0 refused; the largest 157.7 s against 124.3 s, 1750 MB against 1961 MB). On the packages, Windows and Linux: lumescada31_ok, qr_ok, svc_account_ok,
+  math_ok, saml_ok; on Windows also winsys, json_ok, builtins_regress_ok, netctl_ok, evloop_ok. The compiler's own time is 3 to 4 % more on the bundle of the driver (one run of 45 s).
+- NOT RUN: the battery; LumeSCADA and LumeClaw (their folders are not known here); a real Windows service (807); a phone reading a QR code (804); SLO with a real provider (805).
+- FOR 2026.51.32: 808 `tls_peer`, 809 revocation lists (LumeSCADA item 34), 812 the 10 obligations of std/deflate, 813 the dot of a password field (LumeClaw), then 803, 806, 810.
+  811 (a client of TLS 1.2) waits for the owner's decision.
+- A NEW INSTALL ON THE G3 may find C:\Lume held for a moment: the swap of names is tried again (`%TEMP%\e2\g3f31.ps1`), nothing is stopped there.
+
+## State on 2026-12-24, 19:00 (older)
 
 - 2026.51.31 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC are at 2026.51.30 = 2e4a3b63 until
   the owner runs `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.30 --back`. NOT `stable`.
