@@ -39,7 +39,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - ws_call ANSWERS 32 BITS: a handle or an address is asked for with `ws_callq`. A module of a program is above 4 GiB now.
 - The layer is edited with `/tmp/e2/w3/lay2.pl dump|put` (runtime_core.lume of L:\lume-k is its source; `win64_layer.s` in L:\lume\build is a copy without comments since this day).
 - HOW IT IS BUILT: on the Mac `/tmp/pp/all34.sh` (against ~/lume33ref), `trees30.sh`; here `/tmp/e2/chain547.sh HASH`, `/tmp/e2/g3go34.sh DELIVERY`.
-- OPEN: 821 (next), 822, 824, 835 to 837, 700 to 707, 721, 731, 741 to 743, 746, 747, 753, 762, 763, 768, 770, 788, 789, 804, 805, 807, 561, 717 (folders of LumeSCADA and LumeClaw),
+- OPEN: 821 (next), 822, 824, 835 to 837, 840, 700 to 707, 721, 731, 741 to 743, 746, 747, 753, 762, 763, 768, 770, 788, 789, 804, 805, 807, 561, 717 (folders of LumeSCADA and LumeClaw),
   616 / 617 / 641 / 689 (the Acer, disk full).
 
 ## State on 2026-12-25, morning (older)
