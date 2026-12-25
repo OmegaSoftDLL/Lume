@@ -27,7 +27,22 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-25, morning (read this first; what is below is older)
+## State on 2026-12-25, afternoon (read this first; what is below is older)
+
+- 2026.51.34 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC follow when the owner runs
+  `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.33 --back`. NOT `stable`: no battery on it, on any system.
+- IN IT: LumeSCADA items 25 B and 35 to 41 (ledger 827 to 834): programs that the system places (Linux x86-64 ET_DYN, Windows with `.reloc`), code that cannot be written, NaN, `t[0]`, `h_on_keys`,
+  the line of a statement in a stack trace (838), `os_fork` of Windows (839).
+- HOW A PROGRAM STARTS NOW (lasm.src): `el_stub`, 80 bytes after the code of a static program, adds the place to each `.quad name` and makes the constants read-only; a dynamic one has
+  R_X86_64_RELATIVE. `--flat` is the old form, only for the comparison with the seed. On Windows the memory comes from 16 to 96 TiB (`.Lws_valloc`), so that the child of a fork finds it free.
+- AFTER A CHANGE OF THE WINDOWS LAYER every tool is built again before a test: the driver carries its own copy (an old one failed `lume debug` for an hour).
+- ws_call ANSWERS 32 BITS: a handle or an address is asked for with `ws_callq`. A module of a program is above 4 GiB now.
+- The layer is edited with `/tmp/e2/w3/lay2.pl dump|put` (runtime_core.lume of L:\lume-k is its source; `win64_layer.s` in L:\lume\build is a copy without comments since this day).
+- HOW IT IS BUILT: on the Mac `/tmp/pp/all34.sh` (against ~/lume33ref), `trees30.sh`; here `/tmp/e2/chain547.sh HASH`, `/tmp/e2/g3go34.sh DELIVERY`.
+- OPEN: 821 (next), 822, 824, 835 to 837, 700 to 707, 721, 731, 741 to 743, 746, 747, 753, 762, 763, 768, 770, 788, 789, 804, 805, 807, 561, 717 (folders of LumeSCADA and LumeClaw),
+  616 / 617 / 641 / 689 (the Acer, disk full).
+
+## State on 2026-12-25, morning (older)
 
 - 2026.51.33 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC are at 2026.51.32 = 9991786f until
   the owner runs `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.32 --back`. NOT `stable`: no battery on it, on any system.

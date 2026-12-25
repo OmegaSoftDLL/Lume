@@ -224,7 +224,7 @@ Since 2026.51.18. These forms work on every system that the native compiler reac
 | `fn big[T](a: T, b: T) -> T where T: Ord + Show` | the bounds of a type parameter after the result |
 | `type Ids = [u64]`, `type Table[T] = map[str, T]`, `const Word: type = u32`, `fn Pair(comptime T: type) -> type = ..` | another name of a type |
 | `embed "logo.png"` | the bytes of a file of the folder of the source, read when the program is compiled (a buffer). A change of the file builds the program again; [C0271] when it is missing or outside the folder |
-| `t.0`, `t.1` | the parts of a tuple |
+| `t.0`, `t.1`, `t[0]` | the parts of a tuple; a place it does not have stops the program as in a list |
 | `fn area(w: int, h: int = w)` | a default may use the parameters before it |
 | `?`, `_` | a hole: the program does not compile, and the message tells the type that is wanted ([A0001]) |
 | `a +% b`, `a +\| b`, `a +? b` (and `-`, `*`) | cut the bits, stop at the edge of the size, or give an option; `@overflow(wrap)` before a function makes its plain operators cut |
@@ -540,8 +540,9 @@ both checked by the examples gate on every release.
 | `W0008` | an `ensures` that holds whatever the function returns (`result == result`, `1 == 1`): it says nothing, and a contract made only of such clauses has the status `vacuous`, not `proven`. A law that is true by its shape (`true`, `x == x`) or by cases of its own tests (`x >= 0 or x < 0`, `not (a < b and b <= a)`) is `vacuous` the same way; a law that needs a fact of arithmetic (`x * x >= 0`, `a + b == b + a`) or speaks of a function is a law | prove, check (warning) | `W0008_ensures_says_nothing` |
 | `W0009` | a contract that speaks of files (`fs_read_file(p)`, `fs_path_exists(p)`) and is not followed, with the reason: a clause calls another function (`count(fs_read_file(p))`), the body calls one that may change any file (`fs_append_sync`), a file is named by an expression. The contract is `runtime_checked`: the program checks it when it runs | prove, check (warning) | `W0009_files_not_followed` |
 | `W0010` | a function drops the answer of a call that changes something outside (`let z = fs_write_sync(..) in "saved"`) and no test that reaches it looks at what it did: the test passes when nothing happened. Read the file, look at the status of the process, let the function answer what the call answers, or give it an `ensures`. The tests run all the same; `LUME_W0010=off` silences it | test, verify (warning) | `W0010_test_looks_at_nothing` |
-| `W0011` | a number made from bits (`f64_from_bits`, `buf_f32_get`) is compared and nobody asked `is_nan`: a NaN there stops the program. `LUME_W0011=off` silences it |
+| `W0011` | a number made from bits (`f64_from_bits`, `buf_f32_get`) is compared and nobody asked `is_nan`: with a NaN there the comparison answers false, so a limit is never passed. `LUME_W0011=off` silences it |
 | `W0012` | `s.spawn(fn() => work())`: the task answers a function that nobody calls, so `work` never runs. Write `s.spawn(work())`, or the lines under `s.spawn`. `LUME_W0012=off` silences it |
+| `W0013` | `xs.push(4)` as a statement on a parameter, a `let` or the value of a module: the call answers a new list, nothing takes it and `xs` stays as it was. Make it a `var`, or take the answer: `let more = xs.push(4)`. The same for `append`, `insert`, `remove`, `add` and `extend` of the library, never for a function of the program. `LUME_W0013=off` silences it |
 | `W0020` | a line of `[permissions]` grants a kind that the package does not use | driver (warning) | - |
 | `W0064` | a program without the hosted start-up (a kernel image) for Windows | lumec --win64 | - |
 | `W0065` | a program without the hosted start-up (a kernel image) for macOS | lumec --darwin | - |
@@ -778,7 +779,7 @@ compares by value. `print` / `str` give the shortest text that reads back to the
 `f64_sqrt`, `f64_abs`, `f64_floor`, `f64_ceil`, `f64_round` (half away from zero), `f64_int` (toward zero, to an
 int), `f64_sin`, `f64_cos`, `f64_tan`, `f64_atan2(y, x)`, `f64_exp`, `f64_log`, `f64_log10`, `f64_pow(x, y)`,
 `f64_is_nan`, `f64_str(x, decimals)`, `f64_bits` / `f64_from_bits`. A literal with a point (`1.5`) is an exact
-decimal, not an f64: write `f64(1.5)` or `f64("1.5")`. **A comparison with NaN stops the program**: see
+decimal, not an f64: write `f64(1.5)` or `f64("1.5")`. **A comparison with NaN answers false**: see
 below. A parameter declared `x: f64` converts what it receives with `f64(x)` on entry, so a decimal literal
 works there: `fn hyp(a: f64, b: f64) -> f64 = sqrt(a * a + b * b)` and `hyp(3.0, 4.0)`. `use math` gives `sqrt exp log
 log10 pow sin cos tan atan2 floor ceil round abs_f fmin fmax tofloat is_nan is_inf`, `f32(x)` (nearest single
@@ -809,9 +810,9 @@ true
 **Numbers from outside.** `f64(text)` and `toint(text)` stop the program when the text is no number. For a text that comes from a file, a
 database or the network use `parse_f64(text) -> f64?` and `parse_int(text) -> int?` of std/math: `Some(x)`, or `None` when it is no number.
 `NaN`, `Infinity`, `-Infinity`, `inf` are read in any case (PostgreSQL writes them so). A number made from bits (`f64_from_bits`,
-`buf_f32_get`) can be NaN too: any of `< > <= >= ==` with a NaN stops the program, on purpose, since IEEE 754 answers false to all of them.
-Ask first with `is_nan(x)`, or compare with `less`, `less_eq`, `greater`, `greater_eq` of std/math, which answer false for a NaN. The check
-and the build warn, [W0011], where a number made from bits is compared and nobody asked.
+`buf_f32_get`) can be NaN too. Each of `< > <= >= ==` with a NaN answers false and `!=` answers true, as IEEE 754 says, and the program goes on
+(it stopped until 2026.51.33). So `if x > limit then alarm()` gives no alarm for a NaN: ask first with `is_nan(x)`. The check and the build
+warn, [W0011], where a number made from bits is compared and nobody asked. A sort of a list with a NaN in it has no order to keep.
 ```lume
 use std/math
 
@@ -1328,7 +1329,7 @@ AP boot, task switch, `vga_*`) are refused in a hosted program with [K0007].
 | `cron` | the five fields of cron in a time zone: `cron_parse(text)`, `cron_next(c, zone, t)`, `cron_prev(c, zone, t)` | experimental |
 | `supervise` | processes started again when they end: `supervise_run(supervise_options(), children)`, `supervise_child(name, f)`, `supervise_alone()` | experimental |
 | `opus` | Opus audio codec through the chameleon (libopus, not reimplemented): `opus_lib_open(path)` / `opus_lib_open_pinned(path, sha256_hex)` -> lib, `opus_encoder_open(lib, rate, channels, kind)` (kind voip, audio, lowdelay), `opus_encoder_set(enc, what, value)` (bitrate, complexity, fec, packet_loss, dtx, vbr), `opus_encode(enc, pcm, frames)` -> packet, `opus_decoder_open(lib, rate, channels)`, `opus_decode(dec, packet, max_frames)` -> PCM, `opus_decode_lost`, `opus_decode_fec`, `opus_encoder_close`, `opus_decoder_close`; 16-bit interleaved PCM as in `audio`. Windows. |
-| `web` | Applications in a web page, `--target wasm32-web-dom` (`lume manual web`): `web_app(selector, init, update, view)`, `web_do(state, commands)`; nodes `h_*`, events `h_click` `h_submit` `h_input_to` `h_key_to` `h_on` `h_on_with`, commands `web_after` `web_every` `web_frame` `web_get` `web_post_json` `web_fetch` `web_socket` `web_events` `web_listen` `web_go` `web_on_route` `web_store` `web_stored` `web_copy` `web_paste` `web_notify` `web_offline` `web_worker` `web_video` `web_passkey_create` `web_passkey_get` `web_ask`, components `web_field` `web_dialog` `web_tabs` `web_live`, `web_styled`, `web_page`, and the browser at once with `js_get` `js_set` `js_call` `js_new` | experimental |
+| `web` | Applications in a web page, `--target wasm32-web-dom` (`lume manual web`): `web_app(selector, init, update, view)`, `web_do(state, commands)`; nodes `h_*`, events `h_click` `h_submit` `h_input_to` `h_key_to` `h_on` `h_on_with` `h_on_keys` (prevents the usual action of the keys it names only), commands `web_after` `web_every` `web_frame` `web_get` `web_post_json` `web_fetch` `web_socket` `web_events` `web_listen` `web_go` `web_on_route` `web_store` `web_stored` `web_copy` `web_paste` `web_notify` `web_offline` `web_worker` `web_video` `web_passkey_create` `web_passkey_get` `web_ask`, components `web_field` `web_dialog` `web_tabs` `web_live`, `web_styled`, `web_page`, and the browser at once with `js_get` `js_set` `js_call` `js_new` | experimental |
 | `webserve` | A server of files, answers and WebSockets for this computer only: `web_serve(port, dirs, tick, st)`, `web_serve_with(port, dirs, answer, tick, st)`, `web_serve_live(port, dirs, answer, sock, ms, tick, st)` (WebSockets), `web_header(head, name)` | experimental |
 | `websocket` | The WebSocket protocol, RFC 6455, for both sides and any connection: `websocket_reply(head)`, `websocket_new(max)` / `websocket_client(max)`, `websocket_feed(w, data)` -> `{w, events, bad}`, `websocket_frame(kind, data)`, `websocket_mask(kind, data, key)`, `websocket_request(host, path, key)`, `websocket_agrees(head, key)` | experimental |
 | `webauthn` | FIDO2 / WebAuthn: client through Windows' webauthn.dll, `webauthn_make_credential(rp_id, rp_name, user_id, user_name, challenge)`, `webauthn_get_assertion(rp_id, challenge, allow_ids)` (security key or Windows Hello; both block while the dialog is open), `webauthn_api_version()`, `webauthn_platform_available()`; relying party in Lume on any system, `webauthn_verify_registration`, `webauthn_verify_assertion(public_key, rp_id, challenge, origin, auth_data, client_data_json, signature)`, `webauthn_parse_auth_data`, `webauthn_client_data` (ES256) | client: windows; verification: all |

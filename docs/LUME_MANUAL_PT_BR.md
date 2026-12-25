@@ -253,7 +253,7 @@ fn taxa(p) = match p
                       volta ao mesmo double; `f64_str(x, n)` com n casas; `f64_int`, `f64_floor`,
                       `f64_ceil`, `f64_round`, `f64_sqrt`, `f64_abs`, `f64_sin`, `f64_cos`, `f64_tan`,
                       `f64_atan2`, `f64_exp`, `f64_log`, `f64_log10`, `f64_pow`, `f64_is_nan`,
-                      `f64_bits`, `f64_from_bits`. Comparar com NaN para o programa (use f64_is_nan).
+                      `f64_bits`, `f64_from_bits`. Comparar com NaN responde falso (`!=` verdadeiro).
                       Um parametro declarado `x: f64` converte o argumento com f64(x) (entao `3.0`
                       funciona ali). `use math`: sqrt exp log log10 pow sin cos tan atan2 floor ceil
                       round abs_f fmin fmax tofloat is_nan is_inf, f32(x) (precisao simples, empate
@@ -2121,6 +2121,10 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          (-o libX.so / X.dll: biblioteca compartilhada escrita pelo Lume,
                                          funcoes pub exportadas; um programa C linka com cc ou ld;
                                          um teste declara ## @library libX.so = X.src)
+                                         Um executavel do Linux (x86-64) e do Windows fica num endereco
+                                         que o sistema escolhe a cada execucao; no Linux o codigo nao
+                                         pode ser escrito e os dados nao podem ser executados (roda com
+                                         MemoryDenyWriteExecute=yes do systemd). No aarch64 ainda nao
   lume run [--memory] <src> [args...]    Compila e executa imediatamente
   lume run --profile <src> [args]   Executa com contadores; na saida o stderr mostra, por funcao, ms proprio /
                                     % proprio / ms total / chamadas / alocacoes, e as coletas, o tempo e a

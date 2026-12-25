@@ -263,7 +263,7 @@ fn area(s) = match s
                       zero), `f64_sqrt`, `f64_abs`, `f64_sin`, `f64_cos`, `f64_tan`, `f64_atan2(y, x)`,
                       `f64_exp`, `f64_log`, `f64_log10`, `f64_pow(x, y)`, `f64_is_nan`, `f64_bits`,
                       `f64_from_bits` (the 64 bits as an int, for binary formats). A comparison with
-                      NaN stops the program: test with `f64_is_nan`. Linux and Windows print the same
+                      NaN answers false (`!=` true): ask with `f64_is_nan`. Linux and Windows print the same
                       digits.
                       A parameter declared `x: f64` converts its argument with f64(x) (so `3.0` works
                       there). `use math`: sqrt exp log log10 pow sin cos tan atan2 floor ceil round
@@ -2129,6 +2129,10 @@ of the class, then the methods by their place in the interface.
                                          (-o libX.so / X.dll: a shared library written by Lume, its pub
                                          functions exported; a C host links it with cc or ld;
                                          a test says ## @library libX.so = X.src)
+                                         An executable of Linux (x86-64) and of Windows stands at an
+                                         address that the system chooses in each run; on Linux its code
+                                         cannot be written and its data cannot be run (it runs with
+                                         MemoryDenyWriteExecute=yes of systemd). Not on aarch64 yet
   lume run [--memory] <src> [args...]    Compile and run source immediately
   lume run --profile <src> [args]   Run with counters; on exit stderr gets, per function, self ms / self % /
                                     total ms / calls / allocations, and the GC runs, time and longest

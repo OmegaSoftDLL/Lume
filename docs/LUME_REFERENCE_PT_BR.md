@@ -225,7 +225,7 @@ Desde a 2026.51.18. Estas formas valem em todo sistema que o compilador nativo a
 | `fn big[T](a: T, b: T) -> T where T: Ord + Show` | os limites de um parametro de tipo depois do resultado |
 | `type Ids = [u64]`, `type Table[T] = map[str, T]`, `const Word: type = u32`, `fn Pair(comptime T: type) -> type = ..` | outro nome para um tipo |
 | `embed "logo.png"` | os bytes de um arquivo da pasta da fonte, lidos na compilacao (um buffer). Mudar o arquivo refaz o programa; [C0271] quando falta ou esta fora da pasta |
-| `t.0`, `t.1` | as partes de uma tupla |
+| `t.0`, `t.1`, `t[0]` | as partes de uma tupla; um lugar que ela nao tem para o programa, como numa lista |
 | `fn area(w: int, h: int = w)` | um valor padrao pode usar os parametros antes dele |
 | `?`, `_` | um buraco: o programa nao compila, e a mensagem diz o tipo esperado ([A0001]) |
 | `a +% b`, `a +\| b`, `a +? b` (e `-`, `*`) | corta os bits, para no limite do tamanho, ou da uma opcao; `@overflow(wrap)` antes de uma funcao faz os operadores simples dela cortarem |
@@ -541,8 +541,9 @@ pelo gate dos exemplos a cada versao.
 | `W0008` | um `ensures` que vale seja o que for que a funcao devolva (`result == result`, `1 == 1`): nao diz nada, e um contrato feito so dessas clausulas tem o estado `vacuous`, nao `proven`. Uma lei verdadeira pela forma (`true`, `x == x`) ou por casos dos proprios testes (`x >= 0 or x < 0`, `not (a < b and b <= a)`) e `vacuous` do mesmo jeito; uma lei que precisa de um fato da aritmetica (`x * x >= 0`, `a + b == b + a`) ou fala de uma funcao e uma lei | prove, check (aviso) | `W0008_ensures_says_nothing` |
 | `W0009` | um contrato que fala de arquivos (`fs_read_file(p)`, `fs_path_exists(p)`) e nao e acompanhado, com o motivo: uma clausula chama outra funcao (`count(fs_read_file(p))`), o corpo chama uma que pode mudar qualquer arquivo (`fs_append_sync`), um arquivo e nomeado por uma expressao. O contrato fica `runtime_checked`: o programa o confere quando roda | prove, check (aviso) | `W0009_files_not_followed` |
 | `W0010` | uma funcao joga fora a resposta de uma chamada que muda algo la fora (`let z = fs_write_sync(..) in "salvo"`) e nenhum teste que chega a ela olha o que ela fez: o teste passa quando nada aconteceu. Leia o arquivo, olhe o status do processo, faca a funcao responder o que a chamada responde, ou de a ela um `ensures`. Os testes rodam do mesmo jeito; `LUME_W0010=off` silencia | test, verify (aviso) | `W0010_test_looks_at_nothing` |
-| `W0011` | um numero feito de bits (`f64_from_bits`, `buf_f32_get`) e comparado e ninguem perguntou `is_nan`: um NaN ali para o programa. `LUME_W0011=off` silencia |
+| `W0011` | um numero feito de bits (`f64_from_bits`, `buf_f32_get`) e comparado e ninguem perguntou `is_nan`: com um NaN ali a comparacao responde falso, e um limite nunca e passado. `LUME_W0011=off` silencia |
 | `W0012` | `s.spawn(fn() => work())`: a tarefa responde uma funcao que ninguem chama, entao `work` nunca roda. Escreva `s.spawn(work())`, ou as linhas embaixo de `s.spawn`. `LUME_W0012=off` silencia |
+| `W0013` | `xs.push(4)` como comando sobre um parametro, um `let` ou o valor de um modulo: a chamada responde uma lista nova, ninguem a pega e `xs` fica como estava. Use `var`, ou pegue a resposta: `let more = xs.push(4)`. O mesmo para `append`, `insert`, `remove`, `add` e `extend` da biblioteca, nunca para uma funcao do programa. `LUME_W0013=off` silencia |
 | `W0020` | uma linha de `[permissions]` concede um tipo que o pacote nao usa | driver (aviso) | - |
 | `W0064` | programa sem a partida hospedada (imagem de kernel) para Windows | lumec --win64 | - |
 | `W0065` | programa sem a partida hospedada (imagem de kernel) para macOS | lumec --darwin | - |
@@ -783,7 +784,7 @@ convertido), `==` compara por valor. `print` / `str` dao o texto mais curto que 
 `f64_sqrt`, `f64_abs`, `f64_floor`, `f64_ceil`, `f64_round` (meio para longe de zero), `f64_int` (em direcao a zero,
 para int), `f64_sin`, `f64_cos`, `f64_tan`, `f64_atan2(y, x)`, `f64_exp`, `f64_log`, `f64_log10`, `f64_pow(x, y)`,
 `f64_is_nan`, `f64_str(x, casas)`, `f64_bits` / `f64_from_bits`. Um literal com ponto (`1.5`) e um decimal exato, nao
-f64: escreva `f64(1.5)` ou `f64("1.5")`. **Comparar com NaN para o programa**: veja abaixo. Um parametro declarado `x: f64` converte o que recebe com `f64(x)` na entrada, entao um literal
+f64: escreva `f64(1.5)` ou `f64("1.5")`. **Comparar com NaN responde falso**: veja abaixo. Um parametro declarado `x: f64` converte o que recebe com `f64(x)` na entrada, entao um literal
 decimal funciona ali: `fn hyp(a: f64, b: f64) -> f64 = sqrt(a * a + b * b)` e `hyp(3.0, 4.0)`. `use math` da `sqrt exp
 log log10 pow sin cos tan atan2 floor ceil round abs_f fmin fmax tofloat is_nan is_inf`, `f32(x)` (precisao simples
 mais proxima, empate para o par) e `buf_f32_get(b, off)` / `buf_f32_set(b, off, x)` (4 bytes, little endian). O
@@ -813,9 +814,10 @@ true
 **Numeros de fora.** `f64(texto)` e `toint(texto)` param o programa quando o texto nao e numero. Para um texto que vem de um arquivo, de um
 banco ou da rede use `parse_f64(texto) -> f64?` e `parse_int(texto) -> int?` de std/math: `Some(x)`, ou `None` quando nao e numero.
 `NaN`, `Infinity`, `-Infinity`, `inf` sao lidos em maiusculas ou minusculas (o PostgreSQL escreve assim). Um numero feito de bits
-(`f64_from_bits`, `buf_f32_get`) tambem pode ser NaN: qualquer `< > <= >= ==` com um NaN para o programa, de proposito, pois a IEEE 754
-responde falso a todas. Pergunte antes com `is_nan(x)`, ou compare com `less`, `less_eq`, `greater`, `greater_eq` de std/math, que
-respondem falso para um NaN. O check e o build avisam, [W0011], onde um numero feito de bits e comparado e ninguem perguntou.
+(`f64_from_bits`, `buf_f32_get`) tambem pode ser NaN. Cada um de `< > <= >= ==` com um NaN responde falso e `!=` responde verdadeiro, como diz
+a IEEE 754, e o programa continua (ele parava ate a 2026.51.33). Entao `if x > limite then alarme()` nao da alarme com um NaN: pergunte antes
+com `is_nan(x)`. O check e o build avisam, [W0011], onde um numero feito de bits e comparado e ninguem perguntou. Ordenar uma lista que tem um
+NaN nao tem uma ordem para manter.
 ```lume
 use std/math
 
@@ -1337,7 +1339,7 @@ invlpg, a IDT, interrupcoes, boot de AP, troca de tarefa, `vga_*`) sao recusados
 | `cron` | os cinco campos do cron em um fuso horario: `cron_parse(texto)`, `cron_next(c, fuso, t)`, `cron_prev(c, fuso, t)` | experimental |
 | `supervise` | processos iniciados de novo quando terminam: `supervise_run(supervise_options(), filhos)`, `supervise_child(nome, f)`, `supervise_alone()` | experimental |
 | `opus` | codec de audio Opus pelo camaleao (libopus, sem reimplementar): `opus_lib_open(caminho)` / `opus_lib_open_pinned(caminho, sha256_hex)` -> lib, `opus_encoder_open(lib, taxa, canais, tipo)` (tipo voip, audio, lowdelay), `opus_encoder_set(enc, o_que, valor)` (bitrate, complexity, fec, packet_loss, dtx, vbr), `opus_encode(enc, pcm, quadros)` -> pacote, `opus_decoder_open(lib, taxa, canais)`, `opus_decode(dec, pacote, max_quadros)` -> PCM, `opus_decode_lost`, `opus_decode_fec`, `opus_encoder_close`, `opus_decoder_close`; PCM 16 bits intercalado como em `audio`. Windows. |
-| `web` | Aplicacoes numa pagina web, `--target wasm32-web-dom` (`lume manual --pt web`): `web_app(selector, init, update, view)`, `web_do(state, commands)`; nodes `h_*`, events `h_click` `h_submit` `h_input_to` `h_key_to` `h_on` `h_on_with`, commands `web_after` `web_every` `web_frame` `web_get` `web_post_json` `web_fetch` `web_socket` `web_events` `web_listen` `web_go` `web_on_route` `web_store` `web_stored` `web_copy` `web_paste` `web_notify` `web_offline` `web_worker` `web_video` `web_passkey_create` `web_passkey_get` `web_ask`, components `web_field` `web_dialog` `web_tabs` `web_live`, `web_styled`, `web_page`, and the browser at once with `js_get` `js_set` `js_call` `js_new` | experimental |
+| `web` | Aplicacoes numa pagina web, `--target wasm32-web-dom` (`lume manual --pt web`): `web_app(selector, init, update, view)`, `web_do(state, commands)`; nodes `h_*`, events `h_click` `h_submit` `h_input_to` `h_key_to` `h_on` `h_on_with` `h_on_keys` (impede a acao de costume so das teclas que nomeia), commands `web_after` `web_every` `web_frame` `web_get` `web_post_json` `web_fetch` `web_socket` `web_events` `web_listen` `web_go` `web_on_route` `web_store` `web_stored` `web_copy` `web_paste` `web_notify` `web_offline` `web_worker` `web_video` `web_passkey_create` `web_passkey_get` `web_ask`, components `web_field` `web_dialog` `web_tabs` `web_live`, `web_styled`, `web_page`, and the browser at once with `js_get` `js_set` `js_call` `js_new` | experimental |
 | `webserve` | Servidor de arquivos, respostas e WebSockets so para este computador: `web_serve(port, dirs, tick, st)`, `web_serve_with(port, dirs, answer, tick, st)`, `web_serve_live(port, dirs, answer, sock, ms, tick, st)` (WebSockets), `web_header(head, name)` | experimental |
 | `websocket` | O protocolo WebSocket, RFC 6455, dos dois lados e para qualquer conexao: `websocket_reply(head)`, `websocket_new(max)` / `websocket_client(max)`, `websocket_feed(w, data)` -> `{w, events, bad}`, `websocket_frame(kind, data)`, `websocket_mask(kind, data, key)`, `websocket_request(host, path, key)`, `websocket_agrees(head, key)` | experimental |
 | `webauthn` | FIDO2 / WebAuthn: cliente pela webauthn.dll do Windows, `webauthn_make_credential(rp_id, rp_name, user_id, user_name, challenge)`, `webauthn_get_assertion(rp_id, challenge, allow_ids)` (chave de seguranca ou Windows Hello; as duas bloqueiam enquanto o dialogo esta aberto), `webauthn_api_version()`, `webauthn_platform_available()`; lado do servidor em Lume em qualquer sistema, `webauthn_verify_registration`, `webauthn_verify_assertion(public_key, rp_id, challenge, origin, auth_data, client_data_json, signature)`, `webauthn_parse_auth_data`, `webauthn_client_data` (ES256) | cliente: windows; verificacao: todos |
