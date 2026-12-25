@@ -357,7 +357,157 @@ fn tpl_ann(ss) = match ss
     Cons(g, t) => g.ra
 fn tpl_prog(prog) = tpl_prog1(prog, tsx_sigs(prog, tsx_aliases(prog, Nil), Nil))
 fn tpl_prog1(prog, sigs) = let lp = tpl_loops(prog, Nil) in tpl_stmts(prog, sigs, Nil, tpl_rets(prog, sigs, Nil, lp), lp)
-fn tpl_gate(prog) = tsx_snd(tpl_prog(prog), prog)
+## --- A FUNCTION KEPT IN A FIELD, OR GIVEN AS AN ARGUMENT, IS CALLED WITH AS MANY ARGUMENTS AS IT TAKES ([R0202], ledger 858) ----------------------
+## `fn run(l) = l.send("a", "b")` asks a function of two arguments of the field `send` of its first argument; `run({send: fn(x) => 1})` gives one of
+## one. One reading of the program collects what each function asks of its parameters ("d"), which parameters it hands on ("e") and what is given at each
+## call ("u"); the two sides are compared after. What is not known (a value read from a list, a field asked with two counts) is left to the run time.
+## What is known of a value: t 0 nothing, 1 a function of n arguments, 2 a record (fs; n = 1 when its type is written), 3 the part p of the parameter n of the
+## function being read, 4 a record or a constructor, 6 a constructor
+fn fa_ctor() = {t: 6, n: 0, fs: Nil, p: ""}
+fn fa_up(x) = count(x) > 0 and ord_at(x, 0) >= 65 and ord_at(x, 0) <= 90
+fn fa_none() = {t: 0, n: 0, fs: Nil, p: ""}
+fn fa_fun(n) = {t: 1, n: n, fs: Nil, p: ""}
+fn fa_look(nm, env, cx) = match env
+    Nil        => fa_named(sm_get(cx.fns, nm))
+    Cons(h, t) => if h.k == nm then h.v else fa_look(nm, t, cx)
+fn fa_named(o) = match o
+    Nil        => fa_none()
+    Cons(f, t) => if f.n < 0 then fa_none() else fa_fun(f.n)
+fn fa_bound(nm, env) = match env
+    Nil        => false
+    Cons(h, t) => h.k == nm or fa_bound(nm, t)
+fn fa_hide(ps, env) = match ps
+    Nil        => env
+    Cons(h, t) => fa_hide(t, Cons({k: h, v: fa_none()}, env))
+fn fa_params(ps, i) = match ps
+    Nil        => Nil
+    Cons(h, t) => Cons({k: h, v: {t: 3, n: i, fs: Nil, p: ""}}, fa_params(t, i + 1))
+fn fa_dot(p, f) = if p == "" then f else if f == "" then p else p + "." + f
+fn fa_field(v, f) = if v.t == 3 then {t: 3, n: v.n, fs: Nil, p: fa_dot(v.p, f)} else if v.t == 2 then fa_part(v.fs, f) else fa_none()
+fn fa_part(fs, f) = match fs
+    Nil        => fa_none()
+    Cons(h, t) => if h.k == f then h.v else fa_part(t, f)
+fn fa_same(a, b) = if a.t == 2 and b.t == 2 then {t: 2, n: if a.n == 0 and b.n == 0 then 0 else 1, fs: fa_samel(a.fs, b.fs), p: ""} else if a.t == b.t and a.n == b.n and a.p == b.p then a else if fa_mix(a) and fa_mix(b) then {t: 4, n: 0, fs: Nil, p: ""} else fa_none()
+fn fa_mix(a) = a.t == 6 or a.t == 4 or a.t == 2 and a.n == 0
+fn fa_samel(xs, ys) = match xs
+    Nil        => Nil
+    Cons(h, t) => Cons({k: h.k, v: fa_same(h.v, fa_part(ys, h.k))}, fa_samel(t, ys))
+## [W0014]: a `match` whose arms are all constructors, over what may be a record with no type written: nothing would take the record, and the program stops
+fn fa_arms_c(arms, k) = match arms
+    Nil        => k > 0
+    Cons(h, t) => if fa_pat_c(h.pat) then fa_arms_c(t, k + 1) else false
+fn fa_pat_c(p) = match p
+    PCons(tag, subs) => true
+    _                => false
+fn fa_said(e) = match e
+    Field(o, k)    => k
+    Var(x)         => x
+    Call(nm, args) => nm
+    _              => ".."
+fn fa_warn(v, sc, arms, me) = if (v.t == 4 or v.t == 2 and v.n == 0) and fa_arms_c(arms, 0) and os_getenv("LUME_W0014") != "off" then os_fd_write(2, "lume: warning [W0014]: in '" + (if me == "" then "<top level>" else me) + "': this `match` over `" + fa_said(sc) + "` may be given a record, and each of its arms waits for a constructor: the program would stop there with `no match arm accepts this value` (fix-it: write `Some(..)` around the record where it is made, or add an arm `_ => ..`)\n") else 0
+fn fa_e(e, env, cx, acc) = match e
+    Var(x)          => {v: if fa_up(x) then fa_ctor() else fa_look(x, env, cx), acc: acc}
+    Call(nm, args)  => fa_call(nm, args, env, cx, acc)
+    Bin(op, a, b)   => {v: fa_none(), acc: fa_acc(b, env, cx, fa_acc(a, env, cx, acc))}
+    If(c, a, b)     => let r1 = fa_e(a, env, cx, fa_acc(c, env, cx, acc)) in let r2 = fa_e(b, env, cx, r1.acc) in {v: fa_same(r1.v, r2.v), acc: r2.acc}
+    LetIn(nm, v, b) => let r = fa_e(v, env, cx, acc) in fa_e(b, Cons({k: nm, v: r.v}, env), cx, r.acc)
+    Match(sc, arms) => let r = fa_e(sc, env, cx, acc) in let w = fa_warn(r.v, sc, arms, cx.me) in {v: fa_none(), acc: fa_arms(arms, env, cx, r.acc)}
+    Rec(items)      => fa_rec(items, env, cx, acc, Nil)
+    RecT(tn, items) => let r = fa_rec(items, env, cx, acc, Nil) in {v: {t: 2, n: 1, fs: (r.v).fs, p: ""}, acc: r.acc}
+    Field(o, f)     => let r = fa_e(o, env, cx, acc) in {v: fa_field(r.v, f), acc: r.acc}
+    CT(x)           => fa_e(x, env, cx, acc)
+    OwnE(x)         => fa_e(x, env, cx, acc)
+    MutE(x)         => fa_e(x, env, cx, acc)
+    ScopeE(nm, b)   => fa_e(b, env, cx, acc)
+    LambdaE(ps, tys, rt, b) => {v: fa_fun(len(ps)), acc: fa_acc(b, fa_hide(ps, env), cx, acc)}
+    _               => {v: fa_none(), acc: acc}
+fn fa_acc(e, env, cx, acc) = let r = fa_e(e, env, cx, acc) in r.acc
+fn fa_arms(arms, env, cx, acc) = match arms
+    Nil        => acc
+    Cons(h, t) => fa_arms(t, env, cx, fa_acc(h.body, fa_hide(oa_pat_names(h.pat), env), cx, acc))
+fn fa_rec(items, env, cx, acc, fs) = match items
+    Nil        => {v: {t: 2, n: 0, fs: fs, p: ""}, acc: acc}
+    Cons(h, t) => let r = fa_e(h.val, env, cx, acc) in fa_rec(t, env, cx, r.acc, Cons({k: h.key, v: r.v}, fs))
+fn fa_call(nm, args, env, cx, acc) = if nm == "_call" then fa_apply(args, env, cx, acc) else if fa_bound(nm, env) then fa_ask(fa_look(nm, env, cx), nm, len(args), cx, fa_args(args, env, cx, acc)) else fa_give(nm, args, env, cx, acc, 0)
+fn fa_args(xs, env, cx, acc) = match xs
+    Nil        => acc
+    Cons(h, t) => fa_args(t, env, cx, fa_acc(h, env, cx, acc))
+fn fa_apply(args, env, cx, acc) = match args
+    Nil        => {v: fa_none(), acc: acc}
+    Cons(f, t) => let r = fa_e(f, env, cx, acc) in fa_ask(r.v, fa_word(f), len(t), cx, fa_args(t, env, cx, r.acc))
+fn fa_word(f) = match f
+    Field(o, k) => k
+    Var(x)      => x
+    _           => "fn"
+fn fa_ask(v, w, n, cx, acc) = if v.t == 1 and v.n != n then fa_fail(cx.me, w, n, cx.me, v.n) else {v: fa_none(), acc: if v.t == 3 and cx.lib == false then Cons({k: "d", g: cx.me, i: v.n, p: v.p, n: n, a: v, j: 0, w: w, me: cx.me}, acc) else acc}
+fn fa_give(nm, args, env, cx, acc, j) = match args
+    Nil        => {v: if fa_up(nm) then fa_ctor() else fa_answer(sm_get(cx.fns, nm)), acc: acc}
+    Cons(h, t) => let r = fa_e(h, env, cx, acc) in fa_give(nm, t, env, cx, if (r.v).t == 0 or sm_has(cx.fns, nm) == 0 then r.acc else Cons({k: if (r.v).t == 3 then "e" else "u", g: nm, i: (r.v).n, p: (r.v).p, n: 0, a: r.v, j: j, w: "", me: cx.me}, r.acc), j + 1)
+fn fa_answer(o) = match o
+    Nil        => fa_none()
+    Cons(f, t) => f.v
+fn fa_fail(me, w, n, giver, k) = ctfail("lume: name error [R0202]: in '" + me + "': the call '" + w + "(..)' passes " + str(n) + " argument(s), and the function " + (if giver == me then "it calls" else "that '" + giver + "' gives for it") + " takes " + str(k) + " (fix-it: give the call and the function the same number of arguments)\n")
+## the functions of the program: how many arguments (-1 when there are two of one name, or the compiler added some), and the record or function each one answers
+fn fa_fns(prog, m) = match prog
+    Nil        => m
+    Cons(h, t) => fa_fns(t, fa_fns1(h, m))
+fn fa_fns1(h, m) = match h
+    Fn(nm, ps, body) => sm_put(m, nm, {n: if sm_has(m, nm) == 1 or fa_made(ps) then 0 - 1 else len(ps), v: if sm_has(m, nm) == 1 then fa_none() else fa_tail(body, fa_hide(ps, Nil))})
+    _                => m
+fn fa_made(ps) = match ps
+    Nil        => false
+    Cons(h, t) => count(h) > 2 and slice(h, 0, 2) == "__" or fa_made(t)
+fn fa_tail(e, env) = match e
+    LetIn(nm, v, b) => fa_tail(b, Cons({k: nm, v: fa_tailv(v, env)}, env))
+    If(c, a, b)     => fa_same(fa_tail(a, env), fa_tail(b, env))
+    _               => fa_tailv(e, env)
+fn fa_tailv(e, env) = match e
+    Var(x)          => if fa_up(x) then fa_ctor() else fa_look(x, env, {fns: Nil})
+    Call(nm, args)  => if fa_up(nm) then fa_ctor() else fa_none()
+    If(c, a, b)     => fa_same(fa_tailv(a, env), fa_tailv(b, env))
+    Rec(items)      => {t: 2, n: 0, fs: fa_tailr(items, env), p: ""}
+    LambdaE(ps, tys, rt, b) => fa_fun(len(ps))
+    _               => fa_none()
+fn fa_tailr(items, env) = match items
+    Nil        => Nil
+    Cons(h, t) => Cons({k: h.key, v: fa_tailv(h.val, env)}, fa_tailr(t, env))
+fn fa_lib(nm) = count(nm) > 7 and slice(nm, 0, 7) == "__lume_"
+fn fa_read(prog, fns, acc) = match prog
+    Nil        => acc
+    Cons(h, t) => fa_read(t, fns, fa_read1(h, fns, acc))
+fn fa_read1(h, fns, acc) = match h
+    Fn(nm, ps, body) => fa_acc(body, fa_params(ps, 0), {me: nm, fns: fns, lib: fa_lib(nm)}, acc)
+    Print(v)         => fa_acc(v, Nil, {me: "", fns: fns, lib: false}, acc)
+    ExprS(v)         => fa_acc(v, Nil, {me: "", fns: fns, lib: false}, acc)
+    _                => acc
+fn fa_key(g, i) = g + "|" + str(i)
+fn fa_list(o) = match o
+    Nil        => Nil
+    Cons(h, t) => h
+## one more thing asked of a parameter; the same part asked with another count is asked with none (-1)
+fn fa_add(ds, d) = match ds
+    Nil        => Cons(d, Nil)
+    Cons(h, t) => if h.p == d.p then Cons(if h.n == d.n then h else {p: h.p, n: 0 - 1, w: h.w, me: h.me}, t) else Cons(h, fa_add(t, d))
+fn fa_dems(xs, m) = match xs
+    Nil        => m
+    Cons(h, t) => fa_dems(t, if h.k == "d" then sm_put(m, fa_key(h.g, h.i), fa_add(fa_list(sm_get(m, fa_key(h.g, h.i))), {p: h.p, n: h.n, w: h.w, me: h.me})) else m)
+## what a function asks of a part it was given it asks of who gave it: five hand-overs are followed
+fn fa_hand(xs, m, k) = if k == 0 then m else fa_hand(xs, fa_hand1(xs, m), k - 1)
+fn fa_hand1(xs, m) = match xs
+    Nil        => m
+    Cons(h, t) => fa_hand1(t, if h.k == "e" then fa_over(fa_list(sm_get(m, fa_key(h.g, h.j))), h, m) else m)
+fn fa_over(ds, h, m) = match ds
+    Nil        => m
+    Cons(d, t) => fa_over(t, h, let k = fa_key(h.me, h.i) in sm_put(m, k, fa_add(fa_list(sm_get(m, k)), {p: fa_dot(h.p, d.p), n: d.n, w: d.w, me: d.me})))
+fn fa_uses(xs, m) = match xs
+    Nil        => 0
+    Cons(h, t) => let z = (if h.k == "u" then fa_use(fa_list(sm_get(m, fa_key(h.g, h.j))), h) else 0) in fa_uses(t, m)
+fn fa_use(ds, h) = match ds
+    Nil        => 0
+    Cons(d, t) => let v = fa_walk(h.a, d.p, 0) in if d.n >= 0 and v.t == 1 and v.n != d.n then fa_fail(d.me, d.w, d.n, h.me, v.n) else fa_use(t, h)
+fn fa_walk(v, p, i) = if p == "" then v else if i >= count(p) then fa_field(v, p) else if at(p, i) == "." then fa_walk(fa_field(v, slice(p, 0, i)), slice(p, i + 1, count(p)), 0) else fa_walk(v, p, i + 1)
+fn fa_prog(prog) = let xs = fa_read(prog, fa_fns(prog, Nil), Nil) in fa_uses(xs, fa_hand(xs, fa_dems(xs, Nil), 5))
+fn tpl_gate(prog) = tsx_snd(fa_prog(prog), tsx_snd(tpl_prog(prog), prog))
 fn tany_tier_args(xs) = match xs
     Nil        => 0
     Cons(h, t) => if tany_tier_e(h) == 1 then 1 else tany_tier_args(t)

@@ -15,6 +15,14 @@ Since 2026.51.33.
 - Its code can no longer be written, nor its data run (Linux). A program that wrote over its own code with `unsafe` ends with a fault.
 - std/web has the new name `h_on_keys`. A program that imports it and has a function of that name writes which one it means ([W0003]).
 - A place of std/pgsql, std/redis, std/nats, std/amqp, std/kafka and std/mysql that only begins with `127.` (`127.evil.com`) is no longer taken for this computer: TLS is asked for.
+- [T0605] a function kept in a record is called with the number of arguments it has. A wrong number compiled, and stopped the program or gave a wrong answer.
+- [T1001] and the names of constructors: two modules may each have a constructor of one name, and `module.Constructor` says which one, in patterns too.
+- [D0002] a `let` or a `const` and a `fn` of one name in one file is an error. The function was used, or the value, with no word of it.
+- `get(0)`, `at(0)` and the like call the function a `let` of the place named so, not the function of the library.
+- New warnings, each silenced by `LUME_<CODE>=off`: [W0014] a `match` over names that no type has, [W0015] `{k: 1}` where `k` is a value of the place, [W0016] a loop of a kernel that makes a value at each turn.
+- The field `fix` of `lume check --json` is empty when there is nothing concrete to say (it repeated the message). `edit` holds the change to make, when there is one.
+- `lume prove` writes `proven` and `not_proven` after `ok`, and the names without a proof on the error output. The status is the same; `--strict` makes it fail.
+- Kernels: an exception that nothing catches writes its name, the address and the calls, and stops (the machine started again without a word). Writing to the code of the kernel, or running its data, is a page fault. A write to an address inside the image of the kernel is [K0005] or a stop. What asks an operating system is [K0028] in `lume check`, with its line; it was a name missing at the link. [K0006] refuses only the recursion a kernel reaches, and takes it in the last place.
 
 ## 2026.51.33
 

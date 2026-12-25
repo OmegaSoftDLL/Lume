@@ -1,29 +1,446 @@
-## rt_krn.src -- what only a program for the bare machine has. The memory of a kernel:
-##   0x01000 .. 0x04000   the page tables the boot sector makes (12288 is the page directory: 12304 the entry of 4 to 6 MiB, which
-##                        cpu_idt_init gives to the table of its guard page, 12320 and 12328 the entries of 8 to 12 MiB, used here)
-##   0x05000 .. 0x07000   the table of interrupts, the places of the second processor and of the tasks
-##   0x08000 .. 0x70000   the program (mmio writes are refused there)
-##   0x70000 .. 0x9A000   its BSS
+## rt_krn.src -- what only a program for the bare machine has. The memory of a kernel (lasm.src krn_low and krn_high make the names __krn_*):
+##   0x01000 .. 0x04000   the page tables: the first (0x1000), the one of 512 GiB (0x2000), the directory of the first GiB (0x3000)
+##   0x04000              the table of 4 to 6 MiB that cpu_idt_init makes for its guard page
+##   0x05000 .. 0x07000   the table of interrupts, the places of the other processors and of the tasks
+##   0x07000 .. 0x08000   the code another processor starts with, and the first sector (0x7C00); read and run, never written
+##   0x08000 .. 0x9A000   the small layout: the program, and its BSS from 0x70000
+##   0x99000 .. 0x9A000   what the loader found (below); the BSS of the small layout ends before it
 ##   0x9A000 .. 0x9F000   the page table of 2 to 4 MiB; the page the page fault handler gives; the stacks of the second task (4 KiB, down
 ##                        from 0x9D000) and of the second processor (8 KiB, down from 0x9F000)
-##   2 MiB .. 0x3EF000    the heap; one page that nothing has, so that a stack which grows too far stops the machine instead of writing
-##                        over values; then the stack, 64 KiB down from 4 MiB
-##   8 MiB .. 12 MiB      where values are copied to and back while the heap is made small
+##   2 MiB .. 4 MiB       the small layout: 64 KiB of page tables, the heap, a page that nothing has, so that a stack which grows too far is told
+##                        instead of writing over values, and the stack, 64 KiB down from 4 MiB
+##   16 MiB ..            the large layout: code, constants, BSS, the page that nothing has, the stack, 1 MiB of page tables, the heap, and the
+##                        place values are copied to
+## All the memory below 4 GiB is at its own address, and above it as far as the machine has some. The code is read and run, the constants
+## are read, all the rest is read and written and never run.
+## What the loader found, at 0x99000: +0 `LUMEBOOT`; +8 who started it (1 a BIOS, 2 UEFI); +16 how many entries; +24 the table of ACPI
+## (RSDP); +32 the screen: address, +40 width, +48 height, +56 bytes a line, +64 bits a point, +72 +80 +88 where red, green and blue
+## begin; +96 is 1 when there was no room for all the entries; +128 the entries, 24 bytes each: address, length, kind (1 may be used, 2 kept,
+## 3 tables of ACPI, 4 kept by ACPI, 5 bad).
 ## The heap is never used again by itself: a full one stops the kernel with a message (alloc in 05_codegen.src). A kernel that never ends
 ## gives memory back in two ways, both of the module std.mem: mem.turns(state, step), which is safe, and unsafe mem.settle(v).
 
-## before the first value: the pages of 2 to 4 MiB one by one, without the one below the stack, and a heap of zeros
+## before the first value: the page tables, what the loader left out, the heap, the exceptions
 fn __rt_kinit() =
-    let a = __ks_zero(2097152, 4190208) in
-    let b = __ks_pages(630784, 2097155, 512) in
-    let c = store64(634744, 0) in
-    store64(12296, 630787)
-fn __ks_pages(p, w, n) =
+    let nx = bit_shl(__krn_nx(), 63) in
+    let a = __kp_tables(sym_addr("__krn_sys"), nx) in
+    let b = __krn_wp() in
+    let c = (if load64(626696) == 1 and load64(626712) == 0 then store64(626712, __kb_rsdp()) else 0) in
+    let d = __kb_room() in
+    let g = __ks_zero(sym_addr("__krn_heap"), sym_addr("__krn_heap_end")) in
+    let h = __kx_idt(0) in
+    let i = __kx_seg(sym_addr("__krn_gdt")) in
+    __kc_cpu(0, sym_addr("__krn_ist") + 4096, sym_addr("__krn_stack_top"))
+## the rights of a page of 4 KiB: 1 read, 2 written, nx not run. The page 0x7000 is run by a processor that starts
+fn __kp_page(p, nx) =
+    if p == sym_addr("__krn_stack") - 4096 then
+        0
+    else if p == 28672 then
+        p + 1
+    else if p < sym_addr("__krn_text") or p >= sym_addr("__krn_end") then
+        bit_or(p + 3, nx)
+    else if p < sym_addr("__krn_ro") then
+        p + 1
+    else
+        bit_or(p + 1, nx)
+fn __kp_small(t, p, n, nx) =
     if n == 0 then
+        t
+    else
+        let a = store64(t, __kp_page(p, nx)) in
+        __kp_small(t + 8, p + 4096, n - 1, nx)
+## n entries of 2 MiB (131: read, written, a large page) from the address p on
+fn __kp_large(t, p, n, nx) =
+    if n == 0 then
+        t
+    else
+        let a = store64(t, bit_or(p + 131, nx)) in
+        __kp_large(t + 8, p + 2097152, n - 1, nx)
+fn __kp_giant(i, nx) =
+    if i == 512 then
         0
     else
-        let a = store64(p, w) in
-        __ks_pages(p + 8, w + 4096, n - 1)
+        let a = store64(8192 + i * 8, bit_or(bit_shl(i, 30) + 131, nx)) in
+        __kp_giant(i + 1, nx)
+## the tables are made in the pages from s on: the first 2 MiB, the directories of the second to the fourth GiB, then the program. What the
+## directories say of an address is the same as before, so the ones in use may be written
+fn __kp_tables(s, nx) =
+    let a = __kp_small(s, 0, 512, nx) in
+    let b = __kp_large(s + 4096, 1073741824, 1536, nx) in
+    let c = __kp_large(12288, 0, 512, nx) in
+    let d = store64(12288, s + 3) in
+    let e = store64(8192, 12291) in
+    let f = store64(8200, s + 4099) in
+    let g = store64(8208, s + 8195) in
+    let h = store64(8216, s + 12291) in
+    let p = __kp_prog(s + 16384, bit_shl(bit_shr(sym_addr("__krn_stack") - 4096, 21), 21), nx) in
+    __kp_above(p, nx)
+## the pieces of 2 MiB that hold the program, from the one with the page that nothing has down to its code
+fn __kp_prog(s, p, nx) =
+    if p == 2097152 then
+        (let a = __kp_small(630784, p, 512, nx) in let b = store64(12296, 630787) in s)
+    else if p < 16777216 then
+        s
+    else
+        let a = __kp_small(s, p, 512, nx) in
+        let b = store64(12288 + bit_shr(p, 18), s + 3) in
+        __kp_prog(s + 4096, p - 2097152, nx)
+## above 4 GiB: pages of 1 GiB where the processor has them, else directories while there is room for them
+fn __kp_above(s, nx) = if __krn_giant() == 1 then __kp_giant(4, nx) else __kp_dirs(s, 4, __kb_top(626816, load64(626704), 0), nx)
+fn __kp_dirs(s, i, top, nx) =
+    if i >= 512 then
+        0
+    else if bit_shl(i, 30) >= top or s + 4096 > sym_addr("__krn_heap") then
+        (let a = store64(8192 + i * 8, 0) in __kp_dirs(s, i + 1, top, nx))
+    else
+        let b = __kp_large(s, bit_shl(i, 30), 512, nx) in
+        let c = store64(8192 + i * 8, s + 3) in
+        __kp_dirs(s + 4096, i + 1, top, nx)
+## the end of the last memory that may be used
+fn __kb_top(p, n, top) =
+    if n <= 0 then
+        top
+    else
+        let e = load64(p) + load64(p + 8) in
+        __kb_top(p + 24, n - 1, if load64(p + 16) == 1 and e > top then e else top)
+## the first place of n bytes, at or after `from`, in memory that may be used; 0 when there is none
+fn __kb_find(p, k, from, n) =
+    if k <= 0 then
+        0
+    else
+        let lo = load64(p) in
+        let x = bit_and((if lo < from then from else lo) + 4095, 0 - 4096) in
+        if load64(p + 16) == 1 and x + n <= lo + load64(p + 8) then
+            x
+        else
+            __kb_find(p + 24, k - 1, from, n)
+## the place mem.settle copies to: beside the heap in the large layout; 4 MiB from 8 MiB on, or from 16 MiB on, in the small one
+fn __kb_room() =
+    let n = load64(626704) in
+    let t = sym_addr("__krn_tmp") in
+    let a = store64(sym_addr(".Lrt_ks_base"), sym_addr("__krn_heap")) in
+    if n > 0 and __kb_find(626816, n, sym_addr("__krn_sys"), sym_addr("__krn_heap_end") - sym_addr("__krn_sys")) != sym_addr("__krn_sys") then
+        __rt_die3(0, 0, 0, 0, "lume: this machine has no memory where the heap of this kernel goes\n")
+    else if t != 0 then
+        __kb_tmp(t, sym_addr("__krn_tmp_end"))
+    else if n == 0 then
+        __kb_tmp(8388608, 12582912)
+    else
+        let x = __kb_find(626816, n, 8388608, 4194304) in
+        let y = (if x > 8388608 and x < 16777216 then __kb_find(626816, n, 16777216, 4194304) else x) in
+        __kb_tmp(y, if y == 0 then 0 else y + 4194304)
+fn __kb_tmp(at, end) =
+    let a = store64(sym_addr(".Lrt_ks_tmp"), at) in
+    store64(sym_addr(".Lrt_ks_tmpe"), end)
+## the table of ACPI under a BIOS: `RSD PTR ` at a multiple of 16, in the first KiB of the data of the BIOS or in 0xE0000 .. 0x100000
+fn __kb_rsdp() =
+    let e = bit_shl(bit_and(load32(1038), 65535), 4) in
+    let r = (if e < 524288 then 0 else __kb_sign(e, e + 1024)) in
+    if r != 0 then r else __kb_sign(917504, 1048576)
+fn __kb_sign(p, end) =
+    if p >= end then
+        0
+    else if load64(p) == 2329016660419433298 and __kb_sum(p, 20, 0) == 0 then
+        p
+    else
+        __kb_sign(p + 16, end)
+fn __kb_sum(p, n, s) = if n == 0 then bit_and(s, 255) else __kb_sum(p + 1, n - 1, s + load8(p))
+
+## --- exceptions (ledger 844): the numbers 0 to 31 go to __krn_exc_0 .. (32 bytes of code each, 05_codegen.src bm_exc), the double fault (8)
+## with a stack of its own. The segments: 8 the code of the kernel, 16 its data, 24 the data of a user, 32 the code of a user, 40 the TSS
+fn __kx_gate(n, at, ist) =
+    let a = store64(20480 + n * 16, bit_or(bit_or(bit_and(at, 65535), 524288), bit_or(bit_shl(36352 + ist, 32), bit_shl(bit_shr(at, 16), 48)))) in
+    store64(20488 + n * 16, bit_shr(at, 32))
+fn __kx_idt(n) =
+    if n == 32 then
+        __ks_zero(20992, 22784)
+    else
+        let a = __kx_gate(n, sym_addr("__krn_exc_0") + n * 32, if n == 8 then 1 else 0) in
+        __kx_idt(n + 1)
+fn __kx_seg(g) =
+    let b = store64(g + 8, 49428545226735615) in
+    let c = store64(g + 16, 58426948388454399) in
+    let d = store64(g + 24, 58532501504720895) in
+    store64(g + 32, 49534098343002111)
+## the processor n takes its own TSS (the segment 40 + 16 n), with the stack of the double fault and the one an interrupt of a user's program
+## goes to, the cell `syscall` finds its stack in, and the numbers that say where `syscall` goes
+fn __kc_cpu(n, ist, top) =
+    let t = sym_addr("__krn_tss") + n * 128 in
+    let g = sym_addr("__krn_gdt") + 40 + n * 16 in
+    let f = store64(g, bit_or(bit_or(103, bit_shl(bit_and(t, 16777215), 16)), bit_or(bit_shl(137, 40), bit_shl(bit_shr(t, 24), 56)))) in
+    let h = store64(g + 8, bit_shr(t, 32)) in
+    let i = store64(t + 36, ist) in
+    let j = __kc_top(n, top) in
+    let k = store32(t + 100, 6815744) in
+    let l = __krn_seg(40 + n * 16) in
+    let m = __krn_fpu() in
+    let o = __krn_wrmsr(3221225600, bit_or(__krn_rdmsr(3221225600), 1)) in
+    let p = __krn_wrmsr(3221225601, bit_or(bit_shl(19, 48), bit_shl(8, 32))) in
+    let q = __krn_wrmsr(3221225602, sym_addr("__krn_sysent")) in
+    let r = __krn_wrmsr(3221225604, 292608) in
+    __krn_wrmsr(3221225730, sym_addr("__krn_cpus") + n * 32)
+fn __kc_top(n, top) =
+    let a = store64(sym_addr("__krn_tss") + n * 128 + 4, top) in
+    store64(sym_addr("__krn_cpus") + n * 32, top)
+fn __kc_me() = bit_shr(__krn_tr() - 40, 4)
+
+## --- threads, users and processors (std/kernel; ledger 845) ---------------------------------------------------------------------------
+## The first 576 bytes of the memory of a thread: +0 its stack pointer, +8 its page tables (0: the ones in use), +16 the top of its stack, +24 a
+## mark, +64 the registers of the coprocessor. +1024 .. +4096 is the stack of a double fault when it is the first thread of a processor
+fn __kc_mark(c) = bit_xor(c, 5932455963071697228)
+fn __kc_chk(c) =
+    if c > 4095 and bit_and(c, 15) == 0 and load64(c + 24) == __kc_mark(c) then
+        c
+    else
+        __rt_die3(0, 0, 0, 0, "lume: this number is not a thread that kernel.ctx_new or kernel.ctx_main made\n")
+fn __krn_ctx_on(c) = __kc_top(__kc_me(), load64(c + 16))
+fn __kc_new(c, size, f, x) =
+    let top = bit_and(c + size, 0 - 16) in
+    if c < 4096 or bit_and(c, 15) != 0 or size < 8192 then
+        __rt_die3(0, 0, 0, 0, "lume: kernel.ctx_new needs an address that is a multiple of 16, and 8192 bytes or more\n")
+    else
+        let z = __ks_zero(top - 80, top) in
+        let a = __krn_fx(c + 64) in
+        let b = store64(top - 8, x) in
+        let d = store64(top - 16, f) in
+        let e = store64(top - 24, sym_addr("__krn_ctx_go")) in
+        let g = store64(top - 32, 514) in
+        let h = __kc_init(c, top) in
+        store64(c, top - 80)
+fn __kc_init(c, top) =
+    let a = store64(c + 8, 0) in
+    let b = store64(c + 16, top) in
+    let d = store64(sym_addr(".Lrt_ks_thr"), 1) in
+    store64(c + 24, __kc_mark(c))
+fn __kc_main() =
+    let c = bit_and(sym_addr(".Lrt_kctx") + 15, 0 - 16) in
+    let a = (if load64(c + 24) == __kc_mark(c) then 0 else __kc_init(c, sym_addr("__krn_stack_top"))) in
+    c
+## the processor with this number of its controller (APIC) begins with the thread c. 1 when it began
+fn __kc_start(id, c) =
+    let n = load64(22584) + 1 in
+    if n > 15 then
+        0
+    else
+        let a = store64(22576, c) in
+        let b = store64(22592, n) in
+        let d = store64(22568, sym_addr("__krn_ap_go")) in
+        let e = __kc_ipi(id, 17664) in
+        let f = __kc_wait(200000, n) in
+        let g = __kc_ipi(id, 17927) in
+        let h = __kc_wait(20000, n) in
+        let i = (if load64(22584) == n then 0 else __kc_ipi(id, 17927)) in
+        let j = __kc_wait(20000000, n) in
+        let k = store64(22568, 0) in
+        if load64(22584) == n then 1 else 0
+fn __kc_ipi(id, what) =
+    let a = store32(4276093168, 511) in
+    let b = store32(4276093712, bit_shl(id, 24)) in
+    store32(4276093696, what)
+fn __kc_wait(k, n) = if k == 0 or load64(22584) == n then 0 else __kc_wait(k - 1 + bit_and(load32(4276092960), 0), n)
+fn __krn_ap_init(c) =
+    let n = load64(22592) in
+    let a = __kc_cpu(n, c + 4096, load64(c + 16)) in
+    store64(22584, n)
+## the heap from here on is the memory the program gives: the first half holds values, the second is where mem.settle copies them to
+fn __kc_heap(at, size) =
+    if load64(sym_addr(".Lrt_ks_obase")) != 0 then
+        __rt_die3(0, 0, 0, 0, "lume: kernel.heap_at was asked twice: the heap of a kernel is given once\n")
+    else if at < 1048576 or bit_and(at, 4095) != 0 or size < 131072 then
+        __rt_die3(0, 0, 0, 0, "lume: kernel.heap_at needs memory above 1 MiB, at a multiple of 4096, of 131072 bytes or more\n")
+    else
+        let half = bit_and(bit_shr(size, 1), 0 - 4096) in
+        let a = __ks_zero(at, at + half) in
+        let b = store64(sym_addr(".Lrt_ks_obase"), load64(sym_addr(".Lrt_ks_base"))) in
+        let c = store64(sym_addr(".Lrt_ks_oend"), load64(sym_addr(".Lrt_heap_cur"))) in
+        let d = store64(sym_addr(".Lrt_ks_base"), at) in
+        let e = store64(sym_addr(".Lrt_heap_lo"), at) in
+        let f = store64(sym_addr(".Lrt_heap_cur"), at) in
+        let g = store64(sym_addr(".Lrt_heap_end"), at + half) in
+        let h = __kb_tmp(at + half, at + half + half) in
+        1
+fn __kc_place(k) =
+    let t = sym_addr("__krn_text") in
+    if k == 0 then
+        (if t < 1048576 then 2097152 else t)
+    else if k == 1 then
+        (if t < 1048576 then 4194304 else sym_addr("__krn_heap_end"))
+    else if k == 2 then
+        load64(sym_addr(".Lrt_ks_tmp"))
+    else if k == 3 then
+        load64(sym_addr(".Lrt_ks_tmpe"))
+    else
+        __kc_me()
+## __lume_kcpu(op, a, b, c), the numbers as the language has them (2n + 1)
+fn __rt_kcpu(op, a, b, c) =
+    let x = __rl_int(a) in
+    if op == 1 then
+        (let z = __kc_new(x, __rl_int(b), c, a) in a)
+    else if op == 3 then
+        (let z = __krn_switch(__kc_chk(x), __kc_chk(__rl_int(b))) in 3)
+    else if op == 5 then
+        mkint(__kc_main())
+    else if op == 7 then
+        (let z = store64(__kc_chk(x) + 8, __rl_int(b)) in 3)
+    else if op == 9 then
+        __krn_user(x, __rl_int(b), __rl_int(c))
+    else if op == 11 then
+        mkint(__kc_start(x, __kc_chk(__rl_int(b))))
+    else if op == 13 then
+        mkint(__kc_heap(x, __rl_int(b)))
+    else if op == 17 then
+        mkint(__krn_crc(x, __kc_len(__rl_int(b)), bit_and(__rl_int(c), 4294967295)))
+    else if op == 19 then
+        mkint(__kr_draw(0, x))
+    else if op == 21 then
+        mkint(__kr_draw(1, x))
+    else if op == 23 then
+        __kc_buf(x, __rl_int(b))
+    else
+        mkint(__kc_place(x))
+fn __kc_len(n) = if n < 0 then __rt_die3(0, 0, 0, 0, "lume: a length below zero was given to the module kernel\n") else n
+## a buffer whose bytes are the memory at .. at + n: its head is written into the 8 bytes before `at`
+fn __kc_buf(at, n) =
+    if at < 4096 or bit_and(at, 7) != 0 or n < 0 or n > 1099511627776 then
+        __rt_die3(0, 0, 0, 0, "lume: kernel.buf_at needs an address at a multiple of 8, from 4096 on, and a length that is not below zero\n")
+    else
+        let h = store64(at - 8, bit_or(bit_shl(n, 8), 15)) in
+        at - 8
+
+## the random numbers of the processor. half is 0 to draw a number (1 when there is one, 0 when the processor has no such instruction or it failed ten
+## times), 1 and 2 to read the high and the low 32 bits of what was drawn
+fn __kr_draw(seed, half) =
+    let p = sym_addr(".Lrt_krnd") in
+    if half == 1 then
+        bit_and(bit_shr(load64(p), 32), 4294967295)
+    else if half == 2 then
+        (let v = bit_and(load64(p), 4294967295) in let z = store64(p, 0) in v)
+    else if __kr_has(seed) == 0 then
+        0
+    else
+        __krn_rnd(p, seed)
+fn __kr_has(seed) = if seed == 0 then bit_and(bit_shr(x_cpu(1, 2), 30), 1) else if x_cpu(0, 0) < 7 then 0 else bit_and(bit_shr(x_cpu(7, 1), 18), 1)
+## a kernel has no files. One name is answered, as the system under a program does: a byte of /dev/urandom is one of the processor, -1 without it
+fn fs_read_byte(path, at) =
+    let p = __rl_sptr(path, sym_addr("__rt_sb0")) in
+    if __rl_slen(path) == 12 and load64(p) == 7021803615734293551 and load32(p + 8) == 1836016750 and __kr_draw(0, 0) == 1 then
+        mkint(bit_and(__kr_draw(0, 2), 255))
+    else
+        mkint(0 - 1)
+## the calls of a system: getrandom (318) is answered by the processor, -5 without it; no other exists (-38)
+fn __rt_ksysc(n, a, b, c, d, e) = if n != 318 then 0 - 38 else if __kr_has(0) == 0 then 0 - 5 else __kr_fill(a, a + b, b)
+fn __kr_fill(p, e, n) =
+    if p >= e then
+        n
+    else if __kr_draw(0, 0) == 0 then
+        0 - 5
+    else
+        let a = store8(p, __kr_draw(0, 2)) in
+        __kr_fill(p + 1, e, n)
+## memory for a routine that needs much for a moment (argon2): of the heap, at a multiple of 64
+fn __rt_big(n) = bit_and(__lume_alloc_a(n + 72) + 63, 0 - 64)
+fn __rt_unbig(p, n) = 0
+fn __lume_cu_quit() = __rt_die3(0, 0, 0, 0, "lume: a cleanup of the kernel failed\n")
+
+## an exception nobody takes: what it is, where, the registers, the calls that led there, and the kernel stops. p is what the entry pushed:
+## +0 the address of a page fault (cr2), +8 the number, +16 r15 .. r8, +80 r8, +88 rbp, +96 rdi, +104 rsi, +112 rdx, +120 rcx, +128 rax,
+## +136 the code, +144 rip, +152 cs, +160 the flags, +168 rsp, +176 ss
+fn __kx_put(s) = wstr(s)
+fn __kx_hex(v, k) =
+    if k < 0 then
+        0
+    else
+        let d = bit_and(bit_shr(v, k), 15) in
+        let a = wch(if d > 9 then 87 + d else 48 + d) in
+        __kx_hex(v, k - 4)
+fn __kx_num(nm, v) =
+    let a = __kx_put(nm) in
+    let b = __kx_put("0x") in
+    __kx_hex(v, 60)
+fn __kx_dec(n) = if n >= 10 then (let a = wch(48 + n / 10) in wch(48 + n % 10)) else wch(48 + n)
+fn __kx_name(n) =
+    if n == 0 then "division"
+    else if n == 1 then "debug"
+    else if n == 2 then "not maskable interrupt"
+    else if n == 3 then "breakpoint"
+    else if n == 4 then "overflow"
+    else if n == 5 then "bound"
+    else if n == 6 then "unknown instruction"
+    else if n == 7 then "no floating point unit"
+    else if n == 8 then "double fault"
+    else if n == 10 then "bad TSS"
+    else if n == 11 then "segment not present"
+    else if n == 12 then "stack segment"
+    else if n == 13 then "general protection"
+    else if n == 14 then "page fault"
+    else if n == 16 then "x87"
+    else if n == 17 then "alignment"
+    else if n == 256 then "a call of a program of a user, and the kernel has no `@syscall`"
+    else if n == 18 then "machine check"
+    else if n == 19 then "SIMD"
+    else if n == 21 then "control protection"
+    else "reserved"
+fn __krn_exc(p) =
+    let n = load64(p + 8) in
+    let a = __kx_put("lume: exception ") in
+    let b = (if n > 99 then wstr("256") else __kx_dec(n)) in
+    let c = __kx_put(" (") in
+    let d = __kx_put(__kx_name(n)) in
+    let e = __kx_num(") at ", load64(p + 144)) in
+    let f = __kx_num(", error code ", load64(p + 136)) in
+    let g = (if n == 14 then __kx_num(", address ", load64(p)) else 0) in
+    let h = (if n == 14 then __kx_why(load64(p), load64(p + 136)) else 0) in
+    let i = __kx_num("\n  rax=", load64(p + 128)) in
+    let j = __kx_num(" rbx=", load64(p + 48)) in
+    let k = __kx_num(" rcx=", load64(p + 120)) in
+    let l = __kx_num(" rdx=", load64(p + 112)) in
+    let m = __kx_num("\n  rsi=", load64(p + 104)) in
+    let o = __kx_num(" rdi=", load64(p + 96)) in
+    let q = __kx_num(" rbp=", load64(p + 88)) in
+    let r = __kx_num(" rsp=", load64(p + 168)) in
+    let s = __kx_num("\n  r8 =", load64(p + 80)) in
+    let t = __kx_num(" r9 =", load64(p + 72)) in
+    let u = __kx_num(" r10=", load64(p + 64)) in
+    let v = __kx_num(" r11=", load64(p + 56)) in
+    let w = __kx_num("\n  r12=", load64(p + 40)) in
+    let x = __kx_num(" r13=", load64(p + 32)) in
+    let y = __kx_num(" r14=", load64(p + 24)) in
+    let z = __kx_num(" r15=", load64(p + 16)) in
+    let a1 = __kx_num("\n  cs=", load64(p + 152)) in
+    let b1 = __kx_num(" flags=", load64(p + 160)) in
+    let c1 = __kx_put("\n") in
+    let d1 = __krn_trace_at(load64(p + 144), load64(p + 88), load64(p + 168)) in
+    __krn_halt()
+fn __kx_why(at, code) =
+    if at >= sym_addr("__krn_stack") - 4096 and at < sym_addr("__krn_stack") then
+        __kx_put(" (the stack is full)")
+    else if bit_and(code, 1) == 0 then
+        __kx_put(" (nothing is there)")
+    else if bit_and(code, 16) != 0 then
+        __kx_put(" (it may not be run)")
+    else if bit_and(code, 2) != 0 then
+        __kx_put(" (it may not be written)")
+    else
+        0
+
+## the calls that led to an error, as `lume run` tells them (rt_trace.src). sp is where the innermost return address may be
+fn __krn_trace(fp, sp) =
+    let tab = load64(sym_addr("__rt_fntab")) in
+    let top = sym_addr("__krn_stack_top") in
+    if tab == 0 or fp > top or fp < sp or sp < sym_addr("__krn_stack") then
+        0
+    else
+        __rl_trace2(fp, sp, tab, top, sym_addr(".Lrt_pbuf"))
+fn __krn_trace_at(ip, fp, sp) =
+    let tab = load64(sym_addr("__rt_fntab")) in
+    let top = sym_addr("__krn_stack_top") in
+    let b = sym_addr(".Lrt_pbuf") in
+    let e = (if tab == 0 then 0 else __rtt_lookup(tab, ip)) in
+    if e != 0 then
+        (let w = __rtt_entry(e, __rtt_linen(tab, e, ip + 1), b) in if fp < sp or fp > top or sp < sym_addr("__krn_stack") then 0 else __rt_tr_go(fp, tab, top, b, ip + 1))
+    else
+        __krn_trace(fp, sp)
+
 fn __ks_zero(p, end) =
     if p >= end then
         0
@@ -36,42 +453,34 @@ fn __ks_zero(p, end) =
 ## move. When a value there was changed to hold a new one (an array, a cell), nothing is given back and v is the answer: the place
 ## that holds it cannot be told from bytes that only look like it, so it is not written. Interrupts are off while this runs.
 fn __rt_ksettle(v) =
-    let a = __ks_map(12320, 8388739) in
-    let b = __ks_map(12328, 10485891) in
+    let thr = (if load64(sym_addr(".Lrt_ks_thr")) == 1 then __rt_die3(0, 0, 0, 0, "lume: mem.settle moves every value, and the other threads of this kernel would keep the old places\n") else 0) in
+    let tmp = load64(sym_addr(".Lrt_ks_tmp")) in
+    let end = load64(sym_addr(".Lrt_heap_end")) in
+    let a = (if tmp == 0 then __ks_none() else 0) in
     let lo = load64(sym_addr(".Lrt_heap_lo")) in
     let cur = load64(sym_addr(".Lrt_heap_cur")) in
-    if __ks_held(2097152, lo, cur) == 1 then
+    if __ks_old(lo, cur) == 1 then
         v
     else
         let c = store64(sym_addr(".Lrt_ks_root"), v) in
-        let d = __ks_pass(8388608, 12582912, lo, cur) in
+        let d = __ks_pass(tmp, load64(sym_addr(".Lrt_ks_tmpe")), lo, cur) in
         let top = load64(sym_addr(".Lrt_heap_cur")) in
-        let e = __ks_pass(lo, 4124672, 8388608, top) in
-        let f = __ks_zero(8388608, top) in
+        let e = __ks_pass(lo, end, tmp, top) in
+        let f = __ks_zero(tmp, top) in
         let g = __ks_zero(load64(sym_addr(".Lrt_heap_cur")), cur) in
         load64(sym_addr(".Lrt_ks_root"))
-## an entry of the page directory for 2 MiB at their own address. Bits 5 and 6 are the ones the processor writes (used, written to).
-## An entry with the bit 9 and the bits of a page of 2 MiB the kernel alone reads and writes (643) is one the UEFI loader wrote
-## (rt_uefi.src): the firmware keeps a part of 8 .. 12 MiB, and the memory of these addresses is elsewhere
-fn __ks_map(e, w) =
-    let h = load64(e) in
-    if h == 0 then
-        store64(e, w)
-    else if bit_or(h, 96) == bit_or(w, 96) then
-        0
-    else if bit_or(bit_and(h, 4095), 96) == 739 then
-        0
-    else
-        __rt_die3(0, 0, 0, 0, "lume: mem.settle and mem.turns need the addresses from 8 to 12 MiB, and this kernel has given them a page of its own (or the firmware that started it keeps a part of them and has no other 4 MiB free)\n")
+fn __ks_none() = __rt_die3(0, 0, 0, 0, "lume: mem.settle and mem.turns need 4 MiB of free memory from 8 MiB on, and this machine has none\n")
+## the heap the kernel had before kernel_heap (std/kernel) is looked at too: a value there may have been changed to hold a new one
+fn __ks_old(lo, cur) = if __ks_held(load64(sym_addr(".Lrt_ks_obase")), load64(sym_addr(".Lrt_ks_oend")), lo, cur) == 1 then 1 else __ks_held(load64(sym_addr(".Lrt_ks_base")), lo, lo, cur)
 ## 1 when a word of p .. lo looks like an address of lo .. hi. What lies there is not asked: the items of an array have no first word of
 ## their own, and a number that only looks like an address costs memory, never a value
-fn __ks_held(p, lo, hi) =
-    if p >= lo then
+fn __ks_held(p, end, lo, hi) =
+    if p >= end then
         0
     else if __ks_isin(load64(p), lo, hi) == 1 then
         1
     else
-        __ks_held(p + 8, lo, hi)
+        __ks_held(p + 8, end, lo, hi)
 fn __ks_isin(w, lo, hi) =
     if bit_and(w, 7) != 0 then
         0
@@ -82,9 +491,9 @@ fn __ks_isin(w, lo, hi) =
     else
         1
 fn __ks_ishead(h) =
-    if h < 32768 then
+    if h < sym_addr("__krn_text") then
         0
-    else if h >= 458752 then
+    else if h >= sym_addr("__krn_end") then
         0
     else
         1
@@ -121,7 +530,9 @@ fn __ks_word(p, to, end) =
     else
         store64(p, __ks_new(v, load64(v), to, end))
 fn __ks_new(v, h, to, end) =
-    if bit_and(h, 1) == 1 then
+    if h == 3 and load64(v + 8) == 0 then
+        __rt_die3(0, 0, 0, 0, "lume: a generator that has not ended was kept by a value mem.turns, mem.scope or mem.settle keeps: it holds a piece of the stack, which cannot be moved\n")
+    else if bit_and(h, 1) == 1 then
         (if bit_and(h, 255) == 5 then __ks_array(v, h, bit_shr(h, 8)) else __ks_copy(v, __ks_size(h)))
     else if h >= to and h < end then
         h
@@ -208,9 +619,61 @@ fn __ks_parts(p, h, to, end) =
 ## the loop of mem.turns. __rt_kloop(3, 1) begins it: all that was made so far stays where it is. (5, v) is the end of a turn that leaves v: the
 ## rest of what it made is given back when half of the heap is taken. (7, v) ends the loop with v. A loop inside a loop gives nothing back:
 ## the turn of the outer one does. The numbers are as the language has them, 2n + 1
+## (9, 1) begins mem.scope and (11, v) ends it: all that was made in it is given back but v and what v holds. A scope may be inside a scope or a loop.
+## (15, 1) is 1 when the work of mem.attempt filled the heap: what it made is gone then, and the scope around it with (17, 1)
 fn __rt_kloop(op, v) =
+    let sc = sym_addr(".Lrt_ks_sc") in
+    if op == 9 then
+        __ks_in(sc, load64(sc))
+    else if op == 11 then
+        __ks_out(sc, load64(sc), v)
+    else if op == 15 then
+        (let h = load64(sym_addr(".Lrt_ks_hit")) in let z = store64(sym_addr(".Lrt_ks_hit"), 0) in mkint(h))
+    else if op == 17 then
+        __ks_pop(sc, load64(sc), v)
+    else
+        __ks_turn(op, v)
+fn __ks_in(sc, n) =
+    if load64(sym_addr(".Lrt_ks_thr")) == 1 then
+        1
+    else if n >= 64 then
+        __rt_die3(0, 0, 0, 0, "lume: 64 mem.scope are open, one inside the other: that is the most a kernel has\n")
+    else
+        let cur = load64(sym_addr(".Lrt_heap_cur")) in
+        let a = store64(sc + 8 + n * 16, load64(sym_addr(".Lrt_heap_lo"))) in
+        let b = store64(sc + 16 + n * 16, cur) in
+        let c = store64(sym_addr(".Lrt_heap_lo"), cur) in
+        let d = store64(sc, n + 1) in
+        1
+fn __ks_out(sc, n, v) = if load64(sym_addr(".Lrt_ks_thr")) == 1 or n <= 0 then v else __ks_pop(sc, n, __rt_ksettle(v))
+fn __ks_pop(sc, n, v) =
+    if load64(sym_addr(".Lrt_ks_thr")) == 1 or n <= 0 then
+        v
+    else
+        let a = store64(sc, n - 1) in
+        let b = (if load64(sym_addr(".Lrt_heap_lo")) == load64(sc + n * 16) then store64(sym_addr(".Lrt_heap_lo"), load64(sc + n * 16 - 8)) else 0) in
+        v
+## the heap is full in the work of mem.attempt, whose frame is at p (05_codegen __krn_try): +8 where the scope began, +16 how many scopes. All that was made
+## since is dropped, unless a value older than the scope was changed to hold some of it: then 0, and the kernel stops
+fn __ks_drop(p) =
+    let lo = load64(p + 8) in
+    let end = load64(sym_addr(".Lrt_heap_end")) in
+    let c = load64(sym_addr(".Lrt_heap_cur")) in
+    let cur = (if c > end then end else c) in
+    if load64(sym_addr(".Lrt_heap_lo")) < lo or __ks_old(lo, cur) == 1 then
+        0
+    else
+        let a = __ks_zero(lo, cur) in
+        let b = store64(sym_addr(".Lrt_heap_cur"), lo) in
+        let d = store64(sym_addr(".Lrt_heap_lo"), lo) in
+        let e = store64(sym_addr(".Lrt_ks_sc"), load64(p + 16)) in
+        let f = store64(sym_addr(".Lrt_ks_hit"), 1) in
+        1
+fn __ks_turn(op, v) =
     let n = load64(sym_addr(".Lrt_ks_loops")) in
-    if op == 3 then
+    if load64(sym_addr(".Lrt_ks_thr")) == 1 then
+        v
+    else if op == 3 then
         let a = store64(sym_addr(".Lrt_ks_loops"), n + 1) in
         (if n == 0 then __ks_enter(load64(sym_addr(".Lrt_heap_cur"))) else 1)
     else if op == 5 then
@@ -236,3 +699,53 @@ fn __ks_leave(v) =
 ## a place that changes tells the collector what leaves it (rt_gc.src has the routine of a program under a system). A kernel has no collector that
 ## works between two steps of the program: mem.turns and mem.settle copy what is alive at a moment the kernel chooses, so there is nothing to tell
 fn __gc_shade(v) = v
+
+## what a cleanup asks (`for x in xs` that is left in the middle, a generator that is dropped): an error of a kernel stops the machine with its trace, so the
+## work under a try either ends or never comes back, and there is no message to give
+fn __lume_try_begin() = 1
+fn __lume_try_end() = 1
+fn __lume_try_msg() = 2
+fn __rt_try_deep() = __rt_die3(0, 0, 0, 0, "lume: too many nested failure handlers\n")
+## the arenas of a program (rt_region.src) are not in a kernel: a generator that is left takes none with it
+fn __gr_coleave(b) = 0
+
+## the clock of a kernel: the counter of the processor, whose pace is measured once against the timer chip (channel 2 of the 8254, 11932 of its
+## beats are 10 ms). A machine whose chip does not answer says the pace itself (cpuid, leaf 22); one that does neither has no clock, and is told so
+fn os_monotonic_ns() =
+    let k = __kt_khz() in
+    let t = __rl_int(cpu_rdtsc()) in
+    mkint((t / k) * 1000000 + ((t % k) * 1000000) / k)
+fn os_sleep_ms(ms) =
+    let k = __kt_khz() in
+    __kt_wait(__rl_int(cpu_rdtsc()) + __rl_int(ms) * k)
+fn __kt_wait(end) = if __rl_int(cpu_rdtsc()) >= end then 1 else __kt_wait(end)
+fn __kt_khz() =
+    let k = load64(sym_addr(".Lrt_kclk")) in
+    if k != 0 then
+        k
+    else
+        let n = __kt_ask() in
+        let z = store64(sym_addr(".Lrt_kclk"), n) in
+        n
+fn __kt_in(p) = __rl_int(port_in8(mkint(p)))
+fn __kt_out(p, v) = port_out8(mkint(p), mkint(v))
+fn __kt_ask() =
+    let old = __kt_in(97) in
+    let a = __kt_out(97, bit_or(bit_and(old, 252), 1)) in
+    let b = __kt_out(67, 176) in
+    let c = __kt_out(66, 156) in
+    let d = __kt_out(66, 46) in
+    let t0 = __rl_int(cpu_rdtsc()) in
+    let t = __kt_poll(t0, 0) in
+    let e = __kt_out(97, old) in
+    let k = (if t == 0 then x_cpu(22, 0) * 1000 else t / 10) in
+    if k <= 0 then __rt_die3(0, 0, 0, 0, "lume: this machine has no clock that a kernel can read (no timer chip answers, and cpuid does not say the pace of its counter)\n") else k
+## the beats that went by until the channel says that it ended; 0 when it never does
+fn __kt_poll(t0, n) =
+    let t = __rl_int(cpu_rdtsc()) in
+    if bit_and(__kt_in(97), 32) != 0 then
+        t - t0
+    else if n > 20000000 then
+        0
+    else
+        __kt_poll(t0, n + 1)

@@ -1,0 +1,136 @@
+## kernel_selftest.src -- what a kernel may do (std/kernel, the runtime inside a kernel), started for real under QEMU. Each tests/kernel/os_*.lume
+## says at its top what it has to write on the serial port:
+##   `## expects: TEXT`   a part of the output, in this order         `## refuses: TEXT`   what may not be there
+##   `## run: ARGS`       more words for QEMU (`-cpu max`, `-smp 2`)
+## Each is started four ways: the image with its boot sector, the image of UEFI, and the disc of `lume package iso` by a BIOS and by UEFI.
+##   lume run scripts/kernel_selftest.src            from the root of the repository; `LUME_KERNEL_ONLY=os_std` for one
+## LUME_BIN names the driver, LUME_TEST_OVMF the firmware (default /usr/share/OVMF/OVMF_CODE_4M.fd, its variables beside it), LUME_KERNEL_IMAGES a
+## folder of images: those that are there are not built again, so one machine can build them and another start them.
+use std/process
+use std/hostio
+use std/seq
+use std/netctl
+
+fn driver() -> str = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn folder() -> str = let e = os_getenv("LUME_KERNEL_IMAGES") in if e == "" then "build/kernel_selftest.{os_getpid()}" else e
+fn ovmf() -> str = let e = os_getenv("LUME_TEST_OVMF") in if e == "" then "/usr/share/OVMF/OVMF_CODE_4M.fd" else e
+fn qemu() -> str
+    for d in ["/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/"]
+        if fs_path_exists(d + "qemu-system-x86_64") == 1
+            return d + "qemu-system-x86_64"
+    ""
+type Start = record
+    name: str
+    ext: str
+    uefi: bool
+fn starts() -> list[Start] = [
+    Start(name: "by its boot sector", ext: ".kernel", uefi: false),
+    Start(name: "by UEFI", ext: ".efi", uefi: true),
+    Start(name: "from a disc, by a BIOS", ext: ".iso", uefi: false),
+    Start(name: "from a disc, by UEFI", ext: ".iso", uefi: true)
+]
+fn said(src: str, word: str) -> list[str]
+    var out = []
+    for l in src.split("\n")
+        if l.starts_with("## " + word + ": ")
+            out.push(slice(l, count(word) + 5, count(l)))
+    out
+fn built(name: str, ext: str) -> str
+    let img = folder() + "/" + name + ext
+    if fs_path_exists(img) == 1
+        return ""
+    let src = "tests/kernel/{name}.lume"
+    let args = if ext == ".iso" then ["package", "iso", src, "-o", img] else if ext == ".efi" then ["build", src, "--target", "x86_64-uefi-pe", "-o", img] else ["build", src, "-o", img]
+    let rc = os_run_capture(driver(), args, folder() + "/out", folder() + "/err")
+    if rc == 0 and fs_path_exists(img) == 1 then "" else "{ext} was not built: " + fs_read_file(folder() + "/out") + fs_read_file(folder() + "/err")
+## the texts in their order; the first that is not there, "" when all are
+fn lacks(s: str, want: list[str]) -> str
+    var at_ = 0
+    for w in want
+        let p = place(s, w, at_)
+        if p < 0
+            return w
+        at_ = p + count(w)
+    ""
+fn place(s: str, w: str, i: int) -> int = if i + count(w) > count(s) then 0 - 1 else if ord_at(s, i) == ord_at(w, 0) and slice(s, i, i + count(w)) == w then i else place(s, w, i + 1)
+fn disk(name: str, st: Start) -> list[str]
+    let img = folder() + "/" + name + st.ext
+    if st.ext == ".iso"
+        return ["-cdrom", img]
+    if st.uefi == false
+        return ["-drive", "format=raw,file=" + img]
+    let esp = folder() + "/" + name + ".esp"
+    fs_mkdir(esp)
+    fs_mkdir(esp + "/EFI")
+    fs_mkdir(esp + "/EFI/BOOT")
+    fs_copy(img, esp + "/EFI/BOOT/BOOTX64.EFI")
+    ["-drive", "format=raw,file=fat:rw:" + esp]
+fn firmware(name: str, st: Start) -> list[str]
+    if st.uefi == false
+        return []
+    let vars = folder() + "/" + name + ".vars.fd"
+    fs_copy(ovmf().replace("CODE", "VARS"), vars)
+    ["-drive", "if=pflash,format=raw,readonly=on,file=" + ovmf(), "-drive", "if=pflash,format=raw,file=" + vars]
+fn started(name: str, st: Start, src: str) -> str
+    let out = folder() + "/serial"
+    let l = net_tcp_listen_addr("127.0.0.1", 0)
+    let port = net_local_port(l)
+    net_close(l)
+    fs_write_sync(out, "")
+    let more = if count(said(src, "run")) == 0 then [] else said(src, "run")[0].split(" ")
+    let args = seq_concat(firmware(name, st), seq_concat(disk(name, st), seq_concat(["-serial", "file:" + out, "-display", "none", "-no-reboot", "-net", "none", "-monitor", "tcp:127.0.0.1:{port},server,nowait"], more)))
+    let pid = (unsafe os_fork())
+    if pid == 0
+        let z = os_run_capture(qemu(), args, folder() + "/qout", folder() + "/qerr")
+        os_exit(0)
+    let want = said(src, "expects")
+    var left = "nothing"
+    for i in 0..900
+        left = lacks(fs_read_file(out), want)
+        if left == ""
+            break
+        os_sleep_ms(100)
+    let c = net_tcp_connect_addr_timeout("127.0.0.1", port, 5000)
+    net_send_str(c, "quit\n")
+    os_waitpid(pid)
+    net_close(c)
+    let all = fs_read_file(out)
+    if left != ""
+        return "`" + left + "` was not written:\n" + all + fs_read_file(folder() + "/qerr")
+    for w in said(src, "refuses")
+        if all.contains(w)
+            return "`" + w + "` was written:\n" + all
+    ""
+fn names() -> list[str]
+    let one = os_getenv("LUME_KERNEL_ONLY")
+    if one != ""
+        return [one]
+    var out = []
+    for f in hio_sort(hio_entries("tests/kernel"))
+        if f.starts_with("os_") and f.ends_with(".lume")
+            out.push(slice(f, 0, count(f) - 5))
+    out
+fn main()
+    fs_mkdir(folder())
+    var bad = 0
+    var ran = 0
+    var idle = 0
+    for n in names()
+        let src = fs_read_file("tests/kernel/{n}.lume")
+        for st in starts()
+            let e = built(n, st.ext)
+            let can = qemu() != "" and (st.uefi == false or fs_path_exists(ovmf()) == 1)
+            let r = if e != "" then e else if can then started(n, st, src) else ""
+            if r != ""
+                bad += 1
+                print "  FAILED  {n} {st.name}: {r}"
+            else if can
+                ran += 1
+                print "  ok      {n} {st.name}"
+            else
+                idle += 1
+                print "  not run {n} {st.name}: the image was built; this machine has no QEMU, or no firmware for it"
+    print "  {ran} starts, {bad} failed, {idle} not run"
+    print (if bad != 0 then "KERNEL SELFTEST: FAILED" else if idle != 0 then "KERNEL SELFTEST: SKIPPED" else "KERNEL SELFTEST: OK")
+    os_exit(if bad == 0 then 0 else 1)
+main()
