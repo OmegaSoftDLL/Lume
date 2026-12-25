@@ -31,7 +31,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 
 - 2026.51.33 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC are at 2026.51.32 = 9991786f until
   the owner runs `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.32 --back`. NOT `stable`: no battery on it, on any system.
-- IN IT: [W0013] (806, 814), lmod 817, 818, the compiler needs no stack for a long program (819), many loops over lists (803, 820), the fixtures the battery did not read (822), less memory (823, 825).
+- IN IT: [W0013] (806, 814), lmod 817, 818, the compiler needs no stack for a long program (819), many loops over lists (803, 820), the fixtures the battery did not read (822), less memory (823, 825), the warnings of a build on Linux (826).
 - THE GATE OF THE REAL PROJECTS stopped it once: 819 made three programs of LumeDesk take 27 to 45 % more memory (823), and 817 made the largest 4 % slower (825). Run `gate` before
   the long checks, and compare with `LUME_GC_HEADROOM=16M`: it shows what is alive, the usual peak moves by 20 % with the moment of a collection. A function between a loop and who
   calls it keeps its argument alive for the whole loop.

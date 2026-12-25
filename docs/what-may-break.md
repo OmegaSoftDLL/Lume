@@ -8,6 +8,7 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 
 - Nothing is refused that 2026.51.32 takes. [W0013] is a new warning: a statement such as `xs.push(4)` on a parameter or a `let` changes nothing, since `push` answers the
   new list. Write `let ys = xs.push(4)`, or make the name with `var`. `LUME_W0013=off` leaves the warning out.
+- On Linux `lume build` prints the warnings [W0100] and [W0013], which only `lume check` printed. The status of the command is the same.
 
 ## 2026.51.32
 

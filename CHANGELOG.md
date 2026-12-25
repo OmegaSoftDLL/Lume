@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 2026.51.33
 
 - [W0013]: a list, a map or a set changed by a call whose answer nothing takes (`xs.push(4)` as a statement on a parameter or a `let`, `m.total.push(3)`): the change is lost (ledger 806, 814).
-- The compiler needs about 12 % less memory for a large program (ledger 823).
+- The memory that is alive while the compiler works on the largest program of LumeDesk is 633 MB, it was 720. The peak of a build moves with the moment of a collection: from 4 % less to 12 % more in its eight programs (ledger 823).
+- `lume build` on Linux tells the warnings of the compiler ([W0100] of a `todo`, [W0013]); only `lume check` did (ledger 826).
+- Modules are joined faster in a program with many calls written `module.name` (ledger 825).
 - Many loops that fill lists in one function compile faster: 40 loops took 198 s, now 30 s. A name of a function that is also a local name somewhere (`f`) made the check of buffers work every function out again and again (ledger 803, 820).
 - A comment `## --- module X ---` or the text of the mark of lmod in a program changes nothing any more: the place of an error is right (ledger 817, 818).
 - The compiler needs no more stack for a large program than for a small one while it reads it: a source of 9.4 MB compiles with the 64 MB that macOS gives (ledger 819).
