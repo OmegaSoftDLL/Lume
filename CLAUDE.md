@@ -27,7 +27,21 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-25 (read this first; what is below is older)
+## State on 2026-12-25, morning (read this first; what is below is older)
+
+- 2026.51.33 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC are at 2026.51.32 = 9991786f until
+  the owner runs `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.32 --back`. NOT `stable`: no battery on it, on any system.
+- IN IT: [W0013] (806, 814), lmod 817, 818, the compiler needs no stack for a long program (819), many loops over lists (803, 820), the fixtures the battery did not read (822), less memory (823, 825).
+- THE GATE OF THE REAL PROJECTS stopped it once: 819 made three programs of LumeDesk take 27 to 45 % more memory (823), and 817 made the largest 4 % slower (825). Run `gate` before
+  the long checks, and compare with `LUME_GC_HEADROOM=16M`: it shows what is alive, the usual peak moves by 20 % with the moment of a collection. A function between a loop and who
+  calls it keeps its argument alive for the whole loop.
+- A WRITTEN PLAIN TYPE IS NOT CHECKED: a buffer is taken by `a: int`, and the rule of one owner looks away (821, open, for 2026.51.34; its way is in the ledger). Write bad programs too
+  when the rule is made to follow less.
+- HOW IT IS BUILT: on the Mac `/tmp/pp/all33.sh`, `trees30.sh`; here `/tmp/e2/chain546.sh HASH`, `/tmp/e2/g3go33.sh DELIVERY` (it gives the old version back when a command begins during the swap).
+- OPEN: 700 to 707, 721, 731, 741 to 743, 746, 747, 753, 762, 763, 768, 770, 788, 789, 804, 805, 807, 821, 822 (a check of the list), 824, 561, 717 (folders of LumeSCADA and LumeClaw),
+  616 / 617 / 641 / 689 (the Acer, disk full).
+
+## State on 2026-12-25, night (older)
 
 - 2026.51.32 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC follow when the owner
   runs `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.31 --back`. NOT `stable`: no battery on it, on any system.
