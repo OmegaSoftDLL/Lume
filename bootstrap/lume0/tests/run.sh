@@ -327,12 +327,12 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     bp=1
     for pr in nfib:nfib_asm bigints:bigints_asm; do
         "$ntmp/lc" $ELF_LC <"../../compiler/stage1/${pr%%:*}.src" >"$ntmp/bp.s" 2>/dev/null
-        "$ntmp/lasm" $ELF_LA <"$ntmp/bp.s" >"$ntmp/bp_l.elf" 2>/dev/null; chmod +x "$ntmp/bp_l.elf"; if [ "$_darwin" = 1 ]; then "$ntmp/lc" <"../../compiler/stage1/${pr%%:*}.src" 2>/dev/null | "$ntmp/lasm" >"$ntmp/bp_run" 2>/dev/null; else cp "$ntmp/bp_l.elf" "$ntmp/bp_run"; fi; chmod +x "$ntmp/bp_run"
+        "$ntmp/lasm" --flat $ELF_LA <"$ntmp/bp.s" >"$ntmp/bp_l.elf" 2>/dev/null; chmod +x "$ntmp/bp_l.elf"; if [ "$_darwin" = 1 ]; then "$ntmp/lc" <"../../compiler/stage1/${pr%%:*}.src" 2>/dev/null | "$ntmp/lasm" >"$ntmp/bp_run" 2>/dev/null; else cp "$ntmp/bp_l.elf" "$ntmp/bp_run"; fi; chmod +x "$ntmp/bp_run"
         $BIN asm "$ntmp/bp.s" "$ntmp/bp_o.elf" >/dev/null 2>&1
         if ! ( [ -s "$ntmp/bp_o.elf" ] && cmp -s "$ntmp/bp_l.elf" "$ntmp/bp_o.elf" && "$ntmp/bp_run" 2>/dev/null | diff -u "../../tests/conformance/stage1/${pr##*:}.expected" - >/dev/null ); then bp=0; echo "  byte-perfect mismatch: ${pr%%:*}"; fi
     done
     "$ntmp/lc" $ELF_LC <../../compiler/stage1/lumec.src >"$ntmp/bp_c.s" 2>/dev/null
-    "$ntmp/lasm" $ELF_LA <"$ntmp/bp_c.s" >"$ntmp/bp_c_l.elf" 2>/dev/null
+    "$ntmp/lasm" --flat $ELF_LA <"$ntmp/bp_c.s" >"$ntmp/bp_c_l.elf" 2>/dev/null
     $BIN asm "$ntmp/bp_c.s" "$ntmp/bp_c_o.elf" >/dev/null 2>&1
     if ! ( [ -s "$ntmp/bp_c_o.elf" ] && cmp -s "$ntmp/bp_c_l.elf" "$ntmp/bp_c_o.elf" ); then bp=0; echo "  byte-perfect mismatch: whole compiler"; fi
     if [ "$bp" = 1 ]; then ok "self-host asm: lasm ELF == lume0 asm oracle byte-for-byte (nfib, bigints, whole compiler; 0 diff)"; else bad "self-host asm: lasm ELF == lume0 asm oracle byte-for-byte (0 diff)"; fi
