@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026.51.33
+
+- [W0013]: a list, a map or a set changed by a call whose answer nothing takes (`xs.push(4)` as a statement on a parameter or a `let`, `m.total.push(3)`): the change is lost (ledger 806, 814).
+- Many loops over a list whose type is written (`a: [int]`) compile in the time of the loops, not of their square: 40 loops took 198 s, now 3.4 s (ledger 803).
+- A comment `## --- module X ---` or the text of the mark of lmod in a program changes nothing any more: the place of an error is right (ledger 817, 818).
+
 ### 2026.51.32
 
 - std/tls: `tls_open_with` and `tls_upgrade_with` take `tls_options()`; `tls_peer` and `tls_peer_chain` give the certificates of the server (LumeSCADA, ledger 808).
