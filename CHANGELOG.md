@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - std/tls speaks TLS 1.2 with a server that has nothing newer, only when `tls12: true` asks for it: ECDHE with AES-GCM or ChaCha20-Poly1305 and extended_master_secret (ledger 811).
 - `lume verify-binary --except=NAME,NAME` and `lume run-verified --except=NAME,NAME`: who checks accepts obligations by name; the badge is `verified-except` (LumeClaw, ledger 812).
 - Eight of the ten open obligations of std/deflate are proven. The kernel tries a law value by value also in a program that has a contract of its own (ledger 812).
+- `lume verify-binary --except=..` takes a program that uses std/http: the kernel reads `unsafe` before the two lane intrinsics it has an equation for, recomputes the cycles of a function that answers written texts, and reads a parameter that has the name of a value of the top of the program (ledger 756).
 - The dot of a password field is round in std/uisoft (ledger 813).
 
 ### 2026.51.31
