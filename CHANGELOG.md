@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A buffer given where a number or a text is written is [T0001]: it was a second owner that nobody saw (ledger 821).
 - `lume tv` validates a function that calls itself, also when the call is a jump back and the function has a specialized body beside the general one, and a function that reads or writes the memory of a device or a port: the same operations, on the same places, in the same order (ledger 856). Two calls of a function that is not pure arithmetic are no longer taken for one value.
+- std/cells: a program made of cells, parts with a memory of their own that answer messages, with a contract for each; one that ends is started again and takes nothing with it, and one may live in a box the system enforces (ledger 888, first part; docs/67).
+- The table of functions and lines of a program is not made right at each start: a large program opens faster (ledger 840).
 - The installer takes away the stages of a build and the launcher that an install long ago left beside the tools (ledger 824).
 
 ### 2026.51.34

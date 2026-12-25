@@ -14,12 +14,38 @@ This page is a plan. A row says "there is" only for what is in the repository; t
 
 ## The cell (888)
 
-A cell is a part of a program with a memory of its own, a list of what it may touch, and a contract for each message it takes and gives.
+A cell is a part of a program with a memory of its own, a list of what it may touch, and a contract for each message it takes and gives. The library is
+`std/cells`; the first lines of the module have all its functions.
 
-- The compiler knows the messages of every cell. A message nobody takes, or an answer of another type, is an error of `lume check`.
-- Where a cell lives is chosen when the program is built or started, and its source does not change: a lane, a process, another machine, a WebAssembly plugin.
-- A cell that breaks takes nothing with it: its supervisor starts it again, and who waited for it gets an error, never silence.
-- What a cell may touch is enforced by the system (`std/confine`), not only by the compiler.
+```lume
+use std/cells
+use std/confine
+
+type Msg = enum Add(n: int) | Total
+
+fn take(total, m) = match m
+    Add(n) => cells_reply(total + n, total + n)
+    Total  => cells_reply(total, total)
+fn kinds() = [{cells_kind("count", |z| 0, take) with gives: |m, a| a >= 0, box: confine_limits(3600000)}]
+fn go() =
+    let body = cells_open(cells_options(), kinds()) in
+    let r = cells_ask(body, "count", Add(5), 30000) in
+    let z = cells_close(body) in
+    if r.ok then str(r.v) else r.err
+
+let served = cells_main(kinds())
+print go()
+```
+
+- Where a cell lives is one field: without `box` it is a process with the rights of the program; with it, the program is started again inside a box the
+  system enforces, and reaches no file but its own folder and no network but what the box grants. A lane is a process too, so it is not a third place.
+- A cell that ends takes nothing with it: who waited gets the reason, the message is not sent again, what had not reached it goes to the next one, and that one starts from `init`.
+  What `init` holds is kept as it was at `cells_open`.
+- A message or an answer that breaks its contract is an error. What a cell says is checked word by word, and never becomes an address.
+
+Missing: the compiler does not know the messages of a cell yet. A message nobody takes, or an answer of another type, has to be an error of `lume check`;
+today the `match` of the cell finds it, while the program runs. The places "another machine" and "WebAssembly plugin" are not written either: they need a form of the messages that does not
+depend on the program (today both sides are the same program).
 
 ## A body that changes while it lives (889, 890)
 

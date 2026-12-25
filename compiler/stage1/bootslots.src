@@ -1,0 +1,229 @@
+## bootslots.src -- a disk with two places for a kernel (`lume package slots`, ledger 894): a new kernel is tried, and the one before comes
+## back by itself when the new one does not say that it started well.
+##
+## THE DISK (every number is in sectors of 512 bytes; numbers of more than a byte have their low byte first):
+##   0                 the selector, and the table of partitions
+##   1                 the state
+##   2048              place A: an image of `--target x86_64-none-raw`, as it was built
+##   2048 + SIZE       place B, the same
+##   2048 + 2 * SIZE   a FAT16 partition with EFI/BOOT/BOOTX64.EFI, for a start by UEFI, which does the same as the selector
+## THE SELECTOR says where they are: byte 408 the sector of the state, 412 place A, 416 place B, 420 how many sectors a place has, 424 the
+## eight letters LUMESLOT, 432 the version of all this (1).
+## THE STATE: byte 0 the eight letters LUMESTAT, 8 the place to start (0 or 1), 9 is 1 when the kernel there said it is good, 10 how many
+## more times it may be tried, 11 the check: the bytes 8, 9, 10 and 12 and 0xA5 put together by xor, 12 is 1 when the place before this one was given up.
+## WHAT A START DOES: a place that is good is started. One that is not, with tries left, is started after one try less was WRITTEN on the disk: a
+## kernel that stops, or a machine switched off, leaves the count as it is there. With no tries left the other place is chosen, good, with byte 12 = 1, and
+## that is written too. When the state cannot be read, or its check is wrong, place A is started; when a place has no image, the other one is.
+## WHAT THE KERNEL IS TOLD (kernel.boot_slots() reads it): in the first sector of the image, byte 260 the place that was started and one, 261 bits: 1 the
+## one before was given up, 2 this is not the place the state names, 4 the state could not be read, 8 it is good; 262 the sector of the state, 264 place A,
+## 268 place B.
+##
+## THE FIRST SECTOR OF A KERNEL IMAGE (`--target x86_64-none-raw`), which this and any other loader may count on:
+##   240 bit 0: it is on a disc of sectors of 2048; bit 1: the loader of UEFI looks for the places      242 the drive the BIOS gave
+##   244 the sector where the program begins (9 in a new image)      248 how many sectors the program has
+##   252 the address it goes to      256, 258 the width and the height of the screen asked for, or 0
+##   260 to 271 what a selector tells (above), 0 in a new image      280 the sector of the second stage, eight of them (1 in a new image)
+##   304, 308 the memory it uses besides the first MiB      510 the bytes 55 AA
+## An image for sector N of a disk has N more at 244 and at 280: that is `lume build --boot-lba N`, and what the selector does after it read the sector.
+use isoefi
+
+fn bs_le(s: str, i: int, n: int) -> int = if n == 0 then 0 else ord_at(s, i) + 256 * bs_le(s, i + 1, n - 1)
+priv fn bs_put(b: any, i: int, v: int, n: int) -> int = if n == 0 then 0 else let z = buf_set(b, i, v % 256) in bs_put(b, i + 1, v / 256, n - 1)
+priv fn bs_text(b: any, i: int, s: str) -> int = let c = buf_from_str(s) in buf_copy(b, i, c, 0, count(s))
+priv fn bs_nib(o: int) -> int = if o >= 97 then o - 87 else o - 48
+priv fn bs_hex(b: any, at0: int, s: str, i: int) -> int = if i + 1 >= count(s) then 0 else let z = buf_set(b, at0 + i / 2, bs_nib(ord_at(s, i)) * 16 + bs_nib(ord_at(s, i + 1))) in bs_hex(b, at0, s, i + 2)
+
+## "" when the text is the image of a kernel that a place can have, else what is wrong with it
+fn bs_bad(img: str) -> str =
+    if count(img) < 5120 or bs_le(img, 510, 2) != 43605 then "this is not the image of a kernel"
+    else if ord_at(img, 240) % 2 == 1 then "this image is of a disc"
+    else if (bs_le(img, 248, 4) + 9) * 512 != count(img) then "this image is cut, or longer than it says"
+    else ""
+## the image for the sector n of a disk
+fn bs_at_lba(img: str, n: int) -> str =
+    let b = buf_from_str(slice(img, 0, 512)) in
+    let z1 = bs_put(b, 244, bs_le(img, 244, 4) + n, 4) in
+    let z2 = bs_put(b, 280, bs_le(img, 280, 4) + n, 4) in
+    buf_to_str(b, 0, 512) + slice(img, 512, count(img))
+## the image whose loader of UEFI looks for the places on the disk it came from
+fn bs_marked(img: str) -> str = let b = buf_from_str(slice(img, 0, 512)) in let z = buf_set(b, 240, ord_at(img, 240) + 2) in buf_to_str(b, 0, 512) + slice(img, 512, count(img))
+fn bs_state(slot: int, good: int, tries: int) -> str =
+    let b = buf_new(512) in
+    let z1 = bs_text(b, 0, "LUMESTAT") in
+    let z2 = buf_set(b, 8, slot) in
+    let z3 = buf_set(b, 9, good) in
+    let z4 = buf_set(b, 10, tries) in
+    let z5 = buf_set(b, 11, bit_xor(bit_xor(slot, good), bit_xor(tries, 165))) in
+    buf_to_str(b, 0, 512)
+priv fn bs_part(b: any, i: int, boot: int, kind: int, first: int, n: int) -> int =
+    let z1 = buf_set(b, i, boot) in
+    let z2 = bs_put(b, i + 1, 16777214, 3) in
+    let z3 = buf_set(b, i + 4, kind) in
+    let z4 = bs_put(b, i + 5, 16777214, 3) in
+    let z5 = bs_put(b, i + 8, first, 4) in
+    bs_put(b, i + 12, n, 4)
+fn bs_selector(size: int, efi: int) -> str =
+    let b = buf_new(512) in
+    let z1 = bs_hex(b, 0, bs_code(), 0) in
+    let z2 = bs_put(b, 408, 1, 4) in
+    let z3 = bs_put(b, 412, 2048, 4) in
+    let z4 = bs_put(b, 416, 2048 + size, 4) in
+    let z5 = bs_put(b, 420, size, 4) in
+    let z6 = bs_text(b, 424, "LUMESLOT") in
+    let z7 = buf_set(b, 432, 1) in
+    let z8 = bs_part(b, 446, 128, 218, 2048, 2 * size) in
+    let z9 = bs_part(b, 462, 0, 239, 2048 + 2 * size, efi) in
+    let za = bs_put(b, 510, 43605, 2) in
+    buf_to_str(b, 0, 512)
+## the whole disk: size sectors for each place
+fn bs_disk(a: str, b: str, size: int, efi: str) -> str =
+    let fat = ie_disk(efi) in
+    bs_selector(size, count(fat) / 512) + bs_state(0, 1, 0) + ie_zeros(2046 * 512) + a + ie_zeros(size * 512 - count(a)) + b + ie_zeros(size * 512 - count(b)) + fat
+## the selector, as GNU as reads it (its bytes are below); it runs at 0x600, where it copies itself first
+##   .code16
+##   _start:
+##   cli
+##   cld
+##   xorw %ax, %ax
+##   movw %ax, %ds
+##   movw %ax, %es
+##   movw %ax, %ss
+##   movw $0x7C00, %sp
+##   movw $0x7C00, %si
+##   movw $0x0600, %di
+##   movw $256, %cx
+##   rep movsw
+##   ljmp $0, $0x0600 + (moved - _start)
+##   moved:
+##   sti
+##   movb %dl, 0x07B7
+##   movb $0, 0x07B4
+##   movl 0x0798, %eax
+##   movw $0x0800, %bx
+##   call read
+##   jc nostate
+##   cmpl $0x454D554C, 0x0800
+##   jne nostate
+##   cmpl $0x54415453, 0x0804
+##   jne nostate
+##   call sum
+##   cmpb 0x080B, %al
+##   jne nostate
+##   andb $1, 0x0808
+##   cmpb $0, 0x0809
+##   jne load
+##   cmpb $0, 0x080A
+##   je back
+##   decb 0x080A
+##   call save
+##   jnc load
+##   xorb $1, 0x0808
+##   orb $2, 0x07B4
+##   jmp load
+##   back:
+##   xorb $1, 0x0808
+##   movb $1, 0x0809
+##   movb $1, 0x080C
+##   call save
+##   jmp load
+##   nostate:
+##   movl $0, 0x0808
+##   movb $0, 0x080C
+##   movb $4, 0x07B4
+##   load:
+##   movb $2, 0x07B6
+##   one:
+##   movzbw 0x0808, %si
+##   shlw $2, %si
+##   movl 0x079C(%si), %eax
+##   movw $0x7C00, %bx
+##   call read
+##   jc other
+##   cmpw $0xAA55, 0x7DFE
+##   jne other
+##   addl %eax, 0x7D18
+##   addl %eax, 0x7CF4
+##   movb 0x0809, %ah
+##   shlb $3, %ah
+##   orb 0x080C, %ah
+##   orb 0x07B4, %ah
+##   movb 0x0808, %al
+##   incw %ax
+##   movw %ax, 0x7D04
+##   movw 0x0798, %ax
+##   movw %ax, 0x7D06
+##   movl 0x079C, %eax
+##   movl %eax, 0x7D08
+##   movl 0x07A0, %eax
+##   movl %eax, 0x7D0C
+##   movb 0x07B7, %dl
+##   ljmp $0, $0x7C00
+##   other:
+##   xorb $1, 0x0808
+##   xorb $2, 0x07B4
+##   decb 0x07B6
+##   jnz one
+##   movw $0x0E53, %ax
+##   xorw %bx, %bx
+##   int $0x10
+##   dead:
+##   hlt
+##   jmp dead
+##   sum:
+##   movb 0x0808, %al
+##   xorb 0x0809, %al
+##   xorb 0x080A, %al
+##   xorb 0x080C, %al
+##   xorb $0xA5, %al
+##   ret
+##   save:
+##   call sum
+##   movb %al, 0x080B
+##   movl 0x0798, %eax
+##   movw $0x0800, %bx
+##   movb $0x43, 0x07B5
+##   jmp disk5
+##   read:
+##   movb $0x42, 0x07B5
+##   disk5:
+##   movw $5, %bp
+##   disk1:
+##   pushl %eax
+##   pushl $0
+##   pushl %eax
+##   pushw $0
+##   pushw %bx
+##   pushl $0x00010010
+##   movw %sp, %si
+##   movb 0x07B5, %ah
+##   movb $0, %al
+##   movb 0x07B7, %dl
+##   int $0x13
+##   leaw 16(%si), %sp
+##   popl %eax
+##   jnc done
+##   pushl %eax
+##   xorw %ax, %ax
+##   movb 0x07B7, %dl
+##   int $0x13
+##   popl %eax
+##   decw %bp
+##   jnz disk1
+##   stc
+##   done:
+##   ret
+fn bs_code() -> str =
+    "fafc31c08ed88ec08ed0bc007cbe007cbf0006b90001f3a5ea1d060000fb8816b707c606b4070066a19807bb0008e81101725b66813e00084c554d45" +
+    "755066813e0408535441547545e8d0003a060b08753c8026080801803e0908007543803e0a08007415fe0e0a08e8c20073338036080801800eb40702" +
+    "eb278036080801c606090801c6060c0801e8a200eb1366c706080800000000c6060c0800c606b40704c606b607020fb6360808c1e602668b849c07bb" +
+    "007ce889007247813efe7d55aa753f660106187d660106f47c8a260908c0e4030a260c080a26b407a0080840a3047da19807a3067d66a19c0766a308" +
+    "7d66a1a00766a30c7d8a16b707ea007c000080360808018036b40702fe0eb6077594b8530e31dbcd10f4ebfda008083206090832060a0832060c0834" +
+    "a5c3e8ebffa20b0866a19807bb0008c606b50743eb05c606b50742bd05006650666a0066506a005366681000010089e68a26b507b0008a16b707cd13" +
+    "8d641066587310665031c08a16b707cd1366584d75ccf9c3"
+fn test_an_image_moves_with_its_sector() =
+    let i = ie_zeros(244) + chr(9) + ie_zeros(35) + chr(1) + ie_zeros(300) in
+    let m = bs_at_lba(i, 70000) in
+    bs_le(m, 244, 4) == 70009 and bs_le(m, 280, 4) == 70001 and count(m) == count(i) and bs_le(m, 248, 4) == 0
+fn test_the_selector_leaves_room_for_what_it_says() = count(bs_code()) <= 816 and bs_le(bs_selector(32768, 99), 416, 4) == 34816 and bs_le(bs_selector(32768, 99), 474, 4) == 99 and bs_le(bs_selector(8, 1), 510, 2) == 43605
+fn test_the_state_has_its_check() = let s = bs_state(1, 0, 2) in count(s) == 512 and slice(s, 0, 8) == "LUMESTAT" and ord_at(s, 11) == 166 and ord_at(s, 8) == 1 and ord_at(s, 10) == 2
+fn test_a_cut_image_is_refused() = bs_bad("MZ") != "" and bs_bad(ie_zeros(6000)) != ""
