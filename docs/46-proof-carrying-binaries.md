@@ -78,6 +78,12 @@ runs) and in `assumed.not_proven`; the certificate says `"ok":false` and `verify
 with 0 when every open obligation is of a module of the library of Lume, and names them; with 3 when one is of the program (the file or a module of its own),
 has a counterexample, or `--tv` refused the translation.
 
+Who checks can accept obligations by name: `lume verify-binary --except=NAME,NAME BIN` and `lume run-verified --except=NAME,NAME BIN [args]`. The
+rest is checked as always, and the program still checks the accepted ones when it runs. The answer does not call the binary verified: `"badge":"verified-except"`,
+`"excepted":[..]`, `"kernel_verified":false`. An obligation that is not named and not proven, or one that has a counterexample, is refused. `verify-tree` has no
+such option. A program that uses std/http, and so std/deflate, has two obligations of this kind, which say that `inflate` gives back all the bytes
+`deflate` took: `--except=inflate_gives_the_bytes_of_the_stream,deflate_stands_for_its_input`.
+
 ## The four phases (all implemented)
 
 1. **Constant-time certified** — `verify-binary` reports `constant_time_fns` (the program's `ct_` functions, which by

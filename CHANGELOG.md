@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026.51.32
+
+- std/tls: `tls_open_with` and `tls_upgrade_with` take `tls_options()`; `tls_peer` and `tls_peer_chain` give the certificates of the server (LumeSCADA, ledger 808).
+- std/crl: lists of revoked certificates (RFC 5280), for the client (`crls`), for std/tlsd (`tlsd_crls`) and for std/httpd (`clients_crl`, read again while it serves) (ledger 809).
+- std/ocsp: the answer of the authority that a server brings with its certificate (OCSP stapling), asked for with `staple` and given with `tlsd_staple` and `httpd_cert_stapled` (ledger 810).
+- std/tls speaks TLS 1.2 with a server that has nothing newer, only when `tls12: true` asks for it: ECDHE with AES-GCM or ChaCha20-Poly1305 and extended_master_secret (ledger 811).
+- `lume verify-binary --except=NAME,NAME` and `lume run-verified --except=NAME,NAME`: who checks accepts obligations by name; the badge is `verified-except` (LumeClaw, ledger 812).
+- Eight of the ten open obligations of std/deflate are proven. The kernel tries a law value by value also in a program that has a contract of its own (ledger 812).
+- The dot of a password field is round in std/uisoft (ledger 813).
+
 ### 2026.51.31
 
 - [C0009] looks at every read and write of memory at a place that a secret tells, not only at `at` and `slice` (ledger 754).

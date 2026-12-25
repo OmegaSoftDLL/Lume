@@ -4,6 +4,17 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes only. When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.51.32
+
+Since 2026.51.31.
+
+- std/tls has new names: `tls_options`, `tls_open_with`, `tls_upgrade_with`, `tls_peer`, `tls_peer_chain`, `tls_version`. A program that imports it and has a function of the same name writes which one it means ([W0003]). What was there does what it did: no list, no OCSP and no TLS 1.2 unless `tls_options` asks.
+- The text of the refusals with the alerts 40 and 70 names the option of TLS 1.2 now. A program that compares the whole text of `err` looks at its beginning.
+- std/tlsd has `tlsd_crls` and `tlsd_staple`; std/httpd has `httpd_cert_stapled` and the option `clients_crl`. The options of httpd come from `httpd_options` and a certificate from `httpd_cert`: a program that wrote the record `{cert: .., key: ..}` by itself uses `httpd_cert(cert, key)`.
+- std/crl, std/ocsp and std/tls12 are new modules. A file of a program with one of these names is found first by `use crl`, as always; `use std/crl` is the one of the library.
+- `inflate_buf_max` of std/deflate has no `ensures` of its own: what it said (no more than `max_out` bytes when `ok` is 1) is proven in `ib_fits`, through which each answer goes. A contract of a program that was proven from that `ensures` is checked when the program runs.
+- `lume verify-binary` answers as before; `--except=` is new.
+
 ## 2026.51.31
 
 Since 2026.51.30.

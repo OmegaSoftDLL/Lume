@@ -372,6 +372,9 @@ file now:
 | `mesh` | experimental | tests/conformance/stage1/semantic_mesh/gate.src (run.sh); `lume mesh` in cmdaudit_selftest |
 | `wire` | experimental | NEW `wire_ok.src`: 221 passed, 0 failed, 24 skipped with its imports (Windows) |
 | `tlsrec` | experimental | NEW `tlsrec_ok.src`: 11 passed (Windows) |
+| `tls12` | experimental | NEW `tls12_ok.src`: 6 passed (Windows), against Node |
+| `crl` | experimental | NEW `crl_ok.src`: 15 passed (Windows) |
+| `ocsp` | experimental | NEW `ocsp_ok.src`: 11 passed (Windows), against Node |
 | `h2wire` | experimental | NEW `h2wire_ok.src`: 39 passed with its imports (Windows) |
 
 The files of the first 17 rows were found by reading; only the three new files were run for this audit.

@@ -129,6 +129,17 @@ of a client (extended key usage); its signature over the handshake is checked (E
 lets a client without one in too. `httpd_client_cert(q)` is the certificate the client gave (DER, `x509_parse` of `tlspki` reads it), ""
 when it gave none. A client in Lume gives its own with `tls_identity(cert, key)` and `tls_open_id` / `tls_upgrade_id`.
 
+Certificates taken back before their end: the option `clients_crl` names a PEM file with the lists of revoked certificates (CRL) of those
+authorities, all of them in one file. Every certificate of the chain of a client, below the root, then needs a current list of the authority
+that made it: signed by it, begun, and before its next update. A certificate that is in the list is refused, and so is one whose authority has
+no current list, since what is not known is not good. The file is read again within 5 seconds of a change; one that cannot be read leaves the
+old lists in place, which count until their next update. A connection that is already open is not cut when the list changes. HTTP/3 has the same.
+
+The answer of the authority about the certificate of the server (OCSP stapling): `httpd_cert_stapled(chain, key, file)` in the place of
+`httpd_cert(chain, key)`. The file is what `openssl ocsp -issuer int.pem -cert cert.pem -url .. -respout file` writes; somebody (a timer of the
+system) writes it again before it ends, and the server reads it within 5 seconds. A client that asks for it gets it. A file that is not there, is
+about another certificate, says "revoked" or has ended is not sent: a line on the standard error tells it when the file is read, and the site goes on.
+
 - TLS 1.3 only, with ChaCha20-Poly1305 or AES-128-GCM and X25519MLKEM768 (and the two other hybrid groups with ML-KEM), X25519 or P-256. Every browser since 2020 has it; an older client gets the alert
   that says so. Session tickets and early data are not there.
 - A browser chooses HTTP/2 by itself (ALPN). Without TLS, HTTP/2 is for a client that knows it beforehand, as a proxy or
