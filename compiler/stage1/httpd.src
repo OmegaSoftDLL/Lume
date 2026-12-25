@@ -24,7 +24,8 @@
 ##                                      by the server itself; with tls or alone),
 ##                                      clients (a PEM file of the authorities whose certificates of clients are taken: TLS with a
 ##                                      certificate on both sides; "": none is asked for; read once, at the start), clients_required (1; 0: a client without one comes in
-##                                      too), http2 (1; 0: only HTTP/1.1),
+##                                      too), clients_crl (a PEM file with the lists of revoked certificates of those authorities, read again when it changes; every
+##                                      certificate of a client then needs a current list: docs/51-http-server.md; "": none is looked at), http2 (1; 0: only HTTP/1.1),
 ##                                      http3 (0; 1: HTTP/3 too, on the UDP port of the same number; needs tls or acme),
 ##                                      stack (256 MiB: the memory that calls inside calls may take in a process; a request that goes past it
 ##                                      ends its process, which is started again),
@@ -68,6 +69,7 @@ use redact
 use observe
 use supervise
 use tlsd
+use crl
 use quic
 use quicwire
 use h3wire
@@ -300,7 +302,7 @@ fn httpd_obs(q) = match q.ob
     Nil        => ctfail("httpd: the options have no obs: [obs_new(name)]\n")
     Cons(h, t) => h
 fn httpd_app(routes, uses) = {routes: routes, uses: uses}
-fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, procs: 1, load: buf_new(8), body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, backlog: 4096, drain: 10000, stack: 268435456, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0, obs: Nil, linger: 0, tls: Nil, acme: Nil, clients: "", clients_required: 1, http2: 1, http3: 0, q: Nil, down: buf_new(3), next: "", from: Nil, hub: Nil, wks: Nil}
+fn httpd_options(ip, port) = {ip: ip, port: port, workers: 0, procs: 1, load: buf_new(8), body: 1048576, head: 32768, wait: 20000, idle: 60000, conns: 10000, backlog: 4096, drain: 10000, stack: 268435456, gzip: 1, log: 1, setup: fn(k) => 0, ready: fn(p) => 0, obs: Nil, linger: 0, tls: Nil, acme: Nil, clients: "", clients_required: 1, clients_crl: "", http2: 1, http3: 0, q: Nil, down: buf_new(3), next: "", from: Nil, hub: Nil, wks: Nil}
 fn httpd_cert(cert, key) = {cert: cert, key: key}
 fn httpd_secure(q) = q.secure
 ## the certificate the client gave (DER: x509_parse reads it), "" when it gave none
@@ -540,7 +542,15 @@ fn hd_gone2(s, c) =
     hd_listen({g with cs: hd_mset(g.cs, c.fd, Nil), ss: if g.ss == Nil then Nil else hd_mset(g.ss, c.fd, Nil), n: g.n - 1})
 ## --- TLS: t is [] or [the state of tlsd], wq what must go out before anything else and did not fit yet. The answer stays as it is
 ## in `out` and is sealed as the client takes it. The end of TLS is said only where the answer is whole: a cut is seen as a cut.
-fn hd_tlsnew(s) = let ac = s.o.acme in let t0 = tlsd_new(s.keys, hd_protos(s.o)) in let t = (if ac == Nil then t0 else tlsd_prove(t0, fn(name) => hd_proof(ac, name))) in if s.o.clients == "" then t else tlsd_ask(t, s.ca, s.o.clients_required == 1)
+fn hd_tlsnew(s) = let ac = s.o.acme in let t0 = tlsd_new(s.keys, hd_protos(s.o)) in let t = (if ac == Nil then t0 else tlsd_prove(t0, fn(name) => hd_proof(ac, name))) in hd_ask(s, t)
+## the certificate of the client, when the options ask for one
+fn hd_ask(s, t) =
+    if s.o.clients == "" then
+        t
+    else
+        let a = tlsd_ask(t, s.ca, s.o.clients_required == 1) in
+        if s.o.clients_crl == "" then a else tlsd_crls(a, s.crl)
+fn hd_crl(o) = if o.clients_crl == "" then {ok: 1, err: "", lists: Nil} else crl_read([fs_read_file(o.clients_crl)])
 fn hd_bye(c) = if c.t == Nil or c.wq != "" then 0 else let x = tlsd_end(c.t[0]) in if x.out == "" then 0 else net_send_some(c.fd, x.out)
 fn hd_ctl(s, c, bytes) = if bytes == "" then c else if c.wq != "" then {c with wq: c.wq + bytes} else hd_ctlgo(s, {c with wq: bytes})
 fn hd_ctlgo(s, c) =
@@ -580,7 +590,7 @@ fn hd_ackeys(acs) = match acs
 fn hd_acstamp(acs) = match acs
     Nil        => ""
     Cons(h, t) => str(fs_mtime_ns(h.file)) + " " + hd_acstamp(t)
-fn hd_stamp(o) = hd_kstamp(o.tls) + hd_acstamp(o.acme)
+fn hd_stamp(o) = hd_kstamp(o.tls) + hd_acstamp(o.acme) + (if o.clients_crl == "" then "" else str(fs_mtime_ns(o.clients_crl)))
 fn hd_proof(acs, name) = match acs
     Nil        => Nil
     Cons(h, t) => let f = h.proof in let k = f(name) in if k == Nil then hd_proof(t, name) else k
@@ -591,7 +601,10 @@ fn hd_rekeys(s) =
     else
         let k = hd_allkeys(s.o) in
         let z = (if k.err == "" then hd_say(s, "the certificates are read again") else hd_say(s, "the old certificates stay: " + k.err)) in
-        {s with klook: s.now + 5000, kat: w, keys: if k.err == "" then k.ks else s.keys}
+        ## lists that cannot be read do not take the place of those that were: these go on until their next update passes, and then nobody enters
+        let c = hd_crl(s.o) in
+        let y = (if c.ok == 1 then 0 else hd_say(s, "the old lists of revoked certificates stay: " + c.err)) in
+        {s with klook: s.now + 5000, kat: w, keys: if k.err == "" then k.ks else s.keys, crl: if c.ok == 1 then c.lists else s.crl}
 fn hd_protos(o) = if o.http2 == 1 then ["h2", "http/1.1"] else ["http/1.1"]
 fn hd_ish2(c) = if c.t == Nil then false else let t = c.t[0] in t.alpn == "h2"
 
@@ -1277,7 +1290,7 @@ fn hq_begin(s, qs, h, od, d, ip, port) =
         s
     else
         let t0 = tlsd_new(s.keys, ["h3"]) in
-        let t = (if s.o.clients == "" then t0 else tlsd_ask(t0, s.ca, s.o.clients_required == 1)) in
+        let t = hd_ask(s, t0) in
         let q = qc_new({me: me, key: h.dcid, first: if od == "" then h.dcid else od, retry: if od == "" then "" else h.dcid, peer: h.scid, ip: ip, port: port, proven: od != "", t: t, reset: qc_reset_token(qs.key, me), idle: s.o.idle}, hq_us()) in
         let c = {hd_conn(k, s.now + s.o.wait) with st: 6, who: ip, z: [{q: q, ctl: 0 - 1, un: Nil, rd: Nil, seen: false, bye: false, at: s.now, due: 0, next: 0, half: od == "", iws: 0}]} in
         hq_heard({s with n: s.n + 1, half: if od == "" then s.half + 1 else s.half, qi: hd_mset(s.qi, hq_num(h.dcid), [{cid: h.dcid, k: k}])}, c, d, ip, port)
@@ -1875,7 +1888,7 @@ fn hd_serve(o, app, l, pipe, k) =
     let sec = os_unix_time() in
     let wk = (if o.hub == Nil then 0 - 1 else hw_nth(o.wks, k)) in
     let wa = (if wk < 0 then 0 else epoll_add(ep, wk, wk, 1) + __lume_sh_store((o.hub[0]).mem, 9 + 3 * k, 0) + __lume_sh_store((o.hub[0]).mem, 10 + 3 * k, 0)) in
-    hd_loop({wsf: Nil, hr: 0 - 1, hn: 0, wk: wk, k: k, u: u, ui: ui, qi: Nil, qh: Nil, half: 0, o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, due: false, ticks: false, sec: sec, date: hd_date(sec), top: hd_top(o, hd_date(sec)), env: env, paused: false, way: 0, most: 1, stop: false, grace: 0, end: 0, again: 0 - 1, keys: (hd_allkeys(o)).ks, kat: hd_stamp(o), klook: 0, ca: if o.clients == "" then Nil else tlsd_roots(fs_read_file(o.clients))})
+    hd_loop({wsf: Nil, hr: 0 - 1, hn: 0, wk: wk, k: k, u: u, ui: ui, qi: Nil, qh: Nil, half: 0, o: o, app: app, l: l, pep: pep, ep: ep, ev: buf_new(768), rb: buf_new(65536), cs: Nil, ss: Nil, n: 0, now: hd_ms(), sweep: 0, due: false, ticks: false, sec: sec, date: hd_date(sec), top: hd_top(o, hd_date(sec)), env: env, paused: false, way: 0, most: 1, stop: false, grace: 0, end: 0, again: 0 - 1, keys: (hd_allkeys(o)).ks, kat: hd_stamp(o), klook: 0, ca: if o.clients == "" then Nil else tlsd_roots(fs_read_file(o.clients)), crl: (hd_crl(o)).lists})
 
 ## --- WebSocket (RFC 6455) on a route: HTTP/1.1, plain or under TLS; st 8 -----------------------------------------------------------
 ## c.w: [{h (what the program gave), rd (the reader of std/websocket), heard (when something came), pinged (when a ping went that has no answer yet; 0: none),
@@ -2531,15 +2544,18 @@ fn hd_reborn(o, app, l, p, w) =
 ## the authorities of the certificates of clients: a PEM file, and only with tls
 fn hd_clients_err(o) =
     if o.clients == "" then
-        ""
+        (if o.clients_crl == "" then "" else "clients_crl without clients: no certificate is asked for")
     else if not hd_istls(o) then
         "certificates of clients need tls"
     else if not fs_path_exists(o.clients) then
         "no file " + o.clients
     else if tlsd_roots(fs_read_file(o.clients)) == Nil then
         "no certificate in " + o.clients + ": the PEM file of the authorities is expected"
+    else if o.clients_crl != "" and not fs_path_exists(o.clients_crl) then
+        "no file " + o.clients_crl
     else
-        ""
+        let c = hd_crl(o) in
+        if c.ok == 1 then "" else o.clients_crl + ": " + c.err
 fn httpd_run(opts, app) =
     let t = os_getenv("LUME_HTTPD_TAKE") in
     let free = su_mine(os_getenv("LUME_SUPERVISOR")) == "" in
