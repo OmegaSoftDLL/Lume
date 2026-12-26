@@ -10,6 +10,8 @@ Since 2026.51.34.
 
 - [T0001] a buffer given where a number, a text or a truth value is written is refused: `fn f(a: int) = a` with `f(buf_new(4))`, `let n: int = b`, also through a function without types, a field or a closure. It compiled, and what came back was a second name of the buffer that the rule of one owner did not see. Write the type of what it is (`a: buf`), or leave the type out. A number that stands beside a buffer in a record is a number, as before.
 - `lume tv` tells more functions `validated` or `rejected` that it told `unsupported`: those that call themselves, and those that read or write a device. A script that counts the unsupported ones finds fewer.
+- Kernels with threads: `mem.turns`, `mem.within` and `mem.settle` give memory back after `kernel.ctx_new`; `mem.settle` stopped the kernel there. An address of a value that a kernel keeps as a number in memory that is not its own (a page, a device) does not hold the value, as it never did without threads.
+- The first sector of a kernel image has a written format now (the top of std/bootslots.src). It had changed in 2026.51.34 without a word here: the sector where the program begins is at byte 244 and the one of the second stage at byte 280.
 
 ## 2026.51.34
 

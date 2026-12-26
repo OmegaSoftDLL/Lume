@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - std/cells: a program made of cells, parts with a memory of their own that answer messages, with a contract for each; one that ends is started again and takes nothing with it, and one may live in a box the system enforces (ledger 888, first part; docs/67).
 - The table of functions and lines of a program is not made right at each start: a large program opens faster (ledger 840).
 - The installer takes away the stages of a build and the launcher that an install long ago left beside the tools (ledger 824).
+- Kernels (LumeOS): memory is given back with threads alive, and after each call of a user's program (ledger 908); a kernel of some sizes did not start, because its own code lost the right to run while the page tables were made (ledger 909); `lume package slots` makes a disk with two places for a kernel, a count of tries and the way back, by BIOS and by UEFI, and `lume build --boot-lba N` (ledger 894).
+- `asm` and lasm know the instructions a kernel asks for that they refused, in all the usual forms (822 forms compared byte for byte with GNU as); numbers in hexadecimal, `.byte`, and more than one name after `clobber` (ledger 902).
 
 ### 2026.51.34
 
