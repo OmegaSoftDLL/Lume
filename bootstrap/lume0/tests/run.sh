@@ -1445,7 +1445,9 @@ cert = json.loads(pathlib.Path(sys.argv[2]).read_text())
 expected_source = "sha256:" + hashlib.sha256(raw).hexdigest()
 terms = json.dumps(cert["proof_terms"], ensure_ascii=False, separators=(",", ":"))[1:-1]
 obligations = json.dumps(cert["obligations"], ensure_ascii=False, separators=(",", ":"))[1:-1]
-expected_cert = "sha256:" + hashlib.sha256((expected_source + "|" + terms + "|" + obligations).encode()).hexdigest()
+assumed = json.dumps(cert["assumed"], ensure_ascii=False, separators=(",", ":"))
+assert cert["hash_version"] == 2
+expected_cert = "sha256:" + hashlib.sha256(("lume-certificate-v2|" + expected_source + "|" + terms + "|" + obligations + "|" + assumed).encode()).hexdigest()
 assert cert["source_hash"] == expected_source
 assert cert["certificate_hash"] == expected_cert
 PY
@@ -1459,7 +1461,7 @@ PY
     # (b) Forged certificate claiming `"status":"proven"` on a false QF_LIA obligation `(implies (and (>= ticks 0)) (>= (- 10 ticks) 0))`
     #     or false nonlinear `(implies (and) (> (* x x) 0))` (fails at x=0) — even if we recompute or bypass the hash, `lcert`'s
     #     independent solver must reject the proof term:
-    printf 'fn forged_false() = lcert_verify_artifact("{\\"source_hash\\":\\"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\\",\\"certificate_hash\\":\\"" + lc_sha256("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|{\\"name\\":\\"bad_fn\\",\\"kind\\":\\"contract\\",\\"term\\":\\"(implies (and (>= x 0)) (>= (- 10 x) 0))\\",\\"checked\\":true}|{\\"name\\":\\"bad_fn\\",\\"kind\\":\\"contract\\",\\"status\\":\\"proven\\",\\"obligation\\":\\"(>= x 0) => (>= (- 10 x) 0)\\",\\"counterexample\\":\\"\\"}") + "\\",\\"proof_terms\\":[{\\"name\\":\\"bad_fn\\",\\"kind\\":\\"contract\\",\\"term\\":\\"(implies (and (>= x 0)) (>= (- 10 x) 0))\\",\\"checked\\":true}],\\"obligations\\":[{\\"name\\":\\"bad_fn\\",\\"kind\\":\\"contract\\",\\"status\\":\\"proven\\",\\"obligation\\":\\"(>= x 0) => (>= (- 10 x) 0)\\",\\"counterexample\\":\\"\\"}]}")\nfn forged_nonlin() = lcert_verify_artifact("{\\"source_hash\\":\\"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\\",\\"certificate_hash\\":\\"" + lc_sha256("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad|{\\"name\\":\\"sq\\",\\"kind\\":\\"contract\\",\\"term\\":\\"(implies (and) (> (* x x) 0))\\",\\"checked\\":true}|{\\"name\\":\\"sq\\",\\"kind\\":\\"contract\\",\\"status\\":\\"proven\\",\\"obligation\\":\\"=> (> (* x x) 0)\\",\\"counterexample\\":\\"\\"}") + "\\",\\"proof_terms\\":[{\\"name\\":\\"sq\\",\\"kind\\":\\"contract\\",\\"term\\":\\"(implies (and) (> (* x x) 0))\\",\\"checked\\":true}],\\"obligations\\":[{\\"name\\":\\"sq\\",\\"kind\\":\\"contract\\",\\"status\\":\\"proven\\",\\"obligation\\":\\"=> (> (* x x) 0)\\",\\"counterexample\\":\\"\\"}]}")\nprint forged_false()\nprint forged_nonlin()\n' >"$ntmp/p5_forged_tail.src"
+    printf 'fn forged_false() = lcert_verify_artifact(sbt_v2("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "{\\"name\\":\\"bad_fn\\",\\"kind\\":\\"contract\\",\\"term\\":\\"(implies (and (>= x 0)) (>= (- 10 x) 0))\\",\\"checked\\":true}", "{\\"name\\":\\"bad_fn\\",\\"kind\\":\\"contract\\",\\"status\\":\\"proven\\",\\"obligation\\":\\"(>= x 0) => (>= (- 10 x) 0)\\",\\"counterexample\\":\\"\\"}", 1, 0))\nfn forged_nonlin() = lcert_verify_artifact(sbt_v2("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "{\\"name\\":\\"sq\\",\\"kind\\":\\"contract\\",\\"term\\":\\"(implies (and) (> (* x x) 0))\\",\\"checked\\":true}", "{\\"name\\":\\"sq\\",\\"kind\\":\\"contract\\",\\"status\\":\\"proven\\",\\"obligation\\":\\"=> (> (* x x) 0)\\",\\"counterexample\\":\\"\\"}", 1, 0))\nprint forged_false()\nprint forged_nonlin()\n' >"$ntmp/p5_forged_tail.src"
     sed '/^print /d' ../../compiler/stage1/lcert.src | cat - "$ntmp/p5_forged_tail.src" >"$ntmp/p5_forged_test.src"
     LUME_BIN_DIR="$ntmp" ../../lume run "$ntmp/p5_forged_test.src" >"$ntmp/p5_forged.out" 2>/dev/null || true
     LUME_BIN_DIR="$ntmp" ../../lume mcp ../../compiler/stage1/phase5_sys_ok.src </dev/null >"$ntmp/p5_mcp.json" 2>/dev/null || true
@@ -1641,7 +1643,7 @@ EOF
     LUME_BIN_DIR="$ntmp" ../../lume build "$ntmp/p33_app.src" -o "$ntmp/p33_plain.elf" 2>"$ntmp/p33_build.err"
     LUME_BIN_DIR="$ntmp" ../../lume build --protect hardened --lsym "$ntmp/p33.lsym" "$ntmp/p33_app.src" -o "$ntmp/p33_hard.elf" 2>>"$ntmp/p33_build.err"
     LUME_BIN_DIR="$ntmp" ../../lume build --protect max "$ntmp/p33_app.src" -o "$ntmp/p33_max.elf" 2>>"$ntmp/p33_build.err"
-    if [ "$p33bsec" = 3 ] && [ ! -s "$ntmp/p33_bad_sec.s" ] && grep -q "\[W0001\]" "$ntmp/p33_bad_sec.err" && grep -q '"code":"W0001"' "$ntmp/p33_bad_sec.json" && [ -x "$ntmp/p33_plain.elf" ] && [ -x "$ntmp/p33_hard.elf" ] && [ -x "$ntmp/p33_max.elf" ] && [ "$("$ntmp/p33_plain.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && [ "$("$ntmp/p33_hard.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && [ "$("$ntmp/p33_max.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && grep -a -q "PROPRIETARY_FORMULA_SECRET:" "$ntmp/p33_plain.elf" && ! grep -a -q "PROPRIETARY_FORMULA_SECRET:" "$ntmp/p33_hard.elf" && ! grep -a -q "lume: runtime contract violation" "$ntmp/p33_hard.elf" && grep -q '"format":"lume-lsym-v1"' "$ntmp/p33.lsym" && grep -q '"symbol":"compute_license"' "$ntmp/p33.lsym" && grep -q '"code":"E#1"' "$ntmp/p33.lsym" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/protect.src 2>/dev/null | passed_least 5; then ok "phase-5 P33 (#188, docs/06): software protection W1-W5 ([W0001], std.secret, .lsym sidecar, .rodata string encryption, MBA/CFF/VM/seal/whitebox)"; else bad "phase-5 P33 (#188, docs/06): software protection W1-W5"; cat "$ntmp/p33_bad_sec.err" "$ntmp/p33_bad_sec.json" "$ntmp/p33_build.err" "$ntmp/p33.lsym" 2>/dev/null; fi
+    if [ "$p33bsec" = 3 ] && [ ! -s "$ntmp/p33_bad_sec.s" ] && grep -q "\[W0001\]" "$ntmp/p33_bad_sec.err" && grep -q '"code":"W0001"' "$ntmp/p33_bad_sec.json" && [ -x "$ntmp/p33_plain.elf" ] && [ -x "$ntmp/p33_hard.elf" ] && [ -x "$ntmp/p33_max.elf" ] && [ "$("$ntmp/p33_plain.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && [ "$("$ntmp/p33_hard.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && [ "$("$ntmp/p33_max.elf")" = "PROPRIETARY_FORMULA_SECRET:50" ] && grep -a -q "PROPRIETARY_FORMULA_SECRET:" "$ntmp/p33_plain.elf" && ! grep -a -q "PROPRIETARY_FORMULA_SECRET:" "$ntmp/p33_hard.elf" && ! grep -a -q "lume: runtime contract violation" "$ntmp/p33_hard.elf" && grep -q '"format":"lume-lsym-v1"' "$ntmp/p33.lsym" && grep -q '"symbol":"compute_license"' "$ntmp/p33.lsym" && grep -Eq '"code":"E#[0-9]{6}"' "$ntmp/p33.lsym" && LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/protect.src 2>/dev/null | passed_least 5; then ok "phase-5 P33 (#188, docs/06): software protection W1-W5 ([W0001], std.secret, .lsym sidecar, .rodata string encryption, MBA/CFF/VM/seal/whitebox)"; else bad "phase-5 P33 (#188, docs/06): software protection W1-W5"; cat "$ntmp/p33_bad_sec.err" "$ntmp/p33_bad_sec.json" "$ntmp/p33_build.err" "$ntmp/p33.lsym" 2>/dev/null; fi
     # Track D4 (#214): durable on-disk WAL persistence (open+flock+write+fsync+close, cross-process crash recovery,
     # mid-write truncation rejection, concurrent multi-process access, negative tamper detection), versioned time-travel,
     # money[CCY] unit-typed currency, and @soa columnar layout:
@@ -1777,7 +1779,7 @@ EOF
     printf 'fn f(x: int) -> int\n  requires x > 0\n  requires x < 0\n  ensures result == 99\n  = 1\n' >"$ntmp/ec_empty.src"
     printf 'fn f(x: int) -> int\n  requires x > 0\n  requires x < 2\n  ensures result == x\n  = 1\n' >"$ntmp/ec_narrow.src"
     printf 'fn f(x: int) -> int\n  ensures result == result\n  = x\n' >"$ntmp/ec_vac.src"
-    printf '%s' '{"ok":true,"kernel_verified":true,"kernel_id":"lume-minimal-kernel-v1","source_hash":"sha256:d9bfb0badb37aadedcf9c29117f4eaf64b026da2536523abbb0b6c3635bcf1b8","certificate_hash":"sha256:a88ae0592115d0a6d0b87946b4f0569ef3afe37fad8ab419d60f108709f21490","proven_count":1,"budget_checked_count":0,"total_obligations":1,"proof_terms":[{"name":"f","kind":"contract","term":"(implies (and (> x 0) (< x 0)) (== 1 99))","params":"x","checked":true}],"obligations":[{"name":"f","kind":"contract","status":"proven","obligation":"(> x 0) (< x 0) => (== result 99)","counterexample":""}]}' >"$ntmp/ec_forged.cert"
+    printf '%s' '{"ok":true,"hash_version":2,"source_hash":"sha256:d9bfb0badb37aadedcf9c29117f4eaf64b026da2536523abbb0b6c3635bcf1b8","certificate_hash":"sha256:ee1b863a555f4fb667ac1efb9a4d8ba33377c1f2193f2d1d23ffdbd99c0d1999","proven_count":1,"budget_checked_count":0,"total_obligations":1,"proof_terms":[{"name":"f","kind":"contract","term":"(implies (and (> x 0) (< x 0)) (== 1 99))","params":"x","checked":true}],"obligations":[{"name":"f","kind":"contract","status":"proven","obligation":"(> x 0) (< x 0) => (== result 99)","counterexample":""}],"assumed":{"count":0,"extern":[],"foreign":[],"unsafe":[],"builtins":[],"not_proven":[],"budgets":[],"expansion":[]}}' >"$ntmp/ec_forged.cert"
     LUME_BIN_DIR="$ntmp" ../../lume prove "$ntmp/ec_empty.src" >"$ntmp/ec_p.out" 2>&1; _ecp=$?
     LUME_BIN_DIR="$ntmp" ../../lume certify "$ntmp/ec_empty.src" >"$ntmp/ec_c.out" 2>&1; _ecc=$?
     LUME_BIN_DIR="$ntmp" ../../lume verify-cert "$ntmp/ec_forged.cert" >"$ntmp/ec_k.out" 2>&1
@@ -1823,9 +1825,9 @@ EOF
             _qemu_ok=1
         fi
     fi
-    if ! command -v qemu-system-x86_64 >/dev/null 2>&1 && [ "$_krn_syscalls" = "0" ] && grep -q '^[[:space:]]*\.kernel$' "$ntmp/kernel_qemu.s" && grep -q 'iretq' "$ntmp/kernel_qemu.s" && grep -q 'lidt ' "$ntmp/kernel_qemu.s" && grep -q '__isr_pf_14:' "$ntmp/kernel_qemu.s" && grep -q 'cpu_smp_boot_ap:' "$ntmp/kernel_qemu.s" && grep -q '__cpu_ctx_switch:' "$ntmp/kernel_qemu.s" && [ -s "$ntmp/lume_os.img" ]; then
+    if ! command -v qemu-system-x86_64 >/dev/null 2>&1 && [ "$_krn_syscalls" = "0" ] && grep -Eq '^[[:space:]]*\.kernel( |$)' "$ntmp/kernel_qemu.s" && grep -q 'iretq' "$ntmp/kernel_qemu.s" && grep -q 'lidt ' "$ntmp/kernel_qemu.s" && grep -q '__isr_pf_14:' "$ntmp/kernel_qemu.s" && grep -q 'cpu_smp_boot_ap:' "$ntmp/kernel_qemu.s" && grep -q '__cpu_ctx_switch:' "$ntmp/kernel_qemu.s" && [ -s "$ntmp/lume_os.img" ]; then
         skip "phase-5 K0-K9 (#227) & SMP (#193): the zero-syscall kernel image compiles and assembles; booting it needs qemu-system-x86_64"
-    elif [ "$_krn_syscalls" = "0" ] && grep -q '^[[:space:]]*\.kernel$' "$ntmp/kernel_qemu.s" && grep -q 'iretq' "$ntmp/kernel_qemu.s" && grep -q 'lidt ' "$ntmp/kernel_qemu.s" && grep -q '__isr_pf_14:' "$ntmp/kernel_qemu.s" && grep -q 'cpu_smp_boot_ap:' "$ntmp/kernel_qemu.s" && grep -q '__cpu_ctx_switch:' "$ntmp/kernel_qemu.s" && [ "$_qemu_ok" = "1" ]; then ok "phase-5 K0-K9 (#227) & SMP (#193): @freestanding zero-syscall x86-64 SMP kernel (lume_os.img) boots on qemu-system-x86_64 -smp 2 with live 4-level MMU paging, no-double-map, hardware #PF vector 14 (%cr2 demand paging), 8259A PIC + 8254 PIT IRQ 0 timer (sti;hlt), APIC INIT-SIPI-SIPI 2-core SMP, and 2-task context switch + ring IPC"; else bad "phase-5 K0-K9 (#227) & SMP (#193): bare-metal x86-64 SMP kernel image in QEMU (syscalls=$_krn_syscalls, qemu_ok=$_qemu_ok)"; cat "$ntmp/kernel_qemu.err" "$ntmp/qemu_serial.out" "$ntmp/qemu_serial.err" 2>/dev/null; fi
+    elif [ "$_krn_syscalls" = "0" ] && grep -Eq '^[[:space:]]*\.kernel( |$)' "$ntmp/kernel_qemu.s" && grep -q 'iretq' "$ntmp/kernel_qemu.s" && grep -q 'lidt ' "$ntmp/kernel_qemu.s" && grep -q '__isr_pf_14:' "$ntmp/kernel_qemu.s" && grep -q 'cpu_smp_boot_ap:' "$ntmp/kernel_qemu.s" && grep -q '__cpu_ctx_switch:' "$ntmp/kernel_qemu.s" && [ "$_qemu_ok" = "1" ]; then ok "phase-5 K0-K9 (#227) & SMP (#193): @freestanding zero-syscall x86-64 SMP kernel (lume_os.img) boots on qemu-system-x86_64 -smp 2 with live 4-level MMU paging, no-double-map, hardware #PF vector 14 (%cr2 demand paging), 8259A PIC + 8254 PIT IRQ 0 timer (sti;hlt), APIC INIT-SIPI-SIPI 2-core SMP, and 2-task context switch + ring IPC"; else bad "phase-5 K0-K9 (#227) & SMP (#193): bare-metal x86-64 SMP kernel image in QEMU (syscalls=$_krn_syscalls, qemu_ok=$_qemu_ok)"; cat "$ntmp/kernel_qemu.err" "$ntmp/qemu_serial.out" "$ntmp/qemu_serial.err" 2>/dev/null; fi
     export LUME_BIN_DIR="$ntmp"
 
     # Issue #206 & #215: Universal Targets (T0 orthogonal triple selector, T1 AArch64 ELF64 under qemu-aarch64,
@@ -1884,11 +1886,12 @@ EOF
     _ut_ihex_out="55,42,"
     _ut_ihex_trap="TRAP:3,"
     if command -v qemu-system-x86_64 >/dev/null 2>&1 && command -v perl >/dev/null 2>&1; then
+        # the start of a disc that Lume writes: 9 sectors, the address of the first instruction at 168, how many sectors follow at 248
         perl -e '
             open my $mbr_fh, "<:raw", $ARGV[0] or die;
-            read($mbr_fh, my $mbr, 512);
+            read($mbr_fh, my $mbr, 4608);
             substr($mbr, 168, 4) = pack("V", 32768);
-            substr($mbr, 242, 2) = pack("v", 2);
+            substr($mbr, 248, 4) = pack("V", 2);
             open my $hex_fh, "<", $ARGV[1] or die;
             my $payload = "";
             while (<$hex_fh>) {
@@ -1903,9 +1906,9 @@ EOF
         ' "$ntmp/lume_os.img" "$ntmp/ut_fw.hex" "$ntmp/ut_fw_ok.img"
         perl -e '
             open my $mbr_fh, "<:raw", $ARGV[0] or die;
-            read($mbr_fh, my $mbr, 512);
+            read($mbr_fh, my $mbr, 4608);
             substr($mbr, 168, 4) = pack("V", 32768);
-            substr($mbr, 242, 2) = pack("v", 2);
+            substr($mbr, 248, 4) = pack("V", 2);
             open my $hex_fh, "<", $ARGV[1] or die;
             my $payload = "";
             while (<$hex_fh>) {
