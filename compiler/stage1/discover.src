@@ -1,0 +1,822 @@
+## discover.src -- points at a thing nobody described and finds out what it is, what it offers, and how a Lume program uses it (`use std/discover`; `lume adapt THING`).
+##
+##   discover(thing, ms) -> {ok, kind, name, said, module, count, err}
+##       kind: what it is; said: lines for a person; module: the Lume source that uses it ("" when what is there has no list of what it does); count: functions in it
+##
+## A thing is one of these, and what is in it decides, not its name:
+##   a library (.so, .dll, .dylib)     its exported functions. With its header beside it (NAME.h, ../include/NAME.h) the types come from there; without one the
+##                                     file does not hold them, and each function takes the signature with the arguments
+##   a .NET assembly                   the public static methods of its public classes, from its metadata
+##   a .jar, a .class                  the public methods and constructors of its public classes, from their descriptors
+##   a .wasm                           its exported functions, with their types
+##   an SQLite database                its tables, read from the file itself
+##   a source (.h .rs .go .py .java .js .ts .cs .sql, an OpenAPI document)    as `lume adapt <language> FILE`
+##   http://..., https://...           an OpenAPI document, there or at the places where it usually is
+##   postgres://..., mysql://...       the tables of the database, by asking it
+##   HOST:PORT                         who answers there: HTTP, TLS, SSH, SMTP, FTP, IMAP, POP3, PostgreSQL, MySQL, Redis, NATS, AMQP, Kafka, MQTT, memcached, VNC.
+##                                     It opens a connection for each question it asks; a server may write them in its log
+##   python:NAME, node:NAME            an installed package: its functions, by asking the runtime
+## Nothing of what is found is run, but for the packages of the last line, which the runtime has to load.
+use lbind
+use deflate
+use http
+use pgsql
+use mysql
+use lchameleon
+use netctl
+use dns
+use sysinfo
+use text
+use json
+
+pub type Found = {ok: bool, kind: str, name: str, said: str, module: str, count: int, err: str}
+priv fn di_no(kind: str, err: str) -> Found = Found(ok: false, kind: kind, name: "", said: "", module: "", count: 0, err: err)
+## what a source is called in the text of the module: here it is a thing that was found
+priv fn di_called(m: str) -> str
+    let e = str_find(m, chr(10), 0)
+    let l = if e < 0 then m else slice(m, 0, e)
+    str_replace(str_replace(str_replace(l, "`lume adapt c --door ", "`lume adapt "), "`lume adapt sql ", "`lume adapt "), "`lume adapt dotnet ", "`lume adapt ") + slice(m, count(l), count(m))
+priv fn di_yes(kind: str, name: str, said: str, module: str, n: int) -> Found = Found(ok: true, kind: kind, name: name, said: said, module: di_called(module), count: n, err: "")
+priv fn di_of(kind: str, name: str, said: str, r: any) -> Found = if r.ok == 1 then di_yes(kind, name, said, r.module, r.count) else di_no(kind, r.err)
+
+## --- bytes: a number past the end is 0, so a file that was cut gives nothing and stops nothing ------------------------------------------
+priv fn di_b(b: any, o: int) -> int = if o < 0 or o >= buf_len(b) then 0 else buf_get(b, o)
+priv fn di_16(b: any, o: int) -> int = di_b(b, o) + di_b(b, o + 1) * 256
+priv fn di_32(b: any, o: int) -> int = di_16(b, o) + di_16(b, o + 2) * 65536
+priv fn di_64(b: any, o: int) -> int = di_32(b, o) + di_b(b, o + 4) * 4294967296 + di_b(b, o + 5) * 1099511627776 + di_b(b, o + 6) * 281474976710656
+priv fn di_16b(b: any, o: int) -> int = di_b(b, o) * 256 + di_b(b, o + 1)
+priv fn di_32b(b: any, o: int) -> int = di_16b(b, o) * 65536 + di_16b(b, o + 2)
+priv fn di_part(b: any, o: int, n: int) -> str = if o < 0 or n <= 0 or o + n > buf_len(b) then "" else buf_to_str(b, o, n)
+priv fn di_z(b: any, o: int) -> str
+    var e = o
+    while e < buf_len(b) and e - o < 2000 and di_b(b, e) != 0
+        e += 1
+    di_part(b, o, e - o)
+priv fn di_word(s: str, i: int) -> bool = i >= count(s) and i > 0 or i < count(s) and (let c = ord_at(s, i) in (c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95 or i > 0 and c >= 48 and c <= 57) and di_word(s, i + 1))
+priv fn di_cat(xs: any, ys: any) -> any
+    var out = []
+    for x in xs
+        out.push(x)
+    for y in ys
+        out.push(y)
+    out
+priv fn di_sort(xs: any) -> any = xs.sorted()
+
+## --- a library of C -----------------------------------------------------------------------------------------------------------------
+priv fn di_elf(b: any) -> any
+    var out = []
+    if di_b(b, 4) != 2 or di_b(b, 5) != 1
+        return out
+    let sh = di_64(b, 40)
+    let size = di_16(b, 58)
+    for i in 0..di_16(b, 60)
+        let s = sh + i * size
+        if di_32(b, s + 4) == 11
+            let names = di_64(b, sh + di_32(b, s + 40) * size + 24)
+            let at_ = di_64(b, s + 24)
+            for k in 0..di_64(b, s + 32) / 24
+                let y = at_ + k * 24
+                if y > buf_len(b)
+                    break
+                let info = di_b(b, y + 4)
+                ## a function (or one the system chooses at the start), seen from outside, and defined here
+                if (info % 16 == 2 or info % 16 == 10) and info / 16 != 0 and di_16(b, y + 6) != 0
+                    out.push(di_z(b, names + di_32(b, y)))
+    out
+## the place in the file of an address of the image
+priv fn di_rva(b: any, pe: int, a: int) -> int
+    let first = pe + 24 + di_16(b, pe + 20)
+    for i in 0..di_16(b, pe + 6)
+        let s = first + i * 40
+        let size = if di_32(b, s + 8) > di_32(b, s + 16) then di_32(b, s + 8) else di_32(b, s + 16)
+        if a >= di_32(b, s + 12) and a < di_32(b, s + 12) + size
+            return a - di_32(b, s + 12) + di_32(b, s + 20)
+    0 - 1
+priv fn di_dir(b: any, pe: int, i: int) -> int = let o = pe + 24 in di_32(b, o + (if di_16(b, o) == 523 then 112 else 96) + i * 8)
+priv fn di_pe(b: any, pe: int) -> any
+    var out = []
+    let dir = di_dir(b, pe, 0)
+    if dir == 0
+        return out
+    let e = di_rva(b, pe, dir)
+    let names = di_rva(b, pe, di_32(b, e + 32))
+    let funcs = di_rva(b, pe, di_32(b, e + 28))
+    let ords = di_rva(b, pe, di_32(b, e + 36))
+    for i in 0..di_32(b, e + 24)
+        if names + i * 4 > buf_len(b)
+            break
+        out.push(di_z(b, di_rva(b, pe, di_32(b, names + i * 4))))
+    out
+priv fn di_macho(b0: any) -> any
+    var out = []
+    let b = if di_32b(b0, 0) != 3405691582 then b0 else di_slice_of(b0)
+    if di_32(b, 0) != 4277009103
+        return out
+    var o = 32
+    for i in 0..di_32(b, 16)
+        if di_32(b, o) == 2
+            let syms = di_32(b, o + 8)
+            let names = di_32(b, o + 16)
+            for k in 0..di_32(b, o + 12)
+                let y = syms + k * 16
+                if y > buf_len(b)
+                    break
+                ## defined in a section and seen from outside; the first section is the code
+                if di_b(b, y + 4) == 15 and di_b(b, y + 5) == 1
+                    let n = di_z(b, names + di_32(b, y))
+                    out.push(if at(n, 0) == "_" then slice(n, 1, count(n)) else n)
+        o += di_32(b, o + 4)
+        if di_32(b, o + 4) == 0
+            break
+    out
+## of a file with several processors, the part of the first one of 64 bits
+priv fn di_slice_of(b: any) -> any
+    for i in 0..di_32b(b, 4)
+        let o = 8 + i * 20
+        let kind = di_32b(b, o)
+        if kind == 16777223 or kind == 16777228
+            let from = di_32b(b, o + 8)
+            let n = di_32b(b, o + 12)
+            return if from + n <= buf_len(b) then buf_slice(b, from, n) else buf_new(4)
+    buf_new(4)
+priv fn di_header(path: str) -> str
+    let i = di_last(path)
+    let folder = slice(path, 0, i)
+    let stem0 = lb_stem(slice(path, i, count(path)), 0)
+    let stem = if slice(stem0, 0, 3) == "lib" then slice(stem0, 3, count(stem0)) else stem0
+    for f in [folder + stem + ".h", folder + stem0 + ".h", folder + "../include/" + stem + ".h", folder + "../include/" + stem0 + ".h", "/usr/include/" + stem + ".h"]
+        if stem != "" and fs_path_exists(f) == 1
+            return f
+    ""
+priv fn di_last(p: str) -> int
+    var i = count(p)
+    while i > 0 and at(p, i - 1) != "/" and at(p, i - 1) != chr(92)
+        i -= 1
+    i
+priv fn di_base(p: str) -> str = slice(p, di_last(p), count(p))
+priv fn di_c(path: str, b: any, all: any) -> Found
+    let names = di_sort(all.filter(|n| di_word(n, 0)))
+    let name = di_base(path)
+    if names.len() == 0
+        return di_no("a native library", "{name} is a program or a library of the system, and exports no function by name")
+    let h = di_header(path)
+    if h != ""
+        let r = lbind_generate("c", h, fs_read_file(h))
+        if r.ok == 1 and r.count > 0
+            return di_yes("a native library", name, "{names.len()} exported functions; their types are from {h}", r.module, r.count)
+    let p = lb_prefix(path)
+    var out = [lb_door_head(p, "c", path, "## The file holds the names of its functions and not their types: sig is the signature, as in the documentation of the door (a letter for the result and" + chr(10) + "## one for each argument; `lume manual ref`), and args the list of the arguments. With the header, `lume adapt c --door " + p + ".h` writes the types." + chr(10))]
+    var used = []
+    for n in names
+        let f = lb_uniq(used, lb_fn_name(p, n), 0, 0)
+        used = Cons(f, used)
+        out.push("fn " + f + "(door, lib, sig, args) = (door.call)((door.sym)(lib, " + lb_lit(n) + "), sig, args)" + chr(10))
+    di_yes("a native library", name, "{names.len()} exported functions. Their types are not in the file: no header was found beside it", str_join(out, ""), names.len())
+
+## --- .NET: the tables of the metadata (ECMA-335, II.22 to II.24) ------------------------------------------------------------------------------
+priv fn di_net(path: str, b: any, pe: int) -> Found
+    let md = di_rva(b, pe, di_32(b, di_rva(b, pe, di_dir(b, pe, 14)) + 8))
+    if di_32(b, md) != 1112167234
+        return di_no("a .NET assembly", "its metadata cannot be read")
+    var o = md + 16 + di_32(b, md + 12)
+    var tables = 0
+    var strs = 0
+    var blobs = 0
+    let streams = di_16(b, o + 2)
+    o += 4
+    for i in 0..streams
+        let n = di_z(b, o + 8)
+        let at_ = md + di_32(b, o)
+        if n == "#~"
+            tables = at_
+        if n == "#Strings"
+            strs = at_
+        if n == "#Blob"
+            blobs = at_
+        o += 8 + (count(n) + 4) / 4 * 4
+    if tables == 0
+        return di_no("a .NET assembly", "its tables cannot be read")
+    let heap = di_b(b, tables + 6)
+    let ws = if heap % 2 == 1 then 4 else 2
+    let wg = if heap / 2 % 2 == 1 then 4 else 2
+    let wb = if heap / 4 % 2 == 1 then 4 else 2
+    ## how many rows each table has
+    var rows = []
+    var r = tables + 24
+    for t in 0..64
+        if di_b(b, tables + 8 + t / 8) / di_pow(t % 8) % 2 == 1
+            rows.push(di_32(b, r))
+            r += 4
+        else
+            rows.push(0)
+    let ix = |t| if rows[t] < 65536 then 2 else 4
+    let coded = |xs, lim| if xs.all(|t| rows[t] < lim) then 2 else 4
+    let size = [2 + ws + 3 * wg, coded([0, 26, 35, 1], 16384) + 2 * ws, 4 + 2 * ws + coded([2, 1, 27], 16384) + ix(4) + ix(6), ix(4), 2 + ws + wb, ix(6), 8 + ws + wb + ix(8), ix(8), 4 + ws]
+    var from = []
+    for t in 0..9
+        from.push(r)
+        r += size[t] * rows[t]
+    let idx = |at_, w| if w == 2 then di_16(b, at_) else di_32(b, at_)
+    let types = rows[2]
+    var out = []
+    var n = 0
+    var classes = 0
+    for t in 0..types
+        let y = from[2] + t * size[2]
+        let name = di_z(b, strs + idx(y + 4, ws))
+        let space = di_z(b, strs + idx(y + 4 + ws, ws))
+        let mcol = 4 + 2 * ws + coded([2, 1, 27], 16384) + ix(4)
+        let m0 = idx(y + mcol, ix(6))
+        let m1 = if t + 1 < types then idx(y + size[2] + mcol, ix(6)) else rows[6] + 1
+        if di_b(b, y) % 8 != 1 or not di_word(name, 0)
+            continue
+        var decl = []
+        for m in m0..m1
+            let z = from[6] + (m - 1) * size[6]
+            let flags = di_16(b, z + 6)
+            let mname = di_z(b, strs + idx(z + 8, ws))
+            let sig = di_sig(b, blobs + idx(z + 8 + ws, wb))
+            if flags % 8 == 6 and flags / 16 % 2 == 1 and flags / 2048 % 2 == 0 and di_word(mname, 0) and sig.ok
+                let p0 = idx(z + 8 + ws + wb, ix(8))
+                var ps = []
+                for k in 0..sig.args.len()
+                    ps.push(sig.args[k] + " " + di_param(b, from[8] + (p0 - 1) * size[8], size[8], strs, ws, k + 1, if m < rows[6] then idx(z + size[6] + 8 + ws + wb, ix(8)) - p0 else rows[8] + 1 - p0))
+                decl.push("public static " + sig.ret + " " + mname + "(" + str_join(ps, ", ") + ") {{ }}")
+        if decl.len() > 0
+            let src = (if space == "" then "" else "namespace " + space + " {{ ") + "public static class " + name + " {{ " + str_join(decl, " ") + " }}" + (if space == "" then "" else " }}")
+            let one = lbind_dotnet_as(lb_prefix(name), path, src)
+            if one.ok == 1 and one.count > 0
+                out.push(if classes == 0 then one.module else di_without_use(one.module))
+                n += one.count
+                classes += 1
+    if n == 0
+        return di_no("a .NET assembly", "no public class of it has a public static method")
+    di_yes("a .NET assembly", di_base(path), "{n} public static methods in {classes} classes", str_join(out, chr(10)), n)
+priv fn di_pow(n: int) -> int = if n <= 0 then 1 else 2 * di_pow(n - 1)
+## a second module text behind the first: its `use` lines are there already
+priv fn di_without_use(m: str) -> str = str_join(str_split(m, chr(10)).filter(|l| slice(l, 0, 4) != "use "), chr(10))
+priv fn di_param(b: any, first: int, size: int, strs: int, ws: int, want: int, n: int) -> str
+    for i in 0..n
+        let y = first + i * size
+        if di_16(b, y + 2) == want
+            let s = di_z(b, strs + (if ws == 2 then di_16(b, y + 4) else di_32(b, y + 4)))
+            return if di_word(s, 0) then s else "a{want}"
+    "a{want}"
+## a compressed number: {v, at}
+priv fn di_num(b: any, o: int) -> any = let c = di_b(b, o) in if c < 128 then {v: c, at: o + 1} else if c < 192 then {v: (c - 128) * 256 + di_b(b, o + 1), at: o + 2} else {v: (c - 192) * 16777216 + di_b(b, o + 1) * 65536 + di_16b(b, o + 2), at: o + 4}
+priv fn di_sig(b: any, o0: int) -> any
+    let bad = {ok: false, ret: "", args: []}
+    let o = di_num(b, o0).at
+    ## a method with types of its own cannot be called without them
+    if di_b(b, o) / 16 % 2 == 1
+        return bad
+    let n = di_num(b, o + 1)
+    let ret = di_type(b, n.at, 0)
+    var args = []
+    var at_ = ret.at
+    for i in 0..n.v
+        let t = di_type(b, at_, 0)
+        if t.at < 0 or n.v > 60
+            return bad
+        args.push(t.t)
+        at_ = t.at
+    if ret.at < 0 then bad else {ok: true, ret: ret.t, args: args}
+## a type of a signature as C# writes it; what is no plain value is `object`, which goes as JSON text
+priv fn di_type(b: any, o: int, deep: int) -> any
+    let c = di_b(b, o)
+    let plain = ["", "void", "bool", "char", "sbyte", "byte", "short", "ushort", "int", "uint", "long", "ulong", "float", "double", "string"]
+    if deep > 20
+        return {t: "", at: 0 - 1}
+    if c >= 1 and c <= 14
+        return {t: plain[c], at: o + 1}
+    if c == 28 or c == 24 or c == 25 or c == 22
+        return {t: "object", at: o + 1}
+    if c == 17 or c == 18 or c == 19 or c == 30
+        return {t: "object", at: di_num(b, o + 1).at}
+    if c == 31 or c == 32
+        return di_type(b, di_num(b, o + 1).at, deep + 1)
+    if c == 29
+        let t = di_type(b, o + 1, deep + 1)
+        return {t: if t.t == "object" then "object" else t.t + "[]", at: t.at}
+    if c == 21
+        let n = di_num(b, di_num(b, o + 2).at)
+        var at_ = n.at
+        for i in 0..n.v
+            if at_ < 0 or n.v > 60
+                return {t: "", at: 0 - 1}
+            at_ = di_type(b, at_, deep + 1).at
+        return {t: "object", at: at_}
+    ## a pointer, a reference, an array of several dimensions: the door has no value for it
+    {t: "", at: 0 - 1}
+
+## --- Java ---------------------------------------------------------------------------------------------------------------------------------
+## the files of a .zip: {name, how, packed, size, at}
+priv fn di_zip(b: any) -> any
+    var out = []
+    var e = buf_len(b) - 22
+    while e >= 0 and di_32(b, e) != 101010256
+        e -= 1
+    if e < 0
+        return out
+    var o = di_32(b, e + 16)
+    for i in 0..di_16(b, e + 10)
+        if di_32(b, o) != 33639248
+            break
+        let n = di_16(b, o + 28)
+        out.push({name: di_part(b, o + 46, n), how: di_16(b, o + 10), packed: di_32(b, o + 20), size: di_32(b, o + 24), at: di_32(b, o + 42)})
+        o += 46 + n + di_16(b, o + 30) + di_16(b, o + 32)
+    out
+## the bytes of one of them, or an empty buffer; more than 64 MiB is not read
+priv fn di_unzip(b: any, f: any) -> any
+    let from = f.at + 30 + di_16(b, f.at + 26) + di_16(b, f.at + 28)
+    if from + f.packed > buf_len(b) or f.size > 67108864
+        return buf_new(0)
+    if f.how == 0
+        return buf_slice(b, from, f.packed)
+    if f.how != 8
+        return buf_new(0)
+    let r = inflate_buf_max(b, from, f.packed, f.size)
+    if r.ok == 1 then di_out(r) else buf_new(0)
+priv fn di_out(r: any) -> any = buf_slice(r.buf, 0, r.n)
+priv fn di_class(b: any) -> any
+    let bad = {ok: false, name: "", out: "", n: 0}
+    if di_32b(b, 0) != 3405691582 or di_16b(b, 6) < 45
+        return bad
+    ## where each constant is; one of 8 bytes counts twice
+    let many = di_16b(b, 8)
+    let place = buf_new(many * 8 + 16)
+    var o = 10
+    var i = 1
+    while i < many
+        buf_set_u64le(place, i * 8, o)
+        let t = di_b(b, o)
+        let step = if t == 1 then 3 + di_16b(b, o + 1) else if t == 5 or t == 6 then 9 else if t == 7 or t == 8 or t == 16 or t == 19 or t == 20 then 3 else if t == 15 then 4 else if t == 3 or t == 4 or t == 9 or t == 10 or t == 11 or t == 12 or t == 17 or t == 18 then 5 else 0
+        if step == 0
+            return bad
+        o += step
+        i += if t == 5 or t == 6 then 2 else 1
+    let cst = |k| if k < 1 or k >= many then 0 else buf_get_u64le(place, k * 8)
+    let utf = |k| (let p = cst(k) in di_part(b, p + 3, di_16b(b, p + 1)))
+    let flags = di_16b(b, o)
+    let name = utf(di_16b(b, cst(di_16b(b, o + 2)) + 1))
+    ## public, and neither made by the compiler nor a module
+    if flags % 2 == 0 or flags / 4096 % 2 == 1 or flags / 32768 == 1 or name == ""
+        return bad
+    o += 8 + di_16b(b, o + 6) * 2
+    var out = []
+    var used = []
+    let p = lb_prefix(di_base(di_dots(name)))
+    var n = 0
+    for part in 0..2
+        let k = di_16b(b, o)
+        o += 2
+        for m in 0..k
+            let f = di_16b(b, o)
+            let mname = utf(di_16b(b, o + 2))
+            let d = utf(di_16b(b, o + 4))
+            let attrs = di_16b(b, o + 6)
+            o += 8
+            for a in 0..attrs
+                o += 6 + di_32b(b, o + 2)
+            if o > buf_len(b)
+                return bad
+            let is_new = mname == "<init>"
+            if part == 1 and f % 2 == 1 and f / 4096 % 2 == 0 and f / 64 % 2 == 0 and (is_new and flags / 1024 % 2 == 0 or di_word(mname, 0))
+                let e = str_find(d, ")", 0)
+                let ps = di_descs(slice(d, 1, e), 1)
+                let lname = lb_uniq(used, lb_fn_name(p, if is_new then "new" else mname), ps.len(), 0)
+                used = Cons(lname, used)
+                out.push("## " + mname + d + chr(10) + lb_j_fn(lname, if is_new then "new" else if f / 8 % 2 == 1 then "static" else "instance", mname, di_list(ps), slice(d, e + 1, count(d))))
+                n += 1
+    {ok: true, name: name, out: "## --- " + name + chr(10) + "fn " + p + "_class(vm) = jvm_class(vm, " + lb_lit(name) + ")" + chr(10) + str_join(out, ""), n: n}
+priv fn di_list(xs: any) -> any = xs.map(|x| x)
+priv fn di_dots(s: str) -> str = str_join(str_split(s, "$"), "_")
+## the parts of a descriptor: {n, k}
+priv fn di_descs(d: str, i: int) -> any
+    var out = []
+    var a = 0
+    var k = i
+    while a < count(d)
+        var e = a
+        while at(d, e) == "["
+            e += 1
+        if at(d, e) == "L"
+            while e < count(d) and at(d, e) != ";"
+                e += 1
+        out.push({n: "a{k}", k: slice(d, a, e + 1)})
+        k += 1
+        a = e + 1
+    out
+priv fn di_java(path: str, classes: any, kind: str) -> Found
+    var out = ["## " + lb_prefix(path) + " -- written by `lume adapt " + di_base(path) + "`: its public methods, called inside the process (use std/jvm)." + chr(10) +
+        "##     let o = jvm_open(door, [" + lb_lit("-Djava.class.path=" + path) + "])    door: cabi_door() or chameleon_door()" + chr(10) +
+        "## NAME_class(vm) is the class; a static function and NAME_new take it, any other takes the object. A whole number, a char or a boolean is an int; a double or a" + chr(10) +
+        "## float is the bits of the double; a String is a text and a byte[] a buffer, in both directions; any other object is a handle to release with jvm_free." + chr(10) + "use jvm" + chr(10)]
+    var n = 0
+    var k = 0
+    for c in classes
+        if c.ok and c.n > 0
+            out.push(c.out)
+            n += c.n
+            k += 1
+    if n == 0 then di_no(kind, "no public class of it has a public method") else di_yes(kind, di_base(path), "{n} public methods in {k} classes", str_join(out, ""), n)
+
+## --- WebAssembly -----------------------------------------------------------------------------------------------------------------------------
+priv fn di_leb(b: any, o: int) -> any = let c = di_b(b, o) in if c < 128 or o > buf_len(b) then {v: c % 128, at: o + 1} else let r = di_leb(b, o + 1) in {v: c - 128 + r.v % 72057594037927936 * 128, at: r.at}
+priv fn di_wasm_ty(c: int) -> str = if c == 127 then "i32" else if c == 126 then "i64" else if c == 125 then "f32" else if c == 124 then "f64" else "other"
+priv fn di_wasm(path: str, b: any) -> Found
+    var types = []
+    var funcs = []
+    var exports = []
+    var start = false
+    var o = 8
+    while o < buf_len(b)
+        let id = di_b(b, o)
+        let size = di_leb(b, o + 1)
+        var q = di_leb(b, size.at)
+        o = size.at + size.v
+        if id == 1 or id == 2 or id == 3 or id == 7
+            var a = q.at
+            for i in 0..q.v
+                if a > o
+                    break
+                if id == 1
+                    let np = di_leb(b, a + 1)
+                    let nr = di_leb(b, np.at + np.v)
+                    var ps = []
+                    for k in 0..np.v
+                        ps.push(di_wasm_ty(di_b(b, np.at + k)))
+                    types.push({ps: ps, r: if nr.v == 0 then "" else di_wasm_ty(di_b(b, nr.at))})
+                    a = nr.at + nr.v
+                else if id == 3
+                    let t = di_leb(b, a)
+                    funcs.push(t.v)
+                    a = t.at
+                else
+                    let n1 = di_leb(b, a)
+                    let name = di_part(b, n1.at, n1.v)
+                    a = n1.at + n1.v
+                    if id == 2
+                        let n2 = di_leb(b, a)
+                        a = n2.at + n2.v
+                    let kind = di_b(b, a)
+                    let w = di_leb(b, a + 1)
+                    if id == 7
+                        if kind == 0
+                            exports.push({n: name, f: w.v})
+                        a = w.at
+                    else if kind == 0
+                        funcs.push(w.v)
+                        a = w.at
+                    else
+                        a = di_skip_import(b, a, kind)
+    let p = lb_prefix(path)
+    var out = ["## " + p + " -- written by `lume adapt " + di_base(path) + "`: the exports of a WebAssembly module, run through the isolated door." + chr(10) +
+        "## target is the path of the .wasm. The answer is the record of chameleon_call: ok, result (JSON text), err. An i64 goes as a number." + chr(10) + "use lchameleon" + chr(10)]
+    var n = 0
+    for e in exports
+        if e.n == "_start"
+            start = true
+        else if di_word(e.n, 0) and e.f < funcs.len() and funcs[e.f] < types.len()
+            let t = types[funcs[e.f]]
+            var names = []
+            var vals = []
+            for k in 0..t.ps.len()
+                names.push("a{k + 1}")
+                vals.push("str(a{k + 1})")
+            out.push("## " + e.n + "(" + str_join(t.ps, ", ") + ")" + (if t.r == "" then "" else " -> " + t.r) + chr(10) + "fn " + lb_fn_name(p, e.n) + "(" + str_join(di_cat(["target"], names), ", ") + ") = chameleon_call(\"wasm\", target, " + lb_lit(e.n) + ", " + (if vals.len() == 0 then "\"[]\"" else "\"[\" + " + str_join(vals, " + \", \" + ") + " + \"]\"") + ", 60000)" + chr(10))
+            n += 1
+    if n == 0 and start
+        return di_yes("a WebAssembly program", di_base(path), "a program for WASI: `lume run {path}` runs it", "", 0)
+    if n == 0 then di_no("a WebAssembly module", "it exports no function") else di_yes("a WebAssembly module", di_base(path), "{n} exported functions", str_join(out, ""), n)
+priv fn di_limits(b: any, a: int) -> int = let lo = di_leb(b, a + 1) in if di_b(b, a) % 2 == 1 then di_leb(b, lo.at).at else lo.at
+priv fn di_skip_import(b: any, a: int, kind: int) -> int = if kind == 1 then di_limits(b, a + 2) else if kind == 2 then di_limits(b, a + 1) else if kind == 3 then a + 3 else di_leb(b, a + 2).at
+
+## --- SQLite: the first tree of the file has the text of each CREATE ----------------------------------------------------------------------------------
+priv fn di_var(b: any, o: int, i: int, acc: int) -> any = let c = di_b(b, o) in if i == 8 then {v: acc * 256 + c, at: o + 1} else if c < 128 then {v: acc * 128 + c, at: o + 1} else if acc > 1000000000000 then {v: 0, at: o + 1} else di_var(b, o + 1, i + 1, acc * 128 + c - 128)
+priv fn di_sqlite_page(b: any, no: int, size: int, usable: int, deep: int) -> any
+    var out = []
+    let page = (no - 1) * size
+    let h = if no == 1 then page + 100 else page
+    let kind = di_b(b, h)
+    if no < 1 or page >= buf_len(b) or deep > 20
+        return out
+    let n = di_16b(b, h + 3)
+    if kind == 5
+        for i in 0..n
+            out = di_cat(out, di_sqlite_page(b, di_32b(b, page + di_16b(b, h + 12 + i * 2)), size, usable, deep + 1))
+        return di_cat(out, di_sqlite_page(b, di_32b(b, h + 8), size, usable, deep + 1))
+    if kind != 13
+        return out
+    for i in 0..n
+        let c = page + di_16b(b, h + 8 + i * 2)
+        let len = di_var(b, c, 0, 0)
+        let id = di_var(b, len.at, 0, 0)
+        ## a long text goes on in other pages
+        let most = usable - 35
+        let least = (usable - 12) * 32 / 255 - 23
+        let k = least + (len.v - least) % (usable - 4)
+        let here = if len.v <= most then len.v else if k <= most then k else least
+        var text = di_part(b, id.at, here)
+        var next = if here < len.v then di_32b(b, id.at + here) else 0
+        while next > 0 and count(text) < len.v and count(text) < 16777216
+            let left = len.v - count(text)
+            let more = di_part(b, (next - 1) * size + 4, if left < usable - 4 then left else usable - 4)
+            next = if more == "" then 0 else di_32b(b, (next - 1) * size)
+            text = text + more
+        if count(text) == len.v
+            out.push(di_sqlite_sql(buf_from_str(text)))
+    out
+## the fifth column of a row of sqlite_schema, when the first says table
+priv fn di_sqlite_sql(r: any) -> str
+    let head = di_var(r, 0, 0, 0)
+    var at_ = head.at
+    var o = head.v
+    var cols = []
+    while at_ < head.v and cols.len() < 5
+        let t = di_var(r, at_, 0, 0)
+        at_ = t.at
+        let n = if t.v >= 12 then (t.v - 12) / 2 else if t.v == 6 or t.v == 7 then 8 else if t.v == 5 then 6 else if t.v <= 4 then t.v else 0
+        cols.push(if t.v >= 13 then di_part(r, o, n) else "")
+        o += n
+    if cols.len() == 5 and cols[0] == "table" and slice(cols[1], 0, 7) != "sqlite_" then cols[4] else ""
+priv fn di_sqlite(path: str, b: any) -> Found
+    let s0 = di_16b(b, 16)
+    let size = if s0 == 1 then 65536 else s0
+    if size < 512
+        return di_no("an SQLite database", "its first page cannot be read")
+    let sqls = di_sqlite_page(b, 1, size, size - di_b(b, 20), 0).filter(|s| s != "")
+    if sqls.len() == 0
+        return di_no("an SQLite database", "it has no table" + (if fs_path_exists(path + "-wal") == 1 then " in the file itself; {path}-wal has changes that were not written into it yet" else ""))
+    di_of("an SQLite database", di_base(path), "{sqls.len()} tables", lbind_sql_as(lb_prefix(path), path, str_join(sqls, ";" + chr(10)) + ";"))
+
+## --- a database that runs: what it says of its tables -------------------------------------------------------------------------------------------
+
+priv const DI_COLS: str = "select c.table_name, c.column_name, c.data_type from information_schema.columns c join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name where t.table_type = 'BASE TABLE' and c.table_schema = "
+priv const DI_KEYS: str = "select k.table_name, k.column_name from information_schema.table_constraints c join information_schema.key_column_usage k on k.constraint_name = c.constraint_name and k.table_schema = c.table_schema and k.table_name = c.table_name where c.constraint_type = 'PRIMARY KEY' and c.table_schema = "
+priv fn di_db(addr: str, ms: int) -> Found
+    let pg = slice(addr, 0, 8) == "postgres"
+    let kind = if pg then "a PostgreSQL database" else "a MySQL database"
+    let here = if pg then "current_schema()" else "database()"
+    let o = if pg then pgsql_open(addr, ms) else mysql_open(addr, ms)
+    if o.ok != 1
+        return di_no(kind, o.err)
+    let cs = if pg then pgsql_query(o.db, DI_COLS + here + " order by c.table_name, c.ordinal_position", Nil) else mysql_query(o.db, DI_COLS + here + " order by c.table_name, c.ordinal_position", Nil)
+    let ks = if pg then pgsql_query(o.db, DI_KEYS + here + " order by k.table_name, k.ordinal_position", Nil) else mysql_query(o.db, DI_KEYS + here + " order by k.table_name, k.ordinal_position", Nil)
+    let z = if pg then pgsql_close(o.db) else mysql_close(o.db)
+    if cs.ok != 1 or ks.ok != 1
+        return di_no(kind, if cs.ok != 1 then cs.err else ks.err)
+    di_tables(pg, kind, cs.rows, ks.rows)
+priv fn di_tables(pg: bool, kind: str, rows: any, keys: any) -> Found
+    let m = if pg then "pgsql" else "mysql"
+    var tables = []
+    for r in rows
+        if not tables.contains(r[0])
+            tables.push(r[0])
+    if tables.len() == 0
+        return di_no(kind, "it has no table this user may see")
+    var out = ["## written by `lume adapt`: the tables of " + kind + " (use std/" + m + "). db: " + m + "_open(address, ms).db" + chr(10) +
+        "## TABLE_all(db), TABLE_where(db, condition, params), TABLE_get(db, key ..), TABLE_insert(db, columns ..), TABLE_update(db, key .., columns ..), TABLE_delete(db, key ..)" + chr(10) +
+        "## answer the record of " + m + "_query: ok, cols, rows, changed, err, code. Every value goes apart from the text of the statement." + chr(10) + "use " + m + chr(10)]
+    var used = []
+    var n = 0
+    for t in tables
+        let cols = rows.filter(|r| r[0] == t).map(|r| r[1])
+        let types = rows.filter(|r| r[0] == t).map(|r| r[1] + " " + r[2])
+        let pk = keys.filter(|r| r[0] == t).map(|r| r[1])
+        let base = lb_uniq(used, lb_fn_name("", t), cols.len(), 0)
+        used = Cons(base, used)
+        out.push(di_table(pg, m, base, t, cols, pk, str_join(types, ", ")))
+        n += if pk.len() == 0 then 3 else 6
+    di_yes(kind, "", "{tables.len()} tables: " + str_join(tables, ", "), str_join(out, ""), n)
+priv fn di_q(pg: bool, s: str) -> str = let q = (if pg then chr(34) else "`") in q + str_join(str_split(s, q), q + q) + q
+priv fn di_mark(pg: bool, i: int) -> str = if pg then "$" + str(i) else "?"
+## the names of the arguments: a column is one, unless it is a word of the language
+priv fn di_names(cols: any, first: int) -> any
+    var out = Nil
+    var res = []
+    for i in 0..cols.len()
+        let n0 = lb_arg_name(cols[i], first + i)
+        let n = if lb_has(out, n0) or n0 == "db" then "a{first + i}" else n0
+        out = Cons(n, out)
+        res.push(n)
+    res
+priv fn di_ands(pg: bool, cols: any, first: int) -> str
+    var out = []
+    for i in 0..cols.len()
+        out.push(di_q(pg, cols[i]) + " = " + di_mark(pg, first + i))
+    str_join(out, " and ")
+priv fn di_table(pg: bool, m: str, base: str, t: str, cols: any, pk: any, types: str) -> str
+    let tq = di_q(pg, t)
+    let sel = "select " + str_join(cols.map(|c| di_q(pg, c)), ", ") + " from " + tq
+    let names = di_names(cols, 1)
+    let fun = |name, ps, sql, args| "fn " + base + "_" + name + "(" + str_join(di_cat(["db"], ps), ", ") + ") = " + m + "_query(db, " + sql + ", " + (if args.len() == 0 then "Nil" else "[" + str_join(args, ", ") + "]") + ")" + chr(10)
+    var marks = []
+    for i in 0..cols.len()
+        marks.push(di_mark(pg, i + 1))
+    var out = ["## table " + t + " (" + types + ")" + (if pk.len() == 0 then ", no primary key" else ", key " + str_join(pk, ", ")) + chr(10), fun("all", [], lb_lit(sel), []),
+        "fn " + base + "_where(db, condition, params) = " + m + "_query(db, " + lb_lit(sel + " where ") + " + condition, params)" + chr(10),
+        fun("insert", names, lb_lit("insert into " + tq + " (" + str_join(cols.map(|c| di_q(pg, c)), ", ") + ") values (" + str_join(marks, ", ") + ")"), names)]
+    if pk.len() > 0
+        let kn = pk.map(|c| names[cols.index_of(c)])
+        let rest = cols.filter(|c| not pk.contains(c))
+        let rn = rest.map(|c| names[cols.index_of(c)])
+        out.push(fun("get", kn, lb_lit(sel + " where " + di_ands(pg, pk, 1)), kn))
+        out.push(fun("delete", kn, lb_lit("delete from " + tq + " where " + di_ands(pg, pk, 1)), kn))
+        if rest.len() > 0
+            var sets = []
+            for i in 0..rest.len()
+                sets.push(di_q(pg, rest[i]) + " = " + di_mark(pg, i + 1))
+            out.push(fun("update", di_cat(kn, rn), lb_lit("update " + tq + " set " + str_join(sets, ", ") + " where " + di_ands(pg, pk, rest.len() + 1)), di_cat(rn, kn)))
+    str_join(out, "")
+
+## --- an address -------------------------------------------------------------------------------------------------------------------------------------
+priv fn di_is_api(t: str) -> bool = let h = slice(t, 0, 4000) in str_find(h, "openapi", 0) >= 0 or str_find(h, "swagger", 0) >= 0
+priv fn di_origin(url: str) -> str = let i = str_find(url, "://", 0) in let e = str_find(url, "/", i + 3) in if e < 0 then url else slice(url, 0, e)
+## reads an address; an old server that has only TLS 1.2 is read too: nothing secret is sent
+priv fn di_get(url: str, ms: int) -> any
+    let s = http_open_with("GET", url, Nil, "", {http_options() with ms: ms, tls12: true})
+    if s.ok != 1
+        return {ok: 0, status: 0, headers: Nil, body: "", err: s.err}
+    let body = http_rest(s, 16777216, ms)
+    let z = http_close(s)
+    {ok: 1, status: s.status, headers: s.headers, body: body, err: ""}
+priv fn di_url(url: str, ms: int) -> Found
+    let first = di_get(url, ms)
+    if first.ok != 1
+        return di_no("an address", first.err)
+    let base = di_origin(url)
+    let host = slice(base, str_find(base, "://", 0) + 3, count(base))
+    let p = lb_prefix(str_join(str_split(str_join(str_split(host, ":"), "_"), "."), "_"))
+    if di_is_api(first.body)
+        let r = lbind_openapi_as(p, url, first.body)
+        if r.ok == 1 and r.count > 0
+            return di_yes("an HTTP service with a description (OpenAPI)", host, "{r.count} operations, from {url}", r.module, r.count)
+    for w in ["/openapi.json", "/openapi.yaml", "/swagger.json", "/v3/api-docs", "/swagger/v1/swagger.json", "/api/openapi.json", "/api-docs", "/api/v1/openapi.json"]
+        let g = di_get(base + w, ms)
+        if g.ok == 1 and g.status == 200 and di_is_api(g.body)
+            let r = lbind_openapi_as(p, base + w, g.body)
+            if r.ok == 1 and r.count > 0
+                return di_yes("an HTTP service with a description (OpenAPI)", host, "{r.count} operations, from {base + w}", r.module, r.count)
+    let server = http_header(first, "server")
+    di_yes("an HTTP service", host, "status {first.status}" + (if server == "" then "" else ", server " + server) + ", " + http_header(first, "content-type") + ". No description of what it does was found (OpenAPI). std/http speaks with it: http_get, http_request", "", 0)
+priv fn di_say(host: str, port: int, bytes: str, ms: int) -> str
+    let fd = net_tcp_connect_addr_timeout(host, port, ms)
+    if fd < 0
+        return ""
+    net_set_nonblocking(fd, 1)
+    if bytes != ""
+        net_send_some(fd, bytes)
+    net_wait(fd, 1, ms)
+    let r = net_recv_some(fd, 4096)
+    net_close(fd)
+    r.data
+priv fn di_starts(s: str, p: str) -> bool = slice(s, 0, count(p)) == p
+priv fn di_line(s: str) -> str = let e = str_find(s, chr(10), 0) in let l = str_trim(if e < 0 then s else slice(s, 0, e)) in if count(l) > 120 then slice(l, 0, 120) else l
+priv fn di_port(host: str, port: int, ms0: int) -> Found
+    let ms = if ms0 > 1500 then 1500 else ms0
+    let fd = net_tcp_connect_addr_timeout(host, port, ms0)
+    let where = "{host}:{port}"
+    if fd < 0
+        return di_no("an address", "nobody answers at " + where)
+    net_close(fd)
+    let g = di_say(host, port, "", ms)
+    let l = di_line(g)
+    let is = |kind, how| di_yes(kind, where, how, "", 0)
+    if di_starts(g, "SSH-")
+        return is("an SSH server", l + ". std/process runs ssh")
+    if di_starts(g, "220") and (str_find(g, "FTP", 0) >= 0 or str_find(g, "ftp", 0) >= 0)
+        return is("an FTP server", l)
+    if di_starts(g, "220")
+        return is("a mail server (SMTP)", l + ". std/smtp sends through it")
+    if di_starts(g, "* OK")
+        return is("a mail server (IMAP)", l)
+    if di_starts(g, "+OK")
+        return is("a mail server (POP3)", l)
+    if di_starts(g, "RFB ")
+        return is("a remote screen (VNC)", l)
+    if di_starts(g, "INFO " + chr(123))
+        return is("a NATS server", "std/nats speaks with it")
+    if count(g) > 6 and ord_at(g, 3) == 0 and ord_at(g, 4) == 10
+        return is("a MySQL server", "version " + di_line(slice(g, 5, 5 + di_nul(g, 5))) + ". `lume adapt mysql://USER:PASSWORD@{where}/DATABASE` writes the module of its tables")
+    if g != ""
+        return is("a server nobody here knows", "it says: " + di_plain(l))
+    let pg = di_say(host, port, chr(0) + chr(0) + chr(0) + chr(8) + chr(4) + chr(210) + chr(22) + chr(47), ms)
+    if pg == "S" or pg == "N"
+        return is("a PostgreSQL server", (if pg == "S" then "with TLS" else "without TLS") + ". `lume adapt postgres://USER:PASSWORD@{where}/DATABASE` writes the module of its tables")
+    let r = di_say(host, port, "PING" + chr(13) + chr(10), ms)
+    if di_starts(r, "+PONG") or di_starts(r, "-NOAUTH") or di_starts(r, "-ERR") or di_starts(r, "-DENIED")
+        return is("a Redis server", di_line(r) + ". std/redis speaks with it")
+    let h = di_say(host, port, "GET / HTTP/1.1" + chr(13) + chr(10) + "Host: " + where + chr(13) + chr(10) + "Connection: close" + chr(13) + chr(10) + chr(13) + chr(10), ms)
+    if di_starts(h, "HTTP/")
+        return if str_find(h, "HTTPS", 0) >= 0 and di_starts(slice(h, 9, 12), "400") then di_url("https://" + where, ms0) else di_url("http://" + where, ms0)
+    if di_starts(h, "AMQP") or di_starts(di_say(host, port, "AMQP" + chr(0) + chr(0) + chr(9) + chr(1), ms), chr(1) + chr(0) + chr(0))
+        return is("a message broker (AMQP 0-9-1)", "std/amqp speaks with it")
+    let k = di_say(host, port, chr(0) + chr(0) + chr(0) + chr(10) + chr(0) + chr(18) + chr(0) + chr(0) + chr(0) + chr(0) + chr(0) + chr(77) + chr(0) + chr(0), ms)
+    if count(k) > 8 and slice(k, 4, 8) == chr(0) + chr(0) + chr(0) + chr(77)
+        return is("a Kafka broker", "std/kafka speaks with it")
+    let q = di_say(host, port, chr(16) + chr(14) + chr(0) + chr(4) + "MQTT" + chr(4) + chr(2) + chr(0) + chr(60) + chr(0) + chr(2) + "lm", ms)
+    if count(q) >= 4 and ord_at(q, 0) == 32 and ord_at(q, 1) == 2
+        return is("a message broker (MQTT)", "it answers a connection with the code {ord_at(q, 3)}")
+    let v = di_say(host, port, "version" + chr(13) + chr(10), ms)
+    if di_starts(v, "VERSION ")
+        return is("a memcached server", di_line(v))
+    let t = di_say(host, port, chr(22) + chr(3) + chr(1) + chr(0) + chr(5) + chr(1) + chr(0) + chr(0) + chr(1) + chr(0), ms)
+    if count(t) >= 5 and ord_at(t, 0) == 21 and ord_at(t, 1) == 3
+        let u = di_url("https://" + where, ms0)
+        return if u.ok then u else is("a server behind TLS", "and it is not HTTP that this machine may trust: " + u.err)
+    di_no("an address", "somebody listens at " + where + " and answers none of the questions this command knows")
+priv fn di_nul(s: str, i: int) -> int = if i >= count(s) or ord_at(s, i) == 0 then 0 else 1 + di_nul(s, i + 1)
+priv fn di_plain(s: str) -> str = str_join(s.chars().map(|c| if ord(c) >= 32 and ord(c) < 127 then c else "."), "")
+
+## --- an installed package -----------------------------------------------------------------------------------------------------------------------------
+priv fn di_pack_ok(s: str, i: int) -> bool = i >= count(s) and i > 0 or i < count(s) and (let c = ord_at(s, i) in (c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95 or i > 0 and (c == 46 or c == 45 or c == 47) or i == 0 and c == 64) and di_pack_ok(s, i + 1))
+priv fn di_python(name: str, ms: int) -> Found
+    let kind = "a Python package"
+    let src = "import sys, importlib, inspect\nm = importlib.import_module(sys.stdin.read().strip())\nfor n in sorted(getattr(m, '__all__', dir(m))):\n    f = getattr(m, n, None)\n    if n.startswith('_') or not callable(f) or inspect.isclass(f):\n        continue\n    try:\n        ps = list(inspect.signature(f).parameters.values())\n    except (ValueError, TypeError):\n        continue\n    def ty(a):\n        return a.__name__ if a in (int, float, str, bytes, bool) else (a if a in ('int', 'float', 'str', 'bytes', 'bool') else '')\n    out = []\n    for p in ps:\n        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and (p.default is p.empty):\n            t = ty(p.annotation)\n            out.append(p.name + (': ' + t if t else ''))\n    r = ty(inspect.signature(f).return_annotation)\n    print('def ' + n + '(' + ', '.join(out) + ')' + (' -> ' + r if r else '') + ':')\n    print('    pass')\n"
+    let r = chameleon_run("python", src, name, ms)
+    if r.ok != 1 or r.status != 0
+        return di_no(kind, di_line(di_tail(r.err)))
+    let g = lbind_python_as(lb_prefix(name), name + ".py", r.out)
+    if g.ok == 1 and g.count == 0
+        return di_no(kind, name + " has no function that tells its arguments")
+    di_of(kind, name, "{g.count} functions, with the arguments that have no default", {g with module: di_loader(g.module, lb_prefix(name), name)})
+## the package is installed: Python finds it by its name, and no folder is put before the others
+priv fn di_loader(m: str, p: str, name: str) -> str = str_join(str_split(m, chr(10)).map(|l| if di_starts(l, "fn " + p + "_load(py, folder)") then "fn " + p + "_load(py) = python_import(py, " + lb_lit(name) + ")" else if di_starts(l, "##     let m = ") then "##     let m = " + p + "_load(o.py)             the module handle every function takes" else l), chr(10))
+priv fn di_tail(s: str) -> str = let w = str_split(str_trim(s), chr(10)) in if w.len() == 0 then "" else w[w.len() - 1]
+priv fn di_node(name: str, ms: int) -> Found
+    let kind = "a Node package"
+    let src = "const n = require('fs').readFileSync(0, 'utf8').trim();\nconst m = require(n);\nconst o = typeof m === 'function' ? {{ default: m, ...m }} : m;\nfor (const k of Object.keys(o).sort()) if (typeof o[k] === 'function' && /^[A-Za-z_$][\\w$]*$/.test(k) && k !== 'default') console.log('export function ' + k + '(' + Array.from({{ length: o[k].length }}, (_, i) => 'a' + (i + 1)).join(', ') + ') {{ }}');\n"
+    let r = chameleon_run("node", src, name, ms)
+    if r.ok != 1 or r.status != 0
+        return di_no(kind, di_error_line(r.err))
+    let g = lbind_js_as(lb_prefix(name), name + ".js", r.out)
+    if g.ok == 1 and g.count == 0
+        return di_no(kind, name + " exports no function")
+    di_of(kind, name, "{g.count} functions", g)
+priv fn di_error_line(s: str) -> str
+    for l in str_split(s, chr(10))
+        if str_find(l, "Error", 0) >= 0
+            return di_line(l)
+    di_line(s)
+
+## --- a file ---------------------------------------------------------------------------------------------------------------------------------------------
+priv fn di_ends(s: str, e: str) -> bool = count(s) >= count(e) and slice(s, count(s) - count(e), count(s)) == e
+priv fn di_low(s: str) -> str = s.lower()
+priv fn di_file(path: str) -> Found
+    let text = fs_read_file(path)
+    let b = buf_from_str(text)
+    let m = di_part(b, 0, 4)
+    if m == chr(127) + "ELF"
+        return di_c(path, b, di_elf(b))
+    if slice(m, 0, 2) == "MZ" and di_part(b, di_32(b, 60), 4) == "PE" + chr(0) + chr(0)
+        let pe = di_32(b, 60)
+        return if di_dir(b, pe, 14) != 0 then di_net(path, b, pe) else di_c(path, b, di_pe(b, pe))
+    if di_32(b, 0) == 4277009103 or di_32b(b, 0) == 3405691582 and di_16b(b, 6) < 30
+        return di_c(path, b, di_macho(b))
+    if di_32b(b, 0) == 3405691582
+        return di_java(path, [di_class(b)], "a Java class")
+    if m == chr(0) + "asm"
+        return di_wasm(path, b)
+    if di_part(b, 0, 15) == "SQLite format 3"
+        return di_sqlite(path, b)
+    if m == "PK" + chr(3) + chr(4)
+        let fs = di_zip(b)
+        let cs = fs.filter(|f| di_ends(f.name, ".class") and str_find(f.name, "META-INF/", 0) != 0)
+        if cs.len() == 0
+            return di_no("an archive", "{fs.len()} files, and no Java class among them")
+        return di_java(path, cs.map(|f| di_class(di_unzip(b, f))), "a Java archive")
+    let low = di_low(path)
+    for e in [[".h", "c"], [".hpp", "c"], [".rs", "rust"], [".go", "go"], [".py", "python"], [".java", "java"], [".js", "js"], [".mjs", "js"], [".ts", "ts"], [".cs", "dotnet"], [".sql", "sql"]]
+        if di_ends(low, e[0])
+            return di_of("a source in " + e[1], di_base(path), "read as `lume adapt {e[1]}` reads it", lbind_generate(e[1], path, text))
+    if di_is_api(text)
+        return di_of("a description of a service (OpenAPI)", di_base(path), "read as `lume adapt openapi` reads it", lbind_generate("openapi", path, text))
+    di_no("a file", di_base(path) + " is of no kind this command knows")
+
+fn discover(thing: str, ms: int) -> Found
+    if di_starts(thing, "http://") or di_starts(thing, "https://")
+        return di_url(thing, ms)
+    if di_starts(thing, "postgres://") or di_starts(thing, "postgresql://") or di_starts(thing, "mysql://")
+        return di_db(thing, ms)
+    if di_starts(thing, "python:") or di_starts(thing, "node:")
+        let i = str_find(thing, ":", 0)
+        let name = slice(thing, i + 1, count(thing))
+        if not di_pack_ok(name, 0)
+            return di_no("a package", "`{name}` is no name of a package")
+        return if i == 6 then di_python(name, if ms < 30000 then 30000 else ms) else di_node(name, if ms < 30000 then 30000 else ms)
+    if fs_path_exists(thing) == 1
+        return if fs_is_dir(thing) == 1 then di_no("a folder", "point at a file in it") else di_file(thing)
+    let c = di_colon(thing)
+    if c > 0 and di_digits(thing, c + 1)
+        let host0 = slice(thing, 0, c)
+        let ip = if di_digits_dots(host0, 0) then host0 else dns_resolve_first(host0)
+        return if ip == "" then di_no("an address", "no address has the name " + host0) else di_port(ip, toint(slice(thing, c + 1, count(thing))), ms)
+    di_no("", "`{thing}` is no file, no address (http://, postgres://, mysql://, HOST:PORT) and no package (python:NAME, node:NAME)")
+priv fn di_colon(s: str) -> int
+    var i = count(s) - 1
+    while i > 0 and at(s, i) != ":"
+        i -= 1
+    i
+priv fn di_digits(s: str, i: int) -> bool = i >= count(s) and i > 0 and at(s, i - 1) != ":" or i < count(s) and count(s) - i <= 5 and ord_at(s, i) >= 48 and ord_at(s, i) <= 57 and di_digits(s, i + 1)
+priv fn di_digits_dots(s: str, i: int) -> bool = i >= count(s) or (let c = ord_at(s, i) in c >= 48 and c <= 57 or c == 46) and di_digits_dots(s, i + 1)

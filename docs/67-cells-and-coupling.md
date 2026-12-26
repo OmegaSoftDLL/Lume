@@ -1,21 +1,52 @@
-# Cells and coupling: the plan
+# Cells and coupling
 
-Asked for by the owner on 2026-12-25: Lume has to couple with every system, understand it, take its shape, and work as an organism of many cells.
-This page is a plan. A row says "there is" only for what is in the repository; the rest is ledger 885 to 890 and is not written yet.
+Asked for by the owner on 2026-12-25: Lume couples with every system, understands it, takes its shape, and works as an organism of many cells. This page says what
+is written for it (ledger 885 to 891), how the parts fit, and what each one does not do. The first lines of each module have all its functions.
 
-## The four abilities
+| Ability | Where |
+|---|---|
+| Understand: find out what a thing is, and write the module that uses it | `lume adapt THING`, `std/discover` |
+| Couple: what comes back from another language or machine is checked at each call | `std/membrane` |
+| Take its place: a function of another language is replaced by one in Lume while the system lives | `graft` of `std/membrane`; `lume morph` translates the function |
+| Many cells: parts that share no memory, take messages and may end without taking the others with them | `std/cells` |
+| A cell in another place: a process, a box the system enforces, another machine, a WebAssembly plugin | `std/cells`, `std/confine`, `std/cellnet`, `std/cellplug` |
+| A cell that changes while it lives | `cells_replace` |
 
-| Ability | There is | Missing |
-|---|---|---|
-| Understand: read what a system offers | `lume adapt` (C, Rust, Go, Python, Java, JavaScript, TypeScript, .NET, SQL, OpenAPI), one file at a time; `lume chameleon` tells the doors of this machine | one command that is pointed at a thing nobody described (a library, a `.jar`, an address, a database that runs) and finds out what it is (885) |
-| Couple: use it | the doors of docs/59; clients of databases and queues; gRPC, HTTP, serial port, raw Ethernet | what comes back from outside is believed. A membrane checks it against a written contract at each call (886) |
-| Take its shape: become part of it | `lume morph` translates functions of nine languages; Lume runs inside Node, as a library of C, in a browser, in a kernel | replacing a living system one function at a time, the old and the new side by side, until they agree (887) |
-| Many cells: one program, many bodies | lanes, `std/supervise`, `std/jobs` (actors), `std/confine`, `std/wasmrun`, the change of program of `std/httpd` while it serves | one idea that joins them: the cell (888 to 890) |
+## Understand: `lume adapt THING`
 
-## The cell (888)
+```
+lume adapt ./libz.so -o zlib.src          a native library: what it exports, with the types of a header that stands beside it
+lume adapt app.jar                        a Java archive or class: the static methods, with their types
+lume adapt Tool.dll                       an assembly of .NET: the public static methods
+lume adapt filter.wasm                    a WebAssembly module
+lume adapt shop.db                        a database of SQLite: a module for each table
+lume adapt postgres://user@host/base      a PostgreSQL or MySQL server that runs
+lume adapt https://host                   an address: OpenAPI is looked for where it usually is
+lume adapt 10.0.0.7:5672                  an open port: which protocol answers there, and the module of the library that speaks it
+lume adapt python:math                    a module of Python, or of Node (`node:path`)
+```
 
-A cell is a part of a program with a memory of its own, a list of what it may touch, and a contract for each message it takes and gives. The library is
-`std/cells`; the first lines of the module have all its functions.
+The thing is told by its content, not by its name. A port is only listened to, and asked the first question of a protocol; no password is tried. What nothing recognizes is said so,
+with what was seen. `--json` gives the same for a program.
+
+## The membrane
+
+A foreign function with a contract for what goes in and one for what comes out. A result of another type, or one that breaks the contract, is an error with the side that is to blame,
+never a value that goes on through the program. A side that breaks its word too often is left alone for a while.
+
+```lume
+let price = {membrane("price", door, |n: int| "[{n}]", |t| membrane_int(t)) with takes: |n| n > 0, gives: |n, p| p >= n}
+match membrane_call(price, 3)
+    Ok(p)    => ..
+    Err(why) => ..       ## "price: the other side broke the contract: .."
+```
+
+`graft(name, old, new)` runs the old function and the new one side by side. The old one answers until so many calls agreed one after the other; then the new one does. A difference
+seen later gives that call the answer of the old one, and goes back. Both run for one call, so it is for functions that compute or read.
+
+## The cell
+
+A memory of its own, a list of what it may touch, and a contract for each message it takes and gives.
 
 ```lume
 use std/cells
@@ -37,31 +68,41 @@ let served = cells_main(kinds())
 print go()
 ```
 
-- Where a cell lives is one field: without `box` it is a process with the rights of the program; with it, the program is started again inside a box the
-  system enforces, and reaches no file but its own folder and no network but what the box grants. A lane is a process too, so it is not a third place.
 - A cell that ends takes nothing with it: who waited gets the reason, the message is not sent again, what had not reached it goes to the next one, and that one starts from `init`.
   What `init` holds is kept as it was at `cells_open`.
 - A message or an answer that breaks its contract is an error. What a cell says is checked word by word, and never becomes an address.
+- `cells_call(body, kind, message, ms)` takes the kind in the place of its name: `lume check` then refuses a message that the cell does not take ([T0616]) and knows the type of the answer.
 
-Missing: the compiler does not know the messages of a cell yet. A message nobody takes, or an answer of another type, has to be an error of `lume check`;
-today the `match` of the cell finds it, while the program runs. The places "another machine" and "WebAssembly plugin" are not written either: they need a form of the messages that does not
-depend on the program (today both sides are the same program).
+## Where it lives
 
-## A body that changes while it lives (889, 890)
+The source of the cell is the same in each place; one field says where.
 
-- 889: a cell is replaced by its next version while the others work. The two contracts are compared first: a version that asks for more, or promises less, is refused before it starts.
-- 890: cells on several machines find each other, know each other by key, and go on when one machine is gone.
+| Place | How | What it may touch |
+|---|---|---|
+| a process | nothing to write | what the program may |
+| a box | `box: confine_limits(ms)` | its own folder, and no network but what the box grants |
+| another machine | `far: cells_there(my_key, [cells_at(host, port, public)])` | what that machine gives it (`may`, `allow`, a box there) |
+| a WebAssembly plugin | `plug_cell(name, wasm, plug_options())` in the place of `cells_kind` | its own state, the clocks and random bytes |
 
-## The order
+A lane is a process too, so it is not another place.
 
-1. 888, the cell in a lane and in a process of one machine: everything else stands on it.
-2. 886, the membrane: the contract of a cell is the same thing as the contract of a foreign function.
-3. 889, the change of a living cell.
-4. 887, the replacement of a foreign function: a cell whose old version is in another language.
-5. 885, finding out what a thing is.
-6. 890, several machines.
+**Another machine.** The machines know each other by key; the connection is Noise IK (`std/noise`), and who has no key that is allowed gets no answer. The values go with the names of
+what they are made of (`std/lumewire`), so the two programs may be different ones that share the types of the messages. When the machine is gone, who waits is told, and the cell begins again
+at the first place of the list that answers. There is no copy of the state on two machines: what a cell held goes with its machine, unless `cells_replace` moved it before.
 
-## When an item is done
+**A plugin.** The module is a program in Lume (`std/plug`, built with `--target wasm32-web-dom`) or in another language (WASI preview 1, taken with `plug_text`). It runs from its beginning for each
+message, and its whole state is given to it and taken back: it keeps nothing the program does not see, and a message that fails changes nothing. The machine that runs it is `std/wasmrun`,
+in Lume, inside a cell. The price is time: the start of a module for each message.
 
-Each has a test that breaks something on purpose, on Linux, Windows and macOS: a cell is killed in the middle of an answer, a foreign function lies
-about its result, a new version promises less, a cable is pulled. A demonstration in which nothing fails proves nothing.
+## A cell that changes while it lives
+
+`cells_replace(body, kind, cells_replace_options())` puts another version in the place of a cell while the others work. The two contracts are compared first, over the messages the cell has
+seen and values near them: a version that asks for more or promises less is refused, and nothing changes. The new one goes on from the state of the old one (`moves` changes its form), and
+what waited goes to it. For the first messages the old version stays asleep: when the new one ends or breaks a contract, the old one comes back and does those messages again.
+
+The comparison is made with examples. It finds a contract that differs on one of them; it is no proof that two contracts are the same.
+
+## How it is tested
+
+Each test breaks something on purpose: a cell is killed in the middle of an answer, a foreign function lies about its result, a new version promises less, a machine goes silent, a stranger knocks,
+a plugin never ends. The files are `cells_ok`, `cellnet_ok`, `cellplug_ok`, `noise_ok`, `lumewire_ok`, `membrane_ok` and `discover_ok` of `compiler/stage1`, and `scripts/cells_selftest.src` for the box.

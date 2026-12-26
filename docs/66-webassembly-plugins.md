@@ -19,7 +19,8 @@ if r.ok == 1 then use_it(r.vals) else tell(r.kind, r.err)
 ## What is run
 
 WebAssembly 2.0 without vectors: all of 1.0, sign extension, float to int that saturates, several results, bulk memory, reference types, mutable globals that
-are imported and exported. `wasm_load` refuses the rest and names it: vectors (SIMD), threads, tail calls, garbage collection and typed references, exceptions,
+are imported and exported. From what came after 2.0: calls in tail position (`return_call`, `return_call_indirect`), and exceptions of the form Emscripten and clang write (`try`, `catch`,
+`throw`, `rethrow`, with tags that carry no value). `wasm_load` refuses the rest and names it: vectors (SIMD), threads, garbage collection and typed references, `try_table`, `delegate` and tags that carry values,
 several memories, 64-bit memories, components. A refusal has the message and the byte (`at`).
 
 For compilers with options: Rust `--target wasm32-unknown-unknown` or `wasm32-wasip1`; Go `GOOS=wasip1 GOARCH=wasm`; clang `--target=wasm32` without `-msimd128`.
@@ -72,6 +73,7 @@ write took between 1 and 3 s for one), and is not under `ms`: look at the size o
 |---|---|---|
 | `trap` | what WebAssembly forbids: a division by zero, a place outside the memory, `unreachable`, calls too deep | may be called again; its memory is as the failure left it |
 | `host` | a function of the host stopped | the same |
+| `throw` | an exception of the module that nobody took | the same |
 | `exit` | `proc_exit` or `wasm_exit`; the code is in `r.code` | the same |
 | `fuel`, `time` | the work was cut in the middle | its store is dead: each later call answers `dead`. Make a new instance |
 | `use` | the call was wrong: no such export, other values | nothing ran |
@@ -87,8 +89,10 @@ import what another exports. The limits are of the store. A loaded module and it
 `wasi_run(mod, {wasi_options() with args: ["name", "x"], env: [{k: "K", v: "v"}], stdin: "..", out: 1048576}, limits)` runs `_start` and answers
 `{ok, kind, code, err, out, errs, cut, used}`; `ok` is 1 when it ended by itself, whatever its code. The program sees its arguments, its environment, the clocks, random
 bytes, the text of `stdin`, and two streams that keep `out` bytes each (after that a write is refused and `cut` is 1). Every other call of preview 1 is there and
-answers ENOSYS (52), or EBADF for a number that is no stream: no file, no folder, no network. To give more, add your functions in front of `wasi_imports(wasi_new(options))`:
+answers ENOSYS (52), or EBADF for a number that is no stream: no file, no folder, no network. A program that Lume built with `--target wasm32-web-dom` runs here too. To give more, add your functions in front of `wasi_imports(wasi_new(options))`:
 the first import of a name is the one used.
+
+For a plugin that keeps a state, may be replaced while the program works and is written in Lume, see `std/cellplug` in docs/67.
 
 ## How it was tested
 

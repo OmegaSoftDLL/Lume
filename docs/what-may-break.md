@@ -9,6 +9,10 @@ How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a corr
 Since 2026.51.34.
 
 - [T0001] a buffer given where a number, a text or a truth value is written is refused: `fn f(a: int) = a` with `f(buf_new(4))`, `let n: int = b`, also through a function without types, a field or a closure. It compiled, and what came back was a second name of the buffer that the rule of one owner did not see. Write the type of what it is (`a: buf`), or leave the type out. A number that stands beside a buffer in a record is a number, as before.
+- [T0616] an argument whose parts are of another type than the written ones is refused: a list of texts for `[int]`, a `Box[str]` for `Box[int]`, a function of texts for `fn(int) -> int`. It compiled, and failed later or gave a wrong answer.
+- [T0615] a field read from an option (`Some(..)`) is refused: take the value out with `match` first. It had the code [T0607] in some places.
+- A word that `lume adapt` does not know as the name of a system is taken for a thing to look at (a file, an address). A script that waited for the old error gets another one.
+- `wasm_load` takes modules with exceptions and tail calls that it refused, and `wasm_call` may answer the new kind `throw`.
 - `lume tv` tells more functions `validated` or `rejected` that it told `unsupported`: those that call themselves, and those that read or write a device. A script that counts the unsupported ones finds fewer.
 - Kernels with threads: `mem.turns`, `mem.within` and `mem.settle` give memory back after `kernel.ctx_new`; `mem.settle` stopped the kernel there. An address of a value that a kernel keeps as a number in memory that is not its own (a page, a device) does not hold the value, as it never did without threads.
 - The first sector of a kernel image has a written format now (the top of std/bootslots.src). It had changed in 2026.51.34 without a word here: the sector where the program begins is at byte 244 and the one of the second stage at byte 280.

@@ -1,0 +1,83 @@
+## cellplug.src -- a cell that is a WebAssembly plugin (`use std/cellplug`): a part of the program that somebody else wrote and built, loaded while the program runs.
+##
+##   let count = plug_cell("count", wasm, plug_options())           wasm: the bytes of the module, a buffer; the plugin was written with std/plug
+##   let body = cells_open(cells_options(), [count])
+##   let r = cells_ask(body, "count", 5, 1000)
+##
+##   plug_cell(name, wasm, options)     a kind of cell as cells_kind makes it: `takes`, `gives`, `most`, `box` and `far` are set the same way, cells_replace puts
+##                                      another version of the plugin in its place while the others work, and cells_compare compares two of them
+##   plug_text(name, wasm, options)     the same for a plugin of another language: the message, the state and the answer are texts (the form is in std/plug)
+##   plug_options()                     {.. with ..}  fuel, ms, pages: the limits of one message (std/wasmrun); out: the most bytes of the state and the answer
+##                                      together; args, env: what the plugin sees
+##   plug_look(wasm) -> str             "" or why this module cannot be a plugin
+##   plug_run(wasm, state, message, options) -> {ok, state, answer, err, used}       one message without a cell: state is the one the last answer gave, or plug_first()
+##
+## What a plugin cannot do: read or write a file, open a connection, start a program, see the memory of the program or of another plugin, or go on longer than its
+## limits. It has no memory of its own between two messages: its whole state is given to it and taken back, so the state of one version can go to another, and
+## a message that fails changes nothing. The machine that runs it is std/wasmrun, written in Lume, inside a cell, which is a process of its own.
+use text
+use cells
+use wasmrun
+use lumewire
+use plug
+
+pub type PlugState = {begun: bool, bytes: str}
+fn plug_first() -> PlugState = PlugState(begun: false, bytes: "")
+fn plug_options() = {fuel: 10000000000, ms: 10000, pages: 1024, out: 16777216, args: ["plugin"], env: Nil}
+
+priv fn pc_mod(wasm: any) -> any
+    let m = wasm_load(wasm)
+    if m.ok != 1
+        return {ok: false, err: "the plugin was refused at the byte {m.at}: {m.err}", mod: Nil}
+    if not wasm_exports(m.mod).any(|e| e.name == "_start" and e.kind == "func")
+        return {ok: false, err: "the module is not a program: it has no function `_start`", mod: Nil}
+    for i in wasm_imports(m.mod)
+        if i.mod != "wasi_snapshot_preview1" and not (i.mod == "lume" and i.name == "host")
+            return {ok: false, err: "the module asks for {i.mod}.{i.name}, which a plugin does not get", mod: Nil}
+    {ok: true, err: "", mod: m.mod}
+fn plug_look(wasm: any) -> str = (pc_mod(wasm)).err
+
+priv fn pc_run(m: any, s: PlugState, message: str, o: any) -> any
+    let in_ = if s.begun then plug_join(s.bytes, message) else "-1\n" + message
+    let r = wasi_run(m, {wasi_options() with args: o.args, env: o.env, stdin: in_, out: o.out}, {wasm_limits() with fuel: o.fuel, ms: o.ms, pages: o.pages})
+    let bad = |e| {ok: false, state: s, answer: "", err: e, used: r.used}
+    let said = str_trim(r.errs)
+    if r.ok != 1
+        return bad("the plugin stopped: " + r.err + (if said == "" then "" else ": " + said))
+    if r.code != 0
+        return bad(if said == "" then "the plugin ended with the code {r.code}" else said)
+    if r.cut == 1
+        return bad("the plugin wrote more than {o.out} bytes")
+    let p = plug_split(r.out)
+    if not p.ok or p.n < 0
+        return bad("what the plugin wrote is not a state and an answer")
+    {ok: true, state: PlugState(begun: true, bytes: p.state), answer: p.rest, err: "", used: r.used}
+fn plug_run(wasm: any, state: PlugState, message: str, o: any) -> any
+    let m = pc_mod(wasm)
+    if not m.ok
+        return {ok: false, state: state, answer: "", err: m.err, used: 0}
+    pc_run(m.mod, state, message, o)
+
+## the module is read once, inside the cell, when it starts
+priv fn pc_ready(wasm: any) -> any
+    let m = pc_mod(wasm)
+    if not m.ok
+        ctfail(m.err + "\n")
+    m.mod
+priv fn pc_take(m: any, o: any, s: PlugState, t: str) -> any
+    let r = pc_run(m, s, t, o)
+    if not r.ok
+        ctfail(r.err + "\n")
+    r
+fn plug_text(name: str, wasm: any, o: any) -> CellKind[PlugState, str, str] = cells_kind_with(name, |z| plug_first(), |z| let w = pc_ready(wasm) in |s, m| let r = pc_take(w, o, s, m) in cells_reply(r.state, r.answer))
+fn plug_cell(name: str, wasm: any, o: any) -> any = cells_kind_with(name, |z| plug_first(), |z| let w = pc_ready(wasm) in |s, m| let r = pc_take(w, o, s, pc_out(m)) in cells_reply(r.state, pc_in(r.answer)))
+priv fn pc_out(m: any) -> str
+    let b = wire_bytes(m)
+    if not b.ok
+        ctfail("the message: " + b.err + "\n")
+    buf_to_str(b.b, 0, buf_len(b.b))
+priv fn pc_in(t: str) -> any
+    let v = wire_value(buf_from_str(t), 4194304)
+    if not v.ok
+        ctfail("the answer of the plugin: " + v.err + "\n")
+    v.v
