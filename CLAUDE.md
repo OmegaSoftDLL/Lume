@@ -27,7 +27,20 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-25, evening (read this first; what is below is older)
+## State on 2026-12-26, morning (read this first; what is below is older)
+
+- 2026.51.35 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC are at 2026.51.34 = 603bd8f6 until the owner
+  runs `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.34 --back`. NOT `stable`: no battery on it, on any system.
+- IN IT: LumeOS 23 to 29 (memory of a kernel with threads, `lume tv --image`, numbers of messages, std in a kernel), LumeSCADA 47 and after (TLS 1.2 when asked for, exceptions and tail calls of
+  WebAssembly), `lume adapt THING` and std/discover, cells (std/cells, docs/67), a buffer where a plain type is written (821), and the three guards of a program: Control Flow Guard (835), ET_DYN for
+  aarch64 (836), no segment of macOS to write and run (837).
+- A CALL BY ADDRESS ON WINDOWS goes through `.Lws_guard` (win64 layer). A function found with GetProcAddress is told to the system (`.Lws_cfg_grant`), because Windows leaves some of its own out of
+  the table. The machine of std/wasmrun has a mark before each step (`rw_stepmark`), and lw_win64 looks for it: one jump for all the steps was 3 times slower.
+- WHAT CHANGES THE TEXT `lumec --raw` WRITES needs gen_runtime twice: the first time the old lumec writes runtime_lume.lume.
+- THE OWNER ORDERED THE PUBLICATION of 2026.51.35 when it is ready: PR to main, CI green, release (ledger 852). Only of this one.
+- HOW IT IS BUILT: on the Mac `/tmp/pp/all35.sh`, `trees30.sh` (tools.txt has ldiscover: 65 tools); here `/tmp/e2/chain548.sh HASH`, `/tmp/e2/g3go35.sh DELIVERY`.
+
+## State on 2026-12-25, evening (older)
 
 - 2026.51.34 is this tree, for C:\Lume of this PC and the Dell G3 (Windows and WSL); DELIVERY.txt of each place names the commit. The two homes of this PC are at 2026.51.33 = 202ffb92 until
   the owner runs `_reinstall_homes2.sh`. Back: `lume channel set daily 2026.51.33 --back`. NOT `stable`: no battery on it, on any system.
