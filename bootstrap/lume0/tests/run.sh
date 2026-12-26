@@ -299,9 +299,10 @@ if [ "$_native_x64" = 1 ] && [ -z "${LUME0_ASAN:-}" ]; then
     if seed_exe "$ntmp/pp.s" "$ntmp/pp" >/dev/null 2>&1 && "$ntmp/pp" 2>/dev/null | diff -u ../../tests/conformance/stage1/lcparse_asm.expected - >/dev/null; then ok "self-host R5: core expression parser (in Lume-Core) -> native"; else bad "self-host R5: core expression parser -> native"; fi
     $BIN run ../../compiler/stage1/data_asm_cc.lume ../../compiler/stage1/lumec.src "$ntmp/lc.s" >/dev/null 2>&1
     # lumec reads the source from stdin: compile it once, then use it as a real compiler on several programs
-    c6=1
+    # (assembled once: the seed takes minutes for the whole compiler)
+    c6=1; seed_exe "$ntmp/lc.s" "$ntmp/lc" >/dev/null 2>&1 || c6=0
     for pr in nfib:nfib_asm ev:ev_asm strtest:strtest_asm modtest:modtest_core bigints:bigints_asm; do
-        if ! ( seed_exe "$ntmp/lc.s" "$ntmp/lc" >/dev/null 2>&1 && cat "../../compiler/stage1/${pr%%:*}.src" | "$ntmp/lc" >"$ntmp/lcout.s" 2>/dev/null && seed_exe "$ntmp/lcout.s" "$ntmp/lcout" >/dev/null 2>&1 && "$ntmp/lcout" 2>/dev/null | diff -u "../../tests/conformance/stage1/${pr##*:}.expected" - >/dev/null ); then c6=0; echo "  R6c mismatch: ${pr%%:*}"; fi
+        if ! ( cat "../../compiler/stage1/${pr%%:*}.src" | "$ntmp/lc" >"$ntmp/lcout.s" 2>/dev/null && seed_exe "$ntmp/lcout.s" "$ntmp/lcout" >/dev/null 2>&1 && "$ntmp/lcout" 2>/dev/null | diff -u "../../tests/conformance/stage1/${pr##*:}.expected" - >/dev/null ); then c6=0; echo "  R6c mismatch: ${pr%%:*}"; fi
     done
     if [ "$c6" = 1 ]; then ok "self-host R6c: lumec (native) reads stdin, compiles {nfib,ev,strtest,modtest,bigints} to native, no C"; else bad "self-host R6c: lumec (native) reads stdin, compiles {nfib,ev,strtest,modtest,bigints} to native, no C"; fi
     cat ../../compiler/stage1/decimal.src ../../tests/conformance/stage1/decimal_lumec.src >"$ntmp/decimal_lumec.src"
