@@ -111,7 +111,7 @@ Rules that the checks enforce (write code that satisfies them the first time):
 - The AArch64 / RISC-V targets accept the integer kernel fragment only (`[T0901]`) and only sources `lumec` accepts
   (`[T0902]`).
 - `use lcrypto_tls` gives SHA-256/512, HMAC, HKDF, ChaCha20-Poly1305, Ed25519, X25519 and a TLS 1.3 client / server
-  (one suite, x25519, pinned raw Ed25519 key, no X.509, caller-supplied randomness).
+  (one suite, x25519, pinned raw Ed25519 key, caller-supplied randomness). For HTTPS and certificates use `std/http`, `std/tls` and `std/httpd`.
 
 ---
 
