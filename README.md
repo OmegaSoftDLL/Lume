@@ -87,7 +87,7 @@ Every Lume source program (`.src`) passes through a deterministic, mutually-audi
         ▼
   [5] Post-Codegen Binary Assurance & Safety Envelope
         ├── lume tv        (ltv.src / ltv_multiarch.src) : Symbolic machine-code equivalence & [C0010] CT check
-        ├── lume tv-rt     (ltv_rt.src)                  : Symbolic proof of all 18 emitted integer runtime helpers
+        ├── lume tv-rt     (ltv_rt.src)                  : Symbolic proof of all 23 emitted integer runtime helpers
         ├── lume smt-check (lsmt.src + z3)               : Clean-room QF_UFNIA .smt2 certificate verification
         ├── lume stack     (lstack.src)                  : Exact worst-case stack byte bound on emitted assembly
         ├── lume mcdc      (lmcdc.src)                   : Native-binary Masking MC/DC witness execution + lcert pruning

@@ -16,6 +16,9 @@ Since 2026.51.34.
 - `lume tv` tells more functions `validated` or `rejected` that it told `unsupported`: those that call themselves, and those that read or write a device. A script that counts the unsupported ones finds fewer.
 - Kernels with threads: `mem.turns`, `mem.within` and `mem.settle` give memory back after `kernel.ctx_new`; `mem.settle` stopped the kernel there. An address of a value that a kernel keeps as a number in memory that is not its own (a page, a device) does not hold the value, as it never did without threads.
 - The first sector of a kernel image has a written format now (the top of std/bootslots.src). It had changed in 2026.51.34 without a word here: the sector where the program begins is at byte 244 and the one of the second stage at byte 280.
+- Windows: a call by address (`ws_vcall`, `sys_call(1011, ..)`, a callback given to the system) must name the first byte of a function: one of a library, one the program exports, or code the system was told of. Any other address ends the program with the status 0xC0000409; before, the processor ran what was there. Code that a program writes itself, in memory of `VirtualAlloc` with the right to run, may be called as before.
+- `aarch64-linux-elf`: a program is `ET_DYN` and stands at a place the system chooses. A tool that looked for its code at 0x400000 must read the headers.
+- macOS: the constants and the code of a program are read-only; a write there stops the program.
 
 ## 2026.51.34
 

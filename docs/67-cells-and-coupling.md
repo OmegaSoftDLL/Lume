@@ -105,4 +105,5 @@ The comparison is made with examples. It finds a contract that differs on one of
 ## How it is tested
 
 Each test breaks something on purpose: a cell is killed in the middle of an answer, a foreign function lies about its result, a new version promises less, a machine goes silent, a stranger knocks,
-a plugin never ends. The files are `cells_ok`, `cellnet_ok`, `cellplug_ok`, `noise_ok`, `lumewire_ok`, `membrane_ok` and `discover_ok` of `compiler/stage1`, and `scripts/cells_selftest.src` for the box.
+a plugin never ends. The files are `cells_ok`, `cellnet_ok`, `cellplug_ok`, `noise_ok`, `lumewire_ok`, `membrane_ok`, `discover_ok` and `discover_sqlite_ok` of `compiler/stage1`; `scripts/cells_selftest.src` for the box, `scripts/cellplug_selftest.src` for the plugins and
+`scripts/adapt_selftest.src` for the command `lume adapt`.

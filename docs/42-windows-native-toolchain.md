@@ -462,6 +462,16 @@ kernel does and enters `_start`. `lasm --shared` on macOS writes an `MH_DYLIB` (
 as `_sym`); a C host links it with `cc` and a Lume program loads it with `.need`. dyld finds a library by
 `DYLD_LIBRARY_PATH` (Linux: `LD_LIBRARY_PATH`) or the host's rpath.
 
+**Since 2026.51.35 nothing in a macOS program may be written and run (ledger 837).** The static form has `__TEXT` r-x with the code and the
+constants, and `__DATA` rw with the bss; the form for dyld has `__LUME` r-x and `__LUME_DATA` rw, with the slots of the imports; a library the
+same. The paragraphs above tell how it was before.
+
+**Control Flow Guard in a Windows program (ledger 835).** `lasm --pe` writes the load configuration and the table of the functions that may be
+called by address: the entry, what the program exports, and every place in the code whose address the program takes. A call by address of the
+generated code and of the layer goes through `.Lws_guard`, which asks the system (`__guard_dispatch_icall`) where the system has the guard and
+jumps where it does not. Some functions of the system (`GetProcAddress`, `SetThreadContext`) are left out by Windows itself, so the layer
+tells it with `SetProcessValidCallTargets` that a function found by its name is one the program calls (`.Lws_cfg_grant`).
+
 **C5, objects (2026-11-28): `lasm --macho-obj`.** ld64 makes a segment of another name rw- only, so a relocatable
 object keeps two sections of an unnamed segment: __TEXT,__text (the code, a 6-byte `jmp _sym` stub per `.extern`,
 the rodata) at 0 and __DATA,__bss (zero-fill) on the next page. The code reaches its rodata and labels

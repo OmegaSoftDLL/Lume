@@ -311,7 +311,7 @@ Experimental (27) and research (3):
 | `safety-envelope` | experimental | was BROKEN on Windows (ltv never found: `cert_ltv_missing`); now `VerifiedActuatorCommit`, 55 on both channels, 53 cycles | cmdaudit_selftest, safety_envelope_gate (not run here) |
 | `stack` | experimental | the bound of `tri` in bytes | stack_bound_gate, trace_selftest |
 | `smt-check` | experimental | 2 certificates, 2 unsat, 0 forged | smoke when built |
-| `tv-rt` | experimental | 18 of 18 helpers verified, 745 obligations | tv_rt_gate (not built here) |
+| `tv-rt` | experimental | 23 of 23 helpers verified (the sums of code without the heap and the comparison of `>` since 2026.51.35) | tv_rt_gate (not built here) |
 | `x509` | experimental | `x509 show` of the repository's signing certificate: version 3, serial, issuer | lx509 tests, smoke when built |
 | `entropy` | experimental | 16 bytes, the health checks | smoke when built |
 | `cli-parity` | experimental | built and run: section "Ledger 607" | itself |

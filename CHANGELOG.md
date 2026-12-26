@@ -11,16 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A buffer given where a number or a text is written is [T0001]: it was a second owner that nobody saw (ledger 821).
 - `lume tv` validates a function that calls itself, also when the call is a jump back and the function has a specialized body beside the general one, and a function that reads or writes the memory of a device or a port: the same operations, on the same places, in the same order (ledger 856). Two calls of a function that is not pure arithmetic are no longer taken for one value.
+- `lume tv-rt` proves 23 routines of the runtime on their machine code, it was 18: the sums of code without the heap and the comparison of `>` (ledger 901).
+- A large program starts faster: the table of functions and lines is not touched at the start (ledger 840).
+- Windows: a program is guarded (Control Flow Guard). A call by address goes only to what may be called; to any other place the system ends the program with 0xC0000409 (ledger 835).
+- `aarch64-linux-elf`: the system chooses the place of a program, and nothing in it may be written and run (ledger 836). macOS: the code of a program and of a library can no longer be written (ledger 837).
+- `lume adapt /usr/lib/libz.dylib`: a library of macOS itself, by its description of the developer tools (ledger 885).
 - std/cells: a program made of cells, parts with a memory of their own that answer messages, with a contract for each; one that ends is started again and takes nothing with it, and one may live in a box the system enforces, on another machine (std/cellnet, over std/noise) or be a WebAssembly plugin (std/cellplug, std/plug) (ledger 888, 890; docs/67).
 - `cells_replace` puts another version of a cell in its place while the others work, after `cells_compare` looked at both contracts (ledger 889).
 - `lume adapt THING` finds out what a thing is, a library, a `.jar`, a program of .NET, Python or Node, a database, an address, and writes the module of Lume that speaks with it (std/discover, ledger 885). std/membrane holds what comes back to a written contract, and runs a function of Lume beside the foreign one until they agree (ledger 886, 887).
 - What an argument is made of is checked: a `Box[str]` where `Box[int]` is written is [T0616], a field read from an option [T0615] (ledger 891, 892, 912).
 - std/wasmrun runs exceptions and calls in tail position, and programs that Lume built for the page (ledger 917). std/http takes a server of TLS 1.2 when `tls12` says so (ledger 918), and so do `http_policy` and `api_client` (ledger 925).
 - In a module, a parameter with the name of a method of lists is the parameter, also in a function with parameters of type (ledger 915), and a private name after `..` is found (ledger 914).
-- The table of functions and lines of a program is not made right at each start: a large program opens faster (ledger 840).
 - The installer takes away the stages of a build and the launcher that an install long ago left beside the tools (ledger 824).
 - Kernels (LumeOS): memory is given back with threads alive, and after each call of a user's program (ledger 908); a kernel of some sizes did not start, because its own code lost the right to run while the page tables were made (ledger 909); `lume package slots` makes a disk with two places for a kernel, a count of tries and the way back, by BIOS and by UEFI, and `lume build --boot-lba N` (ledger 894).
 - `mem.attempt` of a kernel with threads answers `None` when the heap gets full; it stopped the kernel (ledger 922).
+- In a program built with `--protect hardened` or `max`, a comparison of numbers with a fraction could be wrong: `f64(2) > f64(1)` was false. Build such a program again with this version (ledger 927).
+- The hidden texts of a protected kernel are opened once, when it starts; each use of one took heap, so a loop that makes nothing filled it (ledger 927).
+- `lume tv` reads the handlers of interrupts of a kernel whole: the sums, products and numbers of code without the heap are proven on their own code (ledger 901).
+- `lume adapt THING` refused every thing it was given (ledger 924). When the assembler refuses a program, no empty output file is left behind (ledger 926).
 - A kernel with threads whose heap was nearly full of living values stopped with a triple fault (ledger 923).
 - `asm` and lasm know the instructions a kernel asks for that they refused, in all the usual forms (822 forms compared byte for byte with GNU as); numbers in hexadecimal, `.byte`, and more than one name after `clobber` (ledger 902).
 
