@@ -1,0 +1,165 @@
+## membrane.src -- what comes from another language, another program or another machine is checked at each call (`use std/membrane`), and a function of
+## another language is replaced by one in Lume while the system lives.
+##
+## A membrane is a foreign function with a contract. The door is how it is reached: a function that takes the arguments as JSON text and answers
+## {ok, result, err}, with the result as JSON text. The calls of std/lchameleon have this form already:
+##
+##   let s = chameleon_session_open("python")
+##   let price = membrane("price", |j| chameleon_session_call(s, "shop", "price", j, 1000), |n: int| "[{n}]", |t| membrane_int(t))
+##   let safe = {price with takes: |n| n > 0, gives: |n, p| p >= n}
+##   match membrane_call(safe, 3)
+##       Ok(p)    => ..          a whole number, not smaller than 3
+##       Err(why) => ..          "price: the other side broke the contract: .."
+##
+##   membrane(name, door, write, read)     write: the argument as a JSON list (`|o| "[" + o.to_json() + "]"` for a type with @derive(Serde));
+##                                         read: the value of the JSON text, or why it is none (`|t| Order.from_json(t)`)
+##        {.. with takes: |a| ..}          the contract of the argument: when it is not true the other side is not called
+##        {.. with gives: |a, r| ..}       the contract of the result
+##        {.. with tries: 5, seconds: 60, rest: 30}    after `tries` calls in `seconds` that the other side broke or did not answer, the membrane is
+##                                         shut: for `rest` seconds the calls get their error at once and the other side is left alone. Then one goes through
+##   membrane_call(m, a) -> R ! str        the result, checked; or why there is none, with the side that is to blame:
+##                                         "the caller broke the contract", "the other side did not answer", "the other side broke the contract", "shut"
+##   membrane_look(m) -> {calls, broken, shut, why}
+##   membrane_int(text), membrane_text(text), membrane_bool(text)      readers of plain values: a number with a fraction is no whole number, and nothing is guessed
+##
+## The replacement: the old function and the new one, side by side, until they agree.
+##
+##   let g = graft("price", |n| membrane_call(safe, n), |n| Ok(new_price(n)))
+##   match graft_call(g, 3) ..             beside: the old one answers, the new one is run too and compared. After `needs` calls that agreed, one after the other,
+##                                         the new one answers
+##        {g with same: |a, b| ..}         when two results are the same (==)
+##        {g with needs: 100, sample: 20}  how many have to agree; one call in `sample` is still asked of the old one afterwards (0: none)
+##   graft_look(g) -> {phase, agreed, differed, why}       phase: "beside" or "new"; why: the last difference, with the argument
+##   graft_back(g)                         the old one answers again, and the count begins anew
+##   graft_save(g) -> str, graft_load(g, text) -> bool     where it is, for a program that starts again
+##
+## A difference seen later, or a failure of the new one, gives that call the answer of the old one and goes back to "beside". Both functions run for one call: use
+## it for a function that computes or reads. One that writes (sends a letter, takes money) would do it twice.
+use json
+use text
+
+pub type Membrane[A, R] = {name: str, door: fn(str) -> any, write: fn(A) -> str, read: fn(str) -> R ! str, takes: fn(A) -> bool, gives: fn(A, R) -> bool, tries: int, seconds: int, rest: int, seen: any}
+priv fn mb_now() -> int = os_monotonic_ns() / 1000000
+fn membrane[A, R](name: str, door: fn(str) -> any, write: fn(A) -> str, read: fn(str) -> R ! str) -> Membrane[A, R] = Membrane(name: name, door: door, write: write, read: read, takes: |a| true, gives: |a, r| true, tries: 5, seconds: 60, rest: 30, seen: cell({calls: 0, broken: 0, ends: Nil, till: 0, why: ""}))
+## what f(0) answers, or its error
+priv fn mb_try(f: any) -> any
+    if (unsafe __lume_try_begin()) == 0
+        let v = f(0)
+        __lume_try_end()
+        return {ok: true, v: v, err: ""}
+    {ok: false, v: 0, err: str_trim(__lume_try_msg())}
+priv fn mb_after(ts, since) = match ts
+    Nil        => Nil
+    Cons(h, t) => if h >= since then Cons(h, mb_after(t, since)) else Nil
+priv fn mb_len(xs, n) = match xs
+    Nil        => n
+    Cons(h, t) => mb_len(t, n + 1)
+## the other side is to blame: counted, and the membrane shuts when it happens too often
+priv fn mb_blame(m: any, why: str) -> str
+    let s = m.seen.get()
+    let now = mb_now()
+    let ends = Cons(now, mb_after(s.ends, now - m.seconds * 1000))
+    let shut = mb_len(ends, 0) >= m.tries
+    m.seen.set({s with broken: s.broken + 1, ends: ends, till: if shut then now + m.rest * 1000 else 0, why: why})
+    m.name + ": " + why
+priv fn mb_cut(t: str) -> str = if count(t) > 200 then slice(t, 0, 200) + ".." else t
+fn membrane_call[A, R](m: Membrane[A, R], a: A) -> R ! str
+    let s = m.seen.get()
+    m.seen.set({s with calls: s.calls + 1})
+    let fit = mb_try(|z| (m.takes)(a))
+    if not fit.ok or fit.v != true
+        return Err(m.name + ": the caller broke the contract" + (if fit.ok then "" else ": " + fit.err))
+    if s.till > mb_now()
+        return Err(m.name + ": shut for {(s.till - mb_now() + 999) / 1000} s; the last time: " + s.why)
+    let text = (m.write)(a)
+    let d = mb_try(|z| (m.door)(text))
+    if not d.ok
+        return Err(mb_blame(m, "the other side did not answer: " + d.err))
+    let r = d.v
+    if r.ok != 1 and r.ok != true
+        return Err(mb_blame(m, "the other side did not answer: " + mb_cut(r.err)))
+    let read = mb_try(|z| (m.read)(r.result))
+    if not read.ok
+        return Err(mb_blame(m, "the other side broke the contract: " + read.err))
+    match read.v
+        Err(e) => Err(mb_blame(m, "the other side broke the contract: " + e))
+        Ok(v) =>
+            let g = mb_try(|z| (m.gives)(a, v))
+            if g.ok and g.v == true
+                ## it answers well again: what it did before is over
+                let s2 = m.seen.get()
+                if s2.till > 0
+                    m.seen.set({s2 with ends: Nil, till: 0})
+                return Ok(v)
+            Err(mb_blame(m, "the other side broke the contract: the answer " + mb_cut(r.result) + " to " + mb_cut(text) + (if g.ok then "" else ": " + g.err)))
+fn membrane_look(m: any) -> any = let s = m.seen.get() in {calls: s.calls, broken: s.broken, shut: s.till > mb_now(), why: s.why}
+
+priv fn mb_json(t: str, kind: str, want: str) -> any ! str
+    let r = json_parse(t)
+    if not r.ok
+        return Err("no JSON: " + r.err)
+    if json_kind(r.value) != kind then Err(want + " is wanted, not " + mb_cut(t)) else Ok(r.value)
+priv fn mb_whole(t: str, i: int) -> bool = i >= count(t) or (ord_at(t, i) >= 48 and ord_at(t, i) <= 57 or i == 0 and at(t, 0) == "-") and mb_whole(t, i + 1)
+## at most 18 digits: every such number is an int
+fn membrane_int(t: str) -> int ! str
+    let v = mb_json(t, "num", "a whole number")?
+    let s = v.s
+    if mb_whole(s, 0) and count(s) <= 18 then Ok(toint(s)) else Err("a whole number of at most 18 digits is wanted, not " + mb_cut(s))
+fn membrane_text(t: str) -> str ! str
+    let v = mb_json(t, "str", "a text")?
+    Ok(json_str(v))
+fn membrane_bool(t: str) -> bool ! str
+    let v = mb_json(t, "bool", "true or false")?
+    Ok(json_bool(v))
+
+pub type Graft[A, R] = {name: str, old: fn(A) -> R ! str, new: fn(A) -> R ! str, same: fn(R, R) -> bool, needs: int, sample: int, seen: any}
+priv fn gr_start() = {phase: "beside", agreed: 0, differed: 0, calls: 0, why: ""}
+fn graft[A, R](name: str, old: fn(A) -> R ! str, new: fn(A) -> R ! str) -> Graft[A, R] = Graft(name: name, old: old, new: new, same: |a, b| a == b, needs: 100, sample: 20, seen: cell(gr_start()))
+## a function that stops is one that answers why
+priv fn gr_run(f: any, a: any) -> any = let r = mb_try(|z| f(a)) in if r.ok then r.v else Err(r.err)
+priv fn gr_said(r: any) -> str = match r
+    Ok(v)  => mb_cut("" + str(v))
+    Err(e) => "an error: " + mb_cut("" + e)
+priv fn gr_same(g: any, a: any, b: any) -> bool = match a
+    Err(e) => (match b
+        Err(f) => true
+        Ok(w)  => false)
+    Ok(v) => (match b
+        Err(f) => false
+        Ok(w)  => let r = mb_try(|z| (g.same)(v, w)) in r.ok and r.v == true)
+priv fn gr_differ(g: any, a: any, old: any, new: any)
+    let s = g.seen.get()
+    g.seen.set({s with phase: "beside", agreed: 0, differed: s.differed + 1, why: "for " + mb_cut("" + str(a)) + " the old one answers " + gr_said(old) + " and the new one " + gr_said(new)})
+fn graft_call[A, R](g: Graft[A, R], a: A) -> R ! str
+    let s = g.seen.get()
+    g.seen.set({s with calls: s.calls + 1})
+    if s.phase == "new"
+        let new = gr_run(g.new, a)
+        let failed = match new
+            Err(e) => true
+            Ok(v)  => false
+        if not failed and (g.sample <= 0 or (s.calls + 1) % g.sample != 0)
+            return new
+        let old = gr_run(g.old, a)
+        if gr_same(g, old, new)
+            return new
+        gr_differ(g, a, old, new)
+        return old
+    let old = gr_run(g.old, a)
+    let new = gr_run(g.new, a)
+    if gr_same(g, old, new)
+        let t = g.seen.get()
+        g.seen.set({t with agreed: t.agreed + 1, phase: if t.agreed + 1 >= g.needs then "new" else "beside"})
+    else
+        gr_differ(g, a, old, new)
+    old
+fn graft_look(g: any) -> any = let s = g.seen.get() in {phase: s.phase, agreed: s.agreed, differed: s.differed, why: s.why}
+fn graft_back(g: any) = let s = g.seen.get() in g.seen.set({s with phase: "beside", agreed: 0})
+fn graft_save(g: any) -> str = let s = g.seen.get() in "graft 1 " + s.phase + " " + str(s.agreed) + " " + str(s.differed) + " " + str(s.calls)
+priv fn gr_num(t: str) -> bool = count(t) > 0 and count(t) < 18 and at(t, 0) != "-" and mb_whole(t, 0)
+fn graft_load(g: any, text: str) -> bool
+    let w = str_split(text, " ")
+    if mb_len(w, 0) != 6 or w[0] != "graft" or w[1] != "1" or w[2] != "beside" and w[2] != "new" or not gr_num(w[3]) or not gr_num(w[4]) or not gr_num(w[5])
+        return false
+    g.seen.set({gr_start() with phase: w[2], agreed: toint(w[3]), differed: toint(w[4]), calls: toint(w[5])})
+    true

@@ -874,6 +874,8 @@ of a `law` whose parameters are all annotated) `int`, `bool` and `str` do not co
 | `T0605` | `let x: T = v` where `v` is not a `T` |
 | `T0606` | the branches of an `if` / `match` have different types |
 | `T0607` | a `requires` / `ensures` / `law` clause is not a `bool` |
+| `T0615` | a field is read from an option or a result (`Some(..)`, `None`, `Ok(..)`, `Err(..)`) |
+| `T0616` | the parameters of two types differ (`Bx[str]` given for `Bx[int]`, `fn(str) -> str` for `fn(int) -> int`) |
 
 The types are read from what is written: literals, the annotated parameters and `let`s, the declared return type of a
 callee, the operators, `count` / `ord` / `toint` (`int`) and `str` / `chr` (`str`); a `type N = int` alias or

@@ -1,0 +1,91 @@
+## slots_selftest.src -- a disk with two places for a kernel (`lume package slots`, std/bootslots, ledger 894), started again and again under QEMU by a
+## BIOS and by UEFI, the disk kept from one start to the next: a new kernel that does not say it is good gives its place back, a state that cannot be
+## read starts place A, and a place without an image is passed over. Kernel 1 (tests/kernel/slots.lume) writes that it is good, kernel 2 does not.
+##   lume run scripts/slots_selftest.src       from the root of the repository
+## LUME_BIN names the driver, LUME_TEST_OVMF the firmware, LUME_SLOTS_DISK a disk that is there already (one machine builds it, another starts it).
+use std/process
+use std/hostio
+
+fn driver() -> str = let e = os_getenv("LUME_BIN") in if e == "" then "build/bin/lume_driver" else e
+fn ovmf() -> str = let e = os_getenv("LUME_TEST_OVMF") in if e == "" then "/usr/share/OVMF/OVMF_CODE_4M.fd" else e
+fn folder() -> str = "build/slots_selftest.{os_getpid()}"
+fn qemu() -> str
+    for d in ["/usr/bin/", "/usr/local/bin/", "/opt/homebrew/bin/"]
+        if fs_path_exists(d + "qemu-system-x86_64") == 1
+            return d + "qemu-system-x86_64"
+    ""
+fn disk() -> str = folder() + "/disk.img"
+fn made() -> str
+    let have = os_getenv("LUME_SLOTS_DISK")
+    if have != ""
+        return fs_read_file(have)
+    let src = fs_read_file("tests/kernel/slots.lume")
+    fs_write_sync(folder() + "/one.lume", src)
+    fs_write_sync(folder() + "/two.lume", src.replace("const WHICH = 1", "const WHICH = 2"))
+    let rc = os_run_capture(driver(), ["package", "slots", folder() + "/two.lume", "-o", disk(), "--other", folder() + "/one.lume", "--size", "2"], folder() + "/out", folder() + "/err")
+    if rc == 0 then fs_read_file(disk()) else ctfail("slots_selftest: the disk was not made: " + fs_read_file(folder() + "/out") + fs_read_file(folder() + "/err") + "\n")
+fn sector(img: str, n: int, s: str) -> str = slice(img, 0, n * 512) + s + slice(img, n * 512 + count(s), count(img))
+fn state(slot: int, good: int, tries: int) -> str
+    let b = buf_new(512)
+    var i = 0
+    for v in [76, 85, 77, 69, 83, 84, 65, 84, slot, good, tries, bit_xor(bit_xor(slot, good), bit_xor(tries, 165))]
+        buf_set(b, i, v)
+        i += 1
+    buf_to_str(b, 0, 512)
+fn empty() -> str = buf_to_str(buf_new(512), 0, 512)
+## one start: the line the kernel wrote
+fn start(uefi: bool) -> str
+    let out = folder() + "/serial"
+    fs_write_sync(out, "")
+    let vars = folder() + "/vars.fd"
+    let fw = if uefi then ["-m", "512", "-drive", "if=pflash,format=raw,readonly=on,file=" + ovmf(), "-drive", "if=pflash,format=raw,file=" + vars] else ["-m", "512"]
+    if uefi
+        fs_copy(ovmf().replace("CODE", "VARS"), vars)
+    let more = ["-drive", "format=raw,file=" + disk(), "-serial", "file:" + out, "-display", "none", "-no-reboot", "-net", "none", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]
+    os_run_capture_timeout(qemu(), args_of(fw, more), folder() + "/qout", folder() + "/qerr", 60000)
+    for l in fs_read_file(out).split("\n")
+        if l.contains("kernel ")
+            return line_of(l)
+    "nothing: " + fs_read_file(out) + fs_read_file(folder() + "/qerr")
+fn args_of(a: list[str], b: list[str]) -> list[str]
+    var out = []
+    for x in a
+        out.push(x)
+    for x in b
+        out.push(x)
+    out
+fn line_of(l: str) -> str = let p = place(l, "kernel ", 0) in slice(l, p, count(l)).replace("\r", "")
+fn place(s: str, w: str, i: int) -> int = if i + count(w) > count(s) then 0 else if slice(s, i, i + count(w)) == w then i else place(s, w, i + 1)
+fn case_(what: str, uefi: bool, img: str, want: list[str]) -> int
+    fs_write_sync(disk(), img)
+    var bad = 0
+    var n = 0
+    for w in want
+        n += 1
+        let got = start(uefi)
+        let ok = got.starts_with(w)
+        print (if ok then "  ok      " else "  FAILED  ") + (if uefi then "UEFI " else "BIOS ") + what + ", start {n}: " + got + (if ok then "" else "   (wanted " + w + ")")
+        if not ok
+            bad += 1
+    bad
+fn main()
+    fs_mkdir("build")
+    fs_mkdir(folder())
+    let img = made()
+    if qemu() == ""
+        print "SLOTS SELFTEST: SKIPPED (the disk was made; this machine has no QEMU)"
+        os_exit(0)
+    var bad = 0
+    for u in [false, true]
+        if u and fs_path_exists(ovmf()) != 1
+            print "  not run by UEFI: no firmware"
+            continue
+        bad += case_("as it is made", u, img, ["kernel 2 place 0 good 1 gave up 0 misplaced 0"])
+        bad += case_("the new kernel says nothing", u, sector(img, 1, state(0, 0, 1)), ["kernel 2 place 0 good 0 gave up 0", "kernel 1 place 1 good 1 gave up 1", "kernel 1 place 1 good 1"])
+        bad += case_("the other place is tried twice", u, sector(img, 1, state(0, 0, 2)), ["kernel 2 place 0", "kernel 2 place 0", "kernel 1 place 1 good 1 gave up 1"])
+        bad += case_("the state cannot be read", u, sector(img, 1, empty()), ["kernel 2 place 0 good 0 gave up 0 misplaced 1"])
+        bad += case_("place A is empty", u, sector(sector(img, 1, state(0, 1, 0)), 2048, empty()), ["kernel 1 place 1"])
+        bad += case_("the good one stays", u, sector(img, 1, state(1, 1, 0)), ["kernel 1 place 1 good 1 gave up 0 misplaced 0", "kernel 1 place 1 good 1 gave up 0 misplaced 0"])
+    print (if bad == 0 then "SLOTS SELFTEST: OK" else "SLOTS SELFTEST: FAILED")
+    os_exit(if bad == 0 then 0 else 1)
+main()
