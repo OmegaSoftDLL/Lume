@@ -46,6 +46,8 @@ docs/what-may-break.md, version by version.
 - `lume adapt THING` refused every thing it was given (ledger 924). When the assembler refuses a program, no empty output file is left behind (ledger 926).
 - A kernel with threads whose heap was nearly full of living values stopped with a triple fault (ledger 923).
 - `asm` and lasm know the instructions a kernel asks for that they refused, in all the usual forms (822 forms compared byte for byte with GNU as); numbers in hexadecimal, `.byte`, and more than one name after `clobber` (ledger 902).
+- The cartridge of `lume build --target safetensors` carries the certificate of `lume certify`, the same hash (ledger 952). `lume self-prove` passes again: its
+  probe of [K0006] asked for something that is right since 2026.51.34 (ledger 954).
 
 ### 2026.51.34
 
