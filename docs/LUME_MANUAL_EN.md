@@ -2471,7 +2471,7 @@ of the class, then the methods by their place in the interface.
   lume heal <src.src>                    Counterexample-driven contract self-healer
   lume equiv <spec.src> <fast.src>       The first function of each file, proven equal under the spec's requires (or a counterexample; undecided is exit 3)
   lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <file> [-o out.src] [--json] Write a Lume module with one function per foreign function (6.2.1); without a file: the ecosystem's boundary report
-  lume adapt <library|.jar|.class|.dll|.wasm|.db|database address|URL|HOST:PORT|python:NAME|node:NAME> [-o out.src] [--json] Find out what the thing is, and write the module that uses it (6.2.1)
+  lume adapt <thing> [-o out.src] [--json] A library, .jar, .class, .dll, .wasm or .db file, the address of a database, a URL, HOST:PORT, python:NAME or node:NAME: find out what the thing is, and write the module that uses it (6.2.1)
   lume morph <file> [-o out.src] [--json]  Translate the functions of a Python, JavaScript / TypeScript, C, Rust, Go, Java, C#, Pascal or Clipper file to Lume (6.2.1); a .sql or OpenAPI file gives the module that `lume adapt sql` / `lume adapt openapi` writes (`lume morph <legacy_file>`)
   lume neural-kernel <src.src>           PTX, SPIR-V, Verilog and VHDL of the kernel run on three simulators that must agree; the derivative of the first `print NAME(integers)` is computed by `grad` (`derivative`) and a second value the program prints must equal it
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|dir|bundle] Cryptographically governed self-evolution

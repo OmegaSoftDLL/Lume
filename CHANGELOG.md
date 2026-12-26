@@ -28,6 +28,8 @@ docs/what-may-break.md, version by version.
 - std/wasmrun runs exceptions and calls in tail position, and programs that Lume built for the page (ledger 917). std/http takes a server of TLS 1.2 when `tls12` says so (ledger 918), and so do `http_policy` and `api_client` (ledger 925).
 - In a module, a parameter with the name of a method of lists is the parameter, also in a function with parameters of type (ledger 915), and a private name after `..` is found (ledger 914).
 - The installer takes away the stages of a build and the launcher that an install long ago left beside the tools (ledger 824).
+- The seed alone (Linux on aarch64 and riscv64) joins modules and writes the other targets again, and stops at a function it does not have instead of taking 0 for its answer (ledger 935).
+- `lume tv` accepts no kernel whose runtime routines are not verified (ledger 938). `lume compile` of a kernel gives a text the assembler takes (ledger 936).
 - Kernels (LumeOS): memory is given back with threads alive, and after each call of a user's program (ledger 908); a kernel of some sizes did not start, because its own code lost the right to run while the page tables were made (ledger 909); `lume package slots` makes a disk with two places for a kernel, a count of tries and the way back, by BIOS and by UEFI, and `lume build --boot-lba N` (ledger 894).
 - `mem.attempt` of a kernel with threads answers `None` when the heap gets full; it stopped the kernel (ledger 922).
 - In a program built with `--protect hardened` or `max`, a comparison of numbers with a fraction could be wrong: `f64(2) > f64(1)` was false. Build such a program again with this version (ledger 927).

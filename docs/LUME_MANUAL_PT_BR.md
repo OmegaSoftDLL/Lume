@@ -2468,7 +2468,7 @@ da classe, depois os metodos pelo lugar deles na interface.
   lume heal <src.src>                    Autocura contratos violados usando contraexemplos
   lume equiv <spec.src> <fast.src>       A primeira funcao de cada arquivo, provada igual sob o requires da especificacao (ou contraexemplo; sem decisao e saida 3)
   lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <arquivo> [-o saida.src] [--json] Escreve um modulo Lume com uma funcao por funcao de fora (6.2.1); sem arquivo: o relatorio de fronteira do ecossistema
-  lume adapt <biblioteca|.jar|.class|.dll|.wasm|.db|endereco de banco|URL|HOST:PORTA|python:NOME|node:NOME> [-o saida.src] [--json] Descobre o que a coisa e, e escreve o modulo que a usa (6.2.1)
+  lume adapt <coisa> [-o saida.src] [--json] Uma biblioteca, um arquivo .jar, .class, .dll, .wasm ou .db, o endereco de um banco, uma URL, HOST:PORTA, python:NOME ou node:NOME: descobre o que a coisa e, e escreve o modulo que a usa (6.2.1)
   lume morph <file> [-o saida.src] [--json]  Traduz para Lume as funcoes de um arquivo Python, JavaScript / TypeScript, C, Rust, Go, Java, C#, Pascal ou Clipper (6.2.1); um .sql ou OpenAPI da o modulo do `lume adapt` (`lume morph <arquivo_legado>`)
   lume neural-kernel <src.src>           PTX, SPIR-V, Verilog e VHDL do kernel rodados em tres simuladores que tem de concordar; a derivada do primeiro `print NOME(inteiros)` e calculada pelo `grad` (`derivative`) e um segundo valor que o programa imprime tem de ser igual a ela
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|pasta|bundle] Auto-evolucao governada por assinatura Ed25519
