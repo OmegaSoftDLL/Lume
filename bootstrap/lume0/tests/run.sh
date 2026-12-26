@@ -97,9 +97,16 @@ if ! command -v timeout >/dev/null 2>&1; then
     }
 fi
 printf '@root %s\n' "$(CDPATH= cd -- ../.. && pwd)" > "$_amtmp/amalgamate.in"
-# the seed heap: every case here allocates past the first collection
+# the seed heap: every case here allocates past the first collection. UBSan of clang (macOS) tells one finding of the frozen seed, which is
+# known (ledger 973): an empty table of methods is scanned from NULL to NULL + 0 (interp.c, lines 29 and 30). With LUME0_ASAN those two lines
+# and their summaries are taken out and counted; any other line of a sanitizer is a difference, and fails
+seed_known='^(SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior interp\.c:(29:40|30:38) *|interp\.c:(29:40|30:38): runtime error: applying zero offset to null pointer)$'
 for f in tests/gc/*.lume; do
-    if "$BIN" run "$f" 2>&1 | diff -u "${f%.lume}.expected" - >/dev/null; then ok "seed collector: $f"; else bad "seed collector: $f"; fi
+    "$BIN" run "$f" >"$_amtmp/gc.out" 2>&1; _gc_known=0
+    if [ -n "${LUME0_ASAN:-}" ]; then
+        _gc_known=$(grep -Ec "$seed_known" "$_amtmp/gc.out"); grep -Ev "$seed_known" "$_amtmp/gc.out" >"$_amtmp/gc.rest"; mv "$_amtmp/gc.rest" "$_amtmp/gc.out"
+    fi
+    if diff -u "${f%.lume}.expected" "$_amtmp/gc.out" >"$_amtmp/gc.diff"; then ok "seed collector: $f$([ "$_gc_known" = 0 ] || echo " (ledger 973: $_gc_known known lines of UBSan)")"; else bad "seed collector: $f"; head -20 "$_amtmp/gc.diff"; fi
 done
 
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ] && [ -z "${LUME0_ASAN:-}" ]; then
