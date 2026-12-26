@@ -1311,7 +1311,7 @@ AP boot, task switch, `vga_*`) are refused in a hosted program with [K0007].
 | `embed` | Lume as the language of scripts of another program: `lsi_new`, `lsi_load`, `lsi_call`, functions of the host, limits of steps and memory. `embed_c` is the same for C: a library with a header (`lume_new`, `lume_load`, `lume_call`, `lume_fn`, ..). |
 | `hotswap` | Functions of a running program changed for new ones: `hsw_open`, `hsw_call`, `hsw_check` (looks at the file and takes the new code), `hsw_back`, `hsw_close`. A change of the types of a function is refused and the old one goes on. |
 | `replay` | A program that goes back in time: `rpl_load`, `rpl_step`, `rpl_run`, `rpl_goto`, `rpl_break`, `rpl_back_to_change` (`lume debug --replay`). |
-| `napi` | Lume inside a Node.js process: a native addon written in Lume (Node-API; no C++, no node-gyp). The library's `pub extern "c" fn name(env: int, info: int) -> int` functions become JavaScript functions: `node_open(door, env)`, `node_export(n, exports, names)` in `napi_register_module_v1`, `node_args(n, info)` / `node_arg(args, i)`, in: `node_to_int` `node_to_double` `node_to_str` `node_to_bool` `node_to_bytes` `node_len` `node_item` `node_get` `node_type` `node_memory` (a Buffer in place), out: `node_int` `node_double` `node_str` `node_bool` `node_bytes` `node_null` `node_undefined` `node_array` `node_object` `node_set`, `node_call(n, function, args)`, `node_throw(n, message)`; build with `-o x.so` / `-o x.dll` and name the file `x.node` | stable |
+| `napi` | Lume inside a Node.js process: a native addon written in Lume (Node-API; no C++, no node-gyp). The library's `pub extern "c" fn name(env: int, info: int) -> int` functions become JavaScript functions: `unsafe node_open(door, env)`, `node_export(n, exports, names)` in `napi_register_module_v1`, `node_args(n, info)` / `node_arg(args, i)`, in: `node_to_int` `node_to_double` `node_to_str` `node_to_bool` `node_to_bytes` `node_len` `node_item` `node_get` `node_type` `node_memory` (a Buffer in place), out: `node_int` `node_double` `node_str` `node_bool` `node_bytes` `node_null` `node_undefined` `node_array` `node_object` `node_set`, `node_call(n, function, args)`, `node_throw(n, message)`; build with `-o x.so` / `-o x.dll` and name the file `x.node` | stable |
 | `lbind` | the binding generators of `lume adapt`: `lbind_generate(eco, path, text)` -> `{ok, module, count, skipped, err}`, `lbind_ecosystems()` | stable |
 | `ocimage` | a container image in one tar (OCI image layout and the form of `docker save`), made without Docker: `oci_image({name, files, entry, env, ports, user})` -> `{ok, err, data, id}`, `oci_file(path, mode, data)`, `oci_dir(path)`; the same files give the same bytes; `lume package docker` uses it | experimental |
 | `observe` | metrics for Prometheus, traces and logs in JSON for a program of one or many processes: `obs_new(service)`, `obs_count(o, name, labels, n)`, `obs_gauge`, `obs_gauge_add`, `obs_time(o, name, labels, us)`, `obs_help`, `obs_metrics(o)` (the page), `obs_log(o, level, message, fields)`, `obs_hide(o, names)`, `obs_span(o, name, fields, fn(o2) => v)`, `obs_trace(o, traceparent)`, `obs_header(o)`, `obs_flush(o)`; a field or label is `obs_s(name, text)` or `obs_n(name, int)` | experimental |
@@ -1368,13 +1368,25 @@ use std/qr
 use std/totp
 
 let q = qr_encode(totp_uri("Lume SCADA", "ana@x.io", totp_key(), 30, 6), "M")
-print if q.ok then qr_svg(q, 4) else q.err
+let svg = if q.ok then qr_svg(q, 4) else q.err
+print slice(svg, 0, 64)
+```
+```output
+<svg xmlns="http://www.w3.org/2000/svg" width="228" height="228"
 ```
 In a page of std/web the picture is made of its path:
 ```lume
+use std/qr
+use std/web
+
 fn code(q) =
     let w = str(q.size + 8) in
     h_el("svg", [h_attr("viewBox", "0 0 " + w + " " + w), h_attr("width", "232"), h_style("background:#fff")], [h_el("path", [h_attr("d", qr_path(q))], [])])
+let q = qr_encode("https://lume.example", "M")
+print slice(web_html(code(q)), 0, 61)
+```
+```output
+<svg viewBox="0 0 33 33" width="232" style="background:#fff">
 ```
 The background must stay light and the squares dark, also in a dark theme. The code of a second factor is as secret as its key: do not log it or keep it. A text under a `secret_` name is refused by `qr_encode` ([C0009]): what is drawn is shown, so give it another name.
 

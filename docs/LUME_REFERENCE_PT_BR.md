@@ -1321,7 +1321,7 @@ invlpg, a IDT, interrupcoes, boot de AP, troca de tarefa, `vga_*`) sao recusados
 | `embed` | Lume como linguagem de scripts de outro programa: `lsi_new`, `lsi_load`, `lsi_call`, funcoes do hospedeiro, limites de passos e memoria. `embed_c` e o mesmo para C: uma biblioteca com cabecalho (`lume_new`, `lume_load`, `lume_call`, `lume_fn`, ..). |
 | `hotswap` | Funcoes de um programa em execucao trocadas por novas: `hsw_open`, `hsw_call`, `hsw_check` (olha o arquivo e pega o codigo novo), `hsw_back`, `hsw_close`. Mudanca dos tipos de uma funcao e recusada e a antiga continua. |
 | `replay` | Um programa que volta no tempo: `rpl_load`, `rpl_step`, `rpl_run`, `rpl_goto`, `rpl_break`, `rpl_back_to_change` (`lume debug --replay`). |
-| `napi` | Lume dentro de um processo Node.js: um addon nativo escrito em Lume (Node-API; sem C++, sem node-gyp). As funcoes `pub extern "c" fn nome(env: int, info: int) -> int` da biblioteca viram funcoes JavaScript: `node_open(porta, env)`, `node_export(n, exports, nomes)` em `napi_register_module_v1`, `node_args(n, info)` / `node_arg(args, i)`, entrada: `node_to_int` `node_to_double` `node_to_str` `node_to_bool` `node_to_bytes` `node_len` `node_item` `node_get` `node_type` `node_memory` (um Buffer no lugar), saida: `node_int` `node_double` `node_str` `node_bool` `node_bytes` `node_null` `node_undefined` `node_array` `node_object` `node_set`, `node_call(n, funcao, args)`, `node_throw(n, mensagem)`; compile com `-o x.so` / `-o x.dll` e de ao arquivo o nome `x.node` | estavel |
+| `napi` | Lume dentro de um processo Node.js: um addon nativo escrito em Lume (Node-API; sem C++, sem node-gyp). As funcoes `pub extern "c" fn nome(env: int, info: int) -> int` da biblioteca viram funcoes JavaScript: `unsafe node_open(porta, env)`, `node_export(n, exports, nomes)` em `napi_register_module_v1`, `node_args(n, info)` / `node_arg(args, i)`, entrada: `node_to_int` `node_to_double` `node_to_str` `node_to_bool` `node_to_bytes` `node_len` `node_item` `node_get` `node_type` `node_memory` (um Buffer no lugar), saida: `node_int` `node_double` `node_str` `node_bool` `node_bytes` `node_null` `node_undefined` `node_array` `node_object` `node_set`, `node_call(n, funcao, args)`, `node_throw(n, mensagem)`; compile com `-o x.so` / `-o x.dll` e de ao arquivo o nome `x.node` | estavel |
 | `lbind` | os geradores de binding do `lume adapt`: `lbind_generate(eco, caminho, texto)` -> `{ok, module, count, skipped, err}`, `lbind_ecosystems()` | estavel |
 | `ocimage` | uma imagem de container num tar so (OCI image layout e a forma do `docker save`), feita sem Docker: `oci_image({name, files, entry, env, ports, user})` -> `{ok, err, data, id}`, `oci_file(caminho, modo, dados)`, `oci_dir(caminho)`; os mesmos arquivos dao os mesmos bytes; `lume package docker` a usa | experimental |
 | `observe` | metricas para o Prometheus, traces e logs em JSON de um programa de um ou muitos processos: `obs_new(servico)`, `obs_count(o, nome, rotulos, n)`, `obs_gauge`, `obs_gauge_add`, `obs_time(o, nome, rotulos, us)`, `obs_help`, `obs_metrics(o)` (a pagina), `obs_log(o, nivel, mensagem, campos)`, `obs_hide(o, nomes)`, `obs_span(o, nome, campos, fn(o2) => v)`, `obs_trace(o, traceparent)`, `obs_header(o)`, `obs_flush(o)`; um campo ou rotulo e `obs_s(nome, texto)` ou `obs_n(nome, int)` | experimental |
@@ -1378,13 +1378,25 @@ use std/qr
 use std/totp
 
 let q = qr_encode(totp_uri("Lume SCADA", "ana@x.io", totp_key(), 30, 6), "M")
-print if q.ok then qr_svg(q, 4) else q.err
+let svg = if q.ok then qr_svg(q, 4) else q.err
+print slice(svg, 0, 64)
+```
+```output
+<svg xmlns="http://www.w3.org/2000/svg" width="228" height="228"
 ```
 Numa pagina de std/web a imagem e feita do seu caminho:
 ```lume
+use std/qr
+use std/web
+
 fn code(q) =
     let w = str(q.size + 8) in
     h_el("svg", [h_attr("viewBox", "0 0 " + w + " " + w), h_attr("width", "232"), h_style("background:#fff")], [h_el("path", [h_attr("d", qr_path(q))], [])])
+let q = qr_encode("https://lume.example", "M")
+print slice(web_html(code(q)), 0, 61)
+```
+```output
+<svg viewBox="0 0 33 33" width="232" style="background:#fff">
 ```
 O fundo tem de ficar claro e os quadrados escuros, tambem num tema escuro. O QR code de um segundo fator e tao secreto quanto a chave: nao o escreva em log nem o guarde. Um texto com nome `secret_` e recusado por `qr_encode` ([C0009]): o que e desenhado e mostrado, entao de outro nome a ele.
 

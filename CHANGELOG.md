@@ -14,6 +14,12 @@ docs/what-may-break.md, version by version.
 
 ### 2026.51.35
 
+- A text could be CHANGED in silence, from 2026.51.29 to 2026.51.34: in a program that calls a field or a function parameter named, say, `end`, a text
+  with `res.end(` inside braces went out as `res.__rf_end(`. Build again the programs that write JavaScript, C or the like in their texts (ledger 945).
+- `lume tv` could accept a jump over the untagging of a number; it asks for a canonical number now (ledger 944).
+- A map with several keys that are expressions, and `m[k]` with a name of the top level (ledger 942). `fs_read_file` of a directory is empty on ext4, it
+  stopped with "out of memory" (ledger 946). `lume check --full` tells [I0004] at the function (ledger 947); `lume explain` finds generic functions
+  (ledger 948). The coverage of the tests leaves `@model` functions out (ledger 951).
 - A buffer given where a number or a text is written is [T0001]: it was a second owner that nobody saw (ledger 821).
 - `lume tv` validates a function that calls itself, also when the call is a jump back and the function has a specialized body beside the general one, and a function that reads or writes the memory of a device or a port: the same operations, on the same places, in the same order (ledger 856). Two calls of a function that is not pure arithmetic are no longer taken for one value.
 - `lume tv-rt` proves 23 routines of the runtime on their machine code, it was 18: the sums of code without the heap and the comparison of `>` (ledger 901).
