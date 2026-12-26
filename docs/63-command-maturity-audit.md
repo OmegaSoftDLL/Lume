@@ -265,7 +265,7 @@ Stable (15): every one ran with exit 0 on a correct input and with a located err
 
 | Command | Run | Test |
 |---|---|---|
-| `--version` | `lume 1.2.0 (edition 2026)` | cli-parity probes |
+| `--version` | `lume 1.3.0 (edition 2026)` | cli-parity probes |
 | `--help` | short help and `--help --all` (37596 bytes) | cli-parity (help text against the table) |
 | `manual` | a chapter, and `manual ai` (443 lines) | lmanual tests, cli-parity smoke (10 forms) |
 | `build` | `a.exe` in 4 s; `--cert`, `--lsym`, `--check-passes` | the battery, cli-parity smoke (8 forms), pass_check_gate |

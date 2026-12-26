@@ -470,9 +470,9 @@ Generated qualification package (signed): `docs/certification/`.
   multi-platform `v1.1.0` distribution (`14` SHA-256 release assets, `Formula/lume.rb`, GHCR OCI, `12`-page Wiki, and
   `56/56` certified issues on GitHub Project `#5`).
 
-### Current `v1.2.0` measured inventory (live tree)
+### Current `v1.3.0` measured inventory (live tree)
 
-- **`VERSION`:** `1.2.0` (native toolchain on Linux x86-64, Windows x64 `PE32+`, and in-tree macOS Intel `Mach-O 64`; `docs/42-windows-native-toolchain.md`).
+- **`VERSION`:** `1.3.0` (native toolchain on Linux x86-64, Windows x64 `PE32+`, and in-tree macOS Intel `Mach-O 64`; `docs/42-windows-native-toolchain.md`).
 - **CLI surface (`lume help --json`):** `130` table-driven commands / `241` unique command & alias names.
 - **Targets (`lume targets --json`):** `38` target triples (`9` embedded/experimental marked `"status":"model"`), plus `--target safetensors` (`39` total).
 - **Harnesses & apps:** `26` `*_gate.src` gates (`32` `.src` files) in `tests/harness/`; `18` apps in `examples/apps/` (including `notepad_plus_lume` and `saas`).

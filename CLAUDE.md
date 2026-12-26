@@ -130,7 +130,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   installed version, with nothing kept, before every install: scripts/regression_gate.src and `/tmp/e2/ac/{swp,cmp,ckc,prv}.sh`.
 - OPEN: 766 (a change through a function value under a second name is not refused), 700 to 709 and 741 to 743 (aarch64, morph), 746, 747, 753, 756, 762, 763, 788, 789, 561.
 - THE ACER: disk C: 100 % full, its WSL read-only, machine checks under load. The Lean judgement of the installed code stopped at 25 of 354 parts. Its owner must free space.
-- HOW A VERSION IS BUILT: on the Mac, ~/lume29 (`git push ricardobueno@100.66.199.59:lume HEAD:refs/heads/j29`, then `fx5.sh`, `seed3.sh`, `trees.sh` of `/tmp/e2/ac`), then
+- HOW A VERSION IS BUILT: on the Mac, ~/lume29 (`git push mac-build-host:lume HEAD:refs/heads/j29`, then `fx5.sh`, `seed3.sh`, `trees.sh` of `/tmp/e2/ac`), then
   `/tmp/e2/chain542.sh HASH` here and `/tmp/e2/g3go29.sh DELIVERY`.
 
 ## State on 2026-12-23, 10:30 (read this first; what is below is older)
@@ -1030,7 +1030,7 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
   lumec --darwin, lasm --macho, the Darwin layer, the native driver, `use cocoa`, Swift shims, DWARF) lived in 12
   commits on the Mac's own clone, never pushed, based on 2026-12-07: merged here (e3698d19; 7 conflicts: lasm
   arguments, lume_driver, runtime_core, sysinfo, the manuals). The Mac's clone was fast-forwarded to the merge
-  (`git push ricardobueno@100.66.199.59:lume HEAD:refs/heads/from-pc`, then `git merge --ff-only from-pc` there) and
+  (`git push mac-build-host:lume HEAD:refs/heads/from-pc`, then `git merge --ff-only from-pc` there) and
   its native toolchain rebuilt (`build/macos-native/rebuild_mac.sh [quick]` ON THE MAC: fixpoint, 26 tools, ~8 min;
   `t1.sh` / `t2.sh <test files>` run tests with an isolated HOME). Keep the Mac awake: `caffeinate -ims -t 28800 &`.
   - CHAMELEON ON macOS, all run on the Mac: `use std/cabi` is the C ABI door there too (cabi 14/0). A system library

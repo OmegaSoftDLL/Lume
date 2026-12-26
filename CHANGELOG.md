@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-26
+
+The public release of the delivery 2026.51.35, with everything the deliveries 2026.51 to 2026.51.35 brought. What may break a program written for 1.2.0 is in
+docs/what-may-break.md, version by version.
+
 ### 2026.51.35
 
 - A buffer given where a number or a text is written is [T0001]: it was a second owner that nobody saw (ledger 821).
@@ -28,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In a program built with `--protect hardened` or `max`, a comparison of numbers with a fraction could be wrong: `f64(2) > f64(1)` was false. Build such a program again with this version (ledger 927).
 - The hidden texts of a protected kernel are opened once, when it starts; each use of one took heap, so a loop that makes nothing filled it (ledger 927).
 - `lume tv` reads the handlers of interrupts of a kernel whole: the sums, products and numbers of code without the heap are proven on their own code (ledger 901).
+- A contract that does not hold is told at its `ensures`, in the module that has it, as before 2026.51.34, which told a call (ledger 928).
+- A name of `for` wins over a function of the compiler where it is called, as a `let` does (ledger 931); `kernel_boot_entry` is looked at by [K0006] again (ledger 930).
 - `lume adapt THING` refused every thing it was given (ledger 924). When the assembler refuses a program, no empty output file is left behind (ledger 926).
 - A kernel with threads whose heap was nearly full of living values stopped with a triple fault (ledger 923).
 - `asm` and lasm know the instructions a kernel asks for that they refused, in all the usual forms (822 forms compared byte for byte with GNU as); numbers in hexadecimal, `.byte`, and more than one name after `clobber` (ledger 902).

@@ -6,7 +6,7 @@ what it names is in [docs/61](61-memory-safety.md), with the test beside it.
 
 ## Description (the "About" line, at most 350 characters)
 
-Lume v1.2.0: a self-hosted language (100% Lume, no C) with contracts proven and re-checked by an independent kernel. Memory safety by a
+Lume v1.3.0: a self-hosted language (100% Lume, no C) with contracts proven and re-checked by an independent kernel. Memory safety by a
 collector and run-time checks, with compile-time rules for buffers, resources, secrets and unsafe code; every claim names its test
 (docs/61). Native on Linux, Windows and macOS.
 

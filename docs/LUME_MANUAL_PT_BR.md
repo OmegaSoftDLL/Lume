@@ -458,7 +458,7 @@ fn twice(a: int) -> int
   laco que espera um callback chama `os_sleep_ms`. Um texto que uma funcao exportada devolve a C vale ate o C devolve-lo: toda biblioteca que devolve texto exporta tambem `void lume_text_free(const char*)` e `void lume_texts_free(void)` (estao no cabecalho C), e quem chama em C libera cada texto com `lume_text_free`. Uma biblioteca cujo chamador nunca libera cresce: `extern_texts_held()` diz quantos textos o C ainda tem.
   Uma falha apanhada por `try` pode sair de uma chamada de C; a limpeza do proprio C nao roda. As ligacoes
   feitas por `lume agent bind` e `lume adapt c` chamam a funcao de C dentro de `unsafe`.
-- `asm` usa a forma da Intel, ou a da AT&T quando tem um `%`; `{nome}` e um operando, `nome = valor` entra, `nome = own v: T` sai, `clobber rcx` se perde.
+- `asm` usa a forma da Intel, ou a da AT&T quando tem um `%`; `{nome}` e um operando, `nome = valor` entra, `nome = own v: T` sai, `clobber rcx, rdx` se perdem. Um numero pode ser `0x1F`; uma linha `.byte 0xCC, 1` escreve bytes.
 - `lume audit unsafe <arquivo> [--all] [--json] [--deny]` lista cada linha dessas em um programa: `unsafe`, `asm`, `extern "c"` (funcoes de C e os callbacks que C chama), `import c`, chamadas do sistema, o camaleao (`chameleon_*`, `cabi_*`), memoria dividida com outros processos (`buf_shared`), memoria num endereco (`cmem_*`, `mmio_*` e os outros builtins que pedem `unsafe`) e chamadas de uma funcao que diz `unsafe`: aquilo para que o compilador pede `unsafe`, e o camaleao; `--json` as da em linhas, `--deny` termina com status 1 quando o proprio programa tem uma (para CI). `buf_get` / `buf_set` e o resto de `buf_*` testam os limites e sao seguros.
 
 # CAPITULO 4: CONTRATOS, LEIS MATEMATICAS E VERIFICACAO FORMAL
@@ -1185,7 +1185,7 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
                        quando o servidor escolhe (ALPN, um fluxo por conexao, sem h2c, sem trailers) e abre corpos gzip e deflate
                        conforme chegam; br e zstd sao recusados. Opcoes (`http_open_with(metodo, url, cabecalhos, corpo, o)`,
                        comece de `http_options()`): `protocols` ("h2,http/1.1"; "http/1.1" para o comportamento antigo),
-                       `encoding` ("gzip, deflate"; "identity" para nenhum). `http_protocol(s)` / `sse_protocol(s)` dizem
+                       `encoding` ("gzip, deflate"; "identity" para nenhum). `tls12` (`false`; `true` aceita tambem TLS 1.2, para um servidor sem 1.3). `http_protocol(s)` / `sse_protocol(s)` dizem
                        "h2" ou "http/1.1". Em HTTP/2 os nomes dos cabecalhos vem em minusculas e nao ha frase de status;
                        `http_header(s, "content-encoding")` continua dizendo gzip. Um leitor lento segura o servidor: a
                        memoria nao cresce. O inicio de uma resposta tem no maximo 262144 bytes, no maximo 5 redirecionamentos
@@ -1263,16 +1263,33 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   - Threads: `kernel.ctx_new(at, size, fn(me) => ..)`, `kernel.ctx_switch(de, para)`, `kernel.ctx_main()`. Processadores:
     `kernel.cpu_start(apic, ctx)`, `kernel.cpu_number()`. Programa de usuario: `kernel.space_new`, `kernel.space_map`,
     `kernel.user_enter(entrada, pilha, arg)`, e `@syscall fn NOME(frame) -> int`, cuja resposta o usuario acha em rax.
+  - Com threads o kernel tambem devolve memoria: `mem.turns`, `mem.within` e `mem.settle` olham as pilhas de todas as threads, e o que
+    uma palavra de la pode apontar fica onde esta. `mem.turns` olha quando metade do que estava livre foi usada. Depois de
+    `kernel.user_enter`, a memoria de uma chamada de sistema ou de uma excecao do usuario e devolvida sozinha. Para uma thread que
+    acabou ou nao serve mais: `unsafe kernel.ctx_drop(ctx)`, e a pilha dela pode servir a outra. Depois de `kernel.cpu_start` nada
+    e devolvido, porque ninguem ve os registradores do outro processador.
+  - Um programa de usuario comeca com todos os registradores em zero, os `xmm` tambem.
+  - Um disco com duas vagas para o kernel: `lume package slots kernel.src -o disco.img [--other antigo.src] [--size MIB] [--protect N]`
+    parte por BIOS e por UEFI. Um kernel novo e tentado uma vez; se ele nao disser que esta bom, a partida seguinte volta ao
+    anterior. No kernel, `kernel.boot_slots()` diz qual vaga roda e se a outra foi abandonada; `kernel.slot_good(s)` e
+    `kernel.slot_try(s, 1)` fazem os 512 bytes para gravar no setor `s.state_at`. Os formatos do disco, do estado e do primeiro
+    setor de uma imagem estao no comeco de `std/bootslots.src`. `lume build --boot-lba N` faz uma imagem para o setor N de um
+    disco seu.
   - `@exception(vector: n) fn NOME(frame)` para os vetores 0 a 31. Uma excecao que ninguem trata escreve o nome, o endereco, o codigo de
     erro, os registradores e as chamadas na serial, e o kernel para. A falha dupla tem pilha propria.
   - `kernel.cpu_rdrand()` e `kernel.cpu_rdseed()` respondem `None` quando o processador nao tem a instrucao ou ela falhou.
   - `buf_*`, std/hash, std/map, lacos sobre lista, `str` e as rotinas `crypto_*` funcionam em kernel. `f64`, numeros com fracao e `xs.push(v)` tambem. `kernel.buf_at(at, size)` e um buffer
     sobre a memoria de um driver, sem copia; `kernel.crc32c_at(at, size, crc)` usa a instrucao do SSE4.2.
   - `mem.within(fn() => ..)` devolve o que o trabalho criou e guarda a resposta; `mem.attempt(fn() => ..)` responde `None` quando o
-    heap se esgota, e o kernel segue. `try`, `os_monotonic_ns` e `os_sleep_ms` tambem funcionam.
+    heap se esgota, tambem com threads, e o kernel segue. `try`, `os_monotonic_ns` e `os_sleep_ms` tambem funcionam.
   - O codigo nao pode ser escrito e os dados nao podem ser executados (WP e NXE ligados, por BIOS e por UEFI). O que precisa de um sistema
     operacional e [K0028] no `lume check`, com a linha. [K0006] e [K0007] valem so para o que o kernel alcanca, e duas funcoes que se
     chamam na ultima posicao sao aceitas.
+  - Threads, processadores e interrupcoes podem, cada um, imprimir, fazer textos e usar `f64`: cada um tem os seus lugares de trabalho.
+    Uma rotina `crypto_*` roda por vez no kernel inteiro, com as interrupcoes desligadas enquanto roda, entao uma longa
+    (`crypto_slhdsa`) atrasa o relogio. Em codigo que nao pode usar o heap (`@interrupt`) o `print` escreve textos e numeros parte por parte.
+  - `lume tv --image kernel.img kernel.src` compara o codigo dentro da imagem pronta com o fonte, funcao por funcao, e diz quais
+    rotinas do runtime verificou e o que a imagem nao leva.
   - A imagem leva so as funcoes, rotinas e textos que o kernel alcanca desde a partida; `LUME_DCE=off` mantem tudo.
 - `lume explain K0028` (qualquer codigo da lista de erros): o que e, um programa errado e o mesmo programa certo.
 - Kernels e alvos.     `--target x86_64-none-ihex` de um programa `@target(freestanding)` grava a imagem de disco (a mesma de
@@ -1581,6 +1598,11 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
     `use std/http` -> `ok, status, body, headers, err`; valores de caminho e de consulta sao codificados; o cliente
     roda sob `http_policy(30000, 67108864, "https+loopback")`: https em todo salto, resposta de ate 64 MiB.
   `lume adapt <ecossistema>` sem arquivo imprime o relatorio de fronteira do ecossistema, como `lume chameleon`.
+- **`lume adapt COISA [-o saida.src] [--json]`** descobre pelo conteudo o que uma coisa e e escreve o modulo que a usa: uma biblioteca nativa
+  (`.so`, `.dll`, `.dylib`; um cabecalho de mesmo nome ao lado da os tipos; uma biblioteca do proprio macOS, `/usr/lib/libz.dylib`, nao e arquivo: e lida pela descricao `.tbd` das ferramentas de desenvolvimento), um `.jar` ou `.class`, um assembly .NET, um `.wasm`, um arquivo
+  SQLite, um fonte de uma das linguagens acima, `postgres://usuario@host/base` e `mysql://..` (um modulo com cada tabela), um endereco web
+  (procura o OpenAPI), `HOST:PORTA` (que protocolo responde, e o modulo da biblioteca que o fala), `python:NOME`, `node:NOME`. Nenhuma senha e
+  tentada. O que nada reconhece e um erro que diz o que foi visto. Num programa: `use std/discover` (docs/67-cells-and-coupling.md).
 - **Pascal e Clipper no `lume morph`**: arquivos Free Pascal / Delphi (.pas .pp .dpr .lpr) e Clipper / Harbour /
   xBase (.prg) sao traduzidos como o Python (abaixo). Pascal: `LongInt` e conferido em 32 bits (um valor fora deles para o
   programa), `Int64` tem 64 bits, `Integer` pede `{$mode objfpc}` ou `{$mode delphi}` no arquivo (tem 16 ou 32
@@ -2144,10 +2166,12 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          (-o libX.so / X.dll: biblioteca compartilhada escrita pelo Lume,
                                          funcoes pub exportadas; um programa C linka com cc ou ld;
                                          um teste declara ## @library libX.so = X.src)
-                                         Um executavel do Linux (x86-64) e do Windows fica num endereco
-                                         que o sistema escolhe a cada execucao; no Linux o codigo nao
-                                         pode ser escrito e os dados nao podem ser executados (roda com
-                                         MemoryDenyWriteExecute=yes do systemd). No aarch64 ainda nao
+                                         Um executavel do Linux e do Windows fica num endereco que o
+                                         sistema escolhe a cada execucao; ali e no macOS o codigo nao
+                                         pode ser escrito e os dados nao podem ser executados (no Linux
+                                         roda com MemoryDenyWriteExecute=yes do systemd). No Windows uma
+                                         chamada por endereco tem de nomear uma funcao (Control Flow
+                                         Guard): outro endereco encerra o programa com 0xC0000409
   lume run [--memory] <src> [args...]    Compila e executa imediatamente
   lume run --profile <src> [args]   Executa com contadores; na saida o stderr mostra, por funcao, ms proprio /
                                     % proprio / ms total / chamadas / alocacoes, e as coletas, o tempo e a
@@ -2363,6 +2387,7 @@ da classe, depois os metodos pelo lugar deles na interface.
                                          espera diz isso: "blocks its caller until ..." (aqui e em `lume explain`).
   lume manual ai short                   So os builtins estaveis das tarefas comuns (texto, arquivo, processo, rede, json,
                                          tempo) e o modulo da biblioteca para cada uma: leia primeiro.
+  lume explain E#412345                  O que um programa protegido quis dizer com esse numero; `lume explain E#` lista todos (docs/68-message-numbers.md)
   lume explain <nome>                    Um nome: a linha da referencia quando e builtin e, para cada modulo da
                                          biblioteca padrao que o define, o modulo do `use`, a assinatura e o
                                          comentario. Lido dos fontes, entao nao envelhece. Uma funcao indefinida
@@ -2443,6 +2468,7 @@ da classe, depois os metodos pelo lugar deles na interface.
   lume heal <src.src>                    Autocura contratos violados usando contraexemplos
   lume equiv <spec.src> <fast.src>       A primeira funcao de cada arquivo, provada igual sob o requires da especificacao (ou contraexemplo; sem decisao e saida 3)
   lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <arquivo> [-o saida.src] [--json] Escreve um modulo Lume com uma funcao por funcao de fora (6.2.1); sem arquivo: o relatorio de fronteira do ecossistema
+  lume adapt <biblioteca|.jar|.class|.dll|.wasm|.db|endereco de banco|URL|HOST:PORTA|python:NOME|node:NOME> [-o saida.src] [--json] Descobre o que a coisa e, e escreve o modulo que a usa (6.2.1)
   lume morph <file> [-o saida.src] [--json]  Traduz para Lume as funcoes de um arquivo Python, JavaScript / TypeScript, C, Rust, Go, Java, C#, Pascal ou Clipper (6.2.1); um .sql ou OpenAPI da o modulo do `lume adapt` (`lume morph <arquivo_legado>`)
   lume neural-kernel <src.src>           PTX, SPIR-V, Verilog e VHDL do kernel rodados em tres simuladores que tem de concordar; a derivada do primeiro `print NOME(inteiros)` e calculada pelo `grad` (`derivative`) e um segundo valor que o programa imprime tem de ser igual a ela
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|pasta|bundle] Auto-evolucao governada por assinatura Ed25519
@@ -2507,6 +2533,8 @@ da classe, depois os metodos pelo lugar deles na interface.
   lume tv --image <arquivo> <src.src>       O mesmo, sobre o codigo dentro de um arquivo que o `lume build` fez desse fonte (um kernel
                                              tambem): o arquivo e feito de novo, e os bytes tem de ser os mesmos
   lume tv <src.src> [--fn <f>] [--exec]      Validacao de traducao (`ltv`): por funcao, a AST rebaixada contra o x86-64 que o `lumec` emitiu
+                                             Vale tambem para a funcao que chama a si mesma (o que se afirma e das execucoes que terminam) e para a que le ou
+                                             escreve num dispositivo (mmio_volatile_*, port_*): as mesmas operacoes, nos mesmos lugares, na mesma ordem
   lume mcdc <src.src> [--fn <f>] [--exec]    Obrigacoes de decisao + MC/DC por mascaramento (`lmcdc`); cada testemunha roda no binario real
   lume safety-envelope <kernel.src> --fn <f> --args <a,b,..> [--args ..] [--budget n] [--reset]
                                              Lockstep 2oo2: x86-64 nativo (canal A) contra o monitor LumePuter RV32IM (canal B)
@@ -2875,7 +2903,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
-  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] [--tv] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
+  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] [--replay] <source.src> [program-arguments] [-- program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [-o <value>] [--target <value>] <source.src>... [-- arguments-of-the-test-programs]    [stable]
@@ -2898,7 +2926,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume pkg <audit> (served by the POSIX shim, scripts/lume_legacy.sh)
   lume registry <publish|resolve|discover> [--json] [--store <value>] [--target <value>] [--adapter <value>] [--source <value>] [--proof <value>] [--tests <value>] [--cid <value>] [--capability <value>] [--contract-signature <value>]    [experimental]
   lume agent <check|compile|fill|prove|ast|expand|symbols|eval|witness|repair|impact|hashes|grammar|project|bind|skeleton|cegis|synthesize|trace|heal|morph|kernel|c-export|replay|lineage|patch|patch-fn|diff-semver|equiv|check-rot> [--json] <source.src> [arguments] (the name of any `sentience` command is accepted in place of the subcommand)    [research]
-  lume adapt <c|c-raw|cpp|rust|python|js|javascript|ts|typescript|node|go|java|csharp|cs|dotnet|sql|openapi|swagger|polyglot|all> [--json] [--preprocess] [--door] [-o <value>] [--output <value>] [file]    [experimental]
+  lume adapt <c|c-raw|cpp|rust|python|js|javascript|ts|typescript|node|go|java|csharp|cs|dotnet|sql|openapi|swagger|polyglot|all> [--json] [--preprocess] [--door] [-o <value>] [--output <value>] [file] | <library, .jar, .class, .wasm, SQLite file, source, http(s)://.., postgres://.., mysql://.., HOST:PORT, python:NAME, node:NAME>    [experimental]
   lume lsp [--stdio] [--json] [source.src]    [experimental]
   lume dap [--stdio] [--json] [source.src]    [experimental]
   lume repl [--json] [--kernel] [source.src]    [experimental]
@@ -2912,7 +2940,7 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [experimental]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [experimental]
   lume pack|unpack [-o <value>] <in>    [experimental]
-  lume package <apk|ipa|iso|uefi|docker|user> [-o <value>] [--protect <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--platform <value>] [--from <value>] [--delivery <value>] [--level <value>] <source.src>    [experimental]
+  lume package <apk|ipa|iso|uefi|slots|docker|user> [-o <value>] [--protect <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--platform <value>] [--from <value>] [--delivery <value>] [--level <value>] [--other <value>] [--size <value>] <source.src>    [experimental]
   lume mir <target> <source.src>    [experimental]
   lume genesis <app-name> [domain]    [research]
   lume neural-kernel [--json] <source.src>    [research]

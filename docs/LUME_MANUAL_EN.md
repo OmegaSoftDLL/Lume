@@ -469,7 +469,7 @@ fn twice(a: int) -> int
   a callback calls `os_sleep_ms`. A text an exported function returns to C stays valid until C gives it back: every library that returns a text also exports `void lume_text_free(const char*)` and `void lume_texts_free(void)` (they are in the C header), and the caller in C frees each text with `lume_text_free`. A library whose caller never frees grows: `extern_texts_held()` says how many texts C still has. A failure caught by `try`
   may leave a call of C; C's own cleanup does not run. Bindings made by `lume agent bind` and `lume adapt c` call the
   function of C inside `unsafe`.
-- `asm` takes the form of Intel, or of AT&T when it has a `%`; `{name}` is an operand, `name = value` goes in, `name = own v: T` comes out, `clobber rcx` is lost.
+- `asm` takes the form of Intel, or of AT&T when it has a `%`; `{name}` is an operand, `name = value` goes in, `name = own v: T` comes out, `clobber rcx, rdx` are lost. A number may be `0x1F`; a line `.byte 0xCC, 1` writes bytes.
 - `lume audit unsafe <file> [--all] [--json] [--deny]` lists every such line of a program: `unsafe`, `asm`, `extern "c"` (functions of C and the callbacks C calls), `import c`, calls of the system, the chameleon (`chameleon_*`, `cabi_*`), memory shared with other processes (`buf_shared`), memory at an address (`cmem_*`, `mmio_*` and the other builtins that ask `unsafe`) and calls of a function that says `unsafe`: what the compiler asks `unsafe` for, and the chameleon; `--json` gives them as rows, `--deny` ends with status 1 when the program itself has one (for CI). `buf_get` / `buf_set` and the rest of `buf_*` test their bounds and are safe.
 
 # CHAPTER 4: CONTRACTS, LAWS & FORMAL VERIFICATION
@@ -1200,7 +1200,7 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
                        server chooses it (ALPN, one stream per connection, no h2c, no trailers) and opens gzip and deflate bodies
                        as they come; br and zstd are refused. Options (`http_open_with(method, url, headers, body, o)`, start
                        from `http_options()`): `protocols` ("h2,http/1.1"; "http/1.1" for the old behaviour), `encoding`
-                       ("gzip, deflate"; "identity" for none). `http_protocol(s)` / `sse_protocol(s)` say "h2" or
+                       ("gzip, deflate"; "identity" for none). `tls12` (`false`; `true` also takes TLS 1.2, for a server that has no 1.3). `http_protocol(s)` / `sse_protocol(s)` say "h2" or
                        "http/1.1". Over HTTP/2 header names come in lower case and there is no reason phrase;
                        `http_header(s, "content-encoding")` still says gzip. A slow reader holds the server: memory does not
                        grow. The head of an answer has at most 262144 bytes, at most 5 redirects are followed, and the body
@@ -1278,16 +1278,33 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
   - Threads: `kernel.ctx_new(at, size, fn(me) => ..)`, `kernel.ctx_switch(from, to)`, `kernel.ctx_main()`. Processors:
     `kernel.cpu_start(apic, ctx)`, `kernel.cpu_number()`. A program of a user: `kernel.space_new`, `kernel.space_map`,
     `kernel.user_enter(entry, stack, arg)`, and `@syscall fn NAME(frame) -> int`, whose answer the user finds in rax.
+  - With threads the kernel gives memory back too: `mem.turns`, `mem.within` and `mem.settle` look at the stacks of all the threads,
+    and what a word there may point to stays where it is. `mem.turns` looks when half of what was free has been used. After
+    `kernel.user_enter` the memory of a syscall or of an exception of the user is given back by itself. A thread that ends or is
+    not wanted: `unsafe kernel.ctx_drop(ctx)`, and its stack may be used for another. After `kernel.cpu_start` nothing is given
+    back, because nobody sees the registers of the other processor.
+  - A program of a user begins with every register zero, the `xmm` ones too.
+  - A disk with two places for the kernel: `lume package slots kernel.src -o disk.img [--other old.src] [--size MIB] [--protect N]`
+    starts by BIOS and by UEFI. A new kernel is tried once; when it does not say it is good, the next start goes back to the one
+    before. In the kernel `kernel.boot_slots()` tells which place runs and whether the other one was given up;
+    `kernel.slot_good(s)` and `kernel.slot_try(s, 1)` make the 512 bytes to write at sector `s.state_at`. The formats of the
+    disk, of the state and of the first sector of an image are at the top of `std/bootslots.src`. `lume build --boot-lba N`
+    makes an image for sector N of a disk of your own.
   - `@exception(vector: n) fn NAME(frame)` for the vectors 0 to 31. An exception nobody takes writes its name, the address, the error code,
     the registers and the calls on the serial line, and the kernel stops. The double fault has a stack of its own.
   - `kernel.cpu_rdrand()` and `kernel.cpu_rdseed()` answer `None` when the processor has no such instruction or it failed.
   - `buf_*`, std/hash, std/map, loops over a list, `str` and the `crypto_*` routines work in a kernel. So do `f64`, numbers with a fraction and `xs.push(v)`. `kernel.buf_at(at, size)` is a buffer
     over the memory of a driver, with no copy; `kernel.crc32c_at(at, size, crc)` uses the instruction of SSE4.2.
   - `mem.within(fn() => ..)` gives back what the work made and keeps its answer; `mem.attempt(fn() => ..)` answers `None` when the
-    heap gets full, and the kernel goes on. `try`, `os_monotonic_ns` and `os_sleep_ms` work too.
+    heap gets full, also with threads, and the kernel goes on. `try`, `os_monotonic_ns` and `os_sleep_ms` work too.
   - The code cannot be written and the data cannot be run (WP and NXE are on, by BIOS and by UEFI). What needs an operating system is
     [K0028] in `lume check`, with its line. [K0006] and [K0007] are only for what the kernel reaches, and two functions that call each
     other in the last place are taken.
+  - Threads, processors and interrupts may each print, make texts and use `f64`: every one has its own working places. One `crypto_*`
+    routine runs at a time in the whole kernel, with the interrupts off while it runs, so a long one (`crypto_slhdsa`) delays the clock.
+    In code that may not use the heap (`@interrupt`) `print` writes texts and numbers piece by piece.
+  - `lume tv --image kernel.img kernel.src` compares the code inside the finished image with the source, function by function, and says
+    which helpers of the runtime it verified and what the image does not carry.
   - The image carries only the functions, routines and texts that the kernel reaches from its start; `LUME_DCE=off` keeps everything.
 - `lume explain K0028` (any code of the list of errors): what it is, a wrong program and the same program right.
 - Kernels and targets. `--target x86_64-none-ihex` of a `@target(freestanding)` program writes its disk image (the one of
@@ -1590,6 +1607,11 @@ it (`a/main.src` -> `a/m.src`, inside `d/q.src` -> `d/m.src`). Record fields are
     `use std/http` -> `ok, status, body, headers, err`; path and query values are percent-encoded; the client
     runs under `http_policy(30000, 67108864, "https+loopback")`: https on every hop, an answer of at most 64 MiB.
   `lume adapt <ecosystem>` without a file prints the boundary report of that ecosystem, as `lume chameleon` does.
+- **`lume adapt THING [-o out.src] [--json]`** finds out what a thing is by its content and writes the module that uses it: a native library
+  (`.so`, `.dll`, `.dylib`; a header of the same name beside it gives the types; a library of macOS itself, `/usr/lib/libz.dylib`, is no file: it is read from its description `.tbd` of the developer tools), a `.jar` or `.class`, an assembly of .NET, a `.wasm`, a SQLite
+  file, a source file of a language above, `postgres://user@host/base` and `mysql://..` (a module for each table), an address of the web (OpenAPI is
+  looked for), `HOST:PORT` (which protocol answers, and the module of the library that speaks it), `python:NAME`, `node:NAME`. No password is
+  tried. What nothing recognizes is an error that says what was seen. In a program: `use std/discover` (docs/67-cells-and-coupling.md).
 - **Pascal and Clipper in `lume morph`**: Free Pascal / Delphi (.pas .pp .dpr .lpr) and Clipper / Harbour / xBase
   (.prg) files are translated as Python is (below). Pascal: `LongInt` is checked at 32 bits (a value out of them stops the
   program), `Int64` has 64 bits, `Integer` needs `{$mode objfpc}` or `{$mode delphi}` in the file (it has 16 or
@@ -2152,10 +2174,12 @@ of the class, then the methods by their place in the interface.
                                          (-o libX.so / X.dll: a shared library written by Lume, its pub
                                          functions exported; a C host links it with cc or ld;
                                          a test says ## @library libX.so = X.src)
-                                         An executable of Linux (x86-64) and of Windows stands at an
-                                         address that the system chooses in each run; on Linux its code
-                                         cannot be written and its data cannot be run (it runs with
-                                         MemoryDenyWriteExecute=yes of systemd). Not on aarch64 yet
+                                         An executable of Linux and of Windows stands at an address that
+                                         the system chooses in each run; there and on macOS its code
+                                         cannot be written and its data cannot be run (on Linux it runs
+                                         with MemoryDenyWriteExecute=yes of systemd). On Windows a call
+                                         by address must name a function (Control Flow Guard): any other
+                                         address ends the program with 0xC0000409
   lume run [--memory] <src> [args...]    Compile and run source immediately
   lume run --profile <src> [args]   Run with counters; on exit stderr gets, per function, self ms / self % /
                                     total ms / calls / allocations, and the GC runs, time and longest
@@ -2369,6 +2393,7 @@ of the class, then the methods by their place in the interface.
                                          says so: "blocks its caller until ..." (here and in `lume explain`).
   lume manual ai short                   Only the stable builtins of the common tasks (text, file, process, network, json,
                                          time) and the library module for each: read it first.
+  lume explain E#412345                  What a protected program meant by that number; `lume explain E#` lists them (docs/68-message-numbers.md)
   lume explain <name>                    One name: the row of the reference when it is a builtin, and for every
                                          standard-library module that defines it the module to `use`, the
                                          signature and the comment. Read from the sources, so it cannot go stale.
@@ -2446,6 +2471,7 @@ of the class, then the methods by their place in the interface.
   lume heal <src.src>                    Counterexample-driven contract self-healer
   lume equiv <spec.src> <fast.src>       The first function of each file, proven equal under the spec's requires (or a counterexample; undecided is exit 3)
   lume adapt <c|rust|go|python|java|js|ts|dotnet|sql|openapi> <file> [-o out.src] [--json] Write a Lume module with one function per foreign function (6.2.1); without a file: the ecosystem's boundary report
+  lume adapt <library|.jar|.class|.dll|.wasm|.db|database address|URL|HOST:PORT|python:NAME|node:NAME> [-o out.src] [--json] Find out what the thing is, and write the module that uses it (6.2.1)
   lume morph <file> [-o out.src] [--json]  Translate the functions of a Python, JavaScript / TypeScript, C, Rust, Go, Java, C#, Pascal or Clipper file to Lume (6.2.1); a .sql or OpenAPI file gives the module that `lume adapt sql` / `lume adapt openapi` writes (`lume morph <legacy_file>`)
   lume neural-kernel <src.src>           PTX, SPIR-V, Verilog and VHDL of the kernel run on three simulators that must agree; the derivative of the first `print NAME(integers)` is computed by `grad` (`derivative`) and a second value the program prints must equal it
   lume evolve list|goals|budgets|propose|verify|apply|grow|approve [id|dir|bundle] Cryptographically governed self-evolution
@@ -2510,6 +2536,8 @@ of the class, then the methods by their place in the interface.
   lume tv --image <file> <src.src>          The same, over the code inside a file `lume build` made of that source (a kernel too): the
                                              file is built again, and its bytes have to be the same
   lume tv <src.src> [--fn <f>] [--exec]      Translation validation (`ltv`): per function, the lowered AST against the x86-64 text `lumec` emitted
+                                             A function that calls itself is taken too (the claim is of the runs that end), and one that reads or writes a device
+                                             (mmio_volatile_*, port_*): the same operations, on the same places, in the same order
   lume mcdc <src.src> [--fn <f>] [--exec]    Decision + masking MC/DC obligations (`lmcdc`); every witness is run on the real binary
   lume safety-envelope <kernel.src> --fn <f> --args <a,b,..> [--args ..] [--budget n] [--reset]
                                              2oo2 lockstep: native x86-64 (channel A) against the LumePuter RV32IM monitor (channel B)
@@ -2882,7 +2910,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume channel [--from <value>] [--linux <value>] [--windows <value>] [--urgent <value>] [--back] [list] | add <version> | set <channel> <version> | check <name> | breaks <name> | remove <version>    [experimental]
   lume serve [--port <value>] [-o <value>] <app.src>    [experimental]
   lume db [--dir <value>] [--column <value>] [--shared <value>] new <name> | up [N] | down [N] | status | check | queries [file|dir]... | tenants    [experimental]
-  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--cert] [--cert-thin] [--tv] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
+  lume build [--fn <value>] [--json] [--timings] [--report] [--report-json] [--check-passes] [--on-refused <value>] [--watch] [-o <value>] [--target <value>] [--incremental] [--memory] [--protect] [--profile <value>] [--lsym <value>] [--link <value>] [-l <value>] [-l<value>] [--emit-c-header <value>] [--build-timeout-ms <value>] [--subsystem <value>] [--manifest <value>] [--icon <value>] [--version-info <value>] [--dwarf] [-g] [--keep-proven-checks] [--critical] [--entry <value>] [--boot-lba <value>] [--cert] [--cert-thin] [--tv] <source.src> (values: none|standard|hardened|max|debug|release|ship)    [stable]
   lume debug [--commands <value>] [-x <value>] [--dap] [--replay] <source.src> [program-arguments] [-- program-arguments]    [experimental]
   lume run [--json] [--timings] [--memory] [--watch] [--profile] [--flame <value>] [--flame-memory <value>] [--target <value>] <source.src> [program-arguments] [-- program-arguments]    [stable]
   lume test [--json] [--timings] [--changed] [--watch] [--own] [--together] [--coverage] [--coverage <value>] [--no-skip] [--slow] [--results <value>] [--filter <value>] [--jobs <value>] [-o <value>] [--target <value>] <source.src>... [-- arguments-of-the-test-programs]    [stable]
@@ -2905,7 +2933,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume pkg <audit> (served by the POSIX shim, scripts/lume_legacy.sh)
   lume registry <publish|resolve|discover> [--json] [--store <value>] [--target <value>] [--adapter <value>] [--source <value>] [--proof <value>] [--tests <value>] [--cid <value>] [--capability <value>] [--contract-signature <value>]    [experimental]
   lume agent <check|compile|fill|prove|ast|expand|symbols|eval|witness|repair|impact|hashes|grammar|project|bind|skeleton|cegis|synthesize|trace|heal|morph|kernel|c-export|replay|lineage|patch|patch-fn|diff-semver|equiv|check-rot> [--json] <source.src> [arguments] (the name of any `sentience` command is accepted in place of the subcommand)    [research]
-  lume adapt <c|c-raw|cpp|rust|python|js|javascript|ts|typescript|node|go|java|csharp|cs|dotnet|sql|openapi|swagger|polyglot|all> [--json] [--preprocess] [--door] [-o <value>] [--output <value>] [file]    [experimental]
+  lume adapt <c|c-raw|cpp|rust|python|js|javascript|ts|typescript|node|go|java|csharp|cs|dotnet|sql|openapi|swagger|polyglot|all> [--json] [--preprocess] [--door] [-o <value>] [--output <value>] [file] | <library, .jar, .class, .wasm, SQLite file, source, http(s)://.., postgres://.., mysql://.., HOST:PORT, python:NAME, node:NAME>    [experimental]
   lume lsp [--stdio] [--json] [source.src]    [experimental]
   lume dap [--stdio] [--json] [source.src]    [experimental]
   lume repl [--json] [--kernel] [source.src]    [experimental]
@@ -2919,7 +2947,7 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume dev <selfbuild|sync-check> [--root <value>] [--tools <value>] [--check] [--verbose] [DIR]    [experimental]
   lume capsule <seal|verify|replay|open> [-o <value>] <file> [arguments]    [experimental]
   lume pack|unpack [-o <value>] <in>    [experimental]
-  lume package <apk|ipa|iso|uefi|docker|user> [-o <value>] [--protect <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--platform <value>] [--from <value>] [--delivery <value>] [--level <value>] <source.src>    [experimental]
+  lume package <apk|ipa|iso|uefi|slots|docker|user> [-o <value>] [--protect <value>] [--name <value>] [--expose <value>] [--env <value>] [--add <value>] [--user <value>] [--certs <value>] [--platform <value>] [--from <value>] [--delivery <value>] [--level <value>] [--other <value>] [--size <value>] <source.src>    [experimental]
   lume mir <target> <source.src>    [experimental]
   lume genesis <app-name> [domain]    [research]
   lume neural-kernel [--json] <source.src>    [research]

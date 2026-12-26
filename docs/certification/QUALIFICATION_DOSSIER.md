@@ -1,11 +1,11 @@
 # Qualification Dossier (draft tool accomplishment summary) -- Lume tool chain
 
-> **v1.2.0 Status Notice (2026-12-20):** This signed evidence package (`2026-11-12T07:43:29Z`, Linux x86-64 WSL2)
-> applies strictly to **`v1.1.0`**. `VERSION` is now **`1.2.0`**; **no qualification verdict is claimed for `v1.2.0`**
+> **v1.3.0 Status Notice (2026-12-20):** This signed evidence package (`2026-11-12T07:43:29Z`, Linux x86-64 WSL2)
+> applies strictly to **`v1.1.0`**. `VERSION` is now **`1.3.0`**; **no qualification verdict is claimed for `v1.3.0`**
 > until `lume qualify` is re-run on Linux x86-64 after the full cross-OS battery. `QUALIFICATION_EVIDENCE.json` and
 > `.sig.json` remain unmodified to preserve the integrity of the historical `v1.1.0` signature.
 >
-> **What the run for `v1.2.0` needs (ledger 417, written 2026-12-22; nothing below was run):**
+> **What the run for `v1.3.0` needs (ledger 417, written 2026-12-22; nothing below was run):**
 > 1. the battery of the three systems and the kernels in QEMU ended with 0 failed on the hash to be delivered;
 > 2. `lume qualify` with the signing key, on Linux x86-64, from a clean tree of that hash: it writes this file, the TOR, the TQP, the
 >    RTM and `QUALIFICATION_EVIDENCE.json` again, and every number of the README that comes from it (probes, gates, functions

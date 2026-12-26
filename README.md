@@ -10,7 +10,7 @@
 <div align="center">
 
 [![CI](https://github.com/OmegaSoftDLL/lume/actions/workflows/ci.yml/badge.svg)](https://github.com/OmegaSoftDLL/lume/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v1.2.0-blue)](https://github.com/OmegaSoftDLL/lume/releases/tag/v1.2.0)
+[![Release](https://img.shields.io/badge/release-v1.3.0-blue)](https://github.com/OmegaSoftDLL/lume/releases/tag/v1.3.0)
 [![Zero-C Self-Hosted](https://img.shields.io/badge/self--hosted-100%25%20Lume%20%28Zero--C%29-success)](docs/PROJECT_STATE.md)
 [![OmniProof-v4](https://img.shields.io/badge/OmniProof--v4-1%2C682%20Proofs%20%C2%B7%20372%20Tests%20%C2%B7%20122%20Domains-00b4d8)](#formal-verification-binary-assurance--safety-certification)
 [![Tool Qualification Dossier](https://img.shields.io/badge/Qualification%20Dossier%20v1.1.0-PASS%20%28106%2F106%20Probes%20%C2%B7%2021%2F21%20Gates%20%C2%B7%200%2F9%2C618%20Uncovered%20MC%2FDC%29-success)](docs/certification/QUALIFICATION_DOSSIER.md)
@@ -26,7 +26,7 @@
 
 <br/>
 
-![Lume v1.2.0 Live Programming, Formal Verification & 38-Target Native Compilation](docs/assets/lume-hero-animated.svg)
+![Lume v1.3.0 Live Programming, Formal Verification & 38-Target Native Compilation](docs/assets/lume-hero-animated.svg)
 
 </div>
 
@@ -36,7 +36,7 @@
 
 <img src="docs/assets/lume-mascot.jpg" alt="Lumi — Official Lume Bioluminescent Chameleon Mascot" width="240" align="right" />
 
-**Lume (`v1.2.0`, Edition 2026)** is a statically typed, formally verified **systems, artificial intelligence, cyber-physical, and quantum programming language** created by **Ricardo Bueno ([`@OmegaSoftDLL`](https://github.com/OmegaSoftDLL))**. Lume is designed from first principles to be written fluently by both human engineers and autonomous AI systems while enforcing machine-checked mathematical correctness from source contracts down to emitted native machine code.
+**Lume (`v1.3.0`, Edition 2026)** is a statically typed, formally verified **systems, artificial intelligence, cyber-physical, and quantum programming language** created by **Ricardo Bueno ([`@OmegaSoftDLL`](https://github.com/OmegaSoftDLL))**. Lume is designed from first principles to be written fluently by both human engineers and autonomous AI systems while enforcing machine-checked mathematical correctness from source contracts down to emitted native machine code.
 
 Unlike conventional toolchains that rely on external C/C++ compiler backends, third-party assemblers, or unverified runtime libraries, **Lume's entire production toolchain is written 100% in Lume itself**:
 
@@ -44,7 +44,7 @@ Unlike conventional toolchains that rely on external C/C++ compiler backends, th
 2. **Zero-C Self-Hosted Fixpoint (`lumec1 == lumec2 == lumec3`):** In steady state, Lume compiles, assembles, links, formats, tests, proves, and packages itself in **`~3.8 s`** with all external C compilers and system assemblers/linkers blocked (`lume zero-c`), verified across **`134` SHA-256-locked manifest files** (`MANIFEST.sha256`, `v1.1.0` Linux x86-64 snapshot) and **`132` table-driven CLI commands (`243` unique command & alias names, `0` parity drift)**.
 3. **Clean-Room Mutual Verification:** No single component is trusted in isolation. Compiler proofs (`lcaas.src`) are re-checked by a standalone zero-compiler-import proof kernel (`lcert.src`); emitted x86-64, AArch64, and RISC-V machine code is verified against AST semantics by symbolic translation validators (`ltv.src`, `ltv_multiarch.src`) and runtime-helper verifiers (`ltv_rt.src`); `.smt2` proof obligations are independently discharged by both a clean-room native solver (`lsmt.src`) and external `z3`; structural coverage is confirmed on native binaries by a Masking MC/DC engine (`lmcdc.src`, **`0/9,618` uncovered conditions**); and critical kernels execute in **`2oo2D` dual-channel lockstep** (`lsafety_envelope.src`) against a clean-room RV32IM compiler (`lrv32_lowered.src`) sharing **`0/3,169` functions** with `lumec`.
 
-> 🇧🇷 **Resumo em Português (`pt-BR`):** A **Lume (`v1.2.0`, Edição 2026)** é uma linguagem de programação estaticamente tipada e formalmente verificada para **sistemas críticos, inteligência artificial, controle ciberfísico e computação quântica**, 100% auto-hospedada em código nativo (**Zero-C**, ponto fixo bit a bit `stage2 == stage3` em `~3,8 s` e verificada por *Diverse Double-Compilation*). Reúne provador matemático embarcado **`OmniProof-v4`** (**`1.682` obrigações formais provadas em `16` baterias**, **`0` refutadas ou pendentes em runtime**, **`372` testes unitários**, **`122` domínios soberanos**), validação simbólica de código de máquina (`ltv` em **`694` funções** + `ltv_rt` nos **`18/18` helpers de runtime** + checador `.smt2` *clean-room* `lsmt` & `z3`), **`0/9.618` condições MC/DC descobertas**, **`118` kernels criptográficos *constant-time* `[C0011]`** (TLS 1.3, X.509v3 Ed25519 e entropia NIST SP 800-90B), envelope **`2oo2D` *clean-room* RV32IM**, compactador atômico de memória (**`31,8×` mais rápido** e **`2.733×` menos RAM**), interoperabilidade poliglota **Camaleão para 9 ecossistemas (`[I0003]`)**, dossiê de qualificação assinado (**`lume qualify` `PASS`: `106/106` sondas e `21/21` gates**) e compilação direta para **38 alvos** (`+ safetensors`; `9` marcados como `model` em `lume targets --json`).
+> 🇧🇷 **Resumo em Português (`pt-BR`):** A **Lume (`v1.3.0`, Edição 2026)** é uma linguagem de programação estaticamente tipada e formalmente verificada para **sistemas críticos, inteligência artificial, controle ciberfísico e computação quântica**, 100% auto-hospedada em código nativo (**Zero-C**, ponto fixo bit a bit `stage2 == stage3` em `~3,8 s` e verificada por *Diverse Double-Compilation*). Reúne provador matemático embarcado **`OmniProof-v4`** (**`1.682` obrigações formais provadas em `16` baterias**, **`0` refutadas ou pendentes em runtime**, **`372` testes unitários**, **`122` domínios soberanos**), validação simbólica de código de máquina (`ltv` em **`694` funções** + `ltv_rt` nos **`18/18` helpers de runtime** + checador `.smt2` *clean-room* `lsmt` & `z3`), **`0/9.618` condições MC/DC descobertas**, **`118` kernels criptográficos *constant-time* `[C0011]`** (TLS 1.3, X.509v3 Ed25519 e entropia NIST SP 800-90B), envelope **`2oo2D` *clean-room* RV32IM**, compactador atômico de memória (**`31,8×` mais rápido** e **`2.733×` menos RAM**), interoperabilidade poliglota **Camaleão para 9 ecossistemas (`[I0003]`)**, dossiê de qualificação assinado (**`lume qualify` `PASS`: `106/106` sondas e `21/21` gates**) e compilação direta para **38 alvos** (`+ safetensors`; `9` marcados como `model` em `lume targets --json`).
 
 <br clear="right"/>
 
@@ -128,7 +128,7 @@ lume --version
 irm https://github.com/OmegaSoftDLL/lume/releases/latest/download/install.ps1 | iex
 
 # Option B: Direct archive extraction + persistent User PATH setup
-Invoke-WebRequest -Uri "https://github.com/OmegaSoftDLL/lume/releases/download/v1.2.0/lume-v1.2.0-windows-x86_64.tar.gz" -OutFile "lume-win64.tar.gz"
+Invoke-WebRequest -Uri "https://github.com/OmegaSoftDLL/lume/releases/download/v1.3.0/lume-v1.3.0-windows-x86_64.tar.gz" -OutFile "lume-win64.tar.gz"
 mkdir "$HOME\.lume" -Force | Out-Null
 tar -xzf lume-win64.tar.gz --strip-components=1 -C "$HOME\.lume"
 
@@ -143,26 +143,26 @@ lume --version
 lume self verify
 ```
 
-> **Windows x64 is native since `v1.2.0`:** the archive carries the full toolchain built as PE executables by Lume itself (`lumec`, `lasm`, `lcli`, every tool), with results identical to Linux on the whole test universe. **macOS Intel (`x86_64`)** has an in-tree native self-hosting toolchain (`docs/42-windows-native-toolchain.md` §10); prebuilt **`v1.1.0` macOS and Linux AArch64/RISC-V** release archives still ship the seed toolchain (`lume0`) and the cross-compilation targets. The signed `v1.1.0` Qualification Dossier covers **Linux x86-64** (Windows and macOS re-qualification runs after the full multi-OS battery).
+> **Windows x64 is native since `v1.2.0`:** the archive carries the full toolchain built as PE executables by Lume itself (`lumec`, `lasm`, `lcli`, every tool), with results identical to Linux on the whole test universe. **macOS Intel (`x86_64`)** has the whole native toolchain too since `v1.3.0` (`docs/42-windows-native-toolchain.md` §10). The archives of **macOS Apple Silicon, Linux AArch64 and RISC-V** ship the seed toolchain (`lume0`) and the cross-compilation targets. The signed `v1.1.0` Qualification Dossier covers **Linux x86-64** (Windows and macOS re-qualification runs after the full multi-OS battery).
 
 ### 4. OCI Container Image (GitHub Container Registry)
 
 ```sh
-docker pull ghcr.io/omegasoftdll/lume:v1.1.0
-docker run --rm ghcr.io/omegasoftdll/lume:v1.1.0 --version
+docker pull ghcr.io/omegasoftdll/lume:v1.3.0
+docker run --rm ghcr.io/omegasoftdll/lume:v1.3.0 --version
 ```
 
-### 5. Prebuilt Release Archives (`v1.2.0` for Linux x86-64 and Windows x64; `v1.1.0` for the other platforms)
+### 5. Prebuilt Release Archives (`v1.3.0`)
 
 | Platform / Architecture | Archive |
 | :--- | :--- |
-| **Linux x86-64 (`ELF64`)** | [`lume-v1.2.0-linux-x86_64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.2.0/lume-v1.2.0-linux-x86_64.tar.gz) |
-| **Linux ARM64 (`aarch64`)** | [`lume-v1.1.0-linux-aarch64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.1.0/lume-v1.1.0-linux-aarch64.tar.gz) |
-| **Linux RISC-V 64 (`riscv64`)** | [`lume-v1.1.0-linux-riscv64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.1.0/lume-v1.1.0-linux-riscv64.tar.gz) |
-| **macOS Apple Silicon (`aarch64`)** | [`lume-v1.1.0-macos-aarch64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.1.0/lume-v1.1.0-macos-aarch64.tar.gz) |
-| **macOS Intel (`x86_64`)** | [`lume-v1.1.0-macos-x86_64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.1.0/lume-v1.1.0-macos-x86_64.tar.gz) |
-| **Windows x64 (`PE32+`, native toolchain)** | [`lume-v1.2.0-windows-x86_64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.2.0/lume-v1.2.0-windows-x86_64.tar.gz) |
-| **Cryptographic Checksums** | [`SHA256SUMS` v1.2.0](https://github.com/OmegaSoftDLL/lume/releases/download/v1.2.0/SHA256SUMS), [`SHA256SUMS` v1.1.0](https://github.com/OmegaSoftDLL/lume/releases/download/v1.1.0/SHA256SUMS) |
+| **Linux x86-64 (`ELF64`)** | [`lume-v1.3.0-linux-x86_64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.3.0/lume-v1.3.0-linux-x86_64.tar.gz) |
+| **Linux ARM64 (`aarch64`)** | [`lume-v1.3.0-linux-aarch64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.3.0/lume-v1.3.0-linux-aarch64.tar.gz) |
+| **Linux RISC-V 64 (`riscv64`)** | [`lume-v1.3.0-linux-riscv64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.3.0/lume-v1.3.0-linux-riscv64.tar.gz) |
+| **macOS Apple Silicon (`aarch64`)** | [`lume-v1.3.0-macos-aarch64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.3.0/lume-v1.3.0-macos-aarch64.tar.gz) |
+| **macOS Intel (`x86_64`)** | [`lume-v1.3.0-macos-x86_64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.3.0/lume-v1.3.0-macos-x86_64.tar.gz) |
+| **Windows x64 (`PE32+`, native toolchain)** | [`lume-v1.3.0-windows-x86_64.tar.gz`](https://github.com/OmegaSoftDLL/lume/releases/download/v1.3.0/lume-v1.3.0-windows-x86_64.tar.gz) |
+| **Cryptographic Checksums** | [`SHA256SUMS` v1.3.0](https://github.com/OmegaSoftDLL/lume/releases/download/v1.3.0/SHA256SUMS) |
 
 ### 6. AI Coding Agent Skill (`skills/lume`) & IDE Extensions (`editors/`)
 
@@ -382,7 +382,7 @@ Lume provides an end-to-end developer qualification and binary verification suit
 - **`2oo2D` Clean-Room Dual-Channel Lockstep Envelope (`lsafety_envelope.src`, `lrv32_lowered.src`):**
   - Channel A executes native host code (`x86-64`, `AArch64`, or `RV64`); Channel B compiles `.src` directly to bare-metal `RV32IM` through an independent clean-room compiler sharing **`0/3,169` functions** with `lumec` (`87,224` injected bit-flips, RAM/register/ROM upsets, and compiler mutants → **`0` undetected faults**).
   - Exports standalone multi-board split bundles with SHA-256 manifests and framed voting (`lume safety-envelope --split` / `--split-verify` / `--split-run`, documented in [`docs/41-safety-envelope-split-bundle.md`](docs/41-safety-envelope-split-bundle.md)).
-- **Signed Tool Qualification Dossier (`lume qualify` — `PASS` for `v1.1.0`, signed 2026-11-12; no verdict is claimed for `v1.2.0` until `lume qualify` runs again after the battery of the three systems):**
+- **Signed Tool Qualification Dossier (`lume qualify` — `PASS` for `v1.1.0`, signed 2026-11-12; no verdict is claimed for `v1.3.0` until `lume qualify` runs again after the battery of the three systems):**
   - Executes **`106/106` probes** and **`21/21` end-to-end gates** tracing **`10` High-Level Requirements (HLR) and `44/44` Low-Level Requirements (LLR)** (`VERIFIED`), emitting [`docs/certification/TOR_TOOL_OPERATIONAL_REQUIREMENTS.md`](docs/certification/TOR_TOOL_OPERATIONAL_REQUIREMENTS.md), [`docs/certification/TQP_TOOL_QUALIFICATION_PLAN.md`](docs/certification/TQP_TOOL_QUALIFICATION_PLAN.md), [`docs/certification/RTM_TRACEABILITY_MATRIX.md`](docs/certification/RTM_TRACEABILITY_MATRIX.md), and [`docs/certification/QUALIFICATION_DOSSIER.md`](docs/certification/QUALIFICATION_DOSSIER.md) signed with Ed25519 and X.509v3 (`docs/certification/QUALIFICATION_SIGNING_CERT.der`, re-verified by `lume qualify --verify`).
 
 ---
@@ -533,7 +533,7 @@ Pre-exported manuals in the repository:
 ```text
 .
 ├── lume                                      # Thin POSIX bootstrap launcher -> execs native build/bin/lume_driver
-├── VERSION                                   # Canonical release version (1.2.0)
+├── VERSION                                   # Canonical release version (1.3.0)
 ├── MANIFEST.sha256                           # Cryptographic SHA-256 inventory verified by `lume self verify` (134 files)
 ├── Formula/lume.rb                           # Official Homebrew formula (macOS Apple Silicon/Intel & Linux)
 ├── .github/workflows/                        # CI (17 jobs), CodeQL, Linguist grammar check & multi-platform Release (4 jobs)
