@@ -37,7 +37,11 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - A CALL BY ADDRESS ON WINDOWS goes through `.Lws_guard` (win64 layer). A function found with GetProcAddress is told to the system (`.Lws_cfg_grant`), because Windows leaves some of its own out of
   the table. The machine of std/wasmrun has a mark before each step (`rw_stepmark`), and lw_win64 looks for it: one jump for all the steps was 3 times slower.
 - WHAT CHANGES THE TEXT `lumec --raw` WRITES needs gen_runtime twice: the first time the old lumec writes runtime_lume.lume.
-- THE OWNER ORDERED THE PUBLICATION of 2026.51.35 when it is ready: PR to main, CI green, release (ledger 852). Only of this one.
+- THE OWNER ORDERED THE PUBLICATION of 2026.51.35 as the public version 1.3.0: pull request 61 to `main`, CI green, release (ledger 852). Only of this one; the next one needs a new order.
+- THE CI IS THE BATTERY OF LINUX NOW: `ci.yml` builds the toolchain once from the seed (job `toolchain`) and the jobs `battery` run the parts of `run.sh` side by side. Do not rename a job
+  the protection of `main` asks for.
+- THE PACKAGES are made by `release.yml` (a tag `v*`, or by hand with `publish_release=false` for a rehearsal). Linux x86_64, Windows and macOS on Intel carry every native tool; Apple Silicon
+  has the tools of x86_64, run through Rosetta 2 (934); Linux aarch64 and riscv64 carry the seed and the cross targets. After a release: the sha256 in `Formula/lume.rb`.
 - HOW IT IS BUILT: on the Mac `/tmp/pp/all35.sh`, `trees30.sh` (tools.txt has ldiscover: 65 tools); here `/tmp/e2/chain548.sh HASH`, `/tmp/e2/g3go35.sh DELIVERY`.
 
 ## State on 2026-12-25, evening (older)
