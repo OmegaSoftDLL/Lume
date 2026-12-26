@@ -1147,3 +1147,6 @@ thing: E6 is 490, "Lean in the battery" is 502, "the code of lcert" is 503, "not
 | 949 | 2 | `lume lsp` underlined one letter when the place of an error had no end | done, 1.3.0: the whole word |
 | 950 | 2 | `gc_gate` compiled the compiler with the collector off, 12 GB: the machine of the CI (16 GB) was ended by the system twice | done, 1.3.0: the assembler is compiled in that run where memory is short, and the answer names the source |
 | 951 | 1 | The coverage of `lume test` counted the functions marked `@model`, and what only they call, as code no test reaches | done, 1.3.0: they are left out |
+| 952 | 1 | Found by `synergy_gate`: the neural cartridge of `lume build --target safetensors` had a certificate of its own, "not made through `lume certify`", so its hash was not the one of `lume certify` for the same source | done, 1.3.0: the same certificate, with who made it |
+| 953 | 2 | In a tree with the tools of Linux beside the ones of Windows, `lume self update --prefix` on Windows installed the ones of Linux | done, 1.3.0: Windows takes the `.exe` |
+| 954 | 1 | `lume self-prove` answered `ok: false` since 2026.51.34: its probe of [K0006] called a pair of functions whose calls are jumps, which that version accepts because they use no stack | done, 1.3.0: the probe is a pair that uses the stack, reached from the entry; the compiler was right |
