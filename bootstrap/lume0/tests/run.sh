@@ -664,7 +664,7 @@ DEPMAIN
     # standard library modules of item 19: hash, csv, utf8, datetime, regex, deflate, zstd, http (local server), tlspki (openssl vectors)
     stdl_bad=""
     #@covers-tests compiler/stage1/hash_ok.src compiler/stage1/csv_utf8_ok.src compiler/stage1/datetime_ok.src compiler/stage1/regex_ok.src compiler/stage1/deflate_ok.src compiler/stage1/zstd_ok.src compiler/stage1/http_ok.src compiler/stage1/tlspki_ok.src
-    for m in hash_ok csv_utf8_ok datetime_ok regex_ok deflate_ok zstd_ok http_ok tlspki_ok; do LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/$m.src > "$ntmp/stdl.out" 2>&1; grep -q " passed, 0 failed" "$ntmp/stdl.out" || stdl_bad="$stdl_bad $m"; done
+    for m in hash_ok csv_utf8_ok datetime_ok regex_ok deflate_ok zstd_ok http_ok tlspki_ok; do LUME_BIN_DIR="$ntmp" ../../lume test ../../compiler/stage1/$m.src > "$ntmp/stdl.out" 2>&1; grep -q " passed, 0 failed" "$ntmp/stdl.out" || { stdl_bad="$stdl_bad $m"; grep -A3 "^ *FAIL\|failed" "$ntmp/stdl.out" | head -20 | cut -c1-400; }; done
     if [ -z "$stdl_bad" ]; then ok "standard library: hash, csv, utf8, datetime, regex, deflate, zstd, http, tlspki"; else bad "standard library:$stdl_bad"; fi
     # builtin contracts known to the prover: buf_bits_write (p + n or -1), buf_get, buf_len, after a let or as the result
     LUME_BIN_DIR="$ntmp" ../../lume prove ../../tests/prove/builtin_contracts_ok.src >"$ntmp/bic.json" 2>/dev/null || true
