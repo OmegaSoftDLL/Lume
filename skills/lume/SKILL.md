@@ -1,13 +1,29 @@
 ---
 name: lume
-description: Complete guide to programming in the Lume programming language (v1.1.0) — syntax, Hindley-Milner type system, ownership and Perceus memory management, formal QF_LIA verification (requires/ensures/law, lume prove, lume certify, lume self-prove), financial decimals and persistent tables, shape-checked tensors and GPU kernels (PTX/SPIR-V), bare-metal Ring-0 kernels (@freestanding), Clean Generic Win64 Native GUI (--target x86_64-windows-gui), Universal Chameleon 9-ecosystem polyglot interop (lchameleon.src, lume chameleon, lume adapt, lume morph), and Sovereign Sentience CLI commands. Always use this skill whenever the user asks to write, read, debug, prove, compile, or evolve code in Lume (.src or .lume files) or use the lume CLI.
+description: Complete guide to programming in the Lume programming language (v1.3.0) — syntax, Hindley-Milner type system, ownership and Perceus memory management, formal QF_LIA verification (requires/ensures/law, lume prove, lume certify, lume self-prove), financial decimals and persistent tables, shape-checked tensors and GPU kernels (PTX/SPIR-V), bare-metal Ring-0 kernels (@freestanding), Clean Generic Win64 Native GUI (--target x86_64-windows-gui), Universal Chameleon 9-ecosystem polyglot interop (lchameleon.src, lume chameleon, lume adapt, lume morph), and Sovereign Sentience CLI commands. Always use this skill whenever the user asks to write, read, debug, prove, compile, or evolve code in Lume (.src or .lume files) or use the lume CLI.
 license: MIT OR Apache-2.0
 allowed-tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 
-# Programming in Lume (v1.1.0)
+# Programming in Lume (v1.3.0)
 
 Lume is a **self-hosted, formally verified systems, AI, and quantum programming language** designed to be written seamlessly by both humans and AI agents. Every Lume program compiles directly to native machine code (`x86_64`, `aarch64`, `riscv64`, `wasm32-wasi`, `@freestanding` zero-GC bare-metal `.kernel` MBR/Long-Mode images, CUDA `PTX`, and Vulkan `SPIR-V`) with built-in **`QF_LIA` theorem proving** (`lume prove` and `lume certify`) at compile time, a single-source segregated Mark & Lazy-Sweep GC (`compiler/stage1/runtime_core.lume`), and the **4-Tier Atomic Memory Compactor** (`docs/39-memory-saga-and-atomic-compactor-dossier.md`).
+
+---
+
+## 0. Start here (rules for an AI agent)
+
+1. **Ask the installed Lume, not your memory.** `lume manual ai short` is the sheet of the everyday builtins and modules, with how far each can be trusted;
+   `lume manual ai <module>` lists the functions of one module; `lume explain <name or [CODE]>` tells one function or one error. A name `lume explain` does not
+   know does not exist. What the installed manual says wins over this file.
+2. **Read `lume manual ref` before the first program.** It has only what works today, with the syntax. `lume manual en` also holds vision and research.
+3. **The loop:** write `app.src`; `lume check app.src` until it prints `OK`; `lume test app.src`; `lume run app.src`; `lume build app.src -o app`
+   (`-o app.exe` for Windows). An error names file, line and column, and its code: `lume explain CODE` shows the wrong and the right program.
+4. **A library module comes in with `use std/NAME`** (`use std/json`, `use std/httpd`, `use std/pgsql`). `lume new app NAME` starts a project.
+5. **Names:** a Capitalized name is a constructor, never a variable. Inside a text `{` begins a value: write `{{` and `}}` for the braces themselves.
+   Reserved words are never names: `if then else elif let in var mut match not and or own with spawn do defer errdefer comptime quote splice scope shard fn
+   pub priv use as type const law print requires ensures true false`.
+6. **A parameter called `secret` or `secret_*` is a secret** (no `if`, `match`, `/`, `%` or index on it, [C0009]). Use such a name only on purpose.
 
 ---
 

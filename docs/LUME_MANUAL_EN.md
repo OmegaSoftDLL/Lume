@@ -2607,7 +2607,9 @@ of the class, then the methods by their place in the interface.
   `and` / `or`, `/`, `%`, recursion. Every arithmetic result must be proven inside the 63-bit immediate range for
   all immediate arguments (`[E0210]`). An entry guard faults when an argument is not an immediate. `ltv` re-derives
   the ranges itself and validates the machine code; `tv_gate` mutates it. Limits: "constant time" is the absence of
-  secret-dependent branches, divisions and memory accesses in the instruction sequence; no timing is measured.
+  secret-dependent branches, divisions and memory accesses in the instruction sequence; the compiler measures no time.
+  `tests/harness/crypto_tls_gate.src` measures the kernels of `lcrypto_tls`: on AMD Zen 3 and Zen 4 (family 19h) their time
+  depends a little on the value of the bytes, a few cycles in a call, so they are not constant time there (open).
 - **Multi-ISA kernel back ends (Domain `#117`)**: `larm64.src` and `lriscv.src` compile the integer kernel fragment
   (`int` functions, `+ - * / %`, comparisons, `and`/`or`, `if`, `let`, calls, `print`) to AArch64, RV64 and RV32
   images; `ltv_multiarch.src` validates every function image against the source. No image is released before the

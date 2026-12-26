@@ -14,6 +14,12 @@ docs/what-may-break.md, version by version.
 
 ### 2026.51.35
 
+- The one-line installers put `lume` in the PATH and give the guide of the language (`skills/lume`, in every package now) to the AI agents of the machine;
+  install.sh runs in any `sh`, with curl or wget (ledger 972).
+- KNOWN LIMIT, not new (nine of these kernels were compared, their machine code is the one of 1.2.0): on AMD Zen 3 and Zen 4 (family 19h) the time of some
+  constant-time kernels of `lcrypto_tls` depends a little on the value of the bytes, a few cycles in a call. The code has no branch and no address made of a
+  secret; the cause is open. It was not seen on the Intel and AMD Zen 5 machines measured. The gate of the cryptography warns there about a small
+  difference, and fails for a larger one and on every other processor (ledger 965).
 - A text could be CHANGED in silence, from 2026.51.29 to 2026.51.34: in a program that calls a field or a function parameter named, say, `end`, a text
   with `res.end(` inside braces went out as `res.__rf_end(`. Build again the programs that write JavaScript, C or the like in their texts (ledger 945).
 - `lume tv` could accept a jump over the untagging of a number; it asks for a canonical number now (ledger 944).

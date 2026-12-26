@@ -100,19 +100,17 @@ Every Lume source program (`.src`) passes through a deterministic, mutually-audi
 
 ### 1. Linux, macOS & WSL (One-Line Installer)
 
-Install the prebuilt, SHA-256-verified toolchain into `~/.lume` and add `~/.lume/bin` to your shell `PATH`:
+Installs the prebuilt, SHA-256-verified toolchain into `~/.lume`, puts `lume` in the `PATH` and gives the guide of the language to the AI agents (`~/.agents/skills`, `~/.claude/skills`). It asks for `curl` or `wget` and nothing else:
 
 ```sh
 curl -fsSL https://github.com/OmegaSoftDLL/lume/releases/latest/download/install.sh | sh
 
-export PATH="$HOME/.lume/bin:$PATH"
-grep -qxF 'export PATH="$HOME/.lume/bin:$PATH"' ~/.bashrc 2>/dev/null || echo 'export PATH="$HOME/.lume/bin:$PATH"' >> ~/.bashrc
-[ -f ~/.zshrc ] && (grep -qxF 'export PATH="$HOME/.lume/bin:$PATH"' ~/.zshrc || echo 'export PATH="$HOME/.lume/bin:$PATH"' >> ~/.zshrc)
-
+# in a new terminal
 lume --version
 lume self verify
-lume self-prove
 ```
+
+`LUME_PREFIX` names another folder; `LUME_NO_PATH=1` leaves the shell files alone and `LUME_NO_SKILL=1` the folders of the agents.
 
 ### 2. Homebrew (macOS Apple Silicon, macOS Intel & Linux)
 
@@ -124,7 +122,7 @@ lume --version
 ### 3. Windows x64 (PowerShell)
 
 ```powershell
-# Option A: One-line PowerShell installer
+# Option A: One line. It puts `lume` in the PATH and gives the guide of the language to the AI agents too
 irm https://github.com/OmegaSoftDLL/lume/releases/latest/download/install.ps1 | iex
 
 # Option B: Direct archive extraction + persistent User PATH setup
@@ -165,6 +163,8 @@ docker run --rm ghcr.io/omegasoftdll/lume:v1.3.0 --version
 | **Cryptographic Checksums** | [`SHA256SUMS` v1.3.0](https://github.com/OmegaSoftDLL/lume/releases/download/v1.3.0/SHA256SUMS) |
 
 ### 6. AI Coding Agent Skill (`skills/lume`) & IDE Extensions (`editors/`)
+
+**From a clean machine to an AI that writes Lume:** run the one-line installer above, open your agent in an empty folder and ask it for the program. The installer has given it the skill; an agent that reads no skills is told one sentence: *"this project is in Lume: run `lume manual ai` first and obey it"*.
 
 Lume ships with an official **AI Agent Skill ([`skills/lume/SKILL.md`](skills/lume/SKILL.md))** for **Antigravity (AGY)**, **Claude Code**, **Cursor**, **Codex**, and **Windsurf**, alongside official editor plugins in [`editors/vscode-lume`](editors/vscode-lume) and [`editors/openidea-lume`](editors/openidea-lume):
 

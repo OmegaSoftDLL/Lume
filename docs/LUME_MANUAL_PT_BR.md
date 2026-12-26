@@ -2603,7 +2603,9 @@ da classe, depois os metodos pelo lugar deles na interface.
   `and` / `or`, `/`, `%`, recursao. Todo resultado aritmetico precisa ser provado dentro da faixa imediata de 63
   bits para todo argumento imediato (`[E0210]`). Uma guarda de entrada falha (fault) se um argumento nao e
   imediato. O `ltv` rederiva as faixas e valida o codigo de maquina; o `tv_gate` o muta. Limites: "constant time"
-  e a ausencia de desvios, divisoes e acessos a memoria dependentes de segredo; nenhum tempo e medido.
+  e a ausencia de desvios, divisoes e acessos a memoria dependentes de segredo; o compilador nao mede tempo.
+  `tests/harness/crypto_tls_gate.src` mede os kernels de `lcrypto_tls`: nos AMD Zen 3 e Zen 4 (familia 19h) o tempo deles
+  depende um pouco do valor dos bytes, uns poucos ciclos por chamada; ali nao sao de tempo constante (em aberto).
 - **Back ends multi-ISA (Dominio `#117`)**: `larm64.src` e `lriscv.src` compilam o fragmento de kernel inteiro
   (funcoes `int`, `+ - * / %`, comparacoes, `and`/`or`, `if`, `let`, chamadas, `print`) para imagens AArch64, RV64 e
   RV32; o `ltv_multiarch.src` valida cada imagem de funcao contra o fonte. Nenhuma imagem sai antes de o front-end
