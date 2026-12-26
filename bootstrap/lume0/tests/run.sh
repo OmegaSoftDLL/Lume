@@ -648,7 +648,7 @@ DEPMAIN
     # W0003 is a compile error on an unqualified use where two definitions are visible: fully-qualified uses are fine
     printf 'fn parse(x) = x + 1\n' > "$pw2/m/qa.src"; printf 'fn parse(x) = x + 2\n' > "$pw2/m/qb.src"
     printf 'use qa\nuse qb\nfn test_q() = qa.parse(1) + qb.parse(1) == 5\n' > "$pw2/m/qapp.src"
-    printf 'use qa\nfn parse(x) = x + 9\nfn test_s() = parse(1) == 10\n' > "$pw2/m/sapp.src"
+    printf 'use qa\nuse qb\nfn test_s() = parse(1) == 2\n' > "$pw2/m/sapp.src"
     LUME_BIN_DIR="$ntmp" ../../lume test "$pw2/m/qapp.src" > "$pw2/q.out" 2>&1
     LUME_BIN_DIR="$ntmp" ../../lume build "$pw2/m/sapp.src" -o "$pw2/s.bin" > "$pw2/s.out" 2>&1
     if passed_least 1 <"$pw2/q.out" && ! grep -q "W0003" "$pw2/q.out" && grep -q "W0003" "$pw2/s.out" && grep -q "name error" "$pw2/s.out"; then ok "W0003 is an error on an unqualified use with two definitions visible, never on fully-qualified calls"; else bad "W0003 qualified vs unqualified"; tail -n 3 "$pw2/q.out" "$pw2/s.out"; fi
@@ -716,83 +716,84 @@ DEPMAIN
     if passed_least 8 <"$ntmp/arena_ok.out"; then ok "#404: heap_stats + arenas (bump/reset/destroy, 1M-cell bulk used-drop, monotonic no-arena growth)"; else bad "#404: heap_stats + scoped arena"; cat "$ntmp/arena_ok.out" "$ntmp/arena_ok.err"; fi
     if LUME_FL=off LUME_BIN_DIR="$ntmp" ../../lume run ../../compiler/stage1/arena_mem.src >"$ntmp/arena_mem.out" 2>"$ntmp/arena_mem.err" && grep -q "^arena_drop 1" "$ntmp/arena_mem.out" && grep -q "^monotonic_growth 1" "$ntmp/arena_mem.out" && grep -q "^vmhwm_at_least_24m 1" "$ntmp/arena_mem.out"; then ok "#404: memory-peak evidence (heap_stats used drop + peak high-water + VmHWM peak RSS)"; else bad "#404: memory-peak evidence"; cat "$ntmp/arena_mem.out" "$ntmp/arena_mem.err"; fi
     memfail=0; memwhy=""
+    # each check has a mark of its own: the dash of Ubuntu 26.04 has no LINENO (ledger 966)
     memno() { memfail=1; memwhy="$memwhy $1"; }
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/heap_cap_fail.src -o "$ntmp/heap_cap_fail.elf" 2>"$ntmp/hcf_build.err" || memno "$LINENO"
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/heap_cap_fail.src -o "$ntmp/heap_cap_fail.elf" 2>"$ntmp/hcf_build.err" || memno m01
     LUME_HEAP_CAP=32m "$ntmp/heap_cap_fail.elf" >"$ntmp/hcf.out" 2>"$ntmp/hcf.err"; hcf_rc=$?
-    if [ "$hcf_rc" != 12 ] || ! grep -q "heap cap exceeded" "$ntmp/hcf.err" || ! grep -q "33554432" "$ntmp/hcf.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/heap_env_bad_fail.src -o "$ntmp/heap_env_bad_fail.elf" 2>"$ntmp/heb_build.err" || memno "$LINENO"
+    if [ "$hcf_rc" != 12 ] || ! grep -q "heap cap exceeded" "$ntmp/hcf.err" || ! grep -q "33554432" "$ntmp/hcf.err"; then memno m02; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/heap_env_bad_fail.src -o "$ntmp/heap_env_bad_fail.elf" 2>"$ntmp/heb_build.err" || memno m03
     LUME_HEAP_CAP=bogus "$ntmp/heap_env_bad_fail.elf" >"$ntmp/heb.out" 2>"$ntmp/heb.err"; heb_rc=$?
-    if [ "$heb_rc" != 12 ] || ! grep -q "invalid LUME_HEAP_CAP" "$ntmp/heb.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_busy_fail.src -o "$ntmp/arena_busy_fail.elf" 2>"$ntmp/abf_build.err" || memno "$LINENO"
+    if [ "$heb_rc" != 12 ] || ! grep -q "invalid LUME_HEAP_CAP" "$ntmp/heb.err"; then memno m04; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_busy_fail.src -o "$ntmp/arena_busy_fail.elf" 2>"$ntmp/abf_build.err" || memno m05
     "$ntmp/arena_busy_fail.elf" >"$ntmp/abf.out" 2>"$ntmp/abf.err"; abf_rc=$?
-    if [ "$abf_rc" != 12 ] || ! grep -q "too many live arenas" "$ntmp/abf.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_budget_fail.src -o "$ntmp/arena_budget_fail.elf" 2>"$ntmp/abg_build.err" || memno "$LINENO"
+    if [ "$abf_rc" != 12 ] || ! grep -q "too many live arenas" "$ntmp/abf.err"; then memno m06; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/arena_budget_fail.src -o "$ntmp/arena_budget_fail.elf" 2>"$ntmp/abg_build.err" || memno m07
     "$ntmp/arena_budget_fail.elf" >"$ntmp/abg.out" 2>"$ntmp/abg.err"; abg_rc=$?
-    if [ "$abg_rc" != 12 ] || ! grep -q "capacity exceeded" "$ntmp/abg.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/gc_cap_ok.src -o "$ntmp/gc_cap_ok.elf" 2>"$ntmp/gcc_build.err" || memno "$LINENO"
+    if [ "$abg_rc" != 12 ] || ! grep -q "capacity exceeded" "$ntmp/abg.err"; then memno m08; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/gc_cap_ok.src -o "$ntmp/gc_cap_ok.elf" 2>"$ntmp/gcc_build.err" || memno m09
     LUME_HEAP_CAP=32m "$ntmp/gc_cap_ok.elf" >"$ntmp/gcc.out" 2>"$ntmp/gcc.err"; gcc_rc=$?
-    if [ "$gcc_rc" != 0 ] || [ "$(cat "$ntmp/gcc.out")" != 10000000 ]; then memno "$LINENO"; fi
+    if [ "$gcc_rc" != 0 ] || [ "$(cat "$ntmp/gcc.out")" != 10000000 ]; then memno m10; fi
     LUME_GC=off LUME_HEAP_CAP=32m "$ntmp/gc_cap_ok.elf" >"$ntmp/gco.out" 2>"$ntmp/gco.err"; gco_rc=$?
-    if [ "$gco_rc" != 12 ] || ! grep -q "heap cap exceeded" "$ntmp/gco.err"; then memno "$LINENO"; fi
+    if [ "$gco_rc" != 12 ] || ! grep -q "heap cap exceeded" "$ntmp/gco.err"; then memno m11; fi
     LUME_GC=bogus "$ntmp/gc_cap_ok.elf" >"$ntmp/gcb.out" 2>"$ntmp/gcb.err"; gcb_rc=$?
-    if [ "$gcb_rc" != 12 ] || ! grep -q "invalid LUME_GC" "$ntmp/gcb.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/dir_race_ok.src -o "$ntmp/dir_race_ok.elf" 2>"$ntmp/drc_build.err" || memno "$LINENO"
+    if [ "$gcb_rc" != 12 ] || ! grep -q "invalid LUME_GC" "$ntmp/gcb.err"; then memno m12; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/dir_race_ok.src -o "$ntmp/dir_race_ok.elf" 2>"$ntmp/drc_build.err" || memno m13
     mkdir -p "$ntmp/racedir"
     ( i=0; while [ "$i" -lt 2000 ] && [ ! -e "$ntmp/racedir.stop" ]; do : > "$ntmp/racedir/entry_with_a_long_enough_name_$i"; i=$((i+1)); done ) &
     drc_pid=$!
     "$ntmp/dir_race_ok.elf" "$ntmp/racedir" >"$ntmp/drc.out" 2>"$ntmp/drc.err"; drc_rc=$?
     : > "$ntmp/racedir.stop"; wait "$drc_pid"
-    if [ "$drc_rc" != 0 ] || [ "$(cat "$ntmp/drc.out")" != 4000 ]; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/type_error_fail.src -o "$ntmp/type_error_fail.elf" 2>"$ntmp/te_build.err" || memno "$LINENO"
+    if [ "$drc_rc" != 0 ] || [ "$(cat "$ntmp/drc.out")" != 4000 ]; then memno m14; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/type_error_fail.src -o "$ntmp/type_error_fail.elf" 2>"$ntmp/te_build.err" || memno m15
     "$ntmp/type_error_fail.elf" >"$ntmp/te.out" 2>"$ntmp/te.err"; te_rc=$?
-    if [ "$te_rc" != 3 ] || ! grep -q "needs a string" "$ntmp/te.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/div_zero_fail.src -o "$ntmp/div_zero_fail.elf" 2>"$ntmp/dz_build.err" || memno "$LINENO"
+    if [ "$te_rc" != 3 ] || ! grep -q "needs a string" "$ntmp/te.err"; then memno m16; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/div_zero_fail.src -o "$ntmp/div_zero_fail.elf" 2>"$ntmp/dz_build.err" || memno m17
     "$ntmp/div_zero_fail.elf" >"$ntmp/dz.out" 2>"$ntmp/dz.err"; dz_rc=$?
-    if [ "$dz_rc" != 3 ] || ! grep -q "division by zero" "$ntmp/dz.err"; then memno "$LINENO"; fi
+    if [ "$dz_rc" != 3 ] || ! grep -q "division by zero" "$ntmp/dz.err"; then memno m18; fi
     for ovf_expr in 'big() + 1' '0 - big() - 2' 'big() * 2'; do
         printf 'fn big() = 9223372036854775807\nprint %s\n' "$ovf_expr" >"$ntmp/ovf.src"
-        "$ntmp/lc" <"$ntmp/ovf.src" >"$ntmp/ovf.s" 2>"$ntmp/ovf.cerr" || memno "$LINENO"
+        "$ntmp/lc" <"$ntmp/ovf.src" >"$ntmp/ovf.s" 2>"$ntmp/ovf.cerr" || memno m19
         "$ntmp/lasm" <"$ntmp/ovf.s" >"$ntmp/ovf.elf" 2>/dev/null; chmod +x "$ntmp/ovf.elf"
         "$ntmp/ovf.elf" >"$ntmp/ovf.out" 2>"$ntmp/ovf.err"; ovf_rc=$?
-        if [ "$ovf_rc" != 3 ] || ! grep -q "integer overflow" "$ntmp/ovf.err"; then memno "$LINENO"; fi
+        if [ "$ovf_rc" != 3 ] || ! grep -q "integer overflow" "$ntmp/ovf.err"; then memno m20; fi
     done
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/dyn_type_fail.src -o "$ntmp/dyn_type_fail.elf" 2>"$ntmp/dt_build.err" || memno "$LINENO"
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/dyn_type_fail.src -o "$ntmp/dyn_type_fail.elf" 2>"$ntmp/dt_build.err" || memno m21
     dt_args=""
     for dt_want in "no match arm" "has no" "has no" "has no" "arithmetic needs integers" "arithmetic needs integers" "arithmetic needs integers" "integer overflow" "condition needs a boolean" "integer overflow" "integer overflow" "division by zero"; do
         "$ntmp/dyn_type_fail.elf" $dt_args >"$ntmp/dt.out" 2>"$ntmp/dt.err"; dt_rc=$?
-        if [ "$dt_rc" != 3 ] || ! grep -q "$dt_want" "$ntmp/dt.err"; then memno "$LINENO"; fi
+        if [ "$dt_rc" != 3 ] || ! grep -q "$dt_want" "$ntmp/dt.err"; then memno m22; fi
         dt_args="$dt_args x"
     done
     # the programs of tests/memory with an expected output beside them (NAME.expected) are built, started and compared by the discovery
     # (tests/harness/discover.src), on every system, in the part `memory`: no line here names them
     for fl_t in "string_index_fail:string index out of bounds" "string_index_neg_fail:string index out of bounds" "index_type_fail:this needs an integer" "at_type_fail:this needs an integer" "slice_type_fail:this needs an integer" "toint_overflow_fail:integer overflow"; do
         fl_n=${fl_t%%:*}; fl_m=${fl_t#*:}
-        LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/$fl_n.src -o "$ntmp/$fl_n.elf" 2>"$ntmp/$fl_n.berr" || memno "$LINENO"
+        LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/$fl_n.src -o "$ntmp/$fl_n.elf" 2>"$ntmp/$fl_n.berr" || memno m23
         "$ntmp/$fl_n.elf" >"$ntmp/$fl_n.out" 2>"$ntmp/$fl_n.err"; fl_rc=$?
-        if [ "$fl_rc" != 3 ] || ! grep -q "$fl_m" "$ntmp/$fl_n.err"; then memno "$LINENO"; fi
+        if [ "$fl_rc" != 3 ] || ! grep -q "$fl_m" "$ntmp/$fl_n.err"; then memno m24; fi
     done
     printf 'fn f(a, b, c) = (a < b) == c\nprint f(1, 2, 1)\n' >"$ntmp/fmt_cmp.src"
-    LUME_BIN_DIR="$ntmp" ../../lume fmt "$ntmp/fmt_cmp.src" >/dev/null 2>&1 || memno "$LINENO"
-    grep -q '(a < b) == c' "$ntmp/fmt_cmp.src" || memno "$LINENO"
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/rec_update_fail.src -o "$ntmp/rec_update_fail.elf" 2>"$ntmp/ruf.berr" || memno "$LINENO"
+    LUME_BIN_DIR="$ntmp" ../../lume fmt "$ntmp/fmt_cmp.src" >/dev/null 2>&1 || memno m25
+    grep -q '(a < b) == c' "$ntmp/fmt_cmp.src" || memno m26
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/rec_update_fail.src -o "$ntmp/rec_update_fail.elf" 2>"$ntmp/ruf.berr" || memno m27
     "$ntmp/rec_update_fail.elf" >"$ntmp/ruf.out" 2>"$ntmp/ruf.err"; ruf_rc=$?
-    if [ "$ruf_rc" != 3 ] || ! grep -q "has no field" "$ntmp/ruf.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/closure_arity_fail.src -o "$ntmp/closure_arity_fail.elf" 2>"$ntmp/cla_build.err" || memno "$LINENO"
+    if [ "$ruf_rc" != 3 ] || ! grep -q "has no field" "$ntmp/ruf.err"; then memno m28; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/closure_arity_fail.src -o "$ntmp/closure_arity_fail.elf" 2>"$ntmp/cla_build.err" || memno m29
     "$ntmp/closure_arity_fail.elf" >"$ntmp/cla.out" 2>"$ntmp/cla.err"; cla_rc=$?
-    if [ "$cla_rc" != 3 ] || ! grep -q "not a function of that many arguments" "$ntmp/cla.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_fail.src -o "$ntmp/list_index_fail.elf" 2>"$ntmp/lif_build.err" || memno "$LINENO"
+    if [ "$cla_rc" != 3 ] || ! grep -q "not a function of that many arguments" "$ntmp/cla.err"; then memno m30; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_fail.src -o "$ntmp/list_index_fail.elf" 2>"$ntmp/lif_build.err" || memno m31
     "$ntmp/list_index_fail.elf" >"$ntmp/lif.out" 2>"$ntmp/lif.err"; lif_rc=$?
-    if [ "$lif_rc" != 3 ] || ! grep -q "out of bounds" "$ntmp/lif.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_type_fail.src -o "$ntmp/list_index_type_fail.elf" 2>"$ntmp/lit_build.err" || memno "$LINENO"
+    if [ "$lif_rc" != 3 ] || ! grep -q "out of bounds" "$ntmp/lif.err"; then memno m32; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/list_index_type_fail.src -o "$ntmp/list_index_type_fail.elf" 2>"$ntmp/lit_build.err" || memno m33
     "$ntmp/list_index_type_fail.elf" >"$ntmp/lit.out" 2>"$ntmp/lit.err"; lit_rc=$?
-    if [ "$lit_rc" != 3 ] || ! grep -q "indexing needs" "$ntmp/lit.err"; then memno "$LINENO"; fi
+    if [ "$lit_rc" != 3 ] || ! grep -q "indexing needs" "$ntmp/lit.err"; then memno m34; fi
     printf 'fn count(x: int) -> int = x + 1\nprint count(41)\n' >"$ntmp/clash.src"
     "$ntmp/lc" <"$ntmp/clash.src" >"$ntmp/clash.s" 2>"$ntmp/clash.err"; clash_rc=$?
-    if [ "$clash_rc" != 3 ] || ! grep -q "\[R0201\]" "$ntmp/clash.err"; then memno "$LINENO"; fi
-    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/stack_overflow_fail.src -o "$ntmp/stack_overflow_fail.elf" 2>"$ntmp/so_build.err" || memno "$LINENO"
+    if [ "$clash_rc" != 3 ] || ! grep -q "\[R0201\]" "$ntmp/clash.err"; then memno m35; fi
+    LUME_BIN_DIR="$ntmp" ../../lume build ../../tests/memory/stack_overflow_fail.src -o "$ntmp/stack_overflow_fail.elf" 2>"$ntmp/so_build.err" || memno m36
     (ulimit -Ss 8192 2>/dev/null; ulimit -Hs 65536 2>/dev/null; "$ntmp/stack_overflow_fail.elf" >"$ntmp/so.out" 2>"$ntmp/so.err"; echo $? >"$ntmp/so.code")
-    if [ "$(cat "$ntmp/so.code")" != 12 ] || ! grep -q "stack overflow" "$ntmp/so.err"; then memno "$LINENO"; fi
-    if [ "$memfail" = 0 ]; then ok "#404: heap cap + arena + collector (cap/bad-env/too-many/budget/no-pin, 2 GiB of garbage under a 32 MiB cap, and the same run failing closed with LUME_GC=off)"; else bad "#404: heap cap + arena + collector (failed at lines:$memwhy)"; cat "$ntmp/hcf.err" "$ntmp/heb.err" "$ntmp/abf.err" "$ntmp/abg.err" "$ntmp/ap.err" "$ntmp/hcf_build.err" "$ntmp/heb_build.err" "$ntmp/abf_build.err" "$ntmp/abg_build.err" "$ntmp/ap_build.err"; fi
+    if [ "$(cat "$ntmp/so.code")" != 12 ] || ! grep -q "stack overflow" "$ntmp/so.err"; then memno m37; fi
+    if [ "$memfail" = 0 ]; then ok "#404: heap cap + arena + collector (cap/bad-env/too-many/budget/no-pin, 2 GiB of garbage under a 32 MiB cap, and the same run failing closed with LUME_GC=off)"; else bad "#404: heap cap + arena + collector (failed at the marks:$memwhy)"; cat "$ntmp/hcf.err" "$ntmp/heb.err" "$ntmp/abf.err" "$ntmp/abg.err" "$ntmp/ap.err" "$ntmp/hcf_build.err" "$ntmp/heb_build.err" "$ntmp/abf_build.err" "$ntmp/abg_build.err" "$ntmp/ap_build.err"; fi
     LUME_BIN_DIR="$ntmp" ../../lume pkg init "$ntmp/pkgdemo" >/dev/null 2>&1
     LUME_BIN_DIR="$ntmp" ../../lume pkg lock "$ntmp/pkgdemo" >/dev/null 2>&1
     pkg_ok=1
