@@ -21,7 +21,7 @@ asan: asan-legacy
 
 asan-legacy: CFLAGS += -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 asan-legacy: clean $(BIN)
-	LUME0_ASAN=1 ./tests/run.sh
+	LUME0_ASAN=1 ./tests/run.sh base
 
 native-asan:
 	$(MAKE) -C ../.. native-asan

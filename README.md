@@ -143,7 +143,7 @@ lume --version
 lume self verify
 ```
 
-> **Windows x64 is native since `v1.2.0`:** the archive carries the full toolchain built as PE executables by Lume itself (`lumec`, `lasm`, `lcli`, every tool), with results identical to Linux on the whole test universe. **macOS Intel (`x86_64`)** has the whole native toolchain too since `v1.3.0` (`docs/42-windows-native-toolchain.md` §10). The archives of **macOS Apple Silicon, Linux AArch64 and RISC-V** ship the seed toolchain (`lume0`) and the cross-compilation targets. The signed `v1.1.0` Qualification Dossier covers **Linux x86-64** (Windows and macOS re-qualification runs after the full multi-OS battery).
+> **Windows x64 is native since `v1.2.0`:** the archive carries the full toolchain built as PE executables by Lume itself (`lumec`, `lasm`, `lcli`, every tool), with results identical to Linux on the whole test universe. **macOS Intel (`x86_64`)** has the whole native toolchain too since `v1.3.0` (`docs/42-windows-native-toolchain.md` §10). On **Apple Silicon** the archive carries the same tools, which macOS runs through Rosetta 2. The archives of **Linux AArch64 and RISC-V** ship the seed toolchain (`lume0`) and the cross-compilation targets. The signed `v1.1.0` Qualification Dossier covers **Linux x86-64** (Windows and macOS re-qualification runs after the full multi-OS battery).
 
 ### 4. OCI Container Image (GitHub Container Registry)
 
