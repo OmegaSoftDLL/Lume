@@ -4,22 +4,20 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes. One kind of fix does break, and it does not wait for the week: a program that was wrong and compiled (a buffer taken for a number, a call to an address that is no function, a secret that decides a branch) is refused in the delivery where the refusal is ready, and its text is here the same day. 2026.51.34 and 2026.51.35 had such refusals in the middle of the week, and this text said they could not: it says the truth now (ledger 987). When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
-## 2026.53
-
-Since 2026.52.
-
-- A file named `.lume-version` in the folder of a command, or in a folder above it, now chooses the version of Lume that runs the command. A project that had a file of that name for another use has to rename it.
-- The message of a product of two decimals that does not fit is "lume: decimal error: the product of two decimals does not fit .." (it was "lume: integer overflow"). The status is 3 as before.
-
 ## 2026.52
 
 Since 2026.51.35. The first delivery of the week.
 
+- A file named `.lume-version` in the folder of a command, or in a folder above it, now chooses the version of Lume that runs the command. A project that had a file of that name for another use has to rename it.
+- The message of a product of two decimals that does not fit is "lume: decimal error: the product of two decimals does not fit .." (it was "lume: integer overflow"). The status is 3 as before.
+- A kernel without threads: `mem.turns` gives back what the turns made when half of what was free is taken, and now also when what is left is less than twice the largest turn so far. The bytes of a text or of a buffer made before the loop no longer keep a turn from being given back (they did when they looked like an address of the turn, and the heap filled). A kernel whose loop passed only because nothing was given back, and that reads a value of a turn through an address it kept as a number, reads memory that was given back.
+- `toint` of a value written as `int` or `f64` gets the warning [W0018] (`toint` reads a text; of a number it stopped at run time with "integer overflow"). The build goes on.
+- A program of a system that calls a function of std/kernel, or the kernel side of std/mem, stops there with "a call of std/kernel runs in a kernel only" (it did not link: [L0001] undefined symbol `__lume_kcpu`).
 - `lume build --cert` ends with status 3 when a contract or a law is not proven, also when all that is not proven is of the library of Lume (it ended with 0 there since 2026.51.29). The program and `<out>.lcert` are written as before. A 0 was read as "proven" by scripts and by AI agents that did not ask `lume verify-binary`. To take the unproven ones of the library by name: `lume build --cert --except=NAME,NAME`, which ends with 0 and whose certificate `lume verify-binary --except=NAME,NAME` answers `verified-except`. A program that imports std/http, std/httpd or std/uikit has two today, of std/deflate: `--except=inflate_gives_the_bytes_of_the_stream,deflate_stands_for_its_input`. `lume cert-attach` answers `"ok":false` in the same case.
 - `lume build --profile release` and `--profile ship` refuse a program that uses a module of research (`ai_runtime`, `capsule`, `lconcurrency`, the `lume_*` engines) with [E0221]. Any other build says [W0017] once and goes on; `LUME_W0017=off` silences it.
 - The middle word of how far a thing can be trusted is `tested` (it works and has a test or a gate of its own). A script that read the old word in `lume --help --json`, in `lume <command> --help` or in the status cell of the reference reads `tested`.
 - Inside a text, `{a, b}` with a comma outside parentheses and brackets is plain text; it was [P0002]. `{f(a, b)}` and `{xs[i, j]}` are values as before. A text that relied on the error has none.
-- A function or a law of the library that nothing in the program names is left out of the bundle every tool reads (`lume check`, `build`, `test`, `prove`, `certify`): its lines are empty there, the line numbers are the same. A certificate lists the obligations of what the program reaches, no longer those of every function of every imported module: a script that counted the obligations of a certificate counts fewer. `LUME_PRUNE=off` gives the old bundle.
+- A function or a law of the library that nothing in the program names is left out of the bundle every tool reads (`lume check`, `build`, `test`, `prove`, `certify`): its lines are empty there, the line numbers are the same. A certificate lists the obligations of what the program reaches, no longer those of every function of every imported module: a script that counted the obligations of a certificate counts fewer. `LUME_PRUNE=off` gives the old bundle. A file of the tree of Lume itself (the installed tree or a clone) is read whole as before, since `lume test` of one runs the tests of the modules it imports; `LUME_PRUNE=on` cuts there too.
 - The rows of `lume manual ai for <word>` have one more cell, how far each module can be trusted.
 - `skills/lume/SKILL.md` is a short text that sends the reader to the installed `lume`; the long one is gone. `skills/lume/references` stays.
 

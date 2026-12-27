@@ -1121,6 +1121,10 @@ continua com 64 bits) + tail-call `jmp` + arenas regionais `O(1)`:
   - Memoria de kernel (`use std.mem`): o heap de um kernel e um trecho de quase 2 MiB e nao e reusado sozinho; um heap cheio
     para o kernel com uma mensagem. `mem.turns(state, step)` e o laco de um kernel que nunca termina: `step(state)` responde
     `Some(next)` ou `None`; o que uma volta criou e nao deixou no estado e devolvido. `unsafe mem.settle(v)` guarda so v.
+    A devolucao nao e a cada volta: e quando metade do que estava livre no comeco do laco foi usada, ou quando o que resta
+    e menos que o dobro da maior volta ate ali; entao uma volta tem de caber no que esta livre. `mem.heap_used()`,
+    `mem.heap_size()` e `mem.heap_kept()` sao os bytes do heap em uso, no total, e os que nenhuma volta devolve (criados
+    antes do laco); a mensagem de heap cheio diz esses numeros. Os bytes de um texto ou de um buffer nunca seguram memoria.
     `mem.ring(n)` aceita de 1 a 8188 numeros. A pilha de um kernel tem 64 KiB e o BSS no maximo 172032 bytes.
   - `@stack_bound(N)` antes de uma funcao: com tudo o que chama, a funcao precisa de no maximo N bytes de pilha, ou o build
     falha com o numero medido ([E0211]). A funcao e `@no_alloc` tambem, e tudo o que ela chama ([E0210]): uma coleta usaria

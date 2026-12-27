@@ -1131,6 +1131,10 @@ For real-time kernels and interrupt handlers (`@interrupt`), annotate cycle budg
   - Kernel memory (`use std.mem`): the heap of a kernel is one stretch of almost 2 MiB and is not used again by itself; a full
     heap stops the kernel with a message. `mem.turns(state, step)` is the loop of a kernel that never ends: `step(state)` answers
     `Some(next)` or `None`; what a turn made and did not leave in the state is given back. `unsafe mem.settle(v)` keeps only v.
+    The giving back is not at every turn: it is when half of what was free at the beginning of the loop is taken, or when what
+    is left is less than twice the largest turn so far; so one turn has to fit in what is free. `mem.heap_used()`,
+    `mem.heap_size()` and `mem.heap_kept()` are the bytes of the heap in use, in all, and those no turn gives back (made
+    before the loop); the message of a full heap says them. The bytes of a text or of a buffer never keep memory.
     `mem.ring(n)` takes 1 to 8188 numbers. The stack of a kernel is 64 KiB and its BSS at most 172032 bytes.
   - `@stack_bound(N)` before a function: with everything it calls, the function needs at most N bytes of stack, or the build
     fails with the measured number ([E0211]). The function is `@no_alloc` as well, and so is everything it calls ([E0210]): a

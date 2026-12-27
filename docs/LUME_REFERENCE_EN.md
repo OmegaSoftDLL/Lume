@@ -562,6 +562,7 @@ both checked by the examples gate on every release.
 | `W0015` | `{k: 1}` where `k` is a value of the place: it makes a record with a field named `k`. For a map with the value of `k` as its key write `{(k): 1}`. `LUME_W0015=off` silences it | compiler (warning) | `W0015_field_named_as_a_value` |
 | `W0016` | a loop of a kernel makes a value (a record, a text, a variant) at each turn: a kernel has no collector, so the heap fills. Put the loop in `mem.within`, use `mem.turns`, or work on a buffer made once. `LUME_W0016=off` silences it | compiler (warning) | `W0016_kernel_loop_that_allocates` |
 | `W0017` | a module of research (`ai_runtime`, `capsule`, `lconcurrency`, the `lume_*` engines) in a program that `lume build` makes: research is a demonstration, not for a product. `lume build --profile release` and `--profile ship` refuse it with [E0221]. `LUME_W0017=off` silences it | build |
+| `W0018` | `toint` is given a value that is an int, an f64, a decimal or a bool for certain: it reads an int from a str, so the program stops at that call. `f64_int(x)` gives the whole part of an f64. `LUME_W0018=off` silences it | compiler (warning) | `W0018_toint_of_a_number` |
 | `W0020` | a line of `[permissions]` grants a kind that the package does not use | driver (warning) | - |
 | `W0064` | a program without the hosted start-up (a kernel image) for Windows | lumec --win64 | - |
 | `W0065` | a program without the hosted start-up (a kernel image) for macOS | lumec --darwin | - |

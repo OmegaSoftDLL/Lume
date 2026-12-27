@@ -7,12 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- A kernel: the bytes of a file no longer fill the heap inside `mem.turns` (a word of a buffer made before the loop that looked like an address kept the turn); `mem.heap_used()`, `mem.heap_size()`, `mem.heap_kept()`; the message of a full heap has its numbers (ledger 1023).
+- A module for kernels is tested and verified on the host: a call of std/kernel there stops with its reason, where it did not link (ledger 1024).
+- The cut of the library keeps a function called as `unsafe M.name(..)` (ledger 1025).
+- `os_kill_tree(pid)` on Linux ends a shell before the line after its `sleep`: the child is stopped before what it started is ended (it woke up and went on; LumeDesk issue 154, ledger 1026).
+- [W0018]: `toint` given a number says so at the build, with `f64_int` as the fix (ledger 1000).
+- std/uikit: a command given where a message is expected (`ui_run(fn() => ui_send(m))`) is done as the command; it stopped the program (ledger 1017).
+- `lume check --json`: the `edit` of an undefined function is the `use std/NAME` line, or the name Lume has for it (ledger 994).
 - A project names the version of Lume that builds it: a file `.lume-version` in its folder, one line, a version or a channel (ledger 1010).
 - The product of two decimals that does not fit says so, and how to write a floating number, in the place of "integer overflow" (ledger 1001).
 - `lume tv --json`: `finding` tells a function whose code differs from one the validator could not follow (ledger 995).
 - Each package of a release carries DELIVERY.txt, the commit it was made from: `lume --version` and `lume manual ai` name the delivery (ledger 974).
 - `lume manual --export` writes two Markdown comments around the text, so that a generator of sites (Jekyll) shows its double braces as they are (ledger 975).
-- A program of many modules is checked, built and proved in a fraction of the time: the functions and laws of the library that nothing in the program names are left out before any tool reads them (lmod `lp_recs`, ledger 982). A program with std/http, std/httpd, std/sqlite, std/uikit and std/arena: `lume build` 50 s to 11 s, `lume build --cert` 115 s to 14 s, `lume check` to 4.5 s. `LUME_PRUNE=off` keeps everything; tests/harness/prune_names_ok.src keeps the names the compiler calls by itself.
+- A program of many modules is checked, built and proved in a fraction of the time: the functions and laws of the library that nothing in the program names are left out before any tool reads them (lmod `lp_recs`, ledger 982). A program with std/http, std/httpd, std/sqlite, std/uikit and std/arena: `lume build` 50 s to 11 s, `lume build --cert` 115 s to 14 s, `lume check` to 4.5 s. `LUME_PRUNE=off` keeps everything; tests/harness/prune_names_ok.src keeps the names the compiler calls by itself. A file of the tree of Lume itself is read whole (its `lume test` runs the tests of the modules it imports); `LUME_PRUNE=on` cuts there too.
 - A buffer that might be a text was taken for a buffer for certain two calls later, and a correct program was refused with [T0001] (`o.err` of `sqlite_open`; ledger 979).
 - A type error inside a method, or one found by the pass of buffers, names the file and the line of the program, not a line of the library, and the names as they were written (`Box.show`, not `__impl_Box_show`; ledger 980).
 - `{a, b}` inside a text is text (ledger 981).

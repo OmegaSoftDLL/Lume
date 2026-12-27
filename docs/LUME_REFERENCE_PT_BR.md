@@ -563,6 +563,7 @@ pelo gate dos exemplos a cada versao.
 | `W0015` | `{k: 1}` onde `k` e um valor do lugar: faz um registro com um campo chamado `k`. Para um mapa com o valor de `k` como chave escreva `{(k): 1}`. `LUME_W0015=off` silencia | compilador (aviso) | `W0015_field_named_as_a_value` |
 | `W0016` | um laco de um kernel cria um valor (registro, texto, variante) a cada volta: um kernel nao tem coletor, entao o heap enche. Ponha o laco em `mem.within`, use `mem.turns`, ou trabalhe num buffer criado uma vez. `LUME_W0016=off` silencia | compilador (aviso) | `W0016_kernel_loop_that_allocates` |
 | `W0017` | um modulo de pesquisa (`ai_runtime`, `capsule`, `lconcurrency`, os motores `lume_*`) num programa que o `lume build` faz: pesquisa e demonstracao, nao e para um produto. `lume build --profile release` e `--profile ship` recusam com [E0221]. `LUME_W0017=off` silencia | build |
+| `W0018` | `toint` recebe um valor que com certeza e int, f64, decimal ou bool: ele le um int de um str, entao o programa para nessa chamada. `f64_int(x)` da a parte inteira de um f64. `LUME_W0018=off` silencia | compilador (aviso) | `W0018_toint_of_a_number` |
 | `W0020` | uma linha de `[permissions]` concede um tipo que o pacote nao usa | driver (aviso) | - |
 | `W0064` | programa sem a partida hospedada (imagem de kernel) para Windows | lumec --win64 | - |
 | `W0065` | programa sem a partida hospedada (imagem de kernel) para macOS | lumec --darwin | - |
