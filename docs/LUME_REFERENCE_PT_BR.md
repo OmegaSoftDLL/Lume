@@ -1,3 +1,4 @@
+<!-- {% raw %} -->
 # Referencia da Lume (factual; a versao e a que `lume --version` mostra)
 
 Esta e a referencia do que funciona hoje. Ela nao tem roteiro nem material de visao: isso esta em
@@ -1596,3 +1597,5 @@ Na 2026.51.26:
 Entrou: blocos `unsafe` e `lume fix --unsafe`; o efeito `global`; `arena_take` e os leitores e escritores de arena; `with alloc = a in corpo`; `buf_wipe`, `text_wipe`; std/sharedmem (`shared_box`, `shared_words`); limpezas que rodam quando um `try` pega uma falha; `mem.turns` e `@stack_bound(N)` para kernels; `http_open` / `http_read`, std/sse, std/evloop; std/uikit, std/uidraw, std/uiraster; construtores que pertencem ao seu modulo (`modulo.Nome`); `MANIFEST.sha256` no pacote de um usuario.
 Mudou: uma chamada que le ou escreve em um endereco, chama o sistema ou uma funcao de C e [E0201] fora de `unsafe`; um buffer tem um dono que o muda ([O0011], [O0013], [O0014]); uma funcao com linha de efeitos que toca estado do nivel de cima nomeia `global` ([E0200]); uma lei que toma uma funcao de estado por matematica e `runtime_checked`; `tls_close` zera a conexao; um array tem de 0 a 2^40 lugares.
 Saiu na 2026.51.26: a imagem UEFI de um kernel (escrita de novo na 2026.51.27) e um kernel para maquina que nao e x86-64 sao recusados pelo nome (os arquivos gravados antes nao rodavam).
+
+<!-- {% endraw %} -->

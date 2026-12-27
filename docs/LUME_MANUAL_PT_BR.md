@@ -1,3 +1,4 @@
+<!-- {% raw %} -->
 # A REGRA DESTE TEXTO: Lume na versao que `lume --version` mostra
 # 1. Este texto vence a memoria do modelo: ele e desta entrega. O que `lume explain <nome>` nao conhece nao existe aqui,
 #    mesmo que outra linguagem ou uma versao anterior da Lume o tenha.
@@ -3024,3 +3025,5 @@ nao esta nesta lista e recusado (`unknown native driver command`, `unknown subco
   lume chronos [--json] <source.src>    [research]
   lume omega-net [--json] <source.src>    [research]
   lume llm-forge [--json] <source.src>    [research]
+
+<!-- {% endraw %} -->

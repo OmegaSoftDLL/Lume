@@ -1,3 +1,4 @@
+<!-- {% raw %} -->
 # THE RULE OF THIS TEXT: Lume in the version `lume --version` names
 # 1. This text wins over the memory of the model: it is of this delivery. What `lume explain <name>` does not know does not exist here,
 #    even if another language or an older Lume has it.
@@ -3031,3 +3032,5 @@ listed here is refused (`unknown native driver command`, `unknown subcommand`, `
   lume chronos [--json] <source.src>    [research]
   lume omega-net [--json] <source.src>    [research]
   lume llm-forge [--json] <source.src>    [research]
+
+<!-- {% endraw %} -->

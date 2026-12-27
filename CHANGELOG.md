@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Each package of a release carries DELIVERY.txt, the commit it was made from: `lume --version` and `lume manual ai` name the delivery (ledger 974).
+- `lume manual --export` writes two Markdown comments around the text, so that a generator of sites (Jekyll) shows its double braces as they are (ledger 975).
+
 ## [1.3.0] - 2026-12-26
 
 The public release of the delivery 2026.51.35, with everything the deliveries 2026.51 to 2026.51.35 brought. What may break a program written for 1.2.0 is in
