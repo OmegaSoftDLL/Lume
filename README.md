@@ -484,12 +484,12 @@ let r = cells_ask(body, "count", 5, 1000)        # {ok: true, v: 5, err: ""}
 
 | Capability | Module / command | What it does |
 |---|---|---|
-| **A cell** | `std/cells` | A memory of its own, a list of what it may touch, a contract for what goes in (`takes`) and what comes out (`gives`), a time limit per message. A cell that ends in the middle of a message is started again; who waited is told why. `lume check` knows the messages each cell takes (`cells_call`, [T0616]) |
+| **A cell** | `std/cells` | A memory of its own, a list of what it may touch, a contract for what goes in (`takes`) and what comes out (`gives`), a time limit per message. A cell that ends in the middle of a message is started again; who waited is told why. `lume check` knows the messages each cell takes (`cells_call`) |
 | **A cell in a box** | `{kind with box: confine_limits(ms)}` | Landlock + seccomp on Linux, `sandbox-exec` on macOS, an AppContainer on Windows: no network, no file but its own folder |
 | **A cell on another machine** | `std/cellnet` | The machines know each other by key (Noise IK, `std/noise`); who has no allowed key gets no answer. Values travel with the names of what they are made of (`std/lumewire`). When a machine is gone the cell begins again at the next place of the list |
 | **A cell as a plugin** | `std/cellplug`, `std/plug` | A WebAssembly module, written in Lume or in another language (WASI preview 1), run by `std/wasmrun` — an executor written in Lume. It sees its own state and nothing else |
 | **A cell replaced while it lives** | `cells_replace`, `cells_compare` | The contracts of the two versions are compared first: a version that asks for more or promises less is refused. The new one goes on from the state of the old one; if it breaks a contract in its first messages, the old one comes back and does them again |
-| **Coupling with any system** | `lume adapt THING`, `std/discover` | Pointed at a library of Linux, Windows or macOS, a `.jar` or `.class`, a .NET, Python or Node program, a WebAssembly module, a SQLite or PostgreSQL database, an HTTPS address (OpenAPI) or an open port, it finds out what the thing is and writes the Lume module for it |
+| **Coupling with any system** | `lume adapt`, `std/discover` | Pointed at a library of Linux, Windows or macOS, a `.jar` or `.class`, a .NET, Python or Node program, a WebAssembly module, a SQLite or PostgreSQL database, an HTTPS address (OpenAPI) or an open port, it finds out what the thing is and writes the Lume module for it |
 | **The membrane** | `std/membrane` | What comes back from another language is checked against a written contract at each call; a side that breaks its word too often is left alone for a while |
 | **A foreign function replaced by a Lume one** | `std/membrane` | Both run side by side on the live calls; the Lume one takes the place after the number of equal answers asked for |
 
