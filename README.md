@@ -60,7 +60,7 @@ Unlike conventional toolchains that rely on external C/C++ compiler backends, th
 | **Industry** | Serial ports, raw Ethernet frames, a WebAssembly machine inside a Lume program, Windows services with their own account | `std/serial`, `std/rawnet`, `std/wasmrun` |
 | **Desktop** | Windows, controls, drawing, a canvas, audio capture and OCR | `std/uikit`, `std/uidraw`, `std/uicanvas`, `std/winsys`, `std/audio`, `std/ocr` |
 | **Proof that travels with the binary** | `lume build --cert` writes the proofs beside the executable and `lume verify-binary` checks them against its exact bytes before it runs | `docs/46-proof-carrying-binaries.md` |
-| **Written for AI agents too** | `lume explain CODE` (the wrong and the right program of each diagnostic), `lume manual ai`, `lume adapt THING`, cells | `std/discover`, `std/cells`, `skills/lume/SKILL.md` |
+| **Written for AI agents too** | `lume explain CODE` (the wrong and the right program of each diagnostic), `lume manual ai`, `lume adapt` for a library or a program of another language, cells | `std/discover`, `std/cells`, `skills/lume/SKILL.md` |
 | **Deliveries** | Every delivery is kept and `lume channel` chooses one or goes back; packages for Linux (x86-64, AArch64, RISC-V 64), macOS (Intel, Apple Silicon) and Windows | `docs/58-channels.md`, the release page |
 
 ### Architectural Pillars at a Glance
