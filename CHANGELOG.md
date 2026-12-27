@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- 2026.52.1: the cut of the library keeps `pmap_of` and `pset_of`, which the compiler calls for `pmap{..}` and `pset{..}` (2026.52 refused such a program with [R0200]; found by the sweep of every source with the cut on against off). `lume genesis` builds a whole-language target as `lume build --target` does: 8 of 8 again.
 - A kernel: the bytes of a file no longer fill the heap inside `mem.turns` (a word of a buffer made before the loop that looked like an address kept the turn); `mem.heap_used()`, `mem.heap_size()`, `mem.heap_kept()`; the message of a full heap has its numbers (ledger 1023).
 - A module for kernels is tested and verified on the host: a call of std/kernel there stops with its reason, where it did not link (ledger 1024).
 - The cut of the library keeps a function called as `unsafe M.name(..)` (ledger 1025).

@@ -27,7 +27,21 @@ outputs, performance never below Linux — and only then start the LumeDesk proj
 - "Tested" means the full universe, not a sample: 111 files with `fn test_` (`mem/tests_all.txt`), 205 programs
   (`mem/progs_all.txt`), the memory battery, then the gates and the 114 CLI commands — on both systems, compared.
 
-## State on 2026-12-26, morning (read this first; what is below is older)
+## State on 2026-12-27, evening (read this first; what is below is older)
+
+- INSTALLED: 2026.52 = 2187f5d9 in C:\Lume of this PC, in its two homes, and on the Dell G3 (Windows and WSL). The public version is still 1.3.0; the next package is 1.3.1 and needs the
+  owner's order. `L:\lume` is at the delivery; the tree of 1.3.0 is the branch `keep-1.3.0-f8b99e48`. Work is done in `L:\lume-k` (branch `cartridge-program`).
+- 2026.52.1 IS NEXT (being built): the cut of the library took `pmap_of` / `pset_of` (a program with `pmap{..}` got [R0200] in 2026.52) and `lume genesis` counted 7 of 8 targets.
+- THE CUT OF THE LIBRARY (lmod `lp_*`, ledger 982, 1025): a function of the library nothing names is left out of the bundle. A name the compiler writes by itself must be in `lp_forms` or
+  `lp_fronts`; `tests/harness/prune_names_ok.src` finds the ones written whole in the compiler, NOT the ones it makes by joining texts (`h.text + "_of"`). The check that finds those is the
+  sweep of every source with the cut on against `LUME_PRUNE=off` (`/root/acer52b.sh` on the Acer): run it before an install that touches the cut. A file under the root of Lume is read whole.
+- PULL REQUEST 1074 (`lume-2026.52` to `main`, squash, auto-merge on): the CI failed on lasm_gate (`.byte` is taken in code now), `lume genesis` and two lines of the README; fixed in a5d290fc.
+- OPEN BY THE OWNER'S ORDER, for the next delivery: 1027 (the state of a cell on more than one machine), 1029 (a plugin that does not start again at each message), 1031 (LumeOS 35: the
+  effects of a program inside its ELF, signed), the two laws of std/deflate (756 / 812). Every row of the ledger has an issue in OmegaSoftDLL/Lume (731 closed, 279 open).
+- A FOLDER IN USE ON THE G3: the swap waits for no process under C:\Lume; a test program left by a command that ended holds it for ever. Ending them needs the owner's yes.
+- HOW IT IS BUILT: on the Mac `/tmp/pp/go52.sh` (n52.fx5.sh, n52.seed3.sh, trees30.sh); here `/tmp/e2/chain549f.sh HASH` (it leaves the changes of `formal/` alone), `/tmp/e2/g3go52.sh DELIVERY`.
+
+## State on 2026-12-26, morning (older)
 
 - PUBLISHED on 2026-12-26 at 23:57: Lume 1.3.0 (tag v1.3.0, commit a274eb91 of main; the same tree as f8b99e48, the delivery). `main` takes squash merges only and the branch of a merged pull request
   is deleted by GitHub, so new work begins on a new branch made from origin/main. No new release without a new order.

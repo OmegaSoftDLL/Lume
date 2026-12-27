@@ -4,6 +4,13 @@ What a program that compiled and ran with the version before may have to change.
 
 How a break comes (LumeDesk, 2026-12-20, ledger 345): a change that makes a correct program fail goes in the first delivery of a week, and is told one delivery before; the versions between bring fixes. One kind of fix does break, and it does not wait for the week: a program that was wrong and compiled (a buffer taken for a number, a call to an address that is no function, a secret that decides a branch) is refused in the delivery where the refusal is ready, and its text is here the same day. 2026.51.34 and 2026.51.35 had such refusals in the middle of the week, and this text said they could not: it says the truth now (ledger 987). When a word becomes a form of the language, `lume fix --words` renames it in the code.
 
+## 2026.52.1
+
+Since 2026.52. Nothing known breaks: two things that 2026.52 broke work again.
+
+- A program with `pmap{..}` or `pset{..}` (std/persistent) compiles again: 2026.52 answered [R0200] "call to undefined function 'pmap_of'" (the cut of the library took the function the compiler calls for that form).
+- `lume genesis` answers 8 of 8 targets again (`x86_64-windows-pe` was counted as refused in 2026.52).
+
 ## 2026.52
 
 Since 2026.51.35. The first delivery of the week.
