@@ -468,6 +468,45 @@ lume morph legacy_service.py                  # Transpile legacy C/Python/JS/Rus
 
 ---
 
+## Cells & Coupling — A Multicellular Language
+
+A Lume program can be made of **cells**: parts that share no memory, take messages under a written contract, and may end without taking the others
+with them. The same source runs as a process, in a box the system enforces, on another machine, or as a WebAssembly plugin; one field says where.
+The design and its limits are in [`docs/67-cells-and-coupling.md`](docs/67-cells-and-coupling.md).
+
+```lume
+use std/cells
+
+let count = {cells_kind("count", |z| 0, |n, m| cells_reply(n + m, n + m)) with takes: |m| m >= 0, gives: |m, a| a >= m}
+let body = cells_open(cells_options(), [count])
+let r = cells_ask(body, "count", 5, 1000)        # {ok: true, v: 5, err: ""}
+```
+
+| Capability | Module / command | What it does |
+|---|---|---|
+| **A cell** | `std/cells` | A memory of its own, a list of what it may touch, a contract for what goes in (`takes`) and what comes out (`gives`), a time limit per message. A cell that ends in the middle of a message is started again; who waited is told why. `lume check` knows the messages each cell takes (`cells_call`, [T0616]) |
+| **A cell in a box** | `{kind with box: confine_limits(ms)}` | Landlock + seccomp on Linux, `sandbox-exec` on macOS, an AppContainer on Windows: no network, no file but its own folder |
+| **A cell on another machine** | `std/cellnet` | The machines know each other by key (Noise IK, `std/noise`); who has no allowed key gets no answer. Values travel with the names of what they are made of (`std/lumewire`). When a machine is gone the cell begins again at the next place of the list |
+| **A cell as a plugin** | `std/cellplug`, `std/plug` | A WebAssembly module, written in Lume or in another language (WASI preview 1), run by `std/wasmrun` — an executor written in Lume. It sees its own state and nothing else |
+| **A cell replaced while it lives** | `cells_replace`, `cells_compare` | The contracts of the two versions are compared first: a version that asks for more or promises less is refused. The new one goes on from the state of the old one; if it breaks a contract in its first messages, the old one comes back and does them again |
+| **Coupling with any system** | `lume adapt THING`, `std/discover` | Pointed at a library of Linux, Windows or macOS, a `.jar` or `.class`, a .NET, Python or Node program, a WebAssembly module, a SQLite or PostgreSQL database, an HTTPS address (OpenAPI) or an open port, it finds out what the thing is and writes the Lume module for it |
+| **The membrane** | `std/membrane` | What comes back from another language is checked against a written contract at each call; a side that breaks its word too often is left alone for a while |
+| **A foreign function replaced by a Lume one** | `std/membrane` | Both run side by side on the live calls; the Lume one takes the place after the number of equal answers asked for |
+
+```bash
+lume adapt ./libz.so -o zlib.src          # a native library: what it exports, with the types of a header beside it
+lume adapt app.jar                        # a Java archive or class: the static methods, with their types
+lume adapt https://host                   # an address: OpenAPI is looked for where it usually is
+lume adapt shop.db                        # a database of SQLite: a module for each table
+lume adapt 10.0.0.7:5672                  # an open port: which protocol answers there, and the module that speaks it
+```
+
+Every test breaks something on purpose — a cell killed in the middle of an answer, a foreign function that lies, a new version that promises less, a machine
+that goes silent, a stranger that knocks, a plugin that never ends: `cells_ok`, `cellnet_ok`, `cellplug_ok`, `noise_ok`, `lumewire_ok`, `membrane_ok`,
+`discover_ok` in `compiler/stage1`, and `scripts/cells_selftest.src`, `scripts/cellplug_selftest.src`, `scripts/adapt_selftest.src`.
+
+---
+
 ## AI, Neural Execution, Cyber-Physical & Quantum Engines
 
 Lume includes self-hosted, mathematically verified domain engines across `compiler/stage1/` and `examples/apps/`:
